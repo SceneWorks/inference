@@ -133,7 +133,7 @@ impl Pipeline {
         comps: &Components,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Vec<Image>, u32)> {
-        self.render_scoped(
+        self.render_with_observer(
             req,
             &comps.layout.vae_cfg,
             || Ok(comps.clone()),
@@ -142,12 +142,12 @@ impl Pipeline {
         )
     }
 
-    pub(crate) fn render_scoped(
+    pub(crate) fn render_with_observer(
         &self,
         req: &GenerationRequest,
         vae_cfg: &MochiVaeConfig,
         components: impl FnOnce() -> CResult<Components>,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Vec<Image>, u32)> {
         let video = MochiVideo::new(
@@ -157,7 +157,7 @@ impl Pipeline {
             req.seed.unwrap_or_else(gen_core::default_seed),
         )?;
         let phase = &video.phase;
-        let active = phase.enter(&req.cancel, scope)?;
+        let active = candle_gen::execution::enter_video_phase(phase, &req.cancel, observer)?;
         let comps = acquire_components(&req.cancel, components)?;
         // T5-XXL masked encode (`_get_t5_prompt_embeds`), positive + the CFG-unconditional branch.
         let (pos, neg, enc, enc_mask) = candle_gen::gen_core::with_prompt_encoding(
@@ -379,15 +379,12 @@ mod tests {
 
     #[test]
     fn scoped_render_enters_physical_clip_once_before_requesting_components() {
-        use gen_core::{
-            render::RenderPhaseIdentity, MemoryGeometry, MemoryPhase, MemoryRequestScope,
-            MemoryRunOutcome,
-        };
+        use gen_core::{render::RenderPhaseIdentity, MemoryGeometry, MemoryPhase, PhaseObserver};
         use std::cell::Cell;
 
-        struct Scope<'a>(&'a Cell<usize>);
-        impl MemoryRequestScope for Scope<'_> {
-            fn enter_render_phase(
+        struct Observer<'a>(&'a Cell<usize>);
+        impl PhaseObserver for Observer<'_> {
+            fn on_enter_phase(
                 &mut self,
                 phase: MemoryPhase,
                 id: &RenderPhaseIdentity,
@@ -407,36 +404,13 @@ mod tests {
                 self.0.set(self.0.get() + 1);
                 Ok(())
             }
-            fn enter_phase(&mut self, _: MemoryPhase) -> gen_core::Result<()> {
-                panic!("unexpected second entry")
-            }
-            fn leave_phase(&mut self, _: MemoryPhase) -> gen_core::Result<()> {
+            fn on_leave_phase(&mut self, _: MemoryPhase) -> gen_core::Result<()> {
                 panic!("failed prepare cannot complete a phase")
-            }
-            fn configure_request(&mut self, _: &mut GenerationRequest) -> gen_core::Result<()> {
-                unreachable!()
-            }
-            fn configure_decode(
-                &mut self,
-                _: u32,
-                _: u32,
-                _: MemoryGeometry,
-            ) -> gen_core::Result<()> {
-                unreachable!()
-            }
-            fn configure_attention(&mut self, _: u32) -> gen_core::Result<()> {
-                unreachable!()
-            }
-            fn materialize_transformer_window(&mut self, _: u32, _: u32) -> gen_core::Result<()> {
-                unreachable!()
-            }
-            fn finish(&mut self, _: MemoryRunOutcome) -> gen_core::Result<()> {
-                panic!("caller owns request teardown")
             }
         }
 
         let entered = Cell::new(0);
-        let mut scope = Scope(&entered);
+        let mut observer = Observer(&entered);
         let request = GenerationRequest {
             width: 64,
             height: 48,
@@ -445,14 +419,14 @@ mod tests {
             seed: Some(37),
             ..Default::default()
         };
-        let result = Pipeline::new(Path::new(""), &Device::Cpu).render_scoped(
+        let result = Pipeline::new(Path::new(""), &Device::Cpu).render_with_observer(
             &request,
             &MochiVaeConfig::default(),
             || {
                 assert_eq!(entered.get(), 1);
                 Err(CandleError::Msg("injected prepare failure".into()))
             },
-            Some(&mut scope),
+            Some(&mut observer),
             &mut |_| panic!("progress before prepare"),
         );
         assert!(

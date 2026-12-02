@@ -6,13 +6,12 @@
 
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::{
-    self, GenerationMemory, GenerationRequest, LoadSpec, MemoryAssetFacts,
-    MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
-    MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryPhase,
-    MemoryPrerequisiteScope, MemoryProfileGates, MemoryProfileTier, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, PerComponentBytes, Precision, ProviderMemoryProfile,
-    Quant, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    self, GenerationRequest, LoadSpec, MemoryAssetFacts, MemoryCalibrationIdentity,
+    MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryMode,
+    MemoryNumericTier, MemoryPrerequisiteScope, MemoryProfileGates, MemoryProfileTier,
+    MemoryProviderContract, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, PerComponentBytes, Precision, ProviderMemoryProfile, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
     RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
     RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
     RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
@@ -23,7 +22,10 @@ use candle_gen::gen_core::{
     TransformerComponent, WeightsSource,
 };
 #[cfg(test)]
-use candle_gen::gen_core::{LoadShape, MemoryStrategySupport};
+use candle_gen::gen_core::{
+    GenerationMemory, LoadShape, MemoryGeometry, MemoryPhase, MemoryRunOutcome,
+    MemoryStrategySupport,
+};
 
 pub const DECODE_TILE_EDGE: u32 = 512;
 // The tuple bounds row-wise latent transfer into a whole-frame CPU decode. It is deliberately not a
@@ -803,89 +805,59 @@ pub(crate) fn admission_safety_check(
     )
 }
 
-fn registered_scope(
-    provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    Ok(Some(Box::new(FluxMemoryScope::new(
-        provider_id,
-        Device::Cpu,
-        contract,
-        context,
-    ))))
+pub(crate) fn flux_component_lifetimes() -> gen_core::ComponentLifetimes {
+    gen_core::ComponentLifetimes::from_residency_surface(
+        &crate::route_base(crate::Variant::Dev).structure.residency,
+    )
 }
 
-pub(crate) struct FluxMemoryScope {
+pub fn decode_validator(
     provider_id: &'static str,
-    device: Device,
-    geometry: MemoryGeometry,
-    has_overlay: bool,
-    memory: Option<GenerationMemory>,
-    transformer_window: Option<u32>,
-    use_pid: bool,
-    budget: gen_core::MemoryBudget,
-    predicted_peak_bytes: u64,
-    low_res_context: Option<gen_core::MemoryLowResStartContext>,
-    finished: bool,
-    recorded_render_phases: Vec<(MemoryPhase, gen_core::render::RenderPhaseIdentity)>,
-}
-
-impl FluxMemoryScope {
-    pub(crate) fn new(
-        provider_id: &'static str,
-        device: Device,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-    ) -> Self {
-        Self {
-            provider_id,
-            device,
-            geometry: context.geometry,
-            has_overlay: context.overlay.is_some(),
-            memory: contract.generation_memory(&context.selection),
-            transformer_window: contract
-                .engages(
-                    context.selection.strategy,
-                    MemoryStrategy::BoundedTransformerResidency,
-                )
-                .then_some(context.selection.parameters.transformer_window_size)
-                .flatten(),
-            use_pid: context.use_pid,
-            budget: context.budget,
-            predicted_peak_bytes: context.predicted_peak_bytes,
-            low_res_context: context.low_res_start(),
-            finished: false,
-            recorded_render_phases: Vec::new(),
+) -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
+    move |use_pid, tile_edge, overlap| {
+        if use_pid {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: PiD has no admitted FLUX VAE tile plan"
+            )));
         }
+        candle_gen::request_scope::validate_r2_decode_domain(
+            provider_id,
+            &gen_core::KL2D_16CH_TILING_LAW,
+            DECODE_TILE_EDGES,
+            DECODE_OVERLAP,
+            Some(tile_edge),
+            Some(overlap),
+        )
     }
+}
 
-    fn validate_request_low_res_start(&self, request: &GenerationRequest) -> gen_core::Result<()> {
-        let admitted_plan = self
-            .low_res_context
-            .as_ref()
-            .and_then(|ctx| ctx.plan.as_ref());
+fn flux_low_res_request_validator(
+    provider_id: &'static str,
+    context: &MemoryRunContext,
+) -> impl Fn(&GenerationRequest) -> gen_core::Result<()> + 'static {
+    let geometry = context.geometry;
+    let has_overlay = context.overlay.is_some();
+    let predicted_peak_bytes = context.predicted_peak_bytes;
+    let budget = context.budget;
+    let low_res_context = context.low_res_start();
+    move |request: &GenerationRequest| {
+        let admitted_plan = low_res_context.as_ref().and_then(|ctx| ctx.plan.as_ref());
         let Some(spec) = &request.features.low_res_start else {
             if admitted_plan.is_some() {
                 return Err(gen_core::Error::Unsupported(format!(
-                    "{}: request low_res_start plan changed after memory admission",
-                    self.provider_id
+                    "{provider_id}: request low_res_start plan changed after memory admission"
                 )));
             }
             return Ok(());
         };
-        let variant = crate::Variant::from_model_id(self.provider_id).ok_or_else(|| {
+        let variant = crate::Variant::from_model_id(provider_id).ok_or_else(|| {
             gen_core::Error::Unsupported(format!(
-                "{}: low_res_start is only supported on base FLUX.1 routes",
-                self.provider_id
+                "{provider_id}: low_res_start is only supported on base FLUX.1 routes"
             ))
         })?;
-        if self.geometry.reference_count > 0 || self.has_overlay {
+        if geometry.reference_count > 0 || has_overlay {
             return Err(gen_core::Error::Unsupported(format!(
-                "{}: low_res_start cannot be combined with reference or control conditioning",
-                self.provider_id
+                "{provider_id}: low_res_start cannot be combined with reference or control conditioning"
             )));
         }
         let sigmas = crate::pipeline::base_schedule(variant, request)?;
@@ -899,12 +871,11 @@ impl FluxMemoryScope {
         if let Some(expected_plan) = admitted_plan {
             if &resolved_plan != expected_plan {
                 return Err(gen_core::Error::Unsupported(format!(
-                    "{}: request low_res_start plan changed after memory admission",
-                    self.provider_id
+                    "{provider_id}: request low_res_start plan changed after memory admission"
                 )));
             }
         }
-        let (evidence_basis, posture) = match &self.low_res_context {
+        let (evidence_basis, posture) = match &low_res_context {
             Some(ctx) => (ctx.evidence_basis, ctx.posture),
             None => (
                 gen_core::EvidencePeakBasis::WHOLE_REQUEST_HIGH_WATER_COPIED_TO_PHASES,
@@ -913,218 +884,74 @@ impl FluxMemoryScope {
         };
         evaluate_candle_flux1_low_res_admission(
             variant,
-            self.predicted_peak_bytes,
+            predicted_peak_bytes,
             evidence_basis,
-            self.budget,
+            budget,
             Some(&resolved_plan),
-            self.geometry.batch,
+            geometry.batch,
             &posture,
         )
         .map_err(|refusal| gen_core::Error::Unsupported(refusal.to_string()))?;
         Ok(())
     }
-
-    /// Recorded `(MemoryPhase, RenderPhaseIdentity)` entries observed by this scope (`MEM-5`).
-    #[cfg(test)]
-    pub(crate) fn recorded_render_phases(
-        &self,
-    ) -> &[(MemoryPhase, gen_core::render::RenderPhaseIdentity)] {
-        &self.recorded_render_phases
-    }
-
-    fn ensure_active(&self) -> gen_core::Result<()> {
-        if self.finished {
-            Err(gen_core::Error::Msg(format!(
-                "{}: memory-strategy request scope is already finished",
-                self.provider_id
-            )))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn validate_geometry(&self, geometry: MemoryGeometry) -> gen_core::Result<()> {
-        if geometry.width == self.geometry.width
-            && geometry.height == self.geometry.height
-            && geometry.frames == self.geometry.frames
-            && geometry.reference_count == self.geometry.reference_count
-            && geometry.batch > 0
-            && geometry.batch <= self.geometry.batch
-        {
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: hook geometry does not fit admitted request geometry",
-                self.provider_id
-            )))
-        }
-    }
-
-    fn validate_render_phase_geometry(
-        &self,
-        phase: MemoryPhase,
-        geometry: MemoryGeometry,
-    ) -> gen_core::Result<()> {
-        if phase == MemoryPhase::Denoise {
-            if geometry.width > 0
-                && geometry.width <= self.geometry.width
-                && geometry.height > 0
-                && geometry.height <= self.geometry.height
-                && geometry.frames == self.geometry.frames
-                && geometry.reference_count == self.geometry.reference_count
-                && geometry.batch > 0
-                && geometry.batch <= self.geometry.batch
-            {
-                return Ok(());
-            }
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: denoise phase geometry does not fit admitted request geometry",
-                self.provider_id
-            )));
-        }
-        self.validate_geometry(geometry)
-    }
 }
 
-impl MemoryRequestScope for FluxMemoryScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        self.ensure_active()?;
-        if request.use_pid() != self.use_pid
-            || request.width != self.geometry.width
-            || request.height != self.geometry.height
-            || request.count != self.geometry.batch
-            || request.image_reference_count() != self.geometry.reference_count
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: request route or geometry changed after memory admission",
-                self.provider_id
-            )));
-        }
-        self.validate_request_low_res_start(request)?;
-        request.memory = self.memory;
-        Ok(())
-    }
-
-    fn enter_phase(&mut self, _phase: MemoryPhase) -> gen_core::Result<()> {
-        self.ensure_active()
-    }
-
-    fn enter_render_phase(
-        &mut self,
-        phase: MemoryPhase,
-        identity: &gen_core::render::RenderPhaseIdentity,
-    ) -> gen_core::Result<()> {
-        self.validate_render_phase_geometry(phase, identity.geometry)?;
-        self.recorded_render_phases.push((phase, *identity));
-        self.enter_phase(phase)
-    }
-
-    fn leave_phase(&mut self, _phase: MemoryPhase) -> gen_core::Result<()> {
-        self.ensure_active()
-    }
-
-    fn configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        geometry: MemoryGeometry,
-    ) -> gen_core::Result<()> {
-        self.ensure_active()?;
-        self.validate_geometry(geometry)?;
-        if self.use_pid {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: PiD has no admitted FLUX VAE tile plan",
-                self.provider_id
-            )));
-        }
-        candle_gen::request_scope::validate_r2_decode_domain(
-            self.provider_id,
-            &gen_core::KL2D_16CH_TILING_LAW,
-            DECODE_TILE_EDGES,
-            DECODE_OVERLAP,
-            Some(tile_edge),
-            Some(overlap),
-        )
-    }
-
-    fn configure_attention(&mut self, chunk_size: u32) -> gen_core::Result<()> {
-        self.ensure_active()?;
-        if chunk_size == ATTENTION_CHUNK_SIZE {
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: attention chunk size is fixed at {ATTENTION_CHUNK_SIZE}, got {chunk_size}",
-                self.provider_id
-            )))
-        }
-    }
-
-    fn materialize_transformer_window(
-        &mut self,
-        first_block: u32,
-        block_count: u32,
-    ) -> gen_core::Result<()> {
-        self.ensure_active()?;
-        let Some(window) = self.transformer_window else {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: bounded transformer residency was not selected",
-                self.provider_id
-            )));
-        };
-        if window == 0 || block_count == 0 || !first_block.is_multiple_of(window) {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: invalid transformer window {block_count} at {first_block}",
-                self.provider_id
-            )));
-        }
-        if first_block >= TRANSFORMER_BLOCKS {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: transformer window starts past the {TRANSFORMER_BLOCKS}-block stack",
-                self.provider_id
-            )));
-        }
-        let expected = window.min(TRANSFORMER_BLOCKS - first_block);
-        if block_count == expected {
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: admitted window {window} requires {expected} blocks at {first_block}, got {block_count}",
-                self.provider_id
-            )))
-        }
-    }
-
-    fn finish(&mut self, _outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        self.ensure_active()?;
-        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-        )
-        .map_err(gen_core::Error::from)?;
-        self.finished = true;
-        Ok(())
-    }
-}
-
-impl Drop for FluxMemoryScope {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-            );
-            self.finished = true;
-        }
-    }
-}
-
-/// Request scope for bespoke FLUX-backed routes that retain an exact admitted context.
-/// The owned scope carries the same rung parameters and geometry as registered FLUX renders.
-pub fn reference_backbone_request_scope(
+pub(crate) fn prepare_admitted_execution(
     provider_id: &'static str,
     device: Device,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> Box<dyn MemoryRequestScope> {
-    Box::new(FluxMemoryScope::new(provider_id, device, contract, context))
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    let lifetimes = flux_component_lifetimes();
+    let validator = flux_low_res_request_validator(provider_id, context);
+    candle_gen::request_scope::prepare_candle_execution(
+        MemorySafetyDecision::Accept,
+        provider_id,
+        device,
+        contract,
+        context,
+        |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(TRANSFORMER_BLOCKS as usize)?
+                .with_request_validator(validator))
+        },
+    )
+}
+
+pub(crate) fn prepare_execution_for_loaded(
+    provider_id: &'static str,
+    device: Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    loaded_quant: Option<Quant>,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    validate_context(contract, context, loaded_quant)?;
+    prepare_admitted_execution(provider_id, device, contract, context)
+}
+
+fn registered_execution(
+    provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _loaded_tier: MemoryNumericTier,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_admitted_execution(provider_id, Device::Cpu, contract, context)
+}
+
+/// Execution handle for bespoke FLUX-backed routes that retain an exact admitted context (`SW-7014`).
+pub fn reference_backbone_execution(
+    provider_id: &'static str,
+    device: Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<gen_core::MemoryRunHandle<'static>> {
+    prepare_admitted_execution(provider_id, device, contract, context)?.ok_or_else(|| {
+        gen_core::Error::Msg(format!(
+            "{provider_id}: missing FLUX reference-backbone execution handle"
+        ))
+    })
 }
 
 /// Qualify the conservative transition bound for a Candle FLUX.1 (`flux1_schnell`, `flux1_dev`)
@@ -1200,19 +1027,19 @@ pub(crate) fn registered_valid_fixture(
     gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
-pub(crate) fn registered_begin_request(
+pub(crate) fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core::standard_begin_request(
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    gen_core::standard_prepare_execution(
         &MEMORY_PROFILE,
         provider_id,
         spec,
         contract,
         context,
-        registered_scope,
+        registered_execution,
     )
 }
 
@@ -1227,14 +1054,8 @@ pub(crate) fn assert_conditioned_plan_trace(
     #[derive(Default)]
     struct Trace(Vec<(bool, MemoryPhase, MemoryGeometry)>);
 
-    impl MemoryRequestScope for Trace {
-        fn configure_request(&mut self, _: &mut GenerationRequest) -> gen_core::Result<()> {
-            unreachable!()
-        }
-        fn enter_phase(&mut self, _: MemoryPhase) -> gen_core::Result<()> {
-            unreachable!()
-        }
-        fn enter_render_phase(
+    impl gen_core::PhaseObserver for Trace {
+        fn on_enter_phase(
             &mut self,
             phase: MemoryPhase,
             identity: &RenderPhaseIdentity,
@@ -1243,27 +1064,15 @@ pub(crate) fn assert_conditioned_plan_trace(
             self.0.push((true, phase, identity.geometry));
             Ok(())
         }
-        fn leave_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
+        fn on_leave_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
             let geometry = self.0.last().unwrap().2;
             self.0.push((false, phase, geometry));
-            Ok(())
-        }
-        fn configure_decode(&mut self, _: u32, _: u32, _: MemoryGeometry) -> gen_core::Result<()> {
-            unreachable!()
-        }
-        fn configure_attention(&mut self, _: u32) -> gen_core::Result<()> {
-            unreachable!()
-        }
-        fn materialize_transformer_window(&mut self, _: u32, _: u32) -> gen_core::Result<()> {
-            unreachable!()
-        }
-        fn finish(&mut self, _: MemoryRunOutcome) -> gen_core::Result<()> {
             Ok(())
         }
     }
 
     let mut trace = Trace::default();
-    let run = gen_core::RenderRun::new(plan, cancel, Some(&mut trace));
+    let run = gen_core::RenderRun::with_phase_observer(plan, cancel, Some(&mut trace));
     run.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
     run.images_with_denoise_phases(
         &mut |_| {},
@@ -1955,15 +1764,19 @@ mod tests {
         .pop()
         .unwrap();
         fixture.context.selection.parameters.transformer_window_size = Some(1);
-        let mut scope =
-            registered_begin_request(crate::FLUX1_DEV_ID, &spec, &contract, &fixture.context)
+        let mut handle =
+            registered_prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &fixture.context)
                 .unwrap()
                 .unwrap();
-        scope.configure_request(&mut fixture.request).unwrap();
-        scope.materialize_transformer_window(0, 1).unwrap();
-        scope.materialize_transformer_window(56, 1).unwrap();
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
-        assert!(scope.finish(MemoryRunOutcome::Complete).is_err());
+        handle.apply_to_request(&mut fixture.request).unwrap();
+        {
+            use gen_core::PhaseObserver;
+            let mut observer = handle.execution().observer();
+            observer.on_materialize_transformer_window(0, 1).unwrap();
+            observer.on_materialize_transformer_window(56, 1).unwrap();
+        }
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
+        assert!(handle.finish(MemoryRunOutcome::Complete).is_err());
     }
 
     #[test]
@@ -2111,37 +1924,46 @@ mod tests {
             .is_ok());
         }
 
-        // 4. MEM-5 two-phase scope identity lifecycle and rung persistence across phases:
-        let mut flux_scope = FluxMemoryScope::new(
+        // 4. MEM-5 two-phase execution identity lifecycle and rung persistence across phases:
+        let mut handle = prepare_admitted_execution(
             crate::FLUX1_DEV_ID,
             Device::Cpu,
             &contract,
             &fixture.context,
-        );
-        flux_scope.configure_request(&mut fixture.request).unwrap();
-        let events = gen_core::trace_planned_low_res_scope_lifecycle(
-            &plan,
-            &fixture.request.cancel,
-            &mut flux_scope,
-            Some(ATTENTION_CHUNK_SIZE),
-            Some((0, 1)),
-            Some((DECODE_TILE_EDGE, DECODE_OVERLAP)),
         )
+        .unwrap()
         .unwrap();
-        assert!(!events.is_empty());
-        assert_eq!(
-            flux_scope
-                .recorded_render_phases()
-                .iter()
-                .map(|(p, id)| (*p, id.pass, id.phase, id.geometry.width, id.geometry.height))
-                .collect::<Vec<_>>(),
-            vec![
-                (MemoryPhase::Conditioning, 0, 0, 1024, 1024),
-                (MemoryPhase::Denoise, 0, 0, 512, 512),
-                (MemoryPhase::Denoise, 0, 1, 1024, 1024),
-                (MemoryPhase::Decode, 0, 0, 1024, 1024),
-            ]
-        );
+        handle.apply_to_request(&mut fixture.request).unwrap();
+        {
+            let mut observer = handle
+                .execution()
+                .observer()
+                .with_decode_validator(decode_validator(crate::FLUX1_DEV_ID));
+            let events = gen_core::trace_planned_low_res_phase_lifecycle(
+                &plan,
+                &fixture.request.cancel,
+                &mut observer,
+                Some(ATTENTION_CHUNK_SIZE),
+                Some((0, 1)),
+                Some((DECODE_TILE_EDGE, DECODE_OVERLAP)),
+            )
+            .unwrap();
+            assert!(!events.is_empty());
+            assert_eq!(
+                observer
+                    .recorded_render_phases()
+                    .iter()
+                    .map(|(p, id)| (*p, id.pass, id.phase, id.geometry.width, id.geometry.height))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (MemoryPhase::Conditioning, 0, 0, 1024, 1024),
+                    (MemoryPhase::Denoise, 0, 0, 512, 512),
+                    (MemoryPhase::Denoise, 0, 1, 1024, 1024),
+                    (MemoryPhase::Decode, 0, 0, 1024, 1024),
+                ]
+            );
+        }
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
     }
 
     #[test]
@@ -2182,16 +2004,16 @@ mod tests {
             registered_safety_check(&spec, &contract, &exact_ctx),
             MemorySafetyDecision::Accept
         );
-        let mut exact_scope =
-            registered_begin_request(crate::FLUX1_DEV_ID, &spec, &contract, &exact_ctx)
+        let mut exact_handle =
+            registered_prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &exact_ctx)
                 .unwrap()
                 .unwrap();
         let mut exact_req = fixture.request.clone();
-        exact_scope.configure_request(&mut exact_req).unwrap();
+        exact_handle.apply_to_request(&mut exact_req).unwrap();
 
         // 2. One byte under (17,655,793,561 B): ordinary T2I (17,651,074,970 B) still admits,
         // but low_res_start is refused by BOTH registered_safety_check (when bound on context)
-        // AND FluxMemoryScope::configure_request (even when context was admitted as ordinary T2I):
+        // AND the request validator (apply_to_request / validate_admitted_request):
         let mut one_under_t2i_ctx = fixture.context.clone();
         one_under_t2i_ctx.budget = gen_core::MemoryBudget {
             total_bytes: gen_core::CANDLE_FLUX1_DEV_Q4_1024_CONDITIONAL_LOW_RES_PEAK_BYTES - 1,
@@ -2209,19 +2031,19 @@ mod tests {
             registered_safety_check(&spec, &contract, &one_under_low_res_ctx),
             MemorySafetyDecision::Reject { ref reason } if reason.contains("17655793562 B exceeds effective budget 17655793561 B by 1 B")
         ));
-        let mut one_under_scope =
-            registered_begin_request(crate::FLUX1_DEV_ID, &spec, &contract, &one_under_t2i_ctx)
+        let mut one_under_handle =
+            registered_prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &one_under_t2i_ctx)
                 .unwrap()
                 .unwrap();
         let mut ordinary_req = fixture.request.clone();
         ordinary_req.features.low_res_start = None;
-        one_under_scope
-            .configure_request(&mut ordinary_req)
-            .expect("ordinary T2I configure_request must succeed");
+        one_under_handle
+            .apply_to_request(&mut ordinary_req)
+            .expect("ordinary T2I apply_to_request must succeed");
         let mut low_res_req = fixture.request.clone();
-        let err = one_under_scope
-            .configure_request(&mut low_res_req)
-            .expect_err("configure_request must refuse 1-byte-under low_res_start transition");
+        let err = one_under_handle
+            .apply_to_request(&mut low_res_req)
+            .expect_err("apply_to_request must refuse 1-byte-under low_res_start transition");
         assert!(
             err.to_string()
                 .contains("17655793562 B exceeds effective budget 17655793561 B by 1 B"),
@@ -2246,7 +2068,7 @@ mod tests {
             registered_safety_check(&spec, &contract, &unqualified_posture_ctx),
             MemorySafetyDecision::Accept
         );
-        let mut unqualified_scope = registered_begin_request(
+        let mut unqualified_handle = registered_prepare_execution(
             crate::FLUX1_DEV_ID,
             &spec,
             &contract,
@@ -2256,12 +2078,12 @@ mod tests {
         .unwrap();
         let mut ordinary_req = fixture.request.clone();
         ordinary_req.features.low_res_start = None;
-        unqualified_scope
-            .configure_request(&mut ordinary_req)
+        unqualified_handle
+            .apply_to_request(&mut ordinary_req)
             .expect("ordinary T2I under UnqualifiedRealEvidence must succeed");
         let mut low_res_req = fixture.request.clone();
-        let err = unqualified_scope
-            .configure_request(&mut low_res_req)
+        let err = unqualified_handle
+            .apply_to_request(&mut low_res_req)
             .expect_err("low_res_start under UnqualifiedRealEvidence must refuse fail-closed");
         assert!(
             err.to_string()
@@ -2270,7 +2092,7 @@ mod tests {
         );
 
         // 4. Posture-only context (`plan: None`) on an ordinary control-conditioned route
-        // (`overlay: Some("control")`) is accepted by safety_check and configure_request when the
+        // (`overlay: Some("control")`) is accepted by safety_check and apply_to_request when the
         // request is ordinary, and refused only when a plan is attached or the request enables
         // low_res_start:
         let control_spec = spec
@@ -2305,7 +2127,7 @@ mod tests {
             MemorySafetyDecision::Accept,
             "ordinary control-conditioned context with posture-only attachment must pass safety_check"
         );
-        let mut control_scope = registered_begin_request(
+        let mut control_handle = registered_prepare_execution(
             crate::FLUX1_DEV_ID,
             &control_spec,
             &control_contract,
@@ -2314,18 +2136,18 @@ mod tests {
         .unwrap()
         .unwrap();
         let mut ordinary_control_req = control_fixture.request.clone();
-        control_scope
-            .configure_request(&mut ordinary_control_req)
+        control_handle
+            .apply_to_request(&mut ordinary_control_req)
             .expect(
-                "ordinary control request with posture-only context must pass configure_request",
+                "ordinary control request with posture-only context must pass apply_to_request",
             );
         let mut low_res_control_req = control_fixture.request.clone();
         low_res_control_req.features.low_res_start =
             Some(gen_core::LowResStartSpec::new(4, Some(0.5)));
-        let control_err = control_scope
-            .configure_request(&mut low_res_control_req)
+        let control_err = control_handle
+            .apply_to_request(&mut low_res_control_req)
             .expect_err(
-                "control request enabling low_res_start must be refused at configure_request",
+                "control request enabling low_res_start must be refused at apply_to_request",
             );
         assert!(
             control_err.to_string().contains(
@@ -2346,5 +2168,103 @@ mod tests {
             MemorySafetyDecision::Reject { ref reason }
                 if reason.contains("low_res_start cannot be combined with reference or control conditioning")
         ));
+    }
+
+    #[test]
+    fn sw_7014_candle_flux1_prepare_execution_lifetimes_domains_negative_scope_and_conformance() {
+        use gen_core::{
+            render::RenderPhaseIdentity, CfgBatching, ComponentResidencyPolicy, FfnChunk,
+            GraphEvalCadence, PhaseObserver, PrefixKvCacheMode, ResidencyPhaseKind,
+        };
+
+        let forbidden = concat!("struct ", "FluxMemoryScope");
+        assert!(!include_str!("memory_strategy.rs").contains(forbidden));
+        assert!(!include_str!("lib.rs").contains("FluxMemoryScope"));
+        assert!(!include_str!("ip_provider.rs").contains("FluxMemoryScope"));
+        assert!(!include_str!("control_provider.rs").contains("FluxMemoryScope"));
+
+        let lifetimes = flux_component_lifetimes();
+        assert!(lifetimes.drop_after_prompt_encode());
+        assert!(!lifetimes.shed_dit_before_decode());
+        assert_eq!(
+            lifetimes.policy_for("clip_l"),
+            Some(ComponentResidencyPolicy::DropAfterPhase(
+                ResidencyPhaseKind::PromptEncode
+            ))
+        );
+        assert_eq!(
+            lifetimes.policy_for("t5_xxl"),
+            Some(ComponentResidencyPolicy::DropAfterPhase(
+                ResidencyPhaseKind::PromptEncode
+            ))
+        );
+        assert_eq!(
+            lifetimes.policy_for("flux1_mmdit"),
+            Some(ComponentResidencyPolicy::ReloadPerRequest)
+        );
+        assert_eq!(
+            lifetimes.policy_for("flux1_ae"),
+            Some(ComponentResidencyPolicy::ReloadPerRequest)
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = spec(&tmp);
+        let contract = provider_contract(crate::FLUX1_DEV_ID, &spec).unwrap();
+        let mut fixture = registered_valid_fixture(
+            &spec,
+            &contract,
+            MemoryStrategy::BoundedTransformerResidency,
+        )
+        .unwrap()
+        .remove(0);
+
+        let cadence = GraphEvalCadence::new(3).unwrap();
+        let ffn_chunk = FfnChunk::new(8).unwrap();
+        fixture.request.memory = Some(GenerationMemory {
+            graph_eval_cadence: Some(cadence),
+            ffn_chunk: Some(ffn_chunk),
+            cfg_batching: Some(CfgBatching::Sequential),
+            prefix_kv_cache: Some(PrefixKvCacheMode::Cached),
+            ..Default::default()
+        });
+
+        let mut handle =
+            registered_prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &fixture.context)
+                .unwrap()
+                .unwrap();
+        handle.apply_to_request(&mut fixture.request).unwrap();
+        handle
+            .validate_admitted_request(&fixture.request)
+            .expect("merged request preserves independent execution_domains");
+        let merged = fixture.request.memory.unwrap();
+        assert!(merged.stage_residency);
+        assert!(merged.stream_transformer_blocks);
+        assert_eq!(merged.graph_eval_cadence, Some(cadence));
+        assert_eq!(merged.ffn_chunk, Some(ffn_chunk));
+        assert_eq!(merged.cfg_batching, Some(CfgBatching::Sequential));
+        assert_eq!(merged.prefix_kv_cache, Some(PrefixKvCacheMode::Cached));
+
+        {
+            let mut observer = handle.execution().observer();
+            let id = RenderPhaseIdentity {
+                pass: 0,
+                phase: 0,
+                geometry: fixture.context.geometry,
+            };
+            observer.on_enter_phase(MemoryPhase::Denoise, &id).unwrap();
+            observer.on_leave_phase(MemoryPhase::Denoise).unwrap();
+            assert_eq!(
+                observer.recorded_render_phases(),
+                &[(MemoryPhase::Denoise, id)]
+            );
+        }
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
+
+        let registry = crate::register_memory_contract_surfaces(crate::register_providers(
+            gen_core::ProviderRegistryBuilder::new(),
+        ))
+        .build()
+        .unwrap();
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 }

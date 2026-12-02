@@ -1,10 +1,12 @@
 //! Weights-free conformance checks for the shared memory-strategy provider contract.
 
+use gen_core::render::RenderPhaseIdentity;
 use gen_core::{
-    LoadSpec, MemoryBehaviorRegistration, MemoryBudget, MemoryCleanupSemantics, MemoryPhase,
-    MemoryProviderContract, MemoryRegistration, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategyParameters, MemoryStrategySupport,
-    Precision, ProviderRegistry,
+    CfgBatching, FfnChunk, GenerationMemory, GraphEvalCadence, LoadSpec, MemoryBudget,
+    MemoryCleanupSemantics, MemoryExecutionRegistration, MemoryPhase, MemoryProviderContract,
+    MemoryRegistration, MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
+    MemoryStrategyParameters, MemoryStrategySupport, PhaseObserver, Precision, PrefixKvCacheMode,
+    ProviderRegistry,
 };
 
 mod contract;
@@ -14,7 +16,7 @@ mod registry;
 pub use registry::*;
 
 mod registration;
-use registration::*;
+pub use registration::{check_memory_execution_fixture, check_memory_execution_registration};
 
 #[cfg(test)]
 mod tests;

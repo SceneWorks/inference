@@ -235,18 +235,19 @@ mod explicit_registry_tests {
             .with_offload_policy(mlx_gen::OffloadPolicy::Sequential)
             .with_load_shape(mlx_gen::LoadShape::DeferredMaterialization);
         gen_core_testkit::memory_strategy::memory_strategy_registry_conformance(&registry, &spec);
+        gen_core_testkit::memory_strategy::memory_execution_registry_conformance(&registry, &spec);
     }
 
     #[test]
     fn sw6946_mlx_sd3_m3_non_square_plain_img2img_low_res_start_fixture_and_pricing() {
         use mlx_gen::gen_core::{
             latent::SpatialCompression,
-            memory_strategy::trace_planned_low_res_scope_lifecycle,
+            memory_strategy::trace_planned_low_res_phase_lifecycle,
             sampling::{init_time_step, sd3_sigmas, FlowModelSampling, TimestepConvention},
             transition_clean_estimate_f32, BoundaryState, CancelFlag, Conditioning, EstimateSource,
             GenerationRequest, Image, LatentNormalization, LatentPatchLayout, LoadShape, LoadSpec,
-            LowResStartSpec, MemoryBehaviorRoute, MemoryMode, MemoryStrategy, OffloadPolicy,
-            WeightsSource, SD3_LATENT_SPACE,
+            LowResStartSpec, MemoryBehaviorRoute, MemoryMode, MemoryRunOutcome, MemoryStrategy,
+            OffloadPolicy, WeightsSource, SD3_LATENT_SPACE,
         };
 
         let registry = super::provider_registry().unwrap();
@@ -379,7 +380,7 @@ mod explicit_registry_tests {
                 assert_eq!(priced.init_sigma, full_sigmas[4]);
                 assert_eq!(priced.transition_sigma, full_sigmas[7]);
 
-                // Verify MemoryRequestScope lifecycle for the M3 img2img request across all rungs.
+                // Verify PreparedMemoryExecution + PhaseObserver lifecycle for the M3 img2img request across all rungs.
                 let tier = mlx_gen::request_scope::loaded_tier(&spec);
                 let ref_count = m3_req.memory_reference_count();
                 let mut ctx = mlx_gen::gen_core::standard_memory_behavior_context(
@@ -401,23 +402,28 @@ mod explicit_registry_tests {
                 .unwrap();
                 ctx.geometry.width = 1024;
                 ctx.geometry.height = 768;
-                let mut scope =
-                    crate::memory_strategy::registered_begin_request(&spec, &contract, &ctx)
+                let mut handle =
+                    crate::memory_strategy::registered_prepare_execution(&spec, &contract, &ctx)
                         .unwrap()
-                        .expect("SD3.5 optimized request scope");
-                let events = trace_planned_low_res_scope_lifecycle(
-                    &plan,
-                    &CancelFlag::new(),
-                    scope.as_mut(),
-                    Some(crate::memory_strategy::ATTENTION_CHUNK_SIZE),
-                    Some((0, crate::memory_strategy::TRANSFORMER_WINDOW_SIZE)),
-                    Some((
-                        crate::memory_strategy::DECODE_TILE_EDGE,
-                        crate::memory_strategy::DECODE_OVERLAP,
-                    )),
-                )
-                .expect("SD3.5 img2img low_res_start scope lifecycle");
+                        .expect("SD3.5 optimized execution handle");
+                handle.apply_to_request(&mut m3_req.clone()).unwrap();
+                let events = {
+                    let mut observer = handle.execution().observer();
+                    trace_planned_low_res_phase_lifecycle(
+                        &plan,
+                        &CancelFlag::new(),
+                        &mut observer,
+                        Some(crate::memory_strategy::ATTENTION_CHUNK_SIZE),
+                        Some((0, crate::memory_strategy::TRANSFORMER_WINDOW_SIZE)),
+                        ctx.selection
+                            .parameters
+                            .decode_tile_edge
+                            .zip(ctx.selection.parameters.decode_overlap),
+                    )
+                }
+                .expect("SD3.5 img2img low_res_start phase lifecycle");
                 assert!(!events.is_empty());
+                handle.finish(MemoryRunOutcome::Complete).unwrap();
             }
         }
     }

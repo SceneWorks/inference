@@ -615,9 +615,9 @@ impl ExportedRouteV2 {
                 .memory_contract
                 .as_ref()
                 .is_some_and(|spec| !spec.resident_only);
-        let has_memory_behavior = record.bindings.memory.behavior.is_some()
+        let has_memory_behavior = record.bindings.memory.execution.is_some()
             || registry.is_some_and(|reg| {
-                reg.memory_behavior_registrations()
+                reg.memory_execution_registrations()
                     .any(|m| m.provider_id == record.route_id)
             });
         let has_render_plan = record.bindings.render_plan.is_some()
@@ -878,7 +878,7 @@ impl ExportedRouteV2 {
                 })
             });
         let has_memory_behavior = registry.is_some_and(|reg| {
-            reg.memory_behavior_registrations()
+            reg.memory_execution_registrations()
                 .any(|m| m.provider_id == descriptor.id)
         });
         let has_render_plan =

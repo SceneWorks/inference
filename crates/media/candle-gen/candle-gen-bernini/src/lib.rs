@@ -229,7 +229,7 @@ mod explicit_registry_tests {
     /// LTX already do. Gated behind `cfg(cuda)` they left non-CUDA catalog conformance walking the
     /// Bernini surface with no lifecycle fixtures at all.
     #[test]
-    fn catalog_only_surface_registers_both_lifecycle_behaviors() {
+    fn catalog_only_surface_registers_both_lifecycle_executions() {
         let mut renderer = super::pipeline::route_renderer();
         renderer.bindings.memory = Default::default();
         let mut full = super::bernini::route_full();
@@ -242,12 +242,12 @@ mod explicit_registry_tests {
         .build()
         .unwrap();
         for registry in [catalog_only, super::provider_registry().unwrap()] {
-            let mut behaviors: Vec<&str> = registry
-                .memory_behavior_registrations()
+            let mut executions: Vec<&str> = registry
+                .memory_execution_registrations()
                 .map(|registration| registration.provider_id)
                 .collect();
-            behaviors.sort_unstable();
-            assert_eq!(behaviors, ["bernini", "bernini_renderer"]);
+            executions.sort_unstable();
+            assert_eq!(executions, ["bernini", "bernini_renderer"]);
         }
     }
 

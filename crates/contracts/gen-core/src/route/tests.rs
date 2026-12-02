@@ -99,11 +99,11 @@ fn stub_valid_fixtures(
     Ok(Vec::new())
 }
 
-fn stub_begin_request(
+fn stub_prepare_execution(
     _spec: &LoadSpec,
     _contract: &MemoryProviderContract,
     _ctx: &MemoryRunContext,
-) -> Result<Option<Box<dyn crate::MemoryRequestScope>>> {
+) -> Result<Option<crate::MemoryRunHandle<'static>>> {
     Ok(None)
 }
 
@@ -208,7 +208,7 @@ fn sample_flux_route() -> RouteRecord {
             .with_footprint(stub_footprint)
             .with_render_plan(stub_compile_plan)
             .with_memory(stub_memory_contract, stub_safety_check)
-            .with_memory_behavior(stub_valid_fixtures, stub_begin_request)
+            .with_memory_execution(stub_valid_fixtures, stub_prepare_execution)
             .with_activation_memory(ActivationMemoryAnchor {
                 bytes_1024: 15_096_810_046,
             })
@@ -321,7 +321,7 @@ fn register_route_one_call_registers_all_tables_and_computes_capabilities() {
         .render_plan_registration("pilot_flux_dev")
         .is_some());
     assert_eq!(registry.memory_strategy_registrations().len(), 1);
-    assert_eq!(registry.memory_behavior_registrations().len(), 1);
+    assert_eq!(registry.memory_execution_registrations().len(), 1);
     assert_eq!(
         registry
             .activation_memory_bytes_1024("pilot_flux_dev")

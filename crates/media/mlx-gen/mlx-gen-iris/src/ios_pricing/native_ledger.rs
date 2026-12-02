@@ -1612,7 +1612,7 @@ fn generation_upper(
         )
     };
     bb.facts.adapter_facts = adapter_inventory.projections.clone();
-    // Residency::from_policy(Resident) loads both initially; run_request_scoped(staged) evicts
+    // Residency::from_policy(Resident) loads both initially; a staged StageDriver run evicts
     // that pair and loads both again. Sequential starts cold and loads once inside the request.
     // Counting both pairs never credits their drops (gen-core/residency.rs:192-210,423-485).
     let loads = 1 + u64::from(staged && req.spec.offload_policy == OffloadPolicy::Resident);

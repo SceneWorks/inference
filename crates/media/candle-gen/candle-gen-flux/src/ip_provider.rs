@@ -23,8 +23,8 @@ use candle_gen::gen_core::runtime::CancelFlag;
 use candle_gen::gen_core::sampling::TimestepConvention;
 use candle_gen::gen_core::{
     AdapterSpec, Conditioning, ConditioningKind, GenerationMemory, GenerationRequest, Image,
-    LoadSpec, MemoryGeometry, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemoryRunOutcome, ModelDescriptor, PreviewSink, Progress, RenderLoadBinding, RenderPlan,
+    LoadSpec, MemoryGeometry, MemoryProviderContract, MemoryRunContext, MemoryRunOutcome,
+    ModelDescriptor, PhaseObserver, PreviewSink, Progress, RenderLoadBinding, RenderPlan,
     RenderRun, WeightsSource,
 };
 use candle_gen::preview::PreviewHook;
@@ -327,27 +327,32 @@ impl candle_gen::gen_core::Generator for FluxIpAdapterGenerator {
                 self.descriptor.id
             ))
         })?;
-        self.generate_planned_with_execution_report(req, &plan, None, on_progress)
+        self.generate_planned_with_execution(req, &plan, None, None, on_progress)
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &candle_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&candle_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn candle_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
-        self.generate_planned_with_execution_report(req, plan, scope, on_progress)
+        self.generate_planned_with_execution(req, plan, execution, observer, on_progress)
             .map(|completed| completed.generation)
     }
 
-    fn generate_planned_with_execution_report(
+    fn generate_planned_with_execution(
         &self,
         req: &GenerationRequest,
         plan: &candle_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&candle_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn candle_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         self.validate(req)?;
         plan.check_request(&self.descriptor, req)?;
         plan.check_load(&candle_gen::gen_core::RenderLoadBinding::from_spec(
@@ -379,9 +384,24 @@ impl candle_gen::gen_core::Generator for FluxIpAdapterGenerator {
             pag: req.features.pag.clone(),
             cancel: req.cancel.clone(),
         };
-        let _run = candle_gen::gen_core::RenderRun::new(plan, &req.cancel, scope);
-        self.model
-            .generate_with_execution_report(&ip_req, reference, plan, on_progress)
+        let mut default_observer = if observer.is_none() {
+            execution.map(candle_gen::gen_core::PreparedMemoryExecution::observer)
+        } else {
+            None
+        };
+        let active_observer: Option<&mut dyn candle_gen::gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn candle_gen::gen_core::PhaseObserver),
+        };
+        self.model.render_with_execution_report_with_observer(
+            &ip_req,
+            reference,
+            plan,
+            active_observer,
+            on_progress,
+        )
     }
 
     fn validate(&self, request: &GenerationRequest) -> candle_gen::gen_core::Result<()> {
@@ -735,13 +755,30 @@ impl IpAdapterFlux {
         plan: &RenderPlan,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        self.render_with_execution_report_with_observer(req, reference, plan, None, on_progress)
+    }
+
+    pub(crate) fn render_with_execution_report_with_observer(
+        &self,
+        req: &IpAdapterFluxRequest,
+        reference: &Image,
+        plan: &RenderPlan,
+        observer: Option<&mut dyn PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        if self.admitted_context.is_some() {
+            return Err(candle_gen::gen_core::Error::Msg(
+                "FLUX.1 IP admitted model requires a memory context".into(),
+            ));
+        }
         let pag = resolve_ip_pag_report(self.variant, req, plan)?;
         self.complete_ip_image(
             &req.cancel,
             "flux/ip_provider/generate",
             on_progress,
             |progress| {
-                let image = self.generate_planned(req, reference, plan, progress)?;
+                let image =
+                    self.generate_planned_scoped(req, reference, plan, observer, progress)?;
                 Ok((image, pag))
             },
         )
@@ -850,14 +887,20 @@ impl IpAdapterFlux {
         contract
             .validate_selection(&context.selection)
             .map_err(|error| CandleError::Msg(error.to_string()))?;
-        let mut scope = crate::memory_strategy::FluxMemoryScope::new(
+        let mut handle = crate::memory_strategy::prepare_admitted_execution(
             self.variant.model_id(),
             self.device.clone(),
             contract,
             context,
-        );
-        let result =
-            self.generate_planned_scoped(req, reference, plan, Some(&mut scope), on_progress);
+        )
+        .map_err(|error| CandleError::Msg(error.to_string()))?
+        .ok_or_else(|| CandleError::Msg("FLUX.1 IP admitted execution handle missing".into()))?;
+        let result = {
+            let mut observer = handle.execution.observer().with_decode_validator(
+                crate::memory_strategy::decode_validator(self.variant.model_id()),
+            );
+            self.generate_planned_scoped(req, reference, plan, Some(&mut observer), on_progress)
+        };
         let outcome = match &result {
             Ok(_) => MemoryRunOutcome::Complete,
             Err(CandleError::Canceled) => MemoryRunOutcome::Canceled,
@@ -865,7 +908,7 @@ impl IpAdapterFlux {
                 message: error.to_string(),
             },
         };
-        let cleanup = scope
+        let cleanup = handle
             .finish(outcome)
             .map_err(|error| CandleError::Msg(error.to_string()));
         match (result, cleanup) {
@@ -880,13 +923,13 @@ impl IpAdapterFlux {
         req: &IpAdapterFluxRequest,
         reference: &Image,
         plan: &RenderPlan,
-        scope: Option<&mut dyn MemoryRequestScope>,
+        observer: Option<&mut dyn PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Image> {
         let typed = typed_ip_request(req, reference, self.variant)?;
         plan.check_request(&ip_descriptor(self.variant), &typed)?;
         plan.check_load(&RenderLoadBinding::from_spec(&self.loaded_spec))?;
-        let run = RenderRun::new(plan, &req.cancel, scope);
+        let run = RenderRun::with_phase_observer(plan, &req.cancel, observer);
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }

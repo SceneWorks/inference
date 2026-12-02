@@ -1529,14 +1529,18 @@ impl Generator for Wan14bGenerator {
         )
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         match &self.i2v_memory {
-            Some(prepared) => {
-                crate::i2v_memory_strategy::begin_request(prepared, self.device.clone(), context)
-            }
+            Some(prepared) => crate::i2v_memory_strategy::prepare_execution(
+                prepared,
+                self.device.clone(),
+                context,
+            ),
             None => Ok(None),
         }
     }

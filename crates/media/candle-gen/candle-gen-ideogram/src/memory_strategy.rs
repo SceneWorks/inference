@@ -13,8 +13,8 @@ use candle_gen::gen_core::{
     self, AdapterKind, GenerationMemory, GenerationRequest, LoadSpec, MemoryAssetFacts,
     MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryGeometry,
     MemoryMode, MemoryNumericTier, MemoryPrerequisiteScope, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, Precision, Quant,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, Precision, PreparedMemoryExecution, Quant,
     ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
     RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
     RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
@@ -1823,10 +1823,11 @@ impl AdmissionRegistry {
         candle_gen::lock_recover(&self.inner).approved_context = None;
     }
 
-    fn begin(
+    fn begin_inner(
         &self,
         contract: &MemoryProviderContract,
         context: &MemoryRunContext,
+        require_pre_approved: bool,
     ) -> gen_core::Result<u64> {
         let mut state = candle_gen::lock_recover(&self.inner);
         if contract.provider_id != self.provider_id || state.active.is_some() {
@@ -1835,17 +1836,20 @@ impl AdmissionRegistry {
                 self.provider_id
             )));
         }
-        let approved = state.approved_context.take().ok_or_else(|| {
-            gen_core::Error::Unsupported(format!(
-                "{}: request skipped the safety handshake",
-                self.provider_id
-            ))
-        })?;
-        if approved != *context {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: context changed after safety approval",
-                self.provider_id
-            )));
+        match state.approved_context.take() {
+            Some(approved) if approved != *context => {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: context changed after safety approval",
+                    self.provider_id
+                )));
+            }
+            None if require_pre_approved => {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: request skipped the safety handshake",
+                    self.provider_id
+                )));
+            }
+            _ => {}
         }
         state.next_token = state.next_token.wrapping_add(1).max(1);
         let token = state.next_token;
@@ -1859,20 +1863,37 @@ impl AdmissionRegistry {
         Ok(token)
     }
 
-    fn configure(&self, token: u64, request: &GenerationRequest) -> gen_core::Result<()> {
+    fn begin_execution(
+        &self,
+        contract: &MemoryProviderContract,
+        context: &MemoryRunContext,
+    ) -> gen_core::Result<u64> {
+        self.begin_inner(contract, context, false)
+    }
+
+    fn configure_execution(
+        &self,
+        token: u64,
+        execution: &PreparedMemoryExecution,
+        request: &GenerationRequest,
+    ) -> gen_core::Result<()> {
         let mut state = candle_gen::lock_recover(&self.inner);
         let active = state.active.as_mut().ok_or_else(|| {
             gen_core::Error::Unsupported(format!(
-                "{}: memory scope is no longer active",
+                "{}: memory execution guard is no longer active",
                 self.provider_id
             ))
         })?;
-        let binding = RequestBinding::from_request(request)?;
+        let effective_memory = execution.effective_memory_for(request);
+        let mut binding = RequestBinding::from_request(request)?;
+        binding.memory = effective_memory;
         if active.token != token
-            || active.binding.is_some()
             || active.consumed
             || binding.geometry != active.context.geometry
-            || binding.memory != active.expected_memory
+            || !GenerationMemory::ladder_eq(
+                effective_memory.as_ref(),
+                active.expected_memory.as_ref(),
+            )
             || binding.use_pid != active.context.use_pid
             || binding.has_phases != active.context.has_phases
             || !carrier_matches_context(binding.carrier, &active.context)
@@ -1888,9 +1909,7 @@ impl AdmissionRegistry {
 
     pub(crate) fn consume_for_generate(&self, request: &GenerationRequest) -> gen_core::Result<()> {
         let mut state = candle_gen::lock_recover(&self.inner);
-        let constrained = request
-            .memory
-            .is_some_and(|memory| memory != GenerationMemory::default());
+        let constrained = !GenerationMemory::ladder_eq(request.memory.as_ref(), None);
         let Some(active) = state.active.as_mut() else {
             return if constrained {
                 Err(gen_core::Error::Unsupported(format!(
@@ -1913,23 +1932,6 @@ impl AdmissionRegistry {
         Ok(())
     }
 
-    fn finish(&self, token: u64) -> gen_core::Result<()> {
-        let mut state = candle_gen::lock_recover(&self.inner);
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.token == token)
-        {
-            state.active = None;
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: stale token cannot finish",
-                self.provider_id
-            )))
-        }
-    }
-
     fn abandon(&self, token: u64) {
         let mut state = candle_gen::lock_recover(&self.inner);
         if state
@@ -1942,126 +1944,57 @@ impl AdmissionRegistry {
     }
 }
 
-pub(crate) struct IdeogramMemoryScope {
-    core: candle_gen::request_scope::CandleRequestScopeCore,
-    admission: AdmissionRegistry,
-    token: u64,
-    finished: bool,
-}
-
-impl IdeogramMemoryScope {
-    pub(crate) fn new_bound(
-        provider_id: &'static str,
-        device: Device,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-        admission: AdmissionRegistry,
-    ) -> gen_core::Result<Self> {
-        let token = admission.begin(contract, context)?;
-        Ok(Self {
-            core: request_scope(provider_id, device, contract, context)?,
-            admission,
-            token,
-            finished: false,
-        })
-    }
-}
-
-impl MemoryRequestScope for IdeogramMemoryScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        self.core.configure_request(request)?;
-        self.admission.configure(self.token, request)
-    }
-
-    candle_gen::gen_core::delegate_memory_request_scope!(core);
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        self.core.finish(outcome)?;
-        self.admission.finish(self.token)?;
-        self.finished = true;
-        Ok(())
-    }
-}
-
-impl Drop for IdeogramMemoryScope {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.admission.abandon(self.token);
-        }
-    }
-}
-
-fn request_scope(
+pub(crate) fn prepare_bound_execution(
     provider_id: &'static str,
     device: Device,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<candle_gen::request_scope::CandleRequestScopeCore> {
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+    admission: AdmissionRegistry,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = gen_core::ComponentLifetimes::from_residency_surface(
+        &crate::route_quality().structure.residency,
+    );
+    let blocks = Ideogram4DitConfig::v4().num_layers;
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
         provider_id,
-        device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        Ideogram4DitConfig::v4().num_layers,
-        move |use_pid, edge, overlap| {
-            if use_pid {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{provider_id}: native bounded decode requires {DECODE_TILE_EDGE}/{DECODE_OVERLAP} and is unavailable for PiD"
-                )));
-            }
-            candle_gen::request_scope::validate_r2_decode_domain(
-                provider_id,
-                &gen_core::KL2D_FLUX2_TILING_LAW,
-                &[DECODE_TILE_EDGE],
-                DECODE_OVERLAP,
-                Some(edge),
-                Some(overlap),
+        device.clone(),
+        contract,
+        context,
+    )?
+    .with_component_lifetimes(Some(lifetimes))
+    .with_transformer_blocks(blocks)?;
+    let token = admission.begin_execution(contract, context)?;
+    let admission_for_apply = admission.clone();
+    let admission_for_cleanup = admission;
+    let sync_device = device;
+    Ok(Some(
+        plan.with_on_apply(move |execution, request| {
+            admission_for_apply.configure_execution(token, execution, request)
+        })
+        .into_handle_with_action(move |_| {
+            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
             )
-        },
-    )?;
-    if contract.engages(context.selection.strategy, MemoryStrategy::BoundedAttention) {
-        config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-    }
-    if contract.engages(
-        context.selection.strategy,
-        MemoryStrategy::BoundedTransformerResidency,
-    ) {
-        config.transformer_window = Some(TRANSFORMER_WINDOW_SIZE);
-    }
-    Ok(candle_gen::request_scope::CandleRequestScopeCore::new(
-        config,
+            .map_err(candle_gen::gen_core::Error::from);
+            admission_for_cleanup.abandon(token);
+            sync
+        }),
     ))
 }
 
-pub(crate) fn registered_begin_request(
+pub(crate) fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        provider_id,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
-    provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    Ok(Some(Box::new(request_scope(
-        provider_id,
-        Device::Cpu,
-        contract,
-        context,
-    )?)))
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let safety = registered_safety_check(spec, contract, context);
+    if let MemorySafetyDecision::Reject { reason } = safety {
+        return Err(gen_core::Error::Unsupported(reason));
+    }
+    let admission = AdmissionRegistry::new(provider_id);
+    admission.approve(context)?;
+    prepare_bound_execution(provider_id, Device::Cpu, contract, context, admission)
 }
 
 pub(crate) fn registered_valid_fixture(
@@ -2962,8 +2895,9 @@ mod tests {
         let context = context(&contract, MemoryMode::Edit, 2, None, false);
         let admission = AdmissionRegistry::new(MODEL_ID);
         admission.approve(&context).unwrap();
-        let mut scope =
-            IdeogramMemoryScope::new_bound(MODEL_ID, Device::Cpu, &contract, &context, admission)
+        let mut handle =
+            prepare_bound_execution(MODEL_ID, Device::Cpu, &contract, &context, admission)
+                .unwrap()
                 .unwrap();
         let image = gen_core::Image {
             width: 1,
@@ -2988,7 +2922,7 @@ mod tests {
             ..Default::default()
         };
         crossed.memory = contract.generation_memory(&context.selection);
-        assert!(scope.configure_request(&mut crossed).is_err());
+        assert!(handle.apply_to_request(&mut crossed).is_err());
     }
 
     #[test]
@@ -3017,27 +2951,29 @@ mod tests {
 
         admission.approve(&context).unwrap();
         {
-            let mut scope = IdeogramMemoryScope::new_bound(
+            let mut handle = prepare_bound_execution(
                 provider,
                 Device::Cpu,
                 &contract,
                 &context,
                 admission.clone(),
             )
+            .unwrap()
             .unwrap();
-            scope.configure_request(&mut request).unwrap();
+            handle.apply_to_request(&mut request).unwrap();
             admission.consume_for_generate(&request).unwrap();
-            scope.finish(MemoryRunOutcome::Complete).unwrap();
+            handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
         }
         admission.approve(&context).unwrap();
         drop(
-            IdeogramMemoryScope::new_bound(
+            prepare_bound_execution(
                 provider,
                 Device::Cpu,
                 &contract,
                 &context,
                 admission.clone(),
             )
+            .unwrap()
             .unwrap(),
         );
         admission.approve(&context).unwrap();

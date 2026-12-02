@@ -440,7 +440,7 @@ mod explicit_registry_tests {
             Some(Quant::Q4)
         );
         assert!(registry
-            .memory_behavior_registrations()
+            .memory_execution_registrations()
             .any(|registration| registration.provider_id == super::MODEL_25_ID));
 
         let without_contract = ProviderRegistryBuilder::new()

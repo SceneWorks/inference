@@ -1,10 +1,11 @@
 //! Provider-owned MLX lifecycle for the structurally admitted Wan2.2 I2V routes.
 
 use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 
 use mlx_gen::gen_core::{
-    self, GenerationRequest, LoadSpec, MemoryFormulaVariable, MemoryRequestScope, MemoryRunContext,
-    MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy, Precision, ResidentRequestMemory,
+    self, ComponentLifetimes, GenerationRequest, LoadSpec, MemoryFormulaVariable, MemoryRunContext,
+    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, Precision, ResidentRequestMemory,
 };
 
 pub use gen_core_memory_wan::{PreparedWanI2vMemory, WanI2vBackend};
@@ -39,28 +40,43 @@ thread_local! {
 
 #[derive(Default)]
 struct ActiveEvidenceGuard {
-    armed: bool,
+    armed_evidence: Option<String>,
 }
 
 impl ActiveEvidenceGuard {
     fn arm(&mut self, evidence: String) -> gen_core::Result<()> {
+        if let Some(armed) = &self.armed_evidence {
+            if armed == &evidence {
+                return ACTIVE_EVIDENCE.with(|active| {
+                    if active.borrow().as_deref() == Some(armed.as_str()) {
+                        Ok(())
+                    } else {
+                        Err(gen_core::Error::Unsupported(
+                            "another Wan video request is active on this thread".to_owned(),
+                        ))
+                    }
+                });
+            }
+            return Err(gen_core::Error::Unsupported(
+                "another Wan video request is active on this thread".to_owned(),
+            ));
+        }
         ACTIVE_EVIDENCE.with(|active| {
             if active.borrow().is_some() {
                 return Err(gen_core::Error::Unsupported(
                     "another Wan video request is active on this thread".to_owned(),
                 ));
             }
-            *active.borrow_mut() = Some(evidence);
+            *active.borrow_mut() = Some(evidence.clone());
             Ok(())
         })?;
-        self.armed = true;
+        self.armed_evidence = Some(evidence);
         Ok(())
     }
 
     fn clear(&mut self) {
-        if self.armed {
+        if self.armed_evidence.take().is_some() {
             ACTIVE_EVIDENCE.with(|active| *active.borrow_mut() = None);
-            self.armed = false;
         }
     }
 }
@@ -162,32 +178,22 @@ pub fn safety_check(
     MemorySafetyDecision::from_validation(gen_core_memory_wan::validate_context(prepared, context))
 }
 
-struct WanI2vRequestScope {
-    core: mlx_gen::request_scope::MlxRequestScopeCore,
-    prepared: PreparedWanI2vMemory,
-    selection: gen_core::MemorySelection,
-    evidence_revision: String,
-    active: ActiveEvidenceGuard,
-}
-
-impl MemoryRequestScope for WanI2vRequestScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        let actual = gen_core_memory_wan::validate_request_evidence(
-            &self.prepared,
-            request,
-            &self.selection,
-            &self.evidence_revision,
-        )?;
-        self.core.configure_request(request)?;
-        self.active.arm(actual)?;
-        Ok(())
-    }
-    mlx_gen::gen_core::delegate_memory_request_scope!(core);
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        let result = self.core.finish(outcome);
-        self.active.clear();
-        result
-    }
+pub(crate) fn wan_component_lifetimes(provider_id: &str) -> gen_core::Result<ComponentLifetimes> {
+    let surface = match provider_id {
+        crate::model::MODEL_ID => crate::model::route_ti2v().structure.residency,
+        crate::model::MODEL_ID_T2V_14B => crate::model::route_t2v_14b().structure.residency,
+        crate::model::MODEL_ID_I2V_14B => crate::model::route_i2v_14b().structure.residency,
+        crate::model_vace::MODEL_ID_VACE => crate::model_vace::route_vace().structure.residency,
+        crate::model_vace::MODEL_ID_VACE_FUN => {
+            crate::model_vace::route_vace_fun().structure.residency
+        }
+        other => {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{other}: unknown Wan route for R1 component lifetimes"
+            )));
+        }
+    };
+    Ok(ComponentLifetimes::from_residency_surface(&surface))
 }
 
 /// The trunk and autoencoder geometry each Wan I2V route actually runs (epic SC-22657, E2).
@@ -292,46 +298,70 @@ pub fn request_contract_for_mode(
     Ok(contract)
 }
 
-/// The request scope owns a CLONE of the receipt, so the returned box borrows nothing from
-/// `prepared` and the registry seam can build one from a receipt it prepared itself (sc-22736).
-pub fn begin_request(
+fn prepare_execution_with_cleanup(
     prepared: &PreparedWanI2vMemory,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     gen_core_memory_wan::validate_context(prepared, context)?;
     let request_contract = request_contract_for_mode(prepared, context.mode.as_key())?;
-    let memory = request_contract.generation_memory(&context.selection);
-    let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
+    let blocks = if prepared.route == gen_core_memory_wan::WanI2vRoute::Ti2v5b {
+        30
+    } else {
+        40
+    };
+    let lifetimes = wan_component_lifetimes(prepared.route.provider_id())?;
+    let mut plan = mlx_gen::request_scope::MlxExecutionPlan::from_contract(
         prepared.route.provider_id(),
-        context.geometry,
-        memory,
-        false,
-        if prepared.route == gen_core_memory_wan::WanI2vRoute::Ti2v5b {
-            30
-        } else {
-            40
+        &request_contract,
+        context,
+    )?
+    .with_component_lifetimes(Some(lifetimes))
+    .with_default_frames(context.geometry.frames)
+    .with_transformer_blocks(blocks)?;
+    plan.execution.load_shape = prepared.contract.load_shape;
+    plan.authorize_selected_geometry_decode(&request_contract, context)?;
+
+    let guard_apply = Arc::new(Mutex::new(ActiveEvidenceGuard::default()));
+    let guard_finish = Arc::clone(&guard_apply);
+    let prepared_apply = prepared.clone();
+    let selection = context.selection;
+    let evidence_revision = context.evidence_revision.clone();
+    Ok(Some(plan.into_handle_with_hooks(
+        move |_exec, request| {
+            let actual = gen_core_memory_wan::validate_request_evidence(
+                &prepared_apply,
+                request,
+                &selection,
+                &evidence_revision,
+            )?;
+            let mut active = guard_apply
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.arm(actual)
         },
-        |_pid, edge, overlap| {
-            if gen_core_memory_wan::DECODE_TILE_EDGES.contains(&edge)
-                && gen_core_memory_wan::DECODE_OVERLAPS.contains(&overlap)
-            {
-                Ok(())
-            } else {
-                Err(gen_core::Error::Unsupported(
-                    "Wan decode parameters crossed the sealed domain".to_owned(),
-                ))
-            }
+        move |_outcome| {
+            let device = mlx_gen::request_scope::run_mlx_cleanup(cleanup);
+            let mut active = guard_finish
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.clear();
+            device
         },
-    )?;
-    config.default_frames = context.geometry.frames;
-    config.load_shape = prepared.contract.load_shape;
-    Ok(Some(Box::new(WanI2vRequestScope {
-        core: mlx_gen::request_scope::MlxRequestScopeCore::new(config),
-        prepared: prepared.clone(),
-        selection: context.selection,
-        evidence_revision: context.evidence_revision.clone(),
-        active: ActiveEvidenceGuard::default(),
-    })))
+    )))
+}
+
+/// The execution handle owns a CLONE of the receipt and binds TLS request-evidence identity via
+/// [`MlxExecutionGuard`] (`SW-7014`).
+pub fn prepare_execution(
+    prepared: &PreparedWanI2vMemory,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        prepared,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -620,15 +650,19 @@ fn a14b_valid_fixtures(
     Ok(vec![fixture])
 }
 
-fn a14b_begin_request(
+fn a14b_prepare_execution(
     spec: &LoadSpec,
     contract: &gen_core::MemoryProviderContract,
     context: &MemoryRunContext,
     provider_id: &'static str,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     if !weights_free(contract) {
         let prepared = prepare(spec, provider_id)?;
-        return begin_request(&prepared, context);
+        return prepare_execution_with_cleanup(
+            &prepared,
+            context,
+            mlx_gen::request_scope::MlxScopeCleanup::None,
+        );
     }
     gen_core_memory_wan::validate_weights_free_context(
         provider_id,
@@ -638,30 +672,16 @@ fn a14b_begin_request(
         context,
     )?;
     let route = a14b_route(provider_id)?;
-    let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-        provider_id,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        false,
-        // ONE expert's depth — the same axis `architecture_facts` publishes, read off the same
-        // preset rather than restated.
-        loader_config(route, None).num_layers,
-        |_pid, edge, overlap| {
-            if gen_core_memory_wan::DECODE_TILE_EDGES.contains(&edge)
-                && gen_core_memory_wan::DECODE_OVERLAPS.contains(&overlap)
-            {
-                Ok(())
-            } else {
-                Err(gen_core::Error::Unsupported(
-                    "Wan decode parameters crossed the sealed domain".to_owned(),
-                ))
-            }
-        },
-    )?;
-    config.default_frames = context.geometry.frames;
-    config.load_shape = contract.load_shape;
-    Ok(Some(Box::new(
-        mlx_gen::request_scope::MlxRequestScopeCore::new(config),
+    let blocks = loader_config(route, None).num_layers as usize;
+    let lifetimes = wan_component_lifetimes(provider_id)?;
+    let mut plan =
+        mlx_gen::request_scope::MlxExecutionPlan::from_contract(provider_id, contract, context)?
+            .with_component_lifetimes(Some(lifetimes))
+            .with_default_frames(context.geometry.frames)
+            .with_transformer_blocks(blocks)?;
+    plan.authorize_selected_geometry_decode(contract, context)?;
+    Ok(Some(plan.into_handle(
+        mlx_gen::request_scope::MlxScopeCleanup::None,
     )))
 }
 
@@ -691,12 +711,12 @@ macro_rules! a14b_registration {
                 super::a14b_valid_fixtures(spec, contract, strategy, $provider)
             }
 
-            fn begin(
+            fn prepare_exec(
                 spec: &LoadSpec,
                 contract: &gen_core::MemoryProviderContract,
                 context: &MemoryRunContext,
-            ) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-                super::a14b_begin_request(spec, contract, context, $provider)
+            ) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+                super::a14b_prepare_execution(spec, contract, context, $provider)
             }
 
             pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration =
@@ -706,11 +726,11 @@ macro_rules! a14b_registration {
                     safety_check,
                 };
 
-            pub const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-                gen_core::MemoryBehaviorRegistration {
+            pub const MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+                gen_core::MemoryExecutionRegistration {
                     provider_id: $provider,
                     valid_fixtures,
-                    begin_request: begin,
+                    prepare_execution: prepare_exec,
                 };
         }
     };
@@ -826,18 +846,18 @@ mod tests {
             );
 
             // Reach, not just declaration: each rung the contract implements is admitted by the
-            // LOADED provider and opens a scope on it, driven by the route's own fixture context.
-            let behavior = registry
-                .memory_behavior_registrations()
-                .find(|behavior| behavior.provider_id == provider_id)
-                .unwrap_or_else(|| panic!("{provider_id}: no memory-behavior registration"));
+            // LOADED provider and opens an execution handle on it, driven by the route's fixture.
+            let execution_reg = registry
+                .memory_execution_registrations()
+                .find(|reg| reg.provider_id == provider_id)
+                .unwrap_or_else(|| panic!("{provider_id}: no memory-execution registration"));
             let prepared = prepare(&spec, provider_id).unwrap();
             let mut reached = 0_usize;
             for strategy in [
                 MemoryStrategy::StagedResidency,
                 MemoryStrategy::BoundedDecode,
             ] {
-                for fixture in (behavior.valid_fixtures)(&spec, &declared, strategy).unwrap() {
+                for fixture in (execution_reg.valid_fixtures)(&spec, &declared, strategy).unwrap() {
                     reached += 1;
                     let selection = fixture.context.selection;
                     let request = a14b_public_request(route, selection);
@@ -859,10 +879,10 @@ mod tests {
                     );
                     assert!(
                         loaded
-                            .begin_memory_strategy_request(&context)
+                            .prepare_memory_execution(&request, &context, None)
                             .unwrap()
                             .is_some(),
-                        "{provider_id}: {strategy:?} opened no request scope on the loaded provider"
+                        "{provider_id}: {strategy:?} opened no execution handle on the loaded provider"
                     );
                 }
             }

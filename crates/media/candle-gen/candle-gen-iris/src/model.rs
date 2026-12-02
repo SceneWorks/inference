@@ -165,8 +165,8 @@ pub(crate) fn route_generation() -> gen_core::RouteRecord {
             .with_memory_load_validation(|_, spec| Ok(refuse_unsupported_spec(spec)?))
             .with_memory_runtime_facts(crate::memory_strategy::generation_runtime_facts)
             .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(
-                crate::memory_strategy::MEMORY_BEHAVIOR_REGISTRATION,
+            .with_memory_execution_registration(
+                crate::memory_strategy::memory_execution_registration(),
             ),
     }
 }
@@ -411,9 +411,13 @@ impl Iris3b {
             "iris/model/attention_budget",
             format!("{attention_budget:?}").into(),
         );
-        let (images, warnings) = self.residency.run_request_scoped(
+        let driver = self.residency.stage_driver(
+            None,
+            crate::memory_strategy::iris_component_lifetimes(),
             stage_residency_for(&self.spec, req),
             false,
+        )?;
+        let (images, warnings) = driver.run_two_phase(
             &req.cancel,
             false,
             on_progress,
@@ -563,13 +567,19 @@ impl Generator for Iris3b {
         crate::memory_strategy::generation_safety_check(&self.spec, &self.memory_strategy, context)
     }
 
-    /// The registered executable seam on the loaded generator: it writes the admitted
-    /// `GenerationMemory` onto the request, which [`Self::generate`] then honours.
-    fn begin_memory_strategy_request(
+    /// The registered executable seam on the loaded generator: its `apply_to_request` writes the
+    /// admitted `GenerationMemory` onto the request, which [`Self::generate`] then honours.
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::generation_begin_request(&self.spec, &self.memory_strategy, context)
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::generation_prepare_execution(
+            &self.spec,
+            &self.memory_strategy,
+            context,
+        )
     }
 
     fn generate(

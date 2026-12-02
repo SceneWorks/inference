@@ -3,7 +3,7 @@
 
 use super::RenderPhaseIdentity;
 use crate::{
-    sampling::Solver, CancelFlag, Error, MemoryGeometry, MemoryPhase, MemoryRequestScope, Result,
+    sampling::Solver, CancelFlag, Error, MemoryGeometry, MemoryPhase, PhaseObserver, Result,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,8 +59,9 @@ impl<S: Copy> VideoModelRule<S> {
 
 /// A single whole-pass span. One request-owned SolverRunState covers every evaluation,
 /// including both sides of an expert crossing. The solver still owns absolute draw indices.
-/// The phase uses the same physical identity as RenderRun and MemoryRequestScope. Its
-/// separate latent time axis remains explicit for temporally compressed video.
+/// The phase uses the same physical identity as [`RenderRun`](super::RenderRun) and
+/// [`PhaseObserver`]. Its separate latent time axis remains explicit for temporally compressed
+/// video.
 #[derive(Debug)]
 pub struct VideoDenoisePhase<S, P = Solver> {
     pub identity: RenderPhaseIdentity,
@@ -125,45 +126,45 @@ pub fn run_video_steps<E: From<Error>>(
 }
 
 /// Keeps a caller-owned reservation active across preparation, sampling and release.
-pub struct ActiveVideoDenoiseScope<'s>(Option<&'s mut dyn MemoryRequestScope>);
+pub struct ActiveVideoDenoiseObserver<'s>(Option<&'s mut dyn PhaseObserver>);
 
-impl ActiveVideoDenoiseScope<'_> {
+impl ActiveVideoDenoiseObserver<'_> {
     pub fn finish(self) -> Result<()> {
-        if let Some(scope) = self.0 {
-            scope.leave_phase(MemoryPhase::Denoise)?;
+        if let Some(observer) = self.0 {
+            observer.on_leave_phase(MemoryPhase::Denoise)?;
         }
         Ok(())
     }
 }
 
 impl<S, P> VideoDenoisePhase<S, P> {
-    /// Scope a complete trajectory under its selected memory rung. As in RenderRun, a
-    /// failed phase returns the original error and lets the request owner handle teardown.
-    pub fn run<T, E: From<Error>>(
+    /// Observe a complete trajectory under [`PhaseObserver`] (`SW-7014`). As in `RenderRun`, a
+    /// failed phase returns the original error and lets the execution owner handle teardown.
+    pub fn run_with_observer<T, E: From<Error>>(
         &self,
         cancel: &CancelFlag,
-        scope: Option<&mut dyn MemoryRequestScope>,
+        observer: Option<&mut dyn PhaseObserver>,
         body: impl FnOnce() -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
-        let active = self.enter(cancel, scope)?;
+        let active = self.enter_with_observer(cancel, observer)?;
         let output = body()?;
         active.finish()?;
         Ok(output)
     }
 
-    pub fn enter<'s>(
+    pub fn enter_with_observer<'s>(
         &self,
         cancel: &CancelFlag,
-        mut scope: Option<&'s mut dyn MemoryRequestScope>,
-    ) -> Result<ActiveVideoDenoiseScope<'s>> {
+        mut observer: Option<&'s mut dyn PhaseObserver>,
+    ) -> Result<ActiveVideoDenoiseObserver<'s>> {
         if cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
         self.validate()?;
-        if let Some(scope) = scope.as_deref_mut() {
-            scope.enter_video_phase(&self.identity, self.latent_frames)?;
+        if let Some(observer) = observer.as_deref_mut() {
+            observer.on_enter_video_phase(&self.identity, self.latent_frames)?;
         }
-        Ok(ActiveVideoDenoiseScope(scope))
+        Ok(ActiveVideoDenoiseObserver(observer))
     }
 
     pub fn validate(&self) -> Result<()> {

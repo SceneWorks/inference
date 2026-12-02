@@ -132,26 +132,7 @@ impl Generator for ZImageBaseGenerator {
         on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
         let plan = crate::compile_base_trajectory(req)?;
-        self.generate_planned_with_execution_report(req, &plan, None, on_progress)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &candle_gen::gen_core::GenerationRequest,
-        plan: &candle_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
-    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            candle_gen::execution::unobserved_adapters(
-                self.adapters.len(),
-                "candle-gen-z-image/src/base.rs",
-            );
-            candle_gen::execution::policy(
-                "loaded/loaded_quant",
-                format!("{:?}", self.loaded_quant).into(),
-            );
-        })
+        self.generate_planned_with_execution(req, &plan, None, None, on_progress)
     }
 
     fn descriptor(&self) -> &ModelDescriptor {
@@ -177,20 +158,17 @@ impl Generator for ZImageBaseGenerator {
         )
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         let Some(contract) = self.memory_strategy.as_ref() else {
             return Ok(None);
         };
         crate::memory_strategy::validate_context(MODEL_ID, contract, context, self.loaded_quant)?;
-        Ok(Some(Box::new(crate::memory_strategy::request_scope(
-            MODEL_ID,
-            self.device.clone(),
-            contract,
-            context,
-        )?)))
+        crate::memory_strategy::prepare_execution(MODEL_ID, self.device.clone(), contract, context)
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
@@ -235,20 +213,92 @@ impl Generator for ZImageBaseGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         let plan = crate::compile_base_trajectory(req)?;
-        self.generate_planned(req, &plan, None, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        self.generate_planned_inner(req, plan, execution, observer, on_progress)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || {
+                candle_gen::execution::unobserved_adapters(
+                    self.adapters.len(),
+                    "candle-gen-z-image/src/base.rs",
+                );
+                candle_gen::execution::policy(
+                    "loaded/loaded_quant",
+                    format!("{:?}", self.loaded_quant).into(),
+                );
+            },
+        )
+    }
+}
+
+impl ZImageBaseGenerator {
+    fn generate_planned_inner(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         self.validate(req)?;
         plan.check_request(&self.descriptor, req)?;
         plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
+        let mut default_observer =
+            match (observer.is_none(), execution) {
+                (true, Some(exec)) => Some(exec.observer().with_decode_validator(
+                    crate::memory_strategy::z_image_decode_validator(MODEL_ID),
+                )),
+                _ => None,
+            };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        let effective_memory = execution
+            .and_then(|exec| exec.effective_memory_for(req))
+            .or(req.memory);
+        let effective_request;
+        let effective_req = if effective_memory != req.memory {
+            effective_request = {
+                let mut cloned = req.clone();
+                cloned.memory = effective_memory;
+                cloned
+            };
+            &effective_request
+        } else {
+            req
+        };
         let resolved_pag = self.descriptor.capabilities.resolve_pag(MODEL_ID, req)?;
         let _lifecycle = candle_gen::lock_recover(&self.lifecycle);
         let selected_tier = self.loaded_spec.quantize.or(self.loaded_quant);
@@ -263,7 +313,7 @@ impl Generator for ZImageBaseGenerator {
         .with_selected_tier(selected_tier)
         .with_prepared_pins(self.loaded_spec.prepared_file_pins().clone());
 
-        if let Some(memory) = req.memory.as_ref().filter(|memory| {
+        if let Some(memory) = effective_memory.as_ref().filter(|memory| {
             memory.stage_residency
                 || memory.tile_vae_decode
                 || memory.chunk_attention
@@ -288,8 +338,12 @@ impl Generator for ZImageBaseGenerator {
             )?;
             drop(candle_gen::lock_recover(&self.components).take());
             drop(candle_gen::lock_recover(&self.vae_encoder).take());
-            let sequential_result =
-                pipe.render_base_sequential(req, Some(&run), resolved_pag.as_ref(), on_progress);
+            let sequential_result = pipe.render_base_sequential(
+                effective_req,
+                Some(&run),
+                resolved_pag.as_ref(),
+                on_progress,
+            );
             self.record_pipeline_receipts(&pipe);
             let (images, actual_steps) = sequential_result?;
             let mut report =
@@ -307,11 +361,14 @@ impl Generator for ZImageBaseGenerator {
         // VAE-encode it to the clean init latent. `resolve_reference` errors on >1 reference; the
         // capability floor in `validate` already rejects any non-`Reference` conditioning. Mirrors
         // `mlx-gen-z-image::model_base::generate_impl`.
-        let reference = pipeline::resolve_reference(req)?;
-        let steps = req.steps.map(|s| s as usize).unwrap_or(BASE_DEFAULT_STEPS);
+        let reference = pipeline::resolve_reference(effective_req)?;
+        let steps = effective_req
+            .steps
+            .map(|s| s as usize)
+            .unwrap_or(BASE_DEFAULT_STEPS);
         let start_step = match &reference {
             Some((_, strength)) => {
-                if req.features.low_res_start.is_some() {
+                if effective_req.features.low_res_start.is_some() {
                     gen_core::resolve_img2img_init_time_step(steps, *strength)?
                 } else {
                     pipeline::init_time_step(steps, *strength)
@@ -329,7 +386,7 @@ impl Generator for ZImageBaseGenerator {
         };
 
         let (images, actual_steps) = pipe.render_base(
-            req,
+            effective_req,
             Some(&run),
             &components,
             clean.as_ref(),

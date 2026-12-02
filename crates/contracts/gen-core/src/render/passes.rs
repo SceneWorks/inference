@@ -6,7 +6,7 @@
 //! before load exactly as for a single-pass request. A produced reference is bound by its declared
 //! geometry and strength instead of a pixel digest, because its bytes exist only after the earlier
 //! pass runs. The caller executes the passes in order, each through
-//! [`crate::Generator::generate_planned`] with `plan.passes()[i]`.
+//! [`crate::Generator::generate_planned_with_memory_execution`] with `plan.passes()[i]`.
 
 use super::{RenderPlan, Serialize};
 use crate::{Conditioning, Error, GenerationRequest, Image, LoadSpec, Result};

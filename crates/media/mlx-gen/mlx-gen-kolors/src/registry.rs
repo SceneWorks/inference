@@ -207,7 +207,7 @@ pub fn route() -> RouteRecord {
             .with_render_plan(compile_kolors)
             .with_memory_registration(MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-            .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION),
+            .with_memory_execution_registration(MEMORY_EXECUTION_REGISTRATION),
     }
 }
 
@@ -481,23 +481,31 @@ impl Generator for KolorsGenerator {
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
         self.validate(req)?;
         if let Some(plan) = compile_kolors_for_mode(&self.loaded_spec, req, false)? {
-            return self.generate_planned(req, &plan, None, on_progress);
+            return self.generate_planned_with_memory_execution(
+                req,
+                &plan,
+                None,
+                None,
+                on_progress,
+            );
         }
         let output =
             mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))?;
         Ok(mlx_gen::gen_core::GenerationReport::from_output(output))
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
-        mlx_gen::image_execution::without_capture(|| {
-            self.generate_planned_observed(req, plan, scope, on_progress)
-        })
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        self.generate_planned_with_observer(req, plan, execution, observer, on_progress)
     }
 
     fn memory_strategy_contract(&self) -> Option<&mlx_gen::gen_core::MemoryProviderContract> {
@@ -511,12 +519,13 @@ impl Generator for KolorsGenerator {
         crate::memory_strategy::safety_check(&self.loaded_spec, &self.memory_strategy, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        crate::memory_strategy::begin_request(
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(
             self.descriptor.id,
             &self.loaded_spec,
             &self.memory_strategy,
@@ -529,97 +538,131 @@ impl Generator for KolorsGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         if let Ok(Some(plan)) = compile_kolors_for_mode(&self.loaded_spec, req, false) {
-            return self.generate_planned_with_execution_report(req, &plan, None, on_progress);
+            return self.generate_planned_with_execution(
+                req,
+                &plan,
+                execution,
+                observer,
+                on_progress,
+            );
         }
         mlx_gen::image_execution::complete_image_report_attempt(
             self.descriptor(),
             &req.cancel,
             || {
-                mlx_gen::image_execution::policy_debug(
-                    "KolorsGenerator.default_stage_residency",
-                    &self.default_stage_residency,
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "KolorsGenerator.loaded_sequential_residency",
-                    &self.residency.is_sequential(),
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "KolorsGenerator.load_precision_policy",
-                    &self.loaded_spec.precision,
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "KolorsGenerator.load_quantization_policy",
-                    &self.loaded_spec.quantize,
-                );
+                self.observe_loaded();
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_observed(req, &mut progress)
+                self.generate_observed_with_execution(req, execution, &mut progress)
                     .map(mlx_gen::gen_core::GenerationReport::from_output)
             },
         )
     }
 
-    fn generate_planned_with_execution_report(
+    fn generate_planned_with_execution(
         &self,
         req: &GenerationRequest,
         plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        mlx_gen::image_execution::complete_image_report_attempt(
-            self.descriptor(),
-            &req.cancel,
-            || {
-                mlx_gen::image_execution::policy_debug(
-                    "KolorsGenerator.default_stage_residency",
-                    &self.default_stage_residency,
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "KolorsGenerator.loaded_sequential_residency",
-                    &self.residency.is_sequential(),
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "KolorsGenerator.load_precision_policy",
-                    &self.loaded_spec.precision,
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "KolorsGenerator.load_quantization_policy",
-                    &self.loaded_spec.quantize,
-                );
-                let mut progress =
-                    |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_planned_observed(req, plan, scope, &mut progress)
-            },
+        mlx_gen::image_execution::complete_planned_image_report_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || self.observe_loaded(),
         )
     }
 }
 
 impl KolorsGenerator {
+    fn observe_loaded(&self) {
+        mlx_gen::image_execution::policy_debug(
+            "KolorsGenerator.default_stage_residency",
+            &self.default_stage_residency,
+        );
+        mlx_gen::image_execution::policy_debug(
+            "KolorsGenerator.loaded_sequential_residency",
+            &self.residency.is_sequential(),
+        );
+        mlx_gen::image_execution::policy_debug(
+            "KolorsGenerator.load_precision_policy",
+            &self.loaded_spec.precision,
+        );
+        mlx_gen::image_execution::policy_debug(
+            "KolorsGenerator.load_quantization_policy",
+            &self.loaded_spec.quantize,
+        );
+    }
+
     fn generate_observed(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
-        self.generate_impl(req, on_progress).map_err(Into::into)
+        self.generate_observed_with_execution(req, None, on_progress)
     }
 
-    fn generate_planned_observed(
+    fn generate_observed_with_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<GenerationOutput> {
+        self.generate_impl_with_execution(req, execution, on_progress)
+            .map_err(Into::into)
+    }
+
+    fn generate_planned_with_observer(
         &self,
         req: &GenerationRequest,
         plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
         self.validate(req)?;
         plan.check_request(&self.descriptor, req)?;
         plan.check_load_compatible(&self.loaded_spec)?;
-        let run = mlx_gen::gen_core::RenderRun::new(plan, &req.cancel, scope);
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(exec.observer()),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver),
+        };
+        let run =
+            mlx_gen::gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
         let mut request = self.resolve_request(req)?;
         request.base_seed = plan.base_seed();
-        let output = self.residency.run_request_scoped(
+        let driver = self.residency.stage_driver(
+            execution,
+            crate::memory_strategy::component_lifetimes(),
             request.stage_residency,
             false,
+        )?;
+        let output = driver.run_two_phase(
             &req.cancel,
             req.use_pid(),
             on_progress,
@@ -731,17 +774,22 @@ impl KolorsGenerator {
     /// dispatch (curated + the five bespoke assemblies) + the PiD `from_ldm` plan run inside the render
     /// closure, byte-identical for both policies (the only global-RNG draw per image is the noise,
     /// after `random::seed(seed)` — hoisting the seed-independent encode/VAE-init out cannot perturb it).
-    fn generate_impl(
+    fn generate_impl_with_execution(
         &self,
         req: &GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         self.validate(req)?;
         let request = self.resolve_request(req)?;
-
-        self.residency.run_request_scoped(
+        let driver = self.residency.stage_driver(
+            execution,
+            crate::memory_strategy::component_lifetimes(),
             request.stage_residency,
             false,
+        )?;
+
+        driver.run_two_phase(
             &req.cancel,
             req.use_pid(),
             on_progress,
@@ -1885,14 +1933,12 @@ pub const MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
         safety_check: crate::memory_strategy::safety_check,
     };
 
-/// The weights-free **behavioral** registration: valid fixtures plus a request scope, so the shared
-/// suite can drive every declared rung's lifecycle without loading a 6 GB tier.
-pub const MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
+pub const MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID,
         valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(MODEL_ID, spec, contract, context)
+        prepare_execution: |spec, contract, context| {
+            crate::memory_strategy::registered_prepare_execution(MODEL_ID, spec, contract, context)
         },
     };
 

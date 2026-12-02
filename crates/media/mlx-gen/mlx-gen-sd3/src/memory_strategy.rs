@@ -50,13 +50,11 @@
 //! registry conformance keeps its own [`STATIC_BEHAVIOR_FINGERPRINT`] family, which never equals a
 //! production string.
 
-#[cfg(test)]
-use mlx_gen::gen_core::MemoryStrategySupport;
 use mlx_gen::gen_core::{
-    self, Error as CoreError, LoadShape, LoadSpec, MemoryAssetFacts, MemoryCalibrationIdentity,
-    MemoryFormulaVariable, MemoryMode, MemoryPrerequisiteScope, MemoryProviderContract,
-    MemoryRequestScope, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    ResidentRequestMemory, RouteMemoryRuntimeFacts, TransformerComponent,
+    self, ComponentLifetimes, Error as CoreError, LoadShape, LoadSpec, MemoryAssetFacts,
+    MemoryCalibrationIdentity, MemoryFormulaVariable, MemoryMode, MemoryPrerequisiteScope,
+    MemoryProviderContract, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, ResidentRequestMemory, RouteMemoryRuntimeFacts, TransformerComponent,
 };
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::{GenerationRequest, OffloadPolicy};
@@ -515,56 +513,46 @@ pub(crate) fn registered_fixture(
     mlx_gen::gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
-fn begin_request_with_cleanup(
+pub(crate) fn component_lifetimes(
+    provider_id: &str,
+) -> mlx_gen::gen_core::Result<ComponentLifetimes> {
+    Ok(ComponentLifetimes::from_residency_surface(
+        &route_for(provider_id)?.structure.residency,
+    ))
+}
+
+fn prepare_execution_with_cleanup(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::request_scope::begin_scope(safety_check(spec, contract, context), cleanup, move || {
-        let provider = provider_static(&contract.provider_id)?;
-        let blocks = match variant_for(provider)? {
-            Sd3Variant::Large | Sd3Variant::LargeTurbo => LARGE_NUM_LAYERS,
-            Sd3Variant::Medium => MEDIUM_NUM_LAYERS,
-        };
-        let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-            provider,
-            context.geometry,
-            contract.generation_memory(&context.selection),
-            false,
-            blocks,
-            |_use_pid, edge, overlap| validate_decode(edge, overlap),
-        )?;
-        config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-        config.transformer_window =
-            mlx_gen::request_scope::selected_transformer_window(contract, context);
-        Ok(config)
-    })
-}
-
-pub(crate) fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        provider_static(&contract.provider_id)?,
-        spec,
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let provider = provider_static(&contract.provider_id)?;
+    let lifetimes = component_lifetimes(provider)?;
+    let blocks = match variant_for(provider)? {
+        Sd3Variant::Large | Sd3Variant::LargeTurbo => LARGE_NUM_LAYERS,
+        Sd3Variant::Medium => MEDIUM_NUM_LAYERS,
+    };
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(spec, contract, context),
+        cleanup,
+        provider,
         contract,
         context,
-        registered_scope,
+        move |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(blocks)?)
+        },
     )
 }
 
-fn registered_scope(
-    _provider_id: &'static str,
+pub(crate) fn registered_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-    _loaded_tier: mlx_gen::gen_core::MemoryNumericTier,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_with_cleanup(
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         spec,
         contract,
         context,
@@ -572,12 +560,12 @@ fn registered_scope(
     )
 }
 
-pub(crate) fn begin_request(
+pub(crate) fn prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_with_cleanup(
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         spec,
         contract,
         context,
@@ -949,10 +937,10 @@ mod tests {
                 "{provider}"
             );
 
-            let mut scope = registered_begin_request(&spec, &production, &fixture.context)
+            let mut handle = registered_prepare_execution(&spec, &production, &fixture.context)
                 .unwrap()
-                .unwrap_or_else(|| panic!("{provider} must open a rung-4 request scope"));
-            scope.configure_request(&mut fixture.request).unwrap();
+                .unwrap_or_else(|| panic!("{provider} must open a rung-4 execution handle"));
+            handle.apply_to_request(&mut fixture.request).unwrap();
 
             // Reachability, not declaration: the request the scope wrote must drive the engine's
             // own window/tiling/attention consumers.
@@ -973,7 +961,7 @@ mod tests {
                 AttentionBudget::UNBOUNDED,
                 "{provider} must bound attention when the scope engages rung 3"
             );
-            scope
+            handle
                 .finish(mlx_gen::gen_core::MemoryRunOutcome::Complete)
                 .unwrap();
         }
@@ -1465,8 +1453,8 @@ mod tests {
                     "{provider}: {label} outside the declared domain must be refused"
                 );
                 assert!(
-                    registered_begin_request(&spec, &production, &context).is_err(),
-                    "{provider}: {label} must not open a request scope"
+                    registered_prepare_execution(&spec, &production, &context).is_err(),
+                    "{provider}: {label} must not open an execution handle"
                 );
             }
         }

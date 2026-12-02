@@ -330,9 +330,9 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
-        .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR)
+        .register_memory_execution(memory_strategy::memory_execution())
         .register_memory_strategy(image_memory_strategy::IMAGE_MEMORY_REGISTRATION)
-        .register_memory_behavior(image_memory_strategy::IMAGE_MEMORY_BEHAVIOR)
+        .register_memory_execution(image_memory_strategy::image_memory_execution())
 }
 
 /// Build the complete explicit Candle MiniMax-H3 provider catalog.

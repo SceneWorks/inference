@@ -483,6 +483,27 @@ impl Flux1 {
             .map_err(|error| Error::Msg(error.to_string()))
     }
 
+    fn verify_stream_inventory_for_selection(
+        &self,
+        selection: &gen_core::MemorySelection,
+    ) -> gen_core::Result<()> {
+        if self.memory_strategy.engages(
+            selection.strategy,
+            gen_core::MemoryStrategy::BoundedTransformerResidency,
+        ) {
+            let inventory = self.stream_inventory.as_ref().ok_or_else(|| {
+                gen_core::Error::Unsupported(format!(
+                    "{}: transformer streaming has no verified packed inventory",
+                    self.descriptor.id
+                ))
+            })?;
+            inventory.ensure_unchanged()?;
+            // The block loader opens this exact pin, never rediscovering a file by glob.
+            inventory.transformer_source().ensure_unchanged()?;
+        }
+        Ok(())
+    }
+
     fn finish_streamed_generation<T>(&self, streamed: bool, result: Result<T>) -> Result<T> {
         if matches!(&result, Err(Error::ProcessPoisoned(_))) {
             return result;
@@ -536,84 +557,18 @@ impl Generator for Flux1 {
         mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
-        self.validate(req)?;
-        plan.check_request(&self.descriptor, req)?;
-        plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
-        // Refusal precedes the XLabs reference encode and either prompt encode.
-        if req.cancel.is_cancelled() {
-            return Err(Error::Canceled.into());
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
         }
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
-        let output = if let Some((image, strength)) = single_reference(req)? {
-            let (encoder, adapter) = self.ip_adapter.as_ref().ok_or_else(|| {
-                Error::Msg(format!(
-                    "{}: a reference image needs an IP-adapter — load it via LoadSpec::with_ip_adapter",
-                    self.descriptor.id
-                ))
-            })?;
-            let scale = strength.unwrap_or(DEFAULT_IP_SCALE).clamp(0.0, 1.0);
-            mlx_gen::image_execution::scalar("flux.ip_scale", scale);
-            match req.true_cfg {
-                Some(cfg) if self.variant.supports_guidance() => {
-                    // The negative IP branch uses a black image, not a missing injector.
-                    let neg_prompt = req.negative_prompt.as_deref().unwrap_or("");
-                    self.generate_with_prepared_injector_cfg_planned(
-                        req,
-                        neg_prompt,
-                        cfg.clamp(TRUE_CFG_MIN, TRUE_CFG_MAX),
-                        0,
-                        &run,
-                        || {
-                            let embeds = encoder.encode(image)?;
-                            let black_embeds = encoder.encode_black()?;
-                            mlx_gen::exec_policy::materialize_all([&embeds, &black_embeds])?;
-                            let pos = FluxIpInjector::new(adapter, &embeds, scale)?;
-                            let neg = FluxIpInjector::new(adapter, &black_embeds, scale)?;
-                            pos.materialize_tokens()?;
-                            neg.materialize_tokens()?;
-                            Ok((pos, neg))
-                        },
-                        on_progress,
-                    )?
-                }
-                _ => self.generate_with_prepared_injector_planned(
-                    req,
-                    &run,
-                    || {
-                        let embeds = encoder.encode(image)?;
-                        mlx_gen::exec_policy::materialize(&embeds)?;
-                        let injector = FluxIpInjector::new(adapter, &embeds, scale)?;
-                        injector.materialize_tokens()?;
-                        Ok(injector)
-                    },
-                    on_progress,
-                )?,
-            }
-        } else {
-            self.run_with_injector(req, None, &run, false, on_progress)?
-        };
-        let pag_report = self
-            .descriptor
-            .capabilities
-            .resolve_pag(self.descriptor.id, req)?
-            .map(|p| p.execution_report(plan.denoise_sigmas().len().saturating_sub(1) as u32));
-        let slot_config = if self.loaded_spec.adapters.is_empty() {
-            "base_dit".to_owned()
-        } else {
-            format!("base_dit+adapters:{}", self.loaded_spec.adapters.len())
-        };
-        let low_res_report = plan.low_res_start_execution_report("f32", 4, &slot_config)?;
-        let mut report = gen_core::GenerationReport::from_output(output);
-        report.pag = pag_report;
-        report.low_res_start = low_res_report;
-        Ok(report)
+        self.generate_planned_with_observer(req, plan, execution, observer, on_progress)
     }
 
     fn generate_with_report(
@@ -637,25 +592,14 @@ impl Generator for Flux1 {
         crate::memory_strategy::safety_check(&self.loaded_spec, &self.memory_strategy, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        if self.memory_strategy.engages(
-            context.selection.strategy,
-            gen_core::MemoryStrategy::BoundedTransformerResidency,
-        ) {
-            let inventory = self.stream_inventory.as_ref().ok_or_else(|| {
-                gen_core::Error::Unsupported(format!(
-                    "{}: transformer streaming has no verified packed inventory",
-                    self.descriptor.id
-                ))
-            })?;
-            inventory.ensure_unchanged()?;
-            // The block loader opens this exact pin, never rediscovering a file by glob.
-            inventory.transformer_source().ensure_unchanged()?;
-        }
-        crate::memory_strategy::begin_request(
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        self.verify_stream_inventory_for_selection(&context.selection)?;
+        crate::memory_strategy::prepare_execution(
             self.variant.id(),
             &self.loaded_spec,
             &self.memory_strategy,
@@ -680,20 +624,20 @@ impl Generator for Flux1 {
         )
     }
 
-    /// The admitted runner's entry: the same planned body, captured as one attempt that covers
-    /// the work inside its Conditioning/Denoise/Decode scopes.
-    fn generate_planned_with_execution_report(
+    fn generate_planned_with_execution(
         &self,
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        mlx_gen::image_execution::complete_planned_image_report(
+        mlx_gen::image_execution::complete_planned_image_report_with_execution(
             self,
             req,
             plan,
-            scope,
+            execution,
+            observer,
             on_progress,
             || self.observe_loaded(),
         )
@@ -701,6 +645,99 @@ impl Generator for Flux1 {
 }
 
 impl Flux1 {
+    fn generate_planned_with_observer(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        self.validate(req)?;
+        plan.check_request(&self.descriptor, req)?;
+        plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
+        // Refusal precedes the XLabs reference encode and either prompt encode.
+        if req.cancel.is_cancelled() {
+            return Err(Error::Canceled.into());
+        }
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(exec.observer()),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        let output = if let Some((image, strength)) = single_reference(req)? {
+            let (encoder, adapter) = self.ip_adapter.as_ref().ok_or_else(|| {
+                Error::Msg(format!(
+                    "{}: a reference image needs an IP-adapter — load it via LoadSpec::with_ip_adapter",
+                    self.descriptor.id
+                ))
+            })?;
+            let scale = strength.unwrap_or(DEFAULT_IP_SCALE).clamp(0.0, 1.0);
+            mlx_gen::image_execution::scalar("flux.ip_scale", scale);
+            match req.true_cfg {
+                Some(cfg) if self.variant.supports_guidance() => {
+                    // The negative IP branch uses a black image, not a missing injector.
+                    let neg_prompt = req.negative_prompt.as_deref().unwrap_or("");
+                    self.generate_with_prepared_injector_cfg_planned_with_execution(
+                        req,
+                        neg_prompt,
+                        cfg.clamp(TRUE_CFG_MIN, TRUE_CFG_MAX),
+                        0,
+                        &run,
+                        execution,
+                        || {
+                            let embeds = encoder.encode(image)?;
+                            let black_embeds = encoder.encode_black()?;
+                            mlx_gen::exec_policy::materialize_all([&embeds, &black_embeds])?;
+                            let pos = FluxIpInjector::new(adapter, &embeds, scale)?;
+                            let neg = FluxIpInjector::new(adapter, &black_embeds, scale)?;
+                            pos.materialize_tokens()?;
+                            neg.materialize_tokens()?;
+                            Ok((pos, neg))
+                        },
+                        on_progress,
+                    )?
+                }
+                _ => self.generate_with_prepared_injector_planned_with_execution(
+                    req,
+                    &run,
+                    execution,
+                    || {
+                        let embeds = encoder.encode(image)?;
+                        mlx_gen::exec_policy::materialize(&embeds)?;
+                        let injector = FluxIpInjector::new(adapter, &embeds, scale)?;
+                        injector.materialize_tokens()?;
+                        Ok(injector)
+                    },
+                    on_progress,
+                )?,
+            }
+        } else {
+            self.run_with_injector(req, None, &run, false, execution, on_progress)?
+        };
+        let pag_report = self
+            .descriptor
+            .capabilities
+            .resolve_pag(self.descriptor.id, req)?
+            .map(|p| p.execution_report(plan.denoise_sigmas().len().saturating_sub(1) as u32));
+        let slot_config = if self.loaded_spec.adapters.is_empty() {
+            "base_dit".to_owned()
+        } else {
+            format!("base_dit+adapters:{}", self.loaded_spec.adapters.len())
+        };
+        let low_res_report = plan.low_res_start_execution_report("f32", 4, &slot_config)?;
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.pag = pag_report;
+        report.low_res_start = low_res_report;
+        Ok(report)
+    }
+
     fn generate_with_report_observed(
         &self,
         req: &GenerationRequest,
@@ -710,7 +747,7 @@ impl Flux1 {
         // runs inside the plan's Conditioning phase.
         self.validate(req)?;
         let plan = compile_trajectory(self.variant, req)?.bind_load(&self.loaded_spec);
-        self.generate_planned(req, &plan, None, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 
     fn generate_observed(
@@ -749,8 +786,8 @@ impl Flux1 {
     ) -> Result<GenerationOutput> {
         self.validate(req)?;
         let plan = compile_trajectory(self.variant, req)?.bind_load(&self.loaded_spec);
-        let run = gen_core::RenderRun::new(&plan, &req.cancel, None);
-        self.run_with_injector(req, injector, &run, false, on_progress)
+        let run = gen_core::RenderRun::with_phase_observer(&plan, &req.cancel, None);
+        self.run_with_injector(req, injector, &run, false, None, on_progress)
     }
 
     /// PuLID validates its own descriptor and source-bound plan, then delegates the same FLUX
@@ -763,7 +800,7 @@ impl Flux1 {
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         self.validate(req)?;
-        self.run_with_injector(req, Some(injector), run, false, on_progress)
+        self.run_with_injector(req, Some(injector), run, false, None, on_progress)
     }
 
     fn run_with_injector(
@@ -772,12 +809,14 @@ impl Flux1 {
         injector: Option<&dyn crate::transformer::DitImageInjector>,
         run: &gen_core::RenderRun<'_, '_>,
         conditioning_started: bool,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         self.run_with_prepared_injector(
             req,
             run,
             conditioning_started,
+            execution,
             || Ok(injector),
             |prepared| *prepared,
             on_progress,
@@ -793,23 +832,45 @@ impl Flux1 {
         prepare: impl FnOnce() -> Result<I>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
+        self.generate_with_prepared_injector_planned_with_execution(
+            req,
+            run,
+            None,
+            prepare,
+            on_progress,
+        )
+    }
+
+    pub fn generate_with_prepared_injector_planned_with_execution<
+        I: crate::transformer::DitImageInjector,
+    >(
+        &self,
+        req: &GenerationRequest,
+        run: &gen_core::RenderRun<'_, '_>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        prepare: impl FnOnce() -> Result<I>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<GenerationOutput> {
         self.validate(req)?;
         run.begin_conditioning()?;
         self.run_with_prepared_injector(
             req,
             run,
             true,
+            execution,
             prepare,
             |prepared| Some(prepared),
             on_progress,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_with_prepared_injector<I>(
         &self,
         req: &GenerationRequest,
         run: &gen_core::RenderRun<'_, '_>,
         conditioning_started: bool,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
         prepare: impl FnOnce() -> Result<I>,
         borrow: impl for<'a> Fn(&'a I) -> Option<&'a dyn crate::transformer::DitImageInjector>,
         on_progress: &mut dyn FnMut(Progress),
@@ -818,7 +879,15 @@ impl Flux1 {
         mlx_gen::image_execution::policy_debug("flux.transformer_window", &transformer_window);
         let streamable = transformer_window.is_some();
         let stage_residency = matches!(self.loaded_spec.offload_policy, OffloadPolicy::Sequential);
-        mlx_gen::image_execution::policy_debug("flux.stage_residency", &stage_residency);
+        let default_lifetimes =
+            crate::memory_strategy::flux_component_lifetimes(self.descriptor.id)?;
+        let driver = self.residency.stage_driver(
+            execution,
+            default_lifetimes,
+            stage_residency,
+            streamable,
+        )?;
+        mlx_gen::image_execution::policy_debug("flux.stage_residency", &driver.stage_residency());
         // Staged residency lifecycle (sc-10840): under `Sequential` the seam loads the T5 + CLIP
         // encoders, encodes the prompt, materializes, then DROPS them + `clear_cache()` before the
         // DiT/VAE load — the peak-bounding win. Under `Resident` it borrows the warm encoders and runs
@@ -828,9 +897,7 @@ impl Flux1 {
         // decoder (and its caption) is prepared; an ordinary single-source img2img request also
         // keeps Conditioning open until its init image is VAE-encoded at phase-0 geometry.
         let hold_conditioning = conditioning_started || req.use_pid() || req.source_image.is_some();
-        let result = self.residency.run_request_scoped(
-            stage_residency,
-            streamable,
+        let result = driver.run_two_phase(
             &req.cancel,
             req.use_pid(),
             on_progress,
@@ -970,7 +1037,7 @@ impl Flux1 {
     ) -> Result<GenerationOutput> {
         self.validate(req)?;
         let plan = compile_trajectory(self.variant, req)?.bind_load(&self.loaded_spec);
-        let run = gen_core::RenderRun::new(&plan, &req.cancel, None);
+        let run = gen_core::RenderRun::with_phase_observer(&plan, &req.cancel, None);
         self.run_with_injector_cfg(
             req,
             pos_injector,
@@ -1031,6 +1098,7 @@ impl Flux1 {
             timestep_to_start_cfg,
             run,
             conditioning_started,
+            None,
             || Ok((pos_injector, neg_injector)),
             |prepared| (prepared.0, prepared.1),
             on_progress,
@@ -1049,6 +1117,32 @@ impl Flux1 {
         prepare: impl FnOnce() -> Result<(I, I)>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
+        self.generate_with_prepared_injector_cfg_planned_with_execution(
+            req,
+            neg_prompt,
+            true_cfg,
+            timestep_to_start_cfg,
+            run,
+            None,
+            prepare,
+            on_progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_prepared_injector_cfg_planned_with_execution<
+        I: crate::transformer::DitImageInjector,
+    >(
+        &self,
+        req: &GenerationRequest,
+        neg_prompt: &str,
+        true_cfg: f32,
+        timestep_to_start_cfg: usize,
+        run: &gen_core::RenderRun<'_, '_>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        prepare: impl FnOnce() -> Result<(I, I)>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<GenerationOutput> {
         self.validate(req)?;
         run.begin_conditioning()?;
         self.run_with_prepared_injector_cfg(
@@ -1058,6 +1152,7 @@ impl Flux1 {
             timestep_to_start_cfg,
             run,
             true,
+            execution,
             prepare,
             |prepared| (&prepared.0, &prepared.1),
             on_progress,
@@ -1073,6 +1168,7 @@ impl Flux1 {
         timestep_to_start_cfg: usize,
         run: &gen_core::RenderRun<'_, '_>,
         conditioning_started: bool,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
         prepare: impl FnOnce() -> Result<I>,
         borrow: impl for<'a> Fn(
             &'a I,
@@ -1087,13 +1183,19 @@ impl Flux1 {
         mlx_gen::image_execution::policy_debug("flux.true_cfg_start", &timestep_to_start_cfg);
         mlx_gen::image_execution::policy_debug("flux.transformer_window", &transformer_window);
         let streamable = transformer_window.is_some();
+        let default_lifetimes =
+            crate::memory_strategy::flux_component_lifetimes(self.descriptor.id)?;
+        let driver = self.residency.stage_driver(
+            execution,
+            default_lifetimes,
+            matches!(self.loaded_spec.offload_policy, OffloadPolicy::Sequential),
+            streamable,
+        )?;
         // Staged residency lifecycle (sc-10840): the phase-A encode covers BOTH the positive and
         // negative prompts, so both text encoders drop together before the DiT load under `Sequential`.
         // As in the single-branch path, a PiD request holds Conditioning through decoder preparation.
         let hold_conditioning = conditioning_started || req.use_pid();
-        let result = self.residency.run_request_scoped(
-            matches!(self.loaded_spec.offload_policy, OffloadPolicy::Sequential),
-            streamable,
+        let result = driver.run_two_phase(
             &req.cancel,
             req.use_pid(),
             on_progress,
@@ -1640,7 +1742,7 @@ pub(crate) fn route_schnell() -> gen_core::RouteRecord {
     .with_render_plan(|spec, req| compile_base(FluxVariant::Schnell, spec, req))
     .with_memory_registration(SCHNELL_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(SCHNELL_MEMORY_BEHAVIOR);
+    .with_memory_execution_registration(SCHNELL_MEMORY_EXECUTION);
     route
 }
 
@@ -1653,7 +1755,7 @@ pub(crate) fn route_dev() -> gen_core::RouteRecord {
     .with_render_plan(|spec, req| compile_base(FluxVariant::Dev, spec, req))
     .with_memory_registration(DEV_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(DEV_MEMORY_BEHAVIOR)
+    .with_memory_execution_registration(DEV_MEMORY_EXECUTION)
     .with_activation_memory(crate::DEV_ACTIVATION_MEMORY_REGISTRATION.anchor);
     route
 }
@@ -2032,12 +2134,12 @@ pub const DEV_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Memo
     safety_check: crate::memory_strategy::registered_safety_check,
 };
 
-pub const SCHNELL_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+pub const SCHNELL_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
         provider_id: crate::FLUX1_SCHNELL_ID,
         valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(
+        prepare_execution: |spec, contract, context| {
+            crate::memory_strategy::registered_prepare_execution(
                 crate::FLUX1_SCHNELL_ID,
                 spec,
                 contract,
@@ -2046,12 +2148,12 @@ pub const SCHNELL_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
         },
     };
 
-pub const DEV_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+pub const DEV_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
         provider_id: crate::FLUX1_DEV_ID,
         valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(
+        prepare_execution: |spec, contract, context| {
+            crate::memory_strategy::registered_prepare_execution(
                 crate::FLUX1_DEV_ID,
                 spec,
                 contract,
@@ -2127,14 +2229,25 @@ mod tests {
                 model.memory_strategy_safety_check(&context),
                 gen_core::MemorySafetyDecision::Accept
             );
-            let mut scope = model
-                .begin_memory_strategy_request(&context)
+
+            let mut handle = model
+                .prepare_memory_execution(&fixture.request, &context, None)
                 .unwrap()
-                .expect("loaded generator must open its registered request scope");
-            let mut request = fixture.request.clone();
-            request.features.pid = (use_pid).then(mlx_gen::gen_core::PidParams::enabled);
-            scope.configure_request(&mut request).unwrap();
-            assert!(request.memory.unwrap().stage_residency);
+                .expect("loaded generator must prepare its registered memory execution");
+            let mut exec_req = fixture.request.clone();
+            exec_req.features.pid = (use_pid).then(mlx_gen::gen_core::PidParams::enabled);
+            let cadence = gen_core::GraphEvalCadence::new(5).unwrap();
+            exec_req.memory = Some(gen_core::GenerationMemory {
+                graph_eval_cadence: Some(cadence),
+                cfg_batching: Some(gen_core::CfgBatching::Sequential),
+                ..Default::default()
+            });
+            handle.apply_to_request(&mut exec_req).unwrap();
+            let mem = exec_req.memory.unwrap();
+            assert!(mem.stage_residency);
+            assert_eq!(mem.graph_eval_cadence, Some(cadence));
+            assert_eq!(mem.cfg_batching, Some(gen_core::CfgBatching::Sequential));
+            handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
         }
     }
 
@@ -3083,10 +3196,8 @@ mod tests {
         use gen_core::render::RenderPhaseIdentity;
         use gen_core::sampling::{FlowModelSampling, TimestepConvention};
         use gen_core::{
-            BoundaryState, EstimateSource, LowResStartSpec, MemoryGeometry, MemoryPhase,
-            MemoryRequestScope, MemoryRunOutcome,
+            BoundaryState, EstimateSource, LowResStartSpec, MemoryPhase, MemoryRunOutcome,
         };
-        use mlx_gen::request_scope::{MlxRequestScopeConfig, MlxRequestScopeCore, MlxScopeCleanup};
         use std::cell::RefCell;
 
         let base_req = GenerationRequest {
@@ -3176,7 +3287,7 @@ mod tests {
         let init_full = create_noise(42, 512, 512).unwrap();
         let trace_off = RefCell::new(Vec::<(usize, u32, u32, usize, u32)>::new());
         let mut progress_off = Vec::new();
-        let run_off = gen_core::RenderRun::new(&plan_off, &base_req.cancel, None);
+        let run_off = gen_core::RenderRun::with_phase_observer(&plan_off, &base_req.cancel, None);
         run_off.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
         let out_off = run_off
             .images_with_denoise_phases(
@@ -3208,7 +3319,7 @@ mod tests {
 
         let trace_ref = RefCell::new(Vec::<(usize, u32, u32, usize, u32)>::new());
         let mut progress_ref = Vec::new();
-        let run_ref = gen_core::RenderRun::new(&plan_off, &base_req.cancel, None);
+        let run_ref = gen_core::RenderRun::with_phase_observer(&plan_off, &base_req.cancel, None);
         run_ref.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
         let out_ref = run_ref
             .images_with_denoise_phases(
@@ -3253,116 +3364,113 @@ mod tests {
         assert_eq!(*trace_off.borrow(), *trace_ref.borrow());
         assert_eq!(progress_off, progress_ref);
 
-        // 5. Active two-phase execution with MlxRequestScopeCore:
+        // 5. Active two-phase execution with PreparedMemoryExecution + PhaseObserver (MEM-5):
         // Phase 0 (steps 0..2) runs at 256x256 (256 tokens), boundary K=2 performs read-only endpoint
         // evaluation at 256x256, transitions in fp32 to 512x512 (1024 tokens), resets Dpmpp2m history,
         // and Phase 1 (steps 2..4) runs at 512x512 (1024 tokens).
-        struct RecordingMlxScope {
-            core: MlxRequestScopeCore,
-            phase_identities: Vec<(MemoryPhase, RenderPhaseIdentity)>,
-        }
-        impl MemoryRequestScope for RecordingMlxScope {
-            fn configure_request(&mut self, req: &mut GenerationRequest) -> gen_core::Result<()> {
-                self.core.configure_request(req)
-            }
-            fn enter_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
-                self.core.enter_phase(phase)
-            }
-            fn enter_render_phase(
-                &mut self,
-                phase: MemoryPhase,
-                identity: &RenderPhaseIdentity,
-            ) -> gen_core::Result<()> {
-                self.core.enter_render_phase(phase, identity)?;
-                self.phase_identities.push((phase, *identity));
-                Ok(())
-            }
-            fn leave_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
-                self.core.leave_phase(phase)
-            }
-            fn configure_decode(
-                &mut self,
-                tile_edge: u32,
-                overlap: u32,
-                geometry: MemoryGeometry,
-            ) -> gen_core::Result<()> {
-                self.core.configure_decode(tile_edge, overlap, geometry)
-            }
-            fn configure_attention(&mut self, chunk_size: u32) -> gen_core::Result<()> {
-                self.core.configure_attention(chunk_size)
-            }
-            fn materialize_transformer_window(
-                &mut self,
-                first_block: u32,
-                block_count: u32,
-            ) -> gen_core::Result<()> {
-                self.core
-                    .materialize_transformer_window(first_block, block_count)
-            }
-            fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-                self.core.finish(outcome)
-            }
-        }
-
-        let scope_cfg = MlxRequestScopeConfig::new(
-            "flux1_dev",
-            MemoryGeometry {
-                width: 512,
-                height: 512,
-                batch: 1,
-                frames: 1,
-                reference_count: 0,
-            },
-            None,
-            false,
-            57,
-            |_, _, _| Ok(()),
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()))
+            .with_offload_policy(OffloadPolicy::Sequential);
+        let contract = crate::memory_strategy::weights_free_memory_strategy_contract(
+            crate::FLUX1_DEV_ID,
+            &spec,
         )
         .unwrap();
-        let mut scope = RecordingMlxScope {
-            core: MlxRequestScopeCore::with_cleanup(scope_cfg, MlxScopeCleanup::None),
-            phase_identities: Vec::new(),
-        };
+        let mut fixture = crate::memory_strategy::registered_valid_fixture(
+            &spec,
+            &contract,
+            mlx_gen::gen_core::MemoryStrategy::StagedResidency,
+        )
+        .unwrap()
+        .remove(0);
+        fixture.context.optimization_authority =
+            mlx_gen::gen_core::MemoryOptimizationAuthority::Estimated;
+        fixture.context.geometry.width = 512;
+        fixture.context.geometry.height = 512;
+        let mut handle = crate::memory_strategy::registered_prepare_execution(
+            crate::FLUX1_DEV_ID,
+            &spec,
+            &contract,
+            &fixture.context,
+        )
+        .unwrap()
+        .unwrap();
+        let mut active_req = active_req;
+        handle.apply_to_request(&mut active_req).unwrap();
+        assert!(active_req.memory.unwrap().stage_residency);
 
         let trace_on = RefCell::new(Vec::<(usize, u32, u32, usize)>::new());
         let mut progress_on = Vec::new();
         let init_low = create_noise(42, 256, 256).unwrap();
-        let run_on = gen_core::RenderRun::new(&plan_on, &active_req.cancel, Some(&mut scope));
-        run_on.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
-        let out_on = run_on
-            .images_with_denoise_phases(
-                &mut |p| progress_on.push(p),
-                |_| Ok::<_, Error>(init_low.clone()),
-                |seed, lat, prog| {
-                    execute_flux_denoise_trajectory(
-                        &run_on,
-                        &active_req,
-                        seed,
-                        lat,
-                        prog,
-                        |x_in, step_idx, _timestep, _guidance, pw, ph| {
-                            // Verify per-phase RoPE derivation matches the phase geometry and token count.
-                            let rope = crate::transformer::FluxRope::new()
-                                .forward(512, (ph / 16) as usize, (pw / 16) as usize)
-                                .unwrap();
-                            let expected_tokens = ((ph / 16) * (pw / 16)) as usize;
-                            assert_eq!(x_in.shape()[1] as usize, expected_tokens);
-                            assert_eq!(rope.cos.shape()[0] as usize, 512 + expected_tokens);
-                            trace_on.borrow_mut().push((
-                                step_idx,
-                                pw,
-                                ph,
-                                x_in.shape()[1] as usize,
-                            ));
-                            Ok(multiply(x_in, scalar(0.15))?)
-                        },
-                    )
-                },
-                |_, lat, _| Ok(lat),
-            )
-            .unwrap()
-            .remove(0);
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        let out_on = {
+            let mut observer = handle.execution().observer();
+            let run_on = gen_core::RenderRun::with_phase_observer(
+                &plan_on,
+                &active_req.cancel,
+                Some(&mut observer),
+            );
+            run_on.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
+            let out_on = run_on
+                .images_with_denoise_phases(
+                    &mut |p| progress_on.push(p),
+                    |_| Ok::<_, Error>(init_low.clone()),
+                    |seed, lat, prog| {
+                        execute_flux_denoise_trajectory(
+                            &run_on,
+                            &active_req,
+                            seed,
+                            lat,
+                            prog,
+                            |x_in, step_idx, _timestep, _guidance, pw, ph| {
+                                // Verify per-phase RoPE derivation matches the phase geometry and token count.
+                                let rope = crate::transformer::FluxRope::new()
+                                    .forward(512, (ph / 16) as usize, (pw / 16) as usize)
+                                    .unwrap();
+                                let expected_tokens = ((ph / 16) * (pw / 16)) as usize;
+                                assert_eq!(x_in.shape()[1] as usize, expected_tokens);
+                                assert_eq!(rope.cos.shape()[0] as usize, 512 + expected_tokens);
+                                trace_on.borrow_mut().push((
+                                    step_idx,
+                                    pw,
+                                    ph,
+                                    x_in.shape()[1] as usize,
+                                ));
+                                Ok(multiply(x_in, scalar(0.15))?)
+                            },
+                        )
+                    },
+                    |_, lat, _| Ok(lat),
+                )
+                .unwrap()
+                .remove(0);
+
+            // Observer recorded Conditioning(512x512), Denoise phase 0 (256x256), Denoise phase 1 (512x512), Decode(512x512).
+            let denoise_identities: Vec<RenderPhaseIdentity> = observer
+                .recorded_render_phases()
+                .iter()
+                .filter_map(|(phase, id)| (*phase == MemoryPhase::Denoise).then_some(*id))
+                .collect();
+            assert_eq!(denoise_identities.len(), 2);
+            assert_eq!(
+                (
+                    denoise_identities[0].pass,
+                    denoise_identities[0].phase,
+                    denoise_identities[0].geometry.width,
+                    denoise_identities[0].geometry.height
+                ),
+                (0, 0, 256, 256)
+            );
+            assert_eq!(
+                (
+                    denoise_identities[1].pass,
+                    denoise_identities[1].phase,
+                    denoise_identities[1].geometry.width,
+                    denoise_identities[1].geometry.height
+                ),
+                (0, 1, 512, 512)
+            );
+            out_on
+        };
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
 
         mlx_rs::transforms::eval([&out_on]).unwrap();
         assert_eq!(out_on.shape(), &[1, 1024, 64]);
@@ -3398,31 +3506,6 @@ mod tests {
                 (2, 512, 512, 1024),
                 (3, 512, 512, 1024),
             ]
-        );
-        // Scope recorded Conditioning(512x512), Denoise phase 0 (256x256), Denoise phase 1 (512x512), Decode(512x512).
-        let denoise_identities: Vec<RenderPhaseIdentity> = scope
-            .phase_identities
-            .iter()
-            .filter_map(|(phase, id)| (*phase == MemoryPhase::Denoise).then_some(*id))
-            .collect();
-        assert_eq!(denoise_identities.len(), 2);
-        assert_eq!(
-            (
-                denoise_identities[0].pass,
-                denoise_identities[0].phase,
-                denoise_identities[0].geometry.width,
-                denoise_identities[0].geometry.height
-            ),
-            (0, 0, 256, 256)
-        );
-        assert_eq!(
-            (
-                denoise_identities[1].pass,
-                denoise_identities[1].phase,
-                denoise_identities[1].geometry.width,
-                denoise_identities[1].geometry.height
-            ),
-            (0, 1, 512, 512)
         );
         let _ = EstimateSource::EndpointEvaluation;
     }
@@ -3519,7 +3602,7 @@ mod tests {
                 let trace = RefCell::new(Vec::<(usize, u32, u32, usize, u32)>::new());
                 let mut progress = Vec::new();
                 let init_low = create_noise(42, 256, 256).unwrap();
-                let run = gen_core::RenderRun::new(plan, &req.cancel, None);
+                let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, None);
                 run.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
                 let out = run
                     .images_with_denoise_phases(

@@ -1027,13 +1027,17 @@ impl Generator for Flux2 {
         })
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         self.validate(req)?;
         plan.check_request(&self.descriptor, req)?;
         plan.check_load(&mlx_gen::gen_core::RenderLoadBinding::from_spec(
@@ -1048,7 +1052,9 @@ impl Generator for Flux2 {
             self.descriptor.id,
             || mlx_gen::sc20686::RequestFacts::from_request(req),
             on_progress,
-            |on_progress| self.generate_planned_impl(req, plan, scope, on_progress),
+            |on_progress| {
+                self.generate_planned_with_observer(req, plan, execution, observer, on_progress)
+            },
         )
         .map_err(Into::into)
     }
@@ -1096,11 +1102,12 @@ impl Generator for Flux2 {
         )
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
         let Some(contract) = self.memory_strategy.as_ref() else {
             return Ok(None);
         };
@@ -1111,9 +1118,9 @@ impl Generator for Flux2 {
                     self.descriptor.id
                 ))
             })?;
-            return crate::memory_strategy::begin_dev_request(contract, context, expected_tier);
+            return crate::memory_strategy::prepare_dev_execution(contract, context, expected_tier);
         }
-        crate::memory_strategy::begin_klein_request(&self.loaded_spec, contract, context)
+        crate::memory_strategy::prepare_klein_execution(&self.loaded_spec, contract, context)
     }
 
     fn generate_with_execution_report(
@@ -1122,21 +1129,23 @@ impl Generator for Flux2 {
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-        self.generate_planned_with_execution_report(req, &plan, None, on_progress)
+        self.generate_planned_with_execution(req, &plan, None, None, on_progress)
     }
 
-    fn generate_planned_with_execution_report(
+    fn generate_planned_with_execution(
         &self,
         req: &GenerationRequest,
         plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        mlx_gen::image_execution::complete_planned_image_report(
+        mlx_gen::image_execution::complete_planned_image_report_with_execution(
             self,
             req,
             plan,
-            scope,
+            execution,
+            observer,
             on_progress,
             || {
                 mlx_gen::image_execution::policy_debug(
@@ -1186,7 +1195,7 @@ impl Flux2 {
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
         self.validate(req)?;
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-        self.generate_planned(req, &plan, None, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 }
 
@@ -1262,14 +1271,15 @@ fn classify_upsample_output(
 }
 
 impl Flux2 {
-    /// The rich-`Result` body behind [`Generator::generate_planned`]. Kept on the crate's own
+    /// The rich-`Result` body behind [`Generator::generate_planned_with_memory_execution`]. Kept on the crate's own
     /// [`mlx_gen::Error`] so the `?` operator lifts both `mlx_rs` device exceptions and the family
     /// helpers transparently; the trait wrapper bridges the tail into [`gen_core::Error`] (epic 3720).
-    fn generate_planned_impl(
+    fn generate_planned_with_observer(
         &self,
         req: &GenerationRequest,
         plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<mlx_gen::gen_core::GenerationReport> {
         self.validate(req)?;
@@ -1299,7 +1309,25 @@ impl Flux2 {
         let steps = req.steps.unwrap_or(self.variant.default_steps()) as usize;
         let guidance = plan.guidance();
         mlx_gen::image_execution::scalar("flux2.guidance", guidance);
-        let run = mlx_gen::gen_core::RenderRun::new(plan, &req.cancel, scope);
+        let lifetimes = crate::memory_strategy::component_lifetimes(self.descriptor.id)?;
+        let driver = self.residency.stage_driver(
+            execution,
+            lifetimes,
+            request_stages_residency(self.residency.is_sequential(), req),
+            transformer_window.is_some(),
+        )?;
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(exec.observer()),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver),
+        };
+        let run =
+            mlx_gen::gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
 
         // Request-selected staging (or the Sequential load default) loads the text encoder
         // (+ dev vision tower/projector), runs any caption upsample + the prompt encode, materializes,
@@ -1308,9 +1336,7 @@ impl Flux2 {
         // eval/clear. The edit reference conditioning that must PERSIST through denoise is VAE-encoded in
         // the heavy phase (after the TE drop), byte-identical to the resident order (a deterministic,
         // TE-independent VAE encode — same hoist argument as the img2img init latents).
-        self.residency.run_request_scoped(
-            request_stages_residency(self.residency.is_sequential(), req),
-            transformer_window.is_some(),
+        driver.run_two_phase(
             &req.cancel,
             req.use_pid(),
             on_progress,
@@ -2495,7 +2521,7 @@ pub fn route_klein() -> mlx_gen::gen_core::RouteRecord {
     .with_memory_registration(KLEIN_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::klein_runtime_facts)
     .with_memory_load_validation(crate::memory_strategy::validate_klein_load)
-    .with_memory_behavior_registration(KLEIN_MEMORY_BEHAVIOR);
+    .with_memory_execution_registration(KLEIN_MEMORY_EXECUTION);
     route
 }
 
@@ -2510,7 +2536,7 @@ pub fn route_klein_edit() -> mlx_gen::gen_core::RouteRecord {
         .with_memory_registration(KLEIN_EDIT_MEMORY_REGISTRATION)
         .with_memory_runtime_facts(crate::memory_strategy::klein_runtime_facts)
         .with_memory_load_validation(crate::memory_strategy::validate_klein_load)
-        .with_memory_behavior_registration(KLEIN_EDIT_MEMORY_BEHAVIOR);
+        .with_memory_execution_registration(KLEIN_EDIT_MEMORY_EXECUTION);
     route
 }
 
@@ -2525,7 +2551,7 @@ pub fn route_klein_kv_edit() -> mlx_gen::gen_core::RouteRecord {
         .with_memory_registration(KLEIN_KV_EDIT_MEMORY_REGISTRATION)
         .with_memory_runtime_facts(crate::memory_strategy::klein_runtime_facts)
         .with_memory_load_validation(crate::memory_strategy::validate_klein_load)
-        .with_memory_behavior_registration(KLEIN_KV_EDIT_MEMORY_BEHAVIOR);
+        .with_memory_execution_registration(KLEIN_KV_EDIT_MEMORY_EXECUTION);
     route
 }
 
@@ -2538,7 +2564,7 @@ pub fn route_dev() -> mlx_gen::gen_core::RouteRecord {
     .with_render_plan(|spec, req| compile_base(Flux2Variant::Dev, spec, req))
     .with_memory_registration(DEV_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::dev_runtime_facts)
-    .with_memory_behavior_registration(DEV_MEMORY_BEHAVIOR);
+    .with_memory_execution_registration(DEV_MEMORY_EXECUTION);
     route
 }
 
@@ -2551,7 +2577,7 @@ pub fn route_dev_edit() -> mlx_gen::gen_core::RouteRecord {
     .with_render_plan(|spec, req| compile_base(Flux2Variant::DevEdit, spec, req))
     .with_memory_registration(DEV_EDIT_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::dev_runtime_facts)
-    .with_memory_behavior_registration(DEV_EDIT_MEMORY_BEHAVIOR);
+    .with_memory_execution_registration(DEV_EDIT_MEMORY_EXECUTION);
     route
 }
 
@@ -2597,39 +2623,39 @@ pub(crate) const KLEIN_KV_EDIT_MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryReg
         safety_check: crate::memory_strategy::registered_klein_safety_check,
     };
 
-pub(crate) const KLEIN_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
+pub(crate) const KLEIN_MEMORY_EXECUTION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
         provider_id: crate::config::FLUX2_KLEIN_9B_ID,
         valid_fixtures: crate::memory_strategy::registered_klein_fixture,
-        begin_request: crate::memory_strategy::registered_klein_begin_request,
+        prepare_execution: crate::memory_strategy::registered_klein_prepare_execution,
     };
 
-pub(crate) const KLEIN_EDIT_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
+pub(crate) const KLEIN_EDIT_MEMORY_EXECUTION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
         provider_id: crate::config::FLUX2_KLEIN_9B_EDIT_ID,
         valid_fixtures: crate::memory_strategy::registered_klein_fixture,
-        begin_request: crate::memory_strategy::registered_klein_begin_request,
+        prepare_execution: crate::memory_strategy::registered_klein_prepare_execution,
     };
 
-pub(crate) const KLEIN_KV_EDIT_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
+pub(crate) const KLEIN_KV_EDIT_MEMORY_EXECUTION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
         provider_id: crate::config::FLUX2_KLEIN_9B_KV_EDIT_ID,
         valid_fixtures: crate::memory_strategy::registered_klein_fixture,
-        begin_request: crate::memory_strategy::registered_klein_begin_request,
+        prepare_execution: crate::memory_strategy::registered_klein_prepare_execution,
     };
 
-pub(crate) const DEV_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
+pub(crate) const DEV_MEMORY_EXECUTION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
         provider_id: crate::config::FLUX2_DEV_ID,
         valid_fixtures: crate::memory_strategy::registered_dev_fixture,
-        begin_request: crate::memory_strategy::registered_dev_begin_request,
+        prepare_execution: crate::memory_strategy::registered_dev_prepare_execution,
     };
 
-pub(crate) const DEV_EDIT_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
+pub(crate) const DEV_EDIT_MEMORY_EXECUTION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
         provider_id: crate::config::FLUX2_DEV_EDIT_ID,
         valid_fixtures: crate::memory_strategy::registered_dev_fixture,
-        begin_request: crate::memory_strategy::registered_dev_begin_request,
+        prepare_execution: crate::memory_strategy::registered_dev_prepare_execution,
     };
 
 #[cfg(test)]
@@ -3038,28 +3064,34 @@ mod tests {
                 events.lock().unwrap().is_empty(),
                 "Sequential load must stay lazy"
             );
+            let lifetimes = crate::memory_strategy::component_lifetimes(variant.id()).unwrap();
             let run = |req: &GenerationRequest| {
                 let window = request_transformer_window(variant, &spec, req)?;
-                residency.run_request_scoped(
-                    request_stages_residency(residency.is_sequential(), req),
-                    window.is_some(),
-                    &req.cancel,
-                    false,
-                    &mut |_| {},
-                    |text| Ok(text.streamable),
-                    |_| {
-                        events
-                            .lock()
-                            .unwrap()
-                            .push(("materialize", window.is_some()));
-                        Ok(())
-                    },
-                    |heavy, encoded, _| {
-                        assert_eq!(encoded, window.is_some());
-                        assert_eq!(heavy.streamable, window.is_some());
-                        Ok(())
-                    },
-                )
+                residency
+                    .stage_driver(
+                        None,
+                        lifetimes.clone(),
+                        request_stages_residency(residency.is_sequential(), req),
+                        window.is_some(),
+                    )?
+                    .run_two_phase(
+                        &req.cancel,
+                        false,
+                        &mut |_| {},
+                        |text| Ok(text.streamable),
+                        |_| {
+                            events
+                                .lock()
+                                .unwrap()
+                                .push(("materialize", window.is_some()));
+                            Ok(())
+                        },
+                        |heavy, encoded, _| {
+                            assert_eq!(encoded, window.is_some());
+                            assert_eq!(heavy.streamable, window.is_some());
+                            Ok(())
+                        },
+                    )
             };
             let mut req = GenerationRequest {
                 memory: Some(mlx_gen::gen_core::GenerationMemory::default()),
@@ -5115,12 +5147,13 @@ mod execution_policy_tests {
         .arm();
 
         let err = model
-            .generate_planned(&req, &plan, None, &mut |_| {})
+            .generate_planned_with_memory_execution(&req, &plan, None, None, &mut |_| {})
             .unwrap_err()
             .to_string();
         assert!(err.contains("not loaded"), "unexpected error: {err}");
-        let events = std::fs::read_to_string(&events_path)
-            .expect("generate_planned must activate the armed SC-20686 session and write events");
+        let events = std::fs::read_to_string(&events_path).expect(
+            "generate_planned_with_memory_execution must activate the armed SC-20686 session and write events",
+        );
         assert!(
             events.contains("\"phase\":\"phase-window\"")
                 && events.contains("\"operation\":\"encode\"")

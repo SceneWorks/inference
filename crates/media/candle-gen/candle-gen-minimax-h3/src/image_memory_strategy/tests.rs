@@ -106,7 +106,7 @@ fn fixture_context(
     load: &LoadSpec,
     strategy: MemoryStrategy,
 ) -> MemoryRunContext {
-    (IMAGE_MEMORY_BEHAVIOR.valid_fixtures)(load, contract, strategy)
+    (image_memory_execution().valid_fixtures)(load, contract, strategy)
         .unwrap()
         .remove(0)
         .context
@@ -273,38 +273,52 @@ fn admission_refuses_the_resident_peak_and_admits_the_streamed_route_at_16_mp() 
     );
 }
 
-/// The request scope installs the selected context as this thread's attention budget and the
+/// The execution handle installs the selected context as this thread's attention budget and the
 /// window policy on the request, and clears both on drop — including after a failure.
 #[test]
-fn the_request_scope_applies_the_selected_chunk_and_window_and_cleans_up() {
+fn the_execution_handle_applies_the_selected_chunk_and_window_and_cleans_up() {
     let load = spec(LoadShape::DeferredMaterialization);
     let c = weights_free_contract(&load).unwrap();
     let context = fixture_context(&c, &load, MemoryStrategy::BoundedTransformerResidency);
     let chunk = context.selection.parameters.attention_chunk_size;
     assert_eq!(chunk, Some(IMAGE_ATTENTION_CHUNK_SIZES[0]));
-    let mut scope = registered_begin_request(None, &load, &c, &context)
-        .unwrap()
-        .unwrap();
+
+    let mut handle = registered_prepare_execution(
+        None,
+        candle_gen::candle_core::Device::Cpu,
+        &load,
+        &c,
+        &context,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(
         crate::nn::attention_budget().max_score_elements(),
         u64::from(chunk.unwrap())
     );
     // A second request on the same thread is refused while one is active.
-    assert!(registered_begin_request(None, &load, &c, &context).is_err());
-    let mut request = gen_core::GenerationRequest {
+    assert!(registered_prepare_execution(
+        None,
+        candle_gen::candle_core::Device::Cpu,
+        &load,
+        &c,
+        &context
+    )
+    .is_err());
+    let mut exec_request = gen_core::GenerationRequest {
         width: context.geometry.width,
         height: context.geometry.height,
         ..Default::default()
     };
-    scope.configure_request(&mut request).unwrap();
-    let memory = request.memory.unwrap();
+    handle.apply_to_request(&mut exec_request).unwrap();
+    let memory = exec_request.memory.unwrap();
     assert!(memory.stream_transformer_blocks && memory.chunk_attention);
     assert_eq!(memory.transformer_window_size, Some(1));
     assert_eq!(
         memory.transformer_window_component,
         Some(TransformerComponent::Both)
     );
-    drop(scope);
+    drop(handle);
     assert!(crate::memory_strategy::active_context().is_none());
     assert_eq!(
         crate::nn::attention_budget().max_score_elements(),
@@ -321,10 +335,17 @@ fn every_implemented_rung_has_a_behavior_fixture() {
         if !strategy.is_optimized() {
             continue;
         }
-        let fixtures = (IMAGE_MEMORY_BEHAVIOR.valid_fixtures)(&load, &c, *strategy).unwrap();
+        let fixtures = (image_memory_execution().valid_fixtures)(&load, &c, *strategy).unwrap();
         assert!(!fixtures.is_empty(), "{strategy:?}");
-        let scope = registered_begin_request(None, &load, &c, &fixtures[0].context).unwrap();
-        drop(scope);
+        let handle = registered_prepare_execution(
+            None,
+            candle_gen::candle_core::Device::Cpu,
+            &load,
+            &c,
+            &fixtures[0].context,
+        )
+        .unwrap();
+        drop(handle);
     }
 }
 
@@ -416,16 +437,28 @@ fn a_non_aligned_request_is_admitted_and_sized_at_its_canvas() {
         height,
         ..Default::default()
     };
-    let mut scope = registered_begin_request(None, &load, &c, &context)
-        .unwrap()
-        .unwrap();
-    scope.configure_request(&mut request(1000, 1001)).unwrap();
-    drop(scope);
-    let mut scope = registered_begin_request(None, &load, &c, &context)
-        .unwrap()
-        .unwrap();
-    assert!(scope
-        .configure_request(&mut request(canvas.0, canvas.1))
+    let mut handle = registered_prepare_execution(
+        None,
+        candle_gen::candle_core::Device::Cpu,
+        &load,
+        &c,
+        &context,
+    )
+    .unwrap()
+    .unwrap();
+    handle.apply_to_request(&mut request(1000, 1001)).unwrap();
+    drop(handle);
+    let mut handle = registered_prepare_execution(
+        None,
+        candle_gen::candle_core::Device::Cpu,
+        &load,
+        &c,
+        &context,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(handle
+        .apply_to_request(&mut request(canvas.0, canvas.1))
         .is_err());
 }
 

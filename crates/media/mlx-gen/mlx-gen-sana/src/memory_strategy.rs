@@ -39,23 +39,22 @@
 
 use mlx_gen::asset_facts::ResidentProjection;
 use mlx_gen::gen_core::{
-    DecoderTilingRealization, Error as CoreError, GenerationMemory, ImagePipelineArchitecture,
-    MemoryAssetFacts, MemoryBehaviorFixture, MemoryCalibrationIdentity, MemoryFormulaVariable,
-    MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile, ResidentRequestMemory,
-    Result as CoreResult, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
-    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteDecoderWorkspaceSpec, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
-    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
-    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteRecord, RouteStagedResidencyMode,
-    RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy,
-    RouteWindowSequentialOffload, StagedWeightSchedule, TransformerComponent,
+    ComponentLifetimes, DecoderTilingRealization, Error as CoreError, GenerationMemory,
+    ImagePipelineArchitecture, MemoryAssetFacts, MemoryBehaviorFixture, MemoryCalibrationIdentity,
+    MemoryFormulaVariable, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRunContext,
+    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile,
+    ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteDecoderWorkspaceSpec, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RoutePrerequisiteEdge,
+    RoutePrerequisiteEmission, RouteRecord, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    StagedWeightSchedule, TransformerComponent,
 };
 #[cfg(test)]
-use mlx_gen::gen_core::{
-    MemoryFormulaKind, MemoryPhase, MemoryStrategyPrerequisite, MemoryStrategySupport,
-};
+use mlx_gen::gen_core::{MemoryFormulaKind, MemoryStrategyPrerequisite};
 use mlx_gen::{LoadShape, LoadSpec, OffloadPolicy, WeightsSource};
 
 use crate::pipeline::{DECODE_OVERLAP, DECODE_TILE_EDGE};
@@ -660,7 +659,7 @@ pub(crate) fn weights_free_memory_strategy_contract(
 /// **on the production `generate` path**, at the same layer for every rung.
 ///
 /// A caller can set [`GenerationMemory`] on a request without going through
-/// `begin_memory_strategy_request`, so admission-time validation alone leaves a hole through which
+/// `prepare_memory_execution`, so admission-time validation alone leaves a hole through which
 /// an unmeasured tile edge, score budget or block cadence reaches the engine and is silently
 /// executed. Every published parameter is checked here, including rung 2's, so the three rungs are
 /// enforced in one place rather than one of them being enforced twice and the others not at all.
@@ -803,30 +802,36 @@ pub(crate) fn registered_valid_fixture(
     mlx_gen::gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
-pub(crate) fn registered_begin_request(
+pub(crate) fn component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    Ok(ComponentLifetimes::from_residency_surface(
+        &route_for_provider(provider_id)?.structure.residency,
+    ))
+}
+
+pub(crate) fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::gen_core::standard_begin_request(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    mlx_gen::gen_core::standard_prepare_execution(
         &MEMORY_PROFILE,
         provider_id,
         spec,
         contract,
         context,
-        registered_scope,
+        registered_execution,
     )
 }
 
-fn registered_scope(
+fn registered_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     _loaded_tier: mlx_gen::gen_core::MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_cleanup(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_with_cleanup(
         provider_id,
         spec,
         contract,
@@ -835,13 +840,13 @@ fn registered_scope(
     )
 }
 
-pub(crate) fn begin_request(
+pub(crate) fn prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    begin_with_cleanup(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_with_cleanup(
         provider_id,
         spec,
         contract,
@@ -850,55 +855,41 @@ pub(crate) fn begin_request(
     )
 }
 
-fn begin_with_cleanup(
+fn prepare_with_cleanup(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    mlx_gen::request_scope::begin_scope(safety_check(spec, contract, context), cleanup, move || {
-        let routes = decode_routes(provider_id)?;
-        let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-            provider_id,
-            context.geometry,
-            contract.generation_memory(&context.selection),
-            context.use_pid,
-            crate::config::SanaTransformerConfig::sana_1600m().num_layers as usize,
-            move |use_pid, edge, overlap| {
-                if use_pid {
-                    return Err(CoreError::Unsupported(format!(
-                        "{provider_id}: SANA has no PiD decoder"
-                    )));
-                }
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = component_lifetimes(provider_id)?;
+    let routes = decode_routes(provider_id)?;
+    let use_pid = context.use_pid;
+    let selection_memory = contract.generation_memory(&context.selection);
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(spec, contract, context),
+        cleanup,
+        provider_id,
+        contract,
+        context,
+        move |plan| {
+            if use_pid {
+                return Err(CoreError::Unsupported(format!(
+                    "{provider_id}: SANA has no PiD decoder"
+                )));
+            }
+            if let Some(memory) = selection_memory.filter(|memory| memory.tile_vae_decode) {
                 routes
-                    .validate(false, Some(edge), Some(overlap))
-                    .map_err(CoreError::Unsupported)
-            },
-        )?;
-        config.attention_chunk_size = contract
-            .engages(context.selection.strategy, MemoryStrategy::BoundedAttention)
-            .then(|| {
-                context
-                    .selection
-                    .parameters
-                    .attention_chunk_size
-                    .unwrap_or(ATTENTION_CHUNK_SIZE)
-            });
-        config.transformer_window = contract
-            .engages(
-                context.selection.strategy,
-                MemoryStrategy::BoundedTransformerResidency,
-            )
-            .then(|| {
-                context
-                    .selection
-                    .parameters
-                    .transformer_window_size
-                    .unwrap_or(TRANSFORMER_WINDOW_SIZE)
-            });
-        Ok(config)
-    })
+                    .validate(false, memory.decode_tile_edge, memory.decode_overlap)
+                    .map_err(CoreError::Unsupported)?;
+            }
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(
+                    crate::config::SanaTransformerConfig::sana_1600m().num_layers as usize,
+                )?)
+        },
+    )
 }
 
 pub fn declared_parameters() -> mlx_gen::gen_core::MemoryStrategyParameters {
@@ -2015,5 +2006,14 @@ mod fingerprint_pin_tests {
                 None,
             ]
         );
+    }
+
+    #[test]
+    fn sw_7014_sana_execution_registry_conforms() {
+        let registry = crate::provider_registry().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/sana".into()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 }

@@ -647,8 +647,10 @@ fn calibration_fault_drops_completed_phase_state_before_warm_recovery() {
 
 #[test]
 fn calibrated_scope_finishes_injected_error_and_a_fresh_scope_recovers() {
+    use mlx_gen::gen_core::render::RenderPhaseIdentity;
     use mlx_gen::gen_core::{
-        LoadSpec, MemoryPhase, MemoryRunOutcome, MemoryStrategy, Quant, WeightsSource,
+        LoadSpec, MemoryPhase, MemoryRunOutcome, MemoryStrategy, PhaseObserver, Quant,
+        WeightsSource,
     };
 
     fn fixture() -> (
@@ -672,49 +674,71 @@ fn calibrated_scope_finishes_injected_error_and_a_fresh_scope_recovers() {
     }
 
     let (spec, contract, fixture) = fixture();
-    let mut scope =
-        crate::memory_strategy::registered_begin_request(&spec, &contract, &fixture.context)
+    let mut handle =
+        crate::memory_strategy::registered_prepare_execution(&spec, &contract, &fixture.context)
             .unwrap()
-            .expect("the LTX provider must open a calibrated request scope");
+            .expect("the LTX provider must open a calibrated execution handle");
     let mut injected = fixture.request.clone();
-    scope.configure_request(&mut injected).unwrap();
+    handle.apply_to_request(&mut injected).unwrap();
     injected
         .memory
         .as_mut()
         .expect("the selected staged rung installs its request carrier")
         .authorize_calibration_fault(MemoryPhase::Denoise);
-    scope.enter_phase(MemoryPhase::Conditioning).unwrap();
-    scope.leave_phase(MemoryPhase::Conditioning).unwrap();
-    scope.enter_phase(MemoryPhase::Denoise).unwrap();
-    let error = finish_calibration_phase(&injected, MemoryPhase::Denoise, || Ok(()))
-        .expect_err("the authorized provider fault must escape the physical boundary");
-    scope.leave_phase(MemoryPhase::Denoise).unwrap();
-    scope
+    let phase_identity = RenderPhaseIdentity {
+        pass: 0,
+        phase: 0,
+        geometry: fixture.context.geometry,
+    };
+    let error = {
+        let mut observer = handle.execution().observer();
+        observer
+            .on_enter_phase(MemoryPhase::Conditioning, &phase_identity)
+            .unwrap();
+        observer.on_leave_phase(MemoryPhase::Conditioning).unwrap();
+        observer
+            .on_enter_phase(MemoryPhase::Denoise, &phase_identity)
+            .unwrap();
+        let error = finish_calibration_phase(&injected, MemoryPhase::Denoise, || Ok(()))
+            .expect_err("the authorized provider fault must escape the physical boundary");
+        observer.on_leave_phase(MemoryPhase::Denoise).unwrap();
+        error
+    };
+    handle
         .finish(MemoryRunOutcome::Error {
             message: error.to_string(),
         })
-        .expect("an injected provider error must complete scope cleanup");
+        .expect("an injected provider error must complete handle cleanup");
     assert!(
-        scope.finish(MemoryRunOutcome::Complete).is_err(),
-        "the error outcome must terminally finish the request scope"
+        handle.finish(MemoryRunOutcome::Complete).is_err(),
+        "the error outcome must terminally finish the execution handle"
     );
 
     let mut recovery =
-        crate::memory_strategy::registered_begin_request(&spec, &contract, &fixture.context)
+        crate::memory_strategy::registered_prepare_execution(&spec, &contract, &fixture.context)
             .unwrap()
-            .expect("a fresh provider request scope must open after the injected error");
+            .expect("a fresh provider execution handle must open after the injected error");
     let mut recovered_request = fixture.request;
-    recovery.configure_request(&mut recovered_request).unwrap();
-    recovery.enter_phase(MemoryPhase::Conditioning).unwrap();
-    recovery.leave_phase(MemoryPhase::Conditioning).unwrap();
-    recovery.enter_phase(MemoryPhase::Denoise).unwrap();
-    finish_calibration_phase(&recovered_request, MemoryPhase::Denoise, || Ok(()))
-        .expect("the subsequent unmodified provider request must recover");
-    recovery.leave_phase(MemoryPhase::Denoise).unwrap();
-    recovery.enter_phase(MemoryPhase::Decode).unwrap();
-    finish_calibration_phase(&recovered_request, MemoryPhase::Decode, || Ok(()))
-        .expect("recovery must remain healthy through decode");
-    recovery.leave_phase(MemoryPhase::Decode).unwrap();
+    recovery.apply_to_request(&mut recovered_request).unwrap();
+    {
+        let mut observer = recovery.execution().observer();
+        observer
+            .on_enter_phase(MemoryPhase::Conditioning, &phase_identity)
+            .unwrap();
+        observer.on_leave_phase(MemoryPhase::Conditioning).unwrap();
+        observer
+            .on_enter_phase(MemoryPhase::Denoise, &phase_identity)
+            .unwrap();
+        finish_calibration_phase(&recovered_request, MemoryPhase::Denoise, || Ok(()))
+            .expect("the subsequent unmodified provider request must recover");
+        observer.on_leave_phase(MemoryPhase::Denoise).unwrap();
+        observer
+            .on_enter_phase(MemoryPhase::Decode, &phase_identity)
+            .unwrap();
+        finish_calibration_phase(&recovered_request, MemoryPhase::Decode, || Ok(()))
+            .expect("recovery must remain healthy through decode");
+        observer.on_leave_phase(MemoryPhase::Decode).unwrap();
+    }
     recovery.finish(MemoryRunOutcome::Complete).unwrap();
 }
 

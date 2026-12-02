@@ -2,10 +2,8 @@
 
 use super::*;
 use candle_gen::candle_core::Device;
-use candle_gen::gen_core::{
-    GenerationRequest, MemoryGeometry, MemoryRequestScope, MemoryRunOutcome,
-};
-use candle_gen::request_scope::{CandleRequestScopeConfig, CandleRequestScopeCore};
+use candle_gen::gen_core::MemoryRunHandle;
+use candle_gen::request_scope::CandleExecutionPlan;
 use std::cell::RefCell;
 
 thread_local! {
@@ -16,12 +14,27 @@ pub(crate) fn active_context() -> Option<MemoryRunContext> {
     ACTIVE.with(|active| active.borrow().clone())
 }
 
-struct RequestScope {
-    core: CandleRequestScopeCore,
+struct ActiveH3ContextGuard {
     active: bool,
 }
 
-impl RequestScope {
+impl ActiveH3ContextGuard {
+    fn install(
+        provider_id: &str,
+        context: &MemoryRunContext,
+    ) -> candle_gen::gen_core::Result<Self> {
+        ACTIVE.with(|active| {
+            if active.borrow().is_some() {
+                return Err(candle_gen::gen_core::Error::Unsupported(format!(
+                    "{provider_id}: a memory request is already active on this thread"
+                )));
+            }
+            crate::nn::reset_attention_execution_report();
+            *active.borrow_mut() = Some(context.clone());
+            Ok(Self { active: true })
+        })
+    }
+
     fn clear(&mut self) {
         if self.active {
             let routes = crate::nn::attention_execution_report();
@@ -39,95 +52,53 @@ impl RequestScope {
     }
 }
 
-impl Drop for RequestScope {
+impl Drop for ActiveH3ContextGuard {
     fn drop(&mut self) {
         self.clear();
     }
 }
 
-impl MemoryRequestScope for RequestScope {
-    fn configure_request(
-        &mut self,
-        request: &mut GenerationRequest,
-    ) -> candle_gen::gen_core::Result<()> {
-        self.core.configure_request(request)
-    }
-
-    fn enter_phase(&mut self, phase: MemoryPhase) -> candle_gen::gen_core::Result<()> {
-        self.core.enter_phase(phase)
-    }
-
-    fn leave_phase(&mut self, phase: MemoryPhase) -> candle_gen::gen_core::Result<()> {
-        self.core.leave_phase(phase)
-    }
-
-    fn configure_decode(
-        &mut self,
-        edge: u32,
-        overlap: u32,
-        geometry: MemoryGeometry,
-    ) -> candle_gen::gen_core::Result<()> {
-        self.core.configure_decode(edge, overlap, geometry)
-    }
-
-    fn configure_attention(&mut self, size: u32) -> candle_gen::gen_core::Result<()> {
-        self.core.configure_attention(size)
-    }
-
-    fn materialize_transformer_window(
-        &mut self,
-        first: u32,
-        count: u32,
-    ) -> candle_gen::gen_core::Result<()> {
-        self.core.materialize_transformer_window(first, count)
-    }
-
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> candle_gen::gen_core::Result<()> {
-        let result = self.core.finish(outcome);
-        self.clear();
-        result
-    }
-}
-
-pub fn begin_request(
+pub(crate) fn prepare_execution(
     contract: &MemoryProviderContract,
     device: Device,
     context: &MemoryRunContext,
-) -> candle_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> candle_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
     candle_gen::request_scope::admit(super::safety_check_loaded(contract, context))?;
-    if active_context().is_some() {
-        return Err(candle_gen::gen_core::Error::Unsupported(
-            "minimax_h3: a memory request is already active on this thread".into(),
-        ));
-    }
-    let mut config = CandleRequestScopeConfig::new(
+    let sync_device = device.clone();
+    let mut plan = CandleExecutionPlan::from_contract(MODEL_ID, device, contract, context)?
+        .with_default_frames(context.geometry.frames)
+        .with_transformer_blocks(crate::dit::MiniMaxH3DitConfig::default().num_layers)?;
+    plan.execution = plan
+        .execution
+        .with_attention_chunk_size(context.selection.parameters.attention_chunk_size)
+        .with_transformer_window(context.selection.parameters.transformer_window_size);
+    Ok(Some(activate_execution(
         MODEL_ID,
-        device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        crate::dit::MiniMaxH3DitConfig::default().num_layers,
-        |_pid, edge, overlap| super::routes::validate_decode(edge, overlap),
-    )?;
-    config.default_frames = context.geometry.frames;
-    config.attention_chunk_size = context.selection.parameters.attention_chunk_size;
-    config.transformer_window = context.selection.parameters.transformer_window_size;
-    Ok(Some(activate(config, context)))
+        sync_device,
+        plan,
+        context,
+    )?))
 }
 
-/// Install `context` as this thread's selected H3 memory policy for the life of the returned
-/// scope — the attention budget (`crate::nn::attention_budget`) reads it — and observe the
-/// completed attention routes on exit. Shared by H3 video and MiniMax-H3-Image (SW-7095); the
-/// caller has already admitted the context.
-pub(crate) fn activate(
-    config: CandleRequestScopeConfig,
+/// Install `context` as this thread's selected H3 memory policy — the attention budget
+/// (`crate::nn::attention_budget`) reads it — bound to the returned [`MemoryRunHandle`] so both
+/// `finish` and early `Drop` emit attention route telemetry and restore thread state.
+pub(crate) fn activate_execution(
+    provider_id: &str,
+    device: Device,
+    plan: CandleExecutionPlan,
     context: &MemoryRunContext,
-) -> Box<dyn MemoryRequestScope> {
-    let scope = RequestScope {
-        core: CandleRequestScopeCore::new(config),
-        active: true,
-    };
-    crate::nn::reset_attention_execution_report();
-    ACTIVE.with(|active| *active.borrow_mut() = Some(context.clone()));
-    Box::new(scope)
+) -> candle_gen::gen_core::Result<MemoryRunHandle<'static>> {
+    let guard = ActiveH3ContextGuard::install(provider_id, context)?;
+    let mut active_guard = Some(guard);
+    Ok(plan.into_handle_with_action(move |_| {
+        let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+        )
+        .map_err(candle_gen::gen_core::Error::from);
+        if let Some(mut guard) = active_guard.take() {
+            guard.clear();
+        }
+        sync
+    }))
 }

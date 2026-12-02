@@ -522,7 +522,7 @@ mod tests {
         )
         .unwrap();
 
-        let run = gen_core::RenderRun::new(&plan, &cancel, None);
+        let run = gen_core::RenderRun::with_phase_observer(&plan, &cancel, None);
         run.encode(|| Ok::<_, CandleError>(())).unwrap();
         run.begin_rendering().unwrap();
         run.reset_image_denoise_phases();

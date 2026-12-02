@@ -1085,16 +1085,23 @@ mod tests {
         );
         assert!(
             stripped.contains("preview: req.preview.clone(),")
-                && stripped.contains("self.model\n            .generate_with_execution_report(")
-                && stripped.contains("fn generate_planned("),
-            "Flux1DevControlGenerator must forward req.preview and delegate to self.model.generate_with_execution_report"
+                && stripped.contains("self.model.render_with_execution_report_with_observer(")
+                && stripped.contains("fn generate_planned_with_execution("),
+            "Flux1DevControlGenerator must forward req.preview and delegate to self.model.render_with_execution_report_with_observer"
+        );
+        assert_eq!(
+            stripped
+                .matches("self.render_with_execution_report_with_observer(")
+                .count(),
+            1,
+            "the plain unadmitted attempt-report wrapper must delegate to the observer-forwarding entry"
         );
         assert_eq!(
             stripped
                 .matches("self.generate_with_injector_planned(")
                 .count(),
-            2,
-            "both unadmitted attempt-report wrappers must delegate to the unscoped planned entry"
+            1,
+            "the injector unadmitted attempt-report wrapper must delegate to the unscoped planned entry"
         );
         assert_eq!(
             stripped
@@ -1108,8 +1115,9 @@ mod tests {
             stripped
                 .matches("self.generate_with_injector_planned_scoped(")
                 .count(),
-            2,
-            "the unscoped and admitted entry points must both delegate to the one scoped body"
+            3,
+            "the observer-forwarding, unscoped injector, and admitted entry points must all \
+             delegate to the one scoped body"
         );
         assert!(
             stripped.contains("self.generate_with_injector_memory_context_planned("),

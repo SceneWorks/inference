@@ -3,19 +3,19 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use candle_gen::gen_core::{
     self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryContractSurfaceSelector,
     MemoryContractSurfaceTier, MemoryFormulaVariable, MemoryNumericTier, MemoryProviderContract,
-    MemoryRequestScope, MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
-    OffloadPolicy, Precision, ResidentRequestMemory, RouteAttentionMemorySpec,
-    RouteBlockStackMemorySpec, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
-    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, OffloadPolicy, Precision,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
+    RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, WeightsSource,
 };
 use sha2::{Digest, Sha256};
 
@@ -741,31 +741,19 @@ pub fn validate_active_request(
     })
 }
 
-struct SvdRequestScope {
-    core: candle_gen::request_scope::CandleRequestScopeCore,
-    prepared: PreparedSvdMemory,
-    evidence_revision: String,
+#[derive(Default)]
+struct ActiveSvdEvidenceGuard {
     armed: bool,
 }
 
-impl Drop for SvdRequestScope {
-    fn drop(&mut self) {
+impl ActiveSvdEvidenceGuard {
+    fn arm(&mut self, evidence: String) -> gen_core::Result<()> {
         if self.armed {
-            ACTIVE_EVIDENCE.with(|active| *active.borrow_mut() = None);
-        }
-    }
-}
-
-impl MemoryRequestScope for SvdRequestScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        let actual = request_evidence_revision(&self.prepared, request)?;
-        if actual != self.evidence_revision {
             return Err(gen_core::Error::Unsupported(format!(
-                "{}: request axes crossed after admission",
+                "{}: SVD request guard is already armed",
                 crate::MODEL_ID
             )));
         }
-        self.core.configure_request(request)?;
         ACTIVE_EVIDENCE.with(|active| {
             if active.borrow().is_some() {
                 return Err(gen_core::Error::Unsupported(format!(
@@ -773,50 +761,63 @@ impl MemoryRequestScope for SvdRequestScope {
                     crate::MODEL_ID
                 )));
             }
-            *active.borrow_mut() = Some(actual);
+            *active.borrow_mut() = Some(evidence);
             Ok(())
         })?;
         self.armed = true;
         Ok(())
     }
 
-    candle_gen::gen_core::delegate_memory_request_scope!(core);
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        let result = self.core.finish(outcome);
+    fn clear(&mut self) {
         if self.armed {
             ACTIVE_EVIDENCE.with(|active| *active.borrow_mut() = None);
             self.armed = false;
         }
-        result
     }
 }
 
-pub fn begin_request<'a>(
-    prepared: &'a PreparedSvdMemory,
+impl Drop for ActiveSvdEvidenceGuard {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+pub fn prepare_execution(
+    prepared: &PreparedSvdMemory,
     device: candle_gen::candle_core::Device,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + 'a>>> {
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     validate_context(prepared, context)?;
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+    let sync_device = device.clone();
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
         crate::MODEL_ID,
         device,
-        context.geometry,
-        prepared.contract.generation_memory(&context.selection),
-        false,
-        0,
-        |_pid, _edge, _overlap| {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: bounded decode is Missing",
+        &prepared.contract,
+        context,
+    )?
+    .with_default_frames(context.geometry.frames)
+    .with_transformer_blocks(0)?;
+    let active_guard = Arc::new(Mutex::new(ActiveSvdEvidenceGuard::default()));
+    let prepared_for_apply = prepared.clone();
+    let evidence_for_apply = context.evidence_revision.clone();
+    let guard_for_apply = Arc::clone(&active_guard);
+    let plan = plan.with_on_apply(move |_execution, request| {
+        let actual = request_evidence_revision(&prepared_for_apply, request)?;
+        if actual != evidence_for_apply {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{}: request axes crossed after admission",
                 crate::MODEL_ID
-            )))
-        },
-    )?;
-    config.default_frames = context.geometry.frames;
-    Ok(Some(Box::new(SvdRequestScope {
-        core: candle_gen::request_scope::CandleRequestScopeCore::new(config),
-        prepared: prepared.clone(),
-        evidence_revision: context.evidence_revision.clone(),
-        armed: false,
+            )));
+        }
+        candle_gen::lock_recover(&guard_for_apply).arm(actual)
+    });
+    Ok(Some(plan.into_handle_with_action(move |_| {
+        let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
+        )
+        .map_err(candle_gen::gen_core::Error::from);
+        candle_gen::lock_recover(&active_guard).clear();
+        sync
     })))
 }
 
@@ -838,7 +839,9 @@ pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_gen::gen_core::{Conditioning, Image, MemoryStrategySupport, OffloadPolicy, Quant};
+    use candle_gen::gen_core::{
+        Conditioning, Image, MemoryRunOutcome, MemoryStrategySupport, OffloadPolicy, Quant,
+    };
 
     fn write_safetensors(path: &Path, shape: &[usize], fp16: bool) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1358,5 +1361,86 @@ mod tests {
         let mut crossed_repo = spec.clone();
         crossed_repo.weights = WeightsSource::Dir(decoy_root);
         assert!(PreparedSvdMemory::prepare(&crossed_repo).is_err());
+    }
+
+    #[test]
+    fn prepare_execution_arms_and_clears_active_evidence_on_finish_and_drop() {
+        let (_tmp, spec) = fixture();
+        let prepared = PreparedSvdMemory::prepare(&spec).unwrap();
+        let mut req = request();
+        let mut context = gen_core::MemoryRunContext {
+            selection: prepared
+                .contract
+                .representative_selection(MemoryStrategy::Resident, prepared.numeric_tier(), false)
+                .unwrap(),
+            optimization_authority: gen_core::MemoryOptimizationAuthority::Resident,
+            calibration_abi: gen_core::MEMORY_CALIBRATION_ABI,
+            calibration_fingerprint: String::new(),
+            load_shape: prepared.contract.load_shape,
+            mode: gen_core::MemoryMode::Other("image_to_video".into()),
+            has_reference: true,
+            use_pid: false,
+            has_phases: false,
+            geometry: gen_core::MemoryGeometry {
+                width: req.width,
+                height: req.height,
+                frames: req.frames.unwrap(),
+                batch: req.count,
+                reference_count: 1,
+            },
+            reference_resources: None,
+            overlay: None,
+            budget: gen_core::MemoryBudget {
+                total_bytes: 8192,
+                committed_bytes: 512,
+                reclaimable_bytes: 128,
+                reserved_headroom_bytes: 256,
+            },
+            predicted_peak_bytes: 2048,
+            cache_state: gen_core::MemoryCacheState::Cold,
+            evidence_revision: request_evidence_revision(&prepared, &req).unwrap(),
+            low_res_start: None,
+        };
+
+        let mut handle =
+            prepare_execution(&prepared, candle_gen::candle_core::Device::Cpu, &context)
+                .unwrap()
+                .unwrap();
+        // Crossed request axes refuse before arming TLS.
+        let mut crossed_req = req.clone();
+        crossed_req.seed = Some(999);
+        assert!(handle.apply_to_request(&mut crossed_req).is_err());
+        assert!(ACTIVE_EVIDENCE.with(|a| a.borrow().is_none()));
+
+        handle.apply_to_request(&mut req).unwrap();
+        assert!(ACTIVE_EVIDENCE.with(|a| a.borrow().is_some()));
+        // Validating active request succeeds when request carries memory; another concurrent
+        // preparation cannot arm while active.
+        let mut active_req = req.clone();
+        active_req.memory = Some(gen_core::GenerationMemory::default());
+        validate_active_request(&prepared, &active_req).unwrap();
+        let mut second =
+            prepare_execution(&prepared, candle_gen::candle_core::Device::Cpu, &context)
+                .unwrap()
+                .unwrap();
+        assert!(second.apply_to_request(&mut req).is_err());
+        drop(second);
+        // Dropping the unarmed second handle must not clear the first handle's armed evidence.
+        assert!(ACTIVE_EVIDENCE.with(|a| a.borrow().is_some()));
+
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
+        assert!(ACTIVE_EVIDENCE.with(|a| a.borrow().is_none()));
+
+        // Drop cleanup clears TLS when finish() is skipped.
+        context.evidence_revision = request_evidence_revision(&prepared, &req).unwrap();
+        {
+            let mut drop_handle =
+                prepare_execution(&prepared, candle_gen::candle_core::Device::Cpu, &context)
+                    .unwrap()
+                    .unwrap();
+            drop_handle.apply_to_request(&mut req).unwrap();
+            assert!(ACTIVE_EVIDENCE.with(|a| a.borrow().is_some()));
+        }
+        assert!(ACTIVE_EVIDENCE.with(|a| a.borrow().is_none()));
     }
 }

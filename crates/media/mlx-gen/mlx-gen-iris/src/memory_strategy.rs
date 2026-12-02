@@ -63,23 +63,26 @@ use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 use mlx_gen::gen_core::MemoryBehaviorRoute;
 #[cfg(test)]
 use mlx_gen::gen_core::MemoryContractSurfaceTier;
+#[cfg(test)]
+use mlx_gen::gen_core::MemoryRunOutcome;
 use mlx_gen::gen_core::{
-    self, adapter_stack_resident_bytes, AdapterResidencyMode, Error as CoreError, LoadShape,
-    MemoryArchitectureFacts, MemoryAssetFacts, MemoryBehaviorFixture, MemoryCalibrationIdentity,
-    MemoryComponentKind, MemoryContractSurfaceSpec, MemoryFixtureMode, MemoryFixtureOverlay,
-    MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
-    MemoryPhase, MemoryProfileFixtures, MemoryProfileGates, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, Precision, ProviderMemoryProfile, ResidentRequestMemory, Result as CoreResult,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
-    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    self, adapter_stack_resident_bytes, AdapterResidencyMode, ComponentLifetimes,
+    Error as CoreError, LoadShape, MemoryArchitectureFacts, MemoryAssetFacts,
+    MemoryBehaviorFixture, MemoryCalibrationIdentity, MemoryComponentKind,
+    MemoryContractSurfaceSpec, MemoryExecutionRegistration, MemoryFixtureMode,
+    MemoryFixtureOverlay, MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaVariable,
+    MemoryMode, MemoryNumericTier, MemoryPhase, MemoryProfileFixtures, MemoryProfileGates,
+    MemoryProviderContract, MemoryResidentComponent, MemoryRunContext, MemoryRunHandle,
+    MemorySafetyDecision, MemoryStrategy, Precision, ProviderMemoryProfile, ResidentRequestMemory,
+    Result as CoreResult, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
     RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RouteStagedResidencyMode,
     RouteStaticActivationWidth, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
     RouteWindowOverlayPolicy, RouteWindowSequentialOffload, StagedWeightSchedule,
 };
-use mlx_gen::gen_core::{GenerationRequest, MemoryGeometry, MemoryRunOutcome};
+use mlx_gen::gen_core::{GenerationRequest, MemoryGeometry};
 use mlx_gen::LoadSpec;
 
 use crate::depth::DEPTH_MODEL_ID;
@@ -1233,108 +1236,143 @@ pub fn request_images(request: &GenerationRequest) -> u64 {
     request.prompt_batch.len().max(1) as u64 * u64::from(request.count)
 }
 
-/// The generation request scope: the shared MLX lifecycle, plus the one axis the shared geometry
-/// check cannot see. A prompt batch denoises its rows **together** (one batched solve per `count`
-/// repetition) and every repetition's samples stay live until the final conversion, so the
-/// admitted `MemoryGeometry::batch` bounds the request's total images ([`request_images`]), not
-/// `count` alone — an admitted single-image request cannot be widened into an N-row batch at N
-/// times the activation.
-struct GenerationRequestScope {
-    core: mlx_gen::request_scope::MlxRequestScopeCore,
-    admitted_images: u32,
+/// R1 component lifetimes from the target Iris route's declared [`ResidencySurface`].
+pub(crate) fn iris_component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    let surface = match task_of(provider_id)? {
+        IrisTask::Generation => crate::model::route().structure.residency,
+        IrisTask::Depth => crate::model::route_depth().structure.residency,
+        IrisTask::Restoration => crate::model::route_restore().structure.residency,
+    };
+    Ok(ComponentLifetimes::from_residency_surface(&surface))
 }
 
-impl MemoryRequestScope for GenerationRequestScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> CoreResult<()> {
+/// Request-level image-count bound that the shared geometry check cannot see: a prompt batch
+/// denoises its rows **together** (one batched solve per `count` repetition) and every repetition's
+/// samples stay live until final conversion, so admitted `MemoryGeometry::batch` bounds
+/// [`request_images`].
+fn generation_request_validator(
+    admitted_images: u32,
+) -> impl Fn(&GenerationRequest) -> CoreResult<()> + 'static {
+    move |request| {
         let images = request_images(request);
-        if images > u64::from(self.admitted_images) {
+        if images > u64::from(admitted_images) {
             return Err(CoreError::Unsupported(format!(
                 "{MODEL_ID}: the request renders {images} images ({} prompts x count {}) but was \
-                 admitted for {}; a prompt batch denoises its rows together, so each one is a \
-                 batch row of the admitted geometry",
+                 admitted for {admitted_images}; a prompt batch denoises its rows together, so \
+                 each one is a batch row of the admitted geometry",
                 request.prompt_batch.len().max(1),
                 request.count,
-                self.admitted_images
             )));
         }
-        self.core.configure_request(request)
-    }
-    mlx_gen::gen_core::delegate_memory_request_scope!(core);
-
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> CoreResult<()> {
-        self.core.finish(outcome)
+        Ok(())
     }
 }
 
-/// The executable admission seam. Generation opens the shared MLX request scope, whose
-/// `configure_request` bounds the request's images by the admitted batch and writes the admitted
-/// `GenerationMemory` onto the request that [`crate::model::Iris3b`] then honours. Depth and restoration run their resident baseline only
-/// and take no `GenerationRequest`, so an admitted request needs no scope.
-pub(crate) fn registered_begin_request(
+/// The executable admission seam (`SW-7014`). Generation opens the shared MLX execution plan whose
+/// request validator bounds the request's images by the admitted batch and whose non-destructive
+/// merge writes the admitted `GenerationMemory` onto the request that [`crate::model::Iris3b`]
+/// honours. Depth and restoration run their resident baseline only (unless rung-4 windowed) and take
+/// no `GenerationRequest`, so an admitted resident request opens no execution handle.
+pub(crate) fn registered_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    // The requested tier names no route, and the scope derives its route from the contract, so the
-    // family id stands in for the three route ids here.
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        MODEL_ID,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         spec,
         contract,
         context,
-        admitted_scope,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
     )
 }
 
-fn admitted_scope(
+pub(crate) fn prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+fn prepare_execution_with_cleanup(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let hook = match cleanup {
+        mlx_gen::request_scope::MlxScopeCleanup::None => admitted_execution_none,
+        mlx_gen::request_scope::MlxScopeCleanup::Device => admitted_execution_device,
+    };
+    gen_core::standard_prepare_execution(&MEMORY_PROFILE, MODEL_ID, spec, contract, context, hook)
+}
+
+fn admitted_execution_none(
+    family_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    loaded_tier: MemoryNumericTier,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    admitted_execution(
+        family_id,
+        spec,
+        contract,
+        context,
+        loaded_tier,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+fn admitted_execution_device(
+    family_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    loaded_tier: MemoryNumericTier,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    admitted_execution(
+        family_id,
+        spec,
+        contract,
+        context,
+        loaded_tier,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+fn admitted_execution(
     _family_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     _loaded_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
     let task = task_of(&contract.provider_id)?;
     let windowed = context.selection.strategy == MemoryStrategy::BoundedTransformerResidency;
-    // The encoder-free routes take no `GenerationRequest`: their only request-scoped lever is the
-    // rung-4 window their deferred load runs, whose window bookkeeping the shared scope owns.
     if !task.uses_text_encoder() && !windowed {
         return Ok(None);
     }
     let id = provider_id(task);
-    let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-        id,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        // The trunk depth when the contract knows the checkpoint; weights-free, the window
-        // bookkeeping is bounded by the loaded stacks themselves.
-        contract
-            .architecture_facts
-            .transformer_blocks
-            .map_or(u32::MAX as usize, |blocks| blocks as usize),
-        move |_use_pid, _edge, _overlap| {
-            Err(CoreError::Unsupported(format!(
-                "{id}: pixel space has no decoder to tile"
-            )))
-        },
-    )?;
-    config.attention_chunk_size = config.memory.and_then(|m| m.attention_chunk_size);
-    config.load_shape = contract.load_shape;
-    config.transformer_window = windowed
-        .then_some(())
-        .and(context.selection.parameters.transformer_window_size);
-    let core = mlx_gen::request_scope::MlxRequestScopeCore::with_cleanup(
-        config,
-        mlx_gen::request_scope::MlxScopeCleanup::Device,
-    );
-    if !task.uses_text_encoder() {
-        return Ok(Some(Box::new(core)));
+    let blocks = contract
+        .architecture_facts
+        .transformer_blocks
+        .map_or(u32::MAX as usize, |blocks| blocks as usize);
+    let lifetimes = iris_component_lifetimes(id)?;
+    let mut plan = mlx_gen::request_scope::MlxExecutionPlan::from_contract(id, contract, context)?
+        .with_component_lifetimes(Some(lifetimes))
+        .with_transformer_blocks(blocks)?;
+    plan.authorize_selected_geometry_decode(contract, context)?;
+    if task.uses_text_encoder() {
+        plan = plan.with_request_validator(generation_request_validator(context.geometry.batch));
     }
-    Ok(Some(Box::new(GenerationRequestScope {
-        core,
-        admitted_images: context.geometry.batch,
-    })))
+    Ok(Some(plan.into_handle(cleanup)))
 }
 
 /// The registry-load surface the two encoder-free routes witness: the one dense tier (their
@@ -1374,26 +1412,26 @@ pub const RESTORE_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
         safety_check,
     };
 
-/// Generation: the provider-owned valid fixtures and the executable admission seam.
-pub const MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+/// Generation: the R1/execution admission registration (`SW-7014`).
+pub const MEMORY_EXECUTION_REGISTRATION: MemoryExecutionRegistration =
+    MemoryExecutionRegistration {
         provider_id: MODEL_ID,
         valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
+        prepare_execution: registered_prepare_execution,
     };
-/// Depth: the behavior seam (no optimized rung, so no fixtures and no request scope).
-pub const DEPTH_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+/// Depth: the R1/execution registration (`SW-7014`).
+pub const DEPTH_MEMORY_EXECUTION_REGISTRATION: MemoryExecutionRegistration =
+    MemoryExecutionRegistration {
         provider_id: DEPTH_MODEL_ID,
         valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
+        prepare_execution: registered_prepare_execution,
     };
-/// Restoration: the behavior seam (no optimized rung, so no fixtures and no request scope).
-pub const RESTORE_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+/// Restoration: the R1/execution registration (`SW-7014`).
+pub const RESTORE_MEMORY_EXECUTION_REGISTRATION: MemoryExecutionRegistration =
+    MemoryExecutionRegistration {
         provider_id: RESTORE_MODEL_ID,
         valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
+        prepare_execution: registered_prepare_execution,
     };
 
 #[cfg(test)]
@@ -1931,7 +1969,7 @@ mod tests {
     /// A prompt batch denoises its rows together, so the admitted batch bounds
     /// `prompts x count`, not `count` alone.
     ///
-    /// *Mutation that reds this:* opening the bare `MlxRequestScopeCore` (it checks only
+    /// *Mutation that reds this:* opening the bare `MlxExecutionPlan` without the batch check (it checks only
     /// `count <= batch`, so a four-prompt request is admitted on a one-image admission).
     #[test]
     fn the_generation_scope_bounds_a_prompt_batch_by_the_admitted_batch() {
@@ -1951,11 +1989,11 @@ mod tests {
                 request_images(&request),
                 prompts.max(1) as u64 * u64::from(count)
             );
-            let mut scope = registered_begin_request(&spec, &contract, &context)
+            let mut handle = registered_prepare_execution(&spec, &contract, &context)
                 .unwrap()
                 .unwrap();
-            let result = scope.configure_request(&mut request);
-            scope.finish(MemoryRunOutcome::Complete).unwrap();
+            let result = handle.apply_to_request(&mut request);
+            handle.finish(MemoryRunOutcome::Complete).unwrap();
             result.map(|()| request.memory)
         };
         // No prompt batch is one row per `count`.
@@ -2192,11 +2230,11 @@ mod tests {
                 .unwrap()
                 .remove(0);
         assert_eq!(fixture.context.mode, MemoryMode::TextToImage);
-        let mut scope = registered_begin_request(&spec, &contract, &fixture.context)
+        let mut handle = registered_prepare_execution(&spec, &contract, &fixture.context)
             .unwrap()
-            .expect("generation opens a request scope");
+            .expect("generation opens a memory execution handle");
         assert_eq!(fixture.request.memory, None);
-        scope.configure_request(&mut fixture.request).unwrap();
+        handle.apply_to_request(&mut fixture.request).unwrap();
         assert_eq!(
             fixture.request.memory,
             Some(GenerationMemory {
@@ -2205,22 +2243,24 @@ mod tests {
             })
         );
         assert!(crate::model::stage_residency_for(&spec, &fixture.request));
-        // Pixel space: there is no decoder for a scope to tile.
-        assert!(scope
-            .configure_decode(1024, 64, fixture.context.geometry)
-            .is_err());
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        assert_eq!(handle.execution().decode_tile, None);
+        let mut bounded_decode = fixture.context.clone();
+        bounded_decode.selection.strategy = MemoryStrategy::BoundedDecode;
+        bounded_decode.selection.parameters.decode_tile_edge = Some(1024);
+        bounded_decode.selection.parameters.decode_overlap = Some(64);
+        assert!(registered_prepare_execution(&spec, &contract, &bounded_decode).is_err());
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
 
         // A resident selection leaves the request untouched: the load policy decides.
         let resident = context(IrisTask::Generation, &contract, MemoryStrategy::Resident);
         let mut request = MemoryBehaviorFixture::new(resident.clone()).request;
-        let mut scope = registered_begin_request(&spec, &contract, &resident)
+        let mut handle = registered_prepare_execution(&spec, &contract, &resident)
             .unwrap()
             .unwrap();
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
         assert_eq!(request.memory, None);
         assert!(!crate::model::stage_residency_for(&spec, &request));
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
 
         for task in [IrisTask::Depth, IrisTask::Restoration] {
             let contract = weights_free(task);
@@ -2230,12 +2270,12 @@ mod tests {
                     .is_empty());
             }
             let own = context(task, &contract, MemoryStrategy::Resident);
-            assert!(registered_begin_request(&spec, &contract, &own)
+            assert!(registered_prepare_execution(&spec, &contract, &own)
                 .unwrap()
                 .is_none());
             let mut foreign = own;
             foreign.mode = MemoryMode::TextToImage;
-            assert!(registered_begin_request(&spec, &contract, &foreign).is_err());
+            assert!(registered_prepare_execution(&spec, &contract, &foreign).is_err());
         }
     }
 
@@ -2260,14 +2300,14 @@ mod tests {
         .unwrap();
         at.selection.parameters.stage_residency = Some(true);
         let mut request = MemoryBehaviorFixture::new(at.clone()).request;
-        let mut scope = registered_begin_request(&spec, &contract, &at)
+        let mut handle = registered_prepare_execution(&spec, &contract, &at)
             .unwrap()
             .unwrap();
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
         let controls = request.memory.unwrap();
         assert!(controls.stage_residency && controls.chunk_attention);
         assert_eq!(controls.attention_chunk_size, Some(ATTENTION_CHUNK_SIZE));
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
         at.budget = gen_core::MemoryBudget {
             total_bytes: 4096 << 20,
             committed_bytes: 0,
@@ -2290,7 +2330,7 @@ mod tests {
                     safety_check(&spec, &contract, &at),
                     MemorySafetyDecision::Reject { .. }
                 ));
-                assert!(registered_begin_request(&spec, &contract, &at).is_err());
+                assert!(registered_prepare_execution(&spec, &contract, &at).is_err());
             }
         }
         assert_eq!(largest, Some(768));
@@ -2323,11 +2363,11 @@ mod tests {
                 "{id}: route must declare structure.memory_contract"
             );
         }
-        let behaviors: Vec<_> = registry
-            .memory_behavior_registrations()
+        let executions: Vec<_> = registry
+            .memory_execution_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        assert_eq!(behaviors, ids);
+        assert_eq!(executions, ids);
 
         let surfaces = registry.memory_contract_surfaces().unwrap();
         // Generation: three tiers x two policies x two load shapes (sc-26266, rung 4); depth and
@@ -2357,10 +2397,9 @@ mod tests {
             LoadShape::EagerMaterialization,
             LoadShape::DeferredMaterialization,
         ] {
-            gen_core_testkit::memory_strategy_registry_conformance(
-                &registry,
-                &sentinel().with_load_shape(load_shape),
-            );
+            let spec = sentinel().with_load_shape(load_shape);
+            gen_core_testkit::memory_strategy_registry_conformance(&registry, &spec);
+            gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
         }
         // Measurement-only carrier: nothing derived is filed as an activation anchor.
         assert_eq!(

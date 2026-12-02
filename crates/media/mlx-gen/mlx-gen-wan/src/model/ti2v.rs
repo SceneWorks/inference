@@ -201,7 +201,7 @@ impl Wan {
     fn generate_execution_attempt(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
         // SC-20686 Metal lane: a direct `generate_impl` call unless a campaign is armed.
@@ -211,7 +211,7 @@ impl Wan {
             self.descriptor.id,
             || mlx_gen::sc20686::RequestFacts::from_request(req),
             on_progress,
-            |on_progress| self.generate_impl(req, scope, on_progress),
+            |on_progress| self.generate_impl(req, observer, on_progress),
         )
         .map_err(Into::into)
     }
@@ -271,7 +271,7 @@ impl Generator for Wan {
         req: &mlx_gen::GenerationRequest,
         on_progress: &mut dyn FnMut(mlx_gen::Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        self.generate_with_scoped_execution_report(req, None, on_progress)
+        self.generate_with_memory_execution(req, None, None, on_progress)
     }
 
     fn generate_with_report(
@@ -291,14 +291,28 @@ impl Generator for Wan {
         Ok(report)
     }
 
-    fn generate_with_scoped_execution_report(
+    fn generate_with_memory_execution(
         &self,
         req: &mlx_gen::GenerationRequest,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(mlx_gen::Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(exec.observer()),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver),
+        };
         mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
-            let output = self.generate_execution_attempt(req, scope, &mut |event| {
+            let output = self.generate_execution_attempt(req, active_observer, &mut |event| {
                 mlx_gen::video_execution::without_capture(|| on_progress(event));
             })?;
             let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
@@ -357,17 +371,18 @@ impl Generator for Wan {
         crate::memory_strategy::safety_check(contract, tier, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
         if let Some(prepared) = &self.i2v_memory {
-            return crate::i2v_memory_strategy::begin_request(prepared, context);
+            return crate::i2v_memory_strategy::prepare_execution(prepared, context);
         }
         let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
             return Ok(None);
         };
-        crate::memory_strategy::begin_request(contract, tier, context)
+        crate::memory_strategy::prepare_execution(contract, tier, context)
     }
 }

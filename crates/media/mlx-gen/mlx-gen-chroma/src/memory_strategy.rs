@@ -62,11 +62,11 @@
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 use mlx_gen::gen_core::{
     self, adapter_stack_resident_bytes, standard_memory_strategy_safety_check,
-    AdapterResidencyMode, Error as CoreError, LoadShape, LoadSpec, MemoryCalibrationIdentity,
-    MemoryComponentKind, MemoryMode, MemoryNumericTier, MemoryPhase, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory, RouteMemoryRuntimeFacts,
-    TransformerComponent,
+    AdapterResidencyMode, ComponentLifetimes, Error as CoreError, LoadShape, LoadSpec,
+    MemoryCalibrationIdentity, MemoryComponentKind, MemoryMode, MemoryNumericTier, MemoryPhase,
+    MemoryProviderContract, MemoryResidentComponent, MemoryRunContext, MemoryRunHandle,
+    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory,
+    RouteMemoryRuntimeFacts, TransformerComponent,
 };
 #[cfg(test)]
 use mlx_gen::gen_core::{
@@ -915,54 +915,43 @@ pub(crate) fn registered_fixture(
     Ok(vec![mlx_gen::gen_core::MemoryBehaviorFixture::new(context)])
 }
 
-fn begin_request_with_cleanup(
+pub(crate) fn component_lifetimes(
+    provider_id: &str,
+) -> mlx_gen::gen_core::Result<ComponentLifetimes> {
+    let variant = variant_for(provider_id)?;
+    Ok(ComponentLifetimes::from_residency_surface(
+        &variant.route_record().structure.residency,
+    ))
+}
+
+fn prepare_execution_with_cleanup(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::request_scope::begin_scope(safety_check(spec, contract, context), cleanup, move || {
-        let provider = provider_static(&contract.provider_id)?;
-        let routes = decode_routes(provider)?;
-        let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-            provider,
-            context.geometry,
-            contract.generation_memory(&context.selection),
-            context.use_pid,
-            window_stack_depth(),
-            move |use_pid, edge, overlap| {
-                routes
-                    .validate(use_pid, Some(edge), Some(overlap))
-                    .map_err(CoreError::Unsupported)?;
-                let pid_edges = mlx_gen_pid::DecodeRoutes::pid_edges();
-                mlx_gen::request_scope::qualify_r2_decode_routes_with_law(
-                    provider,
-                    &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
-                    use_pid,
-                    routes.native_edges(),
-                    DECODE_OVERLAP,
-                    &pid_edges,
-                    mlx_gen_pid::DecodeRoutes::pid_overlap(),
-                    edge,
-                    overlap,
-                )
-            },
-        )?;
-        config.load_shape = context.load_shape;
-        mlx_gen::request_scope::authorize_selected_geometry_decode(&mut config, contract, context)?;
-        config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-        config.transformer_window =
-            mlx_gen::request_scope::selected_transformer_window(contract, context);
-        Ok(config)
-    })
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let provider = provider_static(&contract.provider_id)?;
+    let lifetimes = component_lifetimes(provider)?;
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(spec, contract, context),
+        cleanup,
+        provider,
+        contract,
+        context,
+        move |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(window_stack_depth())?)
+        },
+    )
 }
 
-pub(crate) fn registered_begin_request(
+pub(crate) fn registered_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_with_cleanup(
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         spec,
         contract,
         context,
@@ -970,12 +959,12 @@ pub(crate) fn registered_begin_request(
     )
 }
 
-pub(crate) fn begin_request(
+pub(crate) fn prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_with_cleanup(
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         spec,
         contract,
         context,
@@ -1816,10 +1805,10 @@ mod tests {
             safety_check(&surface.spec, &contract, &fixture.context),
             MemorySafetyDecision::Accept
         ));
-        let mut scope = registered_begin_request(&surface.spec, &contract, &fixture.context)
+        let mut handle = registered_prepare_execution(&surface.spec, &contract, &fixture.context)
             .unwrap()
             .unwrap();
-        scope.configure_request(&mut fixture.request).unwrap();
+        handle.apply_to_request(&mut fixture.request).unwrap();
         let memory = fixture.request.memory.expect("rung 4 request memory");
         assert!(memory.stage_residency);
         assert!(memory.stream_transformer_blocks);
@@ -1827,11 +1816,13 @@ mod tests {
 
     #[test]
     fn the_request_scope_admits_only_the_published_parameter_domains() {
+        use mlx_gen::gen_core::PhaseObserver;
+
         let spec = streamable_spec();
         let contract = weights_free_contract(crate::CHROMA1_BASE_ID, &spec).unwrap();
 
         // Rung 2 is Missing, so it publishes no behavioral fixture at all — a caller cannot reach a
-        // bounded decode through the contract, and the request scope's decode validator refuses
+        // bounded decode through the contract, and the execution observer refuses
         // every geometry unconditionally.
         assert!(
             registered_fixture(&spec, &contract, MemoryStrategy::BoundedDecode)
@@ -1854,10 +1845,10 @@ mod tests {
         )
         .unwrap()
         .remove(0);
-        let mut scope = registered_begin_request(&spec, &contract, &fixture.context)
+        let mut handle = registered_prepare_execution(&spec, &contract, &fixture.context)
             .unwrap()
             .unwrap();
-        scope.configure_request(&mut fixture.request).unwrap();
+        handle.apply_to_request(&mut fixture.request).unwrap();
         let memory = fixture.request.memory.expect("rung 4 request memory");
         assert!(memory.stage_residency, "rung 4 must engage rung 1");
         assert!(memory.stream_transformer_blocks);
@@ -1866,8 +1857,16 @@ mod tests {
             Some(TRANSFORMER_WINDOW_COMPONENT)
         );
         let window = memory.transformer_window_size.expect("selected cadence");
-        scope.materialize_transformer_window(0, window).unwrap();
-        assert!(scope.materialize_transformer_window(1, window).is_err() || window == 1);
+        let mut observer = handle.execution().observer();
+        observer
+            .on_materialize_transformer_window(0, window)
+            .unwrap();
+        assert!(
+            observer
+                .on_materialize_transformer_window(1, window)
+                .is_err()
+                || window == 1
+        );
     }
 
     #[test]
@@ -2025,13 +2024,18 @@ mod tests {
             safety_check(&spec, &native_contract, &native_ctx),
             MemorySafetyDecision::Accept
         );
-        let mut scope = registered_begin_request(&spec, &native_contract, &native_ctx)
+        let mut handle = registered_prepare_execution(&spec, &native_contract, &native_ctx)
             .unwrap()
             .unwrap();
-        scope
-            .configure_decode(512, 128, native_ctx.geometry)
-            .unwrap();
-        scope
+        {
+            use mlx_gen::gen_core::PhaseObserver;
+            handle
+                .execution()
+                .observer()
+                .on_configure_decode(512, 128, native_ctx.geometry)
+                .unwrap();
+        }
+        handle
             .finish(mlx_gen::gen_core::MemoryRunOutcome::Complete)
             .unwrap();
 
@@ -2228,6 +2232,15 @@ mod tests {
         assert_eq!(window_stack_depth(), cfg.num_single_layers);
         assert!(window_stack_depth() >= cfg.num_layers);
         assert!(window_stack_depth() >= mlx_gen::towers::t5::T5_BLOCKS);
+    }
+
+    #[test]
+    fn sw_7014_chroma_execution_registry_conforms() {
+        let registry = crate::provider_registry().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/chroma".into()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 }
 

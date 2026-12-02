@@ -45,7 +45,7 @@
 use mlx_gen::gen_core::{
     self, ArtifactSeal, Error as CoreError, MemoryCalibrationIdentity, MemoryFormulaVariable,
     MemoryMode, MemoryNumericTier, MemoryOptimizationAuthority, MemoryPhase,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemorySafetyDecision,
+    MemoryProviderContract, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
     MemoryStrategy, ResidentRequestMemory, Result as CoreResult, RouteMemoryRuntimeFacts,
     TransformerComponent,
 };
@@ -1416,37 +1416,20 @@ pub(crate) fn validate_direct_operation_identity(
     )))
 }
 
-pub(crate) fn begin_request(
+pub(crate) fn prepare_execution(
     provider_id: &'static str,
     contract: &MemoryProviderContract,
     quant: Option<Quant>,
     context: &MemoryRunContext,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    // The one place a refused route becomes a TYPED error. `MemorySafetyDecision::Reject` carries an
-    // already-rendered string, so the route gate deliberately hands back plain reasons (see
-    // `safety_check`) and the `unsupported: ` prefix is applied exactly once, here.
-    mlx_gen::request_scope::begin_scope(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
         safety_check(contract, quant, context),
         cleanup,
-        move || {
-            let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-                provider_id,
-                context.geometry,
-                contract.generation_memory(&context.selection),
-                context.use_pid,
-                42,
-                move |_use_pid, _edge, _overlap| {
-                    Err(CoreError::Unsupported(format!(
-                        "{provider_id}: bounded decode is structurally not applicable"
-                    )))
-                },
-            )?;
-            config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-            config.transformer_window =
-                mlx_gen::request_scope::selected_transformer_window(contract, context);
-            Ok(config)
-        },
+        provider_id,
+        contract,
+        context,
+        |plan| plan.with_transformer_blocks(42),
     )
 }
 
@@ -1458,30 +1441,30 @@ pub(crate) fn registered_valid_fixture(
     mlx_gen::gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
-pub(crate) fn registered_begin_request(
+pub(crate) fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::gen_core::standard_begin_request(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    mlx_gen::gen_core::standard_prepare_execution(
         &MEMORY_PROFILE,
         provider_id,
         spec,
         contract,
         context,
-        registered_scope,
+        registered_execution,
     )
 }
 
-fn registered_scope(
+fn registered_execution(
     provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     loaded_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution(
         provider_id,
         contract,
         loaded_tier.quant,
@@ -2172,7 +2155,7 @@ mod tests {
                             "{label}"
                         );
                         assert!(
-                            begin_request(
+                            prepare_execution(
                                 provider_id,
                                 &contract,
                                 Some(Quant::Q8),
@@ -2375,7 +2358,7 @@ mod tests {
                     "{provider_id} {label}: structural refusal must survive the legacy degrade"
                 );
                 assert!(
-                    begin_request(
+                    prepare_execution(
                         provider_id,
                         &contract,
                         Some(Quant::Q8),
@@ -2392,7 +2375,7 @@ mod tests {
 
     /// sc-20569 secondary: the production log read `unsupported: unsupported: sensenova_u1_8b_fast:
     /// …` because the route gate built a full `CoreError::Unsupported`, the decision kept only its
-    /// RENDERED string, and `begin_request` typed that string as `Unsupported` again. Exactly one
+    /// RENDERED string, and `prepare_execution` typed that string as `Unsupported` again. Exactly one
     /// prefix must reach the user.
     #[test]
     fn a_route_refusal_surfaces_the_unsupported_prefix_exactly_once() {
@@ -2403,7 +2386,7 @@ mod tests {
         let mut context = route_context(&contract, MemoryStrategy::BoundedAttention, t2i_route());
         context.geometry.width = 2048;
         context.geometry.height = 2048;
-        let error = match begin_request(
+        let error = match prepare_execution(
             crate::MODEL_ID_FAST,
             &contract,
             Some(Quant::Q8),
@@ -2577,10 +2560,10 @@ mod tests {
             (crate::MODEL_ID, crate::model::descriptor()),
             (crate::MODEL_ID_FAST, crate::model::descriptor_fast()),
         ] {
-            let behavior = registry
-                .memory_behavior_registrations()
+            let execution = registry
+                .memory_execution_registrations()
                 .find(|registration| registration.provider_id == provider_id)
-                .unwrap_or_else(|| panic!("{provider_id} registers no memory behavior"));
+                .unwrap_or_else(|| panic!("{provider_id} registers no memory execution"));
             for surface in surfaces
                 .iter()
                 .filter(|surface| surface.contract.provider_id == provider_id)
@@ -2595,7 +2578,7 @@ mod tests {
                         continue;
                     }
                     let fixtures =
-                        (behavior.valid_fixtures)(&surface.spec, &surface.contract, strategy)
+                        (execution.valid_fixtures)(&surface.spec, &surface.contract, strategy)
                             .unwrap();
                     assert_eq!(fixtures.len(), 2, "T2I and single-reference edit routes");
                     for (fixture, mode) in fixtures
@@ -2616,15 +2599,17 @@ mod tests {
                             .validate_request(provider_id, &fixture.request)
                             .unwrap();
 
-                        let mut scope = (behavior.begin_request)(
+                        let mut handle = (execution.prepare_execution)(
                             &surface.spec,
                             &surface.contract,
                             &fixture.context,
                         )
                         .unwrap()
-                        .expect("an implemented SenseNova rung must open a request scope");
+                        .expect(
+                            "an implemented SenseNova rung must open a prepared execution handle",
+                        );
                         let mut request = fixture.request.clone();
-                        scope.configure_request(&mut request).unwrap();
+                        handle.apply_to_request(&mut request).unwrap();
                         let memory = request.memory.expect("configured memory knobs");
                         assert!(memory.chunk_attention);
                         assert_eq!(memory.attention_chunk_size, Some(ATTENTION_CHUNK_SIZE));
@@ -2773,7 +2758,7 @@ mod tests {
             MemorySafetyDecision::Reject { reason }
                 if reason.contains("single-phase trajectory")
         ));
-        assert!(registered_begin_request(crate::MODEL_ID, &spec, &contract, &phases).is_err());
+        assert!(registered_prepare_execution(crate::MODEL_ID, &spec, &contract, &phases).is_err());
         std::fs::remove_dir_all(root).ok();
     }
 
@@ -3708,7 +3693,7 @@ mod tests {
                     reference_count
                 );
                 if supported {
-                    let scope = begin_request(
+                    let handle = prepare_execution(
                         provider_id,
                         &contract,
                         Some(Quant::Q8),
@@ -3716,8 +3701,10 @@ mod tests {
                         mlx_gen::request_scope::MlxScopeCleanup::None,
                     )
                     .unwrap()
-                    .expect("every advertised direct/registry route owns a request scope");
-                    drop(scope);
+                    .expect(
+                        "every advertised direct/registry route owns a prepared execution handle",
+                    );
+                    drop(handle);
                 }
             }
         }
@@ -3872,8 +3859,8 @@ mod tests {
         let fixtures =
             registered_valid_fixture(&spec, &contract, MemoryStrategy::BoundedAttention).unwrap();
         assert_eq!(fixtures.len(), 2, "T2I and single-reference edit routes");
-        let mut scope =
-            registered_begin_request(crate::MODEL_ID, &spec, &contract, &fixtures[0].context)
+        let mut handle =
+            registered_prepare_execution(crate::MODEL_ID, &spec, &contract, &fixtures[0].context)
                 .unwrap()
                 .unwrap();
         let mut request = mlx_gen::GenerationRequest {
@@ -3882,7 +3869,7 @@ mod tests {
             count: 1,
             ..Default::default()
         };
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
         let memory = request.memory.unwrap();
         assert!(memory.chunk_attention);
         assert_eq!(memory.attention_chunk_size, Some(ATTENTION_CHUNK_SIZE));
@@ -3901,7 +3888,7 @@ mod tests {
             MemoryStrategy::BoundedTransformerResidency,
         )
         .unwrap();
-        let mut scope = registered_begin_request(
+        let mut handle = registered_prepare_execution(
             crate::MODEL_ID,
             &deferred_spec,
             &deferred,
@@ -3915,7 +3902,7 @@ mod tests {
             count: 1,
             ..Default::default()
         };
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
         let memory = request.memory.unwrap();
         assert!(memory.chunk_attention && memory.stream_transformer_blocks);
         assert_eq!(
@@ -4213,5 +4200,12 @@ mod fingerprint_pin_tests {
             production_calibration_fingerprint("not_sensenova", &plain),
             None
         );
+    }
+
+    #[test]
+    fn sw_7014_sensenova_execution_registry_conforms() {
+        let spec = LoadSpec::new(WeightsSource::Dir("/sc-27307-absent".into()));
+        let registry = crate::provider_registry().unwrap();
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 }

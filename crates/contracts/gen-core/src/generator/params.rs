@@ -123,6 +123,28 @@ impl GenerationMemory {
         self.calibration_error_phase = Some(phase);
         self.calibration_fault_harness_authorized = true;
     }
+
+    /// Return a copy containing only R1–R4 memory-ladder controls, clearing independent
+    /// `execution_domains` and calibration fault harness fields.
+    pub fn ladder_only(&self) -> Self {
+        Self {
+            graph_eval_cadence: None,
+            ffn_chunk: None,
+            cfg_batching: None,
+            prefix_kv_cache: None,
+            calibration_error_phase: None,
+            calibration_fault_harness_authorized: false,
+            ..*self
+        }
+    }
+
+    /// Compare two optional [`GenerationMemory`] values by their R1–R4 memory-ladder fields only,
+    /// treating `None` and default-ladder values identically while ignoring independent
+    /// `execution_domains` and calibration fault harness fields.
+    pub fn ladder_eq(actual: Option<&Self>, expected: Option<&Self>) -> bool {
+        actual.copied().unwrap_or_default().ladder_only()
+            == expected.copied().unwrap_or_default().ladder_only()
+    }
 }
 
 /// The typed audio request sub-block carried by [`GenerationRequest::audio`] (sc-12834). A single

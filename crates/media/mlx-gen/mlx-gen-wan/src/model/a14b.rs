@@ -539,7 +539,7 @@ pub fn load_t2v_14b(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
     // LOADED provider has to seal the same receipt. Without it the registry declares a contract
     // the generator never publishes: `memory_strategy_contract()` answers `None`,
     // `memory_strategy_safety_check` refuses every optimized rung with "has no prepared I2V memory
-    // receipt", and `begin_memory_strategy_request` opens no scope — so a selection the video gate
+    // receipt", and `prepare_memory_execution` opens no handle — so a selection the video gate
     // admits dies at the consumer's scope check (sc-22738).
     let i2v_memory = if spec.resolved_route.as_deref() == Some(MODEL_ID_T2V_14B)
         && spec.prepared_file_pins().is_prepared()

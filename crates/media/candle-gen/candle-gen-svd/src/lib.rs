@@ -626,23 +626,25 @@ impl SvdGenerator {
     }
 }
 
-struct SequentialState<'a, 's> {
-    active: Option<gen_core::render::video::ActiveVideoDenoiseScope<'s>>,
+struct SequentialState<'a, 'o> {
+    active: Option<candle_gen::execution::ActiveVideoDenoiseObserver<'o>>,
     image_embeds: Option<Tensor>,
     image_latents: Option<Tensor>,
     latents: Option<Tensor>,
     on_progress: &'a mut dyn FnMut(Progress),
 }
 
-impl<'s> SequentialState<'_, 's> {
+impl<'o> SequentialState<'_, 'o> {
     fn load_denoiser<T>(
         &mut self,
         phase: &gen_core::render::video::VideoDenoisePhase<(), Option<&str>>,
-        scope: Option<&'s mut dyn gen_core::MemoryRequestScope>,
+        observer: Option<&'o mut dyn gen_core::PhaseObserver>,
         cancel: &gen_core::CancelFlag,
         load: impl FnOnce() -> CResult<T>,
     ) -> CResult<T> {
-        self.active = Some(phase.enter(cancel, scope)?);
+        self.active = Some(candle_gen::execution::enter_video_phase(
+            phase, cancel, observer,
+        )?);
         load_after_progress(cancel, self.on_progress, LoadPhase::Renderer, load)
     }
 
@@ -705,17 +707,21 @@ impl Generator for SvdGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        self.generate_with_scoped_execution_report(req, None, on_progress)
+        self.generate_with_memory_execution(req, None, None, on_progress)
     }
 
-    fn generate_with_scoped_execution_report(
+    fn generate_with_memory_execution(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         candle_gen::execution::capture_generation(self.descriptor(), req, on_progress, |progress| {
-            self.generate_scoped(req, scope, progress)
+            self.generate_with_observer(req, observer, progress)
                 .map(gen_core::GenerationReport::from_output)
         })
     }
@@ -725,7 +731,7 @@ impl Generator for SvdGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        self.generate_scoped(req, None, on_progress)
+        self.generate_with_observer(req, None, on_progress)
     }
 
     fn video_load_binding(&self) -> Option<&gen_core::RenderLoadBinding> {
@@ -779,24 +785,26 @@ impl Generator for SvdGenerator {
         )
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         let memory = self.memory.as_ref().ok_or_else(|| {
             gen_core::Error::Unsupported(
                 "svd_xt: loaded generator has no sealed memory receipt".into(),
             )
         })?;
-        memory_strategy::begin_request(memory, self.device.clone(), context)
+        memory_strategy::prepare_execution(memory, self.device.clone(), context)
     }
 }
 
 impl SvdGenerator {
-    fn generate_scoped(
+    fn generate_with_observer(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         self.validate(req)?;
@@ -886,12 +894,12 @@ impl SvdGenerator {
                 },
             )
         };
-        let mut dispatch_state = (on_progress, Some(latents), scope);
+        let mut dispatch_state = (on_progress, Some(latents), observer);
         let frames = dispatch_svd_offload(
             self.offload,
             &mut dispatch_state,
             |dispatch| {
-                let (on_progress, latents, scope) = dispatch;
+                let (on_progress, latents, observer) = dispatch;
                 let comps = self.components()?;
                 let image_embeds = self.clip_embeds(&comps.image_encoder, img)?;
                 dbg("image_embeds", &image_embeds);
@@ -905,17 +913,22 @@ impl SvdGenerator {
                     seed,
                 )?;
                 dbg("image_latents", &image_latents);
-                let final_latents = phase.run(&req.cancel, scope.take(), || {
-                    denoise(
-                        &comps.unet,
-                        latents
-                            .as_ref()
-                            .expect("init latents seeded before residency dispatch"),
-                        &image_embeds,
-                        &image_latents,
-                        &mut **on_progress,
-                    )
-                })?;
+                let final_latents = candle_gen::execution::run_video_phase(
+                    &phase,
+                    &req.cancel,
+                    observer.take(),
+                    || {
+                        denoise(
+                            &comps.unet,
+                            latents
+                                .as_ref()
+                                .expect("init latents seeded before residency dispatch"),
+                            &image_embeds,
+                            &image_latents,
+                            &mut **on_progress,
+                        )
+                    },
+                )?;
                 dbg("final_latents", &final_latents);
                 pipeline::decode_to_images_incremental(
                     &comps.vae,
@@ -927,7 +940,7 @@ impl SvdGenerator {
                 )
             },
             |dispatch| {
-                let (on_progress, latents, scope) = dispatch;
+                let (on_progress, latents, observer) = dispatch;
                 let mut state = SequentialState {
                     active: None,
                     image_embeds: None,
@@ -963,7 +976,7 @@ impl SvdGenerator {
                         Ok(())
                     },
                     |st| {
-                        st.load_denoiser(&phase, scope.take(), &req.cancel, || {
+                        st.load_denoiser(&phase, observer.take(), &req.cancel, || {
                             load_unet(&self.root, &self.device)
                         })
                     },
@@ -1258,8 +1271,35 @@ mod tests {
 
     #[test]
     fn scoped_unet_refusal_and_loading_cancellation_precede_weight_load() {
-        use candle_gen::request_scope::{CandleRequestScopeConfig, CandleRequestScopeCore};
         use std::cell::RefCell;
+
+        struct AdmittedObserver(gen_core::MemoryGeometry);
+        impl gen_core::PhaseObserver for AdmittedObserver {
+            fn on_enter_phase(
+                &mut self,
+                _phase: gen_core::MemoryPhase,
+                _identity: &gen_core::render::RenderPhaseIdentity,
+            ) -> gen_core::Result<()> {
+                Ok(())
+            }
+
+            fn on_enter_video_phase(
+                &mut self,
+                identity: &gen_core::render::RenderPhaseIdentity,
+                _latent_frames: u32,
+            ) -> gen_core::Result<()> {
+                if identity.geometry != self.0 {
+                    return Err(gen_core::Error::Unsupported(
+                        "video phase geometry mismatch".into(),
+                    ));
+                }
+                Ok(())
+            }
+
+            fn on_leave_phase(&mut self, _phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
+                Ok(())
+            }
+        }
 
         for reject_geometry in [true, false] {
             let geometry = gen_core::MemoryGeometry {
@@ -1280,17 +1320,7 @@ mod tests {
             if reject_geometry {
                 admitted.frames = 1;
             }
-            let config = CandleRequestScopeConfig::new(
-                MODEL_ID,
-                Device::Cpu,
-                admitted,
-                None,
-                false,
-                0,
-                |_, _, _| Ok(()),
-            )
-            .unwrap();
-            let mut scope = CandleRequestScopeCore::new(config);
+            let mut observer = AdmittedObserver(admitted);
             let cancel = gen_core::CancelFlag::new();
             let events = RefCell::new(Vec::new());
             let mut progress = |event| {
@@ -1305,7 +1335,7 @@ mod tests {
                 latents: None,
                 on_progress: &mut progress,
             };
-            let result = state.load_denoiser(&phase, Some(&mut scope), &cancel, || {
+            let result = state.load_denoiser(&phase, Some(&mut observer), &cancel, || {
                 events.borrow_mut().push("weight-load");
                 Ok(())
             });

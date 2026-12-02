@@ -99,17 +99,17 @@ pub fn register_cuda_descriptor_providers(
         .register_trainer(training::trainer::TRAINER_REGISTRATION)
 }
 
-/// The shared-ladder registrations of the route: strategy, weights-free contract fixture and
-/// behavior. Split out the way the sibling Candle providers do, so a catalog can append the
-/// contract surface to a registry that already carries the generator.
+/// The shared-ladder registrations of the route: strategy and weights-free contract fixture. Split
+/// out the way the sibling Candle providers do, so a catalog can append the contract surface to a
+/// registry that already carries the generator.
 pub fn register_memory_contract_surfaces(
     registry: candle_gen::gen_core::ProviderRegistryBuilder,
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::BASE_MEMORY_REGISTRATION)
-        .register_memory_behavior(memory_strategy::BASE_MEMORY_BEHAVIOR_REGISTRATION)
+        .register_memory_execution(memory_strategy::base_memory_execution_registration())
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
-        .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR_REGISTRATION)
+        .register_memory_execution(memory_strategy::memory_execution_registration())
 }
 
 /// Build the complete explicit Candle FLUX 3 provider catalog.

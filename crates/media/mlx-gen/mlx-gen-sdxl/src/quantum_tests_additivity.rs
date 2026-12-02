@@ -289,13 +289,21 @@ fn run_image_traced(
         .with_window(window)
         .with_cfg_batching(regime.cfg_batching);
     let tiling = regime.tiling;
-    residency.run_staged_request_scoped(
-        staged,
-        false,
+    let driver = residency
+        .stage_driver(
+            None,
+            crate::memory_strategy::component_lifetimes(crate::MODEL_ID).unwrap(),
+            staged,
+            false,
+        )
+        .unwrap();
+    driver.run_three_phase_with_prepare(
         &cancel,
         false,
         &mut |_| {},
-        |text: &(ClipTextEncoder, ClipTextEncoder)| {
+        None::<fn() -> mlx_gen::Result<()>>,
+        |_| Ok(()),
+        |text: &(ClipTextEncoder, ClipTextEncoder), ()| {
             use mlx_rs::ops::indexing::IndexOp;
             let ids = ids();
             let ids = if regime.sampling.guidance() > 1.0 {
@@ -342,7 +350,10 @@ fn run_image_traced(
                 Ok(())
             })
         },
-        |latents| Ok(mlx_rs::transforms::eval(latents.iter())?),
+        |latents: Option<&Vec<mlx_rs::Array>>| match latents {
+            Some(latents) => Ok(mlx_rs::transforms::eval(latents.iter())?),
+            None => Ok(()),
+        },
         |view, latents, _| {
             let mut images = Vec::with_capacity(latents.len());
             for latent in &latents {

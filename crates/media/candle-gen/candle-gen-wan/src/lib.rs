@@ -286,7 +286,7 @@ use candle_gen::{
 use gen_core_tokenizer::TextTokenizer;
 
 use candle_gen::gen_core::render::{
-    video::{ActiveVideoDenoiseScope, VideoDenoisePhase, VideoModelRule},
+    video::{VideoDenoisePhase, VideoModelRule},
     RenderPhaseIdentity,
 };
 use candle_gen::gen_core::sampling::Solver;
@@ -912,14 +912,14 @@ impl Pipeline {
         &self,
         req: &GenerationRequest,
         components: impl FnOnce() -> gen_core::Result<Components>,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Vec<Image>, u32)> {
         let knobs = self.resolve_knobs(req);
         let phase = dense_curated_phase(req, knobs.seed)?;
         let active = phase
             .as_ref()
-            .map(|phase| phase.enter(&req.cancel, scope))
+            .map(|phase| candle_gen::execution::enter_video_phase(phase, &req.cancel, observer))
             .transpose()?;
         let comps = components()?;
         crate::sc20686_observer::observe("process-start", 0, 0, 0);
@@ -1007,12 +1007,13 @@ impl Pipeline {
     fn render_sequential(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Vec<Image>, u32)> {
         let knobs = self.resolve_knobs(req);
         let cancel = &req.cancel;
         check_cancel(cancel)?;
+        let mut active_observer = observer;
 
         // The tiny tokenizer is cheap and stays resident across the whole render; the heavy bf16 UMT5
         // encoder (~11 GB, sc-12778) is dropped right after encoding.
@@ -1083,7 +1084,13 @@ impl Pipeline {
                 check_cancel(cancel)?;
                 st.active = phase
                     .as_ref()
-                    .map(|phase| phase.enter(cancel, scope))
+                    .map(|phase| {
+                        candle_gen::execution::enter_video_phase(
+                            phase,
+                            cancel,
+                            active_observer.take(),
+                        )
+                    })
                     .transpose()?;
                 (st.on_progress)(Progress::Loading(LoadPhase::Renderer));
                 self.build_dit()
@@ -1180,7 +1187,7 @@ impl RenderKnobs {
 /// plus the progress sink. Held so exclusive access moves between the load/use closures via the
 /// `&mut SeqState` param rather than being captured by each closure — the borrow-checker-clean way to
 /// let the `FnOnce` stages share state without a `RefCell` (mirrors `wan14b`'s `SwapState`).
-struct SeqState<'a, 's> {
+struct SeqState<'a, 'o> {
     /// Raw UMT5 positive context, encoded in stage 1 (TE resident), projected + consumed in stage 2
     /// (DiT resident) — survives the TE drop.
     pos: Option<Tensor>,
@@ -1190,7 +1197,7 @@ struct SeqState<'a, 's> {
     /// stage 3 (survives the DiT drop).
     latents: Option<Tensor>,
     /// The staged DiT is dropped and synchronized before stage 3 closes this scope.
-    active: Option<ActiveVideoDenoiseScope<'s>>,
+    active: Option<candle_gen::execution::ActiveVideoDenoiseObserver<'o>>,
     on_progress: &'a mut dyn FnMut(Progress),
 }
 
@@ -1267,10 +1274,10 @@ fn load_or_replace_cached_variant<T: Clone>(
 }
 
 impl WanGenerator {
-    fn generate_scoped(
+    fn generate_with_observer(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         self.validate(req)?;
@@ -1314,12 +1321,12 @@ impl WanGenerator {
                             &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
                         )
                     })?;
-                    pipe.render_sequential(req, scope, on_progress)?
+                    pipe.render_sequential(req, observer, on_progress)?
                 }
                 OffloadPolicy::Resident => pipe.render(
                     req,
                     || self.components(&pipe, needs_ti2v_encoder(req)),
-                    scope,
+                    observer,
                     on_progress,
                 )?,
             };
@@ -1534,18 +1541,22 @@ impl Generator for WanGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        self.generate_with_scoped_execution_report(req, None, on_progress)
+        self.generate_with_memory_execution(req, None, None, on_progress)
     }
 
-    fn generate_with_scoped_execution_report(
+    fn generate_with_memory_execution(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         candle_gen::execution::capture_generation(self.descriptor(), req, on_progress, |progress| {
             record_wan_adapters(self.adapters.len());
-            self.generate_scoped(req, scope, progress)
+            self.generate_with_observer(req, observer, progress)
                 .map(gen_core::GenerationReport::from_output)
         })
     }
@@ -1555,7 +1566,7 @@ impl Generator for WanGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        self.generate_scoped(req, None, on_progress)
+        self.generate_with_observer(req, None, on_progress)
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
@@ -1586,17 +1597,19 @@ impl Generator for WanGenerator {
         memory_strategy::safety_check(contract, tier, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         if let Some(prepared) = &self.i2v_memory {
-            return i2v_memory_strategy::begin_request(prepared, self.device.clone(), context);
+            return i2v_memory_strategy::prepare_execution(prepared, self.device.clone(), context);
         }
         let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
             return Ok(None);
         };
-        memory_strategy::begin_request(contract, tier, self.device.clone(), context)
+        memory_strategy::prepare_execution(contract, tier, self.device.clone(), context)
     }
 }
 
@@ -1821,15 +1834,15 @@ pub fn register_providers(
         ti2v.bindings = ti2v
             .bindings
             .with_memory_registration(memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(memory_strategy::memory_execution());
         t2v_14b.bindings = t2v_14b
             .bindings
             .with_memory_registration(i2v_memory_strategy::t2v_14b::MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(i2v_memory_strategy::t2v_14b::MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(i2v_memory_strategy::t2v_14b::memory_execution());
         i2v_14b.bindings = i2v_14b
             .bindings
             .with_memory_registration(i2v_memory_strategy::i2v_14b::MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(i2v_memory_strategy::i2v_14b::MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(i2v_memory_strategy::i2v_14b::memory_execution());
     }
     registry
         .register_route(ti2v)
@@ -1876,11 +1889,11 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
-        .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR)
+        .register_memory_execution(memory_strategy::memory_execution())
         .register_memory_strategy(i2v_memory_strategy::t2v_14b::MEMORY_REGISTRATION)
-        .register_memory_behavior(i2v_memory_strategy::t2v_14b::MEMORY_BEHAVIOR)
+        .register_memory_execution(i2v_memory_strategy::t2v_14b::memory_execution())
         .register_memory_strategy(i2v_memory_strategy::i2v_14b::MEMORY_REGISTRATION)
-        .register_memory_behavior(i2v_memory_strategy::i2v_14b::MEMORY_BEHAVIOR)
+        .register_memory_execution(i2v_memory_strategy::i2v_14b::memory_execution())
 }
 
 /// Build the complete explicit Candle Wan provider catalog.
@@ -2038,6 +2051,7 @@ mod explicit_registry_tests {
         let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()))
             .with_load_shape(LoadShape::EagerMaterialization);
         gen_core_testkit::memory_strategy_registry_conformance(&registry, &spec);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 
     #[test]
@@ -2280,7 +2294,34 @@ mod tests {
 
     #[test]
     fn curated_video_phase_refusal_precedes_resident_component_load() {
-        use candle_gen::request_scope::{CandleRequestScopeConfig, CandleRequestScopeCore};
+        struct AdmittedObserver(gen_core::MemoryGeometry);
+        impl gen_core::PhaseObserver for AdmittedObserver {
+            fn on_enter_phase(
+                &mut self,
+                _phase: gen_core::MemoryPhase,
+                _identity: &RenderPhaseIdentity,
+            ) -> gen_core::Result<()> {
+                Ok(())
+            }
+
+            fn on_enter_video_phase(
+                &mut self,
+                identity: &RenderPhaseIdentity,
+                _latent_frames: u32,
+            ) -> gen_core::Result<()> {
+                if identity.geometry != self.0 {
+                    return Err(gen_core::Error::Unsupported(
+                        "video phase geometry mismatch".into(),
+                    ));
+                }
+                Ok(())
+            }
+
+            fn on_leave_phase(&mut self, _phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
+                Ok(())
+            }
+        }
+
         let req = GenerationRequest {
             sampler: Some("heun".into()),
             width: 192,
@@ -2294,23 +2335,12 @@ mod tests {
             .identity
             .geometry;
         geometry.frames = 1;
-        let mut scope = CandleRequestScopeCore::new(
-            CandleRequestScopeConfig::new(
-                MODEL_ID,
-                Device::Cpu,
-                geometry,
-                None,
-                false,
-                1,
-                |_, _, _| Ok(()),
-            )
-            .unwrap(),
-        );
+        let mut observer = AdmittedObserver(geometry);
         let pipe = tiny_pipeline(Path::new("."), vec![]);
         let result = pipe.render(
             &req,
             || panic!("rejected scope must prevent component load or projection"),
-            Some(&mut scope),
+            Some(&mut observer),
             &mut |_| panic!("rejected before preparation progress"),
         );
         assert!(matches!(result, Err(CandleError::Unsupported(_))));

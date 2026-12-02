@@ -523,7 +523,7 @@ pub(crate) fn route_video() -> gen_core::RouteRecord {
     {
         bindings = bindings
             .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(crate::memory_strategy::memory_execution());
     }
 
     gen_core::RouteRecord {
@@ -3047,13 +3047,14 @@ impl Generator for MiniMaxH3 {
         )
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &candle_gen::gen_core::MemoryRunContext,
-    ) -> candle_gen::gen_core::Result<Option<Box<dyn candle_gen::gen_core::MemoryRequestScope>>>
-    {
+        _plan: Option<&candle_gen::gen_core::RenderPlan>,
+    ) -> candle_gen::gen_core::Result<Option<candle_gen::gen_core::MemoryRunHandle<'_>>> {
         candle_gen::request_scope::admit(self.memory_strategy_safety_check(context))?;
-        crate::memory_strategy::begin_request(&self.contract, self.device.clone(), context)
+        crate::memory_strategy::prepare_execution(&self.contract, self.device.clone(), context)
     }
 
     fn generate_with_report(
@@ -4741,7 +4742,7 @@ mod tests {
     /// It **cannot** observe device bytes. It proves the releases are written and ordered, not that
     /// the allocator returned pages, and it says nothing about a component held alive by a path it
     /// does not name. The thing that *would* observe that is a weights-free behavioral seam — the
-    /// MLX sibling's `MemoryBehaviorRegistration` shape, with per-route fixtures a harness executes
+    /// MLX sibling's `MemoryExecutionRegistration` shape, with per-route fixtures a harness executes
     /// without a checkpoint — and that is sc-18660's scope. Nothing in this crate can execute
     /// `generate_impl` without a ~143 GB snapshot, so this is the strongest guard available at this
     /// size: deliberately blunt, in exchange for being exact about the regression that was live.

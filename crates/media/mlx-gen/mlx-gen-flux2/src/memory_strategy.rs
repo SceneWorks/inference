@@ -9,13 +9,13 @@
 //! calibration coefficients never live in a provider.
 
 use mlx_gen::gen_core::{
-    self, standard_memory_strategy_safety_check, AdapterResidencyMode, Error as CoreError,
-    LoadShape, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture, MemoryBehaviorRoute,
-    MemoryBudget, MemoryCacheState, MemoryCalibrationIdentity, MemoryComponentKind,
-    MemoryComponentResidency, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
-    MemoryOptimizationAuthority, MemoryPrerequisiteScope, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategySupport, Quant, RouteMemoryDerivationMode,
+    self, standard_memory_strategy_safety_check, AdapterResidencyMode, ComponentLifetimes,
+    Error as CoreError, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture,
+    MemoryBehaviorRoute, MemoryBudget, MemoryCacheState, MemoryCalibrationIdentity,
+    MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryMode,
+    MemoryNumericTier, MemoryOptimizationAuthority, MemoryPrerequisiteScope,
+    MemoryProviderContract, MemoryResidentComponent, MemoryRunContext, MemoryRunHandle,
+    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, Quant, RouteMemoryDerivationMode,
     RouteMemoryRuntimeFacts, TransformerComponent,
 };
 use mlx_gen::tiling::TilingConfig;
@@ -753,25 +753,67 @@ fn dev_control_fixture(
     Ok(fixture)
 }
 
-pub(crate) fn registered_dev_begin_request(
+pub(crate) fn component_lifetimes(
+    provider_id: &str,
+) -> mlx_gen::gen_core::Result<ComponentLifetimes> {
+    let residency = match provider_id {
+        FLUX2_DEV_ID => Flux2Variant::Dev.route_record().structure.residency,
+        FLUX2_DEV_EDIT_ID => Flux2Variant::DevEdit.route_record().structure.residency,
+        FLUX2_DEV_CONTROL_ID => Flux2Variant::Dev.route_record().structure.residency,
+        crate::config::FLUX2_KLEIN_9B_ID => {
+            Flux2Variant::Klein9b.route_record().structure.residency
+        }
+        crate::config::FLUX2_KLEIN_9B_EDIT_ID => {
+            Flux2Variant::Klein9bEdit.route_record().structure.residency
+        }
+        crate::config::FLUX2_KLEIN_9B_KV_EDIT_ID => {
+            Flux2Variant::Klein9bKvEdit
+                .route_record()
+                .structure
+                .residency
+        }
+        other => {
+            return Err(CoreError::Unsupported(format!(
+                "unknown FLUX.2 memory provider {other}"
+            )));
+        }
+    };
+    Ok(ComponentLifetimes::from_residency_surface(&residency))
+}
+
+pub(crate) fn registered_dev_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
     let tier = crate::model::effective_dev_memory_numeric_tier(spec, &contract.provider_id)?;
-    begin_dev_request(contract, context, tier)
+    prepare_dev_execution_with_cleanup(
+        contract,
+        context,
+        tier,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
 }
 
-/// Open the shared request scope for the one non-resident Dev strategy.  Residency itself is
-/// selected before load through `LoadSpec::offload_policy`; the scope records that request choice,
-/// installs the typed generation-memory marker, and guarantees terminal cleanup on success,
-/// cancellation, or error.  It deliberately refuses any decode validator use because no Dev
-/// decode rung is advertised by this contract.
-pub(crate) fn begin_dev_request(
+pub(crate) fn prepare_dev_execution(
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     expected_tier: MemoryNumericTier,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
+    prepare_dev_execution_with_cleanup(
+        contract,
+        context,
+        expected_tier,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+fn prepare_dev_execution_with_cleanup(
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    expected_tier: MemoryNumericTier,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
     let decision = match contract.provider_id.as_str() {
         FLUX2_DEV_ID => dev_t2i_safety_check(contract, context, expected_tier),
         FLUX2_DEV_EDIT_ID => safety_check(contract, context, expected_tier),
@@ -780,34 +822,29 @@ pub(crate) fn begin_dev_request(
             reason: format!("unknown FLUX.2 Dev memory provider {provider}"),
         },
     };
-    mlx_gen::request_scope::admit(decision)?;
-    if !context.selection.strategy.is_optimized() {
-        return Ok(None);
-    }
     let provider_id = match contract.provider_id.as_str() {
         FLUX2_DEV_ID => FLUX2_DEV_ID,
         FLUX2_DEV_EDIT_ID => FLUX2_DEV_EDIT_ID,
         FLUX2_DEV_CONTROL_ID => FLUX2_DEV_CONTROL_ID,
-        _ => unreachable!("provider was checked above"),
+        provider => {
+            return Err(CoreError::Unsupported(format!(
+                "unknown FLUX.2 Dev memory provider {provider}"
+            )));
+        }
     };
-    let config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
+    let lifetimes = component_lifetimes(provider_id)?;
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        decision,
+        cleanup,
         provider_id,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        false,
-        48,
-        |_use_pid, _edge, _overlap| {
-            Err(CoreError::Unsupported(
-                "FLUX.2 Dev does not expose a bounded-decode strategy".to_owned(),
-            ))
+        contract,
+        context,
+        move |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(48)?)
         },
-    )?;
-    Ok(Some(Box::new(
-        mlx_gen::request_scope::MlxRequestScopeCore::with_cleanup(
-            config,
-            mlx_gen::request_scope::MlxScopeCleanup::Device,
-        ),
-    )))
+    )
 }
 
 // ---- FLUX.2 Klein shared image-memory ladder (SC-15518) -------------------------------
@@ -1504,12 +1541,12 @@ fn executable_klein_fixture(context: MemoryRunContext) -> mlx_gen::gen_core::Mem
     fixture
 }
 
-pub(crate) fn registered_klein_begin_request(
+pub(crate) fn registered_klein_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_klein_request_with_cleanup(
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_klein_execution_with_cleanup(
         spec,
         contract,
         context,
@@ -1517,12 +1554,12 @@ pub(crate) fn registered_klein_begin_request(
     )
 }
 
-pub(crate) fn begin_klein_request(
+pub(crate) fn prepare_klein_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_klein_request_with_cleanup(
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_klein_execution_with_cleanup(
         spec,
         contract,
         context,
@@ -1530,34 +1567,25 @@ pub(crate) fn begin_klein_request(
     )
 }
 
-fn begin_klein_request_with_cleanup(
+fn prepare_klein_execution_with_cleanup(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
     let expected_tier = klein_expected_tier(&contract.provider_id, spec)?;
-    mlx_gen::request_scope::begin_scope(
+    let provider_id = klein_provider_static(&contract.provider_id)?;
+    let lifetimes = component_lifetimes(provider_id)?;
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
         klein_safety_check(spec, contract, context, expected_tier),
         cleanup,
-        move || {
-            let routes = klein_decode_routes(&contract.provider_id)?;
-            let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-                klein_provider_static(&contract.provider_id)?,
-                context.geometry,
-                contract.generation_memory(&context.selection),
-                context.use_pid,
-                32,
-                move |use_pid, edge, overlap| {
-                    routes
-                        .validate(use_pid, Some(edge), Some(overlap))
-                        .map_err(CoreError::Unsupported)
-                },
-            )?;
-            config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-            config.transformer_window =
-                mlx_gen::request_scope::selected_transformer_window(contract, context);
-            Ok(config)
+        provider_id,
+        contract,
+        context,
+        move |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(32)?)
         },
     )
 }
@@ -1761,13 +1789,13 @@ mod tests {
                 .unwrap()
                 .pop()
                 .expect("resident-loaded Dev/Edit offers request staging");
-            let mut scope = registered_dev_begin_request(&spec, &contract, &fixture.context)
+            let mut handle = registered_dev_prepare_execution(&spec, &contract, &fixture.context)
                 .unwrap()
-                .expect("staging opens a cleanup scope");
+                .expect("staging opens an execution handle");
             let mut request = fixture.request;
-            scope.configure_request(&mut request).unwrap();
+            handle.apply_to_request(&mut request).unwrap();
             assert!(request.memory.unwrap().stage_residency);
-            scope
+            handle
                 .finish(mlx_gen::gen_core::MemoryRunOutcome::Canceled)
                 .unwrap();
         }
@@ -1857,12 +1885,12 @@ mod tests {
         context.calibration_abi = t2i.calibration.as_ref().unwrap().abi;
         context.calibration_fingerprint = t2i.calibration.as_ref().unwrap().fingerprint.clone();
         let mut request = GenerationRequest::default();
-        let mut scope = begin_dev_request(&t2i, &context, context.selection.tier)
+        let mut handle = prepare_dev_execution(&t2i, &context, context.selection.tier)
             .unwrap()
-            .expect("staged selection must open a request scope");
-        scope.configure_request(&mut request).unwrap();
+            .expect("staged selection must open an execution handle");
+        handle.apply_to_request(&mut request).unwrap();
         assert!(request.memory.expect("configured request").stage_residency);
-        scope
+        handle
             .finish(mlx_gen::gen_core::MemoryRunOutcome::Canceled)
             .unwrap();
 
@@ -1897,14 +1925,14 @@ mod tests {
             registered_dev_control_safety_check(&control_spec, &control, &crossed_control_context),
             MemorySafetyDecision::Reject { .. }
         ));
-        let mut control_scope =
-            registered_dev_begin_request(&control_spec, &control, &control_fixture.context)
+        let mut control_handle =
+            registered_dev_prepare_execution(&control_spec, &control, &control_fixture.context)
                 .unwrap()
-                .expect("configured control staging must open a request scope");
-        control_scope
-            .configure_request(&mut control_fixture.request)
+                .expect("configured control staging must open an execution handle");
+        control_handle
+            .apply_to_request(&mut control_fixture.request)
             .unwrap();
-        control_scope
+        control_handle
             .finish(mlx_gen::gen_core::MemoryRunOutcome::Error {
                 message: "weights-free cleanup probe".to_owned(),
             })
@@ -2720,11 +2748,12 @@ mod tests {
                     "{provider_id}: {:?}",
                     fixture.context
                 );
-                let mut scope = registered_klein_begin_request(&spec, &contract, &fixture.context)
-                    .unwrap()
-                    .expect("optimized Klein fixture creates a request scope");
+                let mut handle =
+                    registered_klein_prepare_execution(&spec, &contract, &fixture.context)
+                        .unwrap()
+                        .expect("optimized Klein fixture creates an execution handle");
                 let mut configured = fixture.request.clone();
-                scope.configure_request(&mut configured).unwrap();
+                handle.apply_to_request(&mut configured).unwrap();
                 let memory = configured.memory.expect("request memory controls");
                 assert!(memory.stage_residency);
                 assert!(memory.tile_vae_decode);
@@ -2780,7 +2809,7 @@ mod tests {
                     registered_klein_safety_check(&spec, &contract, &mutation),
                     MemorySafetyDecision::Reject { .. }
                 ));
-                assert!(registered_klein_begin_request(&spec, &contract, &mutation).is_err());
+                assert!(registered_klein_prepare_execution(&spec, &contract, &mutation).is_err());
             }
         }
     }
@@ -2858,5 +2887,14 @@ mod tests {
             registered_klein_fixture(&pid_spec, &pid, MemoryStrategy::BoundedDecode).unwrap();
         assert!(fixtures.iter().any(|fixture| !fixture.context.use_pid));
         assert!(fixtures.iter().any(|fixture| fixture.context.use_pid));
+    }
+
+    #[test]
+    fn sw_7014_flux2_execution_registry_conforms() {
+        let registry = crate::provider_registry().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/flux2".into()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 }

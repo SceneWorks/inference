@@ -52,7 +52,7 @@ fn architecture_facts_from_snapshot(_: &str, _: &Path, _: &LoadSpec) -> MemoryAr
 
 OUT_OF_SCOPE = """
 // fn safety_check(contract: &MemoryProviderContract) -> MemorySafetyDecision { bespoke }
-const HELP: &str = "fn registered_begin_request(spec) { bespoke }";
+const HELP: &str = "fn registered_safety_check(spec) { bespoke }";
 
 trait Hooks {
     fn safety_check(&self, context: &MemoryRunContext) -> MemorySafetyDecision;

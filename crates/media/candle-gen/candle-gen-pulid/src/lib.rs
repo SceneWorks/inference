@@ -58,7 +58,7 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::PULID_MEMORY_REGISTRATION)
-        .register_memory_behavior(memory_strategy::PULID_MEMORY_BEHAVIOR)
+        .register_memory_execution(memory_strategy::pulid_memory_execution())
 }
 
 /// Build the complete explicit Candle PuLID provider catalog.
@@ -94,7 +94,7 @@ mod explicit_registry_tests {
             .memory_strategy_registrations()
             .any(|r| r.provider_id == "pulid_flux"));
         assert!(surface_registry
-            .memory_behavior_registrations()
+            .memory_execution_registrations()
             .any(|r| r.provider_id == "pulid_flux"));
         assert!(!surface_registry
             .memory_contract_surfaces()

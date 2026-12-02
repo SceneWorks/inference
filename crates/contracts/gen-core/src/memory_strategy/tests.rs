@@ -3660,8 +3660,8 @@ fn b4_six_buffer_ceiling_exact_fit_one_byte_under_and_fail_closed_real_evidence_
 }
 
 #[test]
-fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases() {
-    struct MockRungScope {
+fn mem5_phase_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases() {
+    struct MockRungObserver {
         admitted_geometry: MemoryGeometry,
         attention_chunk: u32,
         window_size: u32,
@@ -3670,14 +3670,8 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
         overlap: u32,
     }
 
-    impl MemoryRequestScope for MockRungScope {
-        fn configure_request(&mut self, _: &mut crate::GenerationRequest) -> Result<()> {
-            Ok(())
-        }
-        fn enter_phase(&mut self, _: MemoryPhase) -> Result<()> {
-            Ok(())
-        }
-        fn enter_render_phase(
+    impl PhaseObserver for MockRungObserver {
+        fn on_enter_phase(
             &mut self,
             phase: MemoryPhase,
             identity: &crate::render::RenderPhaseIdentity,
@@ -3691,10 +3685,10 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
             }
             Ok(())
         }
-        fn leave_phase(&mut self, _: MemoryPhase) -> Result<()> {
+        fn on_leave_phase(&mut self, _: MemoryPhase) -> Result<()> {
             Ok(())
         }
-        fn configure_decode(
+        fn on_configure_decode(
             &mut self,
             tile_edge: u32,
             overlap: u32,
@@ -3704,20 +3698,17 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
             assert_eq!(geometry, self.admitted_geometry);
             Ok(())
         }
-        fn configure_attention(&mut self, chunk_size: u32) -> Result<()> {
+        fn on_configure_attention(&mut self, chunk_size: u32) -> Result<()> {
             assert_eq!(chunk_size, self.attention_chunk);
             Ok(())
         }
-        fn materialize_transformer_window(
+        fn on_materialize_transformer_window(
             &mut self,
             first_block: u32,
             block_count: u32,
         ) -> Result<()> {
             assert!(first_block < self.total_blocks);
             assert_eq!(block_count, self.window_size);
-            Ok(())
-        }
-        fn finish(&mut self, _: MemoryRunOutcome) -> Result<()> {
             Ok(())
         }
     }
@@ -3738,7 +3729,7 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
         required_components: &[],
     };
     let req = crate::GenerationRequest {
-        prompt: "two-phase scope trace".into(),
+        prompt: "two-phase observer trace".into(),
         width: 1024,
         height: 1024,
         count: 1,
@@ -3768,7 +3759,7 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
     assert_eq!(plan.phase_output_size(0), (512, 512));
     assert_eq!(plan.phase_output_size(1), (1024, 1024));
 
-    let mut mock_scope = MockRungScope {
+    let mut mock_observer = MockRungObserver {
         admitted_geometry: MemoryGeometry {
             width: 1024,
             height: 1024,
@@ -3783,10 +3774,10 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
         overlap: 128,
     };
 
-    let events = trace_planned_low_res_scope_lifecycle(
+    let events = trace_planned_low_res_phase_lifecycle(
         &plan,
         &req.cancel,
-        &mut mock_scope,
+        &mut mock_observer,
         Some(256),
         Some((0, 1)),
         Some((512, 128)),
@@ -3796,7 +3787,7 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
     // Verify phase 0 and phase 1 have distinct RenderPhaseIdentity values and phase 0 never reuses
     // the final-phase (1024x1024, phase 1) identity.
     assert!(
-        events.contains(&RecordedScopeLifecycleEvent::EnterRenderPhase {
+        events.contains(&RecordedPhaseLifecycleEvent::EnterRenderPhase {
             phase: MemoryPhase::Denoise,
             pass_index: 0,
             phase_index: 0,
@@ -3810,7 +3801,7 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
         })
     );
     assert!(
-        events.contains(&RecordedScopeLifecycleEvent::EnterRenderPhase {
+        events.contains(&RecordedPhaseLifecycleEvent::EnterRenderPhase {
             phase: MemoryPhase::Denoise,
             pass_index: 0,
             phase_index: 1,
@@ -4190,4 +4181,108 @@ fn mem3_concurrent_streams_exceed_budget_together_even_when_each_fits_alone_acro
     // or guessing.
     let ambiguous = EvidencePeakBasis::classify_phase_peaks(Some(100), Some(100), Some(100), 0);
     assert_eq!(ambiguous, EvidencePeakBasis::Ambiguous);
+}
+
+#[test]
+fn prepared_memory_execution_separates_request_reference_count_from_exact_hook_geometry() {
+    let mut contract = MemoryProviderContract::compatibility_default(
+        "bernini",
+        crate::MemoryBackendRealization::MlxMetal {
+            bounded_wired_residency: true,
+            lazy_or_mmap_materialization: true,
+            explicit_evaluation_and_synchronization: true,
+            cache_eviction: true,
+        },
+    );
+    contract
+        .strategies
+        .iter_mut()
+        .find(|cap| cap.strategy == MemoryStrategy::StagedResidency)
+        .unwrap()
+        .support = MemoryStrategySupport::Implemented;
+    let clip_geometry = MemoryGeometry {
+        width: 1024,
+        height: 1024,
+        batch: 1,
+        frames: 1,
+        reference_count: 2,
+    };
+    let mut context = MemoryRunContext {
+        selection: contract
+            .representative_selection(MemoryStrategy::StagedResidency, bf16(), false)
+            .unwrap(),
+        optimization_authority: MemoryOptimizationAuthority::Calibrated,
+        calibration_abi: crate::MEMORY_CALIBRATION_ABI,
+        calibration_fingerprint: String::new(),
+        load_shape: contract.load_shape,
+        mode: MemoryMode::Other("clip_reference".into()),
+        has_reference: true,
+        use_pid: false,
+        has_phases: false,
+        geometry: clip_geometry,
+        reference_resources: None,
+        overlay: None,
+        budget: MemoryBudget {
+            total_bytes: 16 * 1024 * 1024 * 1024,
+            committed_bytes: 0,
+            reclaimable_bytes: 0,
+            reserved_headroom_bytes: 0,
+        },
+        predicted_peak_bytes: 1024 * 1024 * 1024,
+        cache_state: MemoryCacheState::Cold,
+        evidence_revision: "bernini-test".into(),
+        low_res_start: None,
+    };
+    context.calibration_fingerprint = contract
+        .calibration
+        .as_ref()
+        .map_or_else(String::new, |c| c.fingerprint.clone());
+    let execution = PreparedMemoryExecution::from_contract(&contract, &context)
+        .unwrap()
+        .with_request_reference_count(0);
+    assert_eq!(execution.geometry.reference_count, 2);
+    assert_eq!(execution.request_reference_count, Some(0));
+
+    let req = GenerationRequest {
+        width: 1024,
+        height: 1024,
+        ..Default::default()
+    };
+    execution
+        .validate_request(&req)
+        .expect("validate_request must enforce request_reference_count=0");
+
+    let mut wrong_req = req.clone();
+    wrong_req.conditioning.push(crate::Conditioning::Reference {
+        image: crate::Image {
+            width: 1,
+            height: 1,
+            pixels: vec![0, 0, 0],
+        },
+        strength: None,
+    });
+    assert!(execution.validate_request(&wrong_req).is_err());
+
+    let mut observer = execution.observer();
+    let id = crate::render::RenderPhaseIdentity {
+        pass: 0,
+        phase: 0,
+        geometry: clip_geometry,
+    };
+    observer
+        .on_enter_phase(MemoryPhase::Denoise, &id)
+        .expect("observer must validate against exact execution.geometry (reference_count=2)");
+    observer.on_leave_phase(MemoryPhase::Denoise).unwrap();
+
+    let wrong_id = crate::render::RenderPhaseIdentity {
+        pass: 0,
+        phase: 0,
+        geometry: MemoryGeometry {
+            reference_count: 0,
+            ..clip_geometry
+        },
+    };
+    assert!(observer
+        .on_enter_phase(MemoryPhase::Denoise, &wrong_id)
+        .is_err());
 }

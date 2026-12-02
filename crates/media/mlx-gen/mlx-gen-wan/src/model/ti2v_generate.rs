@@ -107,7 +107,7 @@ impl Wan {
     pub(super) fn generate_impl(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         // Reject anything outside the advertised surface before doing expensive work — in particular
@@ -306,7 +306,13 @@ impl Wan {
             .transpose()?;
         let active = curated
             .as_ref()
-            .map(|phase| phase.enter(&req.cancel, scope))
+            .map(|phase| {
+                mlx_gen::video_execution::enter_video_phase_with_observer(
+                    phase,
+                    &req.cancel,
+                    observer,
+                )
+            })
             .transpose()?;
         let latents = {
             let mut w = Weights::from_file(self.root.join("model.safetensors"))?;

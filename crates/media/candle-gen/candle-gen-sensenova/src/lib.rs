@@ -135,14 +135,14 @@ pub(crate) fn route_for(id: &'static str) -> gen_core::RouteRecord {
             .with_memory_load_validation(memory_strategy::validate_route_load)
             .with_memory_runtime_facts(memory_strategy::runtime_facts)
             .with_memory_registration(FAST_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(FAST_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(FAST_MEMORY_EXECUTION)
     } else {
         gen_core::RouteBindings::generator(descriptor, load)
             .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
             .with_memory_load_validation(memory_strategy::validate_route_load)
             .with_memory_runtime_facts(memory_strategy::runtime_facts)
             .with_memory_registration(QUALITY_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(QUALITY_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(QUALITY_MEMORY_EXECUTION)
     };
     gen_core::RouteRecord {
         route_id: id,
@@ -453,23 +453,25 @@ impl Generator for SenseNovaGenerator {
         )
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         memory_strategy::validate_context(
             self.descriptor.id,
             &self.memory_strategy,
             context,
             self.loaded_spec.quantize,
         )?;
-        Ok(Some(Box::new(memory_strategy::request_scope(
+        memory_strategy::prepare_execution(
             self.descriptor.id,
             self.device.clone(),
             &self.memory_strategy,
             context,
             42,
-        )?)))
+        )
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
@@ -743,18 +745,19 @@ impl SenseNovaUnderstanding {
         &self.contract
     }
 
-    pub fn begin_memory_strategy_request(
+    pub fn prepare_memory_execution(
         &self,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Box<dyn gen_core::MemoryRequestScope + '_>> {
+    ) -> gen_core::Result<gen_core::MemoryRunHandle<'_>> {
         memory_strategy::validate_context(MODEL_ID, &self.contract, context, self.spec.quantize)?;
-        Ok(Box::new(memory_strategy::request_scope(
+        Ok(memory_strategy::prepare_execution(
             MODEL_ID,
             self.device.clone(),
             &self.contract,
             context,
             42,
-        )?))
+        )?
+        .expect("SenseNova always installs an execution handle"))
     }
 
     /// Run a direct VQA/interleave operation against the exact pinned checkpoint inventory. The
@@ -817,8 +820,8 @@ impl SenseNovaUnderstanding {
             .map(|window| window as usize);
     }
 
-    fn finish_direct<T>(
-        scope: &mut dyn gen_core::MemoryRequestScope,
+    fn finish_direct_handle<T>(
+        handle: &mut gen_core::MemoryRunHandle<'_>,
         result: Result<T>,
     ) -> Result<T> {
         let outcome = match &result {
@@ -828,20 +831,20 @@ impl SenseNovaUnderstanding {
                 message: error.to_string(),
             },
         };
-        scope.finish(outcome).map_err(CandleError::from)?;
+        handle.finish(outcome).map_err(CandleError::from)?;
         result
     }
 
-    fn run_direct_scope<T>(
-        scope: &mut dyn gen_core::MemoryRequestScope,
+    fn run_direct_handle<T>(
+        handle: &mut gen_core::MemoryRunHandle<'_>,
         request: &mut GenerationRequest,
         operation: impl FnOnce(&GenerationRequest) -> Result<T>,
     ) -> Result<T> {
-        let result = scope
-            .configure_request(request)
+        let result = handle
+            .apply_to_request(request)
             .map_err(CandleError::from)
             .and_then(|()| operation(request));
-        Self::finish_direct(scope, result)
+        Self::finish_direct_handle(handle, result)
     }
 
     /// Run VQA only under the exact request that was admitted. The concrete operation is invoked
@@ -938,10 +941,10 @@ impl SenseNovaUnderstanding {
             &request,
             images.len(),
         )?;
-        let mut scope = self
-            .begin_memory_strategy_request(context)
+        let mut handle = self
+            .prepare_memory_execution(context)
             .map_err(CandleError::from)?;
-        Self::run_direct_scope(&mut *scope, &mut request, |configured_request| {
+        Self::run_direct_handle(&mut handle, &mut request, |configured_request| {
             Self::apply_request_memory(configured_request, &mut options);
             self.with_runtime(|model, tokenizer| {
                 model.vqa_with_options_and_progress(
@@ -1097,10 +1100,10 @@ impl SenseNovaUnderstanding {
             &request,
             input_images.len(),
         )?;
-        let mut scope = self
-            .begin_memory_strategy_request(context)
+        let mut handle = self
+            .prepare_memory_execution(context)
             .map_err(CandleError::from)?;
-        Self::run_direct_scope(&mut *scope, &mut request, |configured_request| {
+        Self::run_direct_handle(&mut handle, &mut request, |configured_request| {
             Self::apply_request_memory(configured_request, &mut options);
             self.with_runtime(|model, tokenizer| {
                 model.interleave_gen_for_provider_with_conditional_receipt(
@@ -1322,7 +1325,9 @@ pub fn register_memory_contract_surfaces(
 ) -> gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(QUALITY_MEMORY_REGISTRATION)
+        .register_memory_execution(QUALITY_MEMORY_EXECUTION)
         .register_memory_strategy(FAST_MEMORY_REGISTRATION)
+        .register_memory_execution(FAST_MEMORY_EXECUTION)
 }
 
 const QUALITY_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
@@ -1337,21 +1342,21 @@ const FAST_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryR
     safety_check: memory_strategy::registered_safety_check,
 };
 
-const QUALITY_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+const QUALITY_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID,
         valid_fixtures: memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            memory_strategy::registered_begin_request(MODEL_ID, spec, contract, context)
+        prepare_execution: |spec, contract, context| {
+            memory_strategy::registered_prepare_execution(MODEL_ID, spec, contract, context)
         },
     };
 
-const FAST_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+const FAST_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID_FAST,
         valid_fixtures: memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            memory_strategy::registered_begin_request(MODEL_ID_FAST, spec, contract, context)
+        prepare_execution: |spec, contract, context| {
+            memory_strategy::registered_prepare_execution(MODEL_ID_FAST, spec, contract, context)
         },
     };
 
@@ -1371,11 +1376,11 @@ mod explicit_registry_tests {
             .collect();
 
         assert_eq!(explicit, ["sensenova_u1_8b", "sensenova_u1_8b_fast"]);
-        let behaviors: Vec<&str> = registry
-            .memory_behavior_registrations()
+        let executions: Vec<&str> = registry
+            .memory_execution_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        assert_eq!(behaviors, [super::MODEL_ID, super::MODEL_ID_FAST]);
+        assert_eq!(executions, [super::MODEL_ID, super::MODEL_ID_FAST]);
     }
 }
 
@@ -1386,57 +1391,86 @@ mod tests {
     use std::collections::HashMap;
 
     #[derive(Default)]
-    struct RecordingScope {
+    struct RecordingGuardState {
         configured: usize,
         outcomes: Vec<gen_core::MemoryRunOutcome>,
+    }
+
+    struct RecordingGuard {
+        state: Arc<Mutex<RecordingGuardState>>,
         reject_configure: bool,
     }
 
-    impl gen_core::MemoryRequestScope for RecordingScope {
-        fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-            self.configured += 1;
+    impl gen_core::RequestExecutionGuard for RecordingGuard {
+        fn on_apply(
+            &mut self,
+            _execution: &gen_core::PreparedMemoryExecution,
+            _request: &GenerationRequest,
+        ) -> gen_core::Result<()> {
+            let mut state = candle_gen::lock_recover(&self.state);
+            state.configured += 1;
             if self.reject_configure {
                 return Err(gen_core::Error::Unsupported("crossed request".into()));
             }
-            request.memory = Some(gen_core::GenerationMemory {
-                chunk_attention: true,
-                attention_chunk_size: Some(123),
-                ..Default::default()
-            });
             Ok(())
         }
 
-        fn enter_phase(&mut self, _phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn leave_phase(&mut self, _phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn configure_decode(
-            &mut self,
-            _tile_edge: u32,
-            _overlap: u32,
-            _geometry: gen_core::MemoryGeometry,
-        ) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn configure_attention(&mut self, _chunk_size: u32) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn materialize_transformer_window(
-            &mut self,
-            _first_block: u32,
-            _block_count: u32,
-        ) -> gen_core::Result<()> {
-            Ok(())
-        }
         fn finish(&mut self, outcome: gen_core::MemoryRunOutcome) -> gen_core::Result<()> {
-            if !self.outcomes.is_empty() {
+            let mut state = candle_gen::lock_recover(&self.state);
+            if !state.outcomes.is_empty() {
                 return Err(gen_core::Error::Msg("finished twice".into()));
             }
-            self.outcomes.push(outcome);
+            state.outcomes.push(outcome);
             Ok(())
         }
+    }
+
+    fn recording_handle(
+        reject_configure: bool,
+    ) -> (
+        gen_core::MemoryRunHandle<'static>,
+        Arc<Mutex<RecordingGuardState>>,
+    ) {
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
+        let contract = memory_strategy::weights_free_contract(MODEL_ID, &spec).unwrap();
+        let context = gen_core::standard_memory_behavior_context(
+            &contract,
+            gen_core::MemoryStrategy::BoundedAttention,
+            gen_core::MemoryNumericTier {
+                precision: gen_core::Precision::Bf16,
+                quant: None,
+                component_precision_floors: &[],
+            },
+            gen_core::MemoryBehaviorRoute {
+                mode: gen_core::MemoryMode::TextToImage,
+                reference_count: 0,
+                use_pid: false,
+                has_phases: false,
+                overlay: None,
+            },
+        )
+        .unwrap();
+        let mut execution =
+            gen_core::PreparedMemoryExecution::from_contract(&contract, &context).unwrap();
+        let default_request = GenerationRequest::default();
+        execution.geometry = gen_core::MemoryGeometry {
+            width: default_request.width,
+            height: default_request.height,
+            batch: default_request.count,
+            frames: 1,
+            reference_count: 0,
+        };
+        execution.memory = Some(gen_core::GenerationMemory {
+            chunk_attention: true,
+            attention_chunk_size: Some(123),
+            ..Default::default()
+        });
+        let state = Arc::new(Mutex::new(RecordingGuardState::default()));
+        let guard = RecordingGuard {
+            state: Arc::clone(&state),
+            reject_configure,
+        };
+        (gen_core::MemoryRunHandle::new(execution, guard), state)
     }
 
     #[test]
@@ -1508,11 +1542,11 @@ mod tests {
     }
 
     #[test]
-    fn typed_direct_scope_configures_and_finishes_every_terminal_outcome_once() {
-        let mut complete = RecordingScope::default();
+    fn typed_direct_handle_configures_and_finishes_every_terminal_outcome_once() {
+        let (mut complete, complete_state) = recording_handle(false);
         let mut request = GenerationRequest::default();
         let value =
-            SenseNovaUnderstanding::run_direct_scope(&mut complete, &mut request, |configured| {
+            SenseNovaUnderstanding::run_direct_handle(&mut complete, &mut request, |configured| {
                 assert_eq!(
                     configured
                         .memory
@@ -1523,36 +1557,39 @@ mod tests {
             })
             .unwrap();
         assert_eq!(value, 7);
-        assert_eq!(complete.configured, 1);
-        assert_eq!(complete.outcomes, [gen_core::MemoryRunOutcome::Complete]);
+        {
+            let state = candle_gen::lock_recover(&complete_state);
+            assert_eq!(state.configured, 1);
+            assert_eq!(state.outcomes, [gen_core::MemoryRunOutcome::Complete]);
+        }
 
-        let mut canceled = RecordingScope::default();
-        let result: Result<()> = SenseNovaUnderstanding::run_direct_scope(
+        let (mut canceled, canceled_state) = recording_handle(false);
+        let result: Result<()> = SenseNovaUnderstanding::run_direct_handle(
             &mut canceled,
             &mut GenerationRequest::default(),
             |_| Err(CandleError::Canceled),
         );
         assert!(matches!(result, Err(CandleError::Canceled)));
-        assert_eq!(canceled.outcomes, [gen_core::MemoryRunOutcome::Canceled]);
+        assert_eq!(
+            candle_gen::lock_recover(&canceled_state).outcomes,
+            [gen_core::MemoryRunOutcome::Canceled]
+        );
 
-        let mut failed = RecordingScope::default();
-        let result: Result<()> = SenseNovaUnderstanding::run_direct_scope(
+        let (mut failed, failed_state) = recording_handle(false);
+        let result: Result<()> = SenseNovaUnderstanding::run_direct_handle(
             &mut failed,
             &mut GenerationRequest::default(),
             |_| Err(CandleError::Msg("operation failed".into())),
         );
         assert!(result.is_err());
         assert!(matches!(
-            failed.outcomes.as_slice(),
+            candle_gen::lock_recover(&failed_state).outcomes.as_slice(),
             [gen_core::MemoryRunOutcome::Error { message }] if message == "operation failed"
         ));
 
-        let mut crossed = RecordingScope {
-            reject_configure: true,
-            ..Default::default()
-        };
+        let (mut crossed, crossed_state) = recording_handle(true);
         let mut called = false;
-        let result: Result<()> = SenseNovaUnderstanding::run_direct_scope(
+        let result: Result<()> = SenseNovaUnderstanding::run_direct_handle(
             &mut crossed,
             &mut GenerationRequest::default(),
             |_| {
@@ -1562,9 +1599,10 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(!called);
-        assert_eq!(crossed.configured, 1);
+        let state = candle_gen::lock_recover(&crossed_state);
+        assert_eq!(state.configured, 1);
         assert!(matches!(
-            crossed.outcomes.as_slice(),
+            state.outcomes.as_slice(),
             [gen_core::MemoryRunOutcome::Error { .. }]
         ));
     }

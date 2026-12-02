@@ -79,14 +79,14 @@ fn route_for(id: &'static str) -> gen_core::RouteRecord {
         .with_memory_registration(FAST_MEMORY_REGISTRATION)
         .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
         .with_memory_load_validation(crate::memory_strategy::validate_load_contract)
-        .with_memory_behavior_registration(FAST_MEMORY_BEHAVIOR)
+        .with_memory_execution_registration(FAST_MEMORY_EXECUTION)
     } else {
         gen_core::RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
             .with_footprint(component_footprint)
             .with_memory_registration(QUALITY_MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_load_validation(crate::memory_strategy::validate_load_contract)
-            .with_memory_behavior_registration(QUALITY_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(QUALITY_MEMORY_EXECUTION)
             .with_activation_memory(crate::QUALITY_ACTIVATION_MEMORY_REGISTRATION.anchor)
     };
     gen_core::RouteRecord {
@@ -309,8 +309,8 @@ impl SenseNova {
             .and_then(|memory| memory.transformer_window_size);
     }
 
-    fn finish_direct<T>(
-        scope: &mut dyn gen_core::MemoryRequestScope,
+    fn finish_direct_execution<T>(
+        handle: &mut gen_core::MemoryRunHandle<'_>,
         result: Result<T>,
     ) -> Result<T> {
         let outcome = match &result {
@@ -320,27 +320,27 @@ impl SenseNova {
                 message: error.to_string(),
             },
         };
-        scope.finish(outcome)?;
+        handle.finish(outcome)?;
         result
     }
 
-    fn run_direct_scope<T>(
-        scope: &mut dyn gen_core::MemoryRequestScope,
+    fn run_direct_execution<T>(
+        handle: &mut gen_core::MemoryRunHandle<'_>,
         request: &mut GenerationRequest,
         operation: impl FnOnce(&GenerationRequest) -> Result<T>,
     ) -> Result<T> {
-        let result = scope
-            .configure_request(request)
+        let result = handle
+            .apply_to_request(request)
             .map_err(Error::from)
             .and_then(|()| operation(request));
-        Self::finish_direct(scope, result)
+        Self::finish_direct_execution(handle, result)
     }
 
-    fn begin_direct_scope(
+    fn prepare_direct_execution(
         &self,
         context: &gen_core::MemoryRunContext,
-    ) -> Result<Box<dyn gen_core::MemoryRequestScope>> {
-        crate::memory_strategy::begin_request(
+    ) -> Result<gen_core::MemoryRunHandle<'_>> {
+        crate::memory_strategy::prepare_execution(
             self.descriptor.id,
             &self.memory_strategy,
             self.loaded_quant,
@@ -348,7 +348,9 @@ impl SenseNova {
             mlx_gen::request_scope::MlxScopeCleanup::Device,
         )?
         .ok_or_else(|| {
-            Error::Msg("sensenova: admitted direct route produced no request scope".into())
+            Error::Msg(
+                "sensenova: admitted direct route produced no memory execution handle".into(),
+            )
         })
     }
 
@@ -445,8 +447,8 @@ impl SenseNova {
             &request,
             images.len(),
         )?;
-        let mut scope = self.begin_direct_scope(context)?;
-        Self::run_direct_scope(&mut *scope, &mut request, |request| {
+        let mut handle = self.prepare_direct_execution(context)?;
+        Self::run_direct_execution(&mut handle, &mut request, |request| {
             Self::apply_request_memory(request, &mut options);
             self.with_runtime(|model, tokenizer| {
                 model.vqa_with_options_and_progress(
@@ -579,8 +581,8 @@ impl SenseNova {
             &request,
             input_images.len(),
         )?;
-        let mut scope = self.begin_direct_scope(context)?;
-        Self::run_direct_scope(&mut *scope, &mut request, |request| {
+        let mut handle = self.prepare_direct_execution(context)?;
+        Self::run_direct_execution(&mut handle, &mut request, |request| {
             Self::apply_request_memory(request, &mut options);
             self.with_runtime(|model, tokenizer| {
                 model.interleave_gen_for_provider_with_conditional_receipt(
@@ -940,11 +942,13 @@ impl Generator for SenseNova {
         crate::memory_strategy::safety_check(&self.memory_strategy, self.loaded_quant, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::begin_request(
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(
             self.descriptor.id,
             &self.memory_strategy,
             self.loaded_quant,
@@ -958,6 +962,19 @@ impl Generator for SenseNova {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        _observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         mlx_gen::image_execution::complete_image_report_attempt(
             self.descriptor(),
             &req.cancel,
@@ -1159,85 +1176,118 @@ pub const FAST_MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
         safety_check: crate::memory_strategy::registered_safety_check,
     };
 
-pub const QUALITY_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
+pub const QUALITY_MEMORY_EXECUTION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID,
         valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(MODEL_ID, spec, contract, context)
+        prepare_execution: |spec, contract, context| {
+            crate::memory_strategy::registered_prepare_execution(MODEL_ID, spec, contract, context)
         },
     };
 
-pub const FAST_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
+pub const FAST_MEMORY_EXECUTION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID_FAST,
         valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(MODEL_ID_FAST, spec, contract, context)
+        prepare_execution: |spec, contract, context| {
+            crate::memory_strategy::registered_prepare_execution(
+                MODEL_ID_FAST,
+                spec,
+                contract,
+                context,
+            )
         },
     };
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
-    #[derive(Default)]
-    struct RecordingScope {
-        configured: usize,
-        outcomes: Vec<gen_core::MemoryRunOutcome>,
-        reject_configure: bool,
-    }
-
-    impl gen_core::MemoryRequestScope for RecordingScope {
-        fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-            self.configured += 1;
-            if self.reject_configure {
-                return Err(gen_core::Error::Unsupported("crossed request".into()));
-            }
-            request.memory = Some(gen_core::GenerationMemory {
-                chunk_attention: true,
-                attention_chunk_size: Some(123),
-                ..Default::default()
-            });
-            Ok(())
-        }
-        fn enter_phase(&mut self, _phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn leave_phase(&mut self, _phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn configure_decode(
-            &mut self,
-            _tile_edge: u32,
-            _overlap: u32,
-            _geometry: gen_core::MemoryGeometry,
-        ) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn configure_attention(&mut self, _chunk_size: u32) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn materialize_transformer_window(
-            &mut self,
-            _first_block: u32,
-            _block_count: u32,
-        ) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn finish(&mut self, outcome: gen_core::MemoryRunOutcome) -> gen_core::Result<()> {
-            if !self.outcomes.is_empty() {
-                return Err(gen_core::Error::Msg("finished twice".into()));
-            }
-            self.outcomes.push(outcome);
-            Ok(())
-        }
+    fn test_direct_execution_handle(
+        reject_apply: bool,
+        configured: Rc<Cell<usize>>,
+        outcomes: Rc<RefCell<Vec<gen_core::MemoryRunOutcome>>>,
+    ) -> gen_core::MemoryRunHandle<'static> {
+        let spec = LoadSpec::new(WeightsSource::Dir("/sc-27307-absent".into()));
+        let contract = crate::memory_strategy::memory_strategy_contract(MODEL_ID, &spec).unwrap();
+        let context = gen_core::MemoryRunContext {
+            selection: contract
+                .representative_selection(
+                    gen_core::MemoryStrategy::Resident,
+                    gen_core::MemoryNumericTier {
+                        precision: Precision::Bf16,
+                        quant: None,
+                        component_precision_floors: &[],
+                    },
+                    false,
+                )
+                .unwrap(),
+            optimization_authority: gen_core::MemoryOptimizationAuthority::Resident,
+            calibration_abi: gen_core::MEMORY_CALIBRATION_ABI,
+            calibration_fingerprint: String::new(),
+            load_shape: contract.load_shape,
+            mode: gen_core::MemoryMode::TextToImage,
+            has_reference: false,
+            use_pid: false,
+            has_phases: false,
+            geometry: gen_core::MemoryGeometry {
+                width: 1024,
+                height: 1024,
+                batch: 1,
+                frames: 1,
+                reference_count: 0,
+            },
+            reference_resources: None,
+            overlay: None,
+            budget: gen_core::MemoryBudget {
+                total_bytes: 8 << 30,
+                committed_bytes: 0,
+                reclaimable_bytes: 0,
+                reserved_headroom_bytes: 0,
+            },
+            predicted_peak_bytes: 1 << 30,
+            cache_state: gen_core::MemoryCacheState::Cold,
+            evidence_revision: "direct-execution-test".to_owned(),
+            low_res_start: None,
+        };
+        let mut execution =
+            gen_core::PreparedMemoryExecution::from_contract(&contract, &context).unwrap();
+        execution.memory = Some(gen_core::GenerationMemory {
+            chunk_attention: true,
+            attention_chunk_size: Some(123),
+            ..Default::default()
+        });
+        let guard = gen_core::FnExecutionGuard::with_hooks(
+            MODEL_ID,
+            move |_, _| {
+                configured.set(configured.get() + 1);
+                if reject_apply {
+                    Err(gen_core::Error::Unsupported("crossed request".into()))
+                } else {
+                    Ok(())
+                }
+            },
+            move |outcome| {
+                let mut recorded = outcomes.borrow_mut();
+                if !recorded.is_empty() {
+                    return Err(gen_core::Error::Msg("finished twice".into()));
+                }
+                recorded.push(outcome);
+                Ok(())
+            },
+        );
+        gen_core::MemoryRunHandle::new(execution, guard)
     }
 
     #[test]
     fn typed_direct_scope_configures_and_finishes_every_terminal_outcome_once() {
-        let mut complete = RecordingScope::default();
+        let configured = Rc::new(Cell::new(0));
+        let outcomes = Rc::new(RefCell::new(Vec::new()));
+        let mut complete =
+            test_direct_execution_handle(false, configured.clone(), outcomes.clone());
         let mut request = GenerationRequest::default();
-        let value = SenseNova::run_direct_scope(&mut complete, &mut request, |configured| {
+        let value = SenseNova::run_direct_execution(&mut complete, &mut request, |configured| {
             assert_eq!(
                 configured
                     .memory
@@ -1248,43 +1298,57 @@ mod tests {
         })
         .unwrap();
         assert_eq!(value, 7);
-        assert_eq!(complete.configured, 1);
-        assert_eq!(complete.outcomes, [gen_core::MemoryRunOutcome::Complete]);
+        assert_eq!(configured.get(), 1);
+        assert_eq!(*outcomes.borrow(), [gen_core::MemoryRunOutcome::Complete]);
 
-        let mut canceled = RecordingScope::default();
-        let result: Result<()> =
-            SenseNova::run_direct_scope(&mut canceled, &mut GenerationRequest::default(), |_| {
-                Err(Error::Canceled)
-            });
+        let canceled_outcomes = Rc::new(RefCell::new(Vec::new()));
+        let mut canceled =
+            test_direct_execution_handle(false, Rc::new(Cell::new(0)), canceled_outcomes.clone());
+        let result: Result<()> = SenseNova::run_direct_execution(
+            &mut canceled,
+            &mut GenerationRequest::default(),
+            |_| Err(Error::Canceled),
+        );
         assert!(matches!(result, Err(Error::Canceled)));
-        assert_eq!(canceled.outcomes, [gen_core::MemoryRunOutcome::Canceled]);
+        assert_eq!(
+            *canceled_outcomes.borrow(),
+            [gen_core::MemoryRunOutcome::Canceled]
+        );
 
-        let mut failed = RecordingScope::default();
+        let failed_outcomes = Rc::new(RefCell::new(Vec::new()));
+        let mut failed =
+            test_direct_execution_handle(false, Rc::new(Cell::new(0)), failed_outcomes.clone());
         let result: Result<()> =
-            SenseNova::run_direct_scope(&mut failed, &mut GenerationRequest::default(), |_| {
+            SenseNova::run_direct_execution(&mut failed, &mut GenerationRequest::default(), |_| {
                 Err(Error::Msg("operation failed".into()))
             });
         assert!(result.is_err());
         assert!(matches!(
-            failed.outcomes.as_slice(),
+            failed_outcomes.borrow().as_slice(),
             [gen_core::MemoryRunOutcome::Error { message }] if message == "operation failed"
         ));
 
-        let mut crossed = RecordingScope {
-            reject_configure: true,
-            ..Default::default()
-        };
+        let crossed_configured = Rc::new(Cell::new(0));
+        let crossed_outcomes = Rc::new(RefCell::new(Vec::new()));
+        let mut crossed = test_direct_execution_handle(
+            true,
+            crossed_configured.clone(),
+            crossed_outcomes.clone(),
+        );
         let mut called = false;
-        let result: Result<()> =
-            SenseNova::run_direct_scope(&mut crossed, &mut GenerationRequest::default(), |_| {
+        let result: Result<()> = SenseNova::run_direct_execution(
+            &mut crossed,
+            &mut GenerationRequest::default(),
+            |_| {
                 called = true;
                 Ok(())
-            });
+            },
+        );
         assert!(result.is_err());
         assert!(!called);
-        assert_eq!(crossed.configured, 1);
+        assert_eq!(crossed_configured.get(), 1);
         assert!(matches!(
-            crossed.outcomes.as_slice(),
+            crossed_outcomes.borrow().as_slice(),
             [gen_core::MemoryRunOutcome::Error { .. }]
         ));
     }

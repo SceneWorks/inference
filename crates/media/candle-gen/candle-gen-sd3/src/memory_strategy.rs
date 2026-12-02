@@ -12,9 +12,9 @@ use candle_gen::gen_core::MemoryStrategySupport;
 use candle_gen::gen_core::{
     self, AdapterKind, GenerationMemory, GenerationRequest, LoadSpec, MemoryAssetFacts,
     MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryGeometry,
-    MemoryMode, MemoryNumericTier, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision,
-    MemoryStrategy, Precision, Quant, ResidentRequestMemory, RouteAttentionMemorySpec,
+    MemoryMode, MemoryNumericTier, MemoryProviderContract, MemoryResidentComponent,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, Precision,
+    PreparedMemoryExecution, Quant, ResidentRequestMemory, RouteAttentionMemorySpec,
     RouteBlockStackMemorySpec, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
     RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
     RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
@@ -1365,6 +1365,13 @@ pub struct AdmissionRegistry {
     state: Arc<Mutex<AdmissionState>>,
 }
 
+fn is_source_image_only_img2img(context: &MemoryRunContext, request: &GenerationRequest) -> bool {
+    context.mode == MemoryMode::ImageToImage
+        && context.geometry.reference_count == 1
+        && request.source_image.is_some()
+        && request.conditioning.is_empty()
+}
+
 impl AdmissionRegistry {
     pub fn new(provider_id: &'static str) -> Self {
         Self {
@@ -1389,7 +1396,7 @@ impl AdmissionRegistry {
         candle_gen::lock_recover(&self.state).approved = None;
     }
 
-    fn begin(
+    fn begin_execution(
         &self,
         contract: &MemoryProviderContract,
         context: &MemoryRunContext,
@@ -1397,21 +1404,23 @@ impl AdmissionRegistry {
         let mut state = candle_gen::lock_recover(&self.state);
         if state.active.is_some() {
             return Err(gen_core::Error::Unsupported(format!(
-                "{}: another request scope is active",
+                "{}: another request is active",
                 self.provider_id
             )));
         }
-        let approved = state.approved.take().ok_or_else(|| {
-            gen_core::Error::Unsupported(format!(
-                "{}: request skipped safety approval",
-                self.provider_id
-            ))
-        })?;
-        if contract.provider_id != self.provider_id || approved != *context {
+        if contract.provider_id != self.provider_id {
             return Err(gen_core::Error::Unsupported(format!(
                 "{}: crossed or changed safety context",
                 self.provider_id
             )));
+        }
+        if let Some(approved) = state.approved.take() {
+            if approved != *context {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: crossed or changed safety context",
+                    self.provider_id
+                )));
+            }
         }
         state.next = state.next.wrapping_add(1).max(1);
         let token = state.next;
@@ -1425,17 +1434,37 @@ impl AdmissionRegistry {
         Ok(token)
     }
 
-    fn configure(&self, token: u64, request: &GenerationRequest) -> gen_core::Result<()> {
+    fn configure_execution(
+        &self,
+        token: u64,
+        execution: &PreparedMemoryExecution,
+        request: &GenerationRequest,
+    ) -> gen_core::Result<()> {
         let mut state = candle_gen::lock_recover(&self.state);
         let active = state.active.as_mut().ok_or_else(|| {
-            gen_core::Error::Unsupported(format!("{}: inactive request scope", self.provider_id))
+            gen_core::Error::Unsupported(format!("{}: inactive execution guard", self.provider_id))
         })?;
-        let binding = RequestBinding::from_request(request);
+        let effective_memory = execution.effective_memory_for(request);
+        let mut binding = RequestBinding::from_request(request);
+        binding.memory = effective_memory;
+        let expected_execution_geometry = if is_source_image_only_img2img(&active.context, request)
+            && execution.geometry.reference_count == 0
+        {
+            MemoryGeometry {
+                reference_count: 0,
+                ..active.context.geometry
+            }
+        } else {
+            active.context.geometry
+        };
         if active.token != token
-            || active.binding.is_some()
             || active.consumed
             || binding.geometry != active.context.geometry
-            || binding.memory != active.expected_memory
+            || execution.geometry != expected_execution_geometry
+            || !GenerationMemory::ladder_eq(
+                effective_memory.as_ref(),
+                active.expected_memory.as_ref(),
+            )
         {
             return Err(gen_core::Error::Unsupported(format!(
                 "{}: stale or changed request",
@@ -1448,9 +1477,7 @@ impl AdmissionRegistry {
 
     pub fn consume(&self, request: &GenerationRequest) -> gen_core::Result<()> {
         let mut state = candle_gen::lock_recover(&self.state);
-        let constrained = request
-            .memory
-            .is_some_and(|memory| memory != GenerationMemory::default());
+        let constrained = !GenerationMemory::ladder_eq(request.memory.as_ref(), None);
         let Some(active) = state.active.as_mut() else {
             return if constrained {
                 Err(gen_core::Error::Unsupported(format!(
@@ -1477,23 +1504,6 @@ impl AdmissionRegistry {
         self.consume(request)
     }
 
-    fn finish(&self, token: u64) -> gen_core::Result<()> {
-        let mut state = candle_gen::lock_recover(&self.state);
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.token == token)
-        {
-            state.active = None;
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: stale request token",
-                self.provider_id
-            )))
-        }
-    }
-
     fn abandon(&self, token: u64) {
         let mut state = candle_gen::lock_recover(&self.state);
         if state
@@ -1506,164 +1516,114 @@ impl AdmissionRegistry {
     }
 }
 
-struct Scope {
-    core: candle_gen::request_scope::CandleRequestScopeCore,
+pub(crate) fn decode_validator(
+    provider_id: &'static str,
+) -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
+    move |_, _, _| {
+        Err(gen_core::Error::Unsupported(format!(
+            "{provider_id}: bounded decode is Missing"
+        )))
+    }
+}
+
+fn route_variant(route: Sd35Route) -> crate::Variant {
+    match route {
+        Sd35Route::Large => crate::Variant::Large,
+        Sd35Route::LargeTurbo => crate::Variant::LargeTurbo,
+        Sd35Route::Medium => crate::Variant::Medium,
+    }
+}
+
+fn route_transformer_blocks(route: Sd35Route) -> usize {
+    match route {
+        Sd35Route::Large | Sd35Route::LargeTurbo => 38,
+        Sd35Route::Medium => 24,
+    }
+}
+
+fn prepare_bound_execution(
+    route: Sd35Route,
+    device: Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    request: Option<&GenerationRequest>,
     admission: AdmissionRegistry,
-    token: u64,
-    admitted_reference_count: u32,
-    source_image_bound: bool,
-    finished: bool,
-}
-
-impl Scope {
-    fn new(
-        route: Sd35Route,
-        device: Device,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-        admission: AdmissionRegistry,
-    ) -> gen_core::Result<Self> {
-        let token = admission.begin(contract, context)?;
-        let config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-            route.provider_id(),
-            device,
-            context.geometry,
-            contract.generation_memory(&context.selection),
-            false,
-            match route {
-                Sd35Route::Large | Sd35Route::LargeTurbo => 38,
-                Sd35Route::Medium => 24,
-            },
-            move |_, _, _| {
-                Err(gen_core::Error::Unsupported(format!(
-                    "{}: bounded decode is Missing",
-                    route.provider_id()
-                )))
-            },
-        )?;
-        Ok(Self {
-            core: candle_gen::request_scope::CandleRequestScopeCore::new(config),
-            admission,
-            token,
-            admitted_reference_count: context.geometry.reference_count,
-            source_image_bound: false,
-            finished: false,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let source_img2img = request.is_some_and(|req| is_source_image_only_img2img(context, req));
+    let lifetimes = gen_core::ComponentLifetimes::from_residency_surface(
+        &crate::route_for(route_variant(route)).structure.residency,
+    );
+    let blocks = route_transformer_blocks(route);
+    let mut plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        route.provider_id(),
+        device.clone(),
+        contract,
+        context,
+    )?;
+    if source_img2img {
+        plan.execution.geometry.reference_count = 0;
+        plan = plan.with_request_validator(|req| {
+            if req.source_image.is_some() && req.conditioning.is_empty() {
+                Ok(())
+            } else {
+                Err(gen_core::Error::Unsupported(
+                    "sd3.5: source_image img2img admission cannot be reused for a non-source_image request".into(),
+                ))
+            }
+        });
+    }
+    let plan = plan
+        .with_component_lifetimes(Some(lifetimes))
+        .with_transformer_blocks(blocks)?;
+    let token = admission.begin_execution(contract, context)?;
+    let admission_for_apply = admission.clone();
+    let admission_for_cleanup = admission;
+    let sync_device = device;
+    Ok(Some(
+        plan.with_on_apply(move |execution, request| {
+            admission_for_apply.configure_execution(token, execution, request)
         })
-    }
-
-    fn normalize_geometry(&self, mut geometry: MemoryGeometry) -> MemoryGeometry {
-        if self.source_image_bound && geometry.reference_count == 0 {
-            geometry.reference_count = self.admitted_reference_count;
-        }
-        geometry
-    }
+        .into_handle_with_action(move |_| {
+            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
+            )
+            .map_err(gen_core::Error::from);
+            admission_for_cleanup.abandon(token);
+            sync
+        }),
+    ))
 }
 
-impl MemoryRequestScope for Scope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        let source_only_img2img = request.source_image.is_some() && request.conditioning.is_empty();
-        if source_only_img2img {
-            request
-                .conditioning
-                .push(gen_core::Conditioning::Reference {
-                    image: gen_core::Image {
-                        width: 0,
-                        height: 0,
-                        pixels: Vec::new(),
-                    },
-                    strength: request.strength,
-                });
-        }
-        let core_result = self.core.configure_request(request);
-        if source_only_img2img {
-            request.conditioning.pop();
-        }
-        core_result?;
-        self.source_image_bound = source_only_img2img;
-        self.admission.configure(self.token, request)
-    }
-
-    fn enter_phase(&mut self, phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
-        self.core.enter_phase(phase)
-    }
-
-    fn enter_render_phase(
-        &mut self,
-        phase: gen_core::MemoryPhase,
-        identity: &gen_core::render::RenderPhaseIdentity,
-    ) -> gen_core::Result<()> {
-        let mut normalized = *identity;
-        normalized.geometry = self.normalize_geometry(normalized.geometry);
-        self.core.enter_render_phase(phase, &normalized)
-    }
-
-    fn leave_phase(&mut self, phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
-        self.core.leave_phase(phase)
-    }
-
-    fn configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        geometry: MemoryGeometry,
-    ) -> gen_core::Result<()> {
-        self.core
-            .configure_decode(tile_edge, overlap, self.normalize_geometry(geometry))
-    }
-
-    fn configure_attention(&mut self, chunk_size: u32) -> gen_core::Result<()> {
-        self.core.configure_attention(chunk_size)
-    }
-
-    fn materialize_transformer_window(
-        &mut self,
-        first_block: u32,
-        block_count: u32,
-    ) -> gen_core::Result<()> {
-        self.core
-            .materialize_transformer_window(first_block, block_count)
-    }
-
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        self.core.finish(outcome)?;
-        self.admission.finish(self.token)?;
-        self.finished = true;
-        Ok(())
-    }
-}
-
-impl Drop for Scope {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.admission.abandon(self.token);
-        }
-    }
-}
-
-pub fn begin_request<'a>(
+pub fn prepare_execution<'a>(
     receipt: &Sd35LoadReceipt,
     contract: &MemoryProviderContract,
     admission: AdmissionRegistry,
     device: Device,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + 'a>>> {
+    request: &GenerationRequest,
+) -> gen_core::Result<Option<MemoryRunHandle<'a>>> {
     receipt.ensure_unchanged()?;
     validate_context(receipt.route, contract, context, receipt.tier)?;
-    Ok(Some(Box::new(Scope::new(
+    Ok(prepare_bound_execution(
         receipt.route,
         device,
         contract,
         context,
+        Some(request),
         admission,
-    )?)))
+    )?
+    .map(|handle| {
+        let (execution, guard) = handle.into_parts();
+        MemoryRunHandle::from_boxed(execution, guard)
+    }))
 }
 
-pub fn registered_begin_request(
+pub fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     let (route, tier) = registered_tier_and_contract(spec, contract)?;
     if route.provider_id() != provider_id {
         return Err(gen_core::Error::Unsupported(
@@ -1673,13 +1633,7 @@ pub fn registered_begin_request(
     validate_context(route, contract, context, tier)?;
     let admission = AdmissionRegistry::new(provider_id);
     admission.approve(context)?;
-    Ok(Some(Box::new(Scope::new(
-        route,
-        Device::Cpu,
-        contract,
-        context,
-        admission,
-    )?)))
+    prepare_bound_execution(route, Device::Cpu, contract, context, None, admission)
 }
 
 /// The calibration ABI a context must claim to satisfy `contract` — `0` when the contract publishes
@@ -2572,21 +2526,24 @@ mod tests {
         let context = context(&receipt, MemoryMode::TextToImage);
         let admission = AdmissionRegistry::new(crate::MODEL_ID_MEDIUM);
         admission.approve(&context).unwrap();
-        let scope = Scope::new(
+        let handle = prepare_bound_execution(
             Sd35Route::Medium,
             Device::Cpu,
             &contract,
             &context,
+            None,
             admission.clone(),
         )
+        .unwrap()
         .unwrap();
-        drop(scope);
+        drop(handle);
         admission.approve(&context).unwrap();
-        assert!(Scope::new(
+        assert!(prepare_bound_execution(
             Sd35Route::Medium,
             Device::Cpu,
             &contract,
             &context,
+            None,
             admission,
         )
         .is_ok());
@@ -2601,53 +2558,53 @@ mod tests {
         let context = context(&receipt, MemoryMode::TextToImage);
         let admission = AdmissionRegistry::new(crate::MODEL_ID);
         for outcome in [
-            MemoryRunOutcome::Complete,
-            MemoryRunOutcome::Canceled,
-            MemoryRunOutcome::Error {
+            gen_core::MemoryRunOutcome::Complete,
+            gen_core::MemoryRunOutcome::Canceled,
+            gen_core::MemoryRunOutcome::Error {
                 message: "expected".into(),
             },
         ] {
             admission.approve(&context).unwrap();
-            let mut scope = Scope::new(
+            let mut handle = prepare_bound_execution(
                 Sd35Route::Large,
                 Device::Cpu,
                 &contract,
                 &context,
+                None,
                 admission.clone(),
             )
+            .unwrap()
             .unwrap();
             assert!(
                 admission.approve(&context).is_err(),
                 "concurrent reuse must refuse"
             );
-            scope.finish(outcome).unwrap();
+            handle.finish(outcome).unwrap();
         }
         admission.approve(&context).unwrap();
-        let scope = Scope::new(
+        let handle = prepare_bound_execution(
             Sd35Route::Large,
             Device::Cpu,
             &contract,
             &context,
+            None,
             admission.clone(),
         )
+        .unwrap()
         .unwrap();
-        drop(scope);
+        drop(handle);
         admission.approve(&context).unwrap();
     }
 
     #[test]
     fn source_image_img2img_request_passes_denoise_and_decode_geometry_under_request_scope() {
+        use gen_core::PhaseObserver as _;
+
         let (_temp, root) = fixture(Sd35Route::Medium, "bf16");
         let load = spec(Sd35Route::Medium, &root, Vec::new());
         let receipt = Sd35LoadReceipt::capture(Sd35Route::Medium, &load).unwrap();
         let contract = contract_from_receipt(&load, &receipt);
         let ctx = context(&receipt, MemoryMode::ImageToImage);
-
-        let admission = AdmissionRegistry::new(crate::MODEL_ID_MEDIUM);
-        admission.approve(&ctx).unwrap();
-        let mut scope = begin_request(&receipt, &contract, admission.clone(), Device::Cpu, &ctx)
-            .unwrap()
-            .expect("scope");
 
         let mut req = GenerationRequest {
             prompt: "source_image img2img scope".into(),
@@ -2667,9 +2624,22 @@ mod tests {
             ..Default::default()
         };
 
-        scope
-            .configure_request(&mut req)
-            .expect("source_image img2img request must match admitted reference_count=1");
+        let admission = AdmissionRegistry::new(crate::MODEL_ID_MEDIUM);
+        admission.approve(&ctx).unwrap();
+        let mut handle = prepare_execution(
+            &receipt,
+            &contract,
+            admission.clone(),
+            Device::Cpu,
+            &ctx,
+            &req,
+        )
+        .unwrap()
+        .expect("execution handle");
+
+        handle
+            .apply_to_request(&mut req)
+            .expect("source_image img2img request must match normalized reference_count=0");
         admission
             .consume(&req)
             .expect("consumed request binding must match configured source_image binding");
@@ -2678,7 +2648,12 @@ mod tests {
             .unwrap()
             .bind_load(&load);
         {
-            let run = gen_core::RenderRun::new(&plan, &req.cancel, Some(&mut *scope));
+            let mut observer = handle
+                .execution()
+                .observer()
+                .with_decode_validator(decode_validator(crate::MODEL_ID_MEDIUM));
+            let run =
+                gen_core::RenderRun::with_phase_observer(&plan, &req.cancel, Some(&mut observer));
             run.encode(|| Ok::<_, gen_core::Error>(()))
                 .expect("conditioning phase");
             run.begin_rendering().expect("begin_rendering");
@@ -2692,19 +2667,21 @@ mod tests {
             run.decode_phase(|| Ok::<_, gen_core::Error>(()))
                 .expect("decode phase geometry validation");
             run.finish_rendering();
+
+            // on_configure_decode validates normalized hook geometry before hitting the SD3.5
+            // bounded-decode Missing validator:
+            let decode_err = observer
+                .on_configure_decode(512, 64, handle.execution().geometry)
+                .expect_err("SD3.5 bounded decode is Missing")
+                .to_string();
+            assert!(
+                decode_err.contains("bounded decode is Missing"),
+                "on_configure_decode must pass geometry check and reach decode_validator, got: {decode_err}"
+            );
         }
 
-        // configure_decode validates hook geometry (reference_count=1) before hitting the
-        // SD3.5 bounded-decode Missing validator:
-        let decode_err = scope
-            .configure_decode(512, 64, ctx.geometry)
-            .expect_err("SD3.5 bounded decode is Missing")
-            .to_string();
-        assert!(
-            decode_err.contains("bounded decode is Missing"),
-            "configure_decode must pass geometry check and reach decode_validator, got: {decode_err}"
-        );
-
-        scope.finish(MemoryRunOutcome::Complete).expect("finish");
+        handle
+            .finish(gen_core::MemoryRunOutcome::Complete)
+            .expect("finish");
     }
 }

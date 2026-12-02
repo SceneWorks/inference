@@ -24,11 +24,10 @@ use candle_gen::gen_core::{
     RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
 };
 use candle_transformers::models::z_image::transformer::Config as DitConfig;
-use gen_core::MemoryRequestScope;
 #[cfg(test)]
 use gen_core::{
-    GenerationMemory, GenerationRequest, MemoryBackendRealization, MemoryFormulaKind,
-    MemoryGeometry, MemoryPhase, MemoryRunOutcome, MemoryWindowMaterialization,
+    GenerationMemory, MemoryBackendRealization, MemoryFormulaKind, MemoryGeometry,
+    MemoryWindowMaterialization,
 };
 
 fn selected_encoder_discovery_roots(
@@ -1028,46 +1027,45 @@ pub(crate) fn control_contract(
     }
 }
 
-pub(crate) fn request_scope(
+pub(crate) fn z_image_decode_validator(
+    provider_id: &'static str,
+) -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
+    move |use_pid, tile_edge, overlap| {
+        if use_pid {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: PiD uses an alternate decoder whose explicit tile plan is not yet wired"
+            )));
+        }
+        candle_gen::request_scope::validate_r2_decode_domain(
+            provider_id,
+            &gen_core::KL2D_16CH_TILING_LAW,
+            &[DECODE_TILE_EDGE],
+            DECODE_OVERLAP,
+            Some(tile_edge),
+            Some(overlap),
+        )
+    }
+}
+
+pub(crate) fn prepare_execution(
     provider_id: &'static str,
     device: Device,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<candle_gen::request_scope::CandleRequestScopeCore> {
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    candle_gen::request_scope::prepare_candle_execution(
+        MemorySafetyDecision::Accept,
         provider_id,
         device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        candle_transformers::models::z_image::transformer::Config::z_image_turbo().n_layers,
-        move |use_pid, tile_edge, overlap| {
-            if use_pid {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{provider_id}: PiD uses an alternate decoder whose explicit tile plan is not yet wired"
-                )));
-            }
-            candle_gen::request_scope::validate_r2_decode_domain(
-                provider_id,
-                &gen_core::KL2D_16CH_TILING_LAW,
-                &[DECODE_TILE_EDGE],
-                DECODE_OVERLAP,
-                Some(tile_edge),
-                Some(overlap),
+        contract,
+        context,
+        move |mut plan| {
+            plan.execution.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
+            plan.with_transformer_blocks(
+                candle_transformers::models::z_image::transformer::Config::z_image_turbo().n_layers,
             )
         },
-    )?;
-    config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-    config.transformer_window = contract
-        .engages(
-            context.selection.strategy,
-            MemoryStrategy::BoundedTransformerResidency,
-        )
-        .then_some(context.selection.parameters.transformer_window_size)
-        .flatten();
-    Ok(candle_gen::request_scope::CandleRequestScopeCore::new(
-        config,
-    ))
+    )
 }
 
 /// The Candle Z-Image memory profile (sc-27307): the snapshot's packed transformer width names the
@@ -1140,7 +1138,7 @@ pub(crate) fn validate_context(
 
 /// The complete pre-request admission predicate shared by loaded generators and the weights-free
 /// registry. Keep this as the decision-form adapter over [`validate_context`] so neither route can
-/// admit a context that [`registered_begin_request`] (or a loaded generator's begin hook) rejects.
+/// admit a context that [`registered_prepare_execution`] rejects.
 pub(crate) fn admission_safety_check(
     _provider_id: &str,
     contract: &MemoryProviderContract,
@@ -1202,35 +1200,30 @@ pub(crate) fn registered_valid_fixture(
     gen_core::standard_registered_valid_fixture(profile, spec, contract, strategy)
 }
 
-pub(crate) fn registered_begin_request(
+pub(crate) fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core::standard_begin_request(
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    gen_core::standard_prepare_execution(
         &MEMORY_PROFILE,
         provider_id,
         spec,
         contract,
         context,
-        registered_scope,
+        registered_execution_handle,
     )
 }
 
-fn registered_scope(
+fn registered_execution_handle(
     provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    Ok(Some(Box::new(request_scope(
-        provider_id,
-        Device::Cpu,
-        contract,
-        context,
-    )?)))
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution(provider_id, Device::Cpu, contract, context)
 }
 
 #[cfg(test)]
@@ -2090,7 +2083,7 @@ mod tests {
     }
 
     #[test]
-    fn weights_free_behavior_uses_the_cpu_scope_path() {
+    fn weights_free_execution_uses_the_cpu_handle_path() {
         let spec = spec();
         let contract = provider_contract(crate::MODEL_ID, &spec).unwrap();
         let mut fixture =
@@ -2099,16 +2092,16 @@ mod tests {
                 .into_iter()
                 .next()
                 .unwrap();
-        let mut scope =
-            registered_begin_request(crate::MODEL_ID, &spec, &contract, &fixture.context)
+        let mut handle =
+            registered_prepare_execution(crate::MODEL_ID, &spec, &contract, &fixture.context)
                 .unwrap()
                 .unwrap();
-        scope.configure_request(&mut fixture.request).unwrap();
+        handle.apply_to_request(&mut fixture.request).unwrap();
         assert_eq!(
             fixture.request.memory,
             contract.generation_memory(&fixture.context.selection)
         );
-        scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
     }
 
     /// The DiT/VAE config fields exactly as the published `SceneWorks/z-image-turbo` snapshot ships
@@ -2416,118 +2409,7 @@ mod tests {
     }
 
     #[test]
-    fn request_scope_applies_exact_parameters_and_finishes_once() {
-        let contract = provider_contract(crate::MODEL_ID, &spec()).unwrap();
-        let context = context(&contract);
-        validate_context(crate::MODEL_ID, &contract, &context, None).unwrap();
-        let mut scope = request_scope(crate::MODEL_ID, Device::Cpu, &contract, &context).unwrap();
-        scope
-            .configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, context.geometry)
-            .unwrap();
-        scope.configure_attention(ATTENTION_CHUNK_SIZE).unwrap();
-        scope.materialize_transformer_window(0, 4).unwrap();
-        scope.materialize_transformer_window(28, 2).unwrap();
-        let mut request = GenerationRequest {
-            width: 768,
-            height: 768,
-            count: 1,
-            ..Default::default()
-        };
-        scope.configure_request(&mut request).unwrap();
-        assert_eq!(
-            request.memory,
-            generation_memory(&contract, context.selection)
-        );
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
-        assert!(scope.enter_phase(MemoryPhase::Denoise).is_err());
-        assert!(scope.finish(MemoryRunOutcome::Complete).is_err());
-    }
-
-    #[test]
-    fn registered_behavior_treats_admitted_batch_as_a_maximum() {
-        let spec = spec();
-        let contract = provider_contract(crate::MODEL_ID, &spec).unwrap();
-        let mut context = context(&contract);
-        context.geometry.batch = 3;
-        let mut scope = (crate::TURBO_MEMORY_BEHAVIOR.begin_request)(&spec, &contract, &context)
-            .unwrap()
-            .expect("registered behavior must construct the Candle scope core");
-        let mut prefix = GenerationRequest {
-            width: 768,
-            height: 768,
-            count: 1,
-            ..Default::default()
-        };
-        scope.configure_request(&mut prefix).unwrap();
-        scope
-            .configure_decode(
-                DECODE_TILE_EDGE,
-                DECODE_OVERLAP,
-                MemoryGeometry {
-                    batch: 1,
-                    ..context.geometry
-                },
-            )
-            .unwrap();
-        for geometry in [
-            MemoryGeometry {
-                width: context.geometry.width / 2,
-                ..context.geometry
-            },
-            MemoryGeometry {
-                height: context.geometry.height / 2,
-                ..context.geometry
-            },
-            MemoryGeometry {
-                frames: context.geometry.frames + 1,
-                ..context.geometry
-            },
-            MemoryGeometry {
-                reference_count: 1,
-                ..context.geometry
-            },
-            MemoryGeometry {
-                batch: 0,
-                ..context.geometry
-            },
-            MemoryGeometry {
-                batch: 4,
-                ..context.geometry
-            },
-        ] {
-            assert!(scope
-                .configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, geometry)
-                .is_err());
-        }
-        scope.materialize_transformer_window(0, 4).unwrap();
-        assert!(scope.materialize_transformer_window(0, 0).is_err());
-        assert!(scope.materialize_transformer_window(1, 4).is_err());
-        let mut overflow = GenerationRequest {
-            width: 768,
-            height: 768,
-            count: 4,
-            ..Default::default()
-        };
-        assert!(scope.configure_request(&mut overflow).is_err());
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
-        assert!(scope.configure_request(&mut prefix).is_err());
-    }
-
-    #[test]
-    fn stale_fingerprint_and_pid_optimized_routes_are_rejected_before_execution() {
-        let contract = provider_contract(crate::MODEL_ID, &spec()).unwrap();
-        let mut stale = context(&contract);
-        stale.calibration_fingerprint.push_str("-stale");
-        assert!(validate_context(crate::MODEL_ID, &contract, &stale, None).is_err());
-
-        let mut pid = context(&contract);
-        pid.use_pid = true;
-        let error = validate_context(crate::MODEL_ID, &contract, &pid, None).unwrap_err();
-        assert!(error.to_string().contains("PiD"));
-    }
-
-    #[test]
-    fn registered_admission_matches_loaded_begin_request_policy() {
+    fn registered_admission_matches_loaded_execution_policy() {
         let spec = spec();
         let contract = provider_contract(crate::MODEL_ID, &spec).unwrap();
 

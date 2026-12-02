@@ -1137,7 +1137,7 @@ mod tests {
         );
         let spec = mlx_gen::LoadSpec::new(mlx_gen::WeightsSource::Dir("/nonexistent".into()))
             .with_load_shape(mlx_gen::LoadShape::DeferredMaterialization);
-        gen_core_testkit::memory_strategy_registry_conformance(&registry, &spec);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 
     #[test]
@@ -1425,12 +1425,12 @@ mod tests {
             } else {
                 MemoryStrategy::BoundedTransformerResidency
             };
-            let behavior = registry
-                .memory_behavior_registrations()
+            let execution = registry
+                .memory_execution_registrations()
                 .find(|registration| registration.provider_id == provider_id)
                 .unwrap();
             let fixtures =
-                (behavior.valid_fixtures)(&surface.spec, &surface.contract, strategy).unwrap();
+                (execution.valid_fixtures)(&surface.spec, &surface.contract, strategy).unwrap();
             assert_eq!(fixtures.len(), 1, "{provider_id}");
             let fixture = &fixtures[0];
             assert!(!fixture.context.has_phases, "{provider_id}");
@@ -1451,12 +1451,12 @@ mod tests {
                 assert_eq!(fixture.context.overlay, None);
                 assert!(fixture.request.conditioning.is_empty());
             }
-            let mut scope =
-                (behavior.begin_request)(&surface.spec, &surface.contract, &fixture.context)
+            let mut handle =
+                (execution.prepare_execution)(&surface.spec, &surface.contract, &fixture.context)
                     .unwrap()
-                    .expect("implemented FLUX.1 strategy must open a request scope");
+                    .expect("implemented FLUX.1 strategy must open a prepared execution handle");
             let mut request = fixture.request.clone();
-            scope.configure_request(&mut request).unwrap();
+            handle.apply_to_request(&mut request).unwrap();
             assert!(request.memory.is_some(), "{provider_id}");
         }
     }
@@ -1479,11 +1479,11 @@ mod tests {
                         && surface.selector.load_shape == LoadShape::DeferredMaterialization
                 })
                 .unwrap_or_else(|| panic!("{provider_id} missing q4 sequential deferred surface"));
-            let behavior = registry
-                .memory_behavior_registrations()
+            let execution = registry
+                .memory_execution_registrations()
                 .find(|registration| registration.provider_id == provider_id)
-                .unwrap_or_else(|| panic!("{provider_id} missing memory behavior"));
-            (behavior.valid_fixtures)(
+                .unwrap_or_else(|| panic!("{provider_id} missing memory execution"));
+            (execution.valid_fixtures)(
                 &surface.spec,
                 &surface.contract,
                 MemoryStrategy::BoundedTransformerResidency,
@@ -1561,11 +1561,11 @@ mod tests {
 
         let registry = super::provider_registry().unwrap();
         let surfaces = registry.memory_contract_surfaces().unwrap();
-        let behavior = |provider_id| {
+        let execution = |provider_id| {
             registry
-                .memory_behavior_registrations()
+                .memory_execution_registrations()
                 .find(|registration| registration.provider_id == provider_id)
-                .unwrap_or_else(|| panic!("{provider_id} missing memory behavior registration"))
+                .unwrap_or_else(|| panic!("{provider_id} missing memory execution registration"))
         };
         let fixtures = |provider_id| {
             let surface = surfaces
@@ -1577,7 +1577,7 @@ mod tests {
                         && surface.selector.load_shape == LoadShape::DeferredMaterialization
                 })
                 .unwrap_or_else(|| panic!("{provider_id} missing q4 sequential deferred surface"));
-            (behavior(provider_id).valid_fixtures)(
+            (execution(provider_id).valid_fixtures)(
                 &surface.spec,
                 &surface.contract,
                 MemoryStrategy::BoundedTransformerResidency,

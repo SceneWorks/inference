@@ -16,7 +16,7 @@ use candle_gen::gen_core::MemoryStrategySupport;
 use candle_gen::gen_core::{
     self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture,
     MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryFormulaVariable, MemoryMode,
-    MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
+    MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryRunContext, MemoryRunHandle,
     MemorySafetyDecision, MemoryStrategy, Precision, Quant, ResidentRequestMemory,
     RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
     RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
@@ -1075,9 +1075,9 @@ fn architecture_facts_from_snapshot(
 /// provider id that no generator backs.
 ///
 /// The refusal below is nonetheless *reachable*: the fast id owns a registered
-/// `MemoryRegistration`/`MemoryBehaviorRegistration`, so a caller can present a `vqa`/`interleave`
-/// context to `registered_safety_check`/`registered_begin_request` for `MODEL_ID_FAST`. It must
-/// fail closed there, and `registered_valid_fixture` correspondingly emits no understanding
+/// `MemoryRegistration`/`MemoryExecutionRegistration`, so a caller can present a `vqa`/`interleave`
+/// context to `registered_safety_check`/`registered_prepare_execution` for `MODEL_ID_FAST`. It
+/// must fail closed there, and `registered_valid_fixture` correspondingly emits no understanding
 /// fixtures for that id. Both halves are pinned by
 /// `understanding_routes_are_admitted_only_on_the_quality_provider`.
 fn validate_route(provider_id: &str, context: &MemoryRunContext) -> gen_core::Result<()> {
@@ -1154,37 +1154,24 @@ pub(crate) fn safety_check(
     gen_core::standard_safety_check(&MEMORY_PROFILE, contract, context, bf16_tier(quant))
 }
 
-pub(crate) fn request_scope(
+pub(crate) fn prepare_execution(
     provider_id: &'static str,
     device: Device,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     transformer_blocks: usize,
-) -> gen_core::Result<candle_gen::request_scope::CandleRequestScopeCore> {
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    candle_gen::request_scope::prepare_candle_execution(
+        MemorySafetyDecision::Accept,
         provider_id,
         device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        false,
-        transformer_blocks,
-        move |_use_pid, _tile_edge, _overlap| {
-            Err(gen_core::Error::Unsupported(format!(
-                "{provider_id}: bounded decode is structurally not applicable"
-            )))
+        contract,
+        context,
+        move |mut plan| {
+            plan.execution.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
+            plan.with_transformer_blocks(transformer_blocks)
         },
-    )?;
-    config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-    config.transformer_window = contract
-        .engages(
-            context.selection.strategy,
-            MemoryStrategy::BoundedTransformerResidency,
-        )
-        .then_some(context.selection.parameters.transformer_window_size)
-        .flatten();
-    Ok(candle_gen::request_scope::CandleRequestScopeCore::new(
-        config,
-    ))
+    )
 }
 
 pub(crate) fn registered_safety_check(
@@ -1217,36 +1204,30 @@ pub(crate) fn validate_direct_operation_identity(
     )))
 }
 
-pub(crate) fn registered_begin_request(
+pub(crate) fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core::standard_begin_request(
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    gen_core::standard_prepare_execution(
         &MEMORY_PROFILE,
         provider_id,
         spec,
         contract,
         context,
-        registered_scope,
+        registered_execution_handle,
     )
 }
 
-fn registered_scope(
+fn registered_execution_handle(
     provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    Ok(Some(Box::new(request_scope(
-        provider_id,
-        Device::Cpu,
-        contract,
-        context,
-        42,
-    )?)))
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution(provider_id, Device::Cpu, contract, context, 42)
 }
 
 pub(crate) fn registered_valid_fixture(
@@ -2456,7 +2437,7 @@ mod tests {
                 .unwrap();
                 context.geometry.batch = count;
                 let admission =
-                    registered_begin_request(provider_id, &load_spec, &contract, &context);
+                    registered_prepare_execution(provider_id, &load_spec, &contract, &context);
                 if expected_admission {
                     assert!(
                         admission.is_ok(),
@@ -2479,7 +2460,7 @@ mod tests {
                         MemorySafetyDecision::Reject {
                             reason: format!("unsupported: {reason}"),
                         },
-                        "{provider_id}: registry admission and request scope must preserve the same refusal"
+                        "{provider_id}: registry admission and execution handle must preserve the same refusal"
                     );
                 }
             }
@@ -2576,15 +2557,15 @@ mod tests {
             };
 
             let (contract, context) = route(crate::MODEL_ID);
-            registered_begin_request(crate::MODEL_ID, &load_spec, &contract, &context)
+            registered_prepare_execution(crate::MODEL_ID, &load_spec, &contract, &context)
                 .unwrap_or_else(|error| {
                     panic!("{mode:?} must be admitted on the quality provider: {error}")
                 })
-                .expect("SenseNova always installs a request scope");
+                .expect("SenseNova always installs an execution handle");
 
             let (contract, context) = route(crate::MODEL_ID_FAST);
             let refusal =
-                registered_begin_request(crate::MODEL_ID_FAST, &load_spec, &contract, &context)
+                registered_prepare_execution(crate::MODEL_ID_FAST, &load_spec, &contract, &context)
                     .err()
                     .expect("understanding has no fast loader; the fast route must fail closed");
             let gen_core::Error::Unsupported(reason) = &refusal else {

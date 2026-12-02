@@ -120,12 +120,12 @@ fn an_admitted_staged_request_stages_a_warm_generator() {
         Precision::Bf16,
         MemoryStrategy::StagedResidency,
     );
-    let mut scope = generator
-        .begin_memory_strategy_request(&context)
-        .unwrap()
-        .expect("an implemented optimized rung opens a request scope");
     let mut staged_request = request();
-    scope.configure_request(&mut staged_request).unwrap();
+    let mut handle = generator
+        .prepare_memory_execution(&staged_request, &context, None)
+        .unwrap()
+        .expect("an implemented optimized rung opens a memory execution handle");
+    handle.apply_to_request(&mut staged_request).unwrap();
     assert_eq!(
         staged_request.memory,
         Some(GenerationMemory {
@@ -134,7 +134,7 @@ fn an_admitted_staged_request_stages_a_warm_generator() {
         })
     );
     let (staged, loads) = render(generator.as_ref(), &staged_request);
-    scope.finish(MemoryRunOutcome::Complete).unwrap();
+    handle.finish(MemoryRunOutcome::Complete).unwrap();
     assert_eq!(
         loads,
         [LoadPhase::TextEncoder, LoadPhase::Renderer],
@@ -195,13 +195,20 @@ fn an_admitted_attention_budget_bounds_the_render() {
         admitted,
         candle_gen_iris::memory_strategy::ATTENTION_CHUNK_SIZE
     );
-    let mut scope = generator
-        .begin_memory_strategy_request(&context)
+    let mut bounded_request = request();
+    let mut handle = generator
+        .prepare_memory_execution(&bounded_request, &context, None)
         .unwrap()
         .unwrap();
-    let mut bounded_request = request();
-    scope.configure_request(&mut bounded_request).unwrap();
-    scope.configure_attention(admitted).unwrap();
+    handle.apply_to_request(&mut bounded_request).unwrap();
+    {
+        use candle_gen::gen_core::PhaseObserver;
+        handle
+            .execution()
+            .observer()
+            .on_configure_attention(admitted)
+            .unwrap();
+    }
     assert_eq!(
         bounded_request.memory,
         Some(GenerationMemory {
@@ -212,7 +219,7 @@ fn an_admitted_attention_budget_bounds_the_render() {
     );
     chunk_probe::reset();
     let (at_published, _) = render(generator.as_ref(), &bounded_request);
-    scope.finish(MemoryRunOutcome::Complete).unwrap();
+    handle.finish(MemoryRunOutcome::Complete).unwrap();
     assert_eq!(
         chunk_probe::max_chunk_count(),
         1,

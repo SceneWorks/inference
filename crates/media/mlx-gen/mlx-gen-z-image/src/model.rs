@@ -204,7 +204,7 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
         .with_activation_memory(ACTIVATION_MEMORY_REGISTRATION.anchor)
         .with_memory_registration(MEMORY_REGISTRATION)
         .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-        .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION),
+        .with_memory_execution_registration(MEMORY_EXECUTION_REGISTRATION),
     }
 }
 
@@ -941,11 +941,11 @@ impl Generator for ZImageTurbo {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         let plan = compile_turbo_trajectory(req)?;
-        self.generate_planned(req, &plan, None, on_progress)?
-            .output
-            .ok_or_else(|| {
-                gen_core::Error::Msg(format!("{MODEL_ID}: generator returned no output"))
-            })
+        mlx_gen::image_execution::without_capture(|| {
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
+        })?
+        .output
+        .ok_or_else(|| gen_core::Error::Msg(format!("{MODEL_ID}: generator returned no output")))
     }
 
     fn generate_with_report(
@@ -954,7 +954,9 @@ impl Generator for ZImageTurbo {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         let plan = compile_turbo_trajectory(req)?;
-        self.generate_planned(req, &plan, None, on_progress)
+        mlx_gen::image_execution::without_capture(|| {
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
+        })
     }
 
     fn generate_with_execution_report(
@@ -962,42 +964,55 @@ impl Generator for ZImageTurbo {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        let plan = compile_turbo_trajectory(req)?;
-        self.generate_planned_with_execution_report(req, &plan, None, on_progress)
+        self.generate_with_memory_execution(req, None, None, on_progress)
     }
 
-    fn generate_planned(
+    fn generate_with_memory_execution(
         &self,
         req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        mlx_gen::image_execution::without_capture(|| {
-            self.render_planned(req, plan, scope, on_progress)
-                .map_err(Into::into)
-        })
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        mlx_gen::image_execution::complete_image_report_attempt(
-            &self.descriptor,
-            &req.cancel,
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        let plan = compile_turbo_trajectory(req)?;
+        self.generate_planned_with_execution(req, &plan, execution, observer, on_progress)
+    }
+
+    fn generate_planned_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        self.render_planned(req, plan, execution, observer, on_progress)
+            .map_err(Into::into)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        mlx_gen::image_execution::complete_planned_image_report_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
             || {
                 mlx_gen::image_execution::applied_adapter_controls(
                     "ZImageTurbo.applied_adapter_controls",
                     &self.adapters,
                 );
-                let mut progress =
-                    |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.render_planned(req, plan, scope, &mut progress)
-                    .map_err(Into::into)
             },
         )
     }
@@ -1013,11 +1028,13 @@ impl Generator for ZImageTurbo {
         crate::memory_strategy::safety_check(&self.memory_strategy, self.loaded_tier, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::begin_request(
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(
             MODEL_ID,
             &self.memory_strategy,
             self.loaded_tier,
@@ -1027,19 +1044,24 @@ impl Generator for ZImageTurbo {
 }
 
 impl ZImageTurbo {
-    /// The rich-`Result` body behind [`Generator::generate`] and [`Generator::generate_planned`].
+    /// The rich-`Result` body behind [`Generator::generate`] and
+    /// [`Generator::generate_planned_with_memory_execution`].
     ///
     /// The staged residency lifecycle (encode → drop the text encoder under `Sequential` → load the
-    /// DiT/VAE/PiD → denoise/decode → free the heavy bundle) is driven by the shared
-    /// [`Residency::run_staged_request_scoped`] seam (sc-11125) and [`gen_core::RenderRun`] (`SW-6947`).
+    /// DiT/VAE/PiD → denoise/decode → free the heavy bundle) is driven by [`ResidencyStageDriver`]
+    /// (`SW-7014`) and [`gen_core::RenderRun`] (`SW-6947`).
     fn render_planned(
         &self,
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<gen_core::GenerationReport> {
         self.validate(req)?;
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         plan.check_request(&self.descriptor, req)?;
         if let Some(spec) = &self.loaded_spec {
             plan.check_load(&gen_core::RenderLoadBinding::from_spec(spec))?;
@@ -1059,7 +1081,18 @@ impl ZImageTurbo {
             ],
         );
 
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
+        let mut default_observer = if observer.is_none() {
+            execution.map(|exec| exec.observer())
+        } else {
+            None
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
         let guidance = run.plan().guidance();
         let cfg_on = guidance != 1.0;
         let steps = req.steps.unwrap_or(DEFAULT_STEPS) as usize;
@@ -1091,6 +1124,12 @@ impl ZImageTurbo {
             block_window,
             encoder_window,
         } = pipeline::resolve_request_rungs(req, &self.memory_strategy, MODEL_ID)?;
+        let lifetimes = crate::memory_strategy::component_lifetimes(MODEL_ID)?;
+        let driver =
+            self.residency
+                .stage_driver(execution, lifetimes, stage_residency, streamable)?;
+        let stage_residency = driver.stage_residency();
+        let streamable = driver.streamable();
         mlx_gen::image_execution::policy_debug("stage_residency", &stage_residency);
         mlx_gen::image_execution::policy_debug("streamable", &streamable);
         mlx_gen::image_execution::policy_debug("decode_tiling", &tiling);
@@ -1103,17 +1142,17 @@ impl ZImageTurbo {
         if let Some(pag) = resolved_pag.as_ref() {
             mlx_gen::image_execution::policy_debug("pag", pag);
         }
-        let images = self.residency.run_staged_request_scoped(
-            stage_residency,
-            streamable,
+        let images = driver.run_three_phase_with_prepare(
             &req.cancel,
             req.use_pid(),
             on_progress,
+            None::<fn() -> Result<()>>,
+            |_| Ok(()),
             // ── Phase A: prompt → cap_feats. txt2img runs the DiT in bf16 (the parity-proven path);
             // img2img matches the fork's f32 init latents, so keep cap f32. PARITY-BF16 (sc-2609):
             // round the text embeddings to bf16 to match the fork's golden; f32 is sharper — flip to
             // f32 once parity is not the goal.
-            |text_encoder: &TextEncoder| {
+            |text_encoder: &TextEncoder, ()| {
                 run.encode(|| {
                     pipeline::calibration_fault(
                         req,
@@ -1233,7 +1272,10 @@ impl ZImageTurbo {
                 Ok((latents, pid_decoder, actual_steps))
             },
             // Materialize the latents so the DiT is no longer held via the lazy graph, then it is shed.
-            |(latents, _pid, _steps): &(Vec<_>, Option<PidDecoder>, u32)| {
+            |mid: Option<&(Vec<mlx_rs::Array>, Option<PidDecoder>, u32)>| {
+                let Some((latents, _pid, _steps)) = mid else {
+                    return Ok(());
+                };
                 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
                 mlx_gen::exec_policy::MlxExecPolicy::new().materialize_all(latents.iter())
             },
@@ -1653,10 +1695,10 @@ pub const MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration = mlx_gen::
     MODEL_ID,
     |spec| crate::memory_strategy::memory_strategy_contract(MODEL_ID, spec),
 );
-pub const MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistration = mlx_gen::gen_core::profile_memory_behavior_registration!(
+pub const MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration = mlx_gen::gen_core::profile_memory_execution_registration!(
     crate::memory_strategy::MEMORY_PROFILE,
     MODEL_ID,
-    crate::memory_strategy::registered_scope,
+    crate::memory_strategy::registered_execution,
 );
 
 #[cfg(test)]

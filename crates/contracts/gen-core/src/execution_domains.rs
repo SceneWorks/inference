@@ -285,13 +285,12 @@ impl CfgBatching {
 ///
 /// # What a caller must get right, because nothing checks it for them
 ///
-/// * **Write the selection after the request scope has configured the request.**
-///   [`MemoryRequestScope::configure_request`](crate::MemoryRequestScope::configure_request)
-///   *replaces* [`GenerationRequest::memory`](crate::GenerationRequest::memory) with the block
-///   for the admitted ladder selection, and for a `Resident` selection on a provider that
-///   preserves its load defaults that block is `None`. A selection written before that call is
-///   lost and the render runs prefill, in silence — the report says so, the request does not. So:
-///   configure, then set the field, creating a default block if there is none.
+/// * **Write the selection after execution admission applies ladder controls.**
+///   [`PreparedMemoryExecution::apply_to_request`](crate::PreparedMemoryExecution::apply_to_request)
+///   and [`MemoryRunHandle::apply_to_request`](crate::MemoryRunHandle::apply_to_request) merge the
+///   admitted ladder selection non-destructively onto [`GenerationRequest::memory`], preserving
+///   caller `execution_domains`. Prior to `SW-7014`, callers had to re-apply `prefix_kv_cache` after
+///   request configuration; setting it cleanly before or with execution handles preserves it.
 /// * **Admit the cached demand before selecting `Cached`.** A provider honours the field; it
 ///   does not verify that the request was admitted against a budget that included the cache.
 ///

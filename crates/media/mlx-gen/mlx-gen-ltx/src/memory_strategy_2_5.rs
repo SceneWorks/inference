@@ -33,9 +33,9 @@ use gen_core::LoadShape;
 use gen_core::{AdapterKind, AdapterResidencyMode};
 use gen_core::{
     GenerationMemory, GenerationRequest, LoadSpec, MemoryBehaviorFixture, MemoryBehaviorRoute,
-    MemoryComponentKind, MemoryComponentResidency, MemoryMode, MemoryNumericTier,
-    MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
+    MemoryComponentKind, MemoryComponentResidency, MemoryExecutionRegistration, MemoryMode,
+    MemoryNumericTier, MemoryPrerequisiteScope, MemoryProviderContract, MemoryResidentComponent,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
     ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
     RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
     RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
@@ -773,46 +773,34 @@ fn registered_safety_check(
     }
 }
 
-fn begin_with_cleanup(
+fn prepare_execution_with_cleanup(
     contract: &MemoryProviderContract,
     loaded_tier: MemoryNumericTier,
     context: &MemoryRunContext,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::request_scope::begin_scope(
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = crate::memory_strategy::ltx_component_lifetimes(LTX_2_5_MODEL_ID)?;
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
         safety_check(contract, loaded_tier, context),
         cleanup,
-        move || {
-            let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-                LTX_2_5_MODEL_ID,
-                context.geometry,
-                contract.generation_memory(&context.selection),
-                context.use_pid,
-                48,
-                |_use_pid, edge, overlap| validate_decode(Some(edge), Some(overlap)),
-            )?;
-            config.load_shape = context.load_shape;
-            config.default_frames = context.geometry.frames;
-            if contract.engages_selection(&context.selection, MemoryStrategy::BoundedAttention) {
-                config.attention_chunk_size = context.selection.parameters.attention_chunk_size;
-            }
-            if contract.engages_selection(
-                &context.selection,
-                MemoryStrategy::BoundedTransformerResidency,
-            ) {
-                config.transformer_window = context.selection.parameters.transformer_window_size;
-            }
-            Ok(config)
+        LTX_2_5_MODEL_ID,
+        contract,
+        context,
+        move |plan| {
+            plan.with_component_lifetimes(Some(lifetimes))
+                .with_default_frames(context.geometry.frames)
+                .with_transformer_blocks(48)
+                .map_err(gen_core::Error::from)
         },
     )
 }
 
-pub(crate) fn begin_request(
+pub(crate) fn prepare_execution(
     contract: &MemoryProviderContract,
     loaded_tier: MemoryNumericTier,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_cleanup(
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         contract,
         loaded_tier,
         context,
@@ -820,32 +808,32 @@ pub(crate) fn begin_request(
     )
 }
 
-fn registered_begin_request(
+fn registered_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     if !registered_contract_matches(spec, contract)? {
         return Err(gen_core::Error::Unsupported(CROSSED_CONTRACT.to_owned()));
     }
-    gen_core::standard_begin_request(
+    gen_core::standard_prepare_execution(
         &LTX_2_5_MEMORY_PROFILE,
         LTX_2_5_MODEL_ID,
         spec,
         contract,
         context,
-        registered_scope,
+        registered_execution,
     )
 }
 
-fn registered_scope(
+fn registered_execution(
     _provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_cleanup(
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         contract,
         loaded_tier,
         context,
@@ -902,12 +890,11 @@ pub const LTX_2_5_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
         safety_check: registered_safety_check,
     };
 
-pub const LTX_2_5_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: LTX_2_5_MODEL_ID,
-        valid_fixtures: registered_valid_fixtures,
-        begin_request: registered_begin_request,
-    };
+pub const LTX_2_5_MEMORY_EXECUTION: MemoryExecutionRegistration = MemoryExecutionRegistration {
+    provider_id: LTX_2_5_MODEL_ID,
+    valid_fixtures: registered_valid_fixtures,
+    prepare_execution: registered_prepare_execution,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1482,11 +1469,11 @@ mod tests {
                 MemorySafetyDecision::Accept
             ));
             let mut request = fixture.request;
-            let mut scope = registered_begin_request(&spec, &contract, &fixture.context)
+            let mut handle = registered_prepare_execution(&spec, &contract, &fixture.context)
                 .unwrap()
-                .expect("MLX memory rung must open a request scope");
-            scope.configure_request(&mut request).unwrap();
-            let memory = request.memory.expect("scope installs generation memory");
+                .expect("MLX memory rung must open an execution handle");
+            handle.apply_to_request(&mut request).unwrap();
+            let memory = request.memory.expect("handle installs generation memory");
             match strategy {
                 MemoryStrategy::BoundedAttention => {
                     assert!(memory.chunk_attention);
@@ -1507,10 +1494,10 @@ mod tests {
         }
     }
 
-    /// sc-27307: `begin_request` refuses the crossed contract registry admission refuses. It used
-    /// to check no contract identity, so it opened a scope the safety check would not admit.
+    /// sc-27307: `prepare_execution` refuses the crossed contract registry
+    /// admission refuses.
     #[test]
-    fn registered_begin_request_rejects_a_contract_not_built_for_the_load() {
+    fn registered_prepare_execution_rejects_a_contract_not_built_for_the_load() {
         let spec = spec(LoadShape::DeferredMaterialization);
         let contract = weights_free_memory_strategy_contract(&spec).unwrap();
         let fixture = registered_valid_fixtures(
@@ -1522,16 +1509,18 @@ mod tests {
         .into_iter()
         .next()
         .unwrap();
-        assert!(registered_begin_request(&spec, &contract, &fixture.context)
-            .unwrap()
-            .is_some());
+        assert!(
+            registered_prepare_execution(&spec, &contract, &fixture.context)
+                .unwrap()
+                .is_some()
+        );
         let mut forged = contract.clone();
         forged.provider_id = crate::MODEL_ID.to_owned();
         assert!(matches!(
             registered_safety_check(&spec, &forged, &fixture.context),
             MemorySafetyDecision::Reject { .. }
         ));
-        assert!(registered_begin_request(&spec, &forged, &fixture.context).is_err());
+        assert!(registered_prepare_execution(&spec, &forged, &fixture.context).is_err());
     }
 
     #[test]

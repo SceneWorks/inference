@@ -325,12 +325,12 @@ pub fn assert_projected_context(
         generator.memory_strategy_safety_check(&native),
         gen_core::MemorySafetyDecision::Accept
     );
-    let mut scope = generator
-        .begin_memory_strategy_request(&selected)
+    let mut handle = generator
+        .prepare_memory_execution(req, &selected, None)
         .unwrap()
         .unwrap();
     let mut configured = req.clone();
-    scope.configure_request(&mut configured).unwrap();
+    handle.apply_to_request(&mut configured).unwrap();
     let bound = plan
         .bind_admission(spec, Some(&selected), &configured)
         .unwrap();
@@ -338,9 +338,15 @@ pub fn assert_projected_context(
     generator.validate(&configured).unwrap();
     let phase = &bound.layout().phases[0];
     assert_eq!(phase.identity.geometry, native.geometry);
-    scope
-        .enter_video_phase(&phase.identity, phase.latent_frames)
-        .unwrap();
-    scope.leave_phase(gen_core::MemoryPhase::Denoise).unwrap();
-    scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+    {
+        use gen_core::PhaseObserver;
+        let mut observer = handle.execution().observer();
+        observer
+            .on_enter_video_phase(&phase.identity, phase.latent_frames)
+            .unwrap();
+        observer
+            .on_leave_phase(gen_core::MemoryPhase::Denoise)
+            .unwrap();
+    }
+    handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
 }

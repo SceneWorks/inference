@@ -21,9 +21,10 @@ use mlx_rs::{Array, Dtype};
 
 use mlx_gen::array::scalar;
 use mlx_gen::gen_core::generator::{CompletedGeneration, ExecutionFact};
+use mlx_gen::gen_core::render::RenderPhaseIdentity;
 use mlx_gen::gen_core::{
-    GenerationRequest, MemoryGeometry, MemoryNumericTier, MemoryPhase, MemoryRequestScope,
-    MemoryRunContext, MemoryRunOutcome, MemoryStrategy,
+    MemoryGeometry, MemoryNumericTier, MemoryPhase, MemoryRunContext, MemoryRunHandle,
+    MemoryStrategy, PhaseObserver, PreparedMemoryExecution,
 };
 use mlx_gen::media::Image;
 use mlx_gen::weights::Weights;
@@ -310,17 +311,58 @@ pub struct InstantId {
     memory_contract: Option<mlx_gen::gen_core::MemoryProviderContract>,
     memory_tier: Option<MemoryNumericTier>,
     memory_identity: Option<crate::memory_strategy::InstantIdMemoryIdentity>,
-    active_memory_scope: RefCell<Option<Rc<SharedMemoryScope>>>,
+    active_phase_observer: RefCell<Option<Rc<SharedPhaseObserver>>>,
 }
 
-struct SharedMemoryScope {
-    inner: RefCell<Box<dyn MemoryRequestScope>>,
+struct ExecutionPhaseObserver {
+    execution: PreparedMemoryExecution,
+    active_phase: Option<MemoryPhase>,
+}
+
+impl PhaseObserver for ExecutionPhaseObserver {
+    fn on_enter_phase(
+        &mut self,
+        phase: MemoryPhase,
+        identity: &RenderPhaseIdentity,
+    ) -> mlx_gen::gen_core::Result<()> {
+        if let Some(active) = self.active_phase {
+            return Err(mlx_gen::gen_core::Error::Unsupported(format!(
+                "{}: cannot enter phase {phase:?} while {active:?} is still active",
+                self.execution.provider_id
+            )));
+        }
+        self.execution
+            .validate_phase_geometry(phase, identity.geometry)?;
+        self.active_phase = Some(phase);
+        Ok(())
+    }
+
+    fn on_leave_phase(&mut self, phase: MemoryPhase) -> mlx_gen::gen_core::Result<()> {
+        if self.active_phase != Some(phase) {
+            return Err(mlx_gen::gen_core::Error::Unsupported(format!(
+                "{}: cannot leave inactive phase {phase:?}",
+                self.execution.provider_id
+            )));
+        }
+        self.active_phase = None;
+        Ok(())
+    }
+}
+
+struct SharedPhaseObserver {
+    observer: RefCell<Box<dyn PhaseObserver>>,
+    geometry: MemoryGeometry,
     active: Cell<bool>,
     phase: Cell<Option<MemoryPhase>>,
 }
 
-struct MemoryScopeHandle {
-    shared: Rc<SharedMemoryScope>,
+struct ActiveObserverReset(Rc<SharedPhaseObserver>);
+
+impl Drop for ActiveObserverReset {
+    fn drop(&mut self) {
+        self.0.active.set(false);
+        self.0.phase.set(None);
+    }
 }
 
 /// Build the SCRFD + ArcFace face-analysis stack and materialize its weights at load: left lazy,
@@ -347,92 +389,32 @@ fn reload_resident_component<T, E>(
     Ok(())
 }
 
-fn transition_shared_memory_scope(
-    active_scope: &RefCell<Option<Rc<SharedMemoryScope>>>,
+fn transition_shared_phase_observer(
+    active_observer: &RefCell<Option<Rc<SharedPhaseObserver>>>,
     next: Option<MemoryPhase>,
 ) -> Result<()> {
-    let Some(shared) = active_scope.borrow().as_ref().cloned() else {
+    let Some(shared) = active_observer.borrow().as_ref().cloned() else {
         return Ok(());
     };
     if !shared.active.get() || shared.phase.get() == next {
         return Ok(());
     }
     let current = shared.phase.get();
-    let mut scope = shared.inner.borrow_mut();
+    let mut observer = shared.observer.borrow_mut();
     if let Some(phase) = current {
-        scope.leave_phase(phase)?;
+        observer.on_leave_phase(phase)?;
     }
     if let Some(phase) = next {
-        scope.enter_phase(phase)?;
+        let identity = RenderPhaseIdentity {
+            pass: 0,
+            phase: 0,
+            geometry: shared.geometry,
+        };
+        observer.on_enter_phase(phase, &identity)?;
     }
-    drop(scope);
+    drop(observer);
     shared.phase.set(next);
     Ok(())
-}
-
-impl Drop for MemoryScopeHandle {
-    fn drop(&mut self) {
-        self.shared.active.set(false);
-        self.shared.phase.set(None);
-    }
-}
-
-impl MemoryRequestScope for MemoryScopeHandle {
-    fn configure_request(
-        &mut self,
-        request: &mut GenerationRequest,
-    ) -> mlx_gen::gen_core::Result<()> {
-        self.shared.inner.borrow_mut().configure_request(request)
-    }
-
-    fn enter_phase(&mut self, phase: MemoryPhase) -> mlx_gen::gen_core::Result<()> {
-        self.shared.inner.borrow_mut().enter_phase(phase)?;
-        self.shared.phase.set(Some(phase));
-        Ok(())
-    }
-
-    fn leave_phase(&mut self, phase: MemoryPhase) -> mlx_gen::gen_core::Result<()> {
-        self.shared.inner.borrow_mut().leave_phase(phase)?;
-        self.shared.phase.set(None);
-        Ok(())
-    }
-
-    fn configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        geometry: MemoryGeometry,
-    ) -> mlx_gen::gen_core::Result<()> {
-        self.shared
-            .inner
-            .borrow_mut()
-            .configure_decode(tile_edge, overlap, geometry)
-    }
-
-    fn configure_attention(&mut self, chunk_size: u32) -> mlx_gen::gen_core::Result<()> {
-        self.shared
-            .inner
-            .borrow_mut()
-            .configure_attention(chunk_size)
-    }
-
-    fn materialize_transformer_window(
-        &mut self,
-        first_block: u32,
-        block_count: u32,
-    ) -> mlx_gen::gen_core::Result<()> {
-        self.shared
-            .inner
-            .borrow_mut()
-            .materialize_transformer_window(first_block, block_count)
-    }
-
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> mlx_gen::gen_core::Result<()> {
-        let result = self.shared.inner.borrow_mut().finish(outcome);
-        self.shared.active.set(false);
-        self.shared.phase.set(None);
-        result
-    }
 }
 
 #[derive(Clone)]
@@ -458,7 +440,7 @@ impl InstantIdReload {
 
 impl InstantId {
     fn transition_memory_phase(&self, next: Option<MemoryPhase>) -> Result<()> {
-        transition_shared_memory_scope(&self.active_memory_scope, next)
+        transition_shared_phase_observer(&self.active_phase_observer, next)
     }
 
     fn require<'a, T>(value: &'a Option<T>, component: &str) -> Result<&'a T> {
@@ -764,7 +746,7 @@ impl InstantId {
             memory_contract: None,
             memory_tier: None,
             memory_identity: None,
-            active_memory_scope: RefCell::new(None),
+            active_phase_observer: RefCell::new(None),
         })
     }
 
@@ -806,7 +788,7 @@ impl InstantId {
                 memory_contract: None,
                 memory_tier: None,
                 memory_identity: None,
-                active_memory_scope: RefCell::new(None),
+                active_phase_observer: RefCell::new(None),
             }
         } else {
             Self::load(paths)?
@@ -817,15 +799,15 @@ impl InstantId {
         Ok(model)
     }
 
-    /// Revalidate the exact route/geometry handshake and create the cleanup-owning Metal scope.
+    /// Revalidate the exact route/geometry handshake and create the cleanup-owning Metal handle.
     /// Its `Drop` path evaluates pending work and clears request-local MLX allocations.
-    pub fn begin_memory_request(
+    pub fn prepare_memory_execution(
         &mut self,
         context: &MemoryRunContext,
         identity: &crate::memory_strategy::InstantIdMemoryIdentity,
         req: &InstantIdRequest,
         route: crate::memory_strategy::InstantIdRoute,
-    ) -> Result<Box<dyn MemoryRequestScope>> {
+    ) -> Result<MemoryRunHandle<'static>> {
         let loaded_identity = self.memory_identity.as_ref().ok_or_else(|| {
             Error::Msg("instantid: model was not loaded with a memory context".into())
         })?;
@@ -871,27 +853,28 @@ impl InstantId {
                 self.staged_residency = false;
             }
         }
-        let config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
+        let plan = mlx_gen::request_scope::MlxExecutionPlan::from_contract(
             crate::memory_strategy::PROVIDER_ID,
-            context.geometry,
-            contract.generation_memory(&context.selection),
-            req.use_pid,
-            0,
-            |_pid, _edge, _overlap| {
-                Err(mlx_gen::gen_core::Error::Unsupported(
-                    "instantid: bounded decode is Missing".into(),
-                ))
-            },
+            &contract,
+            context,
         )?;
-        let shared = Rc::new(SharedMemoryScope {
-            inner: RefCell::new(Box::new(mlx_gen::request_scope::MlxRequestScopeCore::new(
-                config,
-            ))),
+        let shared = Rc::new(SharedPhaseObserver {
+            observer: RefCell::new(Box::new(ExecutionPhaseObserver {
+                execution: plan.execution.clone(),
+                active_phase: None,
+            })),
+            geometry: context.geometry,
             active: Cell::new(true),
             phase: Cell::new(None),
         });
-        *self.active_memory_scope.borrow_mut() = Some(Rc::clone(&shared));
-        Ok(Box::new(MemoryScopeHandle { shared }))
+        *self.active_phase_observer.borrow_mut() = Some(Rc::clone(&shared));
+        let reset = ActiveObserverReset(Rc::clone(&shared));
+        let handle = plan.into_handle_with_action(move |_outcome| {
+            reset.0.active.set(false);
+            reset.0.phase.set(None);
+            mlx_gen::request_scope::mlx_device_cleanup()
+        });
+        Ok(handle)
     }
 
     /// Attach the OpenPose ControlNet for pose mode (sc-3117) — a stock diffusers SDXL ControlNet
@@ -1918,42 +1901,19 @@ mod tests {
         ));
     }
 
-    struct RecordingScope(Rc<RefCell<Vec<String>>>);
+    struct RecordingObserver(Rc<RefCell<Vec<String>>>);
 
-    impl MemoryRequestScope for RecordingScope {
-        fn configure_request(
+    impl PhaseObserver for RecordingObserver {
+        fn on_enter_phase(
             &mut self,
-            _request: &mut GenerationRequest,
+            phase: MemoryPhase,
+            _identity: &RenderPhaseIdentity,
         ) -> mlx_gen::gen_core::Result<()> {
-            Ok(())
-        }
-        fn enter_phase(&mut self, phase: MemoryPhase) -> mlx_gen::gen_core::Result<()> {
             self.0.borrow_mut().push(format!("enter:{phase:?}"));
             Ok(())
         }
-        fn leave_phase(&mut self, phase: MemoryPhase) -> mlx_gen::gen_core::Result<()> {
+        fn on_leave_phase(&mut self, phase: MemoryPhase) -> mlx_gen::gen_core::Result<()> {
             self.0.borrow_mut().push(format!("leave:{phase:?}"));
-            Ok(())
-        }
-        fn configure_decode(
-            &mut self,
-            _tile_edge: u32,
-            _overlap: u32,
-            _geometry: MemoryGeometry,
-        ) -> mlx_gen::gen_core::Result<()> {
-            Ok(())
-        }
-        fn configure_attention(&mut self, _chunk_size: u32) -> mlx_gen::gen_core::Result<()> {
-            Ok(())
-        }
-        fn materialize_transformer_window(
-            &mut self,
-            _first_block: u32,
-            _block_count: u32,
-        ) -> mlx_gen::gen_core::Result<()> {
-            Ok(())
-        }
-        fn finish(&mut self, _outcome: MemoryRunOutcome) -> mlx_gen::gen_core::Result<()> {
             Ok(())
         }
     }
@@ -1961,8 +1921,15 @@ mod tests {
     #[test]
     fn provider_scope_tracks_conditioning_denoise_decode_and_terminal_cleanup() {
         let events = Rc::new(RefCell::new(Vec::new()));
-        let shared = Rc::new(SharedMemoryScope {
-            inner: RefCell::new(Box::new(RecordingScope(Rc::clone(&events)))),
+        let shared = Rc::new(SharedPhaseObserver {
+            observer: RefCell::new(Box::new(RecordingObserver(Rc::clone(&events)))),
+            geometry: MemoryGeometry {
+                width: 1024,
+                height: 1024,
+                batch: 1,
+                frames: 1,
+                reference_count: 1,
+            },
             active: Cell::new(true),
             phase: Cell::new(None),
         });
@@ -1973,7 +1940,7 @@ mod tests {
             Some(MemoryPhase::Decode),
             None,
         ] {
-            transition_shared_memory_scope(&active, phase).unwrap();
+            transition_shared_phase_observer(&active, phase).unwrap();
         }
         assert_eq!(
             &*events.borrow(),
@@ -2070,7 +2037,7 @@ mod tests {
         assert!(model.staged_residency);
         assert!(model.tokenizer.is_none() && model.unet.is_none() && model.vae.is_none());
 
-        let error = model.begin_memory_request(
+        let error = model.prepare_memory_execution(
             &make_context(MemoryStrategy::Resident),
             &identity,
             &InstantIdRequest::default(),

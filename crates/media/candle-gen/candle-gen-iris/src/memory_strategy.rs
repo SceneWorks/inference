@@ -5,7 +5,7 @@
 //! | rung | strategy | `iris_3b` (generation) | `iris_3b_depth` | `iris_3b_restore` |
 //! |---|---|---|---|---|
 //! | 0 | [`MemoryStrategy::Resident`] | **implemented** | **implemented** | **implemented** |
-//! | 1 | [`MemoryStrategy::StagedResidency`] | **implemented** — `Residency::run_request_scoped` loads the Qwen3-VL tower, encodes, drops it, then loads the backbone | not applicable — no text encoder is loaded (the export ships its empty-prompt states); the backbone is the only component | not applicable — same |
+//! | 1 | [`MemoryStrategy::StagedResidency`] | **implemented** — staged `Residency` loads the Qwen3-VL tower, encodes, drops it, then loads the backbone | not applicable — no text encoder is loaded (the export ships its empty-prompt states); the backbone is the only component | not applicable — same |
 //! | 2 | [`MemoryStrategy::BoundedDecode`] | not applicable — pixel space, there is no decoder | not applicable — same | not applicable — same (the 50 %-overlap tiling is the forward itself, see below) |
 //! | 3 | [`MemoryStrategy::BoundedAttention`] | **implemented** — [`crate::nn::with_attention_budget`] bounds every attention's scores tensor | missing — `DepthRequest` carries no `GenerationMemory` to select a budget with | missing — `TransformRequest` carries none either |
 //! | 4 | [`MemoryStrategy::BoundedTransformerResidency`] | missing — no block-streaming loader | missing | missing |
@@ -60,19 +60,18 @@ use candle_gen::gen_core::{
     self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture,
     MemoryBehaviorRoute, MemoryContractSurfaceSelector, MemoryContractSurfaceTier,
     MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryPhase,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy,
-    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
-    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    MemoryProviderContract, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
+    MemoryStrategySupport, OffloadPolicy, ResidentRequestMemory, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteCudaCapabilityMode, RouteCudaWindowMaterialization,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
     RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
     RouteSynchronizedPhaseRelease,
 };
 #[cfg(test)]
 use candle_gen::gen_core::{
-    MemoryContractSurfaceSpec, MemoryLifecycleCapabilities, MemoryParameterRanges,
+    MemoryContractSurfaceSpec, MemoryLifecycleCapabilities, MemoryParameterRanges, MemoryRunOutcome,
 };
 use gen_core_iris::depth::DepthInputPlan;
 use gen_core_iris::downstream::{TaskExport, EMPTY_PROMPT_FILE};
@@ -1030,73 +1029,53 @@ pub fn request_images(request: &GenerationRequest) -> u64 {
     request.prompt_batch.len().max(1) as u64 * u64::from(request.count)
 }
 
-/// The generation request scope: the shared Candle lifecycle, plus the one axis the shared
-/// geometry cannot see. A prompt batch denoises its rows **together** (one batched solve per
-/// `count` repetition), so the admitted `MemoryGeometry::batch` bounds the request's total images
-/// ([`request_images`]), not `count` alone — an admitted single-image request cannot be widened
-/// into an N-row batch at N times the activation.
-struct GenerationRequestScope {
-    core: candle_gen::request_scope::CandleRequestScopeCore,
-    admitted_images: u32,
+pub(crate) fn iris_component_lifetimes() -> gen_core::ComponentLifetimes {
+    gen_core::ComponentLifetimes::from_residency_surface(
+        &crate::model::route_generation().structure.residency,
+    )
 }
 
-impl MemoryRequestScope for GenerationRequestScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
+fn generation_prompt_batch_validator(
+    admitted_images: u32,
+) -> impl Fn(&GenerationRequest) -> gen_core::Result<()> + 'static {
+    move |request: &GenerationRequest| {
         let images = request_images(request);
-        if images > u64::from(self.admitted_images) {
+        if images > u64::from(admitted_images) {
             return Err(unsupported(format!(
                 "{MODEL_ID}: the request renders {images} images ({} prompts x count {}) but was \
                  admitted for {}; a prompt batch denoises its rows together, so each one is a \
                  batch row of the admitted geometry",
                 request.prompt_batch.len().max(1),
                 request.count,
-                self.admitted_images
+                admitted_images
             )));
         }
-        self.core.configure_request(request)
-    }
-
-    candle_gen::gen_core::delegate_memory_request_scope!(core);
-
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        self.core.finish(outcome)
+        Ok(())
     }
 }
 
-/// Open the generation request scope for an admitted selection. The scope writes the canonical
-/// `GenerationMemory` onto the request, which `Iris3b::generate` honours.
-pub(crate) fn generation_begin_request(
+pub(crate) fn generation_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    if let MemorySafetyDecision::Reject { reason } =
-        generation_safety_check(spec, contract, context)
-    {
-        return Err(unsupported(reason));
-    }
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    let safety = generation_safety_check(spec, contract, context);
+    let transformer_blocks = contract.architecture_facts.transformer_blocks.unwrap_or(0) as usize;
+    let lifetimes = iris_component_lifetimes();
+    let batch_validator = generation_prompt_batch_validator(context.geometry.batch);
+    candle_gen::request_scope::prepare_candle_execution(
+        safety,
         MODEL_ID,
         candle_gen::default_device()?,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        // Rung 4 is not selectable, so no window is ever checked against this count; a resolved
-        // load states its trunk depth, a weights-free surface has none to state.
-        contract.architecture_facts.transformer_blocks.unwrap_or(0) as usize,
-        |_use_pid, _edge, _overlap| {
-            Err(unsupported(format!(
-                "{MODEL_ID}: there is no decoder on this route, so no decode geometry is admitted"
-            )))
+        contract,
+        context,
+        |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(transformer_blocks)?
+                .with_request_validator(batch_validator))
         },
-    )?;
-    if contract.engages_selection(&context.selection, MemoryStrategy::BoundedAttention) {
-        config.attention_chunk_size = context.selection.parameters.attention_chunk_size;
-    }
-    Ok(Some(Box::new(GenerationRequestScope {
-        core: candle_gen::request_scope::CandleRequestScopeCore::new(config),
-        admitted_images: context.geometry.batch,
-    })))
+    )
 }
 
 /// The downstream tasks implement no optimized rung, so they own no optimized fixture.
@@ -1109,11 +1088,11 @@ fn downstream_valid_fixtures(
 }
 
 /// Admission for a downstream request. A resident selection that passes the route's safety check
-/// needs no scope — neither `DepthRequest` nor `TransformRequest` carries a memory block to
-/// configure — and anything else is refused.
-fn downstream_begin_request(
+/// needs no execution handle — neither `DepthRequest` nor `TransformRequest` carries a memory
+/// block to configure — and anything else is refused.
+fn downstream_prepare_execution(
     decision: MemorySafetyDecision,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     match decision {
         MemorySafetyDecision::Accept => Ok(None),
         MemorySafetyDecision::Reject { reason } => Err(unsupported(reason)),
@@ -1150,14 +1129,15 @@ pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
     safety_check: generation_safety_check,
 };
 
-/// The generation route's behavior registration: provider-owned valid fixtures and the executable
-/// admission seam.
-pub const MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+pub(crate) const fn memory_execution_registration() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID,
         valid_fixtures: generation_valid_fixtures,
-        begin_request: generation_begin_request,
-    };
+        prepare_execution: |spec, contract, context| {
+            generation_prepare_execution(spec, contract, context)
+        },
+    }
+}
 
 /// The depth route's registration (a composed route: depth is not a gen-core `Generator`).
 pub const DEPTH_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
@@ -1166,16 +1146,15 @@ pub const DEPTH_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Me
     safety_check: depth_safety_check,
 };
 
-/// The depth route's behavior registration: no optimized fixture, and admission through
-/// [`depth_safety_check`].
-pub const DEPTH_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+pub(crate) const fn depth_memory_execution_registration() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
         provider_id: DEPTH_MODEL_ID,
         valid_fixtures: downstream_valid_fixtures,
-        begin_request: |spec, contract, context| {
-            downstream_begin_request(depth_safety_check(spec, contract, context))
+        prepare_execution: |spec, contract, context| {
+            downstream_prepare_execution(depth_safety_check(spec, contract, context))
         },
-    };
+    }
+}
 
 /// The restoration route's registration (a composed route: restoration is a `Transform`).
 pub const RESTORE_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
@@ -1185,16 +1164,16 @@ pub const RESTORE_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
         safety_check: restoration_safety_check,
     };
 
-/// The restoration route's behavior registration: no optimized fixture, and admission through
-/// [`restoration_safety_check`].
-pub const RESTORE_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+pub(crate) const fn restore_memory_execution_registration() -> gen_core::MemoryExecutionRegistration
+{
+    gen_core::MemoryExecutionRegistration {
         provider_id: RESTORATION_MODEL_ID,
         valid_fixtures: downstream_valid_fixtures,
-        begin_request: |spec, contract, context| {
-            downstream_begin_request(restoration_safety_check(spec, contract, context))
+        prepare_execution: |spec, contract, context| {
+            downstream_prepare_execution(restoration_safety_check(spec, contract, context))
         },
-    };
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1203,7 +1182,7 @@ mod tests {
     use super::*;
     use candle_gen::candle_core::Device;
     use candle_gen::gen_core::{
-        AdapterKind, AdapterSpec, OffloadPolicy, Precision, Quant, WeightsSource,
+        AdapterKind, AdapterSpec, OffloadPolicy, PhaseObserver, Precision, Quant, WeightsSource,
     };
     use gen_core_iris::TEXT_ENCODER_COMPONENT;
 
@@ -2167,17 +2146,25 @@ mod tests {
             height: staged.geometry.height,
             ..Default::default()
         };
-        let mut scope = generation_begin_request(&spec, &contract, &staged)
+        let mut handle = generation_prepare_execution(&spec, &contract, &staged)
             .unwrap()
             .unwrap();
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
         let memory = request.memory.unwrap();
         assert!(memory.stage_residency && !memory.chunk_attention);
         assert!(crate::model::stage_residency_for(&spec, &request));
         assert_eq!(crate::model::attention_budget_for(&request), None);
-        assert!(scope.configure_attention(ATTENTION_CHUNK_SIZE).is_err());
-        assert!(scope.configure_decode(512, 64, staged.geometry).is_err());
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        assert!(handle
+            .execution
+            .observer()
+            .on_configure_attention(ATTENTION_CHUNK_SIZE)
+            .is_err());
+        assert!(handle
+            .execution
+            .observer()
+            .on_configure_decode(512, 64, staged.geometry)
+            .is_err());
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
 
         let bounded = fixture_context(&spec, &contract, MemoryStrategy::BoundedAttention);
         let mut request = GenerationRequest {
@@ -2185,10 +2172,10 @@ mod tests {
             height: bounded.geometry.height,
             ..Default::default()
         };
-        let mut scope = generation_begin_request(&spec, &contract, &bounded)
+        let mut handle = generation_prepare_execution(&spec, &contract, &bounded)
             .unwrap()
             .unwrap();
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
         let memory = request.memory.unwrap();
         assert!(memory.chunk_attention && !memory.stage_residency);
         assert_eq!(
@@ -2196,9 +2183,16 @@ mod tests {
             Some(ATTENTION_CHUNK_SIZE as usize)
         );
         assert!(!crate::model::stage_residency_for(&spec, &request));
-        scope.configure_attention(ATTENTION_CHUNK_SIZE).unwrap();
-        assert!(scope.configure_attention(ATTENTION_CHUNK_SIZE / 2).is_err());
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        {
+            let mut observer = handle.execution.observer();
+            observer
+                .on_configure_attention(ATTENTION_CHUNK_SIZE)
+                .unwrap();
+            assert!(observer
+                .on_configure_attention(ATTENTION_CHUNK_SIZE / 2)
+                .is_err());
+        }
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
 
         // Admitted for one image: a three-prompt batch is three rows of the same solve.
         let batch = |prompts: usize, count: u32| GenerationRequest {
@@ -2210,21 +2204,29 @@ mod tests {
         };
         assert_eq!(request_images(&batch(3, 2)), 6);
         assert_eq!(request_images(&batch(0, 2)), 2);
-        let mut scope = generation_begin_request(&spec, &contract, &staged)
+        let mut handle = generation_prepare_execution(&spec, &contract, &staged)
             .unwrap()
             .unwrap();
-        assert!(scope.configure_request(&mut batch(3, 1)).is_err());
-        scope.configure_request(&mut batch(1, 1)).unwrap();
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        assert!(handle.apply_to_request(&mut batch(3, 1)).is_err());
+        handle.apply_to_request(&mut batch(1, 1)).unwrap();
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
 
         let mut wide = staged.clone();
         wide.geometry.batch = 6;
-        let mut scope = generation_begin_request(&spec, &contract, &wide)
+        let mut handle = generation_prepare_execution(&spec, &contract, &wide)
             .unwrap()
             .unwrap();
-        scope.configure_request(&mut batch(3, 2)).unwrap();
-        assert!(scope.configure_request(&mut batch(4, 2)).is_err());
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.apply_to_request(&mut batch(3, 2)).unwrap();
+        assert!(handle.apply_to_request(&mut batch(4, 2)).is_err());
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
+
+        let mut handle = generation_prepare_execution(&spec, &contract, &staged)
+            .unwrap()
+            .unwrap();
+        let mut exec_req = batch(1, 1);
+        handle.apply_to_request(&mut exec_req).unwrap();
+        assert!(handle.apply_to_request(&mut batch(3, 1)).is_err());
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
 
         // A `Sequential` load stages every request, whatever the request says.
         let sequential = unresolved().with_offload_policy(OffloadPolicy::Sequential);
@@ -2293,30 +2295,30 @@ mod tests {
             &str,
             &str,
             SafetyCheck,
-            gen_core::MemoryBehaviorRegistration,
+            gen_core::MemoryExecutionRegistration,
         ); 2] = [
             (
                 weights_free_depth_contract(&spec).unwrap(),
                 DEPTH_MEMORY_MODE,
                 RESTORE_MEMORY_MODE,
                 depth_safety_check,
-                DEPTH_MEMORY_BEHAVIOR_REGISTRATION,
+                depth_memory_execution_registration(),
             ),
             (
                 weights_free_restoration_contract(&spec).unwrap(),
                 RESTORE_MEMORY_MODE,
                 DEPTH_MEMORY_MODE,
                 restoration_safety_check,
-                RESTORE_MEMORY_BEHAVIOR_REGISTRATION,
+                restore_memory_execution_registration(),
             ),
         ];
-        for (contract, mode, other_mode, check, behavior) in routes {
+        for (contract, mode, other_mode, check, execution) in routes {
             let context = downstream_context(&contract, mode);
             assert_eq!(
                 check(&spec, &contract, &context),
                 MemorySafetyDecision::Accept
             );
-            assert!((behavior.begin_request)(&spec, &contract, &context)
+            assert!((execution.prepare_execution)(&spec, &contract, &context)
                 .unwrap()
                 .is_none());
 
@@ -2354,7 +2356,7 @@ mod tests {
                     optimized.optimization_authority =
                         gen_core::MemoryOptimizationAuthority::Calibrated;
                     refused.push(optimized);
-                    assert!((behavior.valid_fixtures)(&spec, &contract, strategy)
+                    assert!((execution.valid_fixtures)(&spec, &contract, strategy)
                         .unwrap()
                         .is_empty());
                 }
@@ -2367,7 +2369,7 @@ mod tests {
                     ),
                     "{mode}: {context:?}"
                 );
-                assert!((behavior.begin_request)(&spec, &contract, &context).is_err());
+                assert!((execution.prepare_execution)(&spec, &contract, &context).is_err());
             }
         }
     }
@@ -2559,7 +2561,7 @@ mod tests {
         }
         assert_eq!(
             registry
-                .memory_behavior_registrations()
+                .memory_execution_registrations()
                 .map(|registration| registration.provider_id)
                 .collect::<BTreeSet<_>>(),
             expected
@@ -2567,7 +2569,7 @@ mod tests {
 
         gen_core_testkit::memory_contract_surface_registry_conformance(&registry);
         gen_core_testkit::memory_contract_surface_registry_facts_conformance(&registry, None);
-        gen_core_testkit::memory_strategy_registry_conformance(
+        gen_core_testkit::memory_execution_registry_conformance(
             &registry,
             &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
         );
@@ -2605,7 +2607,7 @@ mod tests {
             MemorySafetyDecision::Accept
         );
         assert!(generator
-            .begin_memory_strategy_request(&context)
+            .prepare_memory_execution(&GenerationRequest::default(), &context, None)
             .unwrap()
             .is_some());
 

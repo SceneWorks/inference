@@ -87,7 +87,7 @@ use candle_gen::gen_core::{
     self, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture, MemoryFixtureOverlay,
     MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
     MemoryPhase, MemoryProfileFixtures, MemoryProfileGates, MemoryProviderContract,
-    MemoryRequestScope, MemoryRunContext, MemorySafetyDecision, MemoryStrategy, PrefixKvCacheMode,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, PrefixKvCacheMode,
     ProviderMemoryProfile, ResidentRequestMemory, RouteAttentionMemorySpec,
     RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
     RouteControlOverlayRule, RouteCudaCapabilityMode, RouteCudaWindowMaterialization,
@@ -961,59 +961,107 @@ pub(crate) fn registered_valid_fixture(
     gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
-pub(crate) fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core::standard_begin_request(&MEMORY_PROFILE, MODEL_ID, spec, contract, context, scope)
+pub(crate) fn qwen21_component_lifetimes() -> candle_gen::residency::ComponentLifetimes {
+    candle_gen::residency::ComponentLifetimes::for_staged_schedule(
+        gen_core::StagedWeightSchedule::TwoStage,
+    )
 }
 
-/// [`registered_begin_request`] for the Turbo id (sc-25901).
-pub(crate) fn registered_begin_turbo_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_for(TURBO_MODEL_ID, spec, contract, context)
+pub(crate) fn qwen21_decode_validator(
+    provider_id: &'static str,
+) -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
+    move |use_pid, edge, overlap| {
+        if use_pid {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: there is no PiD decoder on this route"
+            )));
+        }
+        validate_decode(provider_id, Some(edge), Some(overlap))
+    }
 }
 
-/// The executable admission seam both engine ids share; `provider_id` only labels the scope.
-pub(crate) fn begin_request_for(
+pub(crate) fn prepare_admitted_execution(
+    provider_id: &'static str,
+    device: candle_core::Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    let lifetimes = qwen21_component_lifetimes();
+    let transformer_blocks = crate::config::TransformerConfig::production().num_layers;
+    candle_gen::request_scope::prepare_candle_execution(
+        MemorySafetyDecision::Accept,
+        provider_id,
+        device,
+        contract,
+        context,
+        move |plan| {
+            plan.with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(transformer_blocks)
+        },
+    )
+}
+
+pub(crate) fn prepare_execution_for(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core::standard_begin_request(&MEMORY_PROFILE, provider_id, spec, contract, context, scope)
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        provider_id,
+        spec,
+        contract,
+        context,
+        registered_execution,
+    )
 }
 
-fn scope(
+pub(crate) fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution_for(MODEL_ID, spec, contract, context)
+}
+
+pub(crate) fn registered_prepare_turbo_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution_for(TURBO_MODEL_ID, spec, contract, context)
+}
+
+fn registered_execution(
     provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    let config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_admitted_execution(
         provider_id,
         candle_gen::default_device()?,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        crate::config::TransformerConfig::production().num_layers,
-        move |use_pid, edge, overlap| {
-            if use_pid {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{provider_id}: there is no PiD decoder on this route"
-                )));
-            }
-            validate_decode(provider_id, Some(edge), Some(overlap))
-        },
-    )?;
-    Ok(Some(Box::new(
-        candle_gen::request_scope::CandleRequestScopeCore::new(config),
-    )))
+        contract,
+        context,
+    )
+}
+
+pub(crate) fn memory_execution_registration() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
+        provider_id: MODEL_ID,
+        valid_fixtures: registered_valid_fixture,
+        prepare_execution: registered_prepare_execution,
+    }
+}
+
+pub(crate) fn turbo_memory_execution_registration() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
+        provider_id: TURBO_MODEL_ID,
+        valid_fixtures: registered_valid_fixture,
+        prepare_execution: registered_prepare_turbo_execution,
+    }
 }
 
 /// The shared-ladder registration pair this provider publishes.
@@ -1023,14 +1071,6 @@ pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
     safety_check,
 };
 
-/// Behaviour registration: the provider-owned valid fixtures and the executable admission seam.
-pub const MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
-    };
-
 /// [`MEMORY_REGISTRATION`] for the Turbo id (sc-25901): the same rungs and the same safety gate,
 /// priced from the Turbo snapshot under its own calibration identity.
 pub const TURBO_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
@@ -1038,14 +1078,6 @@ pub const TURBO_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Me
     contract: |spec| memory_strategy_contract(TURBO_MODEL_ID, spec),
     safety_check,
 };
-
-/// [`MEMORY_BEHAVIOR_REGISTRATION`] for the Turbo id.
-pub const TURBO_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: TURBO_MODEL_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_turbo_request,
-    };
 
 #[cfg(test)]
 mod tests {
@@ -1323,14 +1355,14 @@ mod tests {
             "a one-reference transparent edit must be admitted"
         );
 
-        let mut scope = registered_begin_request(&spec, &contract, &context)
+        let mut handle = registered_prepare_execution(&spec, &contract, &context)
             .unwrap()
-            .expect("this provider publishes a request scope");
-        let mut executing = transparent.clone();
-        scope.configure_request(&mut executing).expect(
-            "the admitted transparent-reference request must pass the scope's geometry gate",
+            .expect("this provider prepares an execution handle");
+        let mut planned_executing = transparent.clone();
+        handle.apply_to_request(&mut planned_executing).expect(
+            "the admitted transparent-reference request must pass execution request application",
         );
-        scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
 
         // 3. ...and it is priced with exactly one fitted reference block. This crate publishes the
         // per-reference cost on the admission geometry rather than through a `joint_tokens`
@@ -1362,6 +1394,62 @@ mod tests {
         );
         assert!(validate_decode(MODEL_ID, None, Some(DECODE_OVERLAP)).is_err());
         assert!(validate_decode(MODEL_ID, Some(crate::pipeline::DECODE_TILE_EDGE), None).is_err());
+    }
+
+    #[test]
+    fn prepared_execution_handle_configures_requests_and_validates_decode_domain() {
+        use candle_gen::gen_core::{PhaseObserver as _, Precision};
+
+        let spec = spec();
+        let contract = weights_free_memory_strategy_contract(MODEL_ID, &spec).unwrap();
+        let mut context = gen_core::standard_memory_behavior_context(
+            &contract,
+            MemoryStrategy::BoundedDecode,
+            MemoryNumericTier {
+                precision: Precision::Bf16,
+                quant: None,
+                component_precision_floors: &[],
+            },
+            gen_core::MemoryBehaviorRoute {
+                mode: MemoryMode::TextToImage,
+                reference_count: 0,
+                use_pid: false,
+                has_phases: false,
+                overlay: None,
+            },
+        )
+        .unwrap();
+        context.selection.parameters.decode_tile_edge = Some(crate::DECODE_TILE_EDGE);
+        context.selection.parameters.decode_overlap = Some(DECODE_OVERLAP);
+        let mut handle = registered_prepare_execution(&spec, &contract, &context)
+            .unwrap()
+            .expect("qwen21 opens execution handle");
+        let mut request = gen_core::GenerationRequest {
+            width: context.geometry.width,
+            height: context.geometry.height,
+            count: context.geometry.batch,
+            ..Default::default()
+        };
+        handle.apply_to_request(&mut request).unwrap();
+        assert!(request.memory.is_some_and(|m| m.tile_vae_decode));
+        {
+            let mut observer = handle
+                .execution()
+                .observer()
+                .with_decode_validator(qwen21_decode_validator(MODEL_ID));
+            assert!(observer
+                .on_configure_decode(crate::DECODE_TILE_EDGE, DECODE_OVERLAP, context.geometry)
+                .is_ok());
+            assert!(observer
+                .on_configure_decode(
+                    crate::DECODE_TILE_EDGE,
+                    DECODE_OVERLAP + 8,
+                    context.geometry
+                )
+                .is_err());
+        }
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        assert!(handle.finish(gen_core::MemoryRunOutcome::Complete).is_err());
     }
 
     /// The derived tier ladder is owned by the MLX crate and is not duplicated here, but the

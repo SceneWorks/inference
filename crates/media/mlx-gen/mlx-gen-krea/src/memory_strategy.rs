@@ -33,12 +33,13 @@
 
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 use mlx_gen::gen_core::{
-    self, Error as CoreError, LoadSpec, MemoryAssetFacts, MemoryCalibrationIdentity,
-    MemoryComponentKind, MemoryComponentResidency, MemoryFixtureMode, MemoryFixtureOverlay,
-    MemoryFixtureRoute, MemoryNumericTier, MemoryPhase, MemoryProfileFixtures, MemoryProfileGates,
-    MemoryProfileTier, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile,
-    Result as CoreResult, RouteMemoryDerivationMode, RouteMemoryRuntimeFacts,
+    self, ComponentLifetimes, Error as CoreError, LoadSpec, MemoryAssetFacts,
+    MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency, MemoryFixtureMode,
+    MemoryFixtureOverlay, MemoryFixtureRoute, MemoryNumericTier, MemoryPhase,
+    MemoryProfileFixtures, MemoryProfileGates, MemoryProfileTier, MemoryProviderContract,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, ProviderMemoryProfile, Result as CoreResult, RouteMemoryDerivationMode,
+    RouteMemoryRuntimeFacts,
 };
 #[cfg(test)]
 use mlx_gen::gen_core::{MemoryGeometry, MemoryStrategySupport, TransformerComponent};
@@ -730,30 +731,41 @@ pub fn registered_valid_fixture(
     mlx_gen::gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
-pub fn registered_begin_request(
+pub fn component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    if provider_id != crate::KREA_2_TURBO_CONTROL_ID {
+        return Err(CoreError::Unsupported(format!(
+            "unknown Krea pose-control memory provider {provider_id}"
+        )));
+    }
+    Ok(ComponentLifetimes::from_residency_surface(
+        &crate::model_control::route_control().structure.residency,
+    ))
+}
+
+pub fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::gen_core::standard_begin_request(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    mlx_gen::gen_core::standard_prepare_execution(
         &MEMORY_PROFILE,
         provider_id,
         spec,
         contract,
         context,
-        registered_scope,
+        registered_execution,
     )
 }
 
-fn registered_scope(
+fn registered_execution(
     provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     loaded_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_with_cleanup(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         provider_id,
         contract,
         loaded_tier.precision,
@@ -763,14 +775,14 @@ fn registered_scope(
     )
 }
 
-pub fn begin_request(
+pub fn prepare_execution(
     provider_id: &'static str,
     contract: &MemoryProviderContract,
     precision: mlx_gen::Precision,
     quant: Option<mlx_gen::Quant>,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    begin_request_with_cleanup(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         provider_id,
         contract,
         precision,
@@ -780,47 +792,55 @@ pub fn begin_request(
     )
 }
 
-fn begin_request_with_cleanup(
+fn prepare_execution_with_cleanup(
     provider_id: &'static str,
     contract: &MemoryProviderContract,
     precision: mlx_gen::Precision,
     quant: Option<mlx_gen::Quant>,
     context: &MemoryRunContext,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    mlx_gen::request_scope::begin_scope(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = component_lifetimes(provider_id)?;
+    let routes = decode_routes(provider_id)?;
+    let use_pid = context.use_pid;
+    let selection_memory = contract.generation_memory(&context.selection);
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
         safety_check(contract, precision, quant, context),
         cleanup,
-        move || {
-            let routes = decode_routes(provider_id)?;
-            let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-                provider_id,
-                context.geometry,
-                contract.generation_memory(&context.selection),
-                context.use_pid,
-                crate::config::Krea2Config::turbo().num_layers,
-                move |use_pid, edge, overlap| {
-                    routes
-                        .validate(use_pid, Some(edge), Some(overlap))
-                        .map_err(CoreError::Unsupported)?;
-                    let pid_edges = mlx_gen_pid::DecodeRoutes::pid_edges();
-                    mlx_gen::request_scope::qualify_r2_decode_routes_with_law(
-                        provider_id,
-                        &mlx_gen::gen_core::QWEN_IMAGE_TILING_LAW,
-                        use_pid,
-                        routes.native_edges(),
-                        DECODE_OVERLAP,
-                        &pid_edges,
-                        mlx_gen_pid::DecodeRoutes::pid_overlap(),
-                        edge,
-                        overlap,
-                    )
-                },
-            )?;
-            config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-            config.transformer_window =
-                mlx_gen::request_scope::selected_transformer_window(contract, context);
-            Ok(config)
+        provider_id,
+        contract,
+        context,
+        move |plan| {
+            if let Some(memory) = selection_memory.filter(|memory| memory.tile_vae_decode) {
+                let edge = memory.decode_tile_edge.ok_or_else(|| {
+                    CoreError::Unsupported(format!(
+                        "{provider_id}: bounded decode requires an explicit tile edge"
+                    ))
+                })?;
+                let overlap = memory.decode_overlap.ok_or_else(|| {
+                    CoreError::Unsupported(format!(
+                        "{provider_id}: bounded decode requires an explicit overlap"
+                    ))
+                })?;
+                routes
+                    .validate(use_pid, Some(edge), Some(overlap))
+                    .map_err(CoreError::Unsupported)?;
+                let pid_edges = mlx_gen_pid::DecodeRoutes::pid_edges();
+                mlx_gen::request_scope::qualify_r2_decode_routes_with_law(
+                    provider_id,
+                    &mlx_gen::gen_core::QWEN_IMAGE_TILING_LAW,
+                    use_pid,
+                    routes.native_edges(),
+                    DECODE_OVERLAP,
+                    &pid_edges,
+                    mlx_gen_pid::DecodeRoutes::pid_overlap(),
+                    edge,
+                    overlap,
+                )?;
+            }
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(crate::config::Krea2Config::turbo().num_layers)?)
         },
     )
 }

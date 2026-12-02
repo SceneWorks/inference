@@ -11,12 +11,12 @@ use std::path::Path;
 use candle_gen::gen_core::MemoryStrategySupport;
 use candle_gen::gen_core::{
     self, LoadSpec, MemoryAssetFacts, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, Precision, Quant, ResidentRequestMemory, RouteAttentionMemorySpec,
-    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
-    RouteControlOverlayRule, RouteCudaCapabilityMode, RouteCudaWindowMaterialization,
-    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
-    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    MemoryProviderContract, MemoryRunContext, MemorySafetyDecision, MemoryStrategy, Precision,
+    Quant, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
     RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
     RouteSynchronizedPhaseRelease,
 };
@@ -362,6 +362,95 @@ pub fn loaded_safety_check(
     )
 }
 
+pub(crate) fn anima_component_lifetimes() -> gen_core::ComponentLifetimes {
+    gen_core::ComponentLifetimes::from_residency_surface(
+        &crate::route_for(crate::Variant::Base).structure.residency,
+    )
+}
+
+fn anima_request_validator(
+    context: &MemoryRunContext,
+) -> impl Fn(&gen_core::GenerationRequest) -> gen_core::Result<()> + 'static {
+    let expected_geometry = context.geometry;
+    let expected_use_pid = context.use_pid;
+    let expected_has_phases = context.has_phases;
+    move |request: &gen_core::GenerationRequest| {
+        let geometry = gen_core::MemoryGeometry {
+            width: request.width,
+            height: request.height,
+            batch: request.count,
+            frames: request.frames.unwrap_or(1),
+            reference_count: request.image_reference_count(),
+        };
+        let phases_present = request.features.phases.is_some();
+        let has_phases = request
+            .features
+            .phases
+            .as_ref()
+            .is_some_and(|phases| !phases.is_empty());
+        if geometry != expected_geometry
+            || !request.conditioning.is_empty()
+            || request.use_pid() != expected_use_pid
+            || phases_present != expected_has_phases
+            || has_phases != expected_has_phases
+        {
+            return Err(gen_core::Error::Unsupported(
+                "anima: request route, geometry, or conditioning changed after memory admission"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn prepare_execution(
+    provider_id: &'static str,
+    device: candle_gen::candle_core::Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    safety: MemorySafetyDecision,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    let lifetimes = anima_component_lifetimes();
+    let validator = anima_request_validator(context);
+    candle_gen::request_scope::prepare_candle_execution(
+        safety,
+        provider_id,
+        device,
+        contract,
+        context,
+        |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_request_validator(validator))
+        },
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_execution_with_cleanup(
+    provider_id: &'static str,
+    device: candle_gen::candle_core::Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    cleanup: impl FnMut(gen_core::MemoryRunOutcome) -> gen_core::Result<()> + 'static,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    let lifetimes = anima_component_lifetimes();
+    let validator = anima_request_validator(context);
+    candle_gen::request_scope::prepare_candle_execution_with_cleanup(
+        MemorySafetyDecision::Accept,
+        provider_id,
+        device,
+        contract,
+        context,
+        cleanup,
+        |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_request_validator(validator))
+        },
+    )
+}
+
 /// Provider-owned behavior fixture for every exact Anima Candle route.  The fixture is deliberately
 /// weights-free but carries the same tier, route and calibration identity the worker will admit.
 pub fn registered_valid_fixture(
@@ -372,21 +461,19 @@ pub fn registered_valid_fixture(
     gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
-/// Weights-free executable admission seam.  It mirrors the loaded provider's validation before
-/// creating the same request scope used by worker lifecycle telemetry.
-pub fn registered_begin_request(
+pub(crate) fn registered_prepare_execution(
+    provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    if let MemorySafetyDecision::Reject { reason } = safety_check(spec, contract, context) {
-        return Err(gen_core::Error::Unsupported(reason));
-    }
-    Ok(Some(Box::new(crate::AnimaMemoryScope::new(
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution(
+        provider_id,
+        candle_gen::candle_core::Device::Cpu,
         contract,
         context,
-        candle_gen::candle_core::Device::Cpu,
-    ))))
+        safety_check(spec, contract, context),
+    )
 }
 
 macro_rules! registration {
@@ -622,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn every_route_has_provider_owned_fixture_and_begin_request_seam() {
+    fn every_route_has_provider_owned_fixture_and_prepare_execution_seam() {
         let spec = LoadSpec::new(WeightsSource::Dir("/anima".into()));
         for provider in IDS {
             let contract = weights_free_contract(provider, &spec).unwrap();
@@ -631,9 +718,11 @@ mod tests {
                     .unwrap()
                     .pop()
                     .unwrap();
-            assert!(registered_begin_request(&spec, &contract, &fixture.context)
-                .unwrap()
-                .is_some());
+            assert!(
+                registered_prepare_execution(provider, &spec, &contract, &fixture.context)
+                    .unwrap()
+                    .is_some()
+            );
         }
     }
 

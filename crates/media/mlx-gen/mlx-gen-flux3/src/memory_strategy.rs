@@ -39,20 +39,21 @@ use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 use mlx_gen::gen_core::weightsmeta::{safetensors_path_tensor_headers, SafetensorsTensorHeader};
 #[allow(unused_imports)]
 use mlx_gen::gen_core::{
-    self, Error as CoreError, LoadShape, MemoryArchitectureFacts, MemoryAssetFacts,
-    MemoryBehaviorFixture, MemoryCalibrationIdentity, MemoryContractSurfaceSelector,
-    MemoryContractSurfaceSpec, MemoryContractSurfaceTier, MemoryFixturePhases, MemoryFixtureRoute,
-    MemoryFormulaKind, MemoryFormulaVariable, MemoryNumericTier, MemoryPhase,
-    MemoryProfileFixtures, MemoryProfileGates, MemoryProviderContract, MemoryRequestScope,
-    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, Precision,
-    ProviderMemoryProfile, Quant, ResidentRequestMemory, Result as CoreResult,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
-    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
-    RouteRecord, RouteStagedResidencyMode, RouteStaticActivationWidth,
-    RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease, StagedWeightSchedule,
+    self, ComponentLifetimes, Error as CoreError, LoadShape, MemoryArchitectureFacts,
+    MemoryAssetFacts, MemoryBehaviorFixture, MemoryCalibrationIdentity,
+    MemoryContractSurfaceSelector, MemoryContractSurfaceSpec, MemoryContractSurfaceTier,
+    MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaKind, MemoryFormulaVariable,
+    MemoryNumericTier, MemoryPhase, MemoryProfileFixtures, MemoryProfileGates,
+    MemoryProviderContract, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, Precision, ProviderMemoryProfile, Quant,
+    ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RouteRecord,
+    RouteStagedResidencyMode, RouteStaticActivationWidth, RouteStaticArchitectureFacts,
+    RouteSynchronizedPhaseRelease, StagedWeightSchedule,
 };
 #[cfg(test)]
 use mlx_gen::gen_core::{MemoryBehaviorRoute, MemoryMode};
@@ -727,61 +728,77 @@ pub(crate) fn registered_valid_fixture(
     gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
-/// The executable admission seam: the shared MLX request scope, whose `configure_request`
-/// writes the admitted `GenerationMemory` onto the request that [`crate::model::Flux3Klein`]
-/// then honours.
-pub(crate) fn registered_begin_request(
+pub(crate) fn component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    let residency = if provider_id == gen_core::flux3::BASE_MODEL_ID {
+        crate::model::route_base().structure.residency
+    } else {
+        crate::model::route().structure.residency
+    };
+    Ok(ComponentLifetimes::from_residency_surface(&residency))
+}
+
+fn prepare_execution_with_cleanup(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
     let provider_id = if contract.provider_id == gen_core::flux3::BASE_MODEL_ID {
         gen_core::flux3::BASE_MODEL_ID
     } else {
         MODEL_ID
     };
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
+    let lifetimes = component_lifetimes(provider_id)?;
+    let blocks = contract
+        .architecture_facts
+        .transformer_blocks
+        .unwrap_or_default() as usize;
+    let reference_plan = gen_core_flux3::references::ReferenceExecutionPlan::with_resources(
+        context.geometry,
+        context.reference_resources.clone(),
+    );
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(spec, contract, context),
+        cleanup,
         provider_id,
-        spec,
         contract,
         context,
-        admitted_scope,
+        move |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(blocks)?
+                .with_request_validator(move |request| {
+                    let _ = reference_plan.validate_admitted_request(request)?;
+                    Ok(())
+                }))
+        },
     )
 }
 
-fn admitted_scope(
-    provider_id: &'static str,
-    _spec: &LoadSpec,
+pub(crate) fn registered_prepare_execution(
+    spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    let config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-        provider_id,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        contract
-            .architecture_facts
-            .transformer_blocks
-            .unwrap_or_default() as usize,
-        |_use_pid, _edge, _overlap| {
-            Err(CoreError::Unsupported(format!(
-                "{MODEL_ID}: {DECODE_NOT_ENABLED}"
-            )))
-        },
-    )?;
-    Ok(Some(
-        gen_core_flux3::references::guard_memory_scope_with_resources(
-            Box::new(mlx_gen::request_scope::MlxRequestScopeCore::with_cleanup(
-                config,
-                mlx_gen::request_scope::MlxScopeCleanup::Device,
-            )),
-            context.geometry,
-            context.reference_resources.clone(),
-        ),
-    ))
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+pub(crate) fn prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
 }
 
 /// The regulatory surface derived from [`crate::model::route()`].
@@ -843,26 +860,24 @@ pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
     safety_check,
 };
 
-/// The provider-owned valid fixtures and the executable admission seam.
-pub const MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
-    };
-
 pub const BASE_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
     provider_id: gen_core::flux3::BASE_MODEL_ID,
     contract: |spec| memory_strategy_contract(gen_core::flux3::BASE_MODEL_ID, spec),
     safety_check,
 };
 
-/// The provider-owned valid fixtures and the executable admission seam.
-pub const BASE_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+pub const MEMORY_EXECUTION_REGISTRATION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: MODEL_ID,
+        valid_fixtures: registered_valid_fixture,
+        prepare_execution: registered_prepare_execution,
+    };
+
+pub const BASE_MEMORY_EXECUTION_REGISTRATION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
         provider_id: gen_core::flux3::BASE_MODEL_ID,
         valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
+        prepare_execution: registered_prepare_execution,
     };
 
 #[cfg(test)]
@@ -1465,5 +1480,75 @@ mod tests {
             }
             other => panic!("expected a rejection, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sw_7014_flux3_execution_registry_and_reference_validation_conform() {
+        let registry = crate::provider_registry().unwrap();
+        let spec = sentinel().with_offload_policy(gen_core::OffloadPolicy::Sequential);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
+
+        // Exercise `prepare_execution` + `validate_reference_execution` with ordered references.
+        let mut contract = weights_free_memory_strategy_contract(MODEL_ID, &spec).unwrap();
+        let ref_img = gen_core::Image {
+            width: 128,
+            height: 64,
+            pixels: vec![1; 128 * 64 * 3],
+        };
+        let mut req = gen_core::GenerationRequest {
+            width: 0,
+            height: 0,
+            conditioning: vec![gen_core::Conditioning::Reference {
+                image: ref_img,
+                strength: None,
+            }],
+            extensions: gen_core::FamilyExtensions {
+                flux3: Some(gen_core::Flux3Extension {
+                    reference_output: Some(gen_core::flux3::references::ReferenceOutputSize {
+                        width: Some(128),
+                        height: Some(64),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ref_plan = gen_core_flux3::references::request_plan(&req)
+            .unwrap()
+            .expect("reference plan");
+        let facts = ref_plan.memory_resources().unwrap();
+        let mut ctx = gen_core::standard_memory_behavior_context(
+            &contract,
+            MemoryStrategy::StagedResidency,
+            mlx_gen::request_scope::loaded_tier(&spec),
+            MemoryBehaviorRoute {
+                mode: MemoryMode::ImageToImage,
+                reference_count: 1,
+                use_pid: false,
+                has_phases: true,
+                overlay: None,
+            },
+        )
+        .unwrap();
+        ctx.geometry.width = 128;
+        ctx.geometry.height = 64;
+        ctx.reference_resources = Some(facts.clone());
+        let _ = &mut contract;
+
+        gen_core_flux3::references::validate_reference_execution(
+            ctx.geometry,
+            Some(&facts),
+            &mut req,
+        )
+        .unwrap();
+        assert_eq!((req.width, req.height), (128, 64));
+
+        let mut handle = registered_prepare_execution(&spec, &contract, &ctx)
+            .unwrap()
+            .expect("flux3 execution handle");
+        handle.apply_to_request(&mut req).unwrap();
+        assert!(req.memory.unwrap().stage_residency);
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
     }
 }

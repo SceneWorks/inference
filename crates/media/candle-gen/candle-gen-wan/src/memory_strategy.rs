@@ -14,15 +14,15 @@ use candle_gen::gen_core::weightsmeta::Dtype;
 use candle_gen::gen_core::{
     self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryCalibrationIdentity,
     MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
-    MemoryNumericTier, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy,
-    Precision, Quant, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
-    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
-    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
+    MemoryNumericTier, MemoryProviderContract, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, OffloadPolicy, Precision, Quant, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
+    RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, WeightsSource,
 };
 use candle_gen::gen_core::{MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryMode};
 use candle_gen::{CandleError, Result as CandleResult};
@@ -1128,115 +1128,100 @@ pub(crate) fn registered_valid_fixtures(
     Ok(vec![fixture])
 }
 
-struct WanMemoryRequestScope {
-    inner: candle_gen::request_scope::CandleRequestScopeCore,
+fn validate_t2v_request(request: &GenerationRequest) -> gen_core::Result<()> {
+    if !request.conditioning.is_empty() {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: calibrated memory route requires empty T2V conditioning"
+        )));
+    }
+    if request.enhance_prompt
+        || request
+            .extensions
+            .ltx
+            .as_ref()
+            .is_some_and(|ltx| ltx.use_uncensored_enhancer)
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: calibrated memory route does not include prompt enhancement"
+        )));
+    }
+    if request.video_mode.is_some() {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: calibrated memory route does not include video_mode variants"
+        )));
+    }
+    if request.features.phases.is_some() {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: calibrated memory route does not include multi-phase generation"
+        )));
+    }
+    let fps = request.fps.unwrap_or(DEFAULT_FPS);
+    if fps != DEFAULT_FPS {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: calibrated memory route requires exactly {DEFAULT_FPS} fps, got {fps}"
+        )));
+    }
+    Ok(())
 }
 
-impl WanMemoryRequestScope {
-    fn validate_request(request: &GenerationRequest) -> gen_core::Result<()> {
-        if !request.conditioning.is_empty() {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: calibrated memory route requires empty T2V conditioning"
-            )));
-        }
-        if request.enhance_prompt
-            || request
-                .extensions
-                .ltx
-                .as_ref()
-                .is_some_and(|ltx| ltx.use_uncensored_enhancer)
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: calibrated memory route does not include prompt enhancement"
-            )));
-        }
-        if request.video_mode.is_some() {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: calibrated memory route does not include video_mode variants"
-            )));
-        }
-        if request.features.phases.is_some() {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: calibrated memory route does not include multi-phase generation"
-            )));
-        }
-        let fps = request.fps.unwrap_or(DEFAULT_FPS);
-        if fps != DEFAULT_FPS {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: calibrated memory route requires exactly {DEFAULT_FPS} fps, got {fps}"
-            )));
-        }
-        Ok(())
-    }
-}
-
-impl MemoryRequestScope for WanMemoryRequestScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        Self::validate_request(request)?;
-        self.inner.configure_request(request)
-    }
-
-    candle_gen::gen_core::delegate_memory_request_scope!(inner);
-
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        self.inner.finish(outcome)
-    }
-}
-
-fn begin_with_device(
+fn prepare_with_device(
     contract: &MemoryProviderContract,
     loaded_tier: MemoryNumericTier,
     device: Device,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     gen_core::standard_validate_context(&MEMORY_PROFILE, contract, context, loaded_tier)?;
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        MODEL_ID,
-        device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        TransformerConfig::ti2v_5b().num_layers,
-        |_use_pid, edge, overlap| validate_decode(Some(edge), Some(overlap)),
-    )?;
-    config.default_frames = DEFAULT_FRAMES;
-    Ok(Some(Box::new(WanMemoryRequestScope {
-        inner: candle_gen::request_scope::CandleRequestScopeCore::new(config),
+    let lifetimes = gen_core::ComponentLifetimes::from_residency_surface(
+        &crate::route_ti2v().structure.residency,
+    );
+    let sync_device = device.clone();
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        MODEL_ID, device, contract, context,
+    )?
+    .with_component_lifetimes(Some(lifetimes))
+    .with_default_frames(DEFAULT_FRAMES)
+    .with_transformer_blocks(TransformerConfig::ti2v_5b().num_layers)?
+    .with_request_validator(validate_t2v_request);
+    Ok(Some(plan.into_handle_with_action(move |_| {
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
+        )
+        .map_err(gen_core::Error::from)
     })))
 }
 
-pub(crate) fn begin_request(
+pub(crate) fn prepare_execution(
     contract: &MemoryProviderContract,
     loaded_tier: MemoryNumericTier,
     device: Device,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_device(contract, loaded_tier, device, context)
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_with_device(contract, loaded_tier, device, context)
 }
 
-pub(crate) fn registered_begin_request(
+pub(crate) fn registered_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core::standard_begin_request(
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    gen_core::standard_prepare_execution(
         &REGISTERED_MEMORY_PROFILE,
         MODEL_ID,
         spec,
         contract,
         context,
-        registered_scope,
+        registered_execution,
     )
 }
 
-fn registered_scope(
+fn registered_execution(
     _provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_device(contract, loaded_tier, Device::Cpu, context)
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_with_device(contract, loaded_tier, Device::Cpu, context)
 }
 
 /// Validate and extract the selected rung-2 maximum tile edge from the actual request carrier.
@@ -1265,12 +1250,13 @@ pub(crate) const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::M
     safety_check: registered_safety_check,
 };
 
-pub(crate) const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+pub(crate) const fn memory_execution() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID,
         valid_fixtures: registered_valid_fixtures,
-        begin_request: registered_begin_request,
-    };
+        prepare_execution: registered_prepare_execution,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1281,7 +1267,7 @@ mod tests {
     };
     use candle_gen::gen_core::{
         AdapterKind, AdapterSpec, GenerationMemory, Generator, MemoryBudget, MemoryGeometry,
-        MemoryMode, MemoryRunOutcome, MemoryStrategyParameters,
+        MemoryMode, MemoryRunOutcome, MemoryStrategyParameters, PhaseObserver,
     };
 
     use super::*;
@@ -2243,13 +2229,13 @@ mod tests {
     }
 
     #[test]
-    fn route_scope_binds_t2v_fps_and_default_frames_before_installing_controls() {
+    fn route_execution_binds_t2v_fps_and_default_frames_before_installing_controls() {
         let spec = LoadSpec::new(WeightsSource::Dir("/weights-free-wan".into()));
         let contract = weights_free_memory_strategy_contract(&spec).unwrap();
         let context = fixture_context(&spec, &contract, MemoryStrategy::BoundedDecode);
 
         for mutation in ["conditioning", "fps", "frames", "video_mode", "phases"] {
-            let mut scope = registered_begin_request(&spec, &contract, &context)
+            let mut handle = registered_prepare_execution(&spec, &contract, &context)
                 .unwrap()
                 .unwrap();
             let mut request = MemoryBehaviorFixture::new(context.clone()).request;
@@ -2270,36 +2256,35 @@ mod tests {
                 "phases" => request.features.phases = Some(Vec::new()),
                 _ => unreachable!(),
             }
-            assert!(scope.configure_request(&mut request).is_err(), "{mutation}");
+            assert!(handle.apply_to_request(&mut request).is_err(), "{mutation}");
             assert_eq!(
                 request.memory, None,
                 "{mutation} mutated controls before reject"
             );
-            scope
+            handle
                 .finish(MemoryRunOutcome::Error {
                     message: format!("rejected {mutation}"),
                 })
                 .unwrap();
         }
 
-        let mut scope = registered_begin_request(&spec, &contract, &context)
+        let mut handle = registered_prepare_execution(&spec, &contract, &context)
             .unwrap()
             .unwrap();
         let mut request = MemoryBehaviorFixture::new(context.clone()).request;
-        // `frames` is carried across from the fixture geometry by `MemoryBehaviorFixture::new`
-        // (sc-19591), so the scope receives the calibrated clip length stated rather than left to
-        // `CandleRequestScopeCore`'s `default_frames`. `fps` has no geometry axis and still arrives
-        // unstated, which `validate_request` resolves to `DEFAULT_FPS`.
         assert_eq!(request.frames, Some(context.geometry.frames));
         assert_eq!(request.frames, Some(DEFAULT_FRAMES));
         assert_eq!(request.fps, None);
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
         assert!(request.memory.unwrap().tile_vae_decode);
-        scope
-            .configure_decode(DECODE_TILE_EDGES[0], DECODE_OVERLAP, context.geometry)
-            .unwrap();
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
-        assert!(scope.finish(MemoryRunOutcome::Complete).is_err());
+        {
+            let mut observer = handle.execution().observer();
+            observer
+                .on_configure_decode(DECODE_TILE_EDGES[0], DECODE_OVERLAP, context.geometry)
+                .unwrap();
+        }
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
+        assert!(handle.finish(MemoryRunOutcome::Complete).is_err());
     }
 
     #[test]
@@ -2342,7 +2327,7 @@ mod tests {
                 registered_safety_check(&spec, &contract, &mutation),
                 MemorySafetyDecision::Reject { .. }
             ));
-            assert!(registered_begin_request(&spec, &contract, &mutation).is_err());
+            assert!(registered_prepare_execution(&spec, &contract, &mutation).is_err());
         }
     }
 

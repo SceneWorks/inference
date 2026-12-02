@@ -865,7 +865,7 @@ mod tests {
             .bind_load(&spec);
         let (sink, captured) = collecting_sink();
         let hook = hook_for_plan(&sink, &plan);
-        let run_ctx = RenderRun::new(&plan, &req.cancel, None);
+        let run_ctx = RenderRun::with_phase_observer(&plan, &req.cancel, None);
         run_ctx
             .encode(|| Ok::<_, candle_gen::CandleError>(()))
             .unwrap();

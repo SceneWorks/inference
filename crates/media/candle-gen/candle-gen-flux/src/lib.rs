@@ -297,19 +297,6 @@ impl Generator for FluxGenerator {
         candle_gen::execution::capture_with(self, req, on_progress, || self.observe_loaded())
     }
 
-    /// The admitted runner's entry: the same planned body, captured as one attempt.
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            self.observe_loaded()
-        })
-    }
-
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
     }
@@ -328,20 +315,22 @@ impl Generator for FluxGenerator {
         memory_strategy::admission_safety_check(contract, context, self.loaded_quant)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
+        _plan: Option<&RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         let Some(contract) = self.memory_strategy.as_ref() else {
             return Ok(None);
         };
-        memory_strategy::validate_context(contract, context, self.loaded_quant)?;
-        Ok(Some(Box::new(memory_strategy::FluxMemoryScope::new(
+        memory_strategy::prepare_execution_for_loaded(
             self.variant.model_id(),
             self.pipe.device().clone(),
             contract,
             context,
-        ))))
+            self.loaded_quant,
+        )
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
@@ -364,35 +353,86 @@ impl Generator for FluxGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationReport> {
         let plan = compile_base_plan(self.variant, req)?;
-        self.generate_planned(req, &plan, None, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        self.generate_planned_inner(req, plan, execution, observer, on_progress)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || self.observe_loaded(),
+        )
+    }
+}
+
+impl FluxGenerator {
+    fn generate_planned_inner(
+        &self,
+        req: &GenerationRequest,
+        plan: &RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationReport> {
         self.validate(req)?;
         plan.check_request(&self.descriptor, req)?;
         plan.check_load(&self.load_binding)?;
         let _lifecycle = candle_gen::lock_recover(&self.lifecycle);
-        let stage_residency = req
-            .memory
-            .as_ref()
-            .is_some_and(|memory| memory.stage_residency);
-        let stream_transformer_blocks = req
-            .memory
-            .as_ref()
-            .is_some_and(|memory| memory.stream_transformer_blocks);
+        let effective_memory = execution
+            .and_then(|exec| exec.effective_memory_for(req))
+            .or(req.memory);
+        let stage_residency = effective_memory.is_some_and(|memory| memory.stage_residency);
+        let stream_transformer_blocks =
+            effective_memory.is_some_and(|memory| memory.stream_transformer_blocks);
         *candle_gen::lock_recover(&self.stream_cancel) = req.cancel.clone();
         *candle_gen::lock_recover(&self.bounded_host_decode) =
-            req.memory.is_some_and(|memory| memory.tile_vae_decode);
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
-        let result = self.residency.run_request_scoped(
+            effective_memory.is_some_and(|memory| memory.tile_vae_decode);
+        let mut default_observer =
+            match (observer.is_none(), execution) {
+                (true, Some(exec)) => Some(exec.observer().with_decode_validator(
+                    memory_strategy::decode_validator(self.variant.model_id()),
+                )),
+                _ => None,
+            };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        let driver = self.residency.stage_driver(
+            execution,
+            memory_strategy::flux_component_lifetimes(),
             stage_residency,
             stream_transformer_blocks,
+        )?;
+        let result = driver.run_two_phase(
             &req.cancel,
             req.use_pid(),
             on_progress,
@@ -638,10 +678,10 @@ pub(crate) fn route_base(variant: Variant) -> gen_core::RouteRecord {
         bindings = match variant {
             Variant::Schnell => bindings
                 .with_memory_registration(SCHNELL_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(SCHNELL_MEMORY_BEHAVIOR),
+                .with_memory_execution_registration(SCHNELL_MEMORY_EXECUTION),
             Variant::Dev => bindings
                 .with_memory_registration(DEV_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(DEV_MEMORY_BEHAVIOR),
+                .with_memory_execution_registration(DEV_MEMORY_EXECUTION),
         };
     }
 
@@ -955,9 +995,9 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(SCHNELL_MEMORY_REGISTRATION)
-        .register_memory_behavior(SCHNELL_MEMORY_BEHAVIOR)
+        .register_memory_execution(SCHNELL_MEMORY_EXECUTION)
         .register_memory_strategy(DEV_MEMORY_REGISTRATION)
-        .register_memory_behavior(DEV_MEMORY_BEHAVIOR)
+        .register_memory_execution(DEV_MEMORY_EXECUTION)
 }
 
 fn registered_schnell_memory_contract(
@@ -984,21 +1024,21 @@ const DEV_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
     safety_check: memory_strategy::registered_safety_check,
 };
 
-const SCHNELL_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+const SCHNELL_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
         provider_id: FLUX1_SCHNELL_ID,
         valid_fixtures: memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            memory_strategy::registered_begin_request(FLUX1_SCHNELL_ID, spec, contract, context)
+        prepare_execution: |spec, contract, context| {
+            memory_strategy::registered_prepare_execution(FLUX1_SCHNELL_ID, spec, contract, context)
         },
     };
 
-const DEV_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+const DEV_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
         provider_id: FLUX1_DEV_ID,
         valid_fixtures: memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            memory_strategy::registered_begin_request(FLUX1_DEV_ID, spec, contract, context)
+        prepare_execution: |spec, contract, context| {
+            memory_strategy::registered_prepare_execution(FLUX1_DEV_ID, spec, contract, context)
         },
     };
 
@@ -1566,6 +1606,37 @@ mod tests {
 
         let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
         let g = load_dev(&spec).unwrap();
+        let dev_contract = g
+            .memory_strategy_contract()
+            .expect("loaded dev generator exposes its memory contract");
+        let dev_fixture = memory_strategy::registered_valid_fixture(
+            &spec,
+            dev_contract,
+            gen_core::MemoryStrategy::StagedResidency,
+        )
+        .unwrap()
+        .remove(0);
+        let mut dev_context = dev_fixture.context;
+        dev_context.optimization_authority = gen_core::MemoryOptimizationAuthority::Estimated;
+        let mut dev_handle = g
+            .prepare_memory_execution(&dev_fixture.request, &dev_context, None)
+            .unwrap()
+            .expect("loaded dev generator prepares memory execution");
+        let mut exec_req = dev_fixture.request.clone();
+        let cadence = gen_core::GraphEvalCadence::new(4).unwrap();
+        exec_req.memory = Some(gen_core::GenerationMemory {
+            graph_eval_cadence: Some(cadence),
+            cfg_batching: Some(gen_core::CfgBatching::Sequential),
+            ..Default::default()
+        });
+        dev_handle.apply_to_request(&mut exec_req).unwrap();
+        let merged = exec_req.memory.unwrap();
+        assert!(merged.stage_residency);
+        assert_eq!(merged.graph_eval_cadence, Some(cadence));
+        assert_eq!(merged.cfg_batching, Some(gen_core::CfgBatching::Sequential));
+        dev_handle
+            .finish(gen_core::MemoryRunOutcome::Complete)
+            .unwrap();
         assert!(g
             .validate(&GenerationRequest {
                 prompt: "x".into(),
@@ -1862,8 +1933,7 @@ mod execution_policy_tests {
         use gen_core::render::RenderPhaseIdentity;
         use gen_core::sampling::{FlowModelSampling, TimestepConvention};
         use gen_core::{
-            BoundaryState, Image, LowResStartSpec, MemoryGeometry, MemoryPhase, MemoryRequestScope,
-            MemoryRunOutcome, RenderRun,
+            BoundaryState, Image, LowResStartSpec, MemoryPhase, MemoryRunOutcome, RenderRun,
         };
         use std::cell::RefCell;
 
@@ -1878,7 +1948,7 @@ mod execution_policy_tests {
             sampler: Some("dpmpp_2m".into()),
             ..Default::default()
         };
-        let active_req = GenerationRequest {
+        let mut active_req = GenerationRequest {
             features: candle_gen::gen_core::FeatureParams {
                 low_res_start: Some(LowResStartSpec::new(2, Some(0.5))),
                 ..Default::default()
@@ -1959,7 +2029,7 @@ mod execution_policy_tests {
 
         let trace_off = RefCell::new(Vec::<(usize, u32, u32, usize, u32)>::new());
         let mut progress_off = Vec::new();
-        let run_off = RenderRun::new(&plan_off, &base_req.cancel, None);
+        let run_off = RenderRun::with_phase_observer(&plan_off, &base_req.cancel, None);
         run_off.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
         let out_off = run_off
             .images_with_denoise_phases(
@@ -1991,7 +2061,7 @@ mod execution_policy_tests {
 
         let trace_ref = RefCell::new(Vec::<(usize, u32, u32, usize, u32)>::new());
         let mut progress_ref = Vec::new();
-        let run_ref = RenderRun::new(&plan_off, &base_req.cancel, None);
+        let run_ref = RenderRun::with_phase_observer(&plan_off, &base_req.cancel, None);
         run_ref.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
         let out_ref = run_ref
             .images_with_denoise_phases(
@@ -2037,57 +2107,10 @@ mod execution_policy_tests {
         assert_eq!(*trace_off.borrow(), *trace_ref.borrow());
         assert_eq!(progress_off, progress_ref);
 
-        // 5. Active two-phase execution with FluxMemoryScope:
+        // 5. Active two-phase execution with PreparedMemoryExecution + PreparedExecutionObserver:
         // Phase 0 (steps 0..2) runs at 256x256 (256 tokens), boundary K=2 performs read-only endpoint
         // evaluation at 256x256, transitions in fp32 to 512x512 (1024 tokens), resets Dpmpp2m history,
         // and Phase 1 (steps 2..4) runs at 512x512 (1024 tokens).
-        struct RecordingFluxScope {
-            inner: memory_strategy::FluxMemoryScope,
-            phase_identities: Vec<(MemoryPhase, RenderPhaseIdentity)>,
-        }
-        impl MemoryRequestScope for RecordingFluxScope {
-            fn configure_request(&mut self, req: &mut GenerationRequest) -> gen_core::Result<()> {
-                self.inner.configure_request(req)
-            }
-            fn enter_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
-                self.inner.enter_phase(phase)
-            }
-            fn enter_render_phase(
-                &mut self,
-                phase: MemoryPhase,
-                identity: &RenderPhaseIdentity,
-            ) -> gen_core::Result<()> {
-                self.inner.enter_render_phase(phase, identity)?;
-                self.phase_identities.push((phase, *identity));
-                Ok(())
-            }
-            fn leave_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
-                self.inner.leave_phase(phase)
-            }
-            fn configure_decode(
-                &mut self,
-                tile_edge: u32,
-                overlap: u32,
-                geometry: MemoryGeometry,
-            ) -> gen_core::Result<()> {
-                self.inner.configure_decode(tile_edge, overlap, geometry)
-            }
-            fn configure_attention(&mut self, chunk_size: u32) -> gen_core::Result<()> {
-                self.inner.configure_attention(chunk_size)
-            }
-            fn materialize_transformer_window(
-                &mut self,
-                first_block: u32,
-                block_count: u32,
-            ) -> gen_core::Result<()> {
-                self.inner
-                    .materialize_transformer_window(first_block, block_count)
-            }
-            fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-                self.inner.finish(outcome)
-            }
-        }
-
         let spec = LoadSpec::new(gen_core::WeightsSource::Dir(
             "/__sceneworks_memory_contract_surface__".into(),
         ))
@@ -2112,15 +2135,15 @@ mod execution_policy_tests {
         .unwrap();
         context.geometry.width = 512;
         context.geometry.height = 512;
-        let mut scope = RecordingFluxScope {
-            inner: memory_strategy::FluxMemoryScope::new(
-                FLUX1_DEV_ID,
-                dev.clone(),
-                &contract,
-                &context,
-            ),
-            phase_identities: Vec::new(),
-        };
+        let mut handle = memory_strategy::prepare_admitted_execution(
+            FLUX1_DEV_ID,
+            dev.clone(),
+            &contract,
+            &context,
+        )
+        .unwrap()
+        .unwrap();
+        handle.apply_to_request(&mut active_req).unwrap();
 
         let noise_low = flux1_load::seeded_noise(42, 16, 32, 32, &dev, DType::F32).unwrap();
         let state_low = State::new(&t5_dummy, &clip_dummy, &noise_low).unwrap();
@@ -2131,7 +2154,6 @@ mod execution_policy_tests {
         let captured_previews =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u32, u32, u32, u32)>::new()));
         let preview_capture = captured_previews.clone();
-        let mut active_req = active_req;
         active_req.preview = gen_core::PreviewSink::new(move |frame: gen_core::PreviewFrame| {
             candle_gen::lock_recover(&preview_capture).push((
                 frame.current,
@@ -2143,38 +2165,46 @@ mod execution_policy_tests {
 
         let trace_on = RefCell::new(Vec::<(usize, u32, u32, usize)>::new());
         let mut progress_on = Vec::new();
-        let run_on = RenderRun::new(&plan_on, &active_req.cancel, Some(&mut scope));
-        run_on.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
-        let out_on = run_on
-            .images_with_denoise_phases(
-                &mut |p| progress_on.push(p),
-                |_| Ok::<_, candle_gen::CandleError>(state_low.img.clone()),
-                |seed, lat, prog| {
-                    execute_candle_flux_denoise_trajectory(
-                        &run_on,
-                        &active_req,
-                        seed,
-                        lat,
-                        prog,
-                        |x_in, step_idx, _timestep, _guidance, pw, ph| {
-                            // Verify per-phase State/img_ids derivation matches the phase geometry and token count.
-                            let lat_h = (ph as usize).div_ceil(16) * 2;
-                            let lat_w = (pw as usize).div_ceil(16) * 2;
-                            let dummy = Tensor::zeros((1, 16, lat_h, lat_w), DType::F32, &dev)?;
-                            let phase_state = State::new(&t5_dummy, &clip_dummy, &dummy)?;
-                            let expected_tokens = ((ph / 16) * (pw / 16)) as usize;
-                            assert_eq!(x_in.dim(1)?, expected_tokens);
-                            assert_eq!(phase_state.img_ids.dims(), &[1, expected_tokens, 3]);
-                            trace_on.borrow_mut().push((step_idx, pw, ph, x_in.dim(1)?));
-                            Ok((x_in * 0.15)?)
-                        },
-                    )
-                },
-                |_, lat, _| Ok(lat),
-            )
-            .unwrap()
-            .remove(0);
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        let recorded_phases: Vec<(MemoryPhase, RenderPhaseIdentity)>;
+        let out_on = {
+            let mut observer = handle.execution().observer();
+            let run_on =
+                RenderRun::with_phase_observer(&plan_on, &active_req.cancel, Some(&mut observer));
+            run_on.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
+            let out_on = run_on
+                .images_with_denoise_phases(
+                    &mut |p| progress_on.push(p),
+                    |_| Ok::<_, candle_gen::CandleError>(state_low.img.clone()),
+                    |seed, lat, prog| {
+                        execute_candle_flux_denoise_trajectory(
+                            &run_on,
+                            &active_req,
+                            seed,
+                            lat,
+                            prog,
+                            |x_in, step_idx, _timestep, _guidance, pw, ph| {
+                                // Verify per-phase State/img_ids derivation matches the phase geometry and token count.
+                                let lat_h = (ph as usize).div_ceil(16) * 2;
+                                let lat_w = (pw as usize).div_ceil(16) * 2;
+                                let dummy = Tensor::zeros((1, 16, lat_h, lat_w), DType::F32, &dev)?;
+                                let phase_state = State::new(&t5_dummy, &clip_dummy, &dummy)?;
+                                let expected_tokens = ((ph / 16) * (pw / 16)) as usize;
+                                assert_eq!(x_in.dim(1)?, expected_tokens);
+                                assert_eq!(phase_state.img_ids.dims(), &[1, expected_tokens, 3]);
+                                trace_on.borrow_mut().push((step_idx, pw, ph, x_in.dim(1)?));
+                                Ok((x_in * 0.15)?)
+                            },
+                        )
+                    },
+                    |_, lat, _| Ok(lat),
+                )
+                .unwrap()
+                .remove(0);
+            drop(run_on);
+            recorded_phases = observer.recorded_render_phases().to_vec();
+            out_on
+        };
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
 
         assert_eq!(out_on.dims(), &[1, 1024, 64]);
         // Preview frames track Phase-0 (256/8 = 32x32) and Phase-1 (512/8 = 64x64) geometries,
@@ -2219,8 +2249,7 @@ mod execution_policy_tests {
                 (3, 512, 512, 1024),
             ]
         );
-        let denoise_identities: Vec<RenderPhaseIdentity> = scope
-            .phase_identities
+        let denoise_identities: Vec<RenderPhaseIdentity> = recorded_phases
             .iter()
             .filter_map(|(phase, id)| (*phase == MemoryPhase::Denoise).then_some(*id))
             .collect();
@@ -2336,7 +2365,7 @@ mod execution_policy_tests {
             let run_policy = |req: &GenerationRequest, plan: &gen_core::RenderPlan| {
                 let trace = RefCell::new(Vec::<(usize, u32, u32, usize, u32)>::new());
                 let mut progress = Vec::new();
-                let run = RenderRun::new(plan, &req.cancel, None);
+                let run = RenderRun::with_phase_observer(plan, &req.cancel, None);
                 run.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
                 let out = run
                     .images_with_denoise_phases(

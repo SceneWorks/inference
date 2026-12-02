@@ -2,11 +2,14 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+#[cfg(test)]
+use mlx_gen::gen_core::MemoryRunOutcome;
 use mlx_gen::gen_core::{
-    self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryContractSurfaceSelector,
-    MemoryContractSurfaceTier, MemoryFormulaVariable, MemoryNumericTier, MemoryPhase,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunOutcome,
+    self, ComponentLifetimes, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
+    MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
+    MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryRunContext, MemoryRunHandle,
     MemorySafetyDecision, MemoryStrategy, Precision, ResidentRequestMemory,
     RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
     RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
@@ -694,82 +697,99 @@ pub fn validate_active_request(
     })
 }
 
-struct SvdRequestScope {
-    core: mlx_gen::request_scope::MlxRequestScopeCore,
-    prepared: PreparedSvdMemory,
-    evidence_revision: String,
+struct ActiveSvdEvidence {
+    expected: String,
     armed: bool,
 }
 
-impl Drop for SvdRequestScope {
-    fn drop(&mut self) {
-        if self.armed {
-            ACTIVE_EVIDENCE.with(|active| *active.borrow_mut() = None);
+impl ActiveSvdEvidence {
+    fn new(expected: String) -> Self {
+        Self {
+            expected,
+            armed: false,
         }
     }
-}
 
-impl MemoryRequestScope for SvdRequestScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        let actual = request_evidence_revision(&self.prepared, request)?;
-        if actual != self.evidence_revision {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: request axes crossed after admission",
-                crate::MODEL_ID
-            )));
-        }
-        self.core.configure_request(request)?;
+    fn arm(&mut self) -> gen_core::Result<()> {
         ACTIVE_EVIDENCE.with(|active| {
-            if active.borrow().is_some() {
+            let mut slot = active.borrow_mut();
+            if self.armed {
+                return if slot.as_deref() == Some(self.expected.as_str()) {
+                    Ok(())
+                } else {
+                    Err(gen_core::Error::Unsupported(format!(
+                        "{}: SVD request evidence on this thread changed unexpectedly",
+                        crate::MODEL_ID
+                    )))
+                };
+            }
+            if slot.is_some() {
                 return Err(gen_core::Error::Unsupported(format!(
                     "{}: another SVD request is active on this thread",
                     crate::MODEL_ID
                 )));
             }
-            *active.borrow_mut() = Some(actual);
+            *slot = Some(self.expected.clone());
+            self.armed = true;
             Ok(())
-        })?;
-        self.armed = true;
-        Ok(())
+        })
     }
 
-    mlx_gen::gen_core::delegate_memory_request_scope!(core);
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        let result = self.core.finish(outcome);
+    fn disarm(&mut self) {
         if self.armed {
             ACTIVE_EVIDENCE.with(|active| *active.borrow_mut() = None);
             self.armed = false;
         }
-        result
     }
 }
 
-pub fn begin_request<'a>(
+impl Drop for ActiveSvdEvidence {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
+pub(crate) fn svd_component_lifetimes() -> gen_core::Result<ComponentLifetimes> {
+    Ok(ComponentLifetimes::from_residency_surface(
+        &crate::model::route_svd().structure.residency,
+    ))
+}
+
+pub fn prepare_execution<'a>(
     prepared: &'a PreparedSvdMemory,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + 'a>>> {
+) -> gen_core::Result<Option<MemoryRunHandle<'a>>> {
     validate_context(prepared, context)?;
-    let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
+    let lifetimes = svd_component_lifetimes()?;
+    let plan = mlx_gen::request_scope::MlxExecutionPlan::from_contract(
         crate::MODEL_ID,
-        context.geometry,
-        prepared.contract.generation_memory(&context.selection),
-        false,
-        0,
-        |_pid, _edge, _overlap| {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: bounded decode is Missing",
-                crate::MODEL_ID
-            )))
+        &prepared.contract,
+        context,
+    )?
+    .with_default_frames(context.geometry.frames)
+    .with_component_lifetimes(Some(lifetimes));
+    let active_guard = Rc::new(RefCell::new(ActiveSvdEvidence::new(
+        context.evidence_revision.clone(),
+    )));
+    let apply_guard = Rc::clone(&active_guard);
+    let prepared_apply = prepared.clone();
+    let expected_revision = context.evidence_revision.clone();
+    Ok(Some(plan.into_handle_with_hooks(
+        move |_execution, request| {
+            let actual = request_evidence_revision(&prepared_apply, request)?;
+            if actual != expected_revision {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: request axes crossed after admission",
+                    crate::MODEL_ID
+                )));
+            }
+            apply_guard.borrow_mut().arm()
         },
-    )?;
-    config.default_frames = context.geometry.frames;
-    config.load_shape = prepared.contract.load_shape;
-    Ok(Some(Box::new(SvdRequestScope {
-        core: mlx_gen::request_scope::MlxRequestScopeCore::new(config),
-        prepared: prepared.clone(),
-        evidence_revision: context.evidence_revision.clone(),
-        armed: false,
-    })))
+        move |_outcome| {
+            active_guard.borrow_mut().disarm();
+            mlx_gen::request_scope::mlx_device_cleanup()
+        },
+    )))
 }
 
 pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
@@ -1300,5 +1320,71 @@ mod tests {
             image.width = crate::model::MAX_REFERENCE_DIM + 1;
         }
         assert!(validate_memory_request(&invalid).is_err());
+    }
+
+    #[test]
+    fn prepare_execution_arms_clears_tls_and_rejects_second_handle_until_finish() {
+        let (_tmp, spec) = fixture();
+        let prepared = PreparedSvdMemory::prepare(&spec).unwrap();
+        let mut req = request();
+        let revision = request_evidence_revision(&prepared, &req).unwrap();
+        let plan = crate::provider_registry()
+            .unwrap()
+            .compile_video_plan(crate::MODEL_ID, &spec, &req)
+            .unwrap()
+            .unwrap();
+        let mut context = gen_core::MemoryRunContext {
+            selection: prepared
+                .contract
+                .representative_selection(MemoryStrategy::Resident, prepared.numeric_tier(), false)
+                .unwrap(),
+            optimization_authority: gen_core::MemoryOptimizationAuthority::Resident,
+            calibration_abi: gen_core::MEMORY_CALIBRATION_ABI,
+            calibration_fingerprint: String::new(),
+            load_shape: prepared.contract.load_shape,
+            mode: gen_core::MemoryMode::Other("image_to_video".into()),
+            has_reference: true,
+            use_pid: false,
+            has_phases: false,
+            geometry: plan.geometry(),
+            reference_resources: None,
+            overlay: None,
+            budget: gen_core::MemoryBudget {
+                total_bytes: 8192,
+                committed_bytes: 512,
+                reclaimable_bytes: 128,
+                reserved_headroom_bytes: 256,
+            },
+            predicted_peak_bytes: 2048,
+            cache_state: gen_core::MemoryCacheState::Cold,
+            evidence_revision: revision,
+            low_res_start: None,
+        };
+        assert!(ACTIVE_EVIDENCE.with(|slot| slot.borrow().is_none()));
+        let mut handle = prepare_execution(&prepared, &context).unwrap().unwrap();
+        let mut crossed = req.clone();
+        crossed.seed = Some(999);
+        assert!(handle.apply_to_request(&mut crossed).is_err());
+        assert!(ACTIVE_EVIDENCE.with(|slot| slot.borrow().is_none()));
+
+        handle.apply_to_request(&mut req).unwrap();
+        crossed.memory = Some(gen_core::GenerationMemory::default());
+        assert!(validate_active_request(&prepared, &crossed).is_err());
+        // Idempotent reapply on the same handle succeeds.
+        handle.apply_to_request(&mut req).unwrap();
+        let mut second = prepare_execution(&prepared, &context).unwrap().unwrap();
+        assert!(second.apply_to_request(&mut req.clone()).is_err());
+        drop(second);
+
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
+        assert!(ACTIVE_EVIDENCE.with(|slot| slot.borrow().is_none()));
+
+        context.geometry.frames = 25;
+        let mut req_drop = request();
+        let mut drop_handle = prepare_execution(&prepared, &context).unwrap().unwrap();
+        drop_handle.apply_to_request(&mut req_drop).unwrap();
+        assert!(ACTIVE_EVIDENCE.with(|slot| slot.borrow().is_some()));
+        drop(drop_handle);
+        assert!(ACTIVE_EVIDENCE.with(|slot| slot.borrow().is_none()));
     }
 }

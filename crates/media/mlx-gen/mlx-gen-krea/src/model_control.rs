@@ -59,7 +59,7 @@ pub fn route_control() -> gen_core::RouteRecord {
             .with_memory_registration(MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_load_validation(crate::memory_strategy::validate_load)
-            .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION);
+            .with_memory_execution_registration(MEMORY_EXECUTION_REGISTRATION);
     route
 }
 
@@ -673,12 +673,16 @@ impl KreaTurboControl {
     /// `req.count` CFG-free Turbo images, one per pose per seed (`seed + n`), each pose-locked by the
     /// single-forward residual injection — through the residency (encode → drop text phase under
     /// `Sequential` → load heavy+branch → per-image render → free heavy).
-    fn generate_impl(
+    fn generate_impl_with_execution(
         &self,
         req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         self.validate(req)?;
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         let transformer_window_size =
             crate::model::resolve_transformer_window(req, self.streamable_transformer)?;
 
@@ -690,14 +694,21 @@ impl KreaTurboControl {
         // Under `Resident` the phase-A Qwen3-VL encoder stays warm through the decode, so its footprint
         // co-resides in the decode peak; under `Sequential` it was dropped before the heavy phase. The
         // selected-shape geometry check needs to know which, so capture it here (before the
-        // `residency.run` borrow) to avoid capturing `self` in the heavy closure below.
+        // `stage_driver` borrow) to avoid capturing `self` in the heavy closure below.
         let text_co_resident = !self.residency.is_sequential();
+        let lifetimes = crate::memory_strategy::component_lifetimes(KREA_2_TURBO_CONTROL_ID)?;
+        let driver = self.residency.stage_driver(
+            execution,
+            lifetimes,
+            self.residency.is_sequential(),
+            false,
+        )?;
 
         // Phase A: prompt → context (sc-11101; sc-11125), plus negative context for explicit CFG.
         // The optional text-style gain applies to the conditional context as in txt2img/img2img.
         // Under `Sequential` the shared seam loads the text phase, encodes, materializes, then
         // drops it and clears the cache before loading the DiT/VAE/branch below.
-        self.residency.run(
+        driver.run_two_phase(
             &req.cancel,
             req.use_pid(),
             on_progress,
@@ -852,11 +863,13 @@ impl Generator for KreaTurboControl {
         )
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::begin_request(
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(
             KREA_2_TURBO_CONTROL_ID,
             &self.memory_strategy,
             self.loaded_precision,
@@ -870,6 +883,19 @@ impl Generator for KreaTurboControl {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        _observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         mlx_gen::image_execution::complete_image_report_attempt(
             self.descriptor(),
             &req.cancel,
@@ -892,7 +918,7 @@ impl Generator for KreaTurboControl {
                 );
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_observed(req, &mut progress)
+                self.generate_observed_with_execution(req, execution, &mut progress)
                     .map(mlx_gen::gen_core::GenerationReport::from_output)
             },
         )
@@ -905,7 +931,17 @@ impl KreaTurboControl {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        self.generate_impl(req, on_progress).map_err(Into::into)
+        self.generate_observed_with_execution(req, None, on_progress)
+    }
+
+    fn generate_observed_with_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
+        self.generate_impl_with_execution(req, execution, on_progress)
+            .map_err(Into::into)
     }
 }
 
@@ -920,12 +956,12 @@ pub const MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
         },
         safety_check: crate::memory_strategy::registered_safety_check,
     };
-pub const MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
+pub const MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
         provider_id: KREA_2_TURBO_CONTROL_ID,
         valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(
+        prepare_execution: |spec, contract, context| {
+            crate::memory_strategy::registered_prepare_execution(
                 KREA_2_TURBO_CONTROL_ID,
                 spec,
                 contract,

@@ -10,12 +10,12 @@
 
 use mlx_gen::gen_core::{
     self, AdapterInstallPolicy, AdapterSurface, ConditioningSurface, FamilyModelSpec,
-    LatentCodecDeclaration, MemoryRequestScope, ModelBinding, OutputSurface,
-    Pass0ConditioningRequirement, PreviewSupport, ProductLimits, RenderPlan, RenderRun,
-    ResidencyPhaseKind, ResidencyPhaseNode, ResidencySurface, RouteBindings, RouteDefaults,
-    RouteRecord, RouteStructure, SamplingSurface, SeedAndBatchSemantics, SeedScheme, SizeFloor,
-    StepSupport, TextEncoderDeclaration, TextEncoderSurface, UpsamplerSurface,
-    WeightPlanDeclaration, WeightSourceKind, QWEN_KREA_Z16_LATENT_SPACE,
+    LatentCodecDeclaration, ModelBinding, OutputSurface, Pass0ConditioningRequirement,
+    PreviewSupport, ProductLimits, RenderPlan, RenderRun, ResidencyPhaseKind, ResidencyPhaseNode,
+    ResidencySurface, RouteBindings, RouteDefaults, RouteRecord, RouteStructure, SamplingSurface,
+    SeedAndBatchSemantics, SeedScheme, SizeFloor, StepSupport, TextEncoderDeclaration,
+    TextEncoderSurface, UpsamplerSurface, WeightPlanDeclaration, WeightSourceKind,
+    QWEN_KREA_Z16_LATENT_SPACE,
 };
 use mlx_gen::img2img::init_time_step;
 use mlx_gen::media::Image;
@@ -477,7 +477,7 @@ pub fn route_turbo() -> RouteRecord {
             .with_memory_registration(TURBO_MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::block_memory_strategy::runtime_facts)
             .with_memory_load_validation(crate::block_memory_strategy::validate_load)
-            .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR),
+            .with_memory_execution_registration(TURBO_MEMORY_EXECUTION),
     }
 }
 
@@ -517,7 +517,7 @@ pub fn route_raw() -> RouteRecord {
             .with_memory_registration(RAW_MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::block_memory_strategy::runtime_facts)
             .with_memory_load_validation(crate::block_memory_strategy::validate_load)
-            .with_memory_behavior_registration(RAW_MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(RAW_MEMORY_EXECUTION);
     route
 }
 
@@ -547,7 +547,7 @@ pub fn route_edit() -> RouteRecord {
             .with_memory_registration(EDIT_MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::block_memory_strategy::runtime_facts)
             .with_memory_load_validation(crate::block_memory_strategy::validate_load)
-            .with_memory_behavior_registration(EDIT_MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(EDIT_MEMORY_EXECUTION);
     route
 }
 
@@ -570,7 +570,7 @@ pub fn route_turbo_edit() -> RouteRecord {
     .with_memory_registration(TURBO_EDIT_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::block_memory_strategy::runtime_facts)
     .with_memory_load_validation(crate::block_memory_strategy::validate_load)
-    .with_memory_behavior_registration(TURBO_EDIT_MEMORY_BEHAVIOR);
+    .with_memory_execution_registration(TURBO_EDIT_MEMORY_EXECUTION);
     route
 }
 
@@ -1338,12 +1338,13 @@ impl Generator for Krea {
         )
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        crate::block_memory_strategy::begin_request(
+        _plan: Option<&RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
+        crate::block_memory_strategy::prepare_execution(
             self.descriptor.id,
             &self.memory_strategy,
             self.precision,
@@ -1364,7 +1365,7 @@ impl Generator for Krea {
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
         mlx_gen::image_execution::without_capture(|| {
-            self.generate_report_observed(req, on_progress)
+            self.generate_report_observed(req, None, None, on_progress)
                 .map(|report| {
                     report
                         .output
@@ -1379,33 +1380,36 @@ impl Generator for Krea {
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
         mlx_gen::image_execution::without_capture(|| {
-            self.generate_report_observed(req, on_progress)
+            self.generate_report_observed(req, None, None, on_progress)
         })
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &RenderPlan,
-        scope: Option<&mut dyn MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
-        self.generate_impl(req, Some(plan), scope, on_progress)
+        self.generate_impl(req, Some(plan), execution, observer, on_progress)
             .map_err(Into::into)
     }
 
-    fn generate_planned_with_execution_report(
+    fn generate_planned_with_execution(
         &self,
         req: &GenerationRequest,
         plan: &RenderPlan,
-        scope: Option<&mut dyn MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        mlx_gen::image_execution::complete_planned_image_report(
+        mlx_gen::image_execution::complete_planned_image_report_with_execution(
             self,
             req,
             plan,
-            scope,
+            execution,
+            observer,
             on_progress,
             || self.observe_loaded(),
         )
@@ -1416,6 +1420,19 @@ impl Generator for Krea {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         mlx_gen::image_execution::complete_image_report_attempt(
             self.descriptor(),
             &req.cancel,
@@ -1423,7 +1440,7 @@ impl Generator for Krea {
                 self.observe_loaded();
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_report_observed(req, &mut progress)
+                self.generate_report_observed(req, execution, observer, &mut progress)
             },
         )
     }
@@ -1446,9 +1463,11 @@ impl Krea {
     fn generate_report_observed(
         &self,
         req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
-        self.generate_impl(req, None, None, on_progress)
+        self.generate_impl(req, None, execution, observer, on_progress)
             .map_err(Into::into)
     }
 }
@@ -1529,10 +1548,14 @@ impl Krea {
         &self,
         req: &GenerationRequest,
         admitted_plan: Option<&RenderPlan>,
-        scope: Option<&mut dyn MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<mlx_gen::gen_core::GenerationReport> {
         validate_request(&self.descriptor, req)?;
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         // Loud-reject a multi-phase request on a diff-patch model (sc-13884): its baked `.diff` delta
         // can't be toggled off per phase, so it would silently corrupt "base-only" phases.
         ensure_multiphase_allowed_for(self.descriptor.id, self.has_diff_patch, req)?;
@@ -1564,15 +1587,34 @@ impl Krea {
             }
             None => None,
         };
-        let run = plan.map(|plan| RenderRun::new(plan, &req.cancel, scope));
+        let mut default_observer = if observer.is_none() {
+            execution.map(|exec| exec.observer())
+        } else {
+            None
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run =
+            plan.map(|plan| RenderRun::with_phase_observer(plan, &req.cancel, active_observer));
         let request = self.resolve_request(req, plan)?;
         let pag_report = request.pag_execution_report();
+        let lifetimes = crate::block_memory_strategy::component_lifetimes(self.descriptor.id)?;
+        let driver = self.residency.stage_driver(
+            execution,
+            lifetimes,
+            self.residency.is_sequential(),
+            false,
+        )?;
 
         // Phase A: prompt → context(s) (sc-11101; sc-11125). Under `Sequential` the shared seam loads
         // the Qwen3-VL-4B text phase, encodes, materializes, then DROPS it + `clear_cache()` so its
         // ~4 GB frees before the DiT/VAE load below — the peak-bounding win. Under `Resident` it borrows
         // the warm text phase. Edit grounds on ALL source images (scene + person), F-071.
-        let output = self.residency.run(
+        let output = driver.run_two_phase(
             &req.cancel,
             req.use_pid(),
             on_progress,
@@ -2585,7 +2627,7 @@ pub(crate) fn control_component_footprint(
 }
 
 macro_rules! memory_registration {
-    ($name:ident, $behavior:ident, $provider_id:expr) => {
+    ($name:ident, $execution:ident, $provider_id:expr) => {
         pub const $name: mlx_gen::gen_core::MemoryRegistration =
             mlx_gen::gen_core::MemoryRegistration {
                 provider_id: $provider_id,
@@ -2594,12 +2636,12 @@ macro_rules! memory_registration {
                 },
                 safety_check: crate::block_memory_strategy::registered_safety_check,
             };
-        pub const $behavior: mlx_gen::gen_core::MemoryBehaviorRegistration =
-            mlx_gen::gen_core::MemoryBehaviorRegistration {
+        pub const $execution: mlx_gen::gen_core::MemoryExecutionRegistration =
+            mlx_gen::gen_core::MemoryExecutionRegistration {
                 provider_id: $provider_id,
                 valid_fixtures: crate::block_memory_strategy::registered_valid_fixture,
-                begin_request: |spec, contract, context| {
-                    crate::block_memory_strategy::registered_begin_request(
+                prepare_execution: |spec, contract, context| {
+                    crate::block_memory_strategy::registered_prepare_execution(
                         $provider_id,
                         spec,
                         contract,
@@ -2612,18 +2654,18 @@ macro_rules! memory_registration {
 
 memory_registration!(
     TURBO_MEMORY_REGISTRATION,
-    TURBO_MEMORY_BEHAVIOR,
+    TURBO_MEMORY_EXECUTION,
     KREA_2_TURBO_ID
 );
-memory_registration!(RAW_MEMORY_REGISTRATION, RAW_MEMORY_BEHAVIOR, KREA_2_RAW_ID);
+memory_registration!(RAW_MEMORY_REGISTRATION, RAW_MEMORY_EXECUTION, KREA_2_RAW_ID);
 memory_registration!(
     EDIT_MEMORY_REGISTRATION,
-    EDIT_MEMORY_BEHAVIOR,
+    EDIT_MEMORY_EXECUTION,
     KREA_2_EDIT_ID
 );
 memory_registration!(
     TURBO_EDIT_MEMORY_REGISTRATION,
-    TURBO_EDIT_MEMORY_BEHAVIOR,
+    TURBO_EDIT_MEMORY_EXECUTION,
     KREA_2_TURBO_EDIT_ID
 );
 
@@ -2707,13 +2749,19 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(generator
-                .generate_planned(&request, &plan, None, &mut progress)
+                .generate_planned_with_memory_execution(&request, &plan, None, None, &mut progress)
                 .is_err_and(|error| error
                     .to_string()
                     .contains("different model or adapter stack")));
             let generator = load(&prepared).unwrap();
             assert!(matches!(
-                generator.generate_planned(&request, &plan, None, &mut progress),
+                generator.generate_planned_with_memory_execution(
+                    &request,
+                    &plan,
+                    None,
+                    None,
+                    &mut progress,
+                ),
                 Err(gen_core::Error::Canceled)
             ));
         }

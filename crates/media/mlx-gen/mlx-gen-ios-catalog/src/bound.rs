@@ -146,19 +146,20 @@ impl BoundGenerator {
             if mlx_gen::ios_quantum::native_retirement_binding().is_some() {
                 return Err(Error::Unsupported("generation cannot reenter an active admitted retirement invocation".into()));
             }
-            // A matching external scope has ALREADY run the exact provider
-            // configure hook. Holding it alone does not activate retirement.
+            // A matching external handle has ALREADY run the exact provider
+            // on_apply hook. Holding it alone does not activate retirement.
             if let Some(lease) = configured_bound_retirement(binding) {
                 return invoke_native_retirement(&lease, streams, req, || call(inner, req), |_| Ok(()));
             }
-            // Caller omitted optional begin: establish the real provider scope
+            // Caller omitted optional prepare: establish the real provider execution handle
             // internally. Borrow the ORIGINAL carrier; never deep-clone pixels
             // or manufacture a metadata-only GenerationRequest.
-            let mut scope = self.begin_memory_strategy_request(&self.context)?
-                .ok_or_else(|| Error::Unsupported("admitted retirement requires a provider lifecycle scope".into()))?;
-            if let Err(primary) = scope.configure_admitted_request(req) {
+            let mut handle = self
+                .prepare_memory_execution(req, &self.context, None)?
+                .ok_or_else(|| Error::Unsupported("admitted retirement requires a provider execution handle".into()))?;
+            if let Err(primary) = handle.validate_admitted_request(req) {
                 if let Err(cleanup)=streams.drain(){eprintln!("configuration native drain failed: {cleanup}");}
-                if let Err(cleanup) = scope.finish(MemoryRunOutcome::Error { message: primary.to_string() }) {
+                if let Err(cleanup) = handle.finish(MemoryRunOutcome::Error { message: primary.to_string() }) {
                     eprintln!("admitted lifecycle configuration cleanup failed: {cleanup}");
                 }
                 if let Err(cleanup)=streams.drain(){eprintln!("configuration final native drain failed: {cleanup}");}
@@ -169,12 +170,12 @@ impl BoundGenerator {
                 None=>{
                     let primary=Error::Unsupported("successful provider configuration did not bind source retirement lifecycle".into());
                     if let Err(cleanup)=streams.drain(){eprintln!("unbound configuration drain failed: {cleanup}");}
-                    if let Err(cleanup)=scope.finish(MemoryRunOutcome::Error{message:primary.to_string()}){eprintln!("unbound provider cleanup failed: {cleanup}");}
+                    if let Err(cleanup)=handle.finish(MemoryRunOutcome::Error{message:primary.to_string()}){eprintln!("unbound provider cleanup failed: {cleanup}");}
                     if let Err(cleanup)=streams.drain(){eprintln!("unbound configuration final drain failed: {cleanup}");}
                     return Err(primary);
                 }
             };
-            invoke_native_retirement(&lease, streams, req, || call(inner, req), |outcome| scope.finish(outcome))
+            invoke_native_retirement(&lease, streams, req, || call(inner, req), |outcome| handle.finish(outcome))
         });
         // Includes cancellation/capacity/source-pin refusal BEFORE the body: an
         // already-loaded generator may still have load-check captures to drain.
@@ -263,20 +264,28 @@ impl Generator for BoundGenerator {
             Err(error) => MemorySafetyDecision::rejected(error),
         }
     }
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        request: &GenerationRequest,
         context: &MemoryRunContext,
-    ) -> Result<Option<Box<dyn MemoryRequestScope + '_>>> {
+        plan: Option<&RenderPlan>,
+    ) -> Result<Option<MemoryRunHandle<'_>>> {
         self.check_context(context)?;
         self.spec
-            .read_prepared_files_unchanged(|| self.inner.begin_memory_strategy_request(context))
-            .map(|scope| {
-                scope.map(|inner| {
-                    Box::new(BoundScope {
-                        inner,
-                        owner: self,
-                        retirement_scope: None,
-                    }) as Box<dyn MemoryRequestScope>
+            .read_prepared_files_unchanged(|| {
+                self.inner.prepare_memory_execution(request, context, plan)
+            })
+            .map(|handle| {
+                handle.map(|inner| {
+                    let (execution, guard) = inner.into_parts();
+                    MemoryRunHandle::new(
+                        execution,
+                        BoundExecutionGuard {
+                            inner: guard,
+                            owner: self,
+                            retirement_scope: None,
+                        },
+                    )
                 })
             })
     }
@@ -289,6 +298,30 @@ impl Generator for BoundGenerator {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         self.run_generation(req, |inner, exact| inner.generate(exact, progress))
+    }
+    fn generate_planned_with_memory_execution(
+        &self,
+        request: &GenerationRequest,
+        plan: &RenderPlan,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<GenerationReport> {
+        self.run_generation(request, |inner, exact| {
+            inner.generate_planned_with_memory_execution(exact, plan, execution, observer, progress)
+        })
+    }
+    fn generate_planned_with_execution(
+        &self,
+        request: &GenerationRequest,
+        plan: &RenderPlan,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<CompletedGeneration> {
+        self.run_generation(request, |inner, exact| {
+            inner.generate_planned_with_execution(exact, plan, execution, observer, progress)
+        })
     }
     fn generate_streaming(
         &self,
@@ -316,6 +349,17 @@ impl Generator for BoundGenerator {
     ) -> Result<CompletedGeneration> {
         self.run_generation(req, |inner, exact| {
             inner.generate_with_execution_report(exact, progress)
+        })
+    }
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<CompletedGeneration> {
+        self.run_generation(req, |inner, exact| {
+            inner.generate_with_memory_execution(exact, execution, observer, progress)
         })
     }
     fn generate_streaming_with_execution_report(
@@ -376,12 +420,12 @@ impl BoundConfiguredRetirement {
         record
     }
 }
-struct BoundScope<'a> {
-    inner: Box<dyn MemoryRequestScope + 'a>,
+struct BoundExecutionGuard<'a> {
+    inner: Box<dyn RequestExecutionGuard + 'a>,
     owner: &'a BoundGenerator,
     retirement_scope: Option<std::rc::Rc<BoundConfiguredRetirement>>,
 }
-impl BoundScope<'_> {
+impl BoundExecutionGuard<'_> {
     fn register_configured_retirement(&mut self, req: &GenerationRequest) -> Result<()> {
         self.owner.check_request(req)?;
         if self.owner.requires_retired_lifecycle() {
@@ -397,108 +441,44 @@ impl BoundScope<'_> {
         Ok(())
     }
 }
-impl MemoryRequestScope for BoundScope<'_> {
-    fn configure_request(&mut self, req: &mut GenerationRequest) -> Result<()> {
+impl Drop for BoundExecutionGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(record) = self.retirement_scope.take() {
+            record.registration.invalidate();
+        }
+    }
+}
+impl RequestExecutionGuard for BoundExecutionGuard<'_> {
+    fn on_apply(
+        &mut self,
+        execution: &PreparedMemoryExecution,
+        req: &GenerationRequest,
+    ) -> Result<()> {
         self.owner.check_request(req)?;
         if self.owner.requires_retired_lifecycle() && self.retirement_scope.is_some() {
             return Ok(());
         }
-        let admitted_memory = req.memory;
         let ladder_memory = self
             .owner
             .inner
             .memory_strategy_contract()
             .and_then(|contract| contract.generation_memory(&self.owner.context.selection));
-        self.owner
-            .spec
-            .read_prepared_files_unchanged(|| self.inner.configure_request(req))?;
-        // Shared scopes configure LADDER controls and can replace request.memory, omitting
-        // independent execution knobs such as sequential CFG. Accept only the exact provider
-        // ladder configuration (or an already preserved admitted memory), then restore the
-        // evidence-bound full execution. Never let configure_request silently demote CFG.
-        if req.memory != admitted_memory && req.memory != ladder_memory {
+        if ladder_memory.is_some() && execution.memory != ladder_memory {
             return Err(Error::Unsupported(
                 "scope configured execution outside admission".into(),
             ));
         }
-        req.memory = admitted_memory;
+        self.owner
+            .spec
+            .read_prepared_files_unchanged(|| self.inner.on_apply(execution, req))?;
         self.register_configured_retirement(req)
-    }
-    fn configure_admitted_request(&mut self, req: &GenerationRequest) -> Result<()> {
-        self.owner.check_request(req)?;
-        if self.owner.requires_retired_lifecycle() && self.retirement_scope.is_some() {
-            return Ok(());
-        }
-        self.owner
-            .spec
-            .read_prepared_files_unchanged(|| self.inner.configure_admitted_request(req))?;
-        // Unlike mutable ladder configuration, the read-only delegate must
-        // accept the ORIGINAL full canonical request without rewriting it.
-        self.register_configured_retirement(req)
-    }
-    fn enter_phase(&mut self, phase: MemoryPhase) -> Result<()> {
-        self.owner
-            .spec
-            .read_prepared_files_unchanged(|| self.inner.enter_phase(phase))
-    }
-    fn leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
-        self.owner
-            .spec
-            .read_prepared_files_unchanged(|| self.inner.leave_phase(phase))
-    }
-    fn configure_decode(
-        &mut self,
-        edge: u32,
-        overlap: u32,
-        geometry: MemoryGeometry,
-    ) -> Result<()> {
-        let p = &self.owner.context.selection.parameters;
-        if p.decode_tile_edge != Some(edge)
-            || p.decode_overlap != Some(overlap)
-            || geometry != self.owner.context.geometry
-        {
-            return Err(Error::Unsupported(
-                "decode geometry differs from admission".into(),
-            ));
-        }
-        self.owner
-            .spec
-            .read_prepared_files_unchanged(|| self.inner.configure_decode(edge, overlap, geometry))
-    }
-    fn configure_attention(&mut self, chunk: u32) -> Result<()> {
-        if self.owner.context.selection.parameters.attention_chunk_size != Some(chunk) {
-            return Err(Error::Unsupported(
-                "attention chunk differs from admission".into(),
-            ));
-        }
-        self.owner
-            .spec
-            .read_prepared_files_unchanged(|| self.inner.configure_attention(chunk))
-    }
-    fn materialize_transformer_window(&mut self, first: u32, count: u32) -> Result<()> {
-        if self
-            .owner
-            .context
-            .selection
-            .parameters
-            .transformer_window_size
-            .is_none_or(|bound| count > bound)
-        {
-            return Err(Error::Unsupported(
-                "transformer window differs from admission".into(),
-            ));
-        }
-        self.owner.spec.read_prepared_files_unchanged(|| {
-            self.inner.materialize_transformer_window(first, count)
-        })
     }
     fn finish(&mut self, outcome: MemoryRunOutcome) -> Result<()> {
         // Cleanup must run even when a source was replaced or the request cancelled.
         let result = self.inner.finish(outcome);
-        if let Some(record) = &self.retirement_scope {
+        if let Some(record) = self.retirement_scope.take() {
             record.registration.invalidate();
         }
-        self.retirement_scope.take();
         let pins = self.owner.spec.validate_prepared_file_pins();
         match (result, pins) {
             (Err(primary), Err(secondary)) => {

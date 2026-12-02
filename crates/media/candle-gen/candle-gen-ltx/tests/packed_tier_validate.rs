@@ -216,16 +216,16 @@ fn packed_q4_i2v_memory_route_renders() {
         ..Default::default()
     };
     {
-        let mut scope = generator
-            .begin_memory_strategy_request(&context)
+        let mut handle = generator
+            .prepare_memory_execution(&request, &context, None)
             .expect("q4 I2V admission")
-            .expect("memory scope");
-        scope
-            .configure_request(&mut request)
+            .expect("execution handle");
+        handle
+            .apply_to_request(&mut request)
             .expect("bind request controls");
-        scope
+        handle
             .finish(MemoryRunOutcome::Complete)
-            .expect("scope cleanup");
+            .expect("handle cleanup");
     }
     assert!(request
         .memory
@@ -323,16 +323,16 @@ fn packed_q4_first_last_memory_route_renders() {
         ..Default::default()
     };
     {
-        let mut scope = generator
-            .begin_memory_strategy_request(&context)
+        let mut handle = generator
+            .prepare_memory_execution(&request, &context, None)
             .expect("q4 first-last admission")
-            .expect("memory scope");
-        scope
-            .configure_request(&mut request)
+            .expect("execution handle");
+        handle
+            .apply_to_request(&mut request)
             .expect("bind request controls");
-        scope
+        handle
             .finish(MemoryRunOutcome::Complete)
-            .expect("scope cleanup");
+            .expect("handle cleanup");
     }
     let mut on_progress = |_p: Progress| {};
     let output = generator
@@ -426,16 +426,16 @@ fn packed_q4_video_bridge_memory_route_renders() {
         ..Default::default()
     };
     {
-        let mut scope = generator
-            .begin_memory_strategy_request(&context)
+        let mut handle = generator
+            .prepare_memory_execution(&request, &context, None)
             .expect("q4 bridge admission")
-            .expect("memory scope");
-        scope
-            .configure_request(&mut request)
+            .expect("execution handle");
+        handle
+            .apply_to_request(&mut request)
             .expect("bind ordered bridge controls");
-        scope
+        handle
             .finish(MemoryRunOutcome::Complete)
-            .expect("scope cleanup");
+            .expect("handle cleanup");
     }
     assert!(request
         .memory
@@ -518,16 +518,16 @@ fn packed_q4_extend_clip_memory_route_renders() {
         ..Default::default()
     };
     {
-        let mut scope = generator
-            .begin_memory_strategy_request(&context)
+        let mut handle = generator
+            .prepare_memory_execution(&request, &context, None)
             .expect("q4 extend admission")
-            .expect("memory scope");
-        scope
-            .configure_request(&mut request)
+            .expect("execution handle");
+        handle
+            .apply_to_request(&mut request)
             .expect("bind the appended source clip");
-        scope
+        handle
             .finish(MemoryRunOutcome::Complete)
-            .expect("scope cleanup");
+            .expect("handle cleanup");
     }
     assert!(request
         .memory
@@ -632,16 +632,16 @@ fn packed_q4_replace_person_memory_route_renders() {
         ..Default::default()
     };
     {
-        let mut scope = generator
-            .begin_memory_strategy_request(&context)
+        let mut handle = generator
+            .prepare_memory_execution(&request, &context, None)
             .expect("q4 replace-person admission")
-            .expect("memory scope");
-        scope
-            .configure_request(&mut request)
+            .expect("execution handle");
+        handle
+            .apply_to_request(&mut request)
             .expect("bind the masked clip and ordered character sheet");
-        scope
+        handle
             .finish(MemoryRunOutcome::Complete)
-            .expect("scope cleanup");
+            .expect("handle cleanup");
     }
     assert!(request
         .memory

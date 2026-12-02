@@ -35,17 +35,17 @@
 //! namespace, which can never equal a production string.
 
 use mlx_gen::gen_core::{
-    standard_safety_check, Error as CoreError, MemoryCalibrationIdentity, MemoryFingerprintTable,
-    MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaVariable, MemoryNumericTier,
-    MemoryProfileFixtures, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile, Result as CoreResult,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
-    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
-    RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
-    StagedWeightSchedule,
+    standard_safety_check, ComponentLifetimes, Error as CoreError, MemoryCalibrationIdentity,
+    MemoryFingerprintTable, MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaVariable,
+    MemoryNumericTier, MemoryProfileFixtures, MemoryProviderContract, MemoryRunContext,
+    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile,
+    Result as CoreResult, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RoutePhaseFactsSpec, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
+    RouteSynchronizedPhaseRelease, StagedWeightSchedule,
 };
 use mlx_gen::{LoadSpec, OffloadPolicy, Precision, Quant, WeightsSource};
 
@@ -120,7 +120,7 @@ fn calibration_tier_label(artifact_tier: Option<Quant>) -> Option<&'static str> 
 /// bounding peak to `max(TE, DiTs+VAE)`.
 ///
 /// So the load-time policy, not the request, is the discriminator: Ideogram has no
-/// `run_request_scoped` call site and `generate_impl` never reads `req.memory`. Declaring rung 1 on
+/// `Residency::stage_driver` call site and `generate_impl` never reads `req.memory`. Declaring rung 1 on
 /// a `Resident` load would advertise a per-request lever this engine cannot pull; declaring it on a
 /// `Sequential` load states exactly what that load already does.
 pub fn stages_residency(spec: &LoadSpec) -> bool {
@@ -542,98 +542,61 @@ pub(crate) fn registered_valid_fixture(
 }
 
 /// The refusal a bounded-decode selection earns on this provider.
-///
-/// Rung 2 is declared `Missing` ([`DECODE_SUPPORT`]) because the Ideogram pipeline decodes in one
-/// shot (`crate::pipeline` `self.vae.decode(&latent)`) and consumes no tiling config. The shared
-/// `validate_selection` already refuses a rung the contract declares `Missing`; this closes the
-/// remaining path, where a harness hand-builds a `GenerationMemory` and calls `generate` without
-/// crossing admission.
-fn refuse_decode(provider_id: &str, edge: u32, overlap: u32) -> CoreError {
-    CoreError::Unsupported(format!(
-        "{provider_id}: bounded decode is not implemented (rung 2 is declared Missing; requested \
-         edge {edge} overlap {overlap})"
+pub(crate) fn component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    Ok(ComponentLifetimes::from_residency_surface(
+        &route_for_provider(provider_id)?.structure.residency,
     ))
 }
 
-fn begin_request_with_cleanup(
+fn prepare_execution_with_cleanup(
     provider_id: &'static str,
+    safety: MemorySafetyDecision,
     contract: &MemoryProviderContract,
-    precision: Precision,
-    quant: Option<Quant>,
     context: &MemoryRunContext,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    mlx_gen::request_scope::begin_scope(
-        safety_check(contract, precision, quant, context),
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = component_lifetimes(provider_id)?;
+    let blocks = Ideogram4DitConfig::v4().num_layers.max(0) as usize;
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety,
         cleanup,
-        move || {
-            let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-                provider_id,
-                context.geometry,
-                contract.generation_memory(&context.selection),
-                context.use_pid,
-                Ideogram4DitConfig::v4().num_layers.max(0) as usize,
-                // Rung 2 is `Missing` (see [`DECODE_SUPPORT`]), so no tile geometry is ever in domain.
-                //
-                // Written as a brace-free closure over a named constructor, the shape
-                // `mlx-gen-kolors/src/memory_strategy.rs:1414` already ships. `scripts/check-workspace.py`'s
-                // `check_pid_decode_route_adoption` exempts a rung-2-`Missing` provider only when every
-                // decode validator it installs is one unconditional `Err(...)`, and its
-                // `_is_single_err_expression` reader rejects both a `{ … }` body and a macro inside the
-                // `Err` argument — a macro body is opaque to it, so `format!` there arms the gate.
-                move |_use_pid, edge, overlap| Err(refuse_decode(provider_id, edge, overlap)),
-            )?;
-            config.load_shape = contract.load_shape;
-            Ok(config)
+        provider_id,
+        contract,
+        context,
+        move |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(blocks)?)
         },
     )
 }
 
-pub(crate) fn registered_begin_request(
+pub(crate) fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    mlx_gen::gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         provider_id,
-        spec,
+        registered_safety_check(spec, contract, context),
         contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
-    provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    loaded_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    begin_request_with_cleanup(
-        provider_id,
-        contract,
-        loaded_tier.precision,
-        loaded_tier.quant,
         context,
         mlx_gen::request_scope::MlxScopeCleanup::None,
     )
 }
 
-pub(crate) fn begin_request(
+pub(crate) fn prepare_execution(
     provider_id: &'static str,
     contract: &MemoryProviderContract,
     precision: Precision,
     quant: Option<Quant>,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    begin_request_with_cleanup(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         provider_id,
+        safety_check(contract, precision, quant, context),
         contract,
-        precision,
-        quant,
         context,
         mlx_gen::request_scope::MlxScopeCleanup::Device,
     )
@@ -1094,5 +1057,13 @@ mod sc27307_fingerprint_pins {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn sw_7014_ideogram_execution_registry_conforms() {
+        let registry = crate::provider_registry().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/ideogram".into()))
+            .with_offload_policy(OffloadPolicy::Sequential);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 }

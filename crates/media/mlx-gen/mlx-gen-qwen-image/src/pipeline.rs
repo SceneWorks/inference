@@ -1896,20 +1896,26 @@ mod tests {
                     move |_| Ok(DropWitness(Arc::clone(&heavy_drop_loader))),
                 );
 
-            let injected: Result<()> = residency.run(
-                &fault.cancel,
-                false,
-                &mut |_| {},
-                |_| {
-                    finish_conditioning(&fault, model_id, || {
-                        prompts.fetch_add(1, Ordering::SeqCst);
-                        references.fetch_add(references_per_encode, Ordering::SeqCst);
-                        Ok(())
-                    })
-                },
-                |_| Ok(()),
-                |_, _, _| panic!("conditioning fault must stop before heavy rendering"),
+            let staged_lifetimes = mlx_gen::gen_core::ComponentLifetimes::for_staged_schedule(
+                mlx_gen::gen_core::StagedWeightSchedule::TwoStage,
             );
+            let injected: Result<()> = residency
+                .stage_driver(None, staged_lifetimes.clone(), true, false)
+                .unwrap()
+                .run_two_phase(
+                    &fault.cancel,
+                    false,
+                    &mut |_| {},
+                    |_| {
+                        finish_conditioning(&fault, model_id, || {
+                            prompts.fetch_add(1, Ordering::SeqCst);
+                            references.fetch_add(references_per_encode, Ordering::SeqCst);
+                            Ok(())
+                        })
+                    },
+                    |_| Ok(()),
+                    |_, _, _| panic!("conditioning fault must stop before heavy rendering"),
+                );
             assert!(injected.unwrap_err().to_string().contains("Conditioning"));
             assert_eq!(prompts.load(Ordering::SeqCst), 1);
             assert_eq!(references.load(Ordering::SeqCst), references_per_encode);
@@ -1917,7 +1923,9 @@ mod tests {
             assert_eq!(heavy_drops.load(Ordering::SeqCst), 0);
 
             residency
-                .run(
+                .stage_driver(None, staged_lifetimes, true, false)
+                .unwrap()
+                .run_two_phase(
                     &plain.cancel,
                     false,
                     &mut |_| {},
@@ -1955,37 +1963,45 @@ mod tests {
                 Ok(2)
             },
         );
-        let injected: Result<()> = warm.run(
-            &fault.cancel,
-            false,
-            &mut |_| {},
-            |_| {
-                finish_conditioning(&fault, "qwen_image", || {
-                    materializations.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                })
-            },
-            |_| Ok(()),
-            |_, _, _| panic!("conditioning fault must stop before rendering"),
+        let warm_lifetimes = mlx_gen::gen_core::ComponentLifetimes::for_staged_schedule(
+            mlx_gen::gen_core::StagedWeightSchedule::TwoStage,
         );
+        let injected: Result<()> = warm
+            .stage_driver(None, warm_lifetimes.clone(), false, false)
+            .unwrap()
+            .run_two_phase(
+                &fault.cancel,
+                false,
+                &mut |_| {},
+                |_| {
+                    finish_conditioning(&fault, "qwen_image", || {
+                        materializations.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                },
+                |_| Ok(()),
+                |_, _, _| panic!("conditioning fault must stop before rendering"),
+            );
         assert!(injected.is_err());
-        warm.run(
-            &plain.cancel,
-            false,
-            &mut |_| {},
-            |_| {
-                finish_conditioning(&plain, "qwen_image", || {
-                    materializations.fetch_add(1, Ordering::SeqCst);
+        warm.stage_driver(None, warm_lifetimes, false, false)
+            .unwrap()
+            .run_two_phase(
+                &plain.cancel,
+                false,
+                &mut |_| {},
+                |_| {
+                    finish_conditioning(&plain, "qwen_image", || {
+                        materializations.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                },
+                |_| Ok(()),
+                |heavy, _, _| {
+                    assert_eq!(*heavy, 2);
                     Ok(())
-                })
-            },
-            |_| Ok(()),
-            |heavy, _, _| {
-                assert_eq!(*heavy, 2);
-                Ok(())
-            },
-        )
-        .expect("the already-warm pair must serve the follow-up request");
+                },
+            )
+            .expect("the already-warm pair must serve the follow-up request");
         assert_eq!(text_loads.load(Ordering::SeqCst), 1);
         assert_eq!(heavy_loads.load(Ordering::SeqCst), 1);
         assert_eq!(materializations.load(Ordering::SeqCst), 2);

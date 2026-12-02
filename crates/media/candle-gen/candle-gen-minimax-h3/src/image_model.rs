@@ -121,7 +121,9 @@ pub(crate) fn route_image() -> gen_core::RouteRecord {
     {
         bindings = bindings
             .with_memory_registration(crate::image_memory_strategy::IMAGE_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(crate::image_memory_strategy::IMAGE_MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(
+                crate::image_memory_strategy::image_memory_execution(),
+            );
     }
 
     gen_core::RouteRecord {
@@ -962,13 +964,15 @@ impl Generator for MiniMaxH3Image {
         )
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &candle_gen::gen_core::MemoryRunContext,
-    ) -> candle_gen::gen_core::Result<Option<Box<dyn candle_gen::gen_core::MemoryRequestScope>>>
-    {
-        crate::image_memory_strategy::registered_begin_request(
+        _plan: Option<&candle_gen::gen_core::RenderPlan>,
+    ) -> candle_gen::gen_core::Result<Option<candle_gen::gen_core::MemoryRunHandle<'_>>> {
+        crate::image_memory_strategy::registered_prepare_execution(
             self.memory_facts.as_ref(),
+            self.device.clone(),
             &self.spec,
             &self.contract,
             context,

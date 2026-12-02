@@ -391,22 +391,21 @@ impl Generator for SdxlControlGenerator {
         crate::memory_strategy::safety_check(contract, context, self.artifact_seal.as_ref())
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         let Some(contract) = self.memory_contract.as_ref() else {
             return Ok(None);
         };
         let seal = self.artifact_seal.as_ref().ok_or_else(|| {
             gen_core::Error::Unsupported("sdxl control: authoritative contract has no seal".into())
         })?;
+        seal.ensure_unchanged()?;
         crate::memory_strategy::validate_context(contract, context, seal)?;
-        Ok(Some(Box::new(crate::memory_strategy::request_scope(
-            self.device.clone(),
-            contract,
-            context,
-        )?)))
+        crate::memory_strategy::prepare_admitted_execution(self.device.clone(), contract, context)
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {

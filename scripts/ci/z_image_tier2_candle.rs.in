@@ -78,7 +78,12 @@ fn main() -> ProofResult<()> {
     let generator = registry.load(provider, &spec)?;
     let loaded = Instant::now();
     assert_eq!(generator.descriptor().id, provider);
-    let report = generator.generate_planned(&request, &plan, None, &mut |event| match event {
+    let report = generator.generate_planned_with_memory_execution(
+        &request,
+        &plan,
+        None,
+        None,
+        &mut |event| match event {
         Progress::Step { current, total } => {
             assert_eq!(total, steps);
             progress.push(current);

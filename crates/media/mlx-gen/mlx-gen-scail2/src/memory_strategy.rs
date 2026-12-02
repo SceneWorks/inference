@@ -1,20 +1,22 @@
 //! Exact Resident-only memory contract for the public SCAIL-2 character-animation route.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 use mlx_gen::gen_core::MemoryStrategySupport;
 use mlx_gen::gen_core::{
-    self, AdapterKind, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
-    MemoryCalibrationIdentity, MemoryFormulaVariable, MemoryNumericTier, MemoryPhase,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, MemoryStructuralResidentEvidence, Precision, Quant,
-    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
-    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
-    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
-    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    self, AdapterKind, ComponentLifetimes, GenerationRequest, LoadShape, LoadSpec,
+    MemoryAssetFacts, MemoryCalibrationIdentity, MemoryFormulaVariable, MemoryNumericTier,
+    MemoryPhase, MemoryProviderContract, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, MemoryStructuralResidentEvidence, Precision, Quant, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
     RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
     WeightsSource, MEMORY_STRUCTURAL_RESIDENT_EVIDENCE_ABI,
 };
@@ -726,41 +728,55 @@ pub(crate) fn validate_active_request(
     validate_request_identity(memory, context, request)
 }
 
-struct Scail2MemoryScope<'a> {
-    inner: Box<dyn MemoryRequestScope + 'a>,
-    memory: &'a PreparedMemory,
+struct ActiveScail2Context {
+    slot: Arc<Mutex<Option<MemoryRunContext>>>,
     context: MemoryRunContext,
-    finished: bool,
+    armed: bool,
 }
 
-impl MemoryRequestScope for Scail2MemoryScope<'_> {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        self.inner.configure_request(request)?;
-        validate_request_identity(self.memory, &self.context, request)
-    }
-    mlx_gen::gen_core::delegate_memory_request_scope!(inner);
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        let result = self.inner.finish(outcome);
-        *self
-            .memory
-            .active_context
-            .lock()
-            .expect("SCAIL active context") = None;
-        self.finished = true;
-        result
-    }
-}
-
-impl Drop for Scail2MemoryScope<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            *self
-                .memory
-                .active_context
-                .lock()
-                .expect("SCAIL active context") = None;
+impl ActiveScail2Context {
+    fn new(slot: Arc<Mutex<Option<MemoryRunContext>>>, context: MemoryRunContext) -> Self {
+        Self {
+            slot,
+            context,
+            armed: false,
         }
     }
+
+    fn arm(&mut self) {
+        if !self.armed {
+            *self.slot.lock().expect("SCAIL active context") = Some(self.context.clone());
+            self.armed = true;
+        }
+    }
+
+    fn disarm(&mut self) {
+        if self.armed {
+            *self.slot.lock().expect("SCAIL active context") = None;
+            self.armed = false;
+        }
+    }
+}
+
+impl Drop for ActiveScail2Context {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
+fn validate_structural_request_identity(
+    structural_evidence: &MemoryStructuralResidentEvidence,
+    context: &MemoryRunContext,
+    request: &GenerationRequest,
+) -> gen_core::Result<()> {
+    validate_context_revision_shape(structural_evidence, context)?;
+    let actual = request_evidence_revision(structural_evidence, request, context.selection)?;
+    if actual != context.evidence_revision {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{PROVIDER_ID}: actual generation request crossed its admitted identity"
+        )));
+    }
+    Ok(())
 }
 
 fn build_structural_evidence(
@@ -1141,34 +1157,45 @@ pub(crate) fn validate_generation_request(request: &GenerationRequest) -> gen_co
     Ok(())
 }
 
-pub(crate) fn begin_request<'a>(
+pub(crate) fn scail2_component_lifetimes() -> gen_core::Result<ComponentLifetimes> {
+    Ok(ComponentLifetimes::from_residency_surface(
+        &crate::pipeline::route_scail2().structure.residency,
+    ))
+}
+
+pub(crate) fn prepare_execution<'a>(
     memory: &'a PreparedMemory,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + 'a>>> {
+) -> gen_core::Result<Option<MemoryRunHandle<'a>>> {
     memory.artifact.ensure_unchanged()?;
     validate_context_identity(memory, context)?;
     validate_route(&memory.contract, memory.tier, context)?;
-    let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
+    let lifetimes = scail2_component_lifetimes()?;
+    let plan = mlx_gen::request_scope::MlxExecutionPlan::from_contract(
         PROVIDER_ID,
-        context.geometry,
-        memory.contract.generation_memory(&context.selection),
-        false,
-        0,
-        |_pid, _edge, _overlap| {
-            Err(gen_core::Error::Unsupported(format!(
-                "{PROVIDER_ID}: bounded decode is Missing"
-            )))
+        &memory.contract,
+        context,
+    )?
+    .with_default_frames(context.geometry.frames)
+    .with_component_lifetimes(Some(lifetimes));
+    let active_guard = Rc::new(RefCell::new(ActiveScail2Context::new(
+        Arc::clone(&memory.active_context),
+        context.clone(),
+    )));
+    let apply_guard = Rc::clone(&active_guard);
+    let structural_evidence = memory.structural_evidence.clone();
+    let expected_context = context.clone();
+    Ok(Some(plan.into_handle_with_hooks(
+        move |_execution, request| {
+            validate_structural_request_identity(&structural_evidence, &expected_context, request)?;
+            apply_guard.borrow_mut().arm();
+            Ok(())
         },
-    )?;
-    config.default_frames = context.geometry.frames;
-    config.load_shape = memory.contract.load_shape;
-    *memory.active_context.lock().expect("SCAIL active context") = Some(context.clone());
-    Ok(Some(Box::new(Scail2MemoryScope {
-        inner: Box::new(mlx_gen::request_scope::MlxRequestScopeCore::new(config)),
-        memory,
-        context: context.clone(),
-        finished: false,
-    })))
+        move |_outcome| {
+            active_guard.borrow_mut().disarm();
+            mlx_gen::request_scope::mlx_device_cleanup()
+        },
+    )))
 }
 
 pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
@@ -1756,9 +1783,9 @@ pub(crate) mod tests {
             carrier_source_digest(&admitted).unwrap()
         );
 
-        let mut scope = begin_request(&prepared, &context).unwrap().unwrap();
-        assert!(scope.configure_request(&mut crossed.clone()).is_err());
-        scope.configure_request(&mut admitted.clone()).unwrap();
+        let mut handle = prepare_execution(&prepared, &context).unwrap().unwrap();
+        assert!(handle.apply_to_request(&mut crossed.clone()).is_err());
+        handle.apply_to_request(&mut admitted.clone()).unwrap();
 
         let mut executing = crossed;
         executing.memory = Some(gen_core::GenerationMemory::default());
@@ -1766,7 +1793,7 @@ pub(crate) mod tests {
         let mut exact = admitted;
         exact.memory = Some(gen_core::GenerationMemory::default());
         validate_active_request(&prepared, &exact).unwrap();
-        scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
         assert!(validate_active_request(&prepared, &exact).is_err());
         let plain = request("animation", 832, 480, 45);
         assert!(plain.memory.is_none());
@@ -1827,10 +1854,10 @@ pub(crate) mod tests {
                             safety_check(&prepared, &context),
                             MemorySafetyDecision::Accept
                         );
-                        let mut scope = begin_request(&prepared, &context).unwrap().unwrap();
+                        let mut handle = prepare_execution(&prepared, &context).unwrap().unwrap();
                         let mut exact = req.clone();
-                        scope.configure_request(&mut exact).unwrap();
-                        scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+                        handle.apply_to_request(&mut exact).unwrap();
+                        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
                         let mut crossed = context.clone();
                         crossed.evidence_revision.replace_range(0..1, "f");
                         assert!(matches!(

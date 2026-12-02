@@ -63,10 +63,10 @@ mod explicit_registry_tests {
     /// Weights-free behavioral oracle for the shared memory ladder (SC-15521).
     ///
     /// This is the check that makes the declaration non-vacuous without weights: for **every**
-    /// declared rung it builds the provider's own representative selection, drives the whole request
-    /// scope through it (`configure_request` → phases → `configure_decode` / `configure_attention` /
-    /// `materialize_transformer_window` → `finish`), and proves the safety check is not blind to an
-    /// impossible budget.
+    /// declared rung it builds the provider's own representative selection, drives the execution
+    /// handle and phase observer (`apply_to_request` → phases → `on_configure_decode` /
+    /// `on_configure_attention` / `on_materialize_transformer_window` → `finish`), and proves the
+    /// safety check is not blind to an impossible budget.
     #[test]
     fn shared_ladder_registrations_pass_the_weights_free_behavior_oracle() {
         let registry = super::provider_registry().unwrap();
@@ -298,7 +298,13 @@ mod explicit_registry_tests {
         let mut mutated_req = base_req.clone();
         mutated_req.steps = Some(12);
         let req_err = gen
-            .generate_planned(&mutated_req, &bound_plan, None, &mut |_| {})
+            .generate_planned_with_memory_execution(
+                &mutated_req,
+                &bound_plan,
+                None,
+                None,
+                &mut |_| {},
+            )
             .unwrap_err()
             .to_string();
         assert!(
@@ -310,7 +316,7 @@ mod explicit_registry_tests {
             .unwrap()
             .expect("compiled plan for other spec");
         let load_err = gen
-            .generate_planned(&base_req, &other_plan, None, &mut |_| {})
+            .generate_planned_with_memory_execution(&base_req, &other_plan, None, None, &mut |_| {})
             .unwrap_err()
             .to_string();
         assert!(

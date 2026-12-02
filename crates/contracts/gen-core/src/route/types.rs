@@ -19,7 +19,7 @@ use crate::memory_strategy::{
 };
 use crate::pag::PagCapability;
 use crate::registry::{
-    MemoryBehaviorBeginRequest, MemoryBehaviorFixture, MemoryBehaviorRegistration,
+    MemoryBehaviorFixture, MemoryBehaviorPrepareExecution, MemoryExecutionRegistration,
     MemoryRegistration, PerComponentBytes,
 };
 use crate::render::video_plan::VideoPlanRegistration;
@@ -596,7 +596,7 @@ impl AdapterSurface {
 }
 
 /// Logical lifecycle phase in a route's residency lifetime graph (`REG-1`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResidencyPhaseKind {
     PromptEncode,
@@ -929,14 +929,14 @@ pub type MemoryLoadValidationFn = fn(&'static str, &LoadSpec) -> Result<()>;
 
 /// Bound memory contract entry `(optional_explicit_provider_id, contract, safety_check)`.
 pub type RouteMemoryContractEntry = (Option<&'static str>, MemoryContractFn, MemorySafetyCheckFn);
-/// Bound memory behavior entry `(optional_explicit_provider_id, valid_fixtures, begin_request)`.
-pub type RouteMemoryBehaviorEntry = (
+/// Bound memory execution entry `(optional_explicit_provider_id, valid_fixtures, prepare_execution)`.
+pub type RouteMemoryExecutionEntry = (
     Option<&'static str>,
     MemoryValidFixturesFn,
-    MemoryBehaviorBeginRequest,
+    MemoryBehaviorPrepareExecution,
 );
 
-/// Memory contract, behavior, and production-derivation hook bindings attached to a
+/// Memory contract, execution, and production-derivation hook bindings attached to a
 /// [`RouteRecord`].
 ///
 /// Any `provider_id` field left `None` automatically binds to `RouteRecord::route_id` on
@@ -946,7 +946,7 @@ pub type RouteMemoryBehaviorEntry = (
 pub struct RouteMemoryBindings {
     pub contract: Option<RouteMemoryContractEntry>,
     pub composed: bool,
-    pub behavior: Option<RouteMemoryBehaviorEntry>,
+    pub execution: Option<RouteMemoryExecutionEntry>,
     pub snapshot_architecture: Option<MemorySnapshotArchitectureFn>,
     pub runtime_facts: Option<MemoryRuntimeFactsFn>,
     pub load_validation: Option<MemoryLoadValidationFn>,
@@ -955,7 +955,7 @@ pub struct RouteMemoryBindings {
 impl RouteMemoryBindings {
     pub fn is_empty(&self) -> bool {
         self.contract.is_none()
-            && self.behavior.is_none()
+            && self.execution.is_none()
             && self.snapshot_architecture.is_none()
             && self.runtime_facts.is_none()
             && self.load_validation.is_none()
@@ -967,7 +967,7 @@ impl std::fmt::Debug for RouteMemoryBindings {
         f.debug_struct("RouteMemoryBindings")
             .field("has_contract", &self.contract.is_some())
             .field("composed", &self.composed)
-            .field("has_behavior", &self.behavior.is_some())
+            .field("has_execution", &self.execution.is_some())
             .field(
                 "has_snapshot_architecture",
                 &self.snapshot_architecture.is_some(),
@@ -1149,20 +1149,6 @@ impl RouteBindings {
         self
     }
 
-    /// Attach executable memory-behavior conformance fixtures (auto-bound to `route_id`).
-    pub fn with_memory_behavior(
-        mut self,
-        valid_fixtures: fn(
-            &LoadSpec,
-            &MemoryProviderContract,
-            MemoryStrategy,
-        ) -> Result<Vec<MemoryBehaviorFixture>>,
-        begin_request: MemoryBehaviorBeginRequest,
-    ) -> Self {
-        self.memory.behavior = Some((None, valid_fixtures, begin_request));
-        self
-    }
-
     /// Attach a snapshot-gated architecture facts hook used during production contract derivation.
     pub fn with_snapshot_architecture(mut self, hook: MemorySnapshotArchitectureFn) -> Self {
         self.memory.snapshot_architecture = Some(hook);
@@ -1181,15 +1167,29 @@ impl RouteBindings {
         self
     }
 
-    /// Attach an existing [`MemoryBehaviorRegistration`] constant (verified against `route_id`).
-    pub fn with_memory_behavior_registration(
+    /// Attach executable memory-execution conformance fixtures (auto-bound to `route_id`; `SW-7014`).
+    pub fn with_memory_execution(
         mut self,
-        behavior: MemoryBehaviorRegistration,
+        valid_fixtures: fn(
+            &LoadSpec,
+            &MemoryProviderContract,
+            MemoryStrategy,
+        ) -> Result<Vec<MemoryBehaviorFixture>>,
+        prepare_execution: MemoryBehaviorPrepareExecution,
     ) -> Self {
-        self.memory.behavior = Some((
-            Some(behavior.provider_id),
-            behavior.valid_fixtures,
-            behavior.begin_request,
+        self.memory.execution = Some((None, valid_fixtures, prepare_execution));
+        self
+    }
+
+    /// Attach an existing [`MemoryExecutionRegistration`] constant (verified against `route_id`; `SW-7014`).
+    pub fn with_memory_execution_registration(
+        mut self,
+        execution: MemoryExecutionRegistration,
+    ) -> Self {
+        self.memory.execution = Some((
+            Some(execution.provider_id),
+            execution.valid_fixtures,
+            execution.prepare_execution,
         ));
         self
     }

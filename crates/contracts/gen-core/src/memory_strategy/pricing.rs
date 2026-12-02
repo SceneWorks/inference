@@ -1,5 +1,5 @@
 //! Plan-based multi-phase / multi-stream live-set memory pricing (`MEM-3`, `§3.9`),
-//! equivalent-only admission (`MEM-4`), scope identity lifecycle verification (`MEM-5`),
+//! equivalent-only admission (`MEM-4`), phase identity lifecycle verification (`MEM-5`),
 //! and the `B4` six-buffer `low_res_start` transition workspace / real-evidence posture (`§6.12`, `E4`, `SW-6941`).
 //!
 //! Nothing here executes tensor operations or invents a model-ID capability table:
@@ -13,9 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     Error, EstimateSource, FeatureClass, MemoryBudget, MemoryDecodePolicyQuery, MemoryGeometry,
-    MemoryPhase, MemoryProviderContract, MemoryRequestScope, MemoryRunOutcome, MemoryStrategy,
-    MemoryStrategyCapability, MemoryStrategyParameters, MemoryStrategySupport, RenderPlan,
-    RenderRun, ResolvedLowResStartPlan, Result,
+    MemoryPhase, MemoryProviderContract, MemoryStrategy, MemoryStrategyCapability,
+    MemoryStrategyParameters, MemoryStrategySupport, PhaseObserver, RenderPlan, RenderRun,
+    ResolvedLowResStartPlan, Result,
 };
 
 // -------------------------------------------------------------------------------------------------
@@ -2359,12 +2359,121 @@ pub fn qualify_flux1_low_res_transition_bound(
 }
 
 // -------------------------------------------------------------------------------------------------
-// MEM-5: Scope Identity Lifecycle Trace and Multi-Phase Rung Persistence
+// MEM-5: Phase Identity Lifecycle Trace and Multi-Phase Rung Persistence
 // -------------------------------------------------------------------------------------------------
 
-/// One recorded lifecycle event on a [`MemoryRequestScope`] during a planned render (`MEM-5`).
+fn verify_low_res_lifecycle_entries(
+    phase_entries: &[(MemoryPhase, usize, usize, u32, u32)],
+    attention_configs: &[(u32, Option<(MemoryPhase, usize, MemoryGeometry)>)],
+    window_configs: &[(u32, u32, Option<(MemoryPhase, usize, MemoryGeometry)>)],
+    decode_configs: &[(u32, u32, MemoryGeometry)],
+    low_res_plan: &ResolvedLowResStartPlan,
+    expect_attention_chunk: Option<u32>,
+    expect_transformer_window: Option<(u32, u32)>,
+    expect_decode_tile: Option<(u32, u32)>,
+) -> Result<()> {
+    let expected_entries = vec![
+        (
+            MemoryPhase::Conditioning,
+            0,
+            0,
+            low_res_plan.full_width,
+            low_res_plan.full_height,
+        ),
+        (
+            MemoryPhase::Denoise,
+            0,
+            0,
+            low_res_plan.low_width,
+            low_res_plan.low_height,
+        ),
+        (
+            MemoryPhase::Denoise,
+            0,
+            1,
+            low_res_plan.full_width,
+            low_res_plan.full_height,
+        ),
+        (
+            MemoryPhase::Decode,
+            0,
+            0,
+            low_res_plan.full_width,
+            low_res_plan.full_height,
+        ),
+    ];
+    if phase_entries != expected_entries.as_slice() {
+        return Err(Error::Unsupported(format!(
+            "MEM-5 scope lifecycle mismatch: expected phase entries {expected_entries:?}, got {phase_entries:?}"
+        )));
+    }
+
+    // Verify final-phase identity is never reused for phase 0.
+    if (low_res_plan.low_width, low_res_plan.low_height)
+        == (low_res_plan.full_width, low_res_plan.full_height)
+    {
+        return Err(Error::Unsupported(
+            "MEM-5: low_res_plan must have strictly smaller phase-0 geometry than phase-1".into(),
+        ));
+    }
+
+    if let Some(expected_chunk) = expect_attention_chunk {
+        for required_phase_idx in [0usize, 1usize] {
+            let found = attention_configs.iter().any(|(chunk_size, active_phase)| {
+                *chunk_size == expected_chunk
+                    && matches!(
+                        active_phase,
+                        Some((MemoryPhase::Denoise, idx, _)) if *idx == required_phase_idx
+                    )
+            });
+            if !found {
+                return Err(Error::Unsupported(format!(
+                    "MEM-5: admitted attention chunk size {expected_chunk} was not applied in Denoise phase {required_phase_idx}"
+                )));
+            }
+        }
+    }
+
+    if let Some((expected_first, expected_count)) = expect_transformer_window {
+        for required_phase_idx in [0usize, 1usize] {
+            let found = window_configs
+                .iter()
+                .any(|(first_block, block_count, active_phase)| {
+                    *first_block == expected_first
+                        && *block_count == expected_count
+                        && matches!(
+                            active_phase,
+                            Some((MemoryPhase::Denoise, idx, _)) if *idx == required_phase_idx
+                        )
+                });
+            if !found {
+                return Err(Error::Unsupported(format!(
+                    "MEM-5: admitted transformer window ({expected_first}, {expected_count}) was not applied in Denoise phase {required_phase_idx}"
+                )));
+            }
+        }
+    }
+
+    if let Some((expected_edge, expected_overlap)) = expect_decode_tile {
+        let found = decode_configs.iter().any(|(tile_edge, overlap, geometry)| {
+            *tile_edge == expected_edge
+                && *overlap == expected_overlap
+                && geometry.width == low_res_plan.full_width
+                && geometry.height == low_res_plan.full_height
+        });
+        if !found {
+            return Err(Error::Unsupported(format!(
+                "MEM-5: admitted decode tile {expected_edge}/{expected_overlap} was not applied at full target geometry"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// One recorded lifecycle event on a [`PhaseObserver`] during a planned render (`SW-7014` / `MEM-5`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RecordedScopeLifecycleEvent {
+pub enum RecordedPhaseLifecycleEvent {
     EnterRenderPhase {
         phase: MemoryPhase,
         pass_index: usize,
@@ -2388,21 +2497,18 @@ pub enum RecordedScopeLifecycleEvent {
         overlap: u32,
         geometry: MemoryGeometry,
     },
-    Finish {
-        outcome: MemoryRunOutcome,
-    },
 }
 
-/// Recording wrapper around any [`MemoryRequestScope`] that captures the exact sequence of phase
-/// transitions, phase identities, and rung hook invocations (`MEM-5`, `E4`).
-pub struct ScopeLifecycleRecorder<'a> {
-    inner: &'a mut dyn MemoryRequestScope,
-    events: Vec<RecordedScopeLifecycleEvent>,
+/// Recording wrapper around any [`PhaseObserver`] that captures the exact sequence of phase
+/// transitions, phase identities, and rung hook invocations (`SW-7014` / `MEM-5`).
+pub struct PhaseLifecycleRecorder<'a> {
+    inner: &'a mut dyn PhaseObserver,
+    events: Vec<RecordedPhaseLifecycleEvent>,
     active_phase: Option<(MemoryPhase, usize, MemoryGeometry)>,
 }
 
-impl<'a> ScopeLifecycleRecorder<'a> {
-    pub fn new(inner: &'a mut dyn MemoryRequestScope) -> Self {
+impl<'a> PhaseLifecycleRecorder<'a> {
+    pub fn new(inner: &'a mut dyn PhaseObserver) -> Self {
         Self {
             inner,
             events: Vec::new(),
@@ -2410,22 +2516,15 @@ impl<'a> ScopeLifecycleRecorder<'a> {
         }
     }
 
-    pub fn events(&self) -> &[RecordedScopeLifecycleEvent] {
+    pub fn events(&self) -> &[RecordedPhaseLifecycleEvent] {
         &self.events
     }
 
-    pub fn into_events(self) -> Vec<RecordedScopeLifecycleEvent> {
+    pub fn into_events(self) -> Vec<RecordedPhaseLifecycleEvent> {
         self.events
     }
 
-    /// Verify the `MEM-5` two-phase `low_res_start` lifecycle invariants for a single-pass render:
-    /// 1. `Conditioning` enters and leaves at target geometry `(full_w, full_h)`.
-    /// 2. `Denoise` phase `0` enters at `(low_w, low_h)` with `(pass: 0, phase: 0)` — never reusing
-    ///    the final-phase `(full_w, full_h)` or `phase: 1` identity — and leaves cleanly before phase 1.
-    /// 3. `Denoise` phase `1` enters at `(full_w, full_h)` with `(pass: 0, phase: 1)` and leaves cleanly.
-    /// 4. `Decode` enters and leaves at `(full_w, full_h)` with `(pass: 0, phase: 0)`.
-    /// 5. If bounded attention, transformer windowing, or tiled decode were exercised, verify they
-    ///    remained active and accepted across both denoise phases and decode.
+    /// Verify the `MEM-5` two-phase `low_res_start` lifecycle invariants for a single-pass render.
     pub fn verify_low_res_start_lifecycle(
         &self,
         low_res_plan: &ResolvedLowResStartPlan,
@@ -2434,157 +2533,63 @@ impl<'a> ScopeLifecycleRecorder<'a> {
         expect_decode_tile: Option<(u32, u32)>,
     ) -> Result<()> {
         let mut phase_entries = Vec::new();
+        let mut attention_configs = Vec::new();
+        let mut window_configs = Vec::new();
+        let mut decode_configs = Vec::new();
         for event in &self.events {
-            if let RecordedScopeLifecycleEvent::EnterRenderPhase {
-                phase,
-                pass_index,
-                phase_index,
-                geometry,
-            } = event
-            {
-                phase_entries.push((
+            match event {
+                RecordedPhaseLifecycleEvent::EnterRenderPhase {
+                    phase,
+                    pass_index,
+                    phase_index,
+                    geometry,
+                } => phase_entries.push((
                     *phase,
                     *pass_index,
                     *phase_index,
                     geometry.width,
                     geometry.height,
-                ));
+                )),
+                RecordedPhaseLifecycleEvent::ConfigureAttention {
+                    chunk_size,
+                    active_phase,
+                } => attention_configs.push((*chunk_size, *active_phase)),
+                RecordedPhaseLifecycleEvent::MaterializeTransformerWindow {
+                    first_block,
+                    block_count,
+                    active_phase,
+                } => window_configs.push((*first_block, *block_count, *active_phase)),
+                RecordedPhaseLifecycleEvent::ConfigureDecode {
+                    tile_edge,
+                    overlap,
+                    geometry,
+                } => decode_configs.push((*tile_edge, *overlap, *geometry)),
+                RecordedPhaseLifecycleEvent::LeavePhase { .. } => {}
             }
         }
-        let expected_entries = vec![
-            (
-                MemoryPhase::Conditioning,
-                0,
-                0,
-                low_res_plan.full_width,
-                low_res_plan.full_height,
-            ),
-            (
-                MemoryPhase::Denoise,
-                0,
-                0,
-                low_res_plan.low_width,
-                low_res_plan.low_height,
-            ),
-            (
-                MemoryPhase::Denoise,
-                0,
-                1,
-                low_res_plan.full_width,
-                low_res_plan.full_height,
-            ),
-            (
-                MemoryPhase::Decode,
-                0,
-                0,
-                low_res_plan.full_width,
-                low_res_plan.full_height,
-            ),
-        ];
-        if phase_entries != expected_entries {
-            return Err(Error::Unsupported(format!(
-                "MEM-5 scope lifecycle mismatch: expected phase entries {expected_entries:?}, got {phase_entries:?}"
-            )));
-        }
-
-        // Verify final-phase identity is never reused for phase 0.
-        if (low_res_plan.low_width, low_res_plan.low_height)
-            == (low_res_plan.full_width, low_res_plan.full_height)
-        {
-            return Err(Error::Unsupported(
-                "MEM-5: low_res_plan must have strictly smaller phase-0 geometry than phase-1"
-                    .into(),
-            ));
-        }
-
-        if let Some(expected_chunk) = expect_attention_chunk {
-            for required_phase_idx in [0usize, 1usize] {
-                let found = self.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        RecordedScopeLifecycleEvent::ConfigureAttention {
-                            chunk_size,
-                            active_phase: Some((MemoryPhase::Denoise, idx, _)),
-                        } if *chunk_size == expected_chunk && *idx == required_phase_idx
-                    )
-                });
-                if !found {
-                    return Err(Error::Unsupported(format!(
-                        "MEM-5: admitted attention chunk size {expected_chunk} was not applied in Denoise phase {required_phase_idx}"
-                    )));
-                }
-            }
-        }
-
-        if let Some((expected_first, expected_count)) = expect_transformer_window {
-            for required_phase_idx in [0usize, 1usize] {
-                let found = self.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        RecordedScopeLifecycleEvent::MaterializeTransformerWindow {
-                            first_block,
-                            block_count,
-                            active_phase: Some((MemoryPhase::Denoise, idx, _)),
-                        } if *first_block == expected_first
-                            && *block_count == expected_count
-                            && *idx == required_phase_idx
-                    )
-                });
-                if !found {
-                    return Err(Error::Unsupported(format!(
-                        "MEM-5: admitted transformer window ({expected_first}, {expected_count}) was not applied in Denoise phase {required_phase_idx}"
-                    )));
-                }
-            }
-        }
-
-        if let Some((expected_edge, expected_overlap)) = expect_decode_tile {
-            let found = self.events.iter().any(|e| {
-                matches!(
-                    e,
-                    RecordedScopeLifecycleEvent::ConfigureDecode {
-                        tile_edge,
-                        overlap,
-                        geometry,
-                    } if *tile_edge == expected_edge
-                        && *overlap == expected_overlap
-                        && geometry.width == low_res_plan.full_width
-                        && geometry.height == low_res_plan.full_height
-                )
-            });
-            if !found {
-                return Err(Error::Unsupported(format!(
-                    "MEM-5: admitted decode tile {expected_edge}/{expected_overlap} was not applied at full target geometry"
-                )));
-            }
-        }
-
-        Ok(())
+        verify_low_res_lifecycle_entries(
+            &phase_entries,
+            &attention_configs,
+            &window_configs,
+            &decode_configs,
+            low_res_plan,
+            expect_attention_chunk,
+            expect_transformer_window,
+            expect_decode_tile,
+        )
     }
 }
 
-impl MemoryRequestScope for ScopeLifecycleRecorder<'_> {
-    fn configure_request(&mut self, request: &mut crate::GenerationRequest) -> Result<()> {
-        self.inner.configure_request(request)
-    }
-
-    fn configure_admitted_request(&mut self, request: &crate::GenerationRequest) -> Result<()> {
-        self.inner.configure_admitted_request(request)
-    }
-
-    fn enter_phase(&mut self, phase: MemoryPhase) -> Result<()> {
-        self.inner.enter_phase(phase)
-    }
-
-    fn enter_render_phase(
+impl PhaseObserver for PhaseLifecycleRecorder<'_> {
+    fn on_enter_phase(
         &mut self,
         phase: MemoryPhase,
         identity: &crate::render::RenderPhaseIdentity,
     ) -> Result<()> {
-        self.inner.enter_render_phase(phase, identity)?;
+        self.inner.on_enter_phase(phase, identity)?;
         self.active_phase = Some((phase, identity.phase, identity.geometry));
         self.events
-            .push(RecordedScopeLifecycleEvent::EnterRenderPhase {
+            .push(RecordedPhaseLifecycleEvent::EnterRenderPhase {
                 phase,
                 pass_index: identity.pass,
                 phase_index: identity.phase,
@@ -2593,15 +2598,32 @@ impl MemoryRequestScope for ScopeLifecycleRecorder<'_> {
         Ok(())
     }
 
-    fn leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
-        self.inner.leave_phase(phase)?;
-        self.active_phase = None;
+    fn on_enter_video_phase(
+        &mut self,
+        identity: &crate::render::RenderPhaseIdentity,
+        latent_frames: u32,
+    ) -> Result<()> {
+        self.inner.on_enter_video_phase(identity, latent_frames)?;
+        self.active_phase = Some((MemoryPhase::Denoise, identity.phase, identity.geometry));
         self.events
-            .push(RecordedScopeLifecycleEvent::LeavePhase { phase });
+            .push(RecordedPhaseLifecycleEvent::EnterRenderPhase {
+                phase: MemoryPhase::Denoise,
+                pass_index: identity.pass,
+                phase_index: identity.phase,
+                geometry: identity.geometry,
+            });
         Ok(())
     }
 
-    fn configure_decode(
+    fn on_leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
+        self.inner.on_leave_phase(phase)?;
+        self.active_phase = None;
+        self.events
+            .push(RecordedPhaseLifecycleEvent::LeavePhase { phase });
+        Ok(())
+    }
+
+    fn on_configure_decode(
         &mut self,
         tile_edge: u32,
         overlap: u32,
@@ -2612,9 +2634,10 @@ impl MemoryRequestScope for ScopeLifecycleRecorder<'_> {
                 geometry.reference_count = active_geom.reference_count;
             }
         }
-        self.inner.configure_decode(tile_edge, overlap, geometry)?;
+        self.inner
+            .on_configure_decode(tile_edge, overlap, geometry)?;
         self.events
-            .push(RecordedScopeLifecycleEvent::ConfigureDecode {
+            .push(RecordedPhaseLifecycleEvent::ConfigureDecode {
                 tile_edge,
                 overlap,
                 geometry,
@@ -2622,95 +2645,53 @@ impl MemoryRequestScope for ScopeLifecycleRecorder<'_> {
         Ok(())
     }
 
-    fn configure_attention(&mut self, chunk_size: u32) -> Result<()> {
-        self.inner.configure_attention(chunk_size)?;
+    fn on_configure_attention(&mut self, chunk_size: u32) -> Result<()> {
+        self.inner.on_configure_attention(chunk_size)?;
         self.events
-            .push(RecordedScopeLifecycleEvent::ConfigureAttention {
+            .push(RecordedPhaseLifecycleEvent::ConfigureAttention {
                 chunk_size,
                 active_phase: self.active_phase,
             });
         Ok(())
     }
 
-    fn materialize_transformer_window(&mut self, first_block: u32, block_count: u32) -> Result<()> {
+    fn on_materialize_transformer_window(
+        &mut self,
+        first_block: u32,
+        block_count: u32,
+    ) -> Result<()> {
         self.inner
-            .materialize_transformer_window(first_block, block_count)?;
+            .on_materialize_transformer_window(first_block, block_count)?;
         self.events
-            .push(RecordedScopeLifecycleEvent::MaterializeTransformerWindow {
+            .push(RecordedPhaseLifecycleEvent::MaterializeTransformerWindow {
                 first_block,
                 block_count,
                 active_phase: self.active_phase,
             });
         Ok(())
     }
-
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> Result<()> {
-        self.inner.finish(outcome.clone())?;
-        self.active_phase = None;
-        self.events
-            .push(RecordedScopeLifecycleEvent::Finish { outcome });
-        Ok(())
-    }
 }
 
-/// Drive a two-phase `RenderPlan` through a [`MemoryRequestScope`] and return the recorded
-/// [`RecordedScopeLifecycleEvent`] trace (`MEM-5`, `E4`).
-pub fn trace_planned_low_res_scope_lifecycle(
+/// Drive a two-phase `RenderPlan` through a [`PhaseObserver`] and return the recorded
+/// [`RecordedPhaseLifecycleEvent`] trace (`SW-7014` / `MEM-5`).
+pub fn trace_planned_low_res_phase_lifecycle(
     plan: &RenderPlan,
     cancel: &crate::CancelFlag,
-    scope: &mut dyn MemoryRequestScope,
+    observer: &mut dyn PhaseObserver,
     attention_chunk_size: Option<u32>,
     transformer_window: Option<(u32, u32)>,
     decode_tile: Option<(u32, u32)>,
-) -> Result<Vec<RecordedScopeLifecycleEvent>> {
-    let low_res = plan.low_res_start().copied().ok_or_else(|| {
-        Error::Unsupported(
-            "trace_planned_low_res_scope_lifecycle requires a RenderPlan with low_res_start".into(),
-        )
-    })?;
-    let mut recorder = ScopeLifecycleRecorder::new(scope);
+) -> Result<Vec<RecordedPhaseLifecycleEvent>> {
+    let low_res = require_low_res_plan(plan)?;
+    let mut recorder = PhaseLifecycleRecorder::new(observer);
     {
-        let run = RenderRun::new(plan, cancel, Some(&mut recorder));
-        run.encode(|| Ok::<_, Error>(()))?;
-        run.images_with_denoise_phases(
-            &mut |_| {},
-            |_| Ok::<_, Error>(()),
-            |_, (), _| {
-                for phase_idx in 0..plan.denoise_spans().len() {
-                    run.begin_denoise_phase(phase_idx)?;
-                    run.with_active_scope(|active_scope| {
-                        if let Some(chunk) = attention_chunk_size {
-                            active_scope.configure_attention(chunk)?;
-                        }
-                        if let Some((first_block, block_count)) = transformer_window {
-                            active_scope
-                                .materialize_transformer_window(first_block, block_count)?;
-                        }
-                        Ok(())
-                    })?;
-                    run.end_denoise_phase(phase_idx)?;
-                }
-                Ok::<_, Error>(())
-            },
-            |_, (), _| {
-                if let Some((edge, overlap)) = decode_tile {
-                    let (w, h) = plan.output_size();
-                    run.with_active_scope(|active_scope| {
-                        active_scope.configure_decode(
-                            edge,
-                            overlap,
-                            MemoryGeometry {
-                                width: w,
-                                height: h,
-                                batch: 1,
-                                frames: 1,
-                                reference_count: 0,
-                            },
-                        )
-                    })?;
-                }
-                Ok::<_, Error>(())
-            },
+        let run = RenderRun::with_phase_observer(plan, cancel, Some(&mut recorder));
+        drive_planned_low_res_run(
+            plan,
+            &run,
+            attention_chunk_size,
+            transformer_window,
+            decode_tile,
         )?;
     }
     recorder.verify_low_res_start_lifecycle(
@@ -2719,8 +2700,66 @@ pub fn trace_planned_low_res_scope_lifecycle(
         transformer_window,
         decode_tile,
     )?;
-    recorder.finish(MemoryRunOutcome::Complete)?;
     Ok(recorder.into_events())
+}
+
+fn require_low_res_plan(plan: &RenderPlan) -> Result<ResolvedLowResStartPlan> {
+    plan.low_res_start().copied().ok_or_else(|| {
+        Error::Unsupported(
+            "trace_planned_low_res_* requires a RenderPlan with low_res_start".into(),
+        )
+    })
+}
+
+fn drive_planned_low_res_run(
+    plan: &RenderPlan,
+    run: &RenderRun<'_, '_>,
+    attention_chunk_size: Option<u32>,
+    transformer_window: Option<(u32, u32)>,
+    decode_tile: Option<(u32, u32)>,
+) -> Result<()> {
+    run.encode(|| Ok::<_, Error>(()))?;
+    run.images_with_denoise_phases(
+        &mut |_| {},
+        |_| Ok::<_, Error>(()),
+        |_, (), _| {
+            for phase_idx in 0..plan.denoise_spans().len() {
+                run.begin_denoise_phase(phase_idx)?;
+                run.with_active_observer(|active_observer| {
+                    if let Some(chunk) = attention_chunk_size {
+                        active_observer.on_configure_attention(chunk)?;
+                    }
+                    if let Some((first_block, block_count)) = transformer_window {
+                        active_observer
+                            .on_materialize_transformer_window(first_block, block_count)?;
+                    }
+                    Ok(())
+                })?;
+                run.end_denoise_phase(phase_idx)?;
+            }
+            Ok::<_, Error>(())
+        },
+        |_, (), _| {
+            if let Some((edge, overlap)) = decode_tile {
+                let (w, h) = plan.output_size();
+                run.with_active_observer(|active_observer| {
+                    active_observer.on_configure_decode(
+                        edge,
+                        overlap,
+                        MemoryGeometry {
+                            width: w,
+                            height: h,
+                            batch: 1,
+                            frames: 1,
+                            reference_count: 0,
+                        },
+                    )
+                })?;
+            }
+            Ok::<_, Error>(())
+        },
+    )?;
+    Ok(())
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -3440,5 +3479,275 @@ mod r2_admission_tests {
             qualify_r2_tile_candidate(law, Some(&valid), None, &out_of_domain),
             Err(R2AdmissionRefusal::TilingLawViolation { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod sw_7014_tests {
+    use super::*;
+    use crate::{
+        CancelFlag, CfgBatching, EstimateSource, FfnChunk, FnExecutionGuard, GenerationMemory,
+        GenerationRequest, GraphEvalCadence, LoadSpec, MemoryBackendRealization, MemoryBudget,
+        MemoryCalibrationIdentity, MemoryGeometry, MemoryMode, MemoryNumericTier,
+        MemoryOptimizationAuthority, MemoryParameterRanges, MemoryPhase, MemoryPhaseFacts,
+        MemoryProviderContract, MemoryRunContext, MemoryRunHandle, MemoryRunOutcome,
+        MemorySelection, MemoryStrategy, MemoryStrategyParameters, MemoryStrategySupport,
+        Precision, PrefixKvCacheMode, PreparedMemoryExecution, Quant, RenderPlan,
+        ResolvedLowResStartPlan, StagedWeightSchedule, WeightsSource,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn sw_7014_prepared_execution_preserves_domains_retries_cleanup_and_traces_low_res_identities()
+    {
+        let mut contract = MemoryProviderContract::compatibility_default(
+            "sw-7014-test",
+            MemoryBackendRealization::MlxMetal {
+                bounded_wired_residency: true,
+                lazy_or_mmap_materialization: true,
+                explicit_evaluation_and_synchronization: true,
+                cache_eviction: true,
+            },
+        );
+        for strategy in [
+            MemoryStrategy::StagedResidency,
+            MemoryStrategy::BoundedDecode,
+            MemoryStrategy::BoundedAttention,
+            MemoryStrategy::BoundedTransformerResidency,
+        ] {
+            let cap = contract
+                .strategies
+                .iter_mut()
+                .find(|c| c.strategy == strategy)
+                .unwrap();
+            cap.support = MemoryStrategySupport::Implemented;
+        }
+        contract
+            .strategies
+            .iter_mut()
+            .find(|c| c.strategy == MemoryStrategy::BoundedDecode)
+            .unwrap()
+            .parameters = MemoryParameterRanges {
+            decode_tile_edges: vec![512],
+            decode_overlaps: vec![64],
+            ..Default::default()
+        };
+        contract
+            .strategies
+            .iter_mut()
+            .find(|c| c.strategy == MemoryStrategy::BoundedAttention)
+            .unwrap()
+            .parameters = MemoryParameterRanges {
+            attention_chunk_sizes: vec![2048],
+            ..Default::default()
+        };
+        contract
+            .strategies
+            .iter_mut()
+            .find(|c| c.strategy == MemoryStrategy::BoundedTransformerResidency)
+            .unwrap()
+            .parameters = MemoryParameterRanges {
+            transformer_window_sizes: vec![4],
+            transformer_window_components: vec![crate::TransformerComponent::Both],
+            ..Default::default()
+        };
+        contract.architecture_facts.transformer_blocks = Some(8);
+        contract.phase_facts = Some(MemoryPhaseFacts::staged(StagedWeightSchedule::ThreeStage));
+        contract.load_shape = crate::LoadShape::DeferredMaterialization;
+
+        let tier = MemoryNumericTier {
+            precision: Precision::Bf16,
+            quant: Some(Quant::Q4),
+            component_precision_floors: &[],
+        };
+        contract.calibration = Some(MemoryCalibrationIdentity {
+            abi: crate::MEMORY_CALIBRATION_ABI,
+            fingerprint: "sw-7014-test".to_owned(),
+            load_shape: contract.load_shape,
+        });
+
+        let low_res = ResolvedLowResStartPlan {
+            version: 1,
+            k: 2,
+            scale: 0.5,
+            executed_steps: 4,
+            low_width: 512,
+            low_height: 512,
+            full_width: 1024,
+            full_height: 1024,
+            legal_quantum: 16,
+            min_dim: 256,
+            estimate_source: EstimateSource::EndpointEvaluation,
+        };
+        let context = MemoryRunContext {
+            selection: MemorySelection {
+                strategy: MemoryStrategy::BoundedTransformerResidency,
+                tier,
+                parameters: MemoryStrategyParameters {
+                    stage_residency: Some(true),
+                    decode_tile_edge: Some(512),
+                    decode_overlap: Some(64),
+                    attention_chunk_size: Some(2048),
+                    transformer_window_size: Some(4),
+                    transformer_window_component: Some(crate::TransformerComponent::Both),
+                },
+            },
+            optimization_authority: MemoryOptimizationAuthority::Calibrated,
+            calibration_abi: crate::MEMORY_CALIBRATION_ABI,
+            calibration_fingerprint: "sw-7014-test".to_owned(),
+            load_shape: contract.load_shape,
+            mode: MemoryMode::TextToImage,
+            has_reference: false,
+            use_pid: false,
+            has_phases: true,
+            geometry: MemoryGeometry {
+                width: 1024,
+                height: 1024,
+                batch: 1,
+                frames: 1,
+                reference_count: 0,
+            },
+            reference_resources: None,
+            overlay: None,
+            budget: MemoryBudget {
+                total_bytes: 16 * 1024 * 1024 * 1024,
+                committed_bytes: 0,
+                reclaimable_bytes: 0,
+                reserved_headroom_bytes: 0,
+            },
+            predicted_peak_bytes: 8 * 1024 * 1024 * 1024,
+            cache_state: crate::MemoryCacheState::Cold,
+            evidence_revision: "rev-1".to_owned(),
+            low_res_start: None,
+        }
+        .with_low_res_start_plan(low_res);
+
+        let execution = PreparedMemoryExecution::from_contract(&contract, &context).unwrap();
+        let finish_outcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let finish_outcomes_hook = Arc::clone(&finish_outcomes);
+        let finish_calls = Arc::new(AtomicUsize::new(0));
+        let finish_calls_hook = Arc::clone(&finish_calls);
+        let guard = FnExecutionGuard::new("sw-7014-test", move |outcome| {
+            finish_outcomes_hook.lock().unwrap().push(outcome);
+            let call = finish_calls_hook.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                Err(Error::Msg("transient finish fault".into()))
+            } else {
+                Ok(())
+            }
+        });
+        let mut handle = MemoryRunHandle::new(execution.clone(), guard);
+
+        let mut req = GenerationRequest {
+            width: 1024,
+            height: 1024,
+            steps: Some(4),
+            memory: Some(GenerationMemory {
+                graph_eval_cadence: Some(GraphEvalCadence::new(2).unwrap()),
+                ffn_chunk: Some(FfnChunk::new(4).unwrap()),
+                cfg_batching: Some(CfgBatching::Sequential),
+                prefix_kv_cache: Some(PrefixKvCacheMode::Cached),
+                calibration_error_phase: Some(MemoryPhase::Denoise),
+                calibration_fault_harness_authorized: true,
+                ..Default::default()
+            }),
+            features: crate::FeatureParams {
+                low_res_start: Some(crate::LowResStartSpec {
+                    version: 1,
+                    k: 2,
+                    scale: Some(0.5),
+                    estimate_source: EstimateSource::EndpointEvaluation,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        handle.apply_to_request(&mut req).unwrap();
+        handle.validate_admitted_request(&req).unwrap();
+
+        let descriptor = crate::ModelDescriptor {
+            encoder_contract: None,
+            denoiser_output_latent_space: Some(&crate::FLUX1_LATENT_SPACE),
+            id: "sw-7014-test",
+            family: "flux",
+            backend: "mlx",
+            modality: crate::Modality::Image,
+            capabilities: crate::Capabilities {
+                samplers: vec!["euler"],
+                schedulers: vec!["linear"],
+                max_count: 1,
+                min_size: 256,
+                max_size: 2048,
+                ..Default::default()
+            },
+            required_components: &[],
+            control_kinds: None,
+        };
+        let plan = RenderPlan::base_image(
+            &descriptor,
+            &req,
+            crate::render::PackedImagePass {
+                pixel_stride: 16,
+                token_width: 64,
+                sampler: "euler",
+                guidance: 0.0,
+                sigmas: vec![1.0, 0.75, 0.5, 0.25, 0.0],
+                executed_steps: 4,
+                capture_sigma: 0.0,
+            },
+        )
+        .unwrap()
+        .bind_load(&LoadSpec::new(WeightsSource::Dir(
+            std::path::PathBuf::from("unused"),
+        )));
+
+        let mut observer = execution.observer();
+        let events = trace_planned_low_res_phase_lifecycle(
+            &plan,
+            &CancelFlag::new(),
+            &mut observer,
+            Some(2048),
+            Some((0, 4)),
+            Some((512, 64)),
+        )
+        .unwrap();
+        assert_eq!(
+            observer
+                .recorded_render_phases()
+                .iter()
+                .map(|(phase, id)| (*phase, id.phase, id.geometry.width, id.geometry.height))
+                .collect::<Vec<_>>(),
+            vec![
+                (MemoryPhase::Conditioning, 0, 1024, 1024),
+                (MemoryPhase::Denoise, 0, 512, 512),
+                (MemoryPhase::Denoise, 1, 1024, 1024),
+                (MemoryPhase::Decode, 0, 1024, 1024),
+            ]
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RecordedPhaseLifecycleEvent::ConfigureAttention {
+                chunk_size: 2048,
+                active_phase: Some((MemoryPhase::Denoise, 0, g))
+            } if g.width == 512 && g.height == 512
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RecordedPhaseLifecycleEvent::ConfigureAttention {
+                chunk_size: 2048,
+                active_phase: Some((MemoryPhase::Denoise, 1, g))
+            } if g.width == 1024 && g.height == 1024
+        )));
+
+        // First finish errors, drop retries once, and post-finish apply fails closed.
+        assert!(handle.finish(MemoryRunOutcome::Complete).is_err());
+        assert!(handle.apply_to_request(&mut req).is_err());
+        drop(handle);
+        assert_eq!(finish_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *finish_outcomes.lock().unwrap(),
+            vec![MemoryRunOutcome::Complete, MemoryRunOutcome::Complete]
+        );
     }
 }

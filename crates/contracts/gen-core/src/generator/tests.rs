@@ -139,7 +139,7 @@ fn staged_residency_availability_preserves_the_two_independent_capabilities() {
 }
 
 #[test]
-fn default_scope_is_allowed_only_for_resident_only_contracts() {
+fn default_execution_is_allowed_only_for_resident_only_contracts() {
     let mut contract = MemoryProviderContract::compatibility_default(
         "fixture",
         crate::MemoryBackendRealization::MlxMetal {
@@ -149,14 +149,14 @@ fn default_scope_is_allowed_only_for_resident_only_contracts() {
             cache_eviction: true,
         },
     );
-    assert!(!requires_memory_request_scope(&contract));
+    assert!(!requires_memory_execution(&contract));
     contract
         .strategies
         .iter_mut()
         .find(|capability| capability.strategy == MemoryStrategy::StagedResidency)
         .unwrap()
         .support = crate::MemoryStrategySupport::Implemented;
-    assert!(requires_memory_request_scope(&contract));
+    assert!(requires_memory_execution(&contract));
 }
 
 #[test]
@@ -735,6 +735,53 @@ fn calibration_fault_injection_requires_a_complete_harness_authorization_pair() 
     capabilities
         .validate_request("m", &authorized)
         .expect("an explicitly authorized calibration harness request reaches the provider");
+}
+
+#[test]
+fn generation_memory_ladder_eq_ignores_domains_and_calibration_and_tracks_all_ladder_fields() {
+    let mut a = GenerationMemory {
+        stage_residency: true,
+        stream_transformer_blocks: true,
+        transformer_window_size: Some(4),
+        transformer_window_component: Some(crate::TransformerComponent::TextEncoder),
+        graph_eval_cadence: Some(GraphEvalCadence::new(2).unwrap()),
+        ffn_chunk: Some(FfnChunk::new(8).unwrap()),
+        cfg_batching: Some(CfgBatching::Sequential),
+        prefix_kv_cache: Some(PrefixKvCacheMode::Cached),
+        ..Default::default()
+    };
+    a.authorize_calibration_fault(MemoryPhase::Denoise);
+
+    let b = GenerationMemory {
+        stage_residency: true,
+        stream_transformer_blocks: true,
+        transformer_window_size: Some(4),
+        transformer_window_component: Some(crate::TransformerComponent::TextEncoder),
+        ..Default::default()
+    };
+    assert!(GenerationMemory::ladder_eq(Some(&a), Some(&b)));
+
+    let mut diff_component = b;
+    diff_component.transformer_window_component = Some(crate::TransformerComponent::Dit);
+    assert!(!GenerationMemory::ladder_eq(
+        Some(&a),
+        Some(&diff_component)
+    ));
+
+    let mut domains_and_fault_only = GenerationMemory {
+        graph_eval_cadence: Some(GraphEvalCadence::new(2).unwrap()),
+        prefix_kv_cache: Some(PrefixKvCacheMode::Cached),
+        ..Default::default()
+    };
+    domains_and_fault_only.authorize_calibration_fault(MemoryPhase::Conditioning);
+    assert!(GenerationMemory::ladder_eq(
+        Some(&domains_and_fault_only),
+        None
+    ));
+    assert_eq!(
+        domains_and_fault_only.ladder_only(),
+        GenerationMemory::default()
+    );
 }
 
 /// `ResolvedDownstream` exempts **the sentinel**, not every size.
