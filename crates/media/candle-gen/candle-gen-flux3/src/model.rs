@@ -168,7 +168,7 @@ pub(crate) fn route_distilled_for_target(cuda_target: bool) -> gen_core::RouteRe
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::Denoise,
                         ["flux3_dit"],
-                        false,
+                        true,
                     ),
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::Decode,

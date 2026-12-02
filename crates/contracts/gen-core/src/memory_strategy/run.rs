@@ -725,6 +725,17 @@ impl PreparedMemoryExecution {
 /// RAII request-execution lifecycle guard managing cleanup, TLS authorization guards, and
 /// `AdmissionRegistry` lease release (`SW-7014`).
 pub trait RequestExecutionGuard {
+    /// Normalize provider-specific request fields (such as reference-resolved canvas dimensions)
+    /// right before generic [`PreparedMemoryExecution::validate_request`] checks geometry inside
+    /// [`MemoryRunHandle::apply_to_request`].
+    fn on_prepare_request(
+        &mut self,
+        _execution: &PreparedMemoryExecution,
+        _request: &mut GenerationRequest,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Validate provider-specific request invariants and arm request-scoped TLS / lease state
     /// right before applying ladder controls to `request`.
     fn on_apply(
@@ -927,9 +938,10 @@ impl<'a> MemoryRunHandle<'a> {
         &self.execution
     }
 
-    /// Validate `request`, invoke guard-level TLS/lease arming hooks, and non-destructively merge
-    /// ladder settings onto `request.memory`.
+    /// Normalize provider-specific request fields, validate `request`, invoke guard-level
+    /// TLS/lease arming hooks, and non-destructively merge ladder settings onto `request.memory`.
     pub fn apply_to_request(&mut self, request: &mut GenerationRequest) -> Result<()> {
+        self.guard.on_prepare_request(&self.execution, request)?;
         self.execution.validate_request(request)?;
         self.guard.on_apply(&self.execution, request)?;
         self.execution.apply_to_request(request);

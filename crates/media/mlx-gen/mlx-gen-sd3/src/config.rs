@@ -278,7 +278,7 @@ impl Sd3Variant {
                         mlx_gen::gen_core::ResidencyPhaseNode::new(
                             mlx_gen::gen_core::ResidencyPhaseKind::Denoise,
                             [model_id],
-                            false,
+                            true,
                         ),
                         mlx_gen::gen_core::ResidencyPhaseNode::new(
                             mlx_gen::gen_core::ResidencyPhaseKind::Decode,

@@ -138,7 +138,7 @@ pub fn route() -> RouteRecord {
                         ["qwen3_vl_4b"],
                         true,
                     ),
-                    ResidencyPhaseNode::new(ResidencyPhaseKind::Denoise, ["flux3_dit"], false),
+                    ResidencyPhaseNode::new(ResidencyPhaseKind::Denoise, ["flux3_dit"], true),
                     ResidencyPhaseNode::new(ResidencyPhaseKind::Decode, ["flux3_ae"], false),
                 ],
                 supports_sequential_offload: true,

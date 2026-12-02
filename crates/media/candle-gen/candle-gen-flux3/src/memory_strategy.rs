@@ -970,6 +970,7 @@ pub(crate) fn prepare_execution_with_device(
         context.geometry,
         context.reference_resources.clone(),
     );
+    let reference_plan_norm = reference_plan.clone();
     let transformer_blocks = contract
         .architecture_facts
         .transformer_blocks
@@ -984,6 +985,10 @@ pub(crate) fn prepare_execution_with_device(
             Ok(plan
                 .with_component_lifetimes(Some(three_stage_component_lifetimes()))
                 .with_transformer_blocks(transformer_blocks)?
+                .with_request_normalizer(move |req| {
+                    let _ = reference_plan_norm.validate_request_and_normalize(req)?;
+                    Ok(())
+                })
                 .with_request_validator(move |req| {
                     let _ = reference_plan.validate_admitted_request(req)?;
                     Ok(())
@@ -1695,5 +1700,103 @@ mod tests {
             &mut errors,
         );
         assert!(errors.is_empty(), "flux3 base execution errors: {errors:?}");
+    }
+
+    #[test]
+    fn apply_to_request_normalizes_unnormalized_reference_canvas_and_route_sheds_dit() {
+        let spec = sentinel().with_offload_policy(gen_core::OffloadPolicy::Sequential);
+        let contract = weights_free_contract(&spec).unwrap();
+        let ref_img = gen_core::Image {
+            width: 128,
+            height: 64,
+            pixels: vec![1; 128 * 64 * 3],
+        };
+        let mut req = gen_core::GenerationRequest {
+            width: 1024,
+            height: 1024,
+            conditioning: vec![gen_core::Conditioning::Reference {
+                image: ref_img.clone(),
+                strength: None,
+            }],
+            extensions: gen_core::FamilyExtensions {
+                flux3: Some(gen_core::Flux3Extension {
+                    reference_output: Some(gen_core::flux3::references::ReferenceOutputSize {
+                        width: Some(128),
+                        height: Some(64),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ref_plan = gen_core_flux3::references::request_plan(&req)
+            .unwrap()
+            .expect("reference plan");
+        let facts = ref_plan.memory_resources().unwrap();
+        let mut ctx = gen_core::standard_memory_behavior_context(
+            &contract,
+            MemoryStrategy::StagedResidency,
+            loaded_tier(&spec),
+            MemoryBehaviorRoute {
+                mode: MemoryMode::ImageToImage,
+                reference_count: 1,
+                use_pid: false,
+                has_phases: true,
+                overlay: None,
+            },
+        )
+        .unwrap();
+        ctx.geometry.width = 128;
+        ctx.geometry.height = 64;
+        ctx.reference_resources = Some(facts);
+
+        // Unnormalized request (1024x1024 raw, 128x64 resolved reference_output) must normalize
+        // BEFORE generic geometry validation inside `MemoryRunHandle::apply_to_request`.
+        let mut handle = registered_prepare_execution(&spec, &contract, &ctx)
+            .unwrap()
+            .expect("flux3 candle execution handle");
+        handle.apply_to_request(&mut req).unwrap();
+        assert_eq!((req.width, req.height), (128, 64));
+        assert!(req.memory.unwrap().stage_residency);
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+
+        // Mismatched reference_output canvas must still fail closed.
+        let mut mismatched = gen_core::GenerationRequest {
+            width: 128,
+            height: 64,
+            conditioning: vec![gen_core::Conditioning::Reference {
+                image: ref_img,
+                strength: None,
+            }],
+            extensions: gen_core::FamilyExtensions {
+                flux3: Some(gen_core::Flux3Extension {
+                    reference_output: Some(gen_core::flux3::references::ReferenceOutputSize {
+                        width: Some(256),
+                        height: Some(64),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bad_handle = registered_prepare_execution(&spec, &contract, &ctx)
+            .unwrap()
+            .expect("flux3 candle execution handle");
+        assert!(bad_handle.apply_to_request(&mut mismatched).is_err());
+        bad_handle
+            .finish(gen_core::MemoryRunOutcome::Canceled)
+            .unwrap();
+
+        // Route-derived lifetimes must also agree on three-stage denoiser shedding.
+        assert!(gen_core::ComponentLifetimes::from_residency_surface(
+            &crate::model::route_distilled().structure.residency
+        )
+        .shed_dit_before_decode());
+        assert!(gen_core::ComponentLifetimes::from_residency_surface(
+            &crate::model::route_base().structure.residency
+        )
+        .shed_dit_before_decode());
     }
 }

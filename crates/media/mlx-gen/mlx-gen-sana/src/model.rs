@@ -143,7 +143,7 @@ pub(crate) fn route_base() -> mlx_gen::gen_core::RouteRecord {
                     mlx_gen::gen_core::ResidencyPhaseNode::new(
                         mlx_gen::gen_core::ResidencyPhaseKind::Denoise,
                         ["sana_linear_dit"],
-                        false,
+                        true,
                     ),
                     mlx_gen::gen_core::ResidencyPhaseNode::new(
                         mlx_gen::gen_core::ResidencyPhaseKind::Decode,

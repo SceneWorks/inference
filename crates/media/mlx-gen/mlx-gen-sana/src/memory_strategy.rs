@@ -2015,4 +2015,93 @@ mod fingerprint_pin_tests {
             .with_load_shape(LoadShape::DeferredMaterialization);
         gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
+
+    #[test]
+    fn route_lifetimes_shed_denoiser_before_decode() {
+        use std::sync::{Arc, Mutex};
+        let lifetimes = component_lifetimes(crate::model::SANA_1600M_ID).unwrap();
+        assert!(lifetimes.shed_dit_before_decode());
+        assert_eq!(
+            lifetimes.staged_schedule(),
+            Some(mlx_gen::gen_core::StagedWeightSchedule::ThreeStage)
+        );
+        let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        struct TextGuard(Arc<Mutex<Vec<&'static str>>>);
+        impl Drop for TextGuard {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().push("drop_text");
+            }
+        }
+        struct LightGuard(Arc<Mutex<Vec<&'static str>>>);
+        impl Drop for LightGuard {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().push("drop_light");
+            }
+        }
+        struct HeavyGuard(Arc<Mutex<Vec<&'static str>>>);
+        impl mlx_gen::gen_core::StagedHeavy for HeavyGuard {
+            type Light = LightGuard;
+            type DecodeView<'a> = &'a str;
+            fn shed_dit(self) -> LightGuard {
+                self.0.lock().unwrap().push("shed_dit");
+                LightGuard(self.0)
+            }
+            fn decode_view(&self) -> Self::DecodeView<'_> {
+                "heavy"
+            }
+            fn light_view(light: &LightGuard) -> Self::DecodeView<'_> {
+                let _ = light;
+                "light"
+            }
+        }
+        let e1 = Arc::clone(&events);
+        let e2 = Arc::clone(&events);
+        let residency = mlx_gen::gen_core::Residency::<
+            TextGuard,
+            HeavyGuard,
+            mlx_gen::gen_core::NoopResidencyRuntime,
+        >::new(
+            None,
+            move || Ok(TextGuard(Arc::clone(&e1))),
+            move |_, _, _| Ok(HeavyGuard(Arc::clone(&e2))),
+        );
+        let cancel = mlx_gen::gen_core::CancelFlag::default();
+        let driver = mlx_gen::gen_core::ResidencyStageDriver::new(&residency, lifetimes);
+        let mut progress = |_: mlx_gen::gen_core::Progress| {};
+        let view = driver
+            .run_three_phase_with_prepare(
+                false,
+                &cancel,
+                &mut progress,
+                |_, _| Ok(()),
+                |_, (), _| {
+                    events.lock().unwrap().push("encode");
+                    Ok(())
+                },
+                |_| Ok(()),
+                |_, (), _| {
+                    events.lock().unwrap().push("denoise");
+                    Ok(())
+                },
+                |_| Ok(()),
+                |view, (), _| {
+                    events.lock().unwrap().push("decode");
+                    Ok(view.to_owned())
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(view, "light");
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "encode",
+                "drop_text",
+                "denoise",
+                "shed_dit",
+                "decode",
+                "drop_light"
+            ]
+        );
+    }
 }

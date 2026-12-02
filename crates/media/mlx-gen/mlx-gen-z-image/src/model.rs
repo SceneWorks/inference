@@ -144,7 +144,7 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::Denoise,
                         ["z_image_dit"],
-                        false,
+                        true,
                     ),
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::Decode,

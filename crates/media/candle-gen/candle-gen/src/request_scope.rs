@@ -158,6 +158,7 @@ pub fn requested_optional_decode_tiling_with_law(
     })
 }
 
+type RequestNormalizer = Box<dyn Fn(&mut GenerationRequest) -> Result<()> + 'static>;
 type RequestValidator = Box<dyn Fn(&GenerationRequest) -> Result<()> + 'static>;
 type ExecutionApplyHook =
     Box<dyn FnMut(&PreparedMemoryExecution, &GenerationRequest) -> Result<()> + 'static>;
@@ -174,6 +175,7 @@ pub struct CandleExecutionPlan {
     provider_id: &'static str,
     pub execution: PreparedMemoryExecution,
     device: Device,
+    request_normalizer: Option<RequestNormalizer>,
     request_validator: Option<RequestValidator>,
     on_apply_hook: Option<ExecutionApplyHook>,
 }
@@ -193,6 +195,7 @@ impl CandleExecutionPlan {
             provider_id,
             execution,
             device,
+            request_normalizer: None,
             request_validator: None,
             on_apply_hook: None,
         })
@@ -227,6 +230,14 @@ impl CandleExecutionPlan {
         })?;
         self.execution.transformer_blocks = blocks;
         Ok(self)
+    }
+
+    pub fn with_request_normalizer(
+        mut self,
+        normalizer: impl Fn(&mut GenerationRequest) -> Result<()> + 'static,
+    ) -> Self {
+        self.request_normalizer = Some(Box::new(normalizer));
+        self
     }
 
     pub fn with_request_validator(
@@ -269,6 +280,7 @@ impl CandleExecutionPlan {
     ) -> MemoryRunHandle<'static> {
         let guard = CandleExecutionGuard {
             provider_id: self.provider_id,
+            request_normalizer: self.request_normalizer,
             request_validator: self.request_validator,
             on_apply_hook: self.on_apply_hook,
             cleanup: Box::new(cleanup),
@@ -283,6 +295,7 @@ impl CandleExecutionPlan {
 /// (`SW-7014`).
 pub struct CandleExecutionGuard {
     provider_id: &'static str,
+    request_normalizer: Option<RequestNormalizer>,
     request_validator: Option<RequestValidator>,
     on_apply_hook: Option<ExecutionApplyHook>,
     cleanup: Box<dyn FnMut(MemoryRunOutcome) -> Result<()> + 'static>,
@@ -316,6 +329,18 @@ impl CandleExecutionGuard {
 }
 
 impl RequestExecutionGuard for CandleExecutionGuard {
+    fn on_prepare_request(
+        &mut self,
+        _execution: &PreparedMemoryExecution,
+        request: &mut GenerationRequest,
+    ) -> Result<()> {
+        self.ensure_active()?;
+        if let Some(normalizer) = &self.request_normalizer {
+            normalizer(request)?;
+        }
+        Ok(())
+    }
+
     fn on_apply(
         &mut self,
         execution: &PreparedMemoryExecution,

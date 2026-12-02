@@ -757,6 +757,7 @@ fn prepare_execution_with_cleanup(
         context.geometry,
         context.reference_resources.clone(),
     );
+    let reference_plan_norm = reference_plan.clone();
     mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
         safety_check(spec, contract, context),
         cleanup,
@@ -767,6 +768,10 @@ fn prepare_execution_with_cleanup(
             Ok(plan
                 .with_component_lifetimes(Some(lifetimes))
                 .with_transformer_blocks(blocks)?
+                .with_request_normalizer(move |request| {
+                    let _ = reference_plan_norm.validate_request_and_normalize(request)?;
+                    Ok(())
+                })
                 .with_request_validator(move |request| {
                     let _ = reference_plan.validate_admitted_request(request)?;
                     Ok(())
@@ -1550,5 +1555,80 @@ mod tests {
         handle.apply_to_request(&mut req).unwrap();
         assert!(req.memory.unwrap().stage_residency);
         handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+
+        // Direct unnormalized reference request (default 1024x1024, explicit 128x64 reference_output):
+        // `apply_to_request` must normalize `(width, height)` BEFORE generic geometry validation.
+        let mut unnormalized = gen_core::GenerationRequest {
+            width: 1024,
+            height: 1024,
+            conditioning: vec![gen_core::Conditioning::Reference {
+                image: gen_core::Image {
+                    width: 128,
+                    height: 64,
+                    pixels: vec![1; 128 * 64 * 3],
+                },
+                strength: None,
+            }],
+            extensions: gen_core::FamilyExtensions {
+                flux3: Some(gen_core::Flux3Extension {
+                    reference_output: Some(gen_core::flux3::references::ReferenceOutputSize {
+                        width: Some(128),
+                        height: Some(64),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut norm_handle = registered_prepare_execution(&spec, &contract, &ctx)
+            .unwrap()
+            .expect("flux3 execution handle");
+        norm_handle.apply_to_request(&mut unnormalized).unwrap();
+        assert_eq!((unnormalized.width, unnormalized.height), (128, 64));
+        assert!(unnormalized.memory.unwrap().stage_residency);
+        norm_handle
+            .finish(gen_core::MemoryRunOutcome::Complete)
+            .unwrap();
+
+        // Mismatched resolved reference_output must still fail closed.
+        let mut mismatched = gen_core::GenerationRequest {
+            width: 128,
+            height: 64,
+            conditioning: vec![gen_core::Conditioning::Reference {
+                image: gen_core::Image {
+                    width: 128,
+                    height: 64,
+                    pixels: vec![1; 128 * 64 * 3],
+                },
+                strength: None,
+            }],
+            extensions: gen_core::FamilyExtensions {
+                flux3: Some(gen_core::Flux3Extension {
+                    reference_output: Some(gen_core::flux3::references::ReferenceOutputSize {
+                        width: Some(256),
+                        height: Some(64),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bad_handle = registered_prepare_execution(&spec, &contract, &ctx)
+            .unwrap()
+            .expect("flux3 execution handle");
+        assert!(bad_handle.apply_to_request(&mut mismatched).is_err());
+        bad_handle
+            .finish(gen_core::MemoryRunOutcome::Canceled)
+            .unwrap();
+
+        // Route-derived lifetimes must declare three-stage denoiser shedding before decode.
+        assert!(component_lifetimes(MODEL_ID)
+            .unwrap()
+            .shed_dit_before_decode());
+        assert!(component_lifetimes(gen_core::flux3::BASE_MODEL_ID)
+            .unwrap()
+            .shed_dit_before_decode());
     }
 }

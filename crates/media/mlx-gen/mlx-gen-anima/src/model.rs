@@ -133,7 +133,7 @@ pub fn route_for(variant: Variant) -> RouteRecord {
                     ResidencyPhaseNode::new(
                         ResidencyPhaseKind::Denoise,
                         ["anima_text_conditioner", "cosmos_dit"],
-                        false,
+                        true,
                     ),
                     ResidencyPhaseNode::new(ResidencyPhaseKind::Decode, ["qwen_image_vae"], false),
                 ],
