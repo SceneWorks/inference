@@ -229,7 +229,8 @@ pub fn route() -> RouteRecord {
         bindings: RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
             .with_memory_registration(crate::h3_image::memory::IMAGE_MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::h3_image::memory::runtime_facts)
-            .with_memory_behavior_registration(crate::h3_image::memory::IMAGE_MEMORY_BEHAVIOR),
+            .with_memory_behavior_registration(crate::h3_image::memory::IMAGE_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(crate::h3_image::memory::IMAGE_MEMORY_EXECUTION),
     }
 }
 
@@ -1070,6 +1071,19 @@ impl Generator for MiniMaxH3Image {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        _observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         mlx_gen::image_execution::complete_image_report_attempt(
             self.descriptor(),
             &req.cancel,
@@ -1107,6 +1121,15 @@ impl Generator for MiniMaxH3Image {
             self.memory_tier,
             context,
         )
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &mlx_gen::gen_core::MemoryRunContext,
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
+        crate::h3_image::memory::prepare_execution(&self.memory_strategy, self.memory_tier, context)
     }
 
     fn begin_memory_strategy_request(

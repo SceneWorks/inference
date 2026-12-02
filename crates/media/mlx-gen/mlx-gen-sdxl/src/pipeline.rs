@@ -2712,7 +2712,7 @@ mod tests {
             }
         }
         let x0_nhwc = Array::from_slice(&nhwc_vec, &[1, low_h as i32, low_w as i32, 4]);
-        let run = gen_core::RenderRun::new(&plan, &req.cancel, None);
+        let run = gen_core::RenderRun::with_phase_observer(&plan, &req.cancel, None);
         let got_nhwc = transition_nhwc_clean_estimate(
             &x0_nhwc,
             gen_core::EstimateSource::EndpointEvaluation,
@@ -2781,7 +2781,7 @@ mod tests {
 
         let run_for_plan = |plan: &gen_core::RenderPlan| -> Vec<f32> {
             let cancel = mlx_gen::CancelFlag::default();
-            let run = gen_core::RenderRun::new(plan, &cancel, None);
+            let run = gen_core::RenderRun::with_phase_observer(plan, &cancel, None);
             run.encode(|| Ok::<_, Error>(())).unwrap();
             run.begin_rendering().unwrap();
             let mut progress = |_| {};

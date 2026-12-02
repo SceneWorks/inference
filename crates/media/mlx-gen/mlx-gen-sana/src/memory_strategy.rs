@@ -39,23 +39,22 @@
 
 use mlx_gen::asset_facts::ResidentProjection;
 use mlx_gen::gen_core::{
-    DecoderTilingRealization, Error as CoreError, GenerationMemory, ImagePipelineArchitecture,
-    MemoryAssetFacts, MemoryBehaviorFixture, MemoryCalibrationIdentity, MemoryFormulaVariable,
-    MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile, ResidentRequestMemory,
-    Result as CoreResult, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
-    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteDecoderWorkspaceSpec, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
-    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
-    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteRecord, RouteStagedResidencyMode,
-    RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy,
-    RouteWindowSequentialOffload, StagedWeightSchedule, TransformerComponent,
+    ComponentLifetimes, DecoderTilingRealization, Error as CoreError, GenerationMemory,
+    ImagePipelineArchitecture, MemoryAssetFacts, MemoryBehaviorFixture, MemoryCalibrationIdentity,
+    MemoryFormulaVariable, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile,
+    ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteDecoderWorkspaceSpec, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RoutePrerequisiteEdge,
+    RoutePrerequisiteEmission, RouteRecord, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    StagedWeightSchedule, TransformerComponent,
 };
 #[cfg(test)]
-use mlx_gen::gen_core::{
-    MemoryFormulaKind, MemoryPhase, MemoryStrategyPrerequisite, MemoryStrategySupport,
-};
+use mlx_gen::gen_core::{MemoryFormulaKind, MemoryStrategyPrerequisite};
 use mlx_gen::{LoadShape, LoadSpec, OffloadPolicy, WeightsSource};
 
 use crate::pipeline::{DECODE_OVERLAP, DECODE_TILE_EDGE};
@@ -801,6 +800,96 @@ pub(crate) fn registered_valid_fixture(
     strategy: MemoryStrategy,
 ) -> CoreResult<Vec<MemoryBehaviorFixture>> {
     mlx_gen::gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
+}
+
+pub(crate) fn component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    Ok(ComponentLifetimes::from_residency_surface(
+        &route_for_provider(provider_id)?.structure.residency,
+    ))
+}
+
+pub(crate) fn registered_prepare_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    mlx_gen::gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        provider_id,
+        spec,
+        contract,
+        context,
+        registered_execution,
+    )
+}
+
+fn registered_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _loaded_tier: mlx_gen::gen_core::MemoryNumericTier,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_with_cleanup(
+        provider_id,
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+pub(crate) fn prepare_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_with_cleanup(
+        provider_id,
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+fn prepare_with_cleanup(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = component_lifetimes(provider_id)?;
+    let routes = decode_routes(provider_id)?;
+    let use_pid = context.use_pid;
+    let selection_memory = contract.generation_memory(&context.selection);
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(spec, contract, context),
+        cleanup,
+        provider_id,
+        contract,
+        context,
+        move |plan| {
+            if use_pid {
+                return Err(CoreError::Unsupported(format!(
+                    "{provider_id}: SANA has no PiD decoder"
+                )));
+            }
+            if let Some(memory) = selection_memory.filter(|memory| memory.tile_vae_decode) {
+                routes
+                    .validate(false, memory.decode_tile_edge, memory.decode_overlap)
+                    .map_err(CoreError::Unsupported)?;
+            }
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(
+                    crate::config::SanaTransformerConfig::sana_1600m().num_layers as usize,
+                )?)
+        },
+    )
 }
 
 pub(crate) fn registered_begin_request(
@@ -2015,5 +2104,14 @@ mod fingerprint_pin_tests {
                 None,
             ]
         );
+    }
+
+    #[test]
+    fn sw_7014_sana_execution_registry_conforms() {
+        let registry = crate::provider_registry().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/sana".into()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 }

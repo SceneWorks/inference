@@ -177,15 +177,16 @@ use std::path::Path;
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 #[cfg(test)]
 use mlx_gen::gen_core::MemoryBehaviorRoute;
-use mlx_gen::gen_core::{
-    self, adapter_stack_resident_bytes, AdapterResidencyMode, Error as CoreError, MemoryAssetFacts,
-    MemoryBehaviorFixture, MemoryComponentKind, MemoryFormulaVariable, MemoryMode,
-    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, PrefixKvCacheMode, ResidentRequestMemory,
-    Result as CoreResult, RouteMemoryRuntimeFacts,
-};
 #[cfg(test)]
-use mlx_gen::gen_core::{MemoryCalibrationIdentity, MemoryStrategySupport};
+use mlx_gen::gen_core::MemoryStrategySupport;
+use mlx_gen::gen_core::{
+    self, adapter_stack_resident_bytes, AdapterResidencyMode, ComponentLifetimes,
+    Error as CoreError, MemoryAssetFacts, MemoryBehaviorFixture, MemoryComponentKind,
+    MemoryFormulaVariable, MemoryMode, MemoryProviderContract, MemoryRequestScope,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, PrefixKvCacheMode, ResidentRequestMemory, Result as CoreResult,
+    RouteMemoryRuntimeFacts,
+};
 use mlx_gen::{LoadSpec, WeightsSource};
 
 use crate::config::{MAX_REFERENCE_IMAGES, PRESETS};
@@ -2017,6 +2018,115 @@ pub(crate) fn registered_valid_fixture(
     gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
+pub(crate) fn component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    let residency = match provider_id {
+        MODEL_ID => crate::model::route_base().structure.residency,
+        TURBO_MODEL_ID => crate::model::route_turbo().structure.residency,
+        other => {
+            return Err(CoreError::Unsupported(format!(
+                "unknown Qwen-Image 2.1 memory provider {other}"
+            )));
+        }
+    };
+    Ok(ComponentLifetimes::from_residency_surface(&residency))
+}
+
+pub(crate) fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        MODEL_ID,
+        spec,
+        contract,
+        context,
+        registered_execution,
+    )
+}
+
+/// [`registered_prepare_execution`] for the distilled Turbo id (sc-25900).
+pub(crate) fn registered_prepare_turbo_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        TURBO_MODEL_ID,
+        spec,
+        contract,
+        context,
+        registered_execution,
+    )
+}
+
+fn registered_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _loaded_tier: gen_core::MemoryNumericTier,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        provider_id,
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+pub(crate) fn prepare_execution_for(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        provider_id,
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+fn prepare_execution_with_cleanup(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = component_lifetimes(provider_id)?;
+    let use_pid = context.use_pid;
+    let selection_memory = contract.generation_memory(&context.selection);
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(spec, contract, context),
+        cleanup,
+        provider_id,
+        contract,
+        context,
+        move |plan| {
+            if use_pid {
+                return Err(CoreError::Unsupported(format!(
+                    "{provider_id}: there is no PiD decoder on this route"
+                )));
+            }
+            if let Some(memory) = selection_memory.filter(|memory| memory.tile_vae_decode) {
+                validate_decode(provider_id, memory.decode_tile_edge, memory.decode_overlap)?;
+            }
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(
+                    crate::config::TransformerConfig::production().num_layers,
+                )?)
+        },
+    )
+}
+
 pub(crate) fn registered_begin_request(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
@@ -2103,6 +2213,14 @@ pub const MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
         begin_request: registered_begin_request,
     };
 
+/// Execution registration for the base Qwen-Image 2.1 provider (`SW-7014`).
+pub const MEMORY_EXECUTION_REGISTRATION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: MODEL_ID,
+        valid_fixtures: registered_valid_fixture,
+        prepare_execution: registered_prepare_execution,
+    };
+
 /// [`MEMORY_REGISTRATION`] for the distilled Turbo id (sc-25900) — the same contract, priced from
 /// the Turbo snapshot on disk.
 pub const TURBO_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
@@ -2117,6 +2235,14 @@ pub const TURBO_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistrati
         provider_id: TURBO_MODEL_ID,
         valid_fixtures: registered_valid_fixture,
         begin_request: registered_begin_turbo_request,
+    };
+
+/// Execution registration for the distilled Turbo Qwen-Image 2.1 provider (`SW-7014`).
+pub const TURBO_MEMORY_EXECUTION_REGISTRATION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: TURBO_MODEL_ID,
+        valid_fixtures: registered_valid_fixture,
+        prepare_execution: registered_prepare_turbo_execution,
     };
 
 #[cfg(test)]
@@ -3786,5 +3912,16 @@ mod tests {
                     });
             }
         }
+    }
+
+    #[test]
+    fn sw_7014_qwen_image_2_1_execution_registry_conforms() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("transformer")).unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir(tmp.path().to_path_buf()))
+            .with_offload_policy(mlx_gen::OffloadPolicy::Sequential)
+            .with_load_shape(mlx_gen::gen_core::LoadShape::DeferredMaterialization);
+        let registry = crate::provider_registry().unwrap();
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 }

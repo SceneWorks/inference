@@ -876,6 +876,7 @@ fn contract_reports_its_own_provider_id() {
 fn registry_conformance_drives_every_implemented_rung_weights_free() {
     let registry = crate::provider_registry().expect("registry");
     gen_core_testkit::memory_strategy_registry_conformance(&registry, &weightless_spec());
+    gen_core_testkit::memory_execution_registry_conformance(&registry, &weightless_spec());
 }
 
 /// The fixture contract is genuinely weights-free: zero asset facts, no filesystem traversal,

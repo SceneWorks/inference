@@ -306,6 +306,100 @@ pub(super) fn registered_scope(
     )
 }
 
+pub fn component_lifetimes() -> mlx_gen::gen_core::ComponentLifetimes {
+    mlx_gen::gen_core::ComponentLifetimes::from_residency_surface(
+        &crate::model::route().structure.residency,
+    )
+}
+
+pub(super) fn prepare_execution_with_cleanup(
+    contract: &MemoryProviderContract,
+    tier: MemoryNumericTier,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check_at_tier(contract, tier, context),
+        cleanup,
+        MODEL_ID,
+        contract,
+        context,
+        move |mut plan| {
+            if contract.engages(context.selection.strategy, MemoryStrategy::BoundedDecode) {
+                let (edge, overlap) = plan.execution.decode_tile.ok_or_else(|| {
+                    CoreError::Unsupported(format!(
+                        "{MODEL_ID}: bounded decode requires explicit tile edge and overlap"
+                    ))
+                })?;
+                validate_decode_geometry(edge, overlap)?;
+            }
+            let window = contract
+                .engages(
+                    context.selection.strategy,
+                    MemoryStrategy::BoundedTransformerResidency,
+                )
+                .then(|| {
+                    context
+                        .selection
+                        .parameters
+                        .transformer_window_size
+                        .unwrap_or(TRANSFORMER_WINDOW_SIZE)
+                });
+            plan = plan
+                .with_component_lifetimes(Some(component_lifetimes()))
+                .with_transformer_blocks(DIT_BLOCKS as usize)?;
+            plan.execution.unconditional_staged_residency = true;
+            plan.execution.transformer_window = window;
+            Ok(plan)
+        },
+    )
+}
+
+/// Registry-facing execution entry point: no device cleanup, because the weights-free probe never allocated.
+pub fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
+    mlx_gen::gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        MODEL_ID,
+        spec,
+        contract,
+        context,
+        registered_execution,
+    )
+}
+
+pub(super) fn registered_execution(
+    _provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    tier: MemoryNumericTier,
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        contract,
+        tier,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+/// Production execution entry point: terminal cleanup drains the MLX allocator cache.
+pub fn prepare_execution(
+    contract: &MemoryProviderContract,
+    tier: MemoryNumericTier,
+    context: &MemoryRunContext,
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        contract,
+        tier,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
 /// Production entry point: terminal cleanup drains the MLX allocator cache.
 ///
 /// This is what `Generator::begin_memory_strategy_request` calls on the loaded generator (sc-18650).

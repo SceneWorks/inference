@@ -532,12 +532,12 @@ fn the_registered_scope_produces_a_selection_the_production_path_admits() {
                 mlx_gen::gen_core::MemorySafetyDecision::Accept,
                 "{id} {strategy:?}"
             );
-            let mut scope = model
-                .begin_memory_strategy_request(&fixture.context)
-                .unwrap()
-                .unwrap_or_else(|| panic!("{id} {strategy:?} must open a request scope"));
             let mut request = fixture.request.clone();
-            scope.configure_request(&mut request).unwrap();
+            let mut handle = model
+                .prepare_memory_execution(&request, &fixture.context, None)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{id} {strategy:?} must open an execution handle"));
+            handle.apply_to_request(&mut request).unwrap();
             let memory = request
                 .memory
                 .unwrap_or_else(|| panic!("{id} {strategy:?} wrote no request memory"));
@@ -546,16 +546,19 @@ fn the_registered_scope_produces_a_selection_the_production_path_admits() {
                 "{id} {strategy:?}: the withheld rung must never be selected"
             );
 
-            // Round-trip the scope's own selection through the production gate.
+            // Round-trip the handle's own selection through the production gate.
             request.prompt = "a red fox in a snowy forest, photograph".into();
             request.steps = Some(1);
             let error = model
                 .generate(&request, &mut |_| {})
                 .expect_err("the snapshot does not exist")
                 .to_string();
+            handle
+                .finish(mlx_gen::gen_core::MemoryRunOutcome::Canceled)
+                .unwrap();
             assert!(
                 !is_memory_refusal(&error),
-                "{id} {strategy:?}: the registered scope wrote a selection the production path \
+                "{id} {strategy:?}: the registered execution wrote a selection the production path \
                  refuses: {error}"
             );
             exercised += 1;

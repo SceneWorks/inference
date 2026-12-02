@@ -13,14 +13,14 @@ use mlx_gen::gen_core::MemoryFormulaKind;
 #[cfg(test)]
 use mlx_gen::gen_core::RouteMemoryDerivationMode;
 use mlx_gen::gen_core::{
-    Error as CoreError, MemoryAssetFacts, MemoryCalibrationIdentity, MemoryComponentKind,
-    MemoryComponentResidency, MemoryFormulaVariable, MemoryNumericTier, MemoryPrerequisiteScope,
-    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, ResidentRequestMemory, Result as CoreResult,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
-    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    ComponentLifetimes, Error as CoreError, MemoryAssetFacts, MemoryCalibrationIdentity,
+    MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryNumericTier,
+    MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, ResidentRequestMemory,
+    Result as CoreResult, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
     RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RoutePidDecodeSpec,
     RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteRecord, RouteStagedResidencyMode,
     RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy,
@@ -626,6 +626,104 @@ pub(crate) fn registered_valid_fixture(
         &MEMORY_PROFILE
     };
     mlx_gen::gen_core::standard_registered_valid_fixture(profile, spec, contract, strategy)
+}
+
+pub(crate) fn component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    Ok(ComponentLifetimes::from_residency_surface(
+        &route_for_provider(provider_id)?.structure.residency,
+    ))
+}
+
+pub(crate) fn registered_prepare_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    mlx_gen::gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        provider_id,
+        spec,
+        contract,
+        context,
+        registered_execution,
+    )
+}
+
+fn registered_execution(
+    provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    loaded_tier: MemoryNumericTier,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        provider_id,
+        contract,
+        loaded_tier.precision,
+        loaded_tier.quant,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+pub(crate) fn prepare_execution(
+    provider_id: &'static str,
+    contract: &MemoryProviderContract,
+    precision: Precision,
+    quant: Option<mlx_gen::Quant>,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        provider_id,
+        contract,
+        precision,
+        quant,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+fn prepare_execution_with_cleanup(
+    provider_id: &'static str,
+    contract: &MemoryProviderContract,
+    precision: Precision,
+    quant: Option<mlx_gen::Quant>,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = component_lifetimes(provider_id)?;
+    let routes = decode_routes(provider_id)?;
+    let blocks = transformer_blocks(provider_id);
+    let use_pid = context.use_pid;
+    let selection_memory = contract.generation_memory(&context.selection);
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(contract, precision, quant, context),
+        cleanup,
+        provider_id,
+        contract,
+        context,
+        move |plan| {
+            if let Some(memory) = selection_memory.filter(|memory| memory.tile_vae_decode) {
+                let edge = memory.decode_tile_edge.ok_or_else(|| {
+                    CoreError::Unsupported(format!(
+                        "{provider_id}: bounded decode requires an explicit tile edge"
+                    ))
+                })?;
+                let overlap = memory.decode_overlap.ok_or_else(|| {
+                    CoreError::Unsupported(format!(
+                        "{provider_id}: bounded decode requires an explicit overlap"
+                    ))
+                })?;
+                routes
+                    .validate(use_pid, Some(edge), Some(overlap))
+                    .map_err(CoreError::Unsupported)?;
+            }
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(blocks)?)
+        },
+    )
 }
 
 pub(crate) fn registered_begin_request(
@@ -1300,5 +1398,13 @@ mod tests {
         );
         selection.parameters.transformer_window_size = Some(2);
         assert!(contract.validate_selection(&selection).is_err());
+    }
+
+    #[test]
+    fn sw_7014_qwen_image_execution_registry_conforms() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("transformer")).unwrap();
+        let registry = crate::provider_registry().unwrap();
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec(&tmp));
     }
 }

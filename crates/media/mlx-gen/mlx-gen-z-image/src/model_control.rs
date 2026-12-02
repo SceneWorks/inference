@@ -62,7 +62,8 @@ pub(crate) fn route_turbo_control() -> mlx_gen::gen_core::RouteRecord {
     .with_feature_route(Some(crate::model::MODEL_ID), descriptor)
     .with_memory_registration(MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION);
+    .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION)
+    .with_memory_execution_registration(MEMORY_EXECUTION_REGISTRATION);
     route
 }
 
@@ -343,7 +344,19 @@ impl ZImageTurboControl {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<gen_core::GenerationReport> {
+        self.generate_report_impl_with_execution(req, None, on_progress)
+    }
+
+    fn generate_report_impl_with_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<gen_core::GenerationReport> {
         self.validate(req)?;
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         let resolved_pag = self.descriptor.capabilities.resolve_pag(MODEL_ID, req)?;
         mlx_gen::ios_quantum::diagnostic_metadata(
             MODEL_ID,
@@ -385,6 +398,12 @@ impl ZImageTurboControl {
             block_window,
             encoder_window,
         } = pipeline::resolve_request_rungs(req, &self.memory_strategy, MODEL_ID)?;
+        let lifetimes = crate::memory_strategy::component_lifetimes(MODEL_ID)?;
+        let driver =
+            self.residency
+                .stage_driver(execution, lifetimes, stage_residency, streamable)?;
+        let stage_residency = driver.stage_residency();
+        let streamable = driver.streamable();
         mlx_gen::image_execution::policy_debug("stage_residency", &stage_residency);
         mlx_gen::image_execution::policy_debug("streamable", &streamable);
         mlx_gen::image_execution::policy_debug("decode_tiling", &tiling);
@@ -397,14 +416,14 @@ impl ZImageTurboControl {
         if let Some(pag) = resolved_pag.as_ref() {
             mlx_gen::image_execution::policy_debug("pag", pag);
         }
-        let images = self.residency.run_staged_request_scoped(
-            stage_residency,
-            streamable,
+        let images = driver.run_three_phase_with_prepare(
             &req.cancel,
             // No PiD overlay on the control path (sc-7846 is base-turbo-only); the heavy loader ignores
             // this flag, so `false` avoids loading a student that would never be used.
             false,
             on_progress,
+            None::<fn() -> Result<()>>,
+            |_| Ok(()),
             // ── Phase A: prompt → cap_feats. The fork's control path is **mixed precision**, NOT pure
             // bf16: it feeds the latents (`x`) and `cap_feats` as bf16 but `control_context` as **f32**
             // (sc-2720, verified against the fork). The f32 control branch then promotes the bf16
@@ -412,7 +431,7 @@ impl ZImageTurboControl {
             // the latents f32 after step 0 — so most of the loop runs f32. We match that exactly: bf16
             // cap (txt2img) + f32 control_context below. (img2img keeps f32 cap, mirroring the base
             // img2img; the DiT promotes per-op either way.)
-            |text_encoder: &TextEncoder| {
+            |text_encoder: &TextEncoder, ()| {
                 // Calibration-only fault injection at a physical phase boundary (SC-15449);
                 // `None` for every production request, so this is a `None` comparison.
                 pipeline::calibration_fault(
@@ -520,7 +539,10 @@ impl ZImageTurboControl {
                 Ok((latents, actual_steps))
             },
             // Materialize the latents so the control DiT is no longer held via the lazy graph, then shed.
-            |(latents, _steps)| {
+            |mid: Option<&(Vec<mlx_rs::Array>, u32)>| {
+                let Some((latents, _steps)) = mid else {
+                    return Ok(());
+                };
                 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
                 mlx_gen::exec_policy::MlxExecPolicy::new().materialize_all(latents.iter())
             },
@@ -591,6 +613,19 @@ impl Generator for ZImageTurboControl {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        _observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         mlx_gen::image_execution::complete_image_report_attempt(
             &self.descriptor,
             &req.cancel,
@@ -601,7 +636,7 @@ impl Generator for ZImageTurboControl {
                 );
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_report_impl(req, &mut progress)
+                self.generate_report_impl_with_execution(req, execution, &mut progress)
                     .map_err(Into::into)
             },
         )
@@ -629,6 +664,20 @@ impl Generator for ZImageTurboControl {
             context,
         )
     }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(
+            MODEL_ID,
+            &self.memory_strategy,
+            self.loaded_tier,
+            context,
+        )
+    }
 }
 
 // The registration constant bridges the crate's rich `Result` into backend-neutral
@@ -643,6 +692,11 @@ pub const MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistr
     crate::memory_strategy::CONTROL_MEMORY_PROFILE,
     MODEL_ID,
     crate::memory_strategy::registered_scope,
+);
+pub const MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration = mlx_gen::gen_core::profile_memory_execution_registration!(
+    crate::memory_strategy::CONTROL_MEMORY_PROFILE,
+    MODEL_ID,
+    crate::memory_strategy::registered_execution,
 );
 
 #[cfg(test)]

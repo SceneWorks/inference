@@ -338,7 +338,7 @@ impl Mochi {
     fn generate_impl(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn MemoryRequestScope>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         self.validate(req)?;
@@ -355,7 +355,11 @@ impl Mochi {
             seed,
         )?;
         let phase = &video.phase;
-        let active = phase.enter(&req.cancel, scope)?;
+        let active = mlx_gen::video_execution::enter_video_phase_with_observer(
+            phase,
+            &req.cancel,
+            observer,
+        )?;
         let guidance = req.guidance.unwrap_or(DEFAULT_GUIDANCE);
 
         // T5-XXL masked encode (`_get_t5_prompt_embeds`), positive + the CFG-unconditional branch (the
@@ -442,7 +446,7 @@ impl mlx_gen::Generator for Mochi {
         req: &mlx_gen::GenerationRequest,
         on_progress: &mut dyn FnMut(mlx_gen::Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        self.generate_with_scoped_execution_report(req, None, on_progress)
+        self.generate_with_memory_execution(req, None, None, on_progress)
     }
 
     fn generate_with_scoped_execution_report(
@@ -451,8 +455,36 @@ impl mlx_gen::Generator for Mochi {
         scope: Option<&mut dyn MemoryRequestScope>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
+        let observer = scope_observer
+            .as_mut()
+            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
+        self.generate_with_memory_execution(req, None, observer, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        let mut default_observer = if observer.is_none() {
+            execution.map(|exec| exec.observer())
+        } else {
+            None
+        };
+        let active_observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver),
+        };
         mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
-            self.generate_impl(req, scope, &mut |event| {
+            self.generate_impl(req, active_observer, &mut |event| {
                 mlx_gen::video_execution::without_capture(|| on_progress(event));
             })
             .map(mlx_gen::gen_core::GenerationReport::from_output)

@@ -341,5 +341,13 @@ pub const MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
         begin_request: registered_begin_request,
     };
 
+/// The migrated `SW-7014` execution registration paired with the `minimax_h3` generator.
+pub const MEMORY_EXECUTION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
+        provider_id: MODEL_ID,
+        valid_fixtures: registered_fixture,
+        prepare_execution: registered_prepare_execution,
+    };
+
 #[cfg(test)]
 mod tests;

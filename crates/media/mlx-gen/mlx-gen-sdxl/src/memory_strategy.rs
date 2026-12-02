@@ -180,11 +180,12 @@
 //! selection. The scope below is defense in depth: it can reject a selection, never substitute one.
 
 use mlx_gen::gen_core::{
-    self, adapter_stack_resident_bytes, AdapterResidencyMode, Error as CoreError,
-    MemoryBehaviorFixture, MemoryCalibrationIdentity, MemoryComponentKind, MemoryFormulaVariable,
-    MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
-    ResidentRequestMemory, Result as CoreResult, RouteMemoryRuntimeFacts, TransformerComponent,
+    self, adapter_stack_resident_bytes, AdapterResidencyMode, ComponentLifetimes,
+    Error as CoreError, MemoryBehaviorFixture, MemoryCalibrationIdentity, MemoryComponentKind,
+    MemoryFormulaVariable, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory, Result as CoreResult,
+    RouteMemoryRuntimeFacts, TransformerComponent,
 };
 #[cfg(test)]
 use mlx_gen::gen_core::{MemoryBehaviorRoute, MemoryMode};
@@ -1345,6 +1346,102 @@ pub(crate) fn registered_valid_fixture(
     strategy: MemoryStrategy,
 ) -> CoreResult<Vec<MemoryBehaviorFixture>> {
     mlx_gen::gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
+}
+
+pub(crate) fn component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    if provider_id != crate::MODEL_ID {
+        return Err(CoreError::Unsupported(format!(
+            "unknown SDXL memory provider {provider_id}"
+        )));
+    }
+    Ok(ComponentLifetimes::from_residency_surface(
+        &crate::model::route_sdxl().structure.residency,
+    ))
+}
+
+pub(crate) fn registered_prepare_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    mlx_gen::gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        provider_id,
+        spec,
+        contract,
+        context,
+        registered_execution,
+    )
+}
+
+fn registered_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _loaded_tier: mlx_gen::gen_core::MemoryNumericTier,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_with_cleanup(
+        provider_id,
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+pub(crate) fn prepare_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_with_cleanup(
+        provider_id,
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+fn prepare_with_cleanup(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = component_lifetimes(provider_id)?;
+    let has_geometry_table = mlx_gen::request_scope::has_decode_geometry_table(contract);
+    let use_pid = context.use_pid;
+    let selection_memory = contract.generation_memory(&context.selection);
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(spec, contract, context),
+        cleanup,
+        provider_id,
+        contract,
+        context,
+        move |mut plan| {
+            plan = plan.with_component_lifetimes(Some(lifetimes));
+            // Rung 2 is engaged by the route-blind domain (sc-26268) or by the exact policy authorization
+            // already bound by `prepare_mlx_execution_with_cleanup`. Rung 3 remains `Missing`, so
+            // attention chunking is never set.
+            plan.execution.attention_chunk_size = None;
+            if !has_geometry_table {
+                if let Some(memory) = selection_memory.filter(|memory| memory.tile_vae_decode) {
+                    validate_route_blind_decode(
+                        provider_id,
+                        use_pid,
+                        memory.decode_tile_edge,
+                        memory.decode_overlap,
+                    )?;
+                }
+            }
+            Ok(plan.with_transformer_blocks(widest_transformer_stack())?)
+        },
+    )
 }
 
 pub(crate) fn registered_begin_request(
@@ -2669,5 +2766,15 @@ mod tests {
             mlx_gen::AdapterKind::Lora,
         ));
         assert!(memory_strategy_contract(crate::MODEL_ID, &unsizable).is_err());
+    }
+
+    #[test]
+    fn sw_7014_sdxl_execution_registry_conforms() {
+        let registry = crate::provider_registry().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 }

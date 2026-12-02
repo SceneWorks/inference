@@ -542,6 +542,95 @@ fn begin_request_with_cleanup(
     )
 }
 
+/// Component lifetime edges derived from the image route's `ResidencySurface`.
+pub fn component_lifetimes() -> mlx_gen::gen_core::ComponentLifetimes {
+    mlx_gen::gen_core::ComponentLifetimes::from_residency_surface(
+        &crate::h3_image::model::route().structure.residency,
+    )
+}
+
+fn prepare_execution_with_cleanup(
+    contract: &MemoryProviderContract,
+    tier: MemoryNumericTier,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check_at_tier(contract, tier, context),
+        cleanup,
+        IMAGE_MODEL_ID,
+        contract,
+        context,
+        move |mut plan| {
+            if contract.engages(context.selection.strategy, MemoryStrategy::BoundedDecode) {
+                let (edge, overlap) = plan.execution.decode_tile.ok_or_else(|| {
+                    mlx_gen::gen_core::Error::Unsupported(format!(
+                        "{IMAGE_MODEL_ID}: bounded decode requires explicit tile edge and overlap"
+                    ))
+                })?;
+                validate_decode_geometry(edge, overlap)?;
+            }
+            let transformer_window = contract
+                .engages(
+                    context.selection.strategy,
+                    MemoryStrategy::BoundedTransformerResidency,
+                )
+                .then(|| {
+                    context
+                        .selection
+                        .parameters
+                        .transformer_window_size
+                        .unwrap_or(IMAGE_TRANSFORMER_WINDOW_SIZE)
+                });
+            let attention_chunk_size = contract
+                .engages(context.selection.strategy, MemoryStrategy::BoundedAttention)
+                .then(|| {
+                    context
+                        .selection
+                        .parameters
+                        .attention_chunk_size
+                        .unwrap_or(IMAGE_ATTENTION_CHUNK_SIZE)
+                });
+            plan = plan
+                .with_component_lifetimes(Some(component_lifetimes()))
+                .with_transformer_blocks(DIT_BLOCKS)?;
+            plan.execution.unconditional_staged_residency = true;
+            plan.execution.transformer_window = transformer_window;
+            plan.execution.attention_chunk_size = attention_chunk_size;
+            Ok(plan)
+        },
+    )
+}
+
+/// The loaded generator's execution handle (device cleanup on exit).
+pub fn prepare_execution(
+    contract: &MemoryProviderContract,
+    tier: MemoryNumericTier,
+    context: &MemoryRunContext,
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        contract,
+        tier,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+fn registered_execution(
+    _provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    tier: MemoryNumericTier,
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        contract,
+        tier,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
 /// The loaded generator's request scope (device cleanup on exit).
 pub fn begin_request(
     contract: &MemoryProviderContract,
@@ -580,6 +669,13 @@ pub const IMAGE_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
     MEMORY_PROFILE,
     IMAGE_MODEL_ID,
     registered_scope
+);
+
+/// The migrated `SW-7014` execution registration paired with `minimax_h3_image`.
+pub const IMAGE_MEMORY_EXECUTION: mlx_gen::gen_core::MemoryExecutionRegistration = mlx_gen::gen_core::profile_memory_execution_registration!(
+    MEMORY_PROFILE,
+    IMAGE_MODEL_ID,
+    registered_execution
 );
 
 #[cfg(test)]

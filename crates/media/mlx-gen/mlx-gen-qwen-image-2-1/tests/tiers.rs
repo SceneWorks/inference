@@ -1015,22 +1015,22 @@ fn a_staged_selection_through_the_generator_trait_stages_and_preserves_the_resid
             MemorySafetyDecision::Accept,
             "{label}"
         );
-        let mut scope = generator
-            .begin_memory_strategy_request(&context)
-            .expect("the staged selection is admitted")
-            .expect("an implemented optimized rung opens a request scope");
         let mut staged_req = request(EDGE, EDGE);
-        scope
-            .configure_request(&mut staged_req)
+        let mut handle = generator
+            .prepare_memory_execution(&staged_req, &context, None)
+            .expect("the staged selection is admitted")
+            .expect("an implemented optimized rung opens an execution handle");
+        handle
+            .apply_to_request(&mut staged_req)
             .expect("the tiny request fits the admitted geometry");
         assert!(
             staged_req.memory.is_some_and(|m| m.stage_residency),
-            "{label}: the scope must write the staged selection onto the request"
+            "{label}: the handle must write the staged selection onto the request"
         );
 
         // 4. …which renders byte-identically, and genuinely staged.
         let (staged, staged_events) = generate_traced(&*generator, &staged_req);
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
         assert_eq!(
             staged.pixels, resident.pixels,
             "{label}: the staged render must be byte-identical to the resident one"
@@ -1096,13 +1096,13 @@ fn a_bounded_decode_selection_through_the_generator_trait_tiles_the_decode() {
         generator.memory_strategy_safety_check(&context),
         MemorySafetyDecision::Accept
     );
-    let mut scope = generator
-        .begin_memory_strategy_request(&context)
-        .unwrap()
-        .expect("bounded decode opens a request scope");
     let mut tiled_req = request(TRAIT_EDGE, TRAIT_EDGE);
-    scope.configure_request(&mut tiled_req).unwrap();
-    let memory = tiled_req.memory.expect("the scope writes the selection");
+    let mut handle = generator
+        .prepare_memory_execution(&tiled_req, &context, None)
+        .unwrap()
+        .expect("bounded decode opens an execution handle");
+    handle.apply_to_request(&mut tiled_req).unwrap();
+    let memory = tiled_req.memory.expect("the handle writes the selection");
     assert!(
         memory.tile_vae_decode,
         "bounded decode must tile the VAE decode"
@@ -1111,11 +1111,11 @@ fn a_bounded_decode_selection_through_the_generator_trait_tiles_the_decode() {
     assert_eq!(memory.decode_overlap, Some(DECODE_TILE_OVERLAP));
     assert!(
         mlx_gen_qwen_image_2_1::pipeline::decode_tiling(&tiled_req).is_some(),
-        "the pipeline must see the tiling the scope configured"
+        "the pipeline must see the tiling the handle configured"
     );
 
     let (tiled, _) = generate_traced(&*generator, &tiled_req);
-    scope.finish(MemoryRunOutcome::Complete).unwrap();
+    handle.finish(MemoryRunOutcome::Complete).unwrap();
     let (untiled, _) = generate_traced(&*generator, &request(TRAIT_EDGE, TRAIT_EDGE));
     assert_eq!((tiled.width, tiled.height), (TRAIT_EDGE, TRAIT_EDGE));
     report(
@@ -1151,7 +1151,7 @@ fn an_unpublished_decode_geometry_is_refused_through_the_generator_trait() {
         MemorySafetyDecision::Reject { .. }
     ));
     assert!(matches!(
-        generator.begin_memory_strategy_request(&context),
+        generator.prepare_memory_execution(&request(512, 512), &context, None),
         Err(mlx_gen::gen_core::Error::Unsupported(_))
     ));
 }

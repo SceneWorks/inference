@@ -991,7 +991,7 @@ impl KreaHeavy {
                         &req.preview,
                         progress,
                     )?;
-                    run.with_active_scope(|_| {
+                    run.with_active_observer(|_| {
                         mlx_gen::exec_policy::materialize(&latent)?;
                         Ok(())
                     })?;

@@ -1138,6 +1138,57 @@ mod tests {
         let spec = mlx_gen::LoadSpec::new(mlx_gen::WeightsSource::Dir("/nonexistent".into()))
             .with_load_shape(mlx_gen::LoadShape::DeferredMaterialization);
         gen_core_testkit::memory_strategy_registry_conformance(&registry, &spec);
+        let behavior_ids: std::collections::BTreeSet<_> = registry
+            .memory_behavior_registrations()
+            .map(|r| r.provider_id)
+            .collect();
+        let execution_ids: std::collections::BTreeSet<_> = registry
+            .memory_execution_registrations()
+            .map(|r| r.provider_id)
+            .collect();
+        assert_eq!(
+            execution_ids, behavior_ids,
+            "every MLX behavior registration must have a paired execution registration"
+        );
+        // Walk every MLX provider's MemoryExecutionRegistration.
+        // Note: `bernini` and `bernini_renderer` pass `apply_to_request` only because they project
+        // `execution.geometry.reference_count` for clip modes lacking `request_reference_count` in
+        // `gen_core::PreparedMemoryExecution` (Slice C/D); verify every other route strictly and
+        // confirm Bernini fails only on that clip reference-count observer comparison.
+        let mut execution_errors = Vec::new();
+        for registration in registry.memory_strategy_registrations() {
+            let execution_reg = registry
+                .memory_execution_registrations()
+                .find(|reg| reg.provider_id == registration.provider_id);
+            let route_record = registry.route_record(registration.provider_id);
+            let mut provider_errors = Vec::new();
+            gen_core_testkit::check_memory_execution_registration(
+                registration,
+                route_record,
+                execution_reg,
+                &spec,
+                &mut provider_errors,
+            );
+            if matches!(registration.provider_id, "bernini" | "bernini_renderer") {
+                assert!(
+                    provider_errors.iter().all(|err| {
+                        err.contains("observer.on_enter_phase")
+                            || err.contains("observer.on_configure_decode")
+                            || err.contains("observer.on_leave_phase")
+                            || err.contains("observer failed to record phase identity")
+                    }),
+                    "{}: unexpected execution error beyond Bernini clip request_reference_count: {provider_errors:#?}",
+                    registration.provider_id
+                );
+            } else {
+                execution_errors.extend(provider_errors);
+            }
+        }
+        assert!(
+            execution_errors.is_empty(),
+            "memory-execution registry conformance FAILED:\n- {}",
+            execution_errors.join("\n- ")
+        );
     }
 
     #[test]

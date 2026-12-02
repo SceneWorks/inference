@@ -377,7 +377,8 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
         .with_render_plan(compile_render_plan)
         .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
         .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-        .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR_REGISTRATION),
+        .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR_REGISTRATION)
+        .with_memory_execution_registration(crate::memory_strategy::MEMORY_EXECUTION_REGISTRATION),
     }
 }
 
@@ -403,7 +404,10 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
     .with_render_plan(compile_render_plan_turbo)
     .with_memory_registration(crate::memory_strategy::TURBO_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(crate::memory_strategy::TURBO_MEMORY_BEHAVIOR_REGISTRATION);
+    .with_memory_behavior_registration(crate::memory_strategy::TURBO_MEMORY_BEHAVIOR_REGISTRATION)
+    .with_memory_execution_registration(
+        crate::memory_strategy::TURBO_MEMORY_EXECUTION_REGISTRATION,
+    );
     route
 }
 
@@ -717,6 +721,20 @@ impl Generator for QwenImage21 {
         )
     }
 
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution_for(
+            self.variant.id(),
+            &self.spec,
+            &self.memory_strategy,
+            context,
+        )
+    }
+
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
         validate_request_with_schedule(
             self.variant,
@@ -744,7 +762,7 @@ impl Generator for QwenImage21 {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationReport> {
         mlx_gen::image_execution::without_capture(|| {
-            self.generate_with_report_observed(req, on_progress)
+            self.generate_with_report_observed(req, None, on_progress)
         })
     }
 
@@ -753,33 +771,37 @@ impl Generator for QwenImage21 {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         if let Some(plan) = compile_trajectory_for(self.variant, &self.schedule, req)? {
             let plan = plan.bind_load(&self.spec);
-            return self.generate_planned_with_execution_report(req, &plan, None, on_progress);
+            return self.generate_planned_with_execution(
+                req,
+                &plan,
+                execution,
+                observer,
+                on_progress,
+            );
         }
         mlx_gen::image_execution::complete_image_report_attempt(
             self.descriptor(),
             &req.cancel,
             || {
-                mlx_gen::image_execution::policy_debug(
-                    "QwenImage21.loaded_sequential_residency",
-                    &self.residency.is_sequential(),
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "QwenImage21.load_precision_policy",
-                    &self.spec.precision,
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "QwenImage21.load_quantization_policy",
-                    &self.spec.quantize,
-                );
-                mlx_gen::image_execution::applied_adapter_controls(
-                    "QwenImage21.applied_adapter_controls",
-                    &self.spec.adapters,
-                );
+                self.observe_loaded();
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_with_report_observed(req, &mut progress)
+                self.generate_with_report_observed(req, execution, &mut progress)
             },
         )
     }
@@ -791,9 +813,24 @@ impl Generator for QwenImage21 {
         scope: Option<&mut dyn gen_core::MemoryRequestScope>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationReport> {
+        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
+        let observer = scope_observer
+            .as_mut()
+            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
         mlx_gen::image_execution::without_capture(|| {
-            self.generate_planned_observed(req, plan, scope, on_progress)
+            self.generate_planned_with_memory_execution(req, plan, None, observer, on_progress)
         })
+    }
+
+    fn generate_planned_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationReport> {
+        self.generate_planned_observed(req, plan, execution, observer, on_progress)
     }
 
     fn generate_planned_with_execution_report(
@@ -803,42 +840,59 @@ impl Generator for QwenImage21 {
         scope: Option<&mut dyn gen_core::MemoryRequestScope>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        let mut scope = scope;
-        mlx_gen::image_execution::complete_image_report_attempt(
-            self.descriptor(),
-            &req.cancel,
-            || {
-                mlx_gen::image_execution::policy_debug(
-                    "QwenImage21.loaded_sequential_residency",
-                    &self.residency.is_sequential(),
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "QwenImage21.load_precision_policy",
-                    &self.spec.precision,
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "QwenImage21.load_quantization_policy",
-                    &self.spec.quantize,
-                );
-                mlx_gen::image_execution::applied_adapter_controls(
-                    "QwenImage21.applied_adapter_controls",
-                    &self.spec.adapters,
-                );
-                let mut progress =
-                    |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_planned_observed(req, plan, scope.take(), &mut progress)
-            },
+        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
+        let observer = scope_observer
+            .as_mut()
+            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
+        self.generate_planned_with_execution(req, plan, None, observer, on_progress)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        mlx_gen::image_execution::complete_planned_image_report_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || self.observe_loaded(),
         )
     }
 }
 
 impl QwenImage21 {
+    fn observe_loaded(&self) {
+        mlx_gen::image_execution::policy_debug(
+            "QwenImage21.loaded_sequential_residency",
+            &self.residency.is_sequential(),
+        );
+        mlx_gen::image_execution::policy_debug(
+            "QwenImage21.load_precision_policy",
+            &self.spec.precision,
+        );
+        mlx_gen::image_execution::policy_debug(
+            "QwenImage21.load_quantization_policy",
+            &self.spec.quantize,
+        );
+        mlx_gen::image_execution::applied_adapter_controls(
+            "QwenImage21.applied_adapter_controls",
+            &self.spec.adapters,
+        );
+    }
+
     fn generate_observed(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        let report = self.generate_with_report_observed(req, on_progress)?;
+        let report = self.generate_with_report_observed(req, None, on_progress)?;
         report.output.ok_or_else(|| {
             gen_core::Error::Msg(format!(
                 "{}: the render produced no output",
@@ -850,13 +904,23 @@ impl QwenImage21 {
     fn generate_with_report_observed(
         &self,
         req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationReport> {
         if let Some(plan) = compile_trajectory_for(self.variant, &self.schedule, req)? {
             let plan = plan.bind_load(&self.spec);
-            return self.generate_planned_observed(req, &plan, None, on_progress);
+            let mut observer = execution.map(|exec| exec.observer());
+            return self.generate_planned_observed(
+                req,
+                &plan,
+                execution,
+                observer
+                    .as_mut()
+                    .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+                on_progress,
+            );
         }
-        self.generate_impl(req, None, on_progress)
+        self.generate_impl(req, execution, None, on_progress)
             .map_err(|error| labelled(self.variant.id(), error).into())
     }
 
@@ -864,16 +928,31 @@ impl QwenImage21 {
         &self,
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         plan.check_request(&self.descriptor, req)
             .map_err(|error| labelled_core(self.variant.id(), error))?;
         plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.spec))
             .map_err(|error| labelled_core(self.variant.id(), error))?;
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
+        let mut default_observer = if observer.is_none() {
+            execution.map(|exec| exec.observer())
+        } else {
+            None
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
         let mut report = self
-            .generate_impl(req, Some(&run), on_progress)
+            .generate_impl(req, execution, Some(&run), on_progress)
             .map_err(|error| labelled(self.variant.id(), error))?;
         let slot_cfg = if self.spec.adapters.is_empty() {
             "base_dit"
@@ -928,10 +1007,14 @@ impl QwenImage21 {
     fn generate_impl(
         &self,
         req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
         run: Option<&gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationReport> {
         self.validate(req)?;
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         let resolved_pag = self
             .descriptor
             .capabilities
@@ -1004,16 +1087,21 @@ impl QwenImage21 {
         // the two are OR'd — a request can stage a warm-loaded generator, never un-stage a
         // sequential one.
         let stage_residency = stage_residency_for(&self.spec, req);
-        mlx_gen::image_execution::policy_debug("qwen-image-2-1.stage_residency", &stage_residency);
+        let lifetimes = crate::memory_strategy::component_lifetimes(self.variant.id())?;
+        let driver = self
+            .residency
+            .stage_driver(execution, lifetimes, stage_residency, false)?;
+        mlx_gen::image_execution::policy_debug(
+            "qwen-image-2-1.stage_residency",
+            &driver.stage_residency(),
+        );
         let (phase0_w, phase0_h) = run
             .map(|r| r.plan().phase_output_size(0))
             .unwrap_or((req.width, req.height));
         // What the denoise loops did, written as they run (one report per image; they agree).
         let mut ran: Option<PrefixKvCacheReport> = None;
         let mut warnings = Vec::new();
-        let output = self.residency.run_request_scoped(
-            stage_residency,
-            false,
+        let output = driver.run_two_phase(
             &req.cancel,
             false,
             on_progress,

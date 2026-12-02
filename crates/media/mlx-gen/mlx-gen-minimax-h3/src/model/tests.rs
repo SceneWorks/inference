@@ -483,6 +483,14 @@ fn the_published_admission_refuses_selections_this_provider_cannot_serve() {
             .unwrap_or_else(|| panic!("{strategy:?} must publish at least one route fixture"))
     };
 
+    let req_for = |context: &mlx_gen::gen_core::MemoryRunContext| GenerationRequest {
+        width: context.geometry.width,
+        height: context.geometry.height,
+        count: context.geometry.batch,
+        frames: Some(context.geometry.frames),
+        ..Default::default()
+    };
+
     // --- accepted: the legal rung-2 selection admits, and opens a real scope ----------------
     let admitted = fixture_for(MemoryStrategy::BoundedDecode).context;
     assert_eq!(
@@ -495,6 +503,13 @@ fn the_published_admission_refuses_selections_this_provider_cannot_serve() {
             .expect("an admitted selection must open a scope, not error")
             .is_some(),
         "an implemented optimized rung must hand back a live request scope"
+    );
+    assert!(
+        deferred
+            .prepare_memory_execution(&req_for(&admitted), &admitted, None)
+            .expect("an admitted selection must open an execution handle, not error")
+            .is_some(),
+        "an implemented optimized rung must hand back a live execution handle"
     );
 
     // --- refused: a rung this LOADED route does not have ------------------------------------
@@ -517,6 +532,12 @@ fn the_published_admission_refuses_selections_this_provider_cannot_serve() {
         eager.begin_memory_strategy_request(&streamed).is_err(),
         "a refused selection must not open a scope"
     );
+    assert!(
+        eager
+            .prepare_memory_execution(&req_for(&streamed), &streamed, None)
+            .is_err(),
+        "a refused selection must not open an execution handle"
+    );
 
     // --- refused: a geometry the render itself would reject ---------------------------------
     // Off the `17n + 5` lattice. Only `route_gate` knows this, and only the override runs it.
@@ -533,6 +554,12 @@ fn the_published_admission_refuses_selections_this_provider_cannot_serve() {
             .begin_memory_strategy_request(&off_lattice)
             .is_err(),
         "a refused geometry must not open a scope"
+    );
+    assert!(
+        deferred
+            .prepare_memory_execution(&req_for(&off_lattice), &off_lattice, None)
+            .is_err(),
+        "a refused geometry must not open an execution handle"
     );
 
     // --- refused: a decode tile outside the PUBLISHED PARAMETER DOMAIN -----------------------
@@ -596,6 +623,13 @@ fn the_published_admission_refuses_selections_this_provider_cannot_serve() {
             .expect("an adapter load must open a streaming scope")
             .is_some(),
         "an adapter load must hand back a live streaming scope"
+    );
+    assert!(
+        adapted
+            .prepare_memory_execution(&req_for(&streamed), &streamed, None)
+            .expect("an adapter load must open a streaming execution handle")
+            .is_some(),
+        "an adapter load must hand back a live streaming execution handle"
     );
     // ...and the adapter's resident bytes are charged rather than declared away (sc-18650).
     assert_eq!(

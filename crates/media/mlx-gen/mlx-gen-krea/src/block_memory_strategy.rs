@@ -49,10 +49,10 @@ use mlx_gen::asset_facts::{
     projected_safetensors_bytes, projected_tensor_headers_bytes, ResidentProjection,
 };
 use mlx_gen::gen_core::{
-    self, Error as CoreError, MemoryCalibrationIdentity, MemoryNumericTier, MemoryProviderContract,
-    MemoryRequestScope, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategySupport, Result as CoreResult, RouteMemoryDerivationMode,
-    RouteMemoryRuntimeFacts,
+    self, ComponentLifetimes, Error as CoreError, MemoryCalibrationIdentity, MemoryNumericTier,
+    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunHandle,
+    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, Result as CoreResult,
+    RouteMemoryDerivationMode, RouteMemoryRuntimeFacts,
 };
 #[cfg(test)]
 use mlx_gen::gen_core::{MemoryGeometry, TransformerComponent};
@@ -1046,6 +1046,115 @@ fn executable_memory_behavior_fixture(
         ]);
     }
     fixture
+}
+
+pub(crate) fn component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    Ok(ComponentLifetimes::from_residency_surface(
+        &route_for_provider(provider_id)?.structure.residency,
+    ))
+}
+
+pub(crate) fn registered_prepare_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    mlx_gen::gen_core::standard_prepare_execution(
+        &KREA_BLOCK_MEMORY_PROFILE,
+        provider_id,
+        spec,
+        contract,
+        context,
+        registered_execution,
+    )
+}
+
+fn registered_execution(
+    provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    loaded_tier: MemoryNumericTier,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        provider_id,
+        contract,
+        loaded_tier.precision,
+        loaded_tier.quant,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+pub(crate) fn prepare_execution(
+    provider_id: &'static str,
+    contract: &MemoryProviderContract,
+    precision: Precision,
+    quant: Option<mlx_gen::Quant>,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        provider_id,
+        contract,
+        precision,
+        quant,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+fn prepare_execution_with_cleanup(
+    provider_id: &'static str,
+    contract: &MemoryProviderContract,
+    precision: Precision,
+    quant: Option<mlx_gen::Quant>,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = component_lifetimes(provider_id)?;
+    let routes = decode_routes(provider_id)?;
+    let use_pid = context.use_pid;
+    let selection_memory = contract.generation_memory(&context.selection);
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(contract, precision, quant, context),
+        cleanup,
+        provider_id,
+        contract,
+        context,
+        move |plan| {
+            if let Some(memory) = selection_memory.filter(|memory| memory.tile_vae_decode) {
+                let edge = memory.decode_tile_edge.ok_or_else(|| {
+                    CoreError::Unsupported(format!(
+                        "{provider_id}: bounded decode requires an explicit tile edge"
+                    ))
+                })?;
+                let overlap = memory.decode_overlap.ok_or_else(|| {
+                    CoreError::Unsupported(format!(
+                        "{provider_id}: bounded decode requires an explicit overlap"
+                    ))
+                })?;
+                routes
+                    .validate(use_pid, Some(edge), Some(overlap))
+                    .map_err(CoreError::Unsupported)?;
+                let pid_edges = mlx_gen_pid::DecodeRoutes::pid_edges();
+                mlx_gen::request_scope::qualify_r2_decode_routes_with_law(
+                    provider_id,
+                    &mlx_gen::gen_core::QWEN_IMAGE_TILING_LAW,
+                    use_pid,
+                    routes.native_edges(),
+                    DECODE_OVERLAP,
+                    &pid_edges,
+                    mlx_gen_pid::DecodeRoutes::pid_overlap(),
+                    edge,
+                    overlap,
+                )?;
+            }
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(crate::config::Krea2Config::turbo().num_layers)?)
+        },
+    )
 }
 
 pub(crate) fn registered_begin_request(
@@ -2864,5 +2973,16 @@ mod fingerprint_pin_tests {
             production_calibration_fingerprint(crate::model::KREA_2_TURBO_ID, "q4").as_deref(),
             Some("krea-2-turbo-q4-mlx-shared-ladder-v1")
         );
+    }
+
+    #[test]
+    fn sw_7014_krea_execution_registry_conforms() {
+        let fixture = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(fixture.path().join("transformer")).unwrap();
+        let registry = crate::provider_registry().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir(fixture.path().to_path_buf()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 }

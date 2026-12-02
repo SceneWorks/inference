@@ -71,7 +71,8 @@ pub(crate) fn route_qwen_image_edit() -> gen_core::RouteRecord {
             .with_render_plan(compile_render_plan)
             .with_memory_registration(MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-            .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION);
+            .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION)
+            .with_memory_execution_registration(MEMORY_EXECUTION_REGISTRATION);
     route
 }
 
@@ -402,6 +403,21 @@ impl Generator for QwenImageEdit {
         )
     }
 
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(
+            MODEL_ID,
+            &self.memory_strategy,
+            self.precision,
+            self.quant,
+            context,
+        )
+    }
+
     fn generate_with_report(
         &self,
         req: &GenerationRequest,
@@ -416,8 +432,21 @@ impl Generator for QwenImageEdit {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         let plan = compile_trajectory_for(req)?;
-        self.generate_planned_with_execution_report(req, &plan, None, on_progress)
+        self.generate_planned_with_execution(req, &plan, execution, observer, on_progress)
     }
 
     fn generate_planned(
@@ -427,13 +456,42 @@ impl Generator for QwenImageEdit {
         scope: Option<&mut dyn gen_core::MemoryRequestScope>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
+        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
+        let observer = scope_observer
+            .as_mut()
+            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
+        mlx_gen::image_execution::without_capture(|| {
+            self.generate_planned_with_memory_execution(req, plan, None, observer, on_progress)
+        })
+    }
+
+    fn generate_planned_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
         self.validate(req)?;
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         plan.check_request(&self.descriptor, req)?;
         plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
-        mlx_gen::image_execution::without_capture(|| {
-            self.generate_with_report_observed_with_run(req, Some(&run), on_progress)
-        })
+        let mut default_observer = if observer.is_none() {
+            execution.map(|exec| exec.observer())
+        } else {
+            None
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        self.generate_with_report_observed_with_run(req, execution, Some(&run), on_progress)
     }
 
     fn generate_planned_with_execution_report(
@@ -443,13 +501,28 @@ impl Generator for QwenImageEdit {
         scope: Option<&mut dyn gen_core::MemoryRequestScope>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        self.validate(req)?;
-        plan.check_request(&self.descriptor, req)?;
-        plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
-        mlx_gen::image_execution::complete_image_report_attempt(
-            self.descriptor(),
-            &req.cancel,
+        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
+        let observer = scope_observer
+            .as_mut()
+            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
+        self.generate_planned_with_execution(req, plan, None, observer, on_progress)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        mlx_gen::image_execution::complete_planned_image_report_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
             || {
                 mlx_gen::image_execution::policy_debug("QwenImageEdit.precision", &self.precision);
                 mlx_gen::image_execution::policy_debug("QwenImageEdit.quant", &self.quant);
@@ -461,9 +534,6 @@ impl Generator for QwenImageEdit {
                     "QwenImageEdit.applied_adapter_controls",
                     &self.adapters,
                 );
-                let mut progress =
-                    |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_with_report_observed_with_run(req, Some(&run), &mut progress)
             },
         )
     }
@@ -486,10 +556,11 @@ impl QwenImageEdit {
     fn generate_with_report_observed_with_run(
         &self,
         req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
         run: Option<&gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
-        self.generate_impl_with_run(req, run, on_progress)
+        self.generate_impl_with_run(req, execution, run, on_progress)
             .map_err(Into::into)
     }
 }
@@ -501,10 +572,14 @@ impl QwenImageEdit {
     fn generate_impl_with_run(
         &self,
         req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
         run: Option<&gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<gen_core::GenerationReport> {
         self.validate(req)?;
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         let resolved_pag = self.descriptor.capabilities.resolve_pag(MODEL_ID, req)?;
         mlx_gen::image_execution::policy_debug("qwen-image.pag", &resolved_pag);
         let crate::pipeline::RequestRungs {
@@ -523,13 +598,20 @@ impl QwenImageEdit {
         }
         mlx_gen::image_execution::scalar("qwen-image.guidance", params.guidance);
         mlx_gen::image_execution::policy_debug("qwen-image.lightning", &params.is_lightning);
+        let lifetimes = crate::memory_strategy::component_lifetimes(MODEL_ID)?;
+        let driver = self.residency.stage_driver(
+            execution,
+            lifetimes,
+            self.residency.is_sequential(),
+            false,
+        )?;
         let mut actual_steps = 0u32;
         // Phase A: reference + prompts → conditioning embeds (epic 10834 Phase 1, sc-11006; sc-11125).
         // Under `Sequential` the shared seam loads the Qwen2.5-VL encoder, runs the vision tower over
         // the reference + the LM over pos/neg, materializes, then DROPS it + `clear_cache()` so its
         // ~16 GB frees before the DiT/VAE load below. Under `Resident` it borrows the warm encoder. The
         // encode carries no RNG, so ordering it before the dual-latent VAE-encode is byte-identical.
-        let output = self.residency.run(
+        let output = driver.run_two_phase(
             &req.cancel,
             req.use_pid(),
             on_progress,
@@ -791,6 +873,14 @@ pub const MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistr
         valid_fixtures: crate::memory_strategy::registered_valid_fixture,
         begin_request: |spec, contract, context| {
             crate::memory_strategy::registered_begin_request(MODEL_ID, spec, contract, context)
+        },
+    };
+pub const MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
+        provider_id: MODEL_ID,
+        valid_fixtures: crate::memory_strategy::registered_valid_fixture,
+        prepare_execution: |spec, contract, context| {
+            crate::memory_strategy::registered_prepare_execution(MODEL_ID, spec, contract, context)
         },
     };
 

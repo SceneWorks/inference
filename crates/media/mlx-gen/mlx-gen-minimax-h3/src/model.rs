@@ -325,6 +325,19 @@ impl Generator for MiniMaxH3 {
         req: &mlx_gen::GenerationRequest,
         on_progress: &mut dyn FnMut(mlx_gen::Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &mlx_gen::GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        _observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(mlx_gen::Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
             self.generate_with_report(req, &mut |event| {
                 mlx_gen::video_execution::without_capture(|| on_progress(event));
@@ -414,6 +427,17 @@ impl Generator for MiniMaxH3 {
             self.memory_tier,
             context,
         )
+    }
+
+    /// Open the request execution handle the accepted selection needs, re-running the safety check
+    /// first so a caller that skipped it cannot open a handle over a refused selection.
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &mlx_gen::gen_core::MemoryRunContext,
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(&self.memory_strategy, self.memory_tier, context)
     }
 
     /// Open the request scope the accepted selection needs, re-running the safety check first so a
