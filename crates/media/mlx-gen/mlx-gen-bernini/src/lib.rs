@@ -327,7 +327,7 @@ mod explicit_registry_tests {
     /// `memory_strategy.rs` has declared the full five-rung ladder since sc-15528, but both loaders
     /// used `mlx_gen::impl_generator!`, which emits only `descriptor`/`validate`/`generate`. The
     /// loaded generators therefore inherited the `Generator` memory defaults — contract `None`, a
-    /// safety check rejecting every optimized strategy, and `begin_memory_strategy_request` returning
+    /// safety check rejecting every optimized strategy, and `prepare_memory_execution` returning
     /// `Ok(None)` — so the production route reached NONE of the declared rungs while registry
     /// conformance walked a contract nothing loaded could serve.
     ///

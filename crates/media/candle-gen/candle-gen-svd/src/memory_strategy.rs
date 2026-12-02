@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use candle_gen::gen_core::{
     self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryContractSurfaceSelector,
     MemoryContractSurfaceTier, MemoryFormulaVariable, MemoryNumericTier, MemoryProviderContract,
-    MemoryRequestScope, MemoryRunContext, MemorySafetyDecision, MemoryStrategy, OffloadPolicy,
-    Precision, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, OffloadPolicy, Precision,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
     RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
     RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
     RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
@@ -780,60 +780,6 @@ impl Drop for ActiveSvdEvidenceGuard {
     fn drop(&mut self) {
         self.clear();
     }
-}
-
-pub fn begin_request<'a>(
-    prepared: &'a PreparedSvdMemory,
-    device: candle_gen::candle_core::Device,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + 'a>>> {
-    validate_context(prepared, context)?;
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        crate::MODEL_ID,
-        device.clone(),
-        context.geometry,
-        prepared.contract.generation_memory(&context.selection),
-        false,
-        0,
-        |_pid, _edge, _overlap| {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: bounded decode is Missing",
-                crate::MODEL_ID
-            )))
-        },
-    )?;
-    config.default_frames = context.geometry.frames;
-    let active_guard = Arc::new(Mutex::new(ActiveSvdEvidenceGuard::default()));
-    let prepared_for_validate = prepared.clone();
-    let evidence_for_validate = context.evidence_revision.clone();
-    config.set_request_validator(move |request| {
-        let actual = request_evidence_revision(&prepared_for_validate, request)?;
-        if actual != evidence_for_validate {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: request axes crossed after admission",
-                crate::MODEL_ID
-            )));
-        }
-        Ok(())
-    });
-    let prepared_for_hook = prepared.clone();
-    let guard_for_hook = Arc::clone(&active_guard);
-    config.set_post_configure_hook(move |request| {
-        let actual = request_evidence_revision(&prepared_for_hook, request)?;
-        candle_gen::lock_recover(&guard_for_hook).arm(actual)
-    });
-    let core = candle_gen::request_scope::CandleRequestScopeCore::with_outcome_cleanup(
-        config,
-        move |_| {
-            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
-            )
-            .map_err(candle_gen::gen_core::Error::from);
-            candle_gen::lock_recover(&active_guard).clear();
-            sync
-        },
-    );
-    Ok(Some(Box::new(core)))
 }
 
 pub fn prepare_execution(

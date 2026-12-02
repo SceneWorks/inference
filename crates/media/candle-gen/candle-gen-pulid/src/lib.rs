@@ -58,7 +58,6 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::PULID_MEMORY_REGISTRATION)
-        .register_memory_behavior(memory_strategy::PULID_MEMORY_BEHAVIOR)
         .register_memory_execution(memory_strategy::pulid_memory_execution())
 }
 
@@ -93,9 +92,6 @@ mod explicit_registry_tests {
         let surface_registry = builder.build().unwrap();
         assert!(surface_registry
             .memory_strategy_registrations()
-            .any(|r| r.provider_id == "pulid_flux"));
-        assert!(surface_registry
-            .memory_behavior_registrations()
             .any(|r| r.provider_id == "pulid_flux"));
         assert!(surface_registry
             .memory_execution_registrations()

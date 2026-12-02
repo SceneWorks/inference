@@ -182,10 +182,9 @@ use mlx_gen::gen_core::MemoryStrategySupport;
 use mlx_gen::gen_core::{
     self, adapter_stack_resident_bytes, AdapterResidencyMode, ComponentLifetimes,
     Error as CoreError, MemoryAssetFacts, MemoryBehaviorFixture, MemoryComponentKind,
-    MemoryFormulaVariable, MemoryMode, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
-    MemoryStrategy, PrefixKvCacheMode, ResidentRequestMemory, Result as CoreResult,
-    RouteMemoryRuntimeFacts,
+    MemoryFormulaVariable, MemoryMode, MemoryProviderContract, MemoryResidentComponent,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, PrefixKvCacheMode,
+    ResidentRequestMemory, Result as CoreResult, RouteMemoryRuntimeFacts,
 };
 use mlx_gen::{LoadSpec, WeightsSource};
 
@@ -2127,91 +2126,12 @@ fn prepare_execution_with_cleanup(
     )
 }
 
-pub(crate) fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        MODEL_ID,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-/// [`registered_begin_request`] for the distilled Turbo id (sc-25900).
-pub(crate) fn registered_begin_turbo_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        TURBO_MODEL_ID,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: gen_core::MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    begin_request_for(provider_id, spec, contract, context)
-}
-
-/// The executable admission seam both engine ids share; `provider_id` only labels the scope.
-pub(crate) fn begin_request_for(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    mlx_gen::request_scope::begin_scope(
-        safety_check(spec, contract, context),
-        mlx_gen::request_scope::MlxScopeCleanup::Device,
-        move || {
-            mlx_gen::request_scope::MlxRequestScopeConfig::new(
-                provider_id,
-                context.geometry,
-                contract.generation_memory(&context.selection),
-                context.use_pid,
-                crate::config::TransformerConfig::production().num_layers,
-                move |use_pid, edge, overlap| {
-                    if use_pid {
-                        return Err(CoreError::Unsupported(format!(
-                            "{provider_id}: there is no PiD decoder on this route"
-                        )));
-                    }
-                    validate_decode(provider_id, Some(edge), Some(overlap))
-                },
-            )
-        },
-    )
-}
-
 /// The shared-ladder registration pair this provider publishes.
 pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
     provider_id: MODEL_ID,
     contract: |spec| memory_strategy_contract(MODEL_ID, spec),
     safety_check,
 };
-
-/// Behaviour registration: the provider-owned valid fixtures and the executable admission seam.
-pub const MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
-    };
 
 /// Execution registration for the base Qwen-Image 2.1 provider (`SW-7014`).
 pub const MEMORY_EXECUTION_REGISTRATION: gen_core::MemoryExecutionRegistration =
@@ -2228,14 +2148,6 @@ pub const TURBO_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Me
     contract: |spec| memory_strategy_contract(TURBO_MODEL_ID, spec),
     safety_check,
 };
-
-/// [`MEMORY_BEHAVIOR_REGISTRATION`] for the distilled Turbo id (sc-25900).
-pub const TURBO_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: TURBO_MODEL_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_turbo_request,
-    };
 
 /// Execution registration for the distilled Turbo Qwen-Image 2.1 provider (`SW-7014`).
 pub const TURBO_MEMORY_EXECUTION_REGISTRATION: gen_core::MemoryExecutionRegistration =
@@ -2659,10 +2571,10 @@ mod tests {
                 height: edge,
                 ..Default::default()
             };
-            match registered_begin_request(&spec, &contract, &context).unwrap() {
-                Some(mut scope) => {
-                    scope.configure_request(&mut request).unwrap();
-                    scope.finish(MemoryRunOutcome::Complete).unwrap();
+            match registered_prepare_execution(&spec, &contract, &context).unwrap() {
+                Some(mut handle) => {
+                    handle.apply_to_request(&mut request).unwrap();
+                    handle.finish(MemoryRunOutcome::Complete).unwrap();
                 }
                 None => assert_eq!(strategy, MemoryStrategy::Resident),
             }
@@ -3053,14 +2965,14 @@ mod tests {
             "a one-reference transparent edit must be admitted"
         );
 
-        let mut scope = registered_begin_request(&spec, &contract, &context)
+        let mut handle = registered_prepare_execution(&spec, &contract, &context)
             .unwrap()
-            .expect("this provider publishes a request scope");
+            .expect("this provider publishes a prepared execution handle");
         let mut executing = transparent.clone();
-        scope.configure_request(&mut executing).expect(
-            "the admitted transparent-reference request must pass the scope's geometry gate",
+        handle.apply_to_request(&mut executing).expect(
+            "the admitted transparent-reference request must pass the execution's geometry gate",
         );
-        scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
 
         // 3. ...and it is priced with exactly one fitted reference block.
         let bare = joint_tokens(2048, 2048, 0, 0);

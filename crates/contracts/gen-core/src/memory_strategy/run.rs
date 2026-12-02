@@ -1,4 +1,4 @@
-//! Per-run context, behavior routes, byte totals, and the provider request-scope lifecycle.
+//! Per-run context, behavior routes, byte totals, and the provider execution/observer lifecycle.
 
 use super::*;
 use crate::GenerationMemory;
@@ -67,8 +67,8 @@ impl MemoryRunContext {
 
     /// Attach a resolved `low_res_start` plan and transition pricing posture directly to this
     /// [`MemoryRunContext`] so engine-side request admission (`registered_safety_check`,
-    /// `safety_check`, `validate_context`, `begin_request`, and `configure_request`) enforces
-    /// incremental transition workspace pricing (`SW-7216`).
+    /// `safety_check`, `validate_context`, and `prepare_execution`) enforces incremental transition
+    /// workspace pricing (`SW-7216`).
     pub fn with_low_res_start(
         mut self,
         plan: crate::ResolvedLowResStartPlan,
@@ -231,63 +231,7 @@ pub fn checked_byte_total(
     })
 }
 
-/// Forward the five pure pass-through [`MemoryRequestScope`] hooks — `enter_phase`, `leave_phase`,
-/// `configure_decode`, `configure_attention` and `materialize_transformer_window` — to a wrapped
-/// scope field (sc-27424, sc-27341).
-///
-/// Invoke it inside an `impl MemoryRequestScope for Wrapper { .. }` block, naming the field that
-/// holds the backend's shared request-scope core (or any other `MemoryRequestScope`); the trait must
-/// be in scope at the call site, which implementing it by name already guarantees. The wrapper still
-/// writes `configure_request` and `finish` itself, since those are where wrappers add their checks.
-///
-/// It deliberately does **not** forward `configure_admitted_request`. That method has a refusing
-/// default, and forwarding it blindly would let the immutable admitted path bypass whatever the
-/// wrapper's `configure_request` checks (an evidence revision, an overlay or source receipt). A
-/// wrapper that supports the admitted path opts in by writing it.
-#[macro_export]
-macro_rules! delegate_memory_request_scope {
-    ($field:ident) => {
-        fn enter_phase(&mut self, phase: $crate::MemoryPhase) -> $crate::Result<()> {
-            self.$field.enter_phase(phase)
-        }
-
-        fn enter_render_phase(
-            &mut self,
-            phase: $crate::MemoryPhase,
-            identity: &$crate::render::RenderPhaseIdentity,
-        ) -> $crate::Result<()> {
-            self.$field.enter_render_phase(phase, identity)
-        }
-
-        fn leave_phase(&mut self, phase: $crate::MemoryPhase) -> $crate::Result<()> {
-            self.$field.leave_phase(phase)
-        }
-
-        fn configure_decode(
-            &mut self,
-            tile_edge: u32,
-            overlap: u32,
-            geometry: $crate::MemoryGeometry,
-        ) -> $crate::Result<()> {
-            self.$field.configure_decode(tile_edge, overlap, geometry)
-        }
-
-        fn configure_attention(&mut self, chunk_size: u32) -> $crate::Result<()> {
-            self.$field.configure_attention(chunk_size)
-        }
-
-        fn materialize_transformer_window(
-            &mut self,
-            first_block: u32,
-            block_count: u32,
-        ) -> $crate::Result<()> {
-            self.$field
-                .materialize_transformer_window(first_block, block_count)
-        }
-    };
-}
-
-/// Terminal cleanup reason supplied to a request scope.
+/// Terminal cleanup reason supplied to a [`RequestExecutionGuard`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MemoryRunOutcome {
     Complete,
@@ -295,54 +239,8 @@ pub enum MemoryRunOutcome {
     Error { message: String },
 }
 
-/// Tensor-neutral lifecycle scope implemented by adopting providers.
-pub trait MemoryRequestScope {
-    /// Translate the selected strategy into the provider's existing request controls. This is the
-    /// executable bridge for providers that predate the shared contract.
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> Result<()>;
-    /// Configure an ALREADY canonical, admission-bound immutable request. No
-    /// media/prompt clone and no fabricated metadata carrier is permitted.
-    /// Existing providers keep the old mutable contract unless they explicitly
-    /// implement this source-backed path; unsupported stops before generation.
-    fn configure_admitted_request(&mut self, _request: &GenerationRequest) -> Result<()> {
-        Err(Error::Unsupported(
-            "provider lifecycle does not support immutable admitted configuration".into(),
-        ))
-    }
-    fn enter_phase(&mut self, phase: MemoryPhase) -> Result<()>;
-    /// Enter a runner stage at its actual packed-stream geometry under this scope's
-    /// admitted selection. Legacy callers and providers retain the plain phase hook.
-    fn enter_render_phase(
-        &mut self,
-        phase: MemoryPhase,
-        _identity: &crate::render::RenderPhaseIdentity,
-    ) -> Result<()> {
-        self.enter_phase(phase)
-    }
-    /// The actual temporal latent extent can differ from the physical frame count in the phase identity.
-    fn enter_video_phase(
-        &mut self,
-        identity: &crate::render::RenderPhaseIdentity,
-        _latent_frames: u32,
-    ) -> Result<()> {
-        self.enter_render_phase(MemoryPhase::Denoise, identity)
-    }
-    fn leave_phase(&mut self, phase: MemoryPhase) -> Result<()>;
-    fn configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        geometry: MemoryGeometry,
-    ) -> Result<()>;
-    fn configure_attention(&mut self, chunk_size: u32) -> Result<()>;
-    fn materialize_transformer_window(&mut self, first_block: u32, block_count: u32) -> Result<()>;
-    /// Must be called exactly once on success, cancellation, or error. Providers synchronize and
-    /// release active phases/windows according to [`MemoryRuntimeSemantics`].
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> Result<()>;
-}
-
 // -------------------------------------------------------------------------------------------------
-// SW-7014 (`ENG-13`): Clean Replacement API for MemoryRequestScope
+// SW-7014 (`ENG-13`): PreparedMemoryExecution, RequestExecutionGuard, PhaseObserver
 // -------------------------------------------------------------------------------------------------
 
 /// Admitted, immutable per-request memory execution plan (`SW-7014` / `ENG-13`).
@@ -357,6 +255,11 @@ pub struct PreparedMemoryExecution {
     pub provider_id: std::borrow::Cow<'static, str>,
     pub selection: MemorySelection,
     pub geometry: MemoryGeometry,
+    /// Optional request-level reference count override verified by [`Self::validate_request`]
+    /// while [`PreparedExecutionObserver`] continues validating exact hook geometry against
+    /// [`Self::geometry`] (used when routes like Bernini accept clip references distinct from the
+    /// request-owned conditioning reference count).
+    pub request_reference_count: Option<u32>,
     pub load_shape: LoadShape,
     pub mode: MemoryMode,
     pub use_pid: bool,
@@ -457,6 +360,7 @@ impl PreparedMemoryExecution {
             provider_id: std::borrow::Cow::Owned(contract.provider_id.clone()),
             selection: context.selection.clone(),
             geometry: context.geometry,
+            request_reference_count: None,
             load_shape: context.load_shape,
             mode: context.mode.clone(),
             use_pid: context.use_pid,
@@ -495,6 +399,11 @@ impl PreparedMemoryExecution {
 
     pub fn with_default_frames(mut self, default_frames: u32) -> Self {
         self.default_frames = default_frames.max(1);
+        self
+    }
+
+    pub fn with_request_reference_count(mut self, reference_count: u32) -> Self {
+        self.request_reference_count = Some(reference_count);
         self
     }
 
@@ -617,12 +526,15 @@ impl PreparedMemoryExecution {
             )));
         }
         // `MemoryGeometry::batch` is the admitted maximum; a request may use any non-zero prefix.
+        let expected_references = self
+            .request_reference_count
+            .unwrap_or(self.geometry.reference_count);
         if request.width != self.geometry.width
             || request.height != self.geometry.height
             || request.count == 0
             || request.count > self.geometry.batch
             || request.frames.unwrap_or(self.default_frames) != self.geometry.frames
-            || request.memory_reference_count() != self.geometry.reference_count
+            || request.memory_reference_count() != expected_references
         {
             return Err(Error::Unsupported(format!(
                 "{}: request geometry {}x{}x{} frames={} references={} does not fit admitted {}x{}x{} frames={} references={}",
@@ -636,7 +548,7 @@ impl PreparedMemoryExecution {
                 self.geometry.height,
                 self.geometry.batch,
                 self.geometry.frames,
-                self.geometry.reference_count
+                expected_references
             )));
         }
         Ok(())
@@ -753,7 +665,7 @@ impl PreparedMemoryExecution {
         self.validate_geometry(geometry)
     }
 
-    /// Validate R2 bounded-decode geometry and `(tile_edge, overlap)` when configured.
+    /// Validate R2 bounded-decode geometry and `(tile_edge, overlap)` when bounded decode is admitted.
     pub fn validate_decode(
         &self,
         tile_edge: u32,
@@ -761,13 +673,17 @@ impl PreparedMemoryExecution {
         geometry: MemoryGeometry,
     ) -> Result<()> {
         self.validate_geometry(geometry)?;
-        if let Some((expected_edge, expected_overlap)) = self.decode_tile {
-            if (tile_edge, overlap) != (expected_edge, expected_overlap) {
-                return Err(Error::Unsupported(format!(
-                    "{}: decode tile {tile_edge}/{overlap} does not match admitted {expected_edge}/{expected_overlap}",
-                    self.provider_id
-                )));
-            }
+        let Some((expected_edge, expected_overlap)) = self.decode_tile else {
+            return Err(Error::Unsupported(format!(
+                "{}: bounded decode was not admitted",
+                self.provider_id
+            )));
+        };
+        if (tile_edge, overlap) != (expected_edge, expected_overlap) {
+            return Err(Error::Unsupported(format!(
+                "{}: decode tile {tile_edge}/{overlap} does not match admitted {expected_edge}/{expected_overlap}",
+                self.provider_id
+            )));
         }
         Ok(())
     }
@@ -821,8 +737,8 @@ impl PreparedMemoryExecution {
     }
 }
 
-/// RAII request-execution lifecycle guard replacing legacy `MemoryRequestScope::finish` + `Drop`
-/// cleanup, TLS authorization guards, and `AdmissionRegistry` lease release (`SW-7014`).
+/// RAII request-execution lifecycle guard managing cleanup, TLS authorization guards, and
+/// `AdmissionRegistry` lease release (`SW-7014`).
 pub trait RequestExecutionGuard {
     /// Validate provider-specific request invariants and arm request-scoped TLS / lease state
     /// right before applying ladder controls to `request`.
@@ -1051,7 +967,7 @@ impl<'a> MemoryRunHandle<'a> {
     }
 }
 
-/// Lightweight phase-boundary & bounded-hook observer replacing `MemoryRequestScope` on
+/// Lightweight phase-boundary & bounded-hook observer for
 /// [`RenderRun`](crate::RenderRun) and [`VideoRenderPlan`](crate::VideoRenderPlan) (`SW-7014` /
 /// `MEM-5`).
 pub trait PhaseObserver {
@@ -1230,11 +1146,12 @@ impl PhaseObserver for PreparedExecutionObserver<'_> {
         overlap: u32,
         geometry: MemoryGeometry,
     ) -> Result<()> {
-        self.execution
-            .validate_decode(tile_edge, overlap, geometry)?;
+        self.execution.validate_geometry(geometry)?;
         if let Some(validate) = &self.decode_validator {
             validate(self.execution.use_pid, tile_edge, overlap)?;
         }
+        self.execution
+            .validate_decode(tile_edge, overlap, geometry)?;
         if let Some(inner) = self.inner.as_deref_mut() {
             inner.on_configure_decode(tile_edge, overlap, geometry)?;
         }
@@ -1260,53 +1177,5 @@ impl PhaseObserver for PreparedExecutionObserver<'_> {
             inner.on_materialize_transformer_window(first_block, block_count)?;
         }
         Ok(())
-    }
-}
-
-/// Temporary Slices A–C compatibility bridge adapting a legacy `&mut dyn MemoryRequestScope` into a
-/// [`PhaseObserver`]. Deleted in Slice D alongside `MemoryRequestScope`.
-pub struct LegacyScopePhaseObserver<'a>(pub &'a mut dyn MemoryRequestScope);
-
-impl PhaseObserver for LegacyScopePhaseObserver<'_> {
-    fn on_enter_phase(
-        &mut self,
-        phase: MemoryPhase,
-        identity: &crate::render::RenderPhaseIdentity,
-    ) -> Result<()> {
-        self.0.enter_render_phase(phase, identity)
-    }
-
-    fn on_enter_video_phase(
-        &mut self,
-        identity: &crate::render::RenderPhaseIdentity,
-        latent_frames: u32,
-    ) -> Result<()> {
-        self.0.enter_video_phase(identity, latent_frames)
-    }
-
-    fn on_leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
-        self.0.leave_phase(phase)
-    }
-
-    fn on_configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        geometry: MemoryGeometry,
-    ) -> Result<()> {
-        self.0.configure_decode(tile_edge, overlap, geometry)
-    }
-
-    fn on_configure_attention(&mut self, chunk_size: u32) -> Result<()> {
-        self.0.configure_attention(chunk_size)
-    }
-
-    fn on_materialize_transformer_window(
-        &mut self,
-        first_block: u32,
-        block_count: u32,
-    ) -> Result<()> {
-        self.0
-            .materialize_transformer_window(first_block, block_count)
     }
 }

@@ -987,20 +987,7 @@ impl Generator for Scail2 {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        self.generate_with_scoped_execution_report(req, None, on_progress)
-    }
-
-    fn generate_with_scoped_execution_report(
-        &self,
-        req: &GenerationRequest,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_with_memory_execution(req, None, observer, on_progress)
+        self.generate_with_memory_execution(req, None, None, on_progress)
     }
 
     fn generate_with_memory_execution(
@@ -1050,16 +1037,6 @@ impl Generator for Scail2 {
             },
             |memory| crate::memory_strategy::safety_check(memory, context),
         )
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        let Some(memory) = &self.memory_strategy else {
-            return Ok(None);
-        };
-        crate::memory_strategy::begin_request(memory, self.device.clone(), context)
     }
 
     fn prepare_memory_execution(

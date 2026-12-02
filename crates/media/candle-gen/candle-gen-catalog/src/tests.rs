@@ -888,6 +888,7 @@ fn every_registered_memory_strategy_rejects_cross_route_decode_geometry() {
         "/nonexistent".into(),
     ));
     gen_core_testkit::memory_strategy_registry_conformance(&registry, &spec);
+    gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
 }
 
 #[test]
@@ -2110,7 +2111,7 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
     let mut cuda_gated = BTreeSet::new();
     let mut surface_registered = BTreeSet::new();
     let mut cuda_descriptor_surface_registered = BTreeSet::new();
-    let mut cuda_behavior_crates = BTreeSet::new();
+    let mut cuda_execution_crates = BTreeSet::new();
     let mut crate_dirs: Vec<_> = std::fs::read_dir(candle_gen_root)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -2156,14 +2157,6 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
             .any(|stripped| file_has_cuda_gated_registration(stripped));
         if has_cuda_gate {
             cuda_gated.insert(dir.clone());
-            let with_behavior_calls: usize = stripped_sources
-                .iter()
-                .map(|s| s.matches(".with_memory_behavior_registration(").count())
-                .sum();
-            let surface_behavior_calls: usize = stripped_sources
-                .iter()
-                .map(|s| s.matches(".register_memory_behavior(").count())
-                .sum();
             let with_execution_calls: usize = stripped_sources
                 .iter()
                 .map(|s| s.matches(".with_memory_execution_registration(").count())
@@ -2172,21 +2165,8 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
                 .iter()
                 .map(|s| s.matches(".register_memory_execution(").count())
                 .sum();
-            if with_behavior_calls > 0 {
-                cuda_behavior_crates.insert(dir.clone());
-                assert!(
-                    surface_behavior_calls >= with_behavior_calls,
-                    "{dir} registers {with_behavior_calls} CUDA memory behavior(s) via \
-                     .with_memory_behavior_registration(...) but only {surface_behavior_calls} via \
-                     .register_memory_behavior(...) in non-test sources; hosted candle-cuda export \
-                     would diverge from live runtime-cuda on memory.has_memory_behavior"
-                );
-                assert_eq!(
-                    with_execution_calls, with_behavior_calls,
-                    "{dir} registers {with_behavior_calls} CUDA memory behavior(s) via \
-                     .with_memory_behavior_registration(...) but {with_execution_calls} via \
-                     .with_memory_execution_registration(...)"
-                );
+            if with_execution_calls > 0 {
+                cuda_execution_crates.insert(dir.clone());
                 assert!(
                     surface_execution_calls >= with_execution_calls,
                     "{dir} registers {with_execution_calls} CUDA memory execution(s) via \
@@ -2227,43 +2207,41 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
         "cuda_descriptor_provider_registry must invoke register_memory_contract_surfaces for every CUDA-gated crate"
     );
     assert!(
-        cuda_behavior_crates.len() >= 11,
-        "expected at least 11 CUDA-gated crates with memory behaviors, got {cuda_behavior_crates:?}"
+        cuda_execution_crates.len() >= 11,
+        "expected at least 11 CUDA-gated crates with memory executions, got {cuda_execution_crates:?}"
     );
 
-    // Runtime parity check: cuda_descriptor_provider_registry() must register MemoryBehaviorRegistration
-    // for every route in the 11 CUDA-gated behavior-bearing crates (all 20 generator routes across
+    // Runtime parity check: cuda_descriptor_provider_registry() must register MemoryExecutionRegistration
+    // for every route in the 11 CUDA-gated execution-bearing crates (all 20 generator routes across
     // flux, flux2, krea, lens, mage, qwen-image, z-image plus bernini, ltx, minimax-h3, wan, and
     // the 3 composed edit/control routes).
     let cuda_descriptor_registry = super::cuda_descriptor_provider_registry()
         .expect("cuda_descriptor_provider_registry must compose cleanly");
-    let registered_behaviors: BTreeSet<&str> = cuda_descriptor_registry
-        .memory_behavior_registrations()
-        .map(|b| b.provider_id)
-        .collect();
     let registered_executions: BTreeSet<&str> = cuda_descriptor_registry
         .memory_execution_registrations()
         .map(|e| e.provider_id)
         .collect();
-    assert_eq!(
-        registered_executions, registered_behaviors,
-        "cuda_descriptor_provider_registry() memory_execution_registrations must match memory_behavior_registrations"
-    );
     let provider_registry =
         super::provider_registry().expect("provider_registry must compose cleanly");
-    let provider_behaviors: BTreeSet<&str> = provider_registry
-        .memory_behavior_registrations()
-        .map(|b| b.provider_id)
-        .collect();
     let provider_executions: BTreeSet<&str> = provider_registry
         .memory_execution_registrations()
         .map(|e| e.provider_id)
         .collect();
-    assert_eq!(
-        provider_executions, provider_behaviors,
-        "provider_registry() memory_execution_registrations must match memory_behavior_registrations"
+    assert!(
+        provider_executions.is_subset(&registered_executions),
+        "cuda_descriptor_provider_registry() must contain every provider_registry() execution registration"
     );
-    for expected_behavior_id in [
+    #[cfg(feature = "cuda")]
+    assert_eq!(
+        registered_executions, provider_executions,
+        "cuda_descriptor_provider_registry() memory_execution_registrations must match provider_registry() under --features cuda"
+    );
+    #[cfg(not(feature = "cuda"))]
+    assert!(
+        registered_executions.len() > provider_executions.len(),
+        "cuda_descriptor_provider_registry() must surface CUDA-gated execution registrations on non-CUDA builds"
+    );
+    for expected_execution_id in [
         "flux1_schnell",
         "flux1_dev",
         "flux2_dev",
@@ -2293,12 +2271,8 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
         "wan2_2_i2v_14b",
     ] {
         assert!(
-            registered_behaviors.contains(expected_behavior_id),
-            "cuda_descriptor_provider_registry() is missing MemoryBehaviorRegistration for `{expected_behavior_id}`"
-        );
-        assert!(
-            registered_executions.contains(expected_behavior_id),
-            "cuda_descriptor_provider_registry() is missing MemoryExecutionRegistration for `{expected_behavior_id}`"
+            registered_executions.contains(expected_execution_id),
+            "cuda_descriptor_provider_registry() is missing MemoryExecutionRegistration for `{expected_execution_id}`"
         );
     }
 

@@ -204,7 +204,6 @@ pub(crate) fn route_base() -> mlx_gen::gen_core::RouteRecord {
         .with_render_plan(compile_render_plan)
         .with_memory_registration(BASE_MEMORY_REGISTRATION)
         .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-        .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR_REGISTRATION)
         .with_memory_execution_registration(BASE_MEMORY_EXECUTION_REGISTRATION),
     }
 }
@@ -249,7 +248,6 @@ pub(crate) fn route_sprint() -> mlx_gen::gen_core::RouteRecord {
     .with_activation_memory(crate::SPRINT_ACTIVATION_MEMORY_REGISTRATION.anchor)
     .with_memory_registration(SPRINT_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(SPRINT_MEMORY_BEHAVIOR_REGISTRATION)
     .with_memory_execution_registration(SPRINT_MEMORY_EXECUTION_REGISTRATION);
     route
 }
@@ -794,22 +792,8 @@ impl Generator for Sana {
             return Ok(mlx_gen::gen_core::GenerationReport::from_output(output));
         }
         let plan = compile_trajectory_for(&self.descriptor, req)?;
-        self.generate_planned(req, &plan, None, on_progress)
-    }
-
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
         mlx_gen::image_execution::without_capture(|| {
-            self.generate_planned_with_memory_execution(req, plan, None, observer, on_progress)
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
         })
     }
 
@@ -890,20 +874,6 @@ impl Generator for Sana {
         self.generate_planned_with_execution(req, &plan, execution, observer, on_progress)
     }
 
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
-        self.generate_planned_with_execution(req, plan, None, observer, on_progress)
-    }
-
     fn generate_planned_with_execution(
         &self,
         req: &GenerationRequest,
@@ -946,19 +916,6 @@ impl Generator for Sana {
         context: &mlx_gen::gen_core::MemoryRunContext,
     ) -> mlx_gen::gen_core::MemorySafetyDecision {
         crate::memory_strategy::safety_check(&self.loaded_spec, &self.memory_strategy, context)
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        crate::memory_strategy::begin_request(
-            self.descriptor.id,
-            &self.loaded_spec,
-            &self.memory_strategy,
-            context,
-        )
     }
 
     fn prepare_memory_execution(
@@ -1366,14 +1323,6 @@ pub const BASE_MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
         contract: |spec| crate::memory_strategy::memory_strategy_contract(MODEL_ID, spec),
         safety_check: crate::memory_strategy::safety_check,
     };
-pub const BASE_MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(MODEL_ID, spec, contract, context)
-        },
-    };
 pub const BASE_MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration =
     mlx_gen::gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID,
@@ -1387,19 +1336,6 @@ pub const SPRINT_MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
         provider_id: SPRINT_MODEL_ID,
         contract: |spec| crate::memory_strategy::memory_strategy_contract(SPRINT_MODEL_ID, spec),
         safety_check: crate::memory_strategy::safety_check,
-    };
-pub const SPRINT_MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
-        provider_id: SPRINT_MODEL_ID,
-        valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(
-                SPRINT_MODEL_ID,
-                spec,
-                contract,
-                context,
-            )
-        },
     };
 pub const SPRINT_MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration =
     mlx_gen::gen_core::MemoryExecutionRegistration {

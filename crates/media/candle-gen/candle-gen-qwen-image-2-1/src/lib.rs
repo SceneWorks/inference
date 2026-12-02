@@ -273,7 +273,6 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 .with_render_plan(compile_render_plan)
                 .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
                 .with_memory_registration(memory_strategy::MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR_REGISTRATION)
                 .with_memory_execution_registration(
                     memory_strategy::memory_execution_registration(),
                 ),
@@ -286,9 +285,6 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 .with_render_plan(compile_render_plan_turbo)
                 .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
                 .with_memory_registration(memory_strategy::TURBO_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(
-                    memory_strategy::TURBO_MEMORY_BEHAVIOR_REGISTRATION,
-                )
                 .with_memory_execution_registration(
                     memory_strategy::turbo_memory_execution_registration(),
                 ),
@@ -718,23 +714,6 @@ impl Generator for QwenImage21 {
         )
     }
 
-    /// The registered executable seam (`memory_strategy::registered_begin_request`) on the
-    /// loaded generator: the scope's `configure_request` writes the admitted
-    /// `GenerationMemory` onto the request, which [`Self::generate`] then honours — staged
-    /// residency through [`Residency::stage_driver`], bounded decode through
-    /// [`pipeline::decode_tiling`].
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        memory_strategy::begin_request_for(
-            self.variant.id(),
-            &self.spec,
-            &self.memory_strategy,
-            context,
-        )
-    }
-
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
         validate_request_with_schedule(
             self.variant,
@@ -781,18 +760,6 @@ impl Generator for QwenImage21 {
             .map_err(|error| labelled(self.variant.id(), error.into()))
     }
 
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        self.check_planned_request(req, plan)?;
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
-        self.finish_planned_report(plan, self.generate_impl(req, Some(&run), None, on_progress))
-    }
-
     fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -823,21 +790,6 @@ impl Generator for QwenImage21 {
             plan,
             self.generate_impl(req, Some(&run), execution, on_progress),
         )
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            candle_gen::execution::unobserved_adapters(
-                self.spec.adapters.len(),
-                "candle-gen-qwen-image-2-1/src/lib.rs",
-            );
-        })
     }
 
     fn generate_planned_with_execution(
@@ -1501,10 +1453,8 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
-        .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR_REGISTRATION)
         .register_memory_execution(memory_strategy::memory_execution_registration())
         .register_memory_strategy(memory_strategy::TURBO_MEMORY_REGISTRATION)
-        .register_memory_behavior(memory_strategy::TURBO_MEMORY_BEHAVIOR_REGISTRATION)
         .register_memory_execution(memory_strategy::turbo_memory_execution_registration())
 }
 

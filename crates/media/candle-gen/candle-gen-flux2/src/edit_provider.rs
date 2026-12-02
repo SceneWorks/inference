@@ -240,32 +240,6 @@ impl candle_gen::gen_core::Generator for Flux2EditGenerator {
         })
     }
 
-    fn generate_planned(
-        &self,
-        req: &candle_gen::gen_core::GenerationRequest,
-        plan: &candle_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(candle_gen::gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn candle_gen::gen_core::PhaseObserver);
-        self.generate_planned_inner(req, plan, None, observer, on_progress)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &candle_gen::gen_core::GenerationRequest,
-        plan: &candle_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            candle_gen::execution::policy("flux2/edit_route", self.descriptor.id.into());
-        })
-    }
-
     fn generate_planned_with_memory_execution(
         &self,
         req: &candle_gen::gen_core::GenerationRequest,

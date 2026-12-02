@@ -44,7 +44,7 @@
 //! Every clause inside `route_gate` therefore builds a `CoreError::Msg`, not `CoreError::Unsupported`.
 //! `standard_memory_strategy_safety_check` stringifies a route-gate error into
 //! `MemorySafetyDecision::Reject` immediately (`error.to_string()`), so nothing downstream can read
-//! the type, while `begin_request_with_cleanup` types the surviving string as `Unsupported` once at
+//! the type, while `prepare_execution_with_cleanup` types the surviving string as `Unsupported` once at
 //! the request boundary. Building `Unsupported` inside the closure too doubled the prefix into
 //! `unsupported: unsupported: …` — the same secondary defect SC-20569 fixed in mlx-gen-sensenova.
 
@@ -52,17 +52,17 @@ use mlx_gen::gen_core::{
     adapter_stack_resident_bytes, AdapterResidencyMode, ComponentLifetimes, Error as CoreError,
     MemoryAssetFacts, MemoryBudget, MemoryCalibrationIdentity, MemoryComponentKind,
     MemoryFormulaVariable, MemoryLowResStartContext, MemoryMode, MemoryOptimizationAuthority,
-    MemoryPhase, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
-    MemoryStrategy, ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
-    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
-    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
-    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
-    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
-    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RoutePrerequisiteEdge,
-    RoutePrerequisiteEmission, RouteRecord, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
-    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
-    StagedWeightSchedule, TransformerComponent,
+    MemoryPhase, MemoryPrerequisiteScope, MemoryProviderContract, MemoryResidentComponent,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, ResidentRequestMemory,
+    Result as CoreResult, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RoutePhaseFactsSpec, RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteRecord,
+    RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
+    RouteWindowOverlayPolicy, RouteWindowSequentialOffload, StagedWeightSchedule,
+    TransformerComponent,
 };
 #[cfg(test)]
 use mlx_gen::gen_core::{MemoryFormulaKind, MemoryStrategySupport};
@@ -1161,76 +1161,6 @@ fn prepare_execution_with_cleanup(
     )
 }
 
-pub(crate) fn registered_begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_with_cleanup(
-        provider_id,
-        spec,
-        contract,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::None,
-    )
-}
-
-pub(crate) fn begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    begin_request_with_cleanup(
-        provider_id,
-        spec,
-        contract,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::Device,
-    )
-}
-
-fn begin_request_with_cleanup(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    let validator = flux_low_res_request_validator(
-        provider_id,
-        context.geometry.reference_count > 0 || context.overlay.is_some(),
-        context.low_res_start(),
-        context.predicted_peak_bytes,
-        context.budget,
-        context.geometry.batch,
-    );
-    // The one place a refused route becomes a TYPED error. `MemorySafetyDecision::Reject` carries an
-    // already-rendered string, so the route gate deliberately hands back plain reasons (see
-    // `safety_check`) and the `unsupported: ` prefix is applied exactly once, here.
-    mlx_gen::request_scope::begin_scope(safety_check(spec, contract, context), cleanup, move || {
-        let routes = decode_routes(provider_id)?;
-        let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-            provider_id,
-            context.geometry,
-            contract.generation_memory(&context.selection),
-            context.use_pid,
-            transformer_blocks(),
-            move |use_pid, edge, overlap| {
-                routes
-                    .validate(use_pid, Some(edge), Some(overlap))
-                    .map_err(CoreError::Unsupported)
-            },
-        )?;
-        config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-        config.transformer_window =
-            mlx_gen::request_scope::selected_transformer_window(contract, context);
-        config.set_request_validator(validator);
-        Ok(config)
-    })
-}
-
 /// Rung 3: the shared constrained-budget plan (an unselected request keeps the exact historical
 /// unbounded, uncancellable plan).
 pub(crate) use mlx_gen::request_scope::constrained_attention_plan as attention_plan;
@@ -1552,11 +1482,11 @@ mod tests {
             )
             .unwrap()
             .remove(0);
-            let mut scope =
-                registered_begin_request(provider, &eligible, &contract, &fixture.context)
+            let mut handle =
+                registered_prepare_execution(provider, &eligible, &contract, &fixture.context)
                     .unwrap()
                     .unwrap();
-            scope.configure_request(&mut fixture.request).unwrap();
+            handle.apply_to_request(&mut fixture.request).unwrap();
             let memory = fixture.request.memory.expect("rung4 request memory");
             assert!(memory.stage_residency);
             assert!(memory.stream_transformer_blocks);
@@ -1568,9 +1498,14 @@ mod tests {
                 memory.transformer_window_component,
                 Some(TransformerComponent::Dit)
             );
-            scope
-                .materialize_transformer_window(0, TRANSFORMER_WINDOW_SIZE)
-                .unwrap();
+            {
+                use mlx_gen::gen_core::PhaseObserver;
+                handle
+                    .execution()
+                    .observer()
+                    .on_materialize_transformer_window(0, TRANSFORMER_WINDOW_SIZE)
+                    .unwrap();
+            }
         }
 
         let resident = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()))
@@ -2112,7 +2047,7 @@ mod tests {
                         "{label}"
                     );
                     assert!(
-                        begin_request(crate::FLUX1_DEV_ID, &spec, &contract, &context)
+                        prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &context)
                             .unwrap_or_else(|error| panic!("{label}: {error}"))
                             .is_some(),
                         "{label}"
@@ -2188,15 +2123,15 @@ mod tests {
                 "{label}: structural refusal must survive the legacy degrade"
             );
             assert!(
-                begin_request(crate::FLUX1_DEV_ID, &spec, &contract, &context).is_err(),
+                prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &context).is_err(),
                 "{label}"
             );
         }
     }
 
-    /// sc-20569 twin secondary: `begin_request` used to double-stringify a route-gate refusal —
+    /// sc-20569 twin secondary: `prepare_execution` used to double-stringify a route-gate refusal —
     /// `standard_memory_strategy_safety_check` renders the route gate's error into
-    /// `MemorySafetyDecision::Reject` once (`error.to_string()`), and `begin_request_with_cleanup`
+    /// `MemorySafetyDecision::Reject` once (`error.to_string()`), and `prepare_execution_with_cleanup`
     /// typed that already-rendered string as `Unsupported` again, printing
     /// `unsupported: unsupported: flux1_dev: …`. Exactly one prefix must reach the caller.
     #[test]
@@ -2210,7 +2145,7 @@ mod tests {
         let mut context = route_context(&contract, MemoryStrategy::BoundedAttention, tier);
         context.geometry.width = 768;
         context.geometry.height = 768;
-        let error = match begin_request(crate::FLUX1_DEV_ID, &spec, &contract, &context) {
+        let error = match prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &context) {
             Ok(_) => panic!("a measured claim off the campaign cell must still refuse"),
             Err(error) => error.to_string(),
         };
@@ -2227,48 +2162,58 @@ mod tests {
 
     #[test]
     fn request_scope_configures_only_the_declared_attention_budget() {
+        use mlx_gen::gen_core::PhaseObserver;
+
         let spec = sequential_spec();
         let contract = weights_free_memory_strategy_contract(crate::FLUX1_DEV_ID, &spec).unwrap();
         let mut fixture =
             registered_valid_fixture(&spec, &contract, MemoryStrategy::BoundedAttention)
                 .unwrap()
                 .remove(0);
-        let mut scope =
-            registered_begin_request(crate::FLUX1_DEV_ID, &spec, &contract, &fixture.context)
+        let mut handle =
+            registered_prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &fixture.context)
                 .unwrap()
                 .unwrap();
-        scope.configure_request(&mut fixture.request).unwrap();
+        handle.apply_to_request(&mut fixture.request).unwrap();
         let memory = fixture.request.memory.expect("bounded request memory");
         assert!(memory.chunk_attention);
         assert_eq!(memory.attention_chunk_size, Some(ATTENTION_CHUNK_SIZE));
-        scope.configure_attention(ATTENTION_CHUNK_SIZE).unwrap();
-        assert!(scope.configure_attention(ATTENTION_CHUNK_SIZE - 1).is_err());
+        let mut observer = handle.execution().observer();
+        observer
+            .on_configure_attention(ATTENTION_CHUNK_SIZE)
+            .unwrap();
+        assert!(observer
+            .on_configure_attention(ATTENTION_CHUNK_SIZE - 1)
+            .is_err());
     }
 
     #[test]
     fn request_scope_configures_only_native_decode_geometry() {
+        use mlx_gen::gen_core::PhaseObserver;
+
         let spec = sequential_spec();
         let contract = weights_free_memory_strategy_contract(crate::FLUX1_DEV_ID, &spec).unwrap();
         let mut fixture = registered_valid_fixture(&spec, &contract, MemoryStrategy::BoundedDecode)
             .unwrap()
             .remove(0);
-        let mut scope =
-            registered_begin_request(crate::FLUX1_DEV_ID, &spec, &contract, &fixture.context)
+        let mut handle =
+            registered_prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &fixture.context)
                 .unwrap()
                 .unwrap();
-        scope.configure_request(&mut fixture.request).unwrap();
+        handle.apply_to_request(&mut fixture.request).unwrap();
         let memory = fixture.request.memory.expect("bounded request memory");
         assert!(memory.tile_vae_decode);
         let edge = memory.decode_tile_edge.expect("selected native edge");
         let overlap = memory.decode_overlap.expect("selected native overlap");
-        scope
-            .configure_decode(edge, overlap, fixture.context.geometry)
+        let mut observer = handle.execution().observer();
+        observer
+            .on_configure_decode(edge, overlap, fixture.context.geometry)
             .unwrap();
-        assert!(scope
-            .configure_decode(edge + 1, overlap, fixture.context.geometry)
+        assert!(observer
+            .on_configure_decode(edge + 1, overlap, fixture.context.geometry)
             .is_err());
-        assert!(scope
-            .configure_decode(edge, overlap + 1, fixture.context.geometry)
+        assert!(observer
+            .on_configure_decode(edge, overlap + 1, fixture.context.geometry)
             .is_err());
     }
 
@@ -2350,13 +2295,15 @@ mod tests {
 
     #[test]
     fn decode_error_finishes_scope_and_a_fresh_request_can_follow() {
+        use mlx_gen::gen_core::PhaseObserver;
+
         let spec = sequential_spec();
         let contract = weights_free_memory_strategy_contract(crate::FLUX1_DEV_ID, &spec).unwrap();
-        let fixture = registered_valid_fixture(&spec, &contract, MemoryStrategy::BoundedDecode)
+        let mut fixture = registered_valid_fixture(&spec, &contract, MemoryStrategy::BoundedDecode)
             .unwrap()
             .remove(0);
         let open = || {
-            registered_begin_request(crate::FLUX1_DEV_ID, &spec, &contract, &fixture.context)
+            registered_prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &fixture.context)
                 .unwrap()
                 .unwrap()
         };
@@ -2368,12 +2315,19 @@ mod tests {
             })
             .unwrap();
         assert!(failed
-            .configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, fixture.context.geometry)
+            .finish(mlx_gen::gen_core::MemoryRunOutcome::Complete)
             .is_err());
+        assert!(failed.apply_to_request(&mut fixture.request).is_err());
 
         let mut follow_up = open();
+        let (edge, overlap) = follow_up
+            .execution()
+            .decode_tile
+            .unwrap_or((DECODE_TILE_EDGE, DECODE_OVERLAP));
         follow_up
-            .configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, fixture.context.geometry)
+            .execution()
+            .observer()
+            .on_configure_decode(edge, overlap, fixture.context.geometry)
             .unwrap();
         follow_up
             .finish(mlx_gen::gen_core::MemoryRunOutcome::Complete)
@@ -2572,15 +2526,16 @@ mod tests {
             registered_safety_check(&spec_without_pid, &contract_without_pid, &impossible_pid),
             MemorySafetyDecision::Reject { .. }
         ));
-        let mut scope = registered_begin_request(crate::FLUX1_DEV_ID, &spec, &contract, &context)
-            .unwrap()
-            .unwrap();
+        let mut handle =
+            registered_prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &context)
+                .unwrap()
+                .unwrap();
         let mut request =
             registered_valid_fixture(&spec, &contract, MemoryStrategy::StagedResidency)
                 .unwrap()
                 .remove(0)
                 .request;
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
         assert!(request.memory.unwrap().stage_residency);
         context.calibration_fingerprint.push_str("-stale");
         assert!(matches!(
@@ -2657,15 +2612,15 @@ mod tests {
             registered_safety_check(&spec, &contract, &exact_ctx),
             MemorySafetyDecision::Accept
         );
-        let mut exact_scope =
-            registered_begin_request(crate::FLUX1_DEV_ID, &spec, &contract, &exact_ctx)
+        let mut exact_handle =
+            registered_prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &exact_ctx)
                 .unwrap()
                 .unwrap();
         let mut exact_req = fixture.request.clone();
-        exact_scope.configure_request(&mut exact_req).unwrap();
+        exact_handle.apply_to_request(&mut exact_req).unwrap();
 
         // 2. One byte under (17,655,793,561 B): ordinary T2I admits, low_res_start refuses at both
-        // registered_safety_check and configure_request:
+        // registered_safety_check and apply_to_request:
         let mut one_under_t2i_ctx = fixture.context.clone();
         one_under_t2i_ctx.budget = mlx_gen::gen_core::MemoryBudget {
             total_bytes: mlx_gen::gen_core::CANDLE_FLUX1_DEV_Q4_1024_CONDITIONAL_LOW_RES_PEAK_BYTES
@@ -2683,19 +2638,19 @@ mod tests {
             registered_safety_check(&spec, &contract, &one_under_low_res_ctx),
             MemorySafetyDecision::Reject { ref reason } if reason.contains("17655793562 B exceeds effective budget 17655793561 B by 1 B")
         ));
-        let mut one_under_scope =
-            registered_begin_request(crate::FLUX1_DEV_ID, &spec, &contract, &one_under_t2i_ctx)
+        let mut one_under_handle =
+            registered_prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &one_under_t2i_ctx)
                 .unwrap()
                 .unwrap();
         let mut ordinary_req = fixture.request.clone();
         ordinary_req.features.low_res_start = None;
-        one_under_scope
-            .configure_request(&mut ordinary_req)
-            .expect("ordinary T2I configure_request must succeed");
+        one_under_handle
+            .apply_to_request(&mut ordinary_req)
+            .expect("ordinary T2I apply_to_request must succeed");
         let mut low_res_req = fixture.request.clone();
-        let err = one_under_scope
-            .configure_request(&mut low_res_req)
-            .expect_err("configure_request must refuse 1-byte-under low_res_start transition");
+        let err = one_under_handle
+            .apply_to_request(&mut low_res_req)
+            .expect_err("apply_to_request must refuse 1-byte-under low_res_start transition");
         assert!(
             err.to_string()
                 .contains("17655793562 B exceeds effective budget 17655793561 B by 1 B"),
@@ -2719,18 +2674,18 @@ mod tests {
             registered_safety_check(&spec, &contract, &unqualified_ctx),
             MemorySafetyDecision::Accept
         );
-        let mut unqualified_scope =
-            registered_begin_request(crate::FLUX1_DEV_ID, &spec, &contract, &unqualified_ctx)
+        let mut unqualified_handle =
+            registered_prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &unqualified_ctx)
                 .unwrap()
                 .unwrap();
         let mut ordinary_req = fixture.request.clone();
         ordinary_req.features.low_res_start = None;
-        unqualified_scope
-            .configure_request(&mut ordinary_req)
+        unqualified_handle
+            .apply_to_request(&mut ordinary_req)
             .expect("ordinary T2I under UnqualifiedRealEvidence must succeed");
         let mut low_res_req = fixture.request.clone();
-        let err = unqualified_scope
-            .configure_request(&mut low_res_req)
+        let err = unqualified_handle
+            .apply_to_request(&mut low_res_req)
             .expect_err("low_res_start under UnqualifiedRealEvidence must refuse fail-closed");
         assert!(
             err.to_string()
@@ -2739,7 +2694,7 @@ mod tests {
         );
 
         // 4. Posture-only context (`plan: None`) on an ordinary control-conditioned route
-        // (`FLUX1_DEV_CONTROL_ID`) is accepted by safety_check and configure_request when the
+        // (`FLUX1_DEV_CONTROL_ID`) is accepted by safety_check and apply_to_request when the
         // request is ordinary, and refused only when a plan is attached or the request enables
         // low_res_start:
         let control_spec = spec.clone().with_control(mlx_gen::WeightsSource::File(
@@ -2764,7 +2719,7 @@ mod tests {
             MemorySafetyDecision::Accept,
             "ordinary control-conditioned context with posture-only attachment must pass safety_check"
         );
-        let mut control_scope = registered_begin_request(
+        let mut control_handle = registered_prepare_execution(
             crate::FLUX1_DEV_CONTROL_ID,
             &control_spec,
             &control_contract,
@@ -2773,18 +2728,18 @@ mod tests {
         .unwrap()
         .unwrap();
         let mut ordinary_control_req = control_fixture.request.clone();
-        control_scope
-            .configure_request(&mut ordinary_control_req)
+        control_handle
+            .apply_to_request(&mut ordinary_control_req)
             .expect(
-                "ordinary control request with posture-only context must pass configure_request",
+                "ordinary control request with posture-only context must pass apply_to_request",
             );
         let mut low_res_control_req = control_fixture.request.clone();
         low_res_control_req.features.low_res_start =
             Some(mlx_gen::gen_core::LowResStartSpec::new(4, Some(0.5)));
-        let control_err = control_scope
-            .configure_request(&mut low_res_control_req)
+        let control_err = control_handle
+            .apply_to_request(&mut low_res_control_req)
             .expect_err(
-                "control request enabling low_res_start must be refused at configure_request",
+                "control request enabling low_res_start must be refused at apply_to_request",
             );
         assert!(
             control_err

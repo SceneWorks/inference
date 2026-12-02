@@ -10,15 +10,14 @@ use candle_gen::candle_core::Device;
 use candle_gen::gen_core::{
     self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryCalibrationIdentity,
     MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
-    MemoryNumericTier, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy, Precision, Quant,
-    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
-    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
-    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
-    RouteSynchronizedPhaseRelease, WeightsSource,
+    MemoryNumericTier, MemoryProviderContract, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, OffloadPolicy, Precision, Quant, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
+    RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
 };
 
 use crate::config::{DEFAULT_FRAMES, MODEL_ID};
@@ -818,46 +817,6 @@ fn validate_admitted_request(
     Ok(())
 }
 
-#[cfg(test)]
-fn begin(
-    contract: &MemoryProviderContract,
-    device: Device,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request(contract, numeric_tier(Some(Quant::Q4)), device, context)
-}
-
-pub(crate) fn begin_request(
-    contract: &MemoryProviderContract,
-    loaded_tier: MemoryNumericTier,
-    device: Device,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    if let MemorySafetyDecision::Reject { reason } =
-        safety_check_for_tier(contract, loaded_tier, context)
-    {
-        return Err(gen_core::Error::Unsupported(reason));
-    }
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        MODEL_ID,
-        device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        false,
-        48,
-        |_pid, edge, overlap| validate_decode(Some(edge), Some(overlap)),
-    )?;
-    config.default_frames = DEFAULT_FRAMES;
-    let admitted_mode = context.mode.as_key().to_owned();
-    let admitted_overlay = context.overlay.clone();
-    config.set_request_validator(move |request| {
-        validate_admitted_request(&admitted_mode, admitted_overlay.as_deref(), request)
-    });
-    Ok(Some(Box::new(
-        candle_gen::request_scope::CandleRequestScopeCore::new(config),
-    )))
-}
-
 pub(crate) fn prepare_execution(
     contract: &MemoryProviderContract,
     loaded_tier: MemoryNumericTier,
@@ -880,32 +839,6 @@ pub(crate) fn prepare_execution(
         validate_admitted_request(&admitted_mode, admitted_overlay.as_deref(), request)
     });
     Ok(Some(plan.into_handle()))
-}
-
-fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    registered_contract_identity(spec, contract)?;
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        MODEL_ID,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
-    _provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request(contract, loaded_tier, Device::Cpu, context)
 }
 
 fn registered_prepare_execution(
@@ -1173,13 +1106,6 @@ pub(crate) const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::M
     contract: |spec| memory_strategy_contract(spec).map_err(Into::into),
     safety_check: registered_safety_check,
 };
-pub(crate) const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: crate::MODEL_ID,
-        valid_fixtures: registered_valid_fixtures,
-        begin_request: registered_begin_request,
-    };
-
 pub(crate) const fn memory_execution() -> gen_core::MemoryExecutionRegistration {
     gen_core::MemoryExecutionRegistration {
         provider_id: crate::MODEL_ID,
@@ -1230,7 +1156,7 @@ mod tests {
     }
 
     #[test]
-    fn calibrated_scope_rejects_zero_fps_before_installing_controls() {
+    fn calibrated_execution_rejects_zero_fps_before_installing_controls() {
         let generic = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
         let contract = weights_free_contract(&generic).unwrap();
         let fixture = registered_valid_fixtures(&generic, &contract, MemoryStrategy::BoundedDecode)
@@ -1242,15 +1168,15 @@ mod tests {
             .load_spec
             .as_ref()
             .expect("the provider-owned calibrated load spec");
-        let mut scope = registered_begin_request(exact, &contract, &fixture.context)
+        let mut handle = (memory_execution().prepare_execution)(exact, &contract, &fixture.context)
             .unwrap()
-            .expect("the calibrated LTX request scope");
-        let mut zero_fps = GenerationRequest {
+            .expect("the calibrated LTX execution handle");
+        let mut exec_zero_fps = GenerationRequest {
             fps: Some(0),
             ..fixture.request.clone()
         };
-        let error = scope
-            .configure_request(&mut zero_fps)
+        let error = handle
+            .apply_to_request(&mut exec_zero_fps)
             .expect_err("calibrated Candle LTX admission must reject zero fps");
         assert!(
             matches!(error, gen_core::Error::Unsupported(_)),
@@ -1259,16 +1185,7 @@ mod tests {
         assert!(error
             .to_string()
             .contains("conditioning/FPS/strength identity"));
-        assert_eq!(zero_fps.memory, None);
-
-        let mut handle = (memory_execution().prepare_execution)(exact, &contract, &fixture.context)
-            .unwrap()
-            .expect("the calibrated LTX execution handle");
-        let mut exec_zero_fps = GenerationRequest {
-            fps: Some(0),
-            ..fixture.request.clone()
-        };
-        assert!(handle.apply_to_request(&mut exec_zero_fps).is_err());
+        assert_eq!(exec_zero_fps.memory, None);
         let mut valid_req = fixture.request.clone();
         handle.apply_to_request(&mut valid_req).unwrap();
         assert!(valid_req.memory.is_some());
@@ -1465,10 +1382,6 @@ mod tests {
                 generator.memory_strategy_safety_check(&context),
                 MemorySafetyDecision::Accept
             ));
-            let mut scope = generator
-                .begin_memory_strategy_request(&context)
-                .unwrap()
-                .unwrap();
             let mut request = GenerationRequest {
                 width: 768,
                 height: 512,
@@ -1484,16 +1397,22 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            scope.configure_request(&mut request).unwrap();
+            let mut handle = generator
+                .prepare_memory_execution(&request, &context, None)
+                .unwrap()
+                .unwrap();
+            handle.apply_to_request(&mut request).unwrap();
             request.conditioning.clear();
-            assert!(scope.configure_request(&mut request).is_err());
-            drop(scope);
+            assert!(handle.apply_to_request(&mut request).is_err());
+            drop(handle);
             context.selection.tier.quant = Some(if bits == 4 { Quant::Q8 } else { Quant::Q4 });
             assert!(matches!(
                 generator.memory_strategy_safety_check(&context),
                 MemorySafetyDecision::Reject { .. }
             ));
-            assert!(generator.begin_memory_strategy_request(&context).is_err());
+            assert!(generator
+                .prepare_memory_execution(&request, &context, None)
+                .is_err());
         }
     }
 
@@ -1681,16 +1600,20 @@ mod tests {
             safety_check(&contract, &fixture.context),
             MemorySafetyDecision::Accept
         ));
-        let mut scope = begin(&contract, Device::Cpu, &fixture.context)
-            .unwrap()
-            .unwrap();
+        let mut handle = (memory_execution().prepare_execution)(
+            fixture.load_spec.as_ref().unwrap(),
+            &contract,
+            &fixture.context,
+        )
+        .unwrap()
+        .unwrap();
         let mut request = fixture.request.clone();
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
 
         let mut crossed = fixture.request;
         crossed.conditioning.swap(0, 1);
-        let error = scope
-            .configure_request(&mut crossed)
+        let error = handle
+            .apply_to_request(&mut crossed)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1713,16 +1636,20 @@ mod tests {
             safety_check(&contract, &fixture.context),
             MemorySafetyDecision::Accept
         ));
-        let mut scope = begin(&contract, Device::Cpu, &fixture.context)
-            .unwrap()
-            .unwrap();
+        let mut handle = (memory_execution().prepare_execution)(
+            fixture.load_spec.as_ref().unwrap(),
+            &contract,
+            &fixture.context,
+        )
+        .unwrap()
+        .unwrap();
         let mut accepted = fixture.request.clone();
-        scope.configure_request(&mut accepted).unwrap();
+        handle.apply_to_request(&mut accepted).unwrap();
 
         let mut crossed = fixture.request;
         crossed.conditioning.swap(0, 1);
-        let error = scope
-            .configure_request(&mut crossed)
+        let error = handle
+            .apply_to_request(&mut crossed)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1733,8 +1660,8 @@ mod tests {
     }
 
     /// sc-20799: `replace_person` is implemented and advertised by this provider's generator, so it
-    /// must also be admissible. It previously fell to `configure_request`'s `_ => false`, which
-    /// made the mode unreachable behind an admitted memory rung.
+    /// must also be admissible. It previously fell through the admitted request check and made the
+    /// mode unreachable behind an admitted memory rung.
     #[test]
     fn replace_person_fixture_binds_the_masked_clip_and_character_sheet_identity() {
         let spec = fixture_spec();
@@ -1750,25 +1677,28 @@ mod tests {
         ));
         assert_eq!(fixture.context.geometry.reference_count, 2);
         assert!(fixture.context.has_reference);
-        // The shared scope core compares this against the admitted geometry; if the two counters
-        // disagreed the mode would be unreachable no matter what the arms below accept.
+        // The shared execution plan compares this against the admitted geometry; if the two
+        // counters disagreed the mode would be unreachable no matter what the arms below accept.
         assert_eq!(
             fixture.request.memory_reference_count(),
             fixture.context.geometry.reference_count
         );
-        let mut scope = begin(&contract, Device::Cpu, &fixture.context)
-            .unwrap()
-            .unwrap();
-        let mut accepted = fixture.request.clone();
-        scope.configure_request(&mut accepted).unwrap();
-        assert!(accepted.memory.is_some());
 
+        let mut handle = (memory_execution().prepare_execution)(
+            fixture.load_spec.as_ref().unwrap(),
+            &contract,
+            &fixture.context,
+        )
+        .unwrap()
+        .unwrap();
+        let mut handle_accepted = fixture.request.clone();
+        handle.apply_to_request(&mut handle_accepted).unwrap();
+        assert!(handle_accepted.memory.is_some());
         // The carrier order is free (the generator accepts either), so swapping must NOT be the
         // thing that fails — the crossed axes below must be.
-        let mut swapped = fixture.request.clone();
-        swapped.conditioning.swap(0, 1);
-        scope.configure_request(&mut swapped).unwrap();
-
+        let mut handle_swapped = fixture.request.clone();
+        handle_swapped.conditioning.swap(0, 1);
+        handle.apply_to_request(&mut handle_swapped).unwrap();
         for (label, cross) in [
             (
                 "reference cardinality",
@@ -1814,8 +1744,8 @@ mod tests {
         ] {
             let mut crossed = fixture.request.clone();
             cross(&mut crossed);
-            let error = scope
-                .configure_request(&mut crossed)
+            let error = handle
+                .apply_to_request(&mut crossed)
                 .unwrap_err()
                 .to_string();
             let expected = if label == "reference cardinality" {
@@ -1825,66 +1755,6 @@ mod tests {
             };
             assert!(
                 error.contains(expected),
-                "crossing the {label} must not be admitted: {error}"
-            );
-            assert_eq!(crossed.memory, None, "{label}");
-        }
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
-
-        let mut handle = (memory_execution().prepare_execution)(
-            fixture.load_spec.as_ref().unwrap(),
-            &contract,
-            &fixture.context,
-        )
-        .unwrap()
-        .unwrap();
-        let mut handle_accepted = fixture.request.clone();
-        handle.apply_to_request(&mut handle_accepted).unwrap();
-        assert!(handle_accepted.memory.is_some());
-        let mut handle_swapped = fixture.request.clone();
-        handle_swapped.conditioning.swap(0, 1);
-        handle.apply_to_request(&mut handle_swapped).unwrap();
-        for (label, cross) in [
-            (
-                "mask blend weight",
-                Box::new(|request: &mut GenerationRequest| {
-                    if let gen_core::Conditioning::ControlClip {
-                        masking_strength, ..
-                    } = &mut request.conditioning[0]
-                    {
-                        *masking_strength = 0.5;
-                    }
-                }) as Box<dyn Fn(&mut GenerationRequest)>,
-            ),
-            (
-                "replacement mode",
-                Box::new(|request: &mut GenerationRequest| {
-                    if let gen_core::Conditioning::ControlClip { mode, .. } =
-                        &mut request.conditioning[0]
-                    {
-                        *mode = gen_core::ReplacementMode::FaceOnly;
-                    }
-                }),
-            ),
-            (
-                "clip start frame",
-                Box::new(|request: &mut GenerationRequest| {
-                    if let gen_core::Conditioning::ControlClip { start_frame, .. } =
-                        &mut request.conditioning[0]
-                    {
-                        *start_frame = 1;
-                    }
-                }),
-            ),
-        ] {
-            let mut crossed = fixture.request.clone();
-            cross(&mut crossed);
-            let error = handle
-                .apply_to_request(&mut crossed)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("conditioning/FPS/strength identity"),
                 "crossing the {label} must not be admitted: {error}"
             );
             assert_eq!(crossed.memory, None, "{label}");

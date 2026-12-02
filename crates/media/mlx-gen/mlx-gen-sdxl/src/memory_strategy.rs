@@ -182,7 +182,7 @@
 use mlx_gen::gen_core::{
     self, adapter_stack_resident_bytes, AdapterResidencyMode, ComponentLifetimes,
     Error as CoreError, MemoryBehaviorFixture, MemoryCalibrationIdentity, MemoryComponentKind,
-    MemoryFormulaVariable, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope,
+    MemoryFormulaVariable, MemoryPrerequisiteScope, MemoryProviderContract,
     MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
     MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory, Result as CoreResult,
     RouteMemoryRuntimeFacts, TransformerComponent,
@@ -1444,53 +1444,6 @@ fn prepare_with_cleanup(
     )
 }
 
-pub(crate) fn registered_begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        provider_id,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: mlx_gen::gen_core::MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_cleanup(
-        provider_id,
-        spec,
-        contract,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::None,
-    )
-}
-
-pub(crate) fn begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    begin_with_cleanup(
-        provider_id,
-        spec,
-        contract,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::Device,
-    )
-}
-
 /// The widest `Transformer2D` sub-stack depth, which is the window domain the shared request scope
 /// validates against.
 ///
@@ -1507,36 +1460,6 @@ fn widest_transformer_stack() -> usize {
         .map(|(_, layers)| *layers as usize)
         .max()
         .unwrap_or(1)
-}
-
-fn begin_with_cleanup(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    mlx_gen::request_scope::begin_scope(safety_check(spec, contract, context), cleanup, move || {
-        let id = provider_id;
-        let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-            provider_id,
-            context.geometry,
-            contract.generation_memory(&context.selection),
-            context.use_pid,
-            widest_transformer_stack(),
-            move |use_pid, edge, overlap| {
-                validate_route_blind_decode(id, use_pid, Some(edge), Some(overlap))
-            },
-        )?;
-        config.load_shape = context.load_shape;
-        mlx_gen::request_scope::authorize_selected_geometry_decode(&mut config, contract, context)?;
-        // Rung 2 is engaged by the route-blind domain (sc-26268) or by the exact policy authorization
-        // above. Rung 3 remains `Missing`, so attention chunking is never set.
-        config.attention_chunk_size = None;
-        config.transformer_window =
-            mlx_gen::request_scope::selected_transformer_window(contract, context);
-        Ok(config)
-    })
 }
 
 // ── Request-side resolution: the shared `GenerationMemory` signal → this provider's levers ────────

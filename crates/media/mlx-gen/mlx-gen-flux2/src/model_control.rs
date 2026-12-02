@@ -76,7 +76,6 @@ pub fn route_dev_control() -> gen_core::RouteRecord {
     .with_render_plan(compile_dev_control)
     .with_memory_registration(DEV_CONTROL_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::dev_runtime_facts)
-    .with_memory_behavior_registration(DEV_CONTROL_MEMORY_BEHAVIOR)
     .with_memory_execution_registration(DEV_CONTROL_MEMORY_EXECUTION);
     route
 }
@@ -742,21 +741,6 @@ impl Generator for Flux2DevControl {
         })
     }
 
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_planned_with_observer(req, plan, None, observer, on_progress)
-            .map_err(Into::into)
-    }
-
     fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -787,17 +771,6 @@ impl Generator for Flux2DevControl {
         )
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::begin_dev_request(
-            &self.memory_strategy,
-            context,
-            self.memory_numeric_tier,
-        )
-    }
-
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -818,20 +791,6 @@ impl Generator for Flux2DevControl {
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
         let plan = compile_control_trajectory(req)?.bind_load(&self.loaded_spec);
         self.generate_planned_with_execution(req, &plan, None, None, on_progress)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_planned_with_execution(req, plan, None, observer, on_progress)
     }
 
     fn generate_planned_with_execution(
@@ -888,7 +847,7 @@ impl Flux2DevControl {
     ) -> gen_core::Result<gen_core::GenerationReport> {
         self.validate(req)?;
         let plan = compile_control_trajectory(req)?.bind_load(&self.loaded_spec);
-        self.generate_planned(req, &plan, None, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 }
 
@@ -910,13 +869,6 @@ pub(crate) const DEV_CONTROL_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
         provider_id: FLUX2_DEV_CONTROL_ID,
         contract: crate::memory_strategy::registered_dev_control_contract,
         safety_check: crate::memory_strategy::registered_dev_control_safety_check,
-    };
-
-pub(crate) const DEV_CONTROL_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: FLUX2_DEV_CONTROL_ID,
-        valid_fixtures: crate::memory_strategy::registered_dev_fixture,
-        begin_request: crate::memory_strategy::registered_dev_begin_request,
     };
 
 pub(crate) const DEV_CONTROL_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =

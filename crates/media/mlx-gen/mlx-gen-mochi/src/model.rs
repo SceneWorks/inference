@@ -15,7 +15,6 @@ use mlx_rs::ops::concatenate_axis;
 use mlx_rs::{random, Dtype};
 
 use gen_core_family::mochi::{MochiVideo, LATENT_CHANNELS, MOCHI_SHIFT};
-use mlx_gen::gen_core::MemoryRequestScope;
 use mlx_gen::gen_core::{self, RenderLoadBinding, VideoPlanLayout};
 use mlx_gen::towers::t5::T5TextEncoder;
 use mlx_gen::{
@@ -447,19 +446,6 @@ impl mlx_gen::Generator for Mochi {
         on_progress: &mut dyn FnMut(mlx_gen::Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
         self.generate_with_memory_execution(req, None, None, on_progress)
-    }
-
-    fn generate_with_scoped_execution_report(
-        &self,
-        req: &GenerationRequest,
-        scope: Option<&mut dyn MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
-        self.generate_with_memory_execution(req, None, observer, on_progress)
     }
 
     fn generate_with_memory_execution(

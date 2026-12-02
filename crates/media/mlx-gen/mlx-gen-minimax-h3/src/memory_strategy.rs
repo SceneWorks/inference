@@ -199,16 +199,15 @@ use mlx_gen::gen_core::{
     Error as CoreError, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture,
     MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
     MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryPhase,
-    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
-    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
-    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
-    RouteStaticArchitectureFacts, RouteStaticComponentResidency, RouteStaticResidentComponent,
-    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
-    TransformerComponent, WeightsSource,
+    MemoryProviderContract, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteStaticComponentResidency,
+    RouteStaticResidentComponent, RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy,
+    RouteWindowSequentialOffload, TransformerComponent, WeightsSource,
 };
 
 // sc-27342: the measured constants, component byte accounting, contract assembly and route
@@ -331,14 +330,6 @@ pub const MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
         provider_id: MODEL_ID,
         contract: contract_for,
         safety_check,
-    };
-
-/// The executable behavior seam every optimized implemented rung must have.
-pub const MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: registered_fixture,
-        begin_request: registered_begin_request,
     };
 
 /// The migrated `SW-7014` execution registration paired with the `minimax_h3` generator.

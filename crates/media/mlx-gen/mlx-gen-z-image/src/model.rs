@@ -204,7 +204,6 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
         .with_activation_memory(ACTIVATION_MEMORY_REGISTRATION.anchor)
         .with_memory_registration(MEMORY_REGISTRATION)
         .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-        .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION)
         .with_memory_execution_registration(MEMORY_EXECUTION_REGISTRATION),
     }
 }
@@ -942,11 +941,11 @@ impl Generator for ZImageTurbo {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         let plan = compile_turbo_trajectory(req)?;
-        self.generate_planned(req, &plan, None, on_progress)?
-            .output
-            .ok_or_else(|| {
-                gen_core::Error::Msg(format!("{MODEL_ID}: generator returned no output"))
-            })
+        mlx_gen::image_execution::without_capture(|| {
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
+        })?
+        .output
+        .ok_or_else(|| gen_core::Error::Msg(format!("{MODEL_ID}: generator returned no output")))
     }
 
     fn generate_with_report(
@@ -955,7 +954,9 @@ impl Generator for ZImageTurbo {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         let plan = compile_turbo_trajectory(req)?;
-        self.generate_planned(req, &plan, None, on_progress)
+        mlx_gen::image_execution::without_capture(|| {
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
+        })
     }
 
     fn generate_with_execution_report(
@@ -980,22 +981,6 @@ impl Generator for ZImageTurbo {
         self.generate_planned_with_execution(req, &plan, execution, observer, on_progress)
     }
 
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        mlx_gen::image_execution::without_capture(|| {
-            self.generate_planned_with_memory_execution(req, plan, None, observer, on_progress)
-        })
-    }
-
     fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -1006,20 +991,6 @@ impl Generator for ZImageTurbo {
     ) -> gen_core::Result<gen_core::GenerationReport> {
         self.render_planned(req, plan, execution, observer, on_progress)
             .map_err(Into::into)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_planned_with_execution(req, plan, None, observer, on_progress)
     }
 
     fn generate_planned_with_execution(
@@ -1057,18 +1028,6 @@ impl Generator for ZImageTurbo {
         crate::memory_strategy::safety_check(&self.memory_strategy, self.loaded_tier, context)
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::begin_request(
-            MODEL_ID,
-            &self.memory_strategy,
-            self.loaded_tier,
-            context,
-        )
-    }
-
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -1085,7 +1044,8 @@ impl Generator for ZImageTurbo {
 }
 
 impl ZImageTurbo {
-    /// The rich-`Result` body behind [`Generator::generate`] and [`Generator::generate_planned`].
+    /// The rich-`Result` body behind [`Generator::generate`] and
+    /// [`Generator::generate_planned_with_memory_execution`].
     ///
     /// The staged residency lifecycle (encode → drop the text encoder under `Sequential` → load the
     /// DiT/VAE/PiD → denoise/decode → free the heavy bundle) is driven by [`ResidencyStageDriver`]
@@ -1734,11 +1694,6 @@ pub const MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration = mlx_gen::
     crate::memory_strategy::MEMORY_PROFILE,
     MODEL_ID,
     |spec| crate::memory_strategy::memory_strategy_contract(MODEL_ID, spec),
-);
-pub const MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistration = mlx_gen::gen_core::profile_memory_behavior_registration!(
-    crate::memory_strategy::MEMORY_PROFILE,
-    MODEL_ID,
-    crate::memory_strategy::registered_scope,
 );
 pub const MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration = mlx_gen::gen_core::profile_memory_execution_registration!(
     crate::memory_strategy::MEMORY_PROFILE,

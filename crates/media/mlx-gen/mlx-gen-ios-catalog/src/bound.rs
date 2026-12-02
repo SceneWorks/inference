@@ -299,28 +299,6 @@ impl Generator for BoundGenerator {
     ) -> Result<GenerationOutput> {
         self.run_generation(req, |inner, exact| inner.generate(exact, progress))
     }
-    fn generate_planned(
-        &self,
-        request: &GenerationRequest,
-        plan: &RenderPlan,
-        scope: Option<&mut dyn MemoryRequestScope>,
-        progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationReport> {
-        self.run_generation(request, |inner, exact| {
-            inner.generate_planned(exact, plan, scope, progress)
-        })
-    }
-    fn generate_planned_with_execution_report(
-        &self,
-        request: &GenerationRequest,
-        plan: &RenderPlan,
-        scope: Option<&mut dyn MemoryRequestScope>,
-        progress: &mut dyn FnMut(Progress),
-    ) -> Result<CompletedGeneration> {
-        self.run_generation(request, |inner, exact| {
-            inner.generate_planned_with_execution_report(exact, plan, scope, progress)
-        })
-    }
     fn generate_planned_with_memory_execution(
         &self,
         request: &GenerationRequest,

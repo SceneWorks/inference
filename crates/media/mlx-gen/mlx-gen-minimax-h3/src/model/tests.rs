@@ -451,11 +451,11 @@ fn a_loaded_generator_publishes_the_providers_memory_strategy_contract() {
 ///
 /// Publishing a contract without these two is worse than publishing nothing: the trait's own
 /// `memory_strategy_safety_check` default would accept any selection the capability table
-/// allows **without** this family's `route_gate`, and its `begin_memory_strategy_request`
+/// allows **without** this family's `route_gate`, and its `prepare_memory_execution`
 /// default hard-errors for a contract declaring implemented optimized rungs. So each arm here
 /// is a live guard, not a restatement of `memory_strategy`'s own tests:
 ///
-/// * the accepted arm dies if `begin_memory_strategy_request` is dropped (the default errors);
+/// * the accepted arm dies if `prepare_memory_execution` is dropped (the default errors);
 /// * the geometry arms die if `memory_strategy_safety_check` is dropped (the default runs no
 ///   route gate and admits both);
 /// * the rung-4 arm is the same context judged by two generators, so it cannot pass by
@@ -499,13 +499,6 @@ fn the_published_admission_refuses_selections_this_provider_cannot_serve() {
     );
     assert!(
         deferred
-            .begin_memory_strategy_request(&admitted)
-            .expect("an admitted selection must open a scope, not error")
-            .is_some(),
-        "an implemented optimized rung must hand back a live request scope"
-    );
-    assert!(
-        deferred
             .prepare_memory_execution(&req_for(&admitted), &admitted, None)
             .expect("an admitted selection must open an execution handle, not error")
             .is_some(),
@@ -529,10 +522,6 @@ fn the_published_admission_refuses_selections_this_provider_cannot_serve() {
         "a resident load must refuse block streaming, not silently accept it"
     );
     assert!(
-        eager.begin_memory_strategy_request(&streamed).is_err(),
-        "a refused selection must not open a scope"
-    );
-    assert!(
         eager
             .prepare_memory_execution(&req_for(&streamed), &streamed, None)
             .is_err(),
@@ -551,12 +540,6 @@ fn the_published_admission_refuses_selections_this_provider_cannot_serve() {
     assert!(reason.contains("17n+5"), "{reason}");
     assert!(
         deferred
-            .begin_memory_strategy_request(&off_lattice)
-            .is_err(),
-        "a refused geometry must not open a scope"
-    );
-    assert!(
-        deferred
             .prepare_memory_execution(&req_for(&off_lattice), &off_lattice, None)
             .is_err(),
         "a refused geometry must not open an execution handle"
@@ -568,13 +551,7 @@ fn the_published_admission_refuses_selections_this_provider_cannot_serve() {
     // here. `contract.validate_selection` checks the owned parameter domains *before*
     // `route_gate` is ever called, and rung 2's published domain is the same singleton
     // `validate_decode_geometry` admits — so no value exists that clears one and trips the
-    // other, and every out-of-domain tile is refused by the domain check. That predicate's own
-    // seam is the request scope's `configure_decode`, which `memory_strategy`'s rung-2 chain
-    // test drives end to end. What this arm pins is the domain check itself, by its message.
-    //
-    // Only the edge is moved: the fixture selection already carries both published parameters,
-    // so this is a one-axis mutation of a complete, admitted selection rather than a selection
-    // with a hole in it — and the assertion names which axis was refused.
+    // other, and every out-of-domain tile is refused by the domain check.
     let mut retiled = admitted;
     retiled.selection.parameters.decode_tile_edge =
         Some(crate::memory_strategy::DECODE_TILE_EDGE + SPATIAL_STRIDE);
@@ -591,7 +568,7 @@ fn the_published_admission_refuses_selections_this_provider_cannot_serve() {
     //
     // sc-18650 declared this `Missing` because a window rebuilt each block from the staged tier
     // and dropped the residuals. The block stream now re-applies them to every rebuilt block, so
-    // the same spec must publish the rung `Implemented`, admit the selection and open a scope.
+    // the same spec must publish the rung `Implemented`, admit the selection and open an execution handle.
     let lora = root.path().join("turbo.safetensors");
     std::fs::write(&lora, b"\x00").expect("adapter file");
     let adapted_spec =
@@ -616,13 +593,6 @@ fn the_published_admission_refuses_selections_this_provider_cannot_serve() {
         adapted.memory_strategy_safety_check(&streamed),
         MemorySafetyDecision::Accept,
         "an adapter load must admit block streaming at the safety check"
-    );
-    assert!(
-        adapted
-            .begin_memory_strategy_request(&streamed)
-            .expect("an adapter load must open a streaming scope")
-            .is_some(),
-        "an adapter load must hand back a live streaming scope"
     );
     assert!(
         adapted

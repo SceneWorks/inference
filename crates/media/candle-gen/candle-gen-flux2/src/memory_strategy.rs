@@ -11,9 +11,9 @@ use candle_gen::gen_core::{
     self, GenerationMemory, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
     MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryGeometry,
     MemoryMode, MemoryNumericTier, MemoryPrerequisiteScope, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunHandle,
-    MemorySafetyDecision, MemoryStrategy, PerComponentBytes, Precision, PreparedMemoryExecution,
-    Quant, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, PerComponentBytes, Precision, PreparedMemoryExecution, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
     RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
     RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
     RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
@@ -1184,15 +1184,6 @@ impl Flux2AdmissionRegistry {
         candle_gen::lock_recover(&self.inner).approved_context = None;
     }
 
-    fn begin(
-        &self,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-        expected_memory: Option<GenerationMemory>,
-    ) -> gen_core::Result<u64> {
-        self.begin_inner(contract, context, expected_memory, true)
-    }
-
     fn begin_execution(
         &self,
         contract: &MemoryProviderContract,
@@ -1247,35 +1238,6 @@ impl Flux2AdmissionRegistry {
             consumed: false,
         });
         Ok(token)
-    }
-
-    fn configure(&self, token: u64, request: &GenerationRequest) -> gen_core::Result<()> {
-        let mut state = candle_gen::lock_recover(&self.inner);
-        let active = state.active.as_mut().ok_or_else(|| {
-            gen_core::Error::Unsupported(format!(
-                "{}: memory request scope is no longer active",
-                self.provider_id
-            ))
-        })?;
-        if active.token != token || active.binding.is_some() || active.consumed {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: stale, reused, or already-configured memory token",
-                self.provider_id
-            )));
-        }
-        let binding = Flux2RequestBinding::from_request(request);
-        if binding.geometry != active.context.geometry
-            || binding.use_pid != active.context.use_pid
-            || binding.has_phases != active.context.has_phases
-            || binding.memory != active.expected_memory
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: request changed while configuring memory admission",
-                self.provider_id
-            )));
-        }
-        active.binding = Some(binding);
-        Ok(())
     }
 
     fn configure_execution(
@@ -1450,103 +1412,6 @@ fn provider_id_static(provider_id: &str) -> gen_core::Result<&'static str> {
     }
 }
 
-fn configure_flux2_legacy_scope(
-    provider_id: &'static str,
-    device: Device,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<candle_gen::request_scope::CandleRequestScopeConfig> {
-    let profile = profile(provider_id)?;
-    let attention = contract
-        .capability(MemoryStrategy::BoundedAttention)
-        .expect("FLUX.2 contract publishes bounded attention");
-    let expected_chunk_sizes = attention.parameters.attention_chunk_sizes.clone();
-    let expected_has_phases = context.has_phases;
-    let mut cfg = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        provider_id,
-        device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        profile.base_transformer_blocks as usize,
-        decode_validator(
-            provider_id,
-            profile.decode_tile_edges,
-            profile.decode_overlaps,
-        ),
-    )?;
-    cfg.attention_chunk_size = contract
-        .engages(context.selection.strategy, MemoryStrategy::BoundedAttention)
-        .then_some(
-            context
-                .selection
-                .parameters
-                .attention_chunk_size
-                .unwrap_or(ATTENTION_CHUNK_SIZE),
-        );
-    cfg.transformer_window = contract
-        .engages(
-            context.selection.strategy,
-            MemoryStrategy::BoundedTransformerResidency,
-        )
-        .then_some(context.selection.parameters.transformer_window_size)
-        .flatten();
-    cfg.set_request_validator(move |request| {
-        let _ = &expected_chunk_sizes;
-        let actual_has_phases = request
-            .features
-            .phases
-            .as_ref()
-            .is_some_and(|phases| !phases.is_empty());
-        if actual_has_phases != expected_has_phases {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{provider_id}: request phases changed after admission"
-            )));
-        }
-        Ok(())
-    });
-    Ok(cfg)
-}
-
-pub(crate) fn begin_bound_legacy_request(
-    provider_id: &'static str,
-    device: Device,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    admission: Flux2AdmissionRegistry,
-) -> gen_core::Result<Box<dyn MemoryRequestScope>> {
-    let expected_memory = contract.generation_memory(&context.selection);
-    let token = admission.begin(contract, context, expected_memory)?;
-    let mut cfg = match configure_flux2_legacy_scope(provider_id, device.clone(), contract, context)
-    {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            admission.abandon(token);
-            return Err(err);
-        }
-    };
-    let configure_admission = admission.clone();
-    cfg.set_post_configure_hook(move |request| configure_admission.configure(token, request));
-    let finish_admission = admission.clone();
-    let finish_device = device;
-    Ok(Box::new(
-        candle_gen::request_scope::CandleRequestScopeCore::with_outcome_cleanup(
-            cfg,
-            move |_outcome| {
-                if let Err(err) = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                    &candle_gen::exec_policy::CandleExecPolicy::new(finish_device.clone()),
-                )
-                .map_err(gen_core::Error::from)
-                {
-                    finish_admission.abandon(token);
-                    return Err(err);
-                }
-                finish_admission.finish(token)
-            },
-        ),
-    ))
-}
-
 pub(crate) fn prepare_execution_with_lifetimes(
     provider_id: &'static str,
     device: Device,
@@ -1666,39 +1531,6 @@ fn registered_execution(
         None,
     )
     .map(Some)
-}
-
-pub fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    let provider_id = provider_id_static(&contract.provider_id)?;
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        provider_id,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
-    provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    Ok(Some(Box::new(
-        candle_gen::request_scope::CandleRequestScopeCore::new(configure_flux2_legacy_scope(
-            provider_id,
-            Device::Cpu,
-            contract,
-            context,
-        )?),
-    )))
 }
 
 #[cfg(test)]
@@ -2632,18 +2464,6 @@ mod tests {
             ..Default::default()
         };
         assert!(registry.consume_for_generate(&manual).is_err());
-
-        assert!(
-            begin_bound_legacy_request(
-                FLUX2_DEV_ID,
-                Device::Cpu,
-                &contract,
-                &context,
-                registry.clone(),
-            )
-            .is_err(),
-            "begin without safety approval must fail"
-        );
 
         let mut unconfigured = prepare_execution_with_lifetimes(
             FLUX2_DEV_ID,

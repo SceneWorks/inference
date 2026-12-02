@@ -150,45 +150,7 @@ pub trait Generator {
         }
     }
 
-    /// Open request-scoped lifecycle state after the shared selection passes the provider safety
-    /// check. Existing providers return `Ok(None)` and therefore cannot execute optimized rungs.
-    fn begin_memory_strategy_request(
-        &self,
-        context: &MemoryRunContext,
-    ) -> Result<Option<Box<dyn MemoryRequestScope + '_>>> {
-        if self
-            .memory_strategy_contract()
-            .is_some_and(requires_memory_request_scope)
-        {
-            return Err(Error::Unsupported(format!(
-                "{} advertises an implemented optimized memory strategy but does not open a request scope",
-                self.descriptor().id
-            )));
-        }
-        let _ = context;
-        Ok(None)
-    }
-
-    /// Open the admitted lifecycle for an exact planned pass. Providers with no plan-specific
-    /// routes reuse the same safety check and scope as ordinary generation.
-    fn begin_planned_memory_strategy_request(
-        &self,
-        _request: &GenerationRequest,
-        _plan: &crate::RenderPlan,
-        context: &MemoryRunContext,
-    ) -> Result<Option<Box<dyn MemoryRequestScope + '_>>> {
-        if let MemorySafetyDecision::Reject { reason } = self.memory_strategy_safety_check(context)
-        {
-            return Err(Error::Unsupported(reason));
-        }
-        self.begin_memory_strategy_request(context)
-    }
-
     /// Prepare an admitted execution plan paired with its RAII teardown guard (`SW-7014` / `ENG-13`).
-    ///
-    /// Replaces both `begin_memory_strategy_request` and `begin_planned_memory_strategy_request`.
-    /// During Slices A–C the default emits an error if a contract requires optimized execution without
-    /// implementing this method; unmigrated callers can migrate crate by crate.
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -197,7 +159,7 @@ pub trait Generator {
     ) -> Result<Option<MemoryRunHandle<'_>>> {
         if self
             .memory_strategy_contract()
-            .is_some_and(requires_memory_request_scope)
+            .is_some_and(requires_memory_execution)
         {
             return Err(Error::Unsupported(format!(
                 "{} advertises an implemented optimized memory strategy but does not implement prepare_memory_execution",
@@ -225,44 +187,6 @@ pub trait Generator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput>;
-
-    /// Execute the already compiled plan using the caller's configured, admitted scope.
-    /// The scope owner finishes it exactly once after this method returns.
-    fn generate_planned(
-        &self,
-        _request: &GenerationRequest,
-        _plan: &crate::RenderPlan,
-        _scope: Option<&mut dyn MemoryRequestScope>,
-        _on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationReport> {
-        Err(Error::Unsupported(format!(
-            "{} has no render-plan executor",
-            self.descriptor().id
-        )))
-    }
-
-    /// [`generate_planned`](Self::generate_planned) with an attempt-local execution report — the
-    /// admitted-runner counterpart of [`generate_with_execution_report`](Self::generate_with_execution_report).
-    /// The capture covers the whole planned attempt, including work inside the scope's
-    /// Conditioning/Denoise/Decode phases. The default never claims resolved facts; repository
-    /// providers with a render-plan executor override it to capture their actual choices.
-    fn generate_planned_with_execution_report(
-        &self,
-        request: &GenerationRequest,
-        plan: &crate::RenderPlan,
-        scope: Option<&mut dyn MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<CompletedGeneration> {
-        let generation = self.generate_planned(request, plan, scope, on_progress)?;
-        if request.cancel.is_cancelled() {
-            return Err(Error::Canceled);
-        }
-        CompletedGeneration::new(
-            generation,
-            ExecutionIdentity::provider_default(),
-            self.descriptor(),
-        )
-    }
 
     /// Execute `plan` using an immutable [`PreparedMemoryExecution`] and [`PhaseObserver`]
     /// (`SW-7014` / `ENG-13`).
@@ -428,19 +352,7 @@ pub trait Generator {
         )
     }
 
-    /// Execute with the worker's already configured memory scope. Video providers that own
-    /// typed denoise phases borrow it for phase entry and exit. The caller owns final teardown.
-    fn generate_with_scoped_execution_report(
-        &self,
-        req: &GenerationRequest,
-        _scope: Option<&mut dyn MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<CompletedGeneration> {
-        self.generate_with_execution_report(req, on_progress)
-    }
-
-    /// Execute with [`PreparedMemoryExecution`] and [`PhaseObserver`] instead of `MemoryRequestScope`
-    /// (`SW-7014` / `ENG-13`).
+    /// Execute with [`PreparedMemoryExecution`] and [`PhaseObserver`] (`SW-7014` / `ENG-13`).
     fn generate_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -484,20 +396,6 @@ pub trait Generator {
         _req: &GenerationRequest,
     ) -> Result<()> {
         plan.check_provider(self.descriptor(), self.video_load_binding())
-    }
-
-    fn generate_video_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &crate::VideoRenderPlan,
-        scope: Option<&mut dyn MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<CompletedGeneration> {
-        plan.check_provider(self.descriptor(), self.video_load_binding())?;
-        plan.run(req, self.memory_strategy_contract(), scope, |scope| {
-            self.validate_video_plan(plan, req)?;
-            self.generate_with_scoped_execution_report(req, Some(scope), on_progress)
-        })
     }
 
     /// Execute an admitted physical video plan using [`PreparedMemoryExecution`] and [`PhaseObserver`]
@@ -560,7 +458,7 @@ pub trait Generator {
     }
 }
 
-pub(crate) fn requires_memory_request_scope(contract: &MemoryProviderContract) -> bool {
+pub(crate) fn requires_memory_execution(contract: &MemoryProviderContract) -> bool {
     contract.strategies.iter().any(|capability| {
         capability.strategy.is_optimized()
             && matches!(

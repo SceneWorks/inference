@@ -1,34 +1,13 @@
 //! Resource facts bind full ordered reference geometry, not just output/count.
 use gen_core::flux3::references::ReferenceOutputSize;
-use gen_core::{
-    Conditioning, GenerationRequest, Image, MemoryGeometry, MemoryPhase, MemoryRequestScope,
-    MemoryRunOutcome,
-};
-use gen_core_flux3::references;
+use gen_core::{Conditioning, GenerationRequest, Image, MemoryGeometry};
+use gen_core_flux3::references::{self, ReferenceExecutionPlan};
 use std::{cell::Cell, rc::Rc};
 
 struct Probe(Rc<Cell<usize>>);
-impl MemoryRequestScope for Probe {
+impl Probe {
     fn configure_request(&mut self, _: &mut GenerationRequest) -> gen_core::Result<()> {
         self.0.set(self.0.get() + 1);
-        Ok(())
-    }
-    fn enter_phase(&mut self, _: MemoryPhase) -> gen_core::Result<()> {
-        Ok(())
-    }
-    fn leave_phase(&mut self, _: MemoryPhase) -> gen_core::Result<()> {
-        Ok(())
-    }
-    fn configure_decode(&mut self, _: u32, _: u32, _: MemoryGeometry) -> gen_core::Result<()> {
-        Ok(())
-    }
-    fn configure_attention(&mut self, _: u32) -> gen_core::Result<()> {
-        Ok(())
-    }
-    fn materialize_transformer_window(&mut self, _: u32, _: u32) -> gen_core::Result<()> {
-        Ok(())
-    }
-    fn finish(&mut self, _: MemoryRunOutcome) -> gen_core::Result<()> {
         Ok(())
     }
 }
@@ -108,22 +87,19 @@ fn full_guard_rejects_forged_tokens_shapes_order_and_missing_facts_before_delega
     variants.push(None);
     for bad in variants {
         let seen = Rc::new(Cell::new(0));
-        let mut scope = references::guard_memory_scope_with_resources(
-            Box::new(Probe(seen.clone())),
-            geometry(),
-            bad,
-        );
-        assert!(scope.configure_request(&mut original.clone()).is_err());
+        let mut probe = Probe(seen.clone());
+        let mut candidate = original.clone();
+        let exec = ReferenceExecutionPlan::with_resources(geometry(), bad);
+        assert!(exec.validate_request_and_normalize(&mut candidate).is_err());
         assert_eq!(seen.get(), 0);
+        let _ = &mut probe;
     }
     let seen = Rc::new(Cell::new(0));
-    let mut scope = references::guard_memory_scope_with_resources(
-        Box::new(Probe(seen.clone())),
-        geometry(),
-        Some(facts),
-    );
+    let mut probe = Probe(seen.clone());
     let mut accepted = original.clone();
-    scope.configure_request(&mut accepted).unwrap();
+    let exec = ReferenceExecutionPlan::with_resources(geometry(), Some(facts));
+    exec.validate_request_and_normalize(&mut accepted).unwrap();
+    probe.configure_request(&mut accepted).unwrap();
     assert_eq!(seen.get(), 1);
     assert_eq!((accepted.width, accepted.height), (128, 128));
     assert_eq!(accepted.steps, original.steps);
@@ -146,10 +122,14 @@ fn full_guard_rejects_forged_tokens_shapes_order_and_missing_facts_before_delega
 }
 
 #[test]
-fn legacy_guard_and_standalone_auto_intent_remain_usable() {
+fn reference_plan_and_standalone_auto_intent_remain_usable() {
     let seen = Rc::new(Cell::new(0));
-    let mut legacy = references::guard_memory_scope(Box::new(Probe(seen.clone())), geometry());
-    legacy.configure_request(&mut request()).unwrap();
+    let mut probe = Probe(seen.clone());
+    let mut req = request();
+    ReferenceExecutionPlan::new(geometry())
+        .validate_request_and_normalize(&mut req)
+        .unwrap();
+    probe.configure_request(&mut req).unwrap();
     let mut standalone = GenerationRequest {
         conditioning: vec![Conditioning::Reference {
             image: Image {
@@ -185,17 +165,14 @@ fn legacy_guard_and_standalone_auto_intent_remain_usable() {
         Some(ReferenceOutputSize::default())
     );
     let mut none = GenerationRequest::default();
-    let mut scope = references::guard_memory_scope_with_resources(
-        Box::new(Probe(seen.clone())),
-        MemoryGeometry {
-            width: 1024,
-            height: 1024,
-            batch: 1,
-            frames: 1,
-            reference_count: 0,
-        },
-        None,
-    );
-    scope.configure_request(&mut none).unwrap();
+    let empty_geom = MemoryGeometry {
+        width: 1024,
+        height: 1024,
+        batch: 1,
+        frames: 1,
+        reference_count: 0,
+    };
+    references::validate_reference_execution(empty_geom, None, &mut none).unwrap();
+    probe.configure_request(&mut none).unwrap();
     assert_eq!(seen.get(), 2);
 }

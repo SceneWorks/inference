@@ -9,8 +9,8 @@ use mlx_gen::gen_core::MemoryRunOutcome;
 use mlx_gen::gen_core::{
     self, ComponentLifetimes, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
     MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
-    MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, Precision, ResidentRequestMemory,
+    MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryRunContext, MemoryRunHandle,
+    MemorySafetyDecision, MemoryStrategy, Precision, ResidentRequestMemory,
     RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
     RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
     RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
@@ -789,53 +789,6 @@ pub fn prepare_execution<'a>(
             active_guard.borrow_mut().disarm();
             mlx_gen::request_scope::mlx_device_cleanup()
         },
-    )))
-}
-
-pub fn begin_request<'a>(
-    prepared: &'a PreparedSvdMemory,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + 'a>>> {
-    validate_context(prepared, context)?;
-    let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-        crate::MODEL_ID,
-        context.geometry,
-        prepared.contract.generation_memory(&context.selection),
-        false,
-        0,
-        |_pid, _edge, _overlap| {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: bounded decode is Missing",
-                crate::MODEL_ID
-            )))
-        },
-    )?;
-    config.default_frames = context.geometry.frames;
-    config.load_shape = prepared.contract.load_shape;
-    let active_guard = Rc::new(RefCell::new(ActiveSvdEvidence::new(
-        context.evidence_revision.clone(),
-    )));
-    let apply_guard = Rc::clone(&active_guard);
-    let prepared_apply = prepared.clone();
-    let expected_revision = context.evidence_revision.clone();
-    config.set_request_validator(move |request| {
-        let actual = request_evidence_revision(&prepared_apply, request)?;
-        if actual != expected_revision {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: request axes crossed after admission",
-                crate::MODEL_ID
-            )));
-        }
-        apply_guard.borrow_mut().arm()
-    });
-    Ok(Some(Box::new(
-        mlx_gen::request_scope::MlxRequestScopeCore::with_extra_cleanup(
-            config,
-            mlx_gen::request_scope::MlxScopeCleanup::Device,
-            move || {
-                active_guard.borrow_mut().disarm();
-            },
-        ),
     )))
 }
 

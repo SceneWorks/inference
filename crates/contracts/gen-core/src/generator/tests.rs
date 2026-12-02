@@ -139,7 +139,7 @@ fn staged_residency_availability_preserves_the_two_independent_capabilities() {
 }
 
 #[test]
-fn default_scope_is_allowed_only_for_resident_only_contracts() {
+fn default_execution_is_allowed_only_for_resident_only_contracts() {
     let mut contract = MemoryProviderContract::compatibility_default(
         "fixture",
         crate::MemoryBackendRealization::MlxMetal {
@@ -149,14 +149,14 @@ fn default_scope_is_allowed_only_for_resident_only_contracts() {
             cache_eviction: true,
         },
     );
-    assert!(!requires_memory_request_scope(&contract));
+    assert!(!requires_memory_execution(&contract));
     contract
         .strategies
         .iter_mut()
         .find(|capability| capability.strategy == MemoryStrategy::StagedResidency)
         .unwrap()
         .support = crate::MemoryStrategySupport::Implemented;
-    assert!(requires_memory_request_scope(&contract));
+    assert!(requires_memory_execution(&contract));
 }
 
 #[test]

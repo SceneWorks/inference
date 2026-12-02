@@ -106,9 +106,9 @@ use mlx_gen::gen_core::{
     MemoryAssetFacts, MemoryBehaviorFixture, MemoryCalibrationIdentity, MemoryComponentKind,
     MemoryComponentResidency, MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaKind,
     MemoryFormulaVariable, MemoryMode, MemoryNumericTier, MemoryPrerequisiteScope,
-    MemoryProfileFixtures, MemoryProfileGates, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategyPrerequisite, MemoryStrategySupport, ProviderMemoryProfile,
+    MemoryProfileFixtures, MemoryProfileGates, MemoryProviderContract, MemoryResidentComponent,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy,
+    MemoryStrategyPrerequisite, MemoryStrategySupport, ProviderMemoryProfile,
     ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
     RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
     RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
@@ -716,83 +716,6 @@ fn prepare_execution_with_cleanup(
                 .with_transformer_blocks(DitConfig::anima().num_layers)?)
         },
     )
-}
-
-pub(crate) fn registered_begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        provider_id,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_cleanup(
-        provider_id,
-        spec,
-        contract,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::None,
-    )
-}
-
-pub(crate) fn begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    begin_with_cleanup(
-        provider_id,
-        spec,
-        contract,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::Device,
-    )
-}
-
-fn begin_with_cleanup(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    mlx_gen::request_scope::begin_scope(safety_check(spec, contract, context), cleanup, move || {
-        let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-            provider_id,
-            context.geometry,
-            contract.generation_memory(&context.selection),
-            context.use_pid,
-            DitConfig::anima().num_layers,
-            move |use_pid, edge, overlap| {
-                if use_pid {
-                    return Err(CoreError::Unsupported(format!(
-                        "{provider_id}: anima has no PiD decoder"
-                    )));
-                }
-                validate_decode(Some(edge), Some(overlap))
-            },
-        )?;
-        config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-        config.transformer_window =
-            mlx_gen::request_scope::selected_transformer_window(contract, context);
-        Ok(config)
-    })
 }
 
 // ── Request-side resolution: the shared `GenerationMemory` signal → this provider's levers ────────

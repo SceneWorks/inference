@@ -28,17 +28,16 @@ use mlx_gen::gen_core::{
     MemoryAssetFacts, MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity,
     MemoryComponentKind, MemoryComponentResidency, MemoryContractSurfaceSelector,
     MemoryContractSurfaceTier, MemoryExecutionRegistration, MemoryFormulaVariable, MemoryMode,
-    MemoryNumericTier, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategySupport, OffloadPolicy, Quant, ResidentRequestMemory,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
-    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
-    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
-    RouteStaticActivationWidth, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
-    WeightsSource,
+    MemoryNumericTier, MemoryPrerequisiteScope, MemoryProviderContract, MemoryResidentComponent,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
+    OffloadPolicy, Quant, ResidentRequestMemory, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePrerequisiteEdge,
+    RoutePrerequisiteEmission, RouteStagedResidencyMode, RouteStaticActivationWidth,
+    RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease, WeightsSource,
 };
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::{GenerationRequest, Result};
@@ -1804,70 +1803,6 @@ pub(crate) fn registered_prepare_execution(
     )
 }
 
-fn begin_with_cleanup(
-    contract: &MemoryProviderContract,
-    loaded_tier: MemoryNumericTier,
-    expected_overlay: Option<&str>,
-    transformer_blocks: usize,
-    context: &MemoryRunContext,
-    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    let validator = ltx_request_validator(
-        expected_overlay,
-        context.overlay.as_deref(),
-        context.mode.as_key(),
-    );
-    mlx_gen::request_scope::begin_scope(
-        safety_check(contract, loaded_tier, expected_overlay, context),
-        cleanup,
-        move || {
-            let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-                crate::MODEL_ID,
-                context.geometry,
-                contract.generation_memory(&context.selection),
-                context.use_pid,
-                transformer_blocks,
-                |_use_pid, edge, overlap| validate_decode(Some(edge), Some(overlap)),
-            )?;
-            config.set_request_validator(validator);
-            Ok(config)
-        },
-    )
-}
-
-pub(crate) fn begin_request(
-    contract: &MemoryProviderContract,
-    loaded_tier: MemoryNumericTier,
-    expected_overlay: Option<&str>,
-    transformer_blocks: usize,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    begin_with_cleanup(
-        contract,
-        loaded_tier,
-        expected_overlay,
-        transformer_blocks,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::Device,
-    )
-}
-
-pub(crate) fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    let tier = registered_tier(spec, contract).map_err(gen_core::Error::from)?;
-    begin_with_cleanup(
-        contract,
-        tier,
-        route_overlay(spec).as_deref(),
-        LtxConfig::video_only_defaults().num_layers as usize,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::None,
-    )
-}
-
 pub(crate) fn decode_tiling(request: &GenerationRequest) -> Result<Option<TilingConfig>> {
     let edges = decode_tile_edges();
     let Some(selected) = mlx_gen::request_scope::explicit_decode_tiling_with_law(
@@ -1899,13 +1834,6 @@ pub(crate) const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::M
     contract: |spec| memory_strategy_contract(spec).map_err(Into::into),
     safety_check: registered_safety_check,
 };
-
-pub(crate) const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: crate::MODEL_ID,
-        valid_fixtures: registered_valid_fixtures,
-        begin_request: registered_begin_request,
-    };
 
 pub(crate) const MEMORY_EXECUTION: MemoryExecutionRegistration = MemoryExecutionRegistration {
     provider_id: crate::MODEL_ID,

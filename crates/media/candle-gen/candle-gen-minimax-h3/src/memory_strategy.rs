@@ -11,13 +11,10 @@ mod routes;
 mod streaming;
 mod warm_estimate;
 
-pub use execution::begin_request;
 pub(crate) use execution::{
-    activate as activate_request_scope, activate_execution as activate_execution_plan,
-    active_context, prepare_execution,
+    activate_execution as activate_execution_plan, active_context, prepare_execution,
 };
 pub(crate) use routes::memory_execution;
-pub use routes::MEMORY_BEHAVIOR;
 #[cfg(all(test, feature = "cuda", feature = "model-inference-proof"))]
 pub(crate) use streaming::proof_dit_inventory;
 #[cfg(all(test, feature = "cuda", feature = "model-inference-proof"))]

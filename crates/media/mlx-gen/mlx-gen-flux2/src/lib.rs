@@ -207,7 +207,7 @@ mod explicit_registry_tests {
             .memory_strategy_registrations()
             .any(|registration| registration.provider_id == super::FLUX2_KLEIN_9B_KV_EDIT_ID));
         assert!(registry
-            .memory_behavior_registrations()
+            .memory_execution_registrations()
             .any(|registration| registration.provider_id == super::FLUX2_KLEIN_9B_KV_EDIT_ID));
     }
 
@@ -483,7 +483,7 @@ mod explicit_registry_tests {
         }
 
         // Verify dev_t2i_safety_check accepts plain single-source ImageToImage (1 ref),
-        // refuses multi-ref Edit, and trace_planned_low_res_scope_lifecycle succeeds on Klein9b img2img.
+        // refuses multi-ref Edit, and trace_planned_low_res_phase_lifecycle succeeds on Klein9b img2img.
         let dev_eager_spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()))
             .with_offload_policy(OffloadPolicy::Sequential);
         let dev_contract =

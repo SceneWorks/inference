@@ -10,12 +10,12 @@
 
 use mlx_gen::gen_core::{
     self, AdapterInstallPolicy, AdapterSurface, ConditioningSurface, FamilyModelSpec,
-    LatentCodecDeclaration, MemoryRequestScope, ModelBinding, OutputSurface,
-    Pass0ConditioningRequirement, PreviewSupport, ProductLimits, RenderPlan, RenderRun,
-    ResidencyPhaseKind, ResidencyPhaseNode, ResidencySurface, RouteBindings, RouteDefaults,
-    RouteRecord, RouteStructure, SamplingSurface, SeedAndBatchSemantics, SeedScheme, SizeFloor,
-    StepSupport, TextEncoderDeclaration, TextEncoderSurface, UpsamplerSurface,
-    WeightPlanDeclaration, WeightSourceKind, QWEN_KREA_Z16_LATENT_SPACE,
+    LatentCodecDeclaration, ModelBinding, OutputSurface, Pass0ConditioningRequirement,
+    PreviewSupport, ProductLimits, RenderPlan, RenderRun, ResidencyPhaseKind, ResidencyPhaseNode,
+    ResidencySurface, RouteBindings, RouteDefaults, RouteRecord, RouteStructure, SamplingSurface,
+    SeedAndBatchSemantics, SeedScheme, SizeFloor, StepSupport, TextEncoderDeclaration,
+    TextEncoderSurface, UpsamplerSurface, WeightPlanDeclaration, WeightSourceKind,
+    QWEN_KREA_Z16_LATENT_SPACE,
 };
 use mlx_gen::img2img::init_time_step;
 use mlx_gen::media::Image;
@@ -477,7 +477,6 @@ pub fn route_turbo() -> RouteRecord {
             .with_memory_registration(TURBO_MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::block_memory_strategy::runtime_facts)
             .with_memory_load_validation(crate::block_memory_strategy::validate_load)
-            .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(TURBO_MEMORY_EXECUTION),
     }
 }
@@ -518,7 +517,6 @@ pub fn route_raw() -> RouteRecord {
             .with_memory_registration(RAW_MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::block_memory_strategy::runtime_facts)
             .with_memory_load_validation(crate::block_memory_strategy::validate_load)
-            .with_memory_behavior_registration(RAW_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(RAW_MEMORY_EXECUTION);
     route
 }
@@ -549,7 +547,6 @@ pub fn route_edit() -> RouteRecord {
             .with_memory_registration(EDIT_MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::block_memory_strategy::runtime_facts)
             .with_memory_load_validation(crate::block_memory_strategy::validate_load)
-            .with_memory_behavior_registration(EDIT_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(EDIT_MEMORY_EXECUTION);
     route
 }
@@ -573,7 +570,6 @@ pub fn route_turbo_edit() -> RouteRecord {
     .with_memory_registration(TURBO_EDIT_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::block_memory_strategy::runtime_facts)
     .with_memory_load_validation(crate::block_memory_strategy::validate_load)
-    .with_memory_behavior_registration(TURBO_EDIT_MEMORY_BEHAVIOR)
     .with_memory_execution_registration(TURBO_EDIT_MEMORY_EXECUTION);
     route
 }
@@ -1342,20 +1338,6 @@ impl Generator for Krea {
         )
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        crate::block_memory_strategy::begin_request(
-            self.descriptor.id,
-            &self.memory_strategy,
-            self.precision,
-            self.quant,
-            context,
-        )
-    }
-
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -1402,20 +1384,6 @@ impl Generator for Krea {
         })
     }
 
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &RenderPlan,
-        scope: Option<&mut dyn MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_planned_with_memory_execution(req, plan, None, observer, on_progress)
-    }
-
     fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -1426,20 +1394,6 @@ impl Generator for Krea {
     ) -> gen_core::Result<gen_core::GenerationReport> {
         self.generate_impl(req, Some(plan), execution, observer, on_progress)
             .map_err(Into::into)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &RenderPlan,
-        scope: Option<&mut dyn MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_planned_with_execution(req, plan, None, observer, on_progress)
     }
 
     fn generate_planned_with_execution(
@@ -2673,7 +2627,7 @@ pub(crate) fn control_component_footprint(
 }
 
 macro_rules! memory_registration {
-    ($name:ident, $behavior:ident, $execution:ident, $provider_id:expr) => {
+    ($name:ident, $execution:ident, $provider_id:expr) => {
         pub const $name: mlx_gen::gen_core::MemoryRegistration =
             mlx_gen::gen_core::MemoryRegistration {
                 provider_id: $provider_id,
@@ -2681,19 +2635,6 @@ macro_rules! memory_registration {
                     crate::block_memory_strategy::memory_strategy_contract($provider_id, spec)
                 },
                 safety_check: crate::block_memory_strategy::registered_safety_check,
-            };
-        pub const $behavior: mlx_gen::gen_core::MemoryBehaviorRegistration =
-            mlx_gen::gen_core::MemoryBehaviorRegistration {
-                provider_id: $provider_id,
-                valid_fixtures: crate::block_memory_strategy::registered_valid_fixture,
-                begin_request: |spec, contract, context| {
-                    crate::block_memory_strategy::registered_begin_request(
-                        $provider_id,
-                        spec,
-                        contract,
-                        context,
-                    )
-                },
             };
         pub const $execution: mlx_gen::gen_core::MemoryExecutionRegistration =
             mlx_gen::gen_core::MemoryExecutionRegistration {
@@ -2713,25 +2654,17 @@ macro_rules! memory_registration {
 
 memory_registration!(
     TURBO_MEMORY_REGISTRATION,
-    TURBO_MEMORY_BEHAVIOR,
     TURBO_MEMORY_EXECUTION,
     KREA_2_TURBO_ID
 );
-memory_registration!(
-    RAW_MEMORY_REGISTRATION,
-    RAW_MEMORY_BEHAVIOR,
-    RAW_MEMORY_EXECUTION,
-    KREA_2_RAW_ID
-);
+memory_registration!(RAW_MEMORY_REGISTRATION, RAW_MEMORY_EXECUTION, KREA_2_RAW_ID);
 memory_registration!(
     EDIT_MEMORY_REGISTRATION,
-    EDIT_MEMORY_BEHAVIOR,
     EDIT_MEMORY_EXECUTION,
     KREA_2_EDIT_ID
 );
 memory_registration!(
     TURBO_EDIT_MEMORY_REGISTRATION,
-    TURBO_EDIT_MEMORY_BEHAVIOR,
     TURBO_EDIT_MEMORY_EXECUTION,
     KREA_2_TURBO_EDIT_ID
 );
@@ -2816,13 +2749,19 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(generator
-                .generate_planned(&request, &plan, None, &mut progress)
+                .generate_planned_with_memory_execution(&request, &plan, None, None, &mut progress)
                 .is_err_and(|error| error
                     .to_string()
                     .contains("different model or adapter stack")));
             let generator = load(&prepared).unwrap();
             assert!(matches!(
-                generator.generate_planned(&request, &plan, None, &mut progress),
+                generator.generate_planned_with_memory_execution(
+                    &request,
+                    &plan,
+                    None,
+                    None,
+                    &mut progress,
+                ),
                 Err(gen_core::Error::Canceled)
             ));
         }

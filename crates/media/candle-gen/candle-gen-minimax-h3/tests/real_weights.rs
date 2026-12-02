@@ -3233,15 +3233,15 @@ fn image_t2i_renders_16mp_streamed_on_cuda() {
             generator.memory_strategy_safety_check(&context),
             MemorySafetyDecision::Accept
         );
-        let mut scope = generator
-            .begin_memory_strategy_request(&context)
+        let mut handle = generator
+            .prepare_memory_execution(&req, &context, None)
             .expect("admit the streamed route")
-            .expect("a request scope");
+            .expect("a memory execution handle");
         let mut request = req.clone();
-        scope.configure_request(&mut request).expect("configure");
+        handle.apply_to_request(&mut request).expect("apply");
         let memory = request
             .memory
-            .expect("the scope sets the request's memory policy");
+            .expect("the execution handle sets the request's memory policy");
         assert!(memory.stream_transformer_blocks && memory.chunk_attention);
         assert_eq!(memory.transformer_window_size, Some(1));
 
@@ -3254,9 +3254,9 @@ fn image_t2i_renders_16mp_streamed_on_cuda() {
                 }
             })
             .unwrap_or_else(|e| panic!("the streamed 16 MP render failed: {e}"));
-        scope
+        handle
             .finish(MemoryRunOutcome::Complete)
-            .expect("finish the request scope");
+            .expect("finish the execution handle");
         assert_eq!(steps, vec![1, 2, 3, 4, 5, 6], "one forward per fixed step");
         let GenerationOutput::Images(images) = output else {
             panic!("an image generator must return images")

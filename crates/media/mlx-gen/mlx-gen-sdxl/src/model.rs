@@ -336,7 +336,6 @@ pub(crate) fn route_sdxl() -> mlx_gen::gen_core::RouteRecord {
         .with_activation_memory(ACTIVATION_MEMORY_REGISTRATION.anchor)
         .with_memory_registration(MEMORY_REGISTRATION)
         .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-        .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION)
         .with_memory_execution_registration(MEMORY_EXECUTION_REGISTRATION),
     }
 }
@@ -1317,27 +1316,13 @@ impl mlx_gen::gen_core::Generator for Sdxl {
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
         self.validate(req)?;
         if let Some(plan) = compile_sdxl_for_mode(&self.loaded_spec, req, false)? {
-            return self.generate_planned(req, &plan, None, on_progress);
+            return mlx_gen::image_execution::without_capture(|| {
+                self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
+            });
         }
         let output =
             mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))?;
         Ok(mlx_gen::gen_core::GenerationReport::from_output(output))
-    }
-
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
-        mlx_gen::image_execution::without_capture(|| {
-            self.generate_planned_with_memory_execution(req, plan, None, observer, on_progress)
-        })
     }
 
     fn generate_planned_with_memory_execution(
@@ -1360,19 +1345,6 @@ impl mlx_gen::gen_core::Generator for Sdxl {
         context: &mlx_gen::gen_core::MemoryRunContext,
     ) -> mlx_gen::gen_core::MemorySafetyDecision {
         crate::memory_strategy::safety_check(&self.loaded_spec, &self.memory_strategy, context)
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        crate::memory_strategy::begin_request(
-            self.descriptor.id,
-            &self.loaded_spec,
-            &self.memory_strategy,
-            context,
-        )
     }
 
     fn prepare_memory_execution(
@@ -1427,20 +1399,6 @@ impl mlx_gen::gen_core::Generator for Sdxl {
                     .map(mlx_gen::gen_core::GenerationReport::from_output)
             },
         )
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
-        self.generate_planned_with_execution(req, plan, None, observer, on_progress)
     }
 
     fn generate_planned_with_execution(
@@ -3183,16 +3141,6 @@ pub const MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
         safety_check: crate::memory_strategy::safety_check,
     };
 
-/// The weights-free **behavioral** registration: valid fixtures plus a request scope, so the shared
-/// suite can drive every declared rung's lifecycle without loading 6.6 GB of weights.
-pub const MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(MODEL_ID, spec, contract, context)
-        },
-    };
 pub const MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration =
     mlx_gen::gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID,
@@ -3876,14 +3824,22 @@ mod tests {
             .unwrap();
         let residency = build_residency(&spec).unwrap();
         std::fs::write(root.path().join("new-shard.safetensors"), b"new").unwrap();
-        let result: Result<()> = residency.run(
-            &mlx_gen::CancelFlag::new(),
-            false,
-            &mut |_| {},
-            |_| Ok(()),
-            |_| Ok(()),
-            |_, _, _| Ok(()),
-        );
+        let result: Result<()> = residency
+            .stage_driver(
+                None,
+                crate::memory_strategy::component_lifetimes(MODEL_ID).unwrap(),
+                false,
+                false,
+            )
+            .unwrap()
+            .run_two_phase(
+                &mlx_gen::CancelFlag::new(),
+                false,
+                &mut |_| {},
+                |_| Ok(()),
+                |_| Ok(()),
+                |_, _, _| Ok(()),
+            );
         let error = result.unwrap_err().to_string();
         assert!(
             error.contains("source inventory changed"),

@@ -78,24 +78,6 @@ impl Generator for ReceiptGenerator {
     fn memory_strategy_safety_check(&self, context: &MemoryRunContext) -> MemorySafetyDecision {
         self.inner.memory_strategy_safety_check(context)
     }
-    fn begin_memory_strategy_request(
-        &self,
-        context: &MemoryRunContext,
-    ) -> Result<Option<Box<dyn MemoryRequestScope + '_>>> {
-        self.scope
-            .with_prepared(|| self.inner.begin_memory_strategy_request(context))
-    }
-    fn begin_planned_memory_strategy_request(
-        &self,
-        request: &GenerationRequest,
-        plan: &crate::RenderPlan,
-        context: &MemoryRunContext,
-    ) -> Result<Option<Box<dyn MemoryRequestScope + '_>>> {
-        self.scope.with_prepared(|| {
-            self.inner
-                .begin_planned_memory_strategy_request(request, plan, context)
-        })
-    }
     fn prepare_memory_execution(
         &self,
         request: &GenerationRequest,
@@ -118,30 +100,6 @@ impl Generator for ReceiptGenerator {
     ) -> Result<GenerationOutput> {
         self.scope
             .with_prepared(|| self.inner.generate(req, on_progress))
-    }
-    fn generate_planned(
-        &self,
-        request: &GenerationRequest,
-        plan: &crate::RenderPlan,
-        scope: Option<&mut dyn MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationReport> {
-        self.scope.with_prepared(|| {
-            self.inner
-                .generate_planned(request, plan, scope, on_progress)
-        })
-    }
-    fn generate_planned_with_execution_report(
-        &self,
-        request: &GenerationRequest,
-        plan: &crate::RenderPlan,
-        scope: Option<&mut dyn MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<CompletedGeneration> {
-        self.scope.with_prepared(|| {
-            self.inner
-                .generate_planned_with_execution_report(request, plan, scope, on_progress)
-        })
     }
     fn generate_planned_with_memory_execution(
         &self,
@@ -215,17 +173,6 @@ impl Generator for ReceiptGenerator {
         self.scope
             .with_prepared(|| self.inner.generate_with_execution_report(req, on_progress))
     }
-    fn generate_with_scoped_execution_report(
-        &self,
-        req: &GenerationRequest,
-        scope: Option<&mut dyn MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<CompletedGeneration> {
-        self.scope.with_prepared(|| {
-            self.inner
-                .generate_with_scoped_execution_report(req, scope, on_progress)
-        })
-    }
     fn generate_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -236,18 +183,6 @@ impl Generator for ReceiptGenerator {
         self.scope.with_prepared(|| {
             self.inner
                 .generate_with_memory_execution(req, execution, observer, on_progress)
-        })
-    }
-    fn generate_video_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &crate::VideoRenderPlan,
-        scope: Option<&mut dyn MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<CompletedGeneration> {
-        self.scope.with_prepared(|| {
-            self.inner
-                .generate_video_planned_with_execution_report(req, plan, scope, on_progress)
         })
     }
     fn generate_video_planned_with_execution(

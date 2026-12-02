@@ -17,8 +17,8 @@ use candle_gen::gen_core::{
     self, Conditioning, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
     MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
     MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
-    MemoryNumericTier, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy,
+    MemoryNumericTier, MemoryProviderContract, MemoryResidentComponent, MemoryRunContext,
+    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy,
     ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
     RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
     RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
@@ -2143,15 +2143,11 @@ fn component_lifetimes_for_provider(provider_id: &str) -> Option<gen_core::Compo
 
 /// Seal the load-exact memory contract, or report *why* no contract exists.
 ///
-/// Bernini's provider `load` is lazy (F-097) — a weights-free registry walk resolves the descriptor
-/// without touching a snapshot — so a missing or unreadable snapshot must not fail the load. It must
-/// however fail *closed* at the memory seams: the `Err(reason)` carried here is the refusal a
-/// crossed, corrupted, or unparseable artifact returns from `memory_strategy_safety_check` and
-/// `begin_memory_strategy_request`, instead of the previous silent `Accept`.
-///
 /// The sealed contract carries the same `production_calibration_identity` the registry closure
 /// publishes (sc-22738): this is the contract the loaded generator hands to admission and to the
 /// SceneWorks worker, so withholding it here made the cell unnameable everywhere that matters.
+///
+/// Fails closed at `memory_strategy_safety_check` and `prepare_memory_execution`.
 pub fn contract_for_loaded(
     spec: &LoadSpec,
     provider_id: &str,
@@ -2360,33 +2356,6 @@ pub fn registered_valid_fixtures(
     ])
 }
 
-pub fn registered_begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    if contract.provider_id != provider_id {
-        return Err(gen_core::Error::Unsupported(format!(
-            "Bernini behavior registration {provider_id} received crossed contract {}",
-            contract.provider_id
-        )));
-    }
-    // The registration's contract factory already validated production assets and sealed their
-    // exact receipts. Re-reading them here makes weights-free registry fixtures non-executable and
-    // creates a second, racy asset read between contract construction and request configuration.
-    // Use the same spec-derived tier as the paired registered safety check; real lazy loads still
-    // revalidate their sealed contract at the component-load boundary.
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        provider_id,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
 pub fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
@@ -2395,7 +2364,7 @@ pub fn registered_prepare_execution(
 ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     if contract.provider_id != provider_id {
         return Err(gen_core::Error::Unsupported(format!(
-            "Bernini behavior registration {provider_id} received crossed contract {}",
+            "Bernini execution registration {provider_id} received crossed contract {}",
             contract.provider_id
         )));
     }
@@ -2409,16 +2378,6 @@ pub fn registered_prepare_execution(
     )
 }
 
-fn registered_scope(
-    _provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request(contract, loaded_tier, Device::Cpu, context)
-}
-
 fn registered_execution(
     _provider_id: &'static str,
     _spec: &LoadSpec,
@@ -2427,62 +2386,6 @@ fn registered_execution(
     loaded_tier: MemoryNumericTier,
 ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     prepare_execution(contract, loaded_tier, Device::Cpu, context)
-}
-
-pub fn begin_request(
-    contract: &MemoryProviderContract,
-    loaded_tier: MemoryNumericTier,
-    device: Device,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    if let MemorySafetyDecision::Reject { reason } = safety_check(contract, loaded_tier, context) {
-        return Err(gen_core::Error::Unsupported(reason));
-    }
-    let (is_still, route) = bernini_route_from_context(context)?;
-    let expected_reference_receipt =
-        route.and_then(|_| source_receipt_from_overlay(context.overlay.as_deref()));
-    let geometry = normalize_bernini_geometry(route, context.geometry);
-    let provider_id = match contract.provider_id.as_str() {
-        crate::pipeline::MODEL_ID => crate::pipeline::MODEL_ID,
-        crate::bernini::MODEL_ID => crate::bernini::MODEL_ID,
-        _ => {
-            return Err(gen_core::Error::Unsupported(
-                "unknown Bernini provider".into(),
-            ))
-        }
-    };
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        provider_id,
-        device.clone(),
-        geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        80,
-        |_pid, edge, overlap| validate_decode(Some(edge), Some(overlap)),
-    )?;
-    config.default_frames = if is_still { 1 } else { DEFAULT_FRAMES_14B };
-    config.set_decode_geometry_normalizer(move |geometry| {
-        normalize_bernini_geometry(route, geometry)
-    });
-    config.set_request_validator(move |request| {
-        validate_bernini_request_receipt(
-            provider_id,
-            route,
-            expected_reference_receipt.as_deref(),
-            request,
-        )
-    });
-    Ok(Some(Box::new(
-        candle_gen::request_scope::CandleRequestScopeCore::with_outcome_cleanup(
-            config,
-            move |_| {
-                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                    &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
-                )
-                .map_err(gen_core::Error::from)
-            },
-        ),
-    )))
 }
 
 pub fn prepare_execution(
@@ -2497,6 +2400,7 @@ pub fn prepare_execution(
     let (is_still, route) = bernini_route_from_context(context)?;
     let expected_reference_receipt =
         route.and_then(|_| source_receipt_from_overlay(context.overlay.as_deref()));
+    let request_refs = normalize_bernini_geometry(route, context.geometry).reference_count;
     let provider_id = match contract.provider_id.as_str() {
         crate::pipeline::MODEL_ID => crate::pipeline::MODEL_ID,
         crate::bernini::MODEL_ID => crate::bernini::MODEL_ID,
@@ -2507,7 +2411,7 @@ pub fn prepare_execution(
         }
     };
     let sync_device = device.clone();
-    let mut plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
         provider_id,
         device,
         contract,
@@ -2515,9 +2419,9 @@ pub fn prepare_execution(
     )?
     .with_component_lifetimes(component_lifetimes_for_provider(provider_id))
     .with_default_frames(if is_still { 1 } else { DEFAULT_FRAMES_14B })
-    .with_transformer_blocks(80)?;
-    plan.execution.geometry = normalize_bernini_geometry(route, plan.execution.geometry);
-    let plan = plan.with_request_validator(move |request| {
+    .with_request_reference_count(request_refs)
+    .with_transformer_blocks(80)?
+    .with_request_validator(move |request| {
         validate_bernini_request_receipt(
             provider_id,
             route,
@@ -2563,24 +2467,6 @@ pub const FULL_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Mem
     safety_check: registered_safety_check,
 };
 
-pub const RENDERER_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: crate::pipeline::MODEL_ID,
-        valid_fixtures: registered_valid_fixtures,
-        begin_request: |spec, contract, context| {
-            registered_begin_request(crate::pipeline::MODEL_ID, spec, contract, context)
-        },
-    };
-
-pub const FULL_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: crate::bernini::MODEL_ID,
-        valid_fixtures: registered_valid_fixtures,
-        begin_request: |spec, contract, context| {
-            registered_begin_request(crate::bernini::MODEL_ID, spec, contract, context)
-        },
-    };
-
 pub const fn renderer_memory_execution() -> gen_core::MemoryExecutionRegistration {
     gen_core::MemoryExecutionRegistration {
         provider_id: crate::pipeline::MODEL_ID,
@@ -2602,19 +2488,12 @@ pub const fn full_memory_execution() -> gen_core::MemoryExecutionRegistration {
 }
 
 /// Provider-owned registration hook used by the CUDA catalog and source-derived wiring checks.
-///
-/// The lifecycle behaviors register unconditionally (as SenseNova and LTX already do): the
-/// weights-free fixtures and `begin_request` callback need no CUDA, and gating them behind
-/// `cfg(cuda)` left non-CUDA catalog conformance walking a Bernini surface with no lifecycle
-/// coverage at all.
 pub fn register_memory_strategy(
     registry: gen_core::ProviderRegistryBuilder,
 ) -> gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(RENDERER_MEMORY_REGISTRATION)
         .register_memory_strategy(FULL_MEMORY_REGISTRATION)
-        .register_memory_behavior(RENDERER_MEMORY_BEHAVIOR)
-        .register_memory_behavior(FULL_MEMORY_BEHAVIOR)
         .register_memory_execution(renderer_memory_execution())
         .register_memory_execution(full_memory_execution())
 }
@@ -3293,23 +3172,49 @@ mod tests {
         context.geometry.reference_count = 3;
         let receipt = r2v_reference_receipt(crate::bernini::MODEL_ID, &request).unwrap();
         context.overlay = Some(format!("provider_video_mode:rv2v+{receipt}"));
-        let mut scope = begin_request(&contract, tier(&spec), Device::Cpu, &context)
+        let mut handle = prepare_execution(&contract, tier(&spec), Device::Cpu, &context)
             .unwrap()
-            .expect("RV2V request scope");
+            .expect("RV2V execution handle");
         let mut exact = request.clone();
-        scope.configure_request(&mut exact).unwrap();
-        scope.enter_phase(MemoryPhase::Conditioning).unwrap();
-        scope.leave_phase(MemoryPhase::Conditioning).unwrap();
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.apply_to_request(&mut exact).unwrap();
+        {
+            use gen_core::PhaseObserver;
+            let mut observer = handle.execution.observer();
+            observer
+                .on_enter_phase(
+                    MemoryPhase::Conditioning,
+                    &gen_core::render::RenderPhaseIdentity {
+                        pass: 0,
+                        phase: 0,
+                        geometry: context.geometry,
+                    },
+                )
+                .unwrap();
+            observer.on_leave_phase(MemoryPhase::Conditioning).unwrap();
+        }
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
 
-        let mut scope = begin_request(&contract, tier(&spec), Device::Cpu, &context)
+        let mut handle = prepare_execution(&contract, tier(&spec), Device::Cpu, &context)
             .unwrap()
-            .expect("RV2V request scope");
+            .expect("RV2V execution handle");
         let mut canceled = request.clone();
-        scope.configure_request(&mut canceled).unwrap();
-        scope.enter_phase(MemoryPhase::Conditioning).unwrap();
-        scope.leave_phase(MemoryPhase::Conditioning).unwrap();
-        scope.finish(MemoryRunOutcome::Canceled).unwrap();
+        handle.apply_to_request(&mut canceled).unwrap();
+        {
+            use gen_core::PhaseObserver;
+            let mut observer = handle.execution.observer();
+            observer
+                .on_enter_phase(
+                    MemoryPhase::Conditioning,
+                    &gen_core::render::RenderPhaseIdentity {
+                        pass: 0,
+                        phase: 0,
+                        geometry: context.geometry,
+                    },
+                )
+                .unwrap();
+            observer.on_leave_phase(MemoryPhase::Conditioning).unwrap();
+        }
+        handle.finish(MemoryRunOutcome::Canceled).unwrap();
 
         let mut mutated = request;
         let [Conditioning::VideoClip { frames, .. }, Conditioning::MultiReference { .. }] =
@@ -3318,11 +3223,11 @@ mod tests {
             unreachable!()
         };
         frames[0].pixels[0] ^= 1;
-        let mut scope = begin_request(&contract, tier(&spec), Device::Cpu, &context)
+        let mut handle = prepare_execution(&contract, tier(&spec), Device::Cpu, &context)
             .unwrap()
-            .expect("RV2V request scope");
-        assert!(scope.configure_request(&mut mutated).is_err());
-        scope
+            .expect("RV2V execution handle");
+        assert!(handle.apply_to_request(&mut mutated).is_err());
+        handle
             .finish(MemoryRunOutcome::Error {
                 message: "crossed clip".to_owned(),
             })
@@ -3385,7 +3290,9 @@ mod tests {
                 }
             }
             assert!(
-                generator.begin_memory_strategy_request(&context).is_err(),
+                generator
+                    .prepare_memory_execution(&GenerationRequest::default(), &context, None)
+                    .is_err(),
                 "{provider_id}"
             );
         }
@@ -3426,14 +3333,6 @@ mod tests {
                     "{provider_id}/{}",
                     fixture.context.mode.as_key()
                 );
-                let mut scope =
-                    registered_begin_request(provider_id, &spec, &contract, &fixture.context)
-                        .unwrap()
-                        .expect("positive-control scope");
-                let mut request = fixture.request.clone();
-                scope.configure_request(&mut request).unwrap();
-                scope.finish(MemoryRunOutcome::Complete).unwrap();
-
                 let mut handle =
                     registered_prepare_execution(provider_id, &spec, &contract, &fixture.context)
                         .unwrap()
@@ -3451,16 +3350,6 @@ mod tests {
                     message: "fixture error".to_owned(),
                 },
             ] {
-                let mut scope =
-                    registered_begin_request(provider_id, &spec, &contract, &fixtures[1].context)
-                        .unwrap()
-                        .expect("scope");
-                let mut request = fixtures[1].request.clone();
-                scope.configure_request(&mut request).unwrap();
-                scope.enter_phase(MemoryPhase::Conditioning).unwrap();
-                scope.leave_phase(MemoryPhase::Conditioning).unwrap();
-                scope.finish(outcome.clone()).unwrap();
-
                 let mut handle = registered_prepare_execution(
                     provider_id,
                     &spec,
@@ -3487,22 +3376,6 @@ mod tests {
                 handle.finish(outcome).unwrap();
             }
 
-            let mut scope =
-                begin_request(&contract, tier(&spec), Device::Cpu, &fixtures[3].context)
-                    .unwrap()
-                    .expect("MV2V scope");
-            let mut request = fixtures[3].request.clone();
-            scope.configure_request(&mut request).unwrap();
-            let parameters = fixtures[3].context.selection.parameters;
-            scope
-                .configure_decode(
-                    parameters.decode_tile_edge.unwrap(),
-                    parameters.decode_overlap.unwrap(),
-                    fixtures[3].context.geometry,
-                )
-                .unwrap();
-            scope.finish(MemoryRunOutcome::Complete).unwrap();
-
             let mut handle =
                 prepare_execution(&contract, tier(&spec), Device::Cpu, &fixtures[3].context)
                     .unwrap()
@@ -3514,12 +3387,19 @@ mod tests {
                 let mut observer = handle.execution().observer();
                 observer
                     .on_configure_decode(
-                        parameters.decode_tile_edge.unwrap(),
-                        parameters.decode_overlap.unwrap(),
-                        normalize_bernini_geometry(
-                            Some(BerniniMemoryRoute::MultiClip),
-                            fixtures[3].context.geometry,
-                        ),
+                        fixtures[3]
+                            .context
+                            .selection
+                            .parameters
+                            .decode_tile_edge
+                            .unwrap(),
+                        fixtures[3]
+                            .context
+                            .selection
+                            .parameters
+                            .decode_overlap
+                            .unwrap(),
+                        fixtures[3].context.geometry,
                     )
                     .unwrap();
             }
@@ -3601,31 +3481,31 @@ mod tests {
         )
         .is_err());
 
-        let mut scope = begin_request(&contract, tier(&spec), Device::Cpu, &fixture.context)
+        let mut handle = prepare_execution(&contract, tier(&spec), Device::Cpu, &fixture.context)
             .unwrap()
-            .expect("scope");
+            .expect("execution handle");
         let mut mutated = fixture.request.clone();
         let [Conditioning::MultiReference { images }] = mutated.conditioning.as_mut_slice() else {
             unreachable!()
         };
         images[0].pixels[0] ^= 1;
-        assert!(scope.configure_request(&mut mutated).is_err());
-        scope
+        assert!(handle.apply_to_request(&mut mutated).is_err());
+        handle
             .finish(MemoryRunOutcome::Error {
                 message: "crossed references".to_owned(),
             })
             .unwrap();
 
-        let mut scope = begin_request(&contract, tier(&spec), Device::Cpu, &fixture.context)
+        let mut handle = prepare_execution(&contract, tier(&spec), Device::Cpu, &fixture.context)
             .unwrap()
-            .expect("scope");
+            .expect("execution handle");
         let mut phased = fixture.request;
         phased.features.phases = Some(vec![gen_core::GenerationPhase {
             steps: 1,
             ..Default::default()
         }]);
-        assert!(scope.configure_request(&mut phased).is_err());
-        scope
+        assert!(handle.apply_to_request(&mut phased).is_err());
+        handle
             .finish(MemoryRunOutcome::Error {
                 message: "crossed phases".to_owned(),
             })

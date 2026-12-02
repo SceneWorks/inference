@@ -165,7 +165,6 @@ pub(crate) fn route_generation() -> gen_core::RouteRecord {
             .with_memory_load_validation(|_, spec| Ok(refuse_unsupported_spec(spec)?))
             .with_memory_runtime_facts(crate::memory_strategy::generation_runtime_facts)
             .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR_REGISTRATION)
             .with_memory_execution_registration(
                 crate::memory_strategy::memory_execution_registration(),
             ),
@@ -568,15 +567,8 @@ impl Generator for Iris3b {
         crate::memory_strategy::generation_safety_check(&self.spec, &self.memory_strategy, context)
     }
 
-    /// The registered executable seam on the loaded generator: it writes the admitted
-    /// `GenerationMemory` onto the request, which [`Self::generate`] then honours.
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::generation_begin_request(&self.spec, &self.memory_strategy, context)
-    }
-
+    /// The registered executable seam on the loaded generator: its `apply_to_request` writes the
+    /// admitted `GenerationMemory` onto the request, which [`Self::generate`] then honours.
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,

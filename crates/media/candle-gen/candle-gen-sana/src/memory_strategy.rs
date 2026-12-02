@@ -9,9 +9,9 @@ use candle_gen::gen_core::snapshot_inventory::hex_lower;
 use candle_gen::gen_core::{
     self, GenerationMemory, GenerationRequest, LoadSpec, MemoryAssetFacts, MemoryComponentKind,
     MemoryComponentResidency, MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier,
-    MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
-    Precision, PreparedMemoryExecution, ResidentRequestMemory, RouteAttentionMemorySpec,
+    MemoryPrerequisiteScope, MemoryProviderContract, MemoryResidentComponent, MemoryRunContext,
+    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, Precision,
+    PreparedMemoryExecution, ResidentRequestMemory, RouteAttentionMemorySpec,
     RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
     RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
     RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
@@ -793,16 +793,15 @@ impl AdmissionRegistry {
     pub fn clear(&self) {
         candle_gen::lock_recover(&self.state).approved = None;
     }
-    fn begin_inner(
+    fn begin_execution(
         &self,
         contract: &MemoryProviderContract,
         context: &MemoryRunContext,
-        require_pre_approved: bool,
     ) -> gen_core::Result<u64> {
         let mut state = candle_gen::lock_recover(&self.state);
         if state.active.is_some() {
             return Err(gen_core::Error::Unsupported(format!(
-                "{}: another request scope is active",
+                "{}: another request is active",
                 self.provider_id
             )));
         }
@@ -812,20 +811,13 @@ impl AdmissionRegistry {
                 self.provider_id
             )));
         }
-        match state.approved.take() {
-            Some(approved) if approved != *context => {
+        if let Some(approved) = state.approved.take() {
+            if approved != *context {
                 return Err(gen_core::Error::Unsupported(format!(
                     "{}: crossed or changed safety context",
                     self.provider_id
                 )));
             }
-            None if require_pre_approved => {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{}: request skipped safety approval",
-                    self.provider_id
-                )));
-            }
-            _ => {}
         }
         state.next = state.next.wrapping_add(1).max(1);
         let token = state.next;
@@ -837,39 +829,6 @@ impl AdmissionRegistry {
             consumed: false,
         });
         Ok(token)
-    }
-    fn begin(
-        &self,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-    ) -> gen_core::Result<u64> {
-        self.begin_inner(contract, context, true)
-    }
-    fn begin_execution(
-        &self,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-    ) -> gen_core::Result<u64> {
-        self.begin_inner(contract, context, false)
-    }
-    fn configure(&self, token: u64, request: &GenerationRequest) -> gen_core::Result<()> {
-        let mut state = candle_gen::lock_recover(&self.state);
-        let active = state.active.as_mut().ok_or_else(|| {
-            gen_core::Error::Unsupported(format!("{}: inactive request scope", self.provider_id))
-        })?;
-        let binding = Binding::new(request);
-        if active.token != token
-            || active.binding.is_some()
-            || binding.geometry != active.context.geometry
-            || binding.memory != active.expected
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: stale or changed request",
-                self.provider_id
-            )));
-        }
-        active.binding = Some(binding);
-        Ok(())
     }
     fn configure_execution(
         &self,
@@ -921,22 +880,6 @@ impl AdmissionRegistry {
         active.consumed = true;
         Ok(())
     }
-    fn finish(&self, token: u64) -> gen_core::Result<()> {
-        let mut state = candle_gen::lock_recover(&self.state);
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.token == token)
-        {
-            state.active = None;
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: stale request token",
-                self.provider_id
-            )))
-        }
-    }
     fn abandon(&self, token: u64) {
         let mut state = candle_gen::lock_recover(&self.state);
         if state
@@ -975,88 +918,6 @@ fn leak_provider_id(id: &str) -> &'static str {
     } else {
         crate::MODEL_ID
     }
-}
-
-fn legacy_scope(
-    provider_id: &'static str,
-    device: Device,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    admission: AdmissionRegistry,
-    token: u64,
-) -> gen_core::Result<Box<dyn MemoryRequestScope>> {
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        provider_id,
-        device.clone(),
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        TRANSFORMER_BLOCKS as usize,
-        decode_validator(provider_id),
-    )?;
-    if contract.engages(context.selection.strategy, MemoryStrategy::BoundedAttention) {
-        config.attention_chunk_size = Some(
-            context
-                .selection
-                .parameters
-                .attention_chunk_size
-                .unwrap_or(ATTENTION_CHUNK_SIZES[0]),
-        );
-    }
-    if contract.engages(
-        context.selection.strategy,
-        MemoryStrategy::BoundedTransformerResidency,
-    ) {
-        config.transformer_window = Some(
-            context
-                .selection
-                .parameters
-                .transformer_window_size
-                .unwrap_or(1),
-        );
-    }
-    let sync_device = device.clone();
-    config.set_phase_leave_hook(move |_| {
-        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-            &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
-        )
-        .map_err(gen_core::Error::from)
-    });
-    let admission_for_config = admission.clone();
-    config.set_post_configure_hook(move |request| admission_for_config.configure(token, request));
-    let admission_for_cleanup = admission;
-    let core = candle_gen::request_scope::CandleRequestScopeCore::with_outcome_cleanup(
-        config,
-        move |_| {
-            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
-            )
-            .map_err(gen_core::Error::from);
-            let finish = admission_for_cleanup.finish(token);
-            sync.and(finish)
-        },
-    );
-    Ok(Box::new(core))
-}
-
-pub fn begin_request(
-    seal: &SanaLoadSeal,
-    admission: AdmissionRegistry,
-    device: Device,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    validate_context(seal, context)?;
-    let token = admission.begin(seal.contract(), context)?;
-    let provider_id = leak_provider_id(&seal.contract().provider_id);
-    legacy_scope(
-        provider_id,
-        device,
-        seal.contract(),
-        context,
-        admission,
-        token,
-    )
-    .map(Some)
 }
 
 pub fn prepare_execution(
@@ -1224,36 +1085,6 @@ pub fn registered_valid_fixtures(
     Ok(vec![gen_core::MemoryBehaviorFixture::new(context)])
 }
 
-/// Open a conformance request scope through the same admission state machine production uses:
-/// validate, `approve`, then `begin`. `Device::Cpu` keeps construction GPU-free — the scope's only
-/// device interaction is a `synchronize()` on `finish`, a no-op on CPU.
-pub fn registered_begin_request(
-    variant: SanaVariant,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    let admission = AdmissionRegistry::new(variant.provider_id());
-    if contract.asset_facts == MemoryAssetFacts::default() {
-        validate_context_axes(contract, context)?;
-        admission.approve(context)?;
-        let token = admission.begin(contract, context)?;
-        return legacy_scope(
-            variant.provider_id(),
-            Device::Cpu,
-            contract,
-            context,
-            admission,
-            token,
-        )
-        .map(Some);
-    }
-    let seal = SanaLoadSeal::capture(variant, spec)?;
-    validate_context(&seal, context)?;
-    admission.approve(context)?;
-    begin_request(&seal, admission, Device::Cpu, context)
-}
-
 pub fn registered_prepare_execution(
     variant: SanaVariant,
     spec: &LoadSpec,
@@ -1295,24 +1126,6 @@ pub const CANDLE_SPRINT_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
         contract: |spec| provider_contract(SanaVariant::Sprint, spec),
         safety_check: |spec, contract, context| {
             registered_safety_check(SanaVariant::Sprint, spec, contract, context)
-        },
-    };
-
-pub const BASE_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: crate::MODEL_ID,
-        valid_fixtures: registered_valid_fixtures,
-        begin_request: |spec, contract, context| {
-            registered_begin_request(SanaVariant::Base, spec, contract, context)
-        },
-    };
-
-pub const SPRINT_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: crate::SPRINT_MODEL_ID,
-        valid_fixtures: registered_valid_fixtures,
-        begin_request: |spec, contract, context| {
-            registered_begin_request(SanaVariant::Sprint, spec, contract, context)
         },
     };
 

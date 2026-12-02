@@ -1329,7 +1329,7 @@ mod tests {
         .unwrap();
         let completed = crate::execution::capture_direct(&descriptor, &req.cancel, || {
             crate::execution::rng_scheme("fixture-metadata-v1");
-            let run = gen_core::RenderRun::new(&plan, &req.cancel, None);
+            let run = gen_core::RenderRun::with_phase_observer(&plan, &req.cancel, None);
             run.encode(|| Ok::<_, gen_core::Error>(()))?;
             let images = run.images_with_denoise_phases(
                 &mut |_| {},

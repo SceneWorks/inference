@@ -627,8 +627,7 @@ fn validate_and_normalize_reference_request(
     Ok(plan)
 }
 
-/// Pure FLUX.3 reference admission validator & normalizer replacing `MemoryRequestScope` wrappers
-/// (`SW-7014`).
+/// Pure FLUX.3 reference admission validator & normalizer (`SW-7014`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReferenceExecutionPlan {
     pub admitted: gen_core::MemoryGeometry,
@@ -693,70 +692,6 @@ pub fn validate_reference_execution(
     req: &mut gen_core::GenerationRequest,
 ) -> Result<Option<ReferencePlan>> {
     validate_and_normalize_reference_request(admitted, resources, true, req)
-}
-
-/// Guard the family-specific output intent before an existing generic scope sees numeric sizes.
-/// This verifies geometry/count, NOT the caller's token/AE peak budget: workers must price actual
-/// owned-reference shapes before admission and cache lookup, never a user-forged numeric hint.
-pub fn guard_memory_scope<'a>(
-    inner: Box<dyn gen_core::MemoryRequestScope + 'a>,
-    admitted: gen_core::MemoryGeometry,
-) -> Box<dyn gen_core::MemoryRequestScope + 'a> {
-    Box::new(ReferenceScope {
-        inner,
-        plan: ReferenceExecutionPlan::new(admitted),
-    })
-}
-
-/// Full external-admission proof. Unlike the legacy dimension/count-only guard,
-/// this requires actual reference facts when references were admitted, and checks
-/// them against the request's owned carriers BEFORE delegating to any phase hook.
-/// Standalone generation without an external scope still derives its source plan
-/// internally and is not forced to supply admission-only metadata.
-pub fn guard_memory_scope_with_resources<'a>(
-    inner: Box<dyn gen_core::MemoryRequestScope + 'a>,
-    admitted: gen_core::MemoryGeometry,
-    resources: Option<gen_core::MemoryReferenceResourceFacts>,
-) -> Box<dyn gen_core::MemoryRequestScope + 'a> {
-    Box::new(ReferenceScope {
-        inner,
-        plan: ReferenceExecutionPlan::with_resources(admitted, resources),
-    })
-}
-
-struct ReferenceScope<'a> {
-    inner: Box<dyn gen_core::MemoryRequestScope + 'a>,
-    plan: ReferenceExecutionPlan,
-}
-
-impl gen_core::MemoryRequestScope for ReferenceScope<'_> {
-    fn configure_request(&mut self, req: &mut gen_core::GenerationRequest) -> Result<()> {
-        let _ = self.plan.validate_request_and_normalize(req)?;
-        self.inner.configure_request(req)
-    }
-    fn enter_phase(&mut self, phase: gen_core::MemoryPhase) -> Result<()> {
-        self.inner.enter_phase(phase)
-    }
-    fn leave_phase(&mut self, phase: gen_core::MemoryPhase) -> Result<()> {
-        self.inner.leave_phase(phase)
-    }
-    fn configure_decode(
-        &mut self,
-        edge: u32,
-        overlap: u32,
-        geometry: gen_core::MemoryGeometry,
-    ) -> Result<()> {
-        self.inner.configure_decode(edge, overlap, geometry)
-    }
-    fn configure_attention(&mut self, size: u32) -> Result<()> {
-        self.inner.configure_attention(size)
-    }
-    fn materialize_transformer_window(&mut self, first: u32, count: u32) -> Result<()> {
-        self.inner.materialize_transformer_window(first, count)
-    }
-    fn finish(&mut self, outcome: gen_core::MemoryRunOutcome) -> Result<()> {
-        self.inner.finish(outcome)
-    }
 }
 
 // numpy.pad's repeated reflect/symmetric folding, including pads larger than a tiny input.

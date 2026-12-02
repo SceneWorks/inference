@@ -710,19 +710,6 @@ impl Generator for SvdGenerator {
         self.generate_with_memory_execution(req, None, None, on_progress)
     }
 
-    fn generate_with_scoped_execution_report(
-        &self,
-        req: &GenerationRequest,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_with_memory_execution(req, None, observer, on_progress)
-    }
-
     fn generate_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -796,18 +783,6 @@ impl Generator for SvdGenerator {
             },
             |prepared| memory_strategy::safety_check(prepared, context),
         )
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        let memory = self.memory.as_ref().ok_or_else(|| {
-            gen_core::Error::Unsupported(
-                "svd_xt: loaded generator has no sealed memory receipt".into(),
-            )
-        })?;
-        memory_strategy::begin_request(memory, self.device.clone(), context)
     }
 
     fn prepare_memory_execution(

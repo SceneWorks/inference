@@ -16,9 +16,9 @@ use mlx_gen::gen_core::{
     self, ComponentPrecisionFloor, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
     MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity,
     MemoryExecutionRegistration, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunHandle,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy, Precision,
-    PrecisionFloorComponent, Quant, ResidentRequestMemory, WeightsSource,
+    MemoryProviderContract, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, OffloadPolicy, Precision, PrecisionFloorComponent,
+    Quant, ResidentRequestMemory, WeightsSource,
 };
 
 use crate::config::{WanModelConfig, WanQuant, MAX_AREA_5B, MIN_SIZE, SIZE_MULTIPLE};
@@ -1365,74 +1365,6 @@ fn registered_execution(
     )
 }
 
-fn begin_with_cleanup(
-    contract: &MemoryProviderContract,
-    loaded_tier: MemoryNumericTier,
-    context: &MemoryRunContext,
-    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::request_scope::begin_scope(
-        safety_check(contract, loaded_tier, context),
-        cleanup,
-        move || {
-            let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-                MODEL_ID,
-                context.geometry,
-                contract.generation_memory(&context.selection),
-                context.use_pid,
-                WanModelConfig::wan22_ti2v_5b().num_layers,
-                |_use_pid, edge, overlap| validate_decode(Some(edge), Some(overlap)),
-            )?;
-            config.default_frames = calibrated_default_frames()?;
-            config.set_request_validator(validate_t2v_execution_request);
-            Ok(config)
-        },
-    )
-}
-
-pub(crate) fn begin_request(
-    contract: &MemoryProviderContract,
-    loaded_tier: MemoryNumericTier,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_cleanup(
-        contract,
-        loaded_tier,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::Device,
-    )
-}
-
-pub(crate) fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        MODEL_ID,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
-    _provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_cleanup(
-        contract,
-        loaded_tier,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::None,
-    )
-}
-
 /// Translate the worker-owned generation carrier into the exact z48 decode configuration before
 /// Stage 1 starts. An absent/default carrier preserves Wan's historical automatic planner. A
 /// bounded-decode carrier must contain only this contract's selected edge and overlap; unsupported
@@ -1506,13 +1438,6 @@ pub(crate) const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::M
     contract: memory_strategy_contract,
     safety_check: registered_safety_check,
 };
-
-pub(crate) const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: registered_valid_fixtures,
-        begin_request: registered_begin_request,
-    };
 
 pub(crate) const MEMORY_EXECUTION: MemoryExecutionRegistration = MemoryExecutionRegistration {
     provider_id: MODEL_ID,

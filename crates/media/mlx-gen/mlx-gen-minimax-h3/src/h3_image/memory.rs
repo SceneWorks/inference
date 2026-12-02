@@ -55,22 +55,22 @@
 //! 50 per-block byte counts), so a consumer's generic phase estimate sees the streamed DiT too.
 //! Every figure is derived from tensor headers and architecture; none is measured.
 
-#[cfg(test)]
-use mlx_gen::gen_core::MemoryStrategySupport;
 use mlx_gen::gen_core::{
     LoadShape, LoadSpec, MemoryAssetFacts, MemoryComponentKind, MemoryComponentResidency,
     MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
-    MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, MemoryStrategy, OffloadPolicy,
-    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
-    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
-    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryResidentComponent,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, OffloadPolicy, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
     RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RouteStagedResidencyMode,
     RouteStaticActivationWidth, RouteStaticArchitectureFacts, RouteStaticComponentResidency,
     RouteStaticResidentComponent, RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy,
     RouteWindowSequentialOffload, StagedWeightSchedule, StreamedWeightFacts, TransformerComponent,
 };
+#[cfg(test)]
+use mlx_gen::gen_core::{MemoryStrategySupport, PhaseObserver};
 
 use mlx_gen::attention::{AttentionBudget, AttentionChunkAxis};
 
@@ -493,55 +493,6 @@ pub fn safety_check_at_tier(
     mlx_gen::gen_core::standard_safety_check(&MEMORY_PROFILE, contract, context, tier)
 }
 
-fn begin_request_with_cleanup(
-    contract: &MemoryProviderContract,
-    tier: MemoryNumericTier,
-    context: &MemoryRunContext,
-    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::request_scope::begin_scope(
-        safety_check_at_tier(contract, tier, context),
-        cleanup,
-        move || {
-            let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-                IMAGE_MODEL_ID,
-                context.geometry,
-                contract.generation_memory(&context.selection),
-                context.use_pid,
-                DIT_BLOCKS,
-                |_use_pid, edge, overlap| validate_decode_geometry(edge, overlap),
-            )?;
-            // Declaration is not enforcement: without this the scope's
-            // `materialize_transformer_window` refuses the window the contract advertises. Guarded
-            // by contract-aware `engages`, so a resident load (rung 4 `Missing`) admits none.
-            config.transformer_window = contract
-                .engages(
-                    context.selection.strategy,
-                    MemoryStrategy::BoundedTransformerResidency,
-                )
-                .then(|| {
-                    context
-                        .selection
-                        .parameters
-                        .transformer_window_size
-                        .unwrap_or(IMAGE_TRANSFORMER_WINDOW_SIZE)
-                });
-            // The same guard for rung 3: the scope admits the declared chunk size exactly when
-            // the selection engages the rung (selected directly, or by rung 4's cost order).
-            config.attention_chunk_size = contract
-                .engages(context.selection.strategy, MemoryStrategy::BoundedAttention)
-                .then(|| {
-                    context
-                        .selection
-                        .parameters
-                        .attention_chunk_size
-                        .unwrap_or(IMAGE_ATTENTION_CHUNK_SIZE)
-                });
-            Ok(config)
-        },
-    )
-}
-
 /// Component lifetime edges derived from the image route's `ResidencySurface`.
 pub fn component_lifetimes() -> mlx_gen::gen_core::ComponentLifetimes {
     mlx_gen::gen_core::ComponentLifetimes::from_residency_surface(
@@ -631,45 +582,9 @@ fn registered_execution(
     )
 }
 
-/// The loaded generator's request scope (device cleanup on exit).
-pub fn begin_request(
-    contract: &MemoryProviderContract,
-    tier: MemoryNumericTier,
-    context: &MemoryRunContext,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_with_cleanup(
-        contract,
-        tier,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::Device,
-    )
-}
-
-fn registered_scope(
-    _provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    tier: MemoryNumericTier,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_with_cleanup(
-        contract,
-        tier,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::None,
-    )
-}
-
 /// The memory-strategy registration paired with the `minimax_h3_image` generator.
 pub const IMAGE_MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
     mlx_gen::gen_core::profile_memory_registration!(MEMORY_PROFILE, IMAGE_MODEL_ID, contract_for);
-
-/// The executable behavior seam every implemented optimized rung must have.
-pub const IMAGE_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration = mlx_gen::gen_core::profile_memory_behavior_registration!(
-    MEMORY_PROFILE,
-    IMAGE_MODEL_ID,
-    registered_scope
-);
 
 /// The migrated `SW-7014` execution registration paired with `minimax_h3_image`.
 pub const IMAGE_MEMORY_EXECUTION: mlx_gen::gen_core::MemoryExecutionRegistration = mlx_gen::gen_core::profile_memory_execution_registration!(
@@ -947,20 +862,26 @@ mod tests {
                 },
             )
             .unwrap();
-            registered_scope(IMAGE_MODEL_ID, &spec, &c, &context, tier)
+            registered_execution(IMAGE_MODEL_ID, &spec, &c, &context, tier)
                 .unwrap()
                 .unwrap()
         };
-        let mut rung3 = scope(MemoryStrategy::BoundedAttention);
+        let rung3 = scope(MemoryStrategy::BoundedAttention);
         rung3
-            .configure_attention(IMAGE_ATTENTION_CHUNK_SIZE)
+            .execution()
+            .observer()
+            .on_configure_attention(IMAGE_ATTENTION_CHUNK_SIZE)
             .unwrap();
         assert!(rung3
-            .configure_attention(IMAGE_ATTENTION_CHUNK_SIZE / 2)
+            .execution()
+            .observer()
+            .on_configure_attention(IMAGE_ATTENTION_CHUNK_SIZE / 2)
             .is_err());
-        let mut rung2 = scope(MemoryStrategy::BoundedDecode);
+        let rung2 = scope(MemoryStrategy::BoundedDecode);
         assert!(rung2
-            .configure_attention(IMAGE_ATTENTION_CHUNK_SIZE)
+            .execution()
+            .observer()
+            .on_configure_attention(IMAGE_ATTENTION_CHUNK_SIZE)
             .is_err());
     }
 
@@ -1096,15 +1017,15 @@ mod tests {
             height,
             ..Default::default()
         };
-        let mut scope = registered_scope(IMAGE_MODEL_ID, &spec, &contract, &context, tier)
+        let mut handle = registered_execution(IMAGE_MODEL_ID, &spec, &contract, &context, tier)
             .unwrap()
             .unwrap();
-        scope.configure_request(&mut request(1000, 1001)).unwrap();
-        let mut scope = registered_scope(IMAGE_MODEL_ID, &spec, &contract, &context, tier)
+        handle.apply_to_request(&mut request(1000, 1001)).unwrap();
+        let mut handle = registered_execution(IMAGE_MODEL_ID, &spec, &contract, &context, tier)
             .unwrap()
             .unwrap();
-        assert!(scope
-            .configure_request(&mut request(canvas.0, canvas.1))
+        assert!(handle
+            .apply_to_request(&mut request(canvas.0, canvas.1))
             .is_err());
     }
 

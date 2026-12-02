@@ -8,13 +8,12 @@
 use crate::gen_core::{
     Error, GenerationMemory, GenerationRequest, LoadShape, LoadSpec, MemoryDecodeArtifactIdentity,
     MemoryDecodeGeometryPolicy, MemoryDecodePolicyQuery, MemoryDecodeQualityDisposition,
-    MemoryGeometry, MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryRequestScope,
-    MemoryRunContext, MemoryRunHandle, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
-    PreparedMemoryExecution, RequestExecutionGuard, Result,
+    MemoryGeometry, MemoryNumericTier, MemoryProviderContract, MemoryRunContext, MemoryRunHandle,
+    MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy, PreparedMemoryExecution,
+    RequestExecutionGuard, Result,
 };
 use std::cell::RefCell;
 
-type DecodeValidator = Box<dyn Fn(bool, u32, u32) -> Result<()> + 'static>;
 type RequestValidator = Box<dyn Fn(&GenerationRequest) -> Result<()> + 'static>;
 type ExecutionApplyHook<'a> =
     Box<dyn FnMut(&PreparedMemoryExecution, &GenerationRequest) -> Result<()> + 'a>;
@@ -25,8 +24,8 @@ type CleanupAction = Box<dyn FnMut() -> Result<()> + 'static>;
 /// This is a shape check, not a currency check. sc-19728 removed the comparison against a constant
 /// compiled into the running build: the stamp records which source closure produced the
 /// measurement, and measurements stand until they are remeasured. What must still hold is that a
-/// row admitted into a request scope carries a real digest rather than an empty or malformed one,
-/// so the receipt a decode is authorized against is always traceable.
+/// row admitted into a request execution plan carries a real digest rather than an empty or
+/// malformed one, so the receipt a decode is authorized against is always traceable.
 fn is_quality_stamp(value: &str) -> bool {
     value.len() == 64
         && value
@@ -56,30 +55,6 @@ enum LifecycleState {
     Active,
     CleanupPending,
     Complete,
-}
-
-/// Provider-owned parameters for [`MlxRequestScopeCore`].
-pub struct MlxRequestScopeConfig {
-    pub provider_id: &'static str,
-    pub geometry: MemoryGeometry,
-    /// Optional override for `request.memory_reference_count()` in legacy compatibility shims where
-    /// `geometry.reference_count` includes non-image sources (`VideoClip`) that
-    /// `GenerationRequest::memory_reference_count()` omits (`SW-7014`).
-    pub request_reference_count: Option<u32>,
-    pub load_shape: LoadShape,
-    /// Provider default used when [`GenerationRequest::frames`] is omitted. Image providers retain
-    /// the historical value `1`; video providers set their real default so an omitted request value
-    /// is still bound to the exact admitted frame geometry.
-    pub default_frames: u32,
-    pub memory: Option<GenerationMemory>,
-    pub use_pid: bool,
-    pub attention_chunk_size: Option<u32>,
-    pub transformer_window: Option<u32>,
-    /// The layer count read from the provider's model configuration.
-    pub transformer_blocks: u32,
-    pub decode_validator: DecodeValidator,
-    request_validator: Option<RequestValidator>,
-    decode_authorization: Option<GeometryDecodeAuthorization>,
 }
 
 fn validate_and_build_geometry_decode_authorization(
@@ -139,107 +114,10 @@ fn validate_and_build_geometry_decode_authorization(
     })
 }
 
-impl MlxRequestScopeConfig {
-    pub fn new(
-        provider_id: &'static str,
-        geometry: MemoryGeometry,
-        memory: Option<GenerationMemory>,
-        use_pid: bool,
-        transformer_blocks: usize,
-        decode_validator: impl Fn(bool, u32, u32) -> Result<()> + 'static,
-    ) -> Result<Self> {
-        let transformer_blocks = u32::try_from(transformer_blocks).map_err(|_| {
-            Error::Unsupported(format!(
-                "{provider_id}: transformer layer count {transformer_blocks} exceeds u32"
-            ))
-        })?;
-        Ok(Self {
-            provider_id,
-            geometry,
-            request_reference_count: None,
-            load_shape: LoadShape::EagerMaterialization,
-            default_frames: 1,
-            memory,
-            use_pid,
-            attention_chunk_size: None,
-            transformer_window: None,
-            transformer_blocks,
-            decode_validator: Box::new(decode_validator),
-            request_validator: None,
-            decode_authorization: None,
-        })
-    }
-
-    /// Install an additional provider-owned request validator evaluated during
-    /// [`MlxRequestScopeCore::configure_request`] and
-    /// [`MlxRequestScopeCore::configure_admitted_request`] (`SW-7216`).
-    pub fn set_request_validator(
-        &mut self,
-        validator: impl Fn(&GenerationRequest) -> Result<()> + 'static,
-    ) {
-        self.request_validator = Some(Box::new(validator));
-    }
-
-    /// Bind the exact policy row admitted by the shared safety gate to this request scope. The
-    /// production decoder consumes the request-local authorization; a hand-built
-    /// `GenerationMemory` with no scope cannot replay the tile pair on another coordinate.
-    pub fn authorize_geometry_decode(&mut self, policy: &MemoryDecodeGeometryPolicy) -> Result<()> {
-        let auth = validate_and_build_geometry_decode_authorization(
-            self.provider_id,
-            self.geometry,
-            self.load_shape,
-            self.use_pid,
-            self.memory,
-            policy,
-        )?;
-        self.decode_authorization = Some(auth);
-        let expected_use_pid = policy.use_pid;
-        let expected_edge = policy.tile_edge;
-        let expected_overlap = policy.overlap;
-        let provider_id = self.provider_id;
-        self.decode_validator = Box::new(move |use_pid, edge, overlap| {
-            if (use_pid, edge, overlap) == (expected_use_pid, expected_edge, expected_overlap) {
-                Ok(())
-            } else {
-                Err(Error::Unsupported(format!(
-                    "{provider_id}: decode parameters do not match the admitted geometry-quality row"
-                )))
-            }
-        });
-        Ok(())
-    }
-}
-
-/// Install the exact shared-contract quality row selected for this request, when bounded decode is
-/// engaged. Legacy providers with an empty policy table retain their existing validator path.
-pub fn authorize_selected_geometry_decode(
-    config: &mut MlxRequestScopeConfig,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> Result<()> {
-    if !contract.engages_selection(&context.selection, MemoryStrategy::BoundedDecode) {
-        return Ok(());
-    }
-    if let Some(policy) = contract.decode_geometry_policy(
-        MemoryDecodePolicyQuery {
-            tier: context.selection.tier,
-            load_shape: context.load_shape,
-            mode_key: context.mode.as_key(),
-            overlay: context.overlay.as_deref(),
-            geometry: context.geometry,
-            use_pid: context.use_pid,
-        },
-        Some(context.selection.parameters),
-    )? {
-        config.authorize_geometry_decode(policy)?;
-    }
-    Ok(())
-}
-
-/// Validate and consume the active request scope's exact geometry-quality authority.
+/// Validate and consume the active request execution's exact geometry-quality authority.
 ///
 /// The authorization remains active for all images in the request count and is cleared only when
-/// the surrounding [`MlxRequestScopeCore`] finishes or drops.
+/// the surrounding [`MlxExecutionGuard`] finishes or drops.
 pub fn validate_geometry_decode_authorization(
     provider_id: &'static str,
     request: &GenerationRequest,
@@ -318,340 +196,6 @@ fn make_mlx_cleanup_action(cleanup: MlxScopeCleanup) -> CleanupAction {
     }
 }
 
-/// The single MLX request-scope implementation shared by adopting provider families.
-pub struct MlxRequestScopeCore {
-    config: MlxRequestScopeConfig,
-    cleanup: CleanupAction,
-    state: LifecycleState,
-    decode_authorization_armed: bool,
-    recorded_render_phases: Vec<(MemoryPhase, crate::gen_core::render::RenderPhaseIdentity)>,
-}
-
-impl MlxRequestScopeCore {
-    pub fn new(config: MlxRequestScopeConfig) -> Self {
-        Self::with_cleanup(config, MlxScopeCleanup::Device)
-    }
-
-    pub fn with_cleanup(config: MlxRequestScopeConfig, cleanup: MlxScopeCleanup) -> Self {
-        Self::with_cleanup_action(config, make_mlx_cleanup_action(cleanup))
-    }
-
-    /// Construct a core scope with an extra teardown hook invoked before device cleanup on
-    /// both [`finish`](MemoryRequestScope::finish) and [`Drop`] (`SW-7014`).
-    pub fn with_extra_cleanup(
-        config: MlxRequestScopeConfig,
-        cleanup: MlxScopeCleanup,
-        mut extra: impl FnMut() + 'static,
-    ) -> Self {
-        let mut device = make_mlx_cleanup_action(cleanup);
-        Self::with_cleanup_action(
-            config,
-            Box::new(move || {
-                extra();
-                device()
-            }),
-        )
-    }
-
-    fn with_cleanup_action(config: MlxRequestScopeConfig, cleanup: CleanupAction) -> Self {
-        Self {
-            config,
-            cleanup,
-            state: LifecycleState::Active,
-            decode_authorization_armed: false,
-            recorded_render_phases: Vec::new(),
-        }
-    }
-
-    /// Recorded `(MemoryPhase, RenderPhaseIdentity)` entries observed by this scope (`MEM-5`).
-    pub fn recorded_render_phases(
-        &self,
-    ) -> &[(MemoryPhase, crate::gen_core::render::RenderPhaseIdentity)] {
-        &self.recorded_render_phases
-    }
-
-    fn ensure_active(&self) -> Result<()> {
-        if self.state != LifecycleState::Active {
-            Err(Error::Msg(format!(
-                "{}: memory-strategy request scope is already finished",
-                self.config.provider_id
-            )))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn cleanup_pending(&mut self) -> Result<()> {
-        debug_assert_eq!(self.state, LifecycleState::CleanupPending);
-        match (self.cleanup)() {
-            Ok(()) => {
-                self.state = LifecycleState::Complete;
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn validate_geometry(&self, geometry: MemoryGeometry) -> Result<()> {
-        if geometry.width == self.config.geometry.width
-            && geometry.height == self.config.geometry.height
-            && geometry.frames == self.config.geometry.frames
-            && geometry.reference_count == self.config.geometry.reference_count
-            && geometry.batch > 0
-            && geometry.batch <= self.config.geometry.batch
-        {
-            return Ok(());
-        }
-        Err(Error::Unsupported(format!(
-            "{}: hook geometry {}x{}x{} frames={} references={} does not fit admitted {}x{}x{} frames={} references={}",
-            self.config.provider_id,
-            geometry.width,
-            geometry.height,
-            geometry.batch,
-            geometry.frames,
-            geometry.reference_count,
-            self.config.geometry.width,
-            self.config.geometry.height,
-            self.config.geometry.batch,
-            self.config.geometry.frames,
-            self.config.geometry.reference_count
-        )))
-    }
-
-    fn validate_render_phase_geometry(
-        &self,
-        phase: MemoryPhase,
-        geometry: MemoryGeometry,
-    ) -> Result<()> {
-        if phase == MemoryPhase::Denoise {
-            if geometry.width > 0
-                && geometry.width <= self.config.geometry.width
-                && geometry.height > 0
-                && geometry.height <= self.config.geometry.height
-                && geometry.frames == self.config.geometry.frames
-                && geometry.reference_count == self.config.geometry.reference_count
-                && geometry.batch > 0
-                && geometry.batch <= self.config.geometry.batch
-            {
-                return Ok(());
-            }
-            return Err(Error::Unsupported(format!(
-                "{}: denoise phase geometry {}x{}x{} frames={} references={} does not fit admitted {}x{}x{} frames={} references={}",
-                self.config.provider_id,
-                geometry.width,
-                geometry.height,
-                geometry.batch,
-                geometry.frames,
-                geometry.reference_count,
-                self.config.geometry.width,
-                self.config.geometry.height,
-                self.config.geometry.batch,
-                self.config.geometry.frames,
-                self.config.geometry.reference_count
-            )));
-        }
-        self.validate_geometry(geometry)
-    }
-}
-
-impl MlxRequestScopeCore {
-    fn validate_configuration(&self, request: &GenerationRequest) -> Result<()> {
-        self.ensure_active()?;
-        if request.use_pid() != self.config.use_pid {
-            return Err(Error::Unsupported(format!(
-                "{}: request use_pid={} does not match admitted use_pid={}",
-                self.config.provider_id,
-                request.use_pid(),
-                self.config.use_pid
-            )));
-        }
-        let expected_refs = self
-            .config
-            .request_reference_count
-            .unwrap_or(self.config.geometry.reference_count);
-        if request.width != self.config.geometry.width
-            || request.height != self.config.geometry.height
-            || request.count == 0
-            || request.count > self.config.geometry.batch
-            || request.frames.unwrap_or(self.config.default_frames) != self.config.geometry.frames
-            || request.memory_reference_count() != expected_refs
-        {
-            return Err(Error::Unsupported(format!(
-                "{}: request geometry {}x{}x{} frames={} references={} does not fit admitted {}x{}x{} frames={} references={}",
-                self.config.provider_id,
-                request.width,
-                request.height,
-                request.count,
-                request.frames.unwrap_or(self.config.default_frames),
-                request.memory_reference_count(),
-                self.config.geometry.width,
-                self.config.geometry.height,
-                self.config.geometry.batch,
-                self.config.geometry.frames,
-                expected_refs
-            )));
-        }
-        if let Some(validator) = &self.config.request_validator {
-            validator(request)?;
-        }
-        Ok(())
-    }
-    fn arm_configuration(&mut self) -> Result<()> {
-        if let Some(authorization) = self.config.decode_authorization.clone() {
-            GEOMETRY_DECODE_AUTHORIZATION.with(|slot| {
-                let mut active = slot.borrow_mut();
-                if active.is_some() {
-                    return Err(Error::Unsupported(format!(
-                        "{}: a geometry-decode authorization is already active on this thread",
-                        self.config.provider_id
-                    )));
-                }
-                *active = Some(authorization);
-                Ok(())
-            })?;
-            self.decode_authorization_armed = true;
-        }
-        Ok(())
-    }
-}
-
-impl MemoryRequestScope for MlxRequestScopeCore {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> Result<()> {
-        self.validate_configuration(request)?;
-        self.arm_configuration()?;
-        request.memory = self.config.memory;
-        Ok(())
-    }
-    fn configure_admitted_request(&mut self, request: &GenerationRequest) -> Result<()> {
-        self.validate_configuration(request)?;
-        // The scope selects the ladder, not independent execution domains.
-        // Preserve the original admitted cadence/CFG/FFN/cache/fault controls;
-        // the provider's ordinary request floor validates those domains.
-        let mut ladder = request.memory.ok_or_else(|| {
-            Error::Unsupported(format!(
-                "{}: immutable admitted configuration requires explicit memory, not legacy None",
-                self.config.provider_id
-            ))
-        })?;
-        let selected = self.config.memory.ok_or_else(|| {
-            Error::Unsupported(format!(
-                "{}: immutable admitted configuration has no selected ladder",
-                self.config.provider_id
-            ))
-        })?;
-        ladder.graph_eval_cadence = selected.graph_eval_cadence;
-        ladder.ffn_chunk = selected.ffn_chunk;
-        ladder.cfg_batching = selected.cfg_batching;
-        ladder.prefix_kv_cache = selected.prefix_kv_cache;
-        ladder.calibration_error_phase = selected.calibration_error_phase;
-        ladder.calibration_fault_harness_authorized = selected.calibration_fault_harness_authorized;
-        if ladder != selected {
-            return Err(Error::Unsupported(format!(
-                "{}: immutable request ladder differs from admitted canonical configuration",
-                self.config.provider_id
-            )));
-        }
-        self.arm_configuration()
-    }
-
-    fn enter_phase(&mut self, _phase: MemoryPhase) -> Result<()> {
-        self.ensure_active()
-    }
-
-    fn enter_render_phase(
-        &mut self,
-        phase: MemoryPhase,
-        identity: &gen_core::render::RenderPhaseIdentity,
-    ) -> Result<()> {
-        self.validate_render_phase_geometry(phase, identity.geometry)?;
-        self.recorded_render_phases.push((phase, *identity));
-        self.enter_phase(phase)
-    }
-
-    fn leave_phase(&mut self, _phase: MemoryPhase) -> Result<()> {
-        self.ensure_active()
-    }
-
-    fn configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        geometry: MemoryGeometry,
-    ) -> Result<()> {
-        self.ensure_active()?;
-        self.validate_geometry(geometry)?;
-        (self.config.decode_validator)(self.config.use_pid, tile_edge, overlap)
-    }
-
-    fn configure_attention(&mut self, chunk_size: u32) -> Result<()> {
-        self.ensure_active()?;
-        if self.config.attention_chunk_size == Some(chunk_size) {
-            Ok(())
-        } else {
-            Err(Error::Unsupported(format!(
-                "{}: attention chunk size {chunk_size} was not admitted",
-                self.config.provider_id
-            )))
-        }
-    }
-
-    fn materialize_transformer_window(&mut self, first_block: u32, block_count: u32) -> Result<()> {
-        self.ensure_active()?;
-        let Some(window) = self.config.transformer_window else {
-            return Err(Error::Unsupported(format!(
-                "{}: bounded transformer residency was not selected",
-                self.config.provider_id
-            )));
-        };
-        if window == 0 || block_count == 0 || !first_block.is_multiple_of(window) {
-            return Err(Error::Unsupported(format!(
-                "{}: transformer window {window} requires a non-zero block count and aligned start, got {block_count} blocks at {first_block}",
-                self.config.provider_id
-            )));
-        }
-        if first_block >= self.config.transformer_blocks {
-            return Err(Error::Unsupported(format!(
-                "{}: transformer window starts at block {first_block}, past the {}-block stack",
-                self.config.provider_id, self.config.transformer_blocks
-            )));
-        }
-        let expected = window.min(self.config.transformer_blocks - first_block);
-        if block_count == expected {
-            Ok(())
-        } else {
-            Err(Error::Unsupported(format!(
-                "{}: admitted window {window} requires {expected} blocks at {first_block}, got {block_count}",
-                self.config.provider_id
-            )))
-        }
-    }
-
-    fn finish(&mut self, _outcome: MemoryRunOutcome) -> Result<()> {
-        self.ensure_active()?;
-        if self.decode_authorization_armed {
-            GEOMETRY_DECODE_AUTHORIZATION.with(|slot| *slot.borrow_mut() = None);
-            self.decode_authorization_armed = false;
-        }
-        self.state = LifecycleState::CleanupPending;
-        self.cleanup_pending()
-    }
-}
-
-impl Drop for MlxRequestScopeCore {
-    fn drop(&mut self) {
-        if self.decode_authorization_armed {
-            GEOMETRY_DECODE_AUTHORIZATION.with(|slot| *slot.borrow_mut() = None);
-            self.decode_authorization_armed = false;
-        }
-        if self.state == LifecycleState::Active {
-            self.state = LifecycleState::CleanupPending;
-        }
-        if self.state == LifecycleState::CleanupPending {
-            let _ = self.cleanup_pending();
-        }
-    }
-}
-
 /// The numeric tier a loader runs for `spec` when the provider declares no component precision
 /// floors: the spec's precision and load-time quantization, exactly as requested.
 ///
@@ -688,8 +232,8 @@ pub fn selected_transformer_window(
 }
 
 /// The one place a provider's refused safety decision becomes a typed error, shared with every
-/// backend. Providers whose scope is not built by [`MlxRequestScopeCore::begin`] call this first,
-/// before any other fallible admission step.
+/// backend. Providers whose execution handle is not built via [`prepare_mlx_execution`] call this
+/// first, before any other fallible admission step.
 pub use crate::gen_core::admit_memory_safety as admit;
 
 // ── Request-side resolution shared by the adopting providers (sc-27257) ──────────────────────────
@@ -1068,40 +612,7 @@ pub fn push_unbounded_overlay(
     });
 }
 
-impl MlxRequestScopeCore {
-    /// The admission skeleton every adopting provider shares (sc-27257, sc-27325, sc-27341).
-    ///
-    /// `safety` is the provider's own safety-check decision, computed by the caller. A rejection
-    /// becomes the one typed [`Error::Unsupported`] (the decision carries an already-rendered
-    /// reason), and `configure` is not run. Otherwise `configure` builds the provider's
-    /// [`MlxRequestScopeConfig`] — its decode validator, stack depth and rung parameters stay
-    /// provider-owned — and the core is wrapped with `cleanup`.
-    ///
-    /// The ordering is the historical per-provider one: safety first, then any fallible
-    /// configuration (route tables, layer counts), then construction.
-    pub fn begin(
-        safety: MemorySafetyDecision,
-        cleanup: MlxScopeCleanup,
-        configure: impl FnOnce() -> Result<MlxRequestScopeConfig>,
-    ) -> Result<Self> {
-        admit(safety)?;
-        Ok(Self::with_cleanup(configure()?, cleanup))
-    }
-}
-
-/// [`MlxRequestScopeCore::begin`] for a provider whose request scope is the shared core itself, boxed
-/// in the shape `begin_memory_strategy_request` returns.
-pub fn begin_scope(
-    safety: MemorySafetyDecision,
-    cleanup: MlxScopeCleanup,
-    configure: impl FnOnce() -> Result<MlxRequestScopeConfig>,
-) -> Result<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    Ok(Some(Box::new(MlxRequestScopeCore::begin(
-        safety, cleanup, configure,
-    )?)))
-}
-
-/// Shared MLX replacement plan producing [`PreparedMemoryExecution`] + [`MlxExecutionGuard`]
+/// Shared MLX execution plan producing [`PreparedMemoryExecution`] + [`MlxExecutionGuard`]
 /// inside [`MemoryRunHandle`] (`SW-7014`).
 pub struct MlxExecutionPlan {
     provider_id: &'static str,
@@ -1138,6 +649,13 @@ impl MlxExecutionPlan {
 
     pub fn with_default_frames(mut self, default_frames: u32) -> Self {
         self.execution = self.execution.with_default_frames(default_frames);
+        self
+    }
+
+    pub fn with_request_reference_count(mut self, request_reference_count: u32) -> Self {
+        self.execution = self
+            .execution
+            .with_request_reference_count(request_reference_count);
         self
     }
 
@@ -1366,7 +884,7 @@ impl Drop for MlxExecutionGuard<'_> {
     }
 }
 
-/// Shared MLX admission + execution-plan entry point replacing `begin_scope` (`SW-7014`).
+/// Shared MLX admission + execution-plan entry point (`SW-7014`).
 pub fn prepare_mlx_execution_with_cleanup(
     safety: MemorySafetyDecision,
     cleanup: MlxScopeCleanup,
@@ -1404,9 +922,12 @@ pub fn prepare_mlx_execution(
 mod tests {
     use super::*;
     use crate::gen_core::{
-        Conditioning, Image, MemoryBackend, MemoryDecodeArtifactIdentity,
-        MemoryDecodeQualityFixture, MemoryMode, MemoryNumericTier, MemoryRunOutcome, Precision,
-        Quant, MEMORY_DECODE_QUALITY_ABI,
+        Conditioning, Image, MemoryBackend, MemoryBackendRealization, MemoryBudget,
+        MemoryCacheState, MemoryCalibrationIdentity, MemoryDecodeArtifactIdentity,
+        MemoryDecodeQualityFixture, MemoryMode, MemoryNumericTier, MemoryOptimizationAuthority,
+        MemoryParameterRanges, MemoryPhase, MemoryRunOutcome, MemorySelection,
+        MemoryStrategyParameters, MemoryStrategySupport, PhaseObserver, Precision, Quant,
+        MEMORY_CALIBRATION_ABI, MEMORY_DECODE_QUALITY_ABI,
     };
     use std::cell::Cell;
     use std::rc::Rc;
@@ -1416,34 +937,154 @@ mod tests {
     /// derive from anything in the running build.
     const STAMP: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    fn config(blocks: usize) -> MlxRequestScopeConfig {
-        MlxRequestScopeConfig::new(
+    fn fixture_contract_and_context(
+        blocks: usize,
+        geometry: MemoryGeometry,
+        tiled: bool,
+        attention_chunk_size: Option<u32>,
+        transformer_window: Option<u32>,
+    ) -> (MemoryProviderContract, MemoryRunContext) {
+        let mut contract = MemoryProviderContract::compatibility_default(
             "fixture",
-            MemoryGeometry {
-                width: 64,
-                height: 64,
-                batch: 3,
-                frames: 1,
-                reference_count: 0,
+            MemoryBackendRealization::MlxMetal {
+                bounded_wired_residency: true,
+                lazy_or_mmap_materialization: true,
+                explicit_evaluation_and_synchronization: true,
+                cache_eviction: true,
             },
-            None,
-            false,
-            blocks,
-            |_use_pid, edge, overlap| {
-                (edge == 32 && overlap == 4)
-                    .then_some(())
-                    .ok_or_else(|| Error::Unsupported("wrong decode route".into()))
+        );
+        for strategy in [
+            MemoryStrategy::StagedResidency,
+            MemoryStrategy::BoundedDecode,
+            MemoryStrategy::BoundedAttention,
+            MemoryStrategy::BoundedTransformerResidency,
+        ] {
+            contract
+                .strategies
+                .iter_mut()
+                .find(|c| c.strategy == strategy)
+                .unwrap()
+                .support = MemoryStrategySupport::Implemented;
+        }
+        contract
+            .strategies
+            .iter_mut()
+            .find(|c| c.strategy == MemoryStrategy::BoundedDecode)
+            .unwrap()
+            .parameters = MemoryParameterRanges {
+            decode_tile_edges: vec![32, 512],
+            decode_overlaps: vec![4, 64],
+            ..Default::default()
+        };
+        contract
+            .strategies
+            .iter_mut()
+            .find(|c| c.strategy == MemoryStrategy::BoundedAttention)
+            .unwrap()
+            .parameters = MemoryParameterRanges {
+            attention_chunk_sizes: vec![4, 256],
+            ..Default::default()
+        };
+        contract
+            .strategies
+            .iter_mut()
+            .find(|c| c.strategy == MemoryStrategy::BoundedTransformerResidency)
+            .unwrap()
+            .parameters = MemoryParameterRanges {
+            transformer_window_sizes: vec![1, 3],
+            transformer_window_components: vec![crate::gen_core::TransformerComponent::Both],
+            ..Default::default()
+        };
+        contract.load_shape = if transformer_window.is_some() {
+            LoadShape::DeferredMaterialization
+        } else {
+            LoadShape::EagerMaterialization
+        };
+        contract.architecture_facts.transformer_blocks = Some(blocks as u32);
+        let tier = MemoryNumericTier {
+            precision: Precision::Bf16,
+            quant: Some(Quant::Q4),
+            component_precision_floors: &[],
+        };
+        contract.calibration = Some(MemoryCalibrationIdentity {
+            abi: MEMORY_CALIBRATION_ABI,
+            fingerprint: "fixture-cal".to_owned(),
+            load_shape: contract.load_shape,
+        });
+        let tiled = tiled || transformer_window.is_some();
+        let attention_chunk_size = attention_chunk_size.or_else(|| transformer_window.map(|_| 4));
+        let strategy = if transformer_window.is_some() {
+            MemoryStrategy::BoundedTransformerResidency
+        } else if attention_chunk_size.is_some() {
+            MemoryStrategy::BoundedAttention
+        } else if tiled {
+            MemoryStrategy::BoundedDecode
+        } else {
+            MemoryStrategy::StagedResidency
+        };
+        let context = MemoryRunContext {
+            selection: MemorySelection {
+                strategy,
+                tier,
+                parameters: MemoryStrategyParameters {
+                    stage_residency: Some(true),
+                    decode_tile_edge: tiled.then_some(32),
+                    decode_overlap: tiled.then_some(4),
+                    attention_chunk_size,
+                    transformer_window_size: transformer_window,
+                    transformer_window_component: transformer_window
+                        .map(|_| crate::gen_core::TransformerComponent::Both),
+                },
             },
-        )
-        .unwrap()
+            optimization_authority: MemoryOptimizationAuthority::Calibrated,
+            calibration_abi: MEMORY_CALIBRATION_ABI,
+            calibration_fingerprint: "fixture-cal".to_owned(),
+            load_shape: contract.load_shape,
+            mode: MemoryMode::TextToImage,
+            has_reference: geometry.reference_count > 0,
+            use_pid: false,
+            has_phases: true,
+            geometry,
+            reference_resources: None,
+            overlay: None,
+            budget: MemoryBudget {
+                total_bytes: 16 * 1024 * 1024 * 1024,
+                committed_bytes: 0,
+                reclaimable_bytes: 0,
+                reserved_headroom_bytes: 0,
+            },
+            predicted_peak_bytes: 1024 * 1024 * 1024,
+            cache_state: MemoryCacheState::Cold,
+            evidence_revision: "rev".to_owned(),
+            low_res_start: None,
+        };
+        (contract, context)
+    }
+
+    fn default_geometry() -> MemoryGeometry {
+        MemoryGeometry {
+            width: 64,
+            height: 64,
+            batch: 3,
+            frames: 1,
+            reference_count: 0,
+        }
+    }
+
+    fn execution_plan(blocks: usize) -> MlxExecutionPlan {
+        let (contract, context) =
+            fixture_contract_and_context(blocks, default_geometry(), false, None, None);
+        MlxExecutionPlan::from_contract("fixture", &contract, &context)
+            .unwrap()
+            .with_transformer_blocks(blocks)
+            .unwrap()
     }
 
     #[test]
     fn immutable_admitted_configuration_borrows_original_and_never_rewrites_legacy_none() {
-        let mut admitted = config(20);
-        admitted.memory = Some(GenerationMemory::default());
-        let mut scope = MlxRequestScopeCore::with_cleanup_action(admitted, Box::new(|| Ok(())));
+        let mut handle = execution_plan(20).into_handle(MlxScopeCleanup::None);
         let memory = GenerationMemory {
+            stage_residency: true,
             cfg_batching: Some(crate::gen_core::CfgBatching::Sequential),
             ..Default::default()
         };
@@ -1455,18 +1096,16 @@ mod tests {
             ..Default::default()
         };
         let original = &request as *const GenerationRequest;
-        scope.configure_admitted_request(&request).unwrap();
+        handle.validate_admitted_request(&request).unwrap();
         assert_eq!(&request as *const GenerationRequest, original);
         assert_eq!(
             request.memory,
             Some(memory),
             "independent admitted execution must survive read-only ladder setup"
         );
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
 
-        let mut admitted = config(20);
-        admitted.memory = Some(GenerationMemory::default());
-        let mut scope = MlxRequestScopeCore::with_cleanup_action(admitted, Box::new(|| Ok(())));
+        let mut handle = execution_plan(20).into_handle(MlxScopeCleanup::None);
         let mut legacy = GenerationRequest {
             width: 64,
             height: 64,
@@ -1474,15 +1113,14 @@ mod tests {
             memory: None,
             ..Default::default()
         };
-        assert!(scope.configure_admitted_request(&legacy).is_err());
+        assert!(handle.validate_admitted_request(&legacy).is_err());
         assert_eq!(
             legacy.memory, None,
             "immutable failure must not normalize/clone a fake carrier"
         );
-        // Existing explicit mutable bridge retains exactly its former behavior.
-        scope.configure_request(&mut legacy).unwrap();
-        assert_eq!(legacy.memory, Some(GenerationMemory::default()));
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.apply_to_request(&mut legacy).unwrap();
+        assert!(legacy.memory.is_some());
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
     }
 
     fn reference() -> Conditioning {
@@ -1542,97 +1180,86 @@ mod tests {
 
     #[test]
     fn geometry_decode_authority_is_exact_request_scoped_and_cleared() {
-        let mut cfg = config(7);
-        cfg.memory = Some(GenerationMemory {
-            tile_vae_decode: true,
-            decode_tile_edge: Some(32),
-            decode_overlap: Some(4),
-            ..Default::default()
-        });
-        let policy = quality_policy(cfg.geometry);
+        let (contract, context) =
+            fixture_contract_and_context(7, default_geometry(), true, None, None);
+        let mut plan = MlxExecutionPlan::from_contract("fixture", &contract, &context).unwrap();
+        let policy = quality_policy(plan.execution.geometry);
         let evidence = policy.production_evidence_sha256.clone();
-        cfg.authorize_geometry_decode(&policy).unwrap();
-        let mut scope = MlxRequestScopeCore::with_cleanup(cfg, MlxScopeCleanup::None);
+        plan.authorize_geometry_decode(&policy).unwrap();
+        let mut handle = plan.into_handle(MlxScopeCleanup::None);
         let mut request = GenerationRequest {
             width: 64,
             height: 64,
             count: 3,
             ..Default::default()
         };
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
         assert_eq!(
             validate_geometry_decode_authorization("fixture", &request, 32, 4).unwrap(),
             evidence
         );
         assert!(validate_geometry_decode_authorization("fixture", &request, 48, 4).is_err());
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
         assert!(validate_geometry_decode_authorization("fixture", &request, 32, 4).is_err());
     }
 
-    fn tiled_decode_config() -> MlxRequestScopeConfig {
-        let mut cfg = config(7);
-        cfg.memory = Some(GenerationMemory {
-            tile_vae_decode: true,
-            decode_tile_edge: Some(32),
-            decode_overlap: Some(4),
-            ..Default::default()
-        });
-        cfg
+    fn tiled_decode_plan() -> MlxExecutionPlan {
+        let (contract, context) =
+            fixture_contract_and_context(7, default_geometry(), true, None, None);
+        MlxExecutionPlan::from_contract("fixture", &contract, &context).unwrap()
     }
 
     #[test]
     fn geometry_decode_authority_rejects_load_shape_and_artifact_identity_drift() {
-        let mut cfg = tiled_decode_config();
-        let policy = quality_policy(cfg.geometry);
+        let mut plan = tiled_decode_plan();
+        let policy = quality_policy(plan.execution.geometry);
 
-        cfg.load_shape = LoadShape::DeferredMaterialization;
-        assert!(cfg.authorize_geometry_decode(&policy).is_err());
-        cfg.load_shape = LoadShape::EagerMaterialization;
+        plan.execution.load_shape = LoadShape::DeferredMaterialization;
+        assert!(plan.authorize_geometry_decode(&policy).is_err());
+        plan.execution.load_shape = LoadShape::EagerMaterialization;
 
         let mut stale_artifact = policy;
         stale_artifact.artifact.revision = "not-a-revision".to_owned();
-        assert!(cfg.authorize_geometry_decode(&stale_artifact).is_err());
+        assert!(plan.authorize_geometry_decode(&stale_artifact).is_err());
     }
 
     /// sc-19728: a row measured by a different source closure now authorizes a decode.
     ///
-    /// This case used to live in the test above, asserting the opposite — a `"f".repeat(64)` stamp
-    /// was refused as "stale source identity". That refusal is the one this story removed, so the
-    /// assertion is inverted rather than deleted: it is the observable proof for
-    /// [`MlxRequestScopeConfig::authorize_geometry_decode`], and restoring the comparison against a
-    /// build-local constant turns it red.
+    /// This case used to assert the opposite — a `"f".repeat(64)` stamp was refused as "stale
+    /// source identity". That refusal was removed, so the assertion is inverted rather than
+    /// deleted: it is the observable proof for [`MlxExecutionPlan::authorize_geometry_decode`], and
+    /// restoring a comparison against a build-local constant turns it red.
     #[test]
     fn a_foreign_source_closure_stamp_no_longer_refuses_a_decode_authorization() {
         for stamp in [
             "800d06acf579a36e604d91955fd6a6852ec70bc39701f7a320f1fdd2bf5ff29d",
             &"f".repeat(64),
         ] {
-            let mut cfg = tiled_decode_config();
-            let mut policy = quality_policy(cfg.geometry);
+            let mut plan = tiled_decode_plan();
+            let mut policy = quality_policy(plan.execution.geometry);
             policy.implementation_fingerprint = stamp.to_owned();
             let policy = policy.seal();
             let evidence = policy.production_evidence_sha256.clone();
 
-            cfg.authorize_geometry_decode(&policy)
+            plan.authorize_geometry_decode(&policy)
                 .unwrap_or_else(|error| panic!("{stamp}: {error}"));
 
             // The stamp is sealed into `production_evidence_sha256`, so authorizing against a
-            // differently-stamped row yields a different evidence digest. Asserting the digest
-            // therefore pins the stamp's traceability without the binding having to re-read it.
-            let mut scope = MlxRequestScopeCore::with_cleanup(cfg, MlxScopeCleanup::None);
+            // differently-stamped row yields a different evidence digest.
+            let mut handle = plan.into_handle(MlxScopeCleanup::None);
             let mut request = GenerationRequest {
                 width: 64,
                 height: 64,
                 count: 3,
                 ..Default::default()
             };
-            scope.configure_request(&mut request).unwrap();
+            handle.apply_to_request(&mut request).unwrap();
             assert_eq!(
                 validate_geometry_decode_authorization("fixture", &request, 32, 4)
                     .unwrap_or_else(|error| panic!("{stamp}: {error}")),
                 evidence
             );
-            scope.finish(MemoryRunOutcome::Complete).unwrap();
+            handle.finish(MemoryRunOutcome::Complete).unwrap();
         }
     }
 
@@ -1640,12 +1267,12 @@ mod tests {
     #[test]
     fn a_malformed_source_closure_stamp_is_still_refused() {
         for malformed in ["", &"a".repeat(63), &"A".repeat(64), &"g".repeat(64)] {
-            let mut cfg = tiled_decode_config();
-            let mut policy = quality_policy(cfg.geometry);
+            let mut plan = tiled_decode_plan();
+            let mut policy = quality_policy(plan.execution.geometry);
             policy.implementation_fingerprint = malformed.to_owned();
             let policy = policy.seal();
             assert!(
-                cfg.authorize_geometry_decode(&policy).is_err(),
+                plan.authorize_geometry_decode(&policy).is_err(),
                 "{malformed:?} must not authorize a decode"
             );
         }
@@ -1653,9 +1280,9 @@ mod tests {
 
     #[test]
     fn configured_request_must_match_exact_reference_cardinality() {
-        let mut cfg = config(7);
-        cfg.geometry.reference_count = 2;
-        let mut scope = MlxRequestScopeCore::with_cleanup(cfg, MlxScopeCleanup::None);
+        let mut plan = execution_plan(7);
+        plan.execution.geometry.reference_count = 2;
+        let mut handle = plan.into_handle(MlxScopeCleanup::None);
         let mut exact = GenerationRequest {
             width: 64,
             height: 64,
@@ -1663,7 +1290,7 @@ mod tests {
             conditioning: vec![reference(), reference()],
             ..Default::default()
         };
-        scope.configure_request(&mut exact).unwrap();
+        handle.apply_to_request(&mut exact).unwrap();
 
         for conditioning in [
             vec![],
@@ -1677,15 +1304,15 @@ mod tests {
                 conditioning,
                 ..Default::default()
             };
-            assert!(scope.configure_request(&mut mismatch).is_err());
+            assert!(handle.apply_to_request(&mut mismatch).is_err());
         }
     }
 
     #[test]
     fn configured_request_must_match_the_admitted_frame_count() {
-        let mut cfg = config(7);
-        cfg.geometry.frames = 97;
-        let mut scope = MlxRequestScopeCore::with_cleanup(cfg, MlxScopeCleanup::None);
+        let mut plan = execution_plan(7);
+        plan.execution.geometry.frames = 97;
+        let mut handle = plan.into_handle(MlxScopeCleanup::None);
         let mut exact = GenerationRequest {
             width: 64,
             height: 64,
@@ -1693,7 +1320,7 @@ mod tests {
             frames: Some(97),
             ..Default::default()
         };
-        scope.configure_request(&mut exact).unwrap();
+        handle.apply_to_request(&mut exact).unwrap();
 
         for frames in [None, Some(1), Some(89), Some(105)] {
             let mut mismatch = GenerationRequest {
@@ -1703,16 +1330,15 @@ mod tests {
                 frames,
                 ..Default::default()
             };
-            assert!(scope.configure_request(&mut mismatch).is_err());
+            assert!(handle.apply_to_request(&mut mismatch).is_err());
         }
     }
 
     #[test]
     fn configured_request_resolves_frames_through_the_provider_default() {
-        let mut cfg = config(7);
-        cfg.geometry.frames = 81;
-        cfg.default_frames = 81;
-        let mut scope = MlxRequestScopeCore::with_cleanup(cfg, MlxScopeCleanup::None);
+        let mut plan = execution_plan(7).with_default_frames(81);
+        plan.execution.geometry.frames = 81;
+        let mut handle = plan.into_handle(MlxScopeCleanup::None);
 
         for frames in [None, Some(81)] {
             let mut exact = GenerationRequest {
@@ -1722,7 +1348,7 @@ mod tests {
                 frames,
                 ..Default::default()
             };
-            scope.configure_request(&mut exact).unwrap();
+            handle.apply_to_request(&mut exact).unwrap();
         }
         for frames in [Some(1), Some(77), Some(85)] {
             let mut mismatch = GenerationRequest {
@@ -1732,15 +1358,15 @@ mod tests {
                 frames,
                 ..Default::default()
             };
-            assert!(scope.configure_request(&mut mismatch).is_err());
+            assert!(handle.apply_to_request(&mut mismatch).is_err());
         }
     }
 
     #[test]
     fn lifecycle_rejects_double_finish_and_every_post_finish_hook() {
-        let mut scope = MlxRequestScopeCore::with_cleanup(config(7), MlxScopeCleanup::None);
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
-        assert!(scope.finish(MemoryRunOutcome::Complete).is_err());
+        let mut handle = execution_plan(7).into_handle(MlxScopeCleanup::None);
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
+        assert!(handle.finish(MemoryRunOutcome::Complete).is_err());
         let mut request = GenerationRequest {
             prompt: "x".into(),
             width: 64,
@@ -1748,39 +1374,59 @@ mod tests {
             count: 1,
             ..Default::default()
         };
-        assert!(scope.configure_request(&mut request).is_err());
-        assert!(scope.enter_phase(MemoryPhase::Denoise).is_err());
-        assert!(scope.leave_phase(MemoryPhase::Denoise).is_err());
-        assert!(scope.configure_decode(32, 4, config(7).geometry).is_err());
-        assert!(scope.configure_attention(4).is_err());
-        assert!(scope.materialize_transformer_window(0, 1).is_err());
+        assert!(handle.apply_to_request(&mut request).is_err());
+        assert!(handle.validate_admitted_request(&request).is_err());
+
+        let mut observer = handle.execution().observer();
+        assert!(observer.on_leave_phase(MemoryPhase::Denoise).is_err());
+        assert!(observer
+            .on_configure_decode(
+                32,
+                4,
+                MemoryGeometry {
+                    width: 32,
+                    ..default_geometry()
+                }
+            )
+            .is_err());
+        assert!(observer.on_configure_attention(4).is_err());
+        assert!(observer.on_materialize_transformer_window(0, 1).is_err());
     }
 
     #[test]
     fn transformer_windows_accept_only_full_windows_and_the_ragged_tail() {
-        let mut cfg = config(7);
-        cfg.transformer_window = Some(3);
-        let mut scope = MlxRequestScopeCore::with_cleanup(cfg, MlxScopeCleanup::None);
-        scope.materialize_transformer_window(0, 3).unwrap();
-        scope.materialize_transformer_window(3, 3).unwrap();
-        scope.materialize_transformer_window(6, 1).unwrap();
-        assert!(scope.materialize_transformer_window(0, 0).is_err());
-        assert!(scope.materialize_transformer_window(1, 3).is_err());
-        assert!(scope.materialize_transformer_window(6, 3).is_err());
-        assert!(scope.materialize_transformer_window(7, 1).is_err());
+        let (contract, context) =
+            fixture_contract_and_context(7, default_geometry(), false, None, Some(3));
+        let mut plan = MlxExecutionPlan::from_contract("fixture", &contract, &context).unwrap();
+        plan.execution.transformer_blocks = 7;
+        plan.execution.transformer_window = Some(3);
+        let handle = plan.into_handle(MlxScopeCleanup::None);
+        let mut observer = handle.execution().observer();
+        observer.on_materialize_transformer_window(0, 3).unwrap();
+        observer.on_materialize_transformer_window(3, 3).unwrap();
+        observer.on_materialize_transformer_window(6, 1).unwrap();
+        assert!(observer.on_materialize_transformer_window(0, 0).is_err());
+        assert!(observer.on_materialize_transformer_window(1, 3).is_err());
+        assert!(observer.on_materialize_transformer_window(6, 3).is_err());
+        assert!(observer.on_materialize_transformer_window(7, 1).is_err());
 
-        let mut zero = config(7);
-        zero.transformer_window = Some(0);
-        let mut zero = MlxRequestScopeCore::with_cleanup(zero, MlxScopeCleanup::None);
-        assert!(zero.materialize_transformer_window(0, 1).is_err());
+        let mut zero = execution_plan(7);
+        zero.execution.transformer_window = Some(0);
+        let zero_handle = zero.into_handle(MlxScopeCleanup::None);
+        assert!(zero_handle
+            .execution()
+            .observer()
+            .on_materialize_transformer_window(0, 1)
+            .is_err());
     }
 
     #[test]
     fn decode_geometry_must_match_the_admitted_shape_and_batch_maximum() {
-        let mut scope = MlxRequestScopeCore::with_cleanup(config(7), MlxScopeCleanup::None);
-        let admitted = config(7).geometry;
-        scope
-            .configure_decode(
+        let handle = tiled_decode_plan().into_handle(MlxScopeCleanup::None);
+        let admitted = handle.execution().geometry;
+        let mut observer = handle.execution().observer();
+        observer
+            .on_configure_decode(
                 32,
                 4,
                 MemoryGeometry {
@@ -1815,7 +1461,7 @@ mod tests {
                 ..admitted
             },
         ] {
-            assert!(scope.configure_decode(32, 4, geometry).is_err());
+            assert!(observer.on_configure_decode(32, 4, geometry).is_err());
         }
     }
 
@@ -1825,23 +1471,17 @@ mod tests {
         let completed = Rc::new(Cell::new(false));
         let cleanup_calls = Rc::clone(&calls);
         let cleanup_completed = Rc::clone(&completed);
-        let mut cfg = config(7);
-        cfg.attention_chunk_size = Some(4);
-        cfg.transformer_window = Some(3);
-        let mut scope = MlxRequestScopeCore::with_cleanup_action(
-            cfg,
-            Box::new(move || {
-                let call = cleanup_calls.get() + 1;
-                cleanup_calls.set(call);
-                if call == 1 {
-                    Err(Error::Msg("injected cleanup failure".into()))
-                } else {
-                    cleanup_completed.set(true);
-                    Ok(())
-                }
-            }),
-        );
-        assert!(scope.finish(MemoryRunOutcome::Complete).is_err());
+        let mut handle = execution_plan(7).into_handle_with_action(move |_| {
+            let call = cleanup_calls.get() + 1;
+            cleanup_calls.set(call);
+            if call == 1 {
+                Err(Error::Msg("injected cleanup failure".into()))
+            } else {
+                cleanup_completed.set(true);
+                Ok(())
+            }
+        });
+        assert!(handle.finish(MemoryRunOutcome::Complete).is_err());
 
         let mut request = GenerationRequest {
             prompt: "x".into(),
@@ -1850,16 +1490,12 @@ mod tests {
             count: 1,
             ..Default::default()
         };
-        assert!(scope.configure_request(&mut request).is_err());
-        assert!(scope.enter_phase(MemoryPhase::Denoise).is_err());
-        assert!(scope.leave_phase(MemoryPhase::Denoise).is_err());
-        assert!(scope.configure_decode(32, 4, config(7).geometry).is_err());
-        assert!(scope.configure_attention(4).is_err());
-        assert!(scope.materialize_transformer_window(0, 3).is_err());
-        assert!(scope.finish(MemoryRunOutcome::Complete).is_err());
+        assert!(handle.apply_to_request(&mut request).is_err());
+        assert!(handle.validate_admitted_request(&request).is_err());
+        assert!(handle.finish(MemoryRunOutcome::Complete).is_err());
         assert_eq!(calls.get(), 1, "hooks must not retry cleanup");
 
-        drop(scope);
+        drop(handle);
         assert_eq!(calls.get(), 2);
         assert!(
             completed.get(),
@@ -1910,14 +1546,15 @@ mod tests {
                 "LtxConfig::video_only_defaults().num_layers",
             ),
         ] {
-            // `begin_scope` is the shared admission skeleton that constructs the core (sc-27257).
             assert!(
-                source.contains("request_scope::MlxRequestScopeCore::")
-                    || source.contains("request_scope::begin_scope("),
-                "{name} bypassed MlxRequestScopeCore"
+                source.contains("request_scope::prepare_mlx_execution_with_cleanup(")
+                    || source.contains("request_scope::prepare_mlx_execution("),
+                "{name} bypassed shared MlxExecutionPlan entry point"
             );
             assert!(
-                !source.contains("struct ZImageMemoryScope")
+                !source.contains("MlxRequestScopeCore")
+                    && !source.contains("MlxRequestScopeConfig")
+                    && !source.contains("struct ZImageMemoryScope")
                     && !source.contains("struct QwenMemoryScope")
                     && !source.contains("struct KreaMemoryScope")
                     && !source.contains("struct KreaControlMemoryScope"),
@@ -1931,76 +1568,61 @@ mod tests {
     }
 
     #[test]
-    fn begin_refuses_a_rejected_safety_decision_without_building_a_config() {
+    fn prepare_refuses_a_rejected_safety_decision_without_running_configure() {
+        let (contract, context) =
+            fixture_contract_and_context(20, default_geometry(), false, None, None);
         let built = Cell::new(false);
-        let result = MlxRequestScopeCore::begin(
+        let result = prepare_mlx_execution_with_cleanup(
             MemorySafetyDecision::Reject {
                 reason: "fixture: refused".into(),
             },
             MlxScopeCleanup::None,
-            || {
+            "fixture",
+            &contract,
+            &context,
+            |plan| {
                 built.set(true);
-                Ok(config(20))
+                Ok(plan)
             },
         );
         match result {
             Err(Error::Unsupported(reason)) => assert_eq!(reason, "fixture: refused"),
             Err(other) => panic!("expected the typed rejection, got {other:?}"),
-            Ok(_) => panic!("a rejected safety decision must not open a scope"),
+            Ok(_) => panic!("a rejected safety decision must not open an execution handle"),
         }
         assert!(!built.get(), "configuration must not run after a rejection");
     }
 
     #[test]
-    fn begin_scope_opens_the_configured_core_on_an_accepted_decision() {
-        let mut scope = begin_scope(MemorySafetyDecision::Accept, MlxScopeCleanup::None, || {
-            Ok(config(20))
-        })
-        .unwrap()
-        .expect("an accepted decision opens a scope");
-        let mut request = GenerationRequest {
-            width: 64,
-            height: 64,
-            count: 1,
-            ..Default::default()
+    fn mem5_mlx_execution_records_two_phase_low_res_start_identities_and_keeps_rungs() {
+        let geometry = MemoryGeometry {
+            width: 1024,
+            height: 1024,
+            batch: 1,
+            frames: 1,
+            reference_count: 0,
         };
-        scope.configure_request(&mut request).unwrap();
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
-    }
-
-    #[test]
-    fn mem5_mlx_request_scope_records_two_phase_low_res_start_identities_and_keeps_rungs() {
-        let mut cfg = MlxRequestScopeConfig::new(
-            "flux1_dev",
-            MemoryGeometry {
-                width: 1024,
-                height: 1024,
-                batch: 1,
-                frames: 1,
-                reference_count: 0,
-            },
-            Some(GenerationMemory {
-                stage_residency: true,
-                tile_vae_decode: true,
-                chunk_attention: true,
-                stream_transformer_blocks: true,
-                decode_tile_edge: Some(512),
-                decode_overlap: Some(64),
-                attention_chunk_size: Some(256),
-                transformer_window_size: Some(1),
-                ..Default::default()
-            }),
-            false,
-            57,
-            |_use_pid, edge, overlap| {
-                (edge == 512 && overlap == 64)
-                    .then_some(())
-                    .ok_or_else(|| Error::Unsupported("wrong decode tile".into()))
-            },
-        )
-        .unwrap();
-        cfg.attention_chunk_size = Some(256);
-        cfg.transformer_window = Some(1);
+        let (contract, mut context) =
+            fixture_contract_and_context(57, geometry, true, Some(256), Some(1));
+        context.selection.parameters.decode_tile_edge = Some(512);
+        context.selection.parameters.decode_overlap = Some(64);
+        let mut plan = MlxExecutionPlan::from_contract("flux1_dev", &contract, &context)
+            .unwrap()
+            .with_transformer_blocks(57)
+            .unwrap();
+        plan.execution.memory = Some(GenerationMemory {
+            stage_residency: true,
+            tile_vae_decode: true,
+            chunk_attention: true,
+            stream_transformer_blocks: true,
+            decode_tile_edge: Some(512),
+            decode_overlap: Some(64),
+            attention_chunk_size: Some(256),
+            transformer_window_size: Some(1),
+            ..Default::default()
+        });
+        plan.execution.attention_chunk_size = Some(256);
+        plan.execution.transformer_window = Some(1);
 
         let desc = crate::gen_core::ModelDescriptor {
             id: "flux1_dev",
@@ -2018,7 +1640,7 @@ mod tests {
             required_components: &[],
         };
         let mut req = GenerationRequest {
-            prompt: "mlx two-phase scope trace".into(),
+            prompt: "mlx two-phase execution trace".into(),
             width: 1024,
             height: 1024,
             count: 1,
@@ -2029,7 +1651,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let plan = crate::gen_core::RenderPlan::base_image(
+        let render_plan = crate::gen_core::RenderPlan::base_image(
             &desc,
             &req,
             crate::gen_core::render::PackedImagePass {
@@ -2044,12 +1666,13 @@ mod tests {
         )
         .unwrap();
 
-        let mut scope = MlxRequestScopeCore::with_cleanup(cfg, MlxScopeCleanup::None);
-        scope.configure_request(&mut req).unwrap();
-        let events = crate::gen_core::trace_planned_low_res_scope_lifecycle(
-            &plan,
+        let mut handle = plan.into_handle(MlxScopeCleanup::None);
+        handle.apply_to_request(&mut req).unwrap();
+        let mut observer = handle.execution().observer();
+        let events = crate::gen_core::trace_planned_low_res_phase_lifecycle(
+            &render_plan,
             &req.cancel,
-            &mut scope,
+            &mut observer,
             Some(256),
             Some((0, 1)),
             Some((512, 64)),
@@ -2057,7 +1680,7 @@ mod tests {
         .unwrap();
         assert!(!events.is_empty());
         assert_eq!(
-            scope
+            observer
                 .recorded_render_phases()
                 .iter()
                 .map(|(p, id)| (*p, id.pass, id.phase, id.geometry.width, id.geometry.height))

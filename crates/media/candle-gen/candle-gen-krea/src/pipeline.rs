@@ -4209,7 +4209,8 @@ mod tests {
                         candle_gen::lock_recover(&log).push("render");
                         let (_, context, _) = crate::testfix::tiny_batch(&cfg);
                         let context = context.unsqueeze(0)?;
-                        let run = gen_core::RenderRun::new(&plan, &request.cancel, None);
+                        let run =
+                            gen_core::RenderRun::with_phase_observer(&plan, &request.cancel, None);
                         run.encode(|| Ok::<_, CandleError>(()))?;
                         let adapter_log = Arc::clone(&log);
                         let images = render_multiphase_driver(

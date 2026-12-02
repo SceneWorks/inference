@@ -229,7 +229,6 @@ pub fn route() -> RouteRecord {
         bindings: RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
             .with_memory_registration(crate::h3_image::memory::IMAGE_MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::h3_image::memory::runtime_facts)
-            .with_memory_behavior_registration(crate::h3_image::memory::IMAGE_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(crate::h3_image::memory::IMAGE_MEMORY_EXECUTION),
     }
 }
@@ -1130,14 +1129,6 @@ impl Generator for MiniMaxH3Image {
         _plan: Option<&mlx_gen::gen_core::RenderPlan>,
     ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
         crate::h3_image::memory::prepare_execution(&self.memory_strategy, self.memory_tier, context)
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        crate::h3_image::memory::begin_request(&self.memory_strategy, self.memory_tier, context)
     }
 }
 

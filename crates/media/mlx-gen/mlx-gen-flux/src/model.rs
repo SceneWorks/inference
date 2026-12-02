@@ -557,20 +557,6 @@ impl Generator for Flux1 {
         mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))
     }
 
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_planned_with_observer(req, plan, None, observer, on_progress)
-    }
-
     fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -606,19 +592,6 @@ impl Generator for Flux1 {
         crate::memory_strategy::safety_check(&self.loaded_spec, &self.memory_strategy, context)
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        self.verify_stream_inventory_for_selection(&context.selection)?;
-        crate::memory_strategy::begin_request(
-            self.variant.id(),
-            &self.loaded_spec,
-            &self.memory_strategy,
-            context,
-        )
-    }
-
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -648,25 +621,6 @@ impl Generator for Flux1 {
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
                 self.generate_with_report_observed(req, &mut progress)
             },
-        )
-    }
-
-    /// The admitted runner's entry: the same planned body, captured as one attempt that covers
-    /// the work inside its Conditioning/Denoise/Decode scopes.
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        mlx_gen::image_execution::complete_planned_image_report(
-            self,
-            req,
-            plan,
-            scope,
-            on_progress,
-            || self.observe_loaded(),
         )
     }
 
@@ -793,7 +747,7 @@ impl Flux1 {
         // runs inside the plan's Conditioning phase.
         self.validate(req)?;
         let plan = compile_trajectory(self.variant, req)?.bind_load(&self.loaded_spec);
-        self.generate_planned(req, &plan, None, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 
     fn generate_observed(
@@ -832,7 +786,7 @@ impl Flux1 {
     ) -> Result<GenerationOutput> {
         self.validate(req)?;
         let plan = compile_trajectory(self.variant, req)?.bind_load(&self.loaded_spec);
-        let run = gen_core::RenderRun::new(&plan, &req.cancel, None);
+        let run = gen_core::RenderRun::with_phase_observer(&plan, &req.cancel, None);
         self.run_with_injector(req, injector, &run, false, None, on_progress)
     }
 
@@ -1083,7 +1037,7 @@ impl Flux1 {
     ) -> Result<GenerationOutput> {
         self.validate(req)?;
         let plan = compile_trajectory(self.variant, req)?.bind_load(&self.loaded_spec);
-        let run = gen_core::RenderRun::new(&plan, &req.cancel, None);
+        let run = gen_core::RenderRun::with_phase_observer(&plan, &req.cancel, None);
         self.run_with_injector_cfg(
             req,
             pos_injector,
@@ -1788,7 +1742,6 @@ pub(crate) fn route_schnell() -> gen_core::RouteRecord {
     .with_render_plan(|spec, req| compile_base(FluxVariant::Schnell, spec, req))
     .with_memory_registration(SCHNELL_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(SCHNELL_MEMORY_BEHAVIOR)
     .with_memory_execution_registration(SCHNELL_MEMORY_EXECUTION);
     route
 }
@@ -1802,7 +1755,6 @@ pub(crate) fn route_dev() -> gen_core::RouteRecord {
     .with_render_plan(|spec, req| compile_base(FluxVariant::Dev, spec, req))
     .with_memory_registration(DEV_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(DEV_MEMORY_BEHAVIOR)
     .with_memory_execution_registration(DEV_MEMORY_EXECUTION)
     .with_activation_memory(crate::DEV_ACTIVATION_MEMORY_REGISTRATION.anchor);
     route
@@ -2182,34 +2134,6 @@ pub const DEV_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Memo
     safety_check: crate::memory_strategy::registered_safety_check,
 };
 
-pub const SCHNELL_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: crate::FLUX1_SCHNELL_ID,
-        valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(
-                crate::FLUX1_SCHNELL_ID,
-                spec,
-                contract,
-                context,
-            )
-        },
-    };
-
-pub const DEV_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: crate::FLUX1_DEV_ID,
-        valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(
-                crate::FLUX1_DEV_ID,
-                spec,
-                contract,
-                context,
-            )
-        },
-    };
-
 pub const SCHNELL_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
     gen_core::MemoryExecutionRegistration {
         provider_id: crate::FLUX1_SCHNELL_ID,
@@ -2305,17 +2229,9 @@ mod tests {
                 model.memory_strategy_safety_check(&context),
                 gen_core::MemorySafetyDecision::Accept
             );
-            let mut scope = model
-                .begin_memory_strategy_request(&context)
-                .unwrap()
-                .expect("loaded generator must open its registered request scope");
-            let mut request = fixture.request.clone();
-            request.features.pid = (use_pid).then(mlx_gen::gen_core::PidParams::enabled);
-            scope.configure_request(&mut request).unwrap();
-            assert!(request.memory.unwrap().stage_residency);
 
             let mut handle = model
-                .prepare_memory_execution(&request, &context, None)
+                .prepare_memory_execution(&fixture.request, &context, None)
                 .unwrap()
                 .expect("loaded generator must prepare its registered memory execution");
             let mut exec_req = fixture.request.clone();
@@ -3371,7 +3287,7 @@ mod tests {
         let init_full = create_noise(42, 512, 512).unwrap();
         let trace_off = RefCell::new(Vec::<(usize, u32, u32, usize, u32)>::new());
         let mut progress_off = Vec::new();
-        let run_off = gen_core::RenderRun::new(&plan_off, &base_req.cancel, None);
+        let run_off = gen_core::RenderRun::with_phase_observer(&plan_off, &base_req.cancel, None);
         run_off.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
         let out_off = run_off
             .images_with_denoise_phases(
@@ -3403,7 +3319,7 @@ mod tests {
 
         let trace_ref = RefCell::new(Vec::<(usize, u32, u32, usize, u32)>::new());
         let mut progress_ref = Vec::new();
-        let run_ref = gen_core::RenderRun::new(&plan_off, &base_req.cancel, None);
+        let run_ref = gen_core::RenderRun::with_phase_observer(&plan_off, &base_req.cancel, None);
         run_ref.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
         let out_ref = run_ref
             .images_with_denoise_phases(
@@ -3686,7 +3602,7 @@ mod tests {
                 let trace = RefCell::new(Vec::<(usize, u32, u32, usize, u32)>::new());
                 let mut progress = Vec::new();
                 let init_low = create_noise(42, 256, 256).unwrap();
-                let run = gen_core::RenderRun::new(plan, &req.cancel, None);
+                let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, None);
                 run.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
                 let out = run
                     .images_with_denoise_phases(

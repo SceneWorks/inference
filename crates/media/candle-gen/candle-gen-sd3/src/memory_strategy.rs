@@ -12,16 +12,15 @@ use candle_gen::gen_core::MemoryStrategySupport;
 use candle_gen::gen_core::{
     self, AdapterKind, GenerationMemory, GenerationRequest, LoadSpec, MemoryAssetFacts,
     MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryGeometry,
-    MemoryMode, MemoryNumericTier, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
-    MemoryStrategy, Precision, PreparedMemoryExecution, Quant, ResidentRequestMemory,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSpec,
-    RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
-    RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
-    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
-    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
-    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
-    RouteSynchronizedPhaseRelease, WeightsSource,
+    MemoryMode, MemoryNumericTier, MemoryProviderContract, MemoryResidentComponent,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, Precision,
+    PreparedMemoryExecution, Quant, ResidentRequestMemory, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
 };
 use candle_gen::gen_core::{
     MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryBudget, MemoryCacheState,
@@ -1412,16 +1411,15 @@ impl AdmissionRegistry {
         candle_gen::lock_recover(&self.state).approved = None;
     }
 
-    fn begin_inner(
+    fn begin_execution(
         &self,
         contract: &MemoryProviderContract,
         context: &MemoryRunContext,
-        require_pre_approved: bool,
     ) -> gen_core::Result<u64> {
         let mut state = candle_gen::lock_recover(&self.state);
         if state.active.is_some() {
             return Err(gen_core::Error::Unsupported(format!(
-                "{}: another request scope is active",
+                "{}: another request is active",
                 self.provider_id
             )));
         }
@@ -1431,20 +1429,13 @@ impl AdmissionRegistry {
                 self.provider_id
             )));
         }
-        match state.approved.take() {
-            Some(approved) if approved != *context => {
+        if let Some(approved) = state.approved.take() {
+            if approved != *context {
                 return Err(gen_core::Error::Unsupported(format!(
                     "{}: crossed or changed safety context",
                     self.provider_id
                 )));
             }
-            None if require_pre_approved => {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{}: request skipped safety approval",
-                    self.provider_id
-                )));
-            }
-            _ => {}
         }
         state.next = state.next.wrapping_add(1).max(1);
         let token = state.next;
@@ -1456,43 +1447,6 @@ impl AdmissionRegistry {
             consumed: false,
         });
         Ok(token)
-    }
-
-    fn begin(
-        &self,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-    ) -> gen_core::Result<u64> {
-        self.begin_inner(contract, context, true)
-    }
-
-    fn begin_execution(
-        &self,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-    ) -> gen_core::Result<u64> {
-        self.begin_inner(contract, context, false)
-    }
-
-    fn configure(&self, token: u64, request: &GenerationRequest) -> gen_core::Result<()> {
-        let mut state = candle_gen::lock_recover(&self.state);
-        let active = state.active.as_mut().ok_or_else(|| {
-            gen_core::Error::Unsupported(format!("{}: inactive request scope", self.provider_id))
-        })?;
-        let binding = RequestBinding::from_request(request);
-        if active.token != token
-            || active.binding.is_some()
-            || active.consumed
-            || binding.geometry != active.context.geometry
-            || binding.memory != active.expected_memory
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: stale or changed request",
-                self.provider_id
-            )));
-        }
-        active.binding = Some(binding);
-        Ok(())
     }
 
     fn configure_execution(
@@ -1564,23 +1518,6 @@ impl AdmissionRegistry {
         self.consume(request)
     }
 
-    fn finish(&self, token: u64) -> gen_core::Result<()> {
-        let mut state = candle_gen::lock_recover(&self.state);
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.token == token)
-        {
-            state.active = None;
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: stale request token",
-                self.provider_id
-            )))
-        }
-    }
-
     fn abandon(&self, token: u64) {
         let mut state = candle_gen::lock_recover(&self.state);
         if state
@@ -1616,41 +1553,6 @@ fn route_transformer_blocks(route: Sd35Route) -> usize {
         Sd35Route::Large | Sd35Route::LargeTurbo => 38,
         Sd35Route::Medium => 24,
     }
-}
-
-fn legacy_scope_for_route(
-    route: Sd35Route,
-    device: Device,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    admission: AdmissionRegistry,
-) -> gen_core::Result<Box<dyn MemoryRequestScope>> {
-    let token = admission.begin(contract, context)?;
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        route.provider_id(),
-        device.clone(),
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        false,
-        route_transformer_blocks(route),
-        decode_validator(route.provider_id()),
-    )?;
-    let admission_for_config = admission.clone();
-    config.set_post_configure_hook(move |request| admission_for_config.configure(token, request));
-    let admission_for_cleanup = admission;
-    Ok(Box::new(
-        candle_gen::request_scope::CandleRequestScopeCore::with_outcome_cleanup(
-            config,
-            move |_| {
-                let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                    &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
-                )
-                .map_err(gen_core::Error::from);
-                let finish = admission_for_cleanup.finish(token);
-                sync.and(finish)
-            },
-        ),
-    ))
 }
 
 fn prepare_bound_execution(
@@ -1707,18 +1609,6 @@ fn prepare_bound_execution(
     )
 }
 
-pub fn begin_request<'a>(
-    receipt: &Sd35LoadReceipt,
-    contract: &MemoryProviderContract,
-    admission: AdmissionRegistry,
-    device: Device,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + 'a>>> {
-    receipt.ensure_unchanged()?;
-    validate_context(receipt.route, contract, context, receipt.tier)?;
-    legacy_scope_for_route(receipt.route, device, contract, context, admission).map(Some)
-}
-
 pub fn prepare_execution<'a>(
     receipt: &Sd35LoadReceipt,
     contract: &MemoryProviderContract,
@@ -1741,24 +1631,6 @@ pub fn prepare_execution<'a>(
         let (execution, guard) = handle.into_parts();
         MemoryRunHandle::from_boxed(execution, guard)
     }))
-}
-
-pub fn registered_begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    let (route, tier) = registered_tier_and_contract(spec, contract)?;
-    if route.provider_id() != provider_id {
-        return Err(gen_core::Error::Unsupported(
-            "SD3.5 registered route crossed".into(),
-        ));
-    }
-    validate_context(route, contract, context, tier)?;
-    let admission = AdmissionRegistry::new(provider_id);
-    admission.approve(context)?;
-    legacy_scope_for_route(route, Device::Cpu, contract, context, admission).map(Some)
 }
 
 pub fn registered_prepare_execution(
@@ -2819,7 +2691,7 @@ mod tests {
                 .to_string();
             assert!(
                 decode_err.contains("bounded decode is Missing"),
-                "configure_decode must pass geometry check and reach decode_validator, got: {decode_err}"
+                "on_configure_decode must pass geometry check and reach decode_validator, got: {decode_err}"
             );
         }
 

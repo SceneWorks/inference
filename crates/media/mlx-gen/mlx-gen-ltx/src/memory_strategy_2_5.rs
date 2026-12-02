@@ -34,16 +34,15 @@ use gen_core::{AdapterKind, AdapterResidencyMode};
 use gen_core::{
     GenerationMemory, GenerationRequest, LoadSpec, MemoryBehaviorFixture, MemoryBehaviorRoute,
     MemoryComponentKind, MemoryComponentResidency, MemoryExecutionRegistration, MemoryMode,
-    MemoryNumericTier, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory, RouteAttentionMemorySpec,
-    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
-    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
-    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
-    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
-    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
-    TransformerComponent, WeightsSource,
+    MemoryNumericTier, MemoryPrerequisiteScope, MemoryProviderContract, MemoryResidentComponent,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePrerequisiteEdge,
+    RoutePrerequisiteEmission, RouteStagedResidencyMode, RouteSynchronizedPhaseRelease,
+    RouteWindowOverlayPolicy, RouteWindowSequentialOffload, TransformerComponent, WeightsSource,
 };
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 use mlx_gen::gen_core;
@@ -842,86 +841,6 @@ fn registered_execution(
     )
 }
 
-fn begin_with_cleanup(
-    contract: &MemoryProviderContract,
-    loaded_tier: MemoryNumericTier,
-    context: &MemoryRunContext,
-    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::request_scope::begin_scope(
-        safety_check(contract, loaded_tier, context),
-        cleanup,
-        move || {
-            let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-                LTX_2_5_MODEL_ID,
-                context.geometry,
-                contract.generation_memory(&context.selection),
-                context.use_pid,
-                48,
-                |_use_pid, edge, overlap| validate_decode(Some(edge), Some(overlap)),
-            )?;
-            config.load_shape = context.load_shape;
-            config.default_frames = context.geometry.frames;
-            if contract.engages_selection(&context.selection, MemoryStrategy::BoundedAttention) {
-                config.attention_chunk_size = context.selection.parameters.attention_chunk_size;
-            }
-            if contract.engages_selection(
-                &context.selection,
-                MemoryStrategy::BoundedTransformerResidency,
-            ) {
-                config.transformer_window = context.selection.parameters.transformer_window_size;
-            }
-            Ok(config)
-        },
-    )
-}
-
-pub(crate) fn begin_request(
-    contract: &MemoryProviderContract,
-    loaded_tier: MemoryNumericTier,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_cleanup(
-        contract,
-        loaded_tier,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::Device,
-    )
-}
-
-fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    if !registered_contract_matches(spec, contract)? {
-        return Err(gen_core::Error::Unsupported(CROSSED_CONTRACT.to_owned()));
-    }
-    gen_core::standard_begin_request(
-        &LTX_2_5_MEMORY_PROFILE,
-        LTX_2_5_MODEL_ID,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
-    _provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_cleanup(
-        contract,
-        loaded_tier,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::None,
-    )
-}
-
 fn registered_valid_fixtures(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
@@ -969,13 +888,6 @@ pub const LTX_2_5_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
         provider_id: LTX_2_5_MODEL_ID,
         contract: memory_strategy_contract,
         safety_check: registered_safety_check,
-    };
-
-pub const LTX_2_5_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: LTX_2_5_MODEL_ID,
-        valid_fixtures: registered_valid_fixtures,
-        begin_request: registered_begin_request,
     };
 
 pub const LTX_2_5_MEMORY_EXECUTION: MemoryExecutionRegistration = MemoryExecutionRegistration {
@@ -1582,11 +1494,10 @@ mod tests {
         }
     }
 
-    /// sc-27307: `prepare_execution` / `begin_request` refuses the crossed contract registry
-    /// admission refuses. It used to check no contract identity, so it opened a handle/scope the
-    /// safety check would not admit.
+    /// sc-27307: `prepare_execution` refuses the crossed contract registry
+    /// admission refuses.
     #[test]
-    fn registered_begin_request_rejects_a_contract_not_built_for_the_load() {
+    fn registered_prepare_execution_rejects_a_contract_not_built_for_the_load() {
         let spec = spec(LoadShape::DeferredMaterialization);
         let contract = weights_free_memory_strategy_contract(&spec).unwrap();
         let fixture = registered_valid_fixtures(
@@ -1610,7 +1521,6 @@ mod tests {
             MemorySafetyDecision::Reject { .. }
         ));
         assert!(registered_prepare_execution(&spec, &forged, &fixture.context).is_err());
-        assert!(registered_begin_request(&spec, &forged, &fixture.context).is_err());
     }
 
     #[test]

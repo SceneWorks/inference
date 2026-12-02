@@ -5,8 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use candle_gen::gen_core::{
     self, Conditioning, GenerationOutput, GenerationRequest, Generator, Image, LoadSpec,
-    MemoryRequestScope, MemoryRunContext, MemorySafetyDecision, ModelDescriptor, Progress,
-    WeightsSource,
+    MemoryRunContext, MemorySafetyDecision, ModelDescriptor, Progress, WeightsSource,
 };
 
 use crate::control_fun::{
@@ -304,54 +303,12 @@ impl Generator for QwenEditGenerator {
         )
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + '_>>> {
-        let Some((device, contract)) = self.stage_admitted_edit_model(context)? else {
-            return Ok(None);
-        };
-        let cfg = crate::memory_strategy::qwen_legacy_scope_config(
-            self.descriptor.id,
-            device.clone(),
-            contract,
-            context,
-        )?;
-        let cleanup_admission = Arc::clone(&self.active_admission);
-        Ok(Some(Box::new(
-            candle_gen::request_scope::CandleRequestScopeCore::with_outcome_cleanup(
-                cfg,
-                move |_| {
-                    *candle_gen::lock_recover(&cleanup_admission) = None;
-                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
-                    )
-                    .map_err(gen_core::Error::from)
-                },
-            ),
-        )))
-    }
-
     fn generate_with_execution_report(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
         candle_gen::execution::capture_with(self, req, on_progress, || self.observe_loaded())
-    }
-
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        self.validate(req)?;
-        plan.check_request(&self.descriptor, req)?;
-        plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
-        let _run = gen_core::RenderRun::new(plan, &req.cancel, scope);
-        self.generate_report_inner(req, None, on_progress)
     }
 
     fn generate_planned_with_memory_execution(
@@ -366,18 +323,6 @@ impl Generator for QwenEditGenerator {
             exec.validate_admitted_request(req)?;
         }
         self.generate_planned_checked(req, plan, execution, observer, on_progress)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            self.observe_loaded()
-        })
     }
 
     fn generate_planned_with_execution(
@@ -636,21 +581,6 @@ impl Generator for QwenFunControlGenerator {
         candle_gen::execution::capture_with(self, req, on_progress, || self.observe_loaded())
     }
 
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        self.validate(req)?;
-        plan.check_request(&self.descriptor, req)?;
-        plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
-        let _run = gen_core::RenderRun::new(plan, &req.cancel, scope);
-        self.generate(req, on_progress)
-            .map(gen_core::GenerationReport::from_output)
-    }
-
     fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -663,18 +593,6 @@ impl Generator for QwenFunControlGenerator {
             exec.validate_admitted_request(req)?;
         }
         self.generate_planned_inner(req, plan, execution, observer, on_progress)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            self.observe_loaded()
-        })
     }
 
     fn generate_planned_with_execution(

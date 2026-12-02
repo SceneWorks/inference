@@ -145,7 +145,7 @@ def render(read, params, backend, arm):
     else:
         bindings += "let dev = resource; let comps = Components { dit }; let seg_count = segments.len();"
     if arm == "head":
-        bindings += "let mut scope: Option<&mut dyn MemoryRequestScope> = None;"
+        bindings += "let mut observer: Option<&mut dyn PhaseObserver> = None;"
     module = _once(module, "@BINDINGS@", bindings)
     module = _once(module, "@CFG@", prep)
     digest = _digest(body)

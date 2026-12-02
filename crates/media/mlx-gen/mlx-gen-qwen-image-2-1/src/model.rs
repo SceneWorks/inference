@@ -377,7 +377,6 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
         .with_render_plan(compile_render_plan)
         .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
         .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-        .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR_REGISTRATION)
         .with_memory_execution_registration(crate::memory_strategy::MEMORY_EXECUTION_REGISTRATION),
     }
 }
@@ -404,7 +403,6 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
     .with_render_plan(compile_render_plan_turbo)
     .with_memory_registration(crate::memory_strategy::TURBO_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(crate::memory_strategy::TURBO_MEMORY_BEHAVIOR_REGISTRATION)
     .with_memory_execution_registration(
         crate::memory_strategy::TURBO_MEMORY_EXECUTION_REGISTRATION,
     );
@@ -704,23 +702,6 @@ impl Generator for QwenImage21 {
         crate::memory_strategy::safety_check(&self.spec, &self.memory_strategy, context)
     }
 
-    /// The registered executable seam (`crate::memory_strategy::begin_request_for`) on
-    /// the loaded generator: the scope's `configure_request` writes the admitted
-    /// `GenerationMemory` onto the request, which [`Self::generate`] then honours — staged
-    /// residency through `Residency::run_request_scoped`, bounded decode through
-    /// [`crate::pipeline::decode_tiling`].
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::begin_request_for(
-            self.variant.id(),
-            &self.spec,
-            &self.memory_strategy,
-            context,
-        )
-    }
-
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -806,22 +787,6 @@ impl Generator for QwenImage21 {
         )
     }
 
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<GenerationReport> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        mlx_gen::image_execution::without_capture(|| {
-            self.generate_planned_with_memory_execution(req, plan, None, observer, on_progress)
-        })
-    }
-
     fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -831,20 +796,6 @@ impl Generator for QwenImage21 {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationReport> {
         self.generate_planned_observed(req, plan, execution, observer, on_progress)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_planned_with_execution(req, plan, None, observer, on_progress)
     }
 
     fn generate_planned_with_execution(

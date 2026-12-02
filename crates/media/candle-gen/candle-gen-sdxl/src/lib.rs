@@ -993,20 +993,6 @@ impl Generator for SdxlGenerator {
         Ok(gen_core::GenerationReport::from_output(output))
     }
 
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
-        let output = self.run_generate(req, Some(plan), Some(run), on_progress)?;
-        let mut report = gen_core::GenerationReport::from_output(output);
-        report.low_res_start = plan.low_res_start_execution_report("f16", 4, "base_unet")?;
-        Ok(report)
-    }
-
     fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -1037,31 +1023,6 @@ impl Generator for SdxlGenerator {
         let mut report = gen_core::GenerationReport::from_output(output);
         report.low_res_start = plan.low_res_start_execution_report("f16", 4, "base_unet")?;
         Ok(report)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        let completed = candle_gen::execution::capture_planned_with(
-            self,
-            req,
-            plan,
-            scope,
-            on_progress,
-            || {
-                candle_gen::execution::unobserved_adapters(
-                    self.adapters.len(),
-                    "candle-gen-sdxl/src/lib.rs",
-                );
-                candle_gen::execution::policy("loaded/dtype", format!("{:?}", self.dtype).into());
-                candle_gen::execution::policy("loaded/quant", format!("{:?}", self.quant).into());
-            },
-        )?;
-        self.finalize_completed_generation(req, completed)
     }
 
     fn generate_planned_with_execution(
@@ -1132,27 +1093,6 @@ impl Generator for SdxlGenerator {
         seal.ensure_unchanged()?;
         memory_strategy::validate_context(contract, context, seal)?;
         memory_strategy::prepare_admitted_execution(self.device.clone(), contract, context)
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        let Some(contract) = self.memory_contract.as_ref() else {
-            return Ok(None);
-        };
-        let seal = self.artifact_seal.as_ref().ok_or_else(|| {
-            gen_core::Error::Unsupported(
-                "sdxl: authoritative memory contract has no artifact seal".into(),
-            )
-        })?;
-        seal.ensure_unchanged()?;
-        memory_strategy::validate_context(contract, context, seal)?;
-        Ok(Some(Box::new(memory_strategy::request_scope(
-            self.device.clone(),
-            contract,
-            context,
-        )?)))
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
@@ -1375,7 +1315,6 @@ pub(crate) fn route_sdxl() -> gen_core::RouteRecord {
             .with_render_plan(compile_sdxl)
             .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
             .with_memory_registration(memory_strategy::memory_registration())
-            .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR)
             .with_memory_execution_registration(memory_strategy::memory_execution()),
     }
 }
@@ -1584,7 +1523,6 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::memory_registration())
-        .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR)
         .register_memory_execution(memory_strategy::memory_execution())
 }
 
@@ -2578,7 +2516,13 @@ mod tests {
         let mut mutated_req = unseeded_req.clone();
         mutated_req.steps = Some(12);
         let req_err = g
-            .generate_planned(&mutated_req, &unseeded_plan, None, &mut |_| {})
+            .generate_planned_with_memory_execution(
+                &mutated_req,
+                &unseeded_plan,
+                None,
+                None,
+                &mut |_| {},
+            )
             .unwrap_err()
             .to_string();
         assert!(
@@ -2591,7 +2535,13 @@ mod tests {
             .unwrap()
             .expect("compiled plan for other spec");
         let load_err = g
-            .generate_planned(&unseeded_req, &other_plan, None, &mut |_| {})
+            .generate_planned_with_memory_execution(
+                &unseeded_req,
+                &other_plan,
+                None,
+                None,
+                &mut |_| {},
+            )
             .unwrap_err()
             .to_string();
         assert!(

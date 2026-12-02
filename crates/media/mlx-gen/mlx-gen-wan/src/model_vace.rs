@@ -686,17 +686,6 @@ impl Generator for WanVace {
             None => Ok(None),
         }
     }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        match &self.i2v_memory {
-            Some(prepared) => crate::i2v_memory_strategy::begin_request(prepared, context),
-            None => Ok(None),
-        }
-    }
 }
 
 impl WanVace {
@@ -1259,16 +1248,6 @@ impl Generator for WanVaceFun {
     ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
         self.i2v_memory.as_ref().map_or(Ok(None), |p| {
             crate::i2v_memory_strategy::prepare_execution(p, context)
-        })
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        self.i2v_memory.as_ref().map_or(Ok(None), |p| {
-            crate::i2v_memory_strategy::begin_request(p, context)
         })
     }
 }

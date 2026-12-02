@@ -1544,19 +1544,6 @@ impl Generator for WanGenerator {
         self.generate_with_memory_execution(req, None, None, on_progress)
     }
 
-    fn generate_with_scoped_execution_report(
-        &self,
-        req: &GenerationRequest,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_with_memory_execution(req, None, observer, on_progress)
-    }
-
     fn generate_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -1608,19 +1595,6 @@ impl Generator for WanGenerator {
             };
         };
         memory_strategy::safety_check(contract, tier, context)
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        if let Some(prepared) = &self.i2v_memory {
-            return i2v_memory_strategy::begin_request(prepared, self.device.clone(), context);
-        }
-        let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
-            return Ok(None);
-        };
-        memory_strategy::begin_request(contract, tier, self.device.clone(), context)
     }
 
     fn prepare_memory_execution(
@@ -1860,17 +1834,14 @@ pub fn register_providers(
         ti2v.bindings = ti2v
             .bindings
             .with_memory_registration(memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR)
             .with_memory_execution_registration(memory_strategy::memory_execution());
         t2v_14b.bindings = t2v_14b
             .bindings
             .with_memory_registration(i2v_memory_strategy::t2v_14b::MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(i2v_memory_strategy::t2v_14b::MEMORY_BEHAVIOR)
             .with_memory_execution_registration(i2v_memory_strategy::t2v_14b::memory_execution());
         i2v_14b.bindings = i2v_14b
             .bindings
             .with_memory_registration(i2v_memory_strategy::i2v_14b::MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(i2v_memory_strategy::i2v_14b::MEMORY_BEHAVIOR)
             .with_memory_execution_registration(i2v_memory_strategy::i2v_14b::memory_execution());
     }
     registry
@@ -1918,13 +1889,10 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
-        .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR)
         .register_memory_execution(memory_strategy::memory_execution())
         .register_memory_strategy(i2v_memory_strategy::t2v_14b::MEMORY_REGISTRATION)
-        .register_memory_behavior(i2v_memory_strategy::t2v_14b::MEMORY_BEHAVIOR)
         .register_memory_execution(i2v_memory_strategy::t2v_14b::memory_execution())
         .register_memory_strategy(i2v_memory_strategy::i2v_14b::MEMORY_REGISTRATION)
-        .register_memory_behavior(i2v_memory_strategy::i2v_14b::MEMORY_BEHAVIOR)
         .register_memory_execution(i2v_memory_strategy::i2v_14b::memory_execution())
 }
 
@@ -2083,6 +2051,7 @@ mod explicit_registry_tests {
         let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()))
             .with_load_shape(LoadShape::EagerMaterialization);
         gen_core_testkit::memory_strategy_registry_conformance(&registry, &spec);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 
     #[test]

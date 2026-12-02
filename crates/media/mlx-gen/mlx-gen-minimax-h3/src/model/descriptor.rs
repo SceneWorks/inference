@@ -146,7 +146,6 @@ pub fn route() -> RouteRecord {
         bindings: RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
             .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-            .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR)
             .with_memory_execution_registration(crate::memory_strategy::MEMORY_EXECUTION),
     }
 }

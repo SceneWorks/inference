@@ -181,7 +181,6 @@ pub(crate) fn route_pulid_flux() -> gen_core::RouteRecord {
         .with_memory_registration(MEMORY_REGISTRATION)
         .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
         .with_memory_load_validation(crate::memory_strategy::validate_load)
-        .with_memory_behavior_registration(MEMORY_BEHAVIOR)
         .with_memory_execution_registration(MEMORY_EXECUTION),
     }
 }
@@ -403,8 +402,8 @@ fn select_reference_face(conditioning: &[Conditioning]) -> Result<(&Image, f32)>
 
 /// Freeze the request trajectory for a model assembled with [`PulidFlux::new`]. Such a model owns
 /// its identity stack but no load spec, so the caller compiles this plan before loading the
-/// sub-models and executes it with [`Generator::generate_planned`]; [`Generator::generate`] refuses
-/// a constructor-built model rather than compiling after load.
+/// sub-models and executes it with [`Generator::generate_planned_with_memory_execution`];
+/// [`Generator::generate`] refuses a constructor-built model rather than compiling after load.
 pub fn compile_constructed_plan(req: &GenerationRequest) -> gen_core::Result<gen_core::RenderPlan> {
     descriptor().capabilities.validate_request(MODEL_ID, req)?;
     let grid = mlx_gen_flux::model::SIZE_MULTIPLE;
@@ -489,20 +488,6 @@ impl Generator for PulidFlux {
         mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))
     }
 
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_planned_with_observer(req, plan, None, observer, on_progress)
-    }
-
     fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -538,13 +523,6 @@ impl Generator for PulidFlux {
         crate::memory_strategy::safety_check(&self.loaded_spec, &self.memory_strategy, context)
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::begin_request(&self.loaded_spec, &self.memory_strategy, context)
-    }
-
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -569,22 +547,6 @@ impl Generator for PulidFlux {
                 self.generate_with_report_observed(req, &mut progress)
             },
         )
-    }
-
-    /// The admitted runner's entry: the same planned body, captured as one attempt that covers
-    /// the work inside its Conditioning/Denoise/Decode scopes.
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_planned_with_execution(req, plan, None, observer, on_progress)
     }
 
     fn generate_planned_with_execution(
@@ -660,13 +622,13 @@ impl PulidFlux {
         if self.identity_inventory.is_none() {
             return Err(gen_core::Error::Unsupported(
                 "pulid_flux: a constructor-built model has no load spec to plan against; compile \
-                 `compile_constructed_plan` before loading its sub-models and call `generate_planned`"
+                 `compile_constructed_plan` before loading its sub-models and call `generate_planned_with_memory_execution`"
                     .into(),
             ));
         }
         let plan = compile_plan(&self.loaded_spec, req)?
             .ok_or_else(|| gen_core::Error::Unsupported("PuLID plan is unavailable".into()))?;
-        self.generate_planned(req, &plan, None, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 
     fn generate_observed(
@@ -1026,13 +988,6 @@ pub(crate) const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::M
     safety_check: crate::memory_strategy::safety_check,
 };
 
-pub(crate) const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: crate::memory_strategy::registered_fixture,
-        begin_request: crate::memory_strategy::registered_begin_request,
-    };
-
 pub(crate) const MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
     gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID,
@@ -1181,7 +1136,7 @@ mod tests {
     }
 
     /// A constructor-built model has no load spec, so `generate` refuses instead of compiling
-    /// after load; the caller compiles first and uses `generate_planned`.
+    /// after load; the caller compiles first and uses `generate_planned_with_memory_execution`.
     #[test]
     fn constructed_model_generate_refuses_post_load_compile() {
         let model = weightless_pulid();
@@ -1607,7 +1562,7 @@ mod tests {
     /// convention — chroma/svd/ideogram), so a caller that invokes `generate` WITHOUT a prior
     /// `validate` still gets the typed `Unsupported` for a `hyper` request instead of a silently
     /// degraded render (the FLUX-dev backbone would happily render WITHOUT the Hyper-FLUX LoRA
-    /// PuLID never loads). Driven end-to-end through `Generator::generate_planned` (with a plan
+    /// PuLID never loads). Driven end-to-end through `Generator::generate_planned_with_memory_execution` (with a plan
     /// compiled before construction from the same request minus the sampler) on a weight-free
     /// instance: the capability floor rejects the request before any face/EVA/backbone work, so no
     /// weights are ever touched. Mutation-pins the regression — with the `self.validate(req)?` line
@@ -1636,7 +1591,15 @@ mod tests {
             ..req.clone()
         })
         .unwrap();
-        let err = Generator::generate_planned(&model, &req, &plan, None, &mut |_| {}).unwrap_err();
+        let err = Generator::generate_planned_with_memory_execution(
+            &model,
+            &req,
+            &plan,
+            None,
+            None,
+            &mut |_| {},
+        )
+        .unwrap_err();
         assert!(
             matches!(&err, gen_core::Error::Unsupported(message) if message.contains("unsupported sampler")),
             "got: {err:?}"

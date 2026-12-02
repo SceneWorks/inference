@@ -155,7 +155,6 @@ pub fn route() -> RouteRecord {
             .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
             .with_memory_load_validation(crate::memory_strategy::validate_load)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-            .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR_REGISTRATION)
             .with_memory_execution_registration(
                 crate::memory_strategy::MEMORY_EXECUTION_REGISTRATION,
             ),
@@ -214,9 +213,6 @@ pub fn route_depth() -> RouteRecord {
             .with_composed_memory_registration(crate::memory_strategy::DEPTH_MEMORY_REGISTRATION)
             .with_memory_load_validation(crate::memory_strategy::validate_load)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-            .with_memory_behavior_registration(
-                crate::memory_strategy::DEPTH_MEMORY_BEHAVIOR_REGISTRATION,
-            )
             .with_memory_execution_registration(
                 crate::memory_strategy::DEPTH_MEMORY_EXECUTION_REGISTRATION,
             ),
@@ -275,9 +271,6 @@ pub fn route_restore() -> RouteRecord {
             .with_composed_memory_registration(crate::memory_strategy::RESTORE_MEMORY_REGISTRATION)
             .with_memory_load_validation(crate::memory_strategy::validate_load)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-            .with_memory_behavior_registration(
-                crate::memory_strategy::RESTORE_MEMORY_BEHAVIOR_REGISTRATION,
-            )
             .with_memory_execution_registration(
                 crate::memory_strategy::RESTORE_MEMORY_EXECUTION_REGISTRATION,
             ),
@@ -987,14 +980,6 @@ impl Generator for Iris3b {
         _plan: Option<&gen_core::RenderPlan>,
     ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         crate::memory_strategy::prepare_execution(&self.spec, &self.memory_strategy, context)
-    }
-
-    /// Legacy compatibility wrapper until `MemoryRequestScope` removal completes in Slice D.
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::registered_begin_request(&self.spec, &self.memory_strategy, context)
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {

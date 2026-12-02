@@ -501,15 +501,15 @@ fn the_registered_scope_produces_a_selection_the_production_path_admits() {
         // weights-free.
         let spec = weight_free_tier_root_spec();
         let contract = ms::memory_strategy_contract(id, &spec).expect("contract");
-        let behavior = registry
-            .memory_behavior_registrations()
+        let execution = registry
+            .memory_execution_registrations()
             .find(|registration| registration.provider_id == id)
-            .unwrap_or_else(|| panic!("{id} must register an executable memory behavior"));
+            .unwrap_or_else(|| panic!("{id} must register an executable memory execution"));
         let model = registry.load(id, &spec).expect("weights-free load");
 
         let mut exercised = 0_usize;
         for strategy in MemoryStrategy::ALL {
-            let fixtures = (behavior.valid_fixtures)(&spec, &contract, strategy).unwrap();
+            let fixtures = (execution.valid_fixtures)(&spec, &contract, strategy).unwrap();
             let implemented = contract
                 .capability(strategy)
                 .map(|capability| &capability.support)

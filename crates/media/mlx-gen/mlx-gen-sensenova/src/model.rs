@@ -79,7 +79,6 @@ fn route_for(id: &'static str) -> gen_core::RouteRecord {
         .with_memory_registration(FAST_MEMORY_REGISTRATION)
         .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
         .with_memory_load_validation(crate::memory_strategy::validate_load_contract)
-        .with_memory_behavior_registration(FAST_MEMORY_BEHAVIOR)
         .with_memory_execution_registration(FAST_MEMORY_EXECUTION)
     } else {
         gen_core::RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
@@ -87,7 +86,6 @@ fn route_for(id: &'static str) -> gen_core::RouteRecord {
             .with_memory_registration(QUALITY_MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_load_validation(crate::memory_strategy::validate_load_contract)
-            .with_memory_behavior_registration(QUALITY_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(QUALITY_MEMORY_EXECUTION)
             .with_activation_memory(crate::QUALITY_ACTIVATION_MEMORY_REGISTRATION.anchor)
     };
@@ -944,19 +942,6 @@ impl Generator for SenseNova {
         crate::memory_strategy::safety_check(&self.memory_strategy, self.loaded_quant, context)
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::begin_request(
-            self.descriptor.id,
-            &self.memory_strategy,
-            self.loaded_quant,
-            context,
-            mlx_gen::request_scope::MlxScopeCleanup::Device,
-        )
-    }
-
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -1189,24 +1174,6 @@ pub const FAST_MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
         provider_id: MODEL_ID_FAST,
         contract: |spec| crate::memory_strategy::memory_strategy_contract(MODEL_ID_FAST, spec),
         safety_check: crate::memory_strategy::registered_safety_check,
-    };
-
-pub const QUALITY_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(MODEL_ID, spec, contract, context)
-        },
-    };
-
-pub const FAST_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID_FAST,
-        valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(MODEL_ID_FAST, spec, contract, context)
-        },
     };
 
 pub const QUALITY_MEMORY_EXECUTION: mlx_gen::gen_core::MemoryExecutionRegistration =

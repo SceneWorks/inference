@@ -5,7 +5,7 @@
 //! | 0 | [`MemoryStrategy::Resident`] | **implemented** — admitted at the staged price: the generator keeps the conditioner, the evicted DiT and the VAE decoder warm between requests only when `admission::warm_estimate` fits the device's free memory, and otherwise stages exactly as rung 1 (`crate::image_model`) |
 //! | 1 | [`MemoryStrategy::StagedResidency`] | **implemented** — `crate::image_model` runs the vision tower (edit), the conditioner, then the reference VAE encode (edit), dropping and synchronizing each; maps the DiT, evicts `adaln_proj` after the precompute, denoises, drops it, then maps the VAE |
 //! | 2 | [`MemoryStrategy::BoundedDecode`] | **implemented** — the 2-D VAE's shipped 256 / 64 tiled decode ([`crate::image_vae::bounded_decode_parameters`]) |
-//! | 3 | [`MemoryStrategy::BoundedAttention`] | **implemented** — H3's attention runs FlashAttention by default with a query-chunked materializing fallback; the selected chunk bounds that fallback (and the text encoder's masked attention and FFN chunks) through the request scope's active context ([`crate::nn::attention_budget`]) |
+//! | 3 | [`MemoryStrategy::BoundedAttention`] | **implemented** — H3's attention runs FlashAttention by default with a query-chunked materializing fallback; the selected chunk bounds that fallback (and the text encoder's masked attention and FFN chunks) through the execution handle's active context ([`crate::nn::attention_budget`]) |
 //! | 4 | [`MemoryStrategy::BoundedTransformerResidency`] | **implemented on a deferred load of a supported source** — the text encoder and the DiT stay on the host in runtime format and run through a one-block device window, with the DiT's root modules (projections, refiner, the six `pdd_proj_out` heads) on the device and each block's LoRA factors travelling with it (`crate::residency`) |
 //!
 //! Admission prices every request phase by phase, host and GPU separately ([`admission`]): a rung
@@ -18,9 +18,8 @@ use std::path::Path;
 use candle_gen::gen_core::{
     self, LoadShape, LoadSpec, MemoryAssetFacts, MemoryFixturePhases, MemoryFixtureRoute,
     MemoryFormulaVariable, MemoryMode, MemoryNumericTier, MemoryProfileFixtures,
-    MemoryProfileGates, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile, ResidentRequestMemory,
-    WeightsSource,
+    MemoryProfileGates, MemoryProviderContract, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, ProviderMemoryProfile, ResidentRequestMemory, WeightsSource,
 };
 #[cfg(test)]
 use candle_gen::gen_core::{
@@ -438,7 +437,7 @@ fn chunk_gate(
 /// ([`gen_core::h3_image::validate_size`]). The generator renders on
 /// [`gen_core::h3_image::generation_canvas`] at the default minimum area and resizes back, so the
 /// latent grid, the packed sequence and the decode all follow the canvas, not the request. The
-/// admitted geometry stays the requested size, so the request scope's equality check binds the
+/// admitted geometry stays the requested size, so the execution plan's equality check binds the
 /// request the caller actually sends.
 pub fn admission_canvas(width: u32, height: u32) -> gen_core::Result<(u32, u32)> {
     use gen_core::h3_image::{
@@ -543,26 +542,8 @@ pub(crate) fn safety_check_with(
     }
 }
 
-/// The executable admission seam the loaded generator calls — the same
-/// [`IMAGE_MEMORY_BEHAVIOR`] routing, through the profile's standard request handshake, after the
-/// per-phase estimate.
-pub(crate) fn registered_begin_request(
-    facts: Option<&admission::ImageMemoryFacts>,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    estimate_gate(facts, contract, context)?;
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        IMAGE_MODEL_ID,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
+/// The executable admission seam the loaded generator calls, through the profile's standard request
+/// handshake after the per-phase estimate.
 pub(crate) fn registered_prepare_execution(
     facts: Option<&admission::ImageMemoryFacts>,
     device: candle_gen::candle_core::Device,
@@ -574,42 +555,6 @@ pub(crate) fn registered_prepare_execution(
     let tier = MEMORY_PROFILE.tier.resolve(spec, contract)?;
     gen_core::standard_validate_context(&MEMORY_PROFILE, contract, context, tier)?;
     registered_execution_with_device(IMAGE_MODEL_ID, device, contract, context)
-}
-
-fn registered_scope(
-    provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    if crate::memory_strategy::active_context().is_some() {
-        return Err(gen_core::Error::Unsupported(format!(
-            "{provider_id}: a memory request is already active on this thread"
-        )));
-    }
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        provider_id,
-        candle_gen::default_device()?,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        crate::dit::MiniMaxH3DitConfig::image().num_layers,
-        move |use_pid, edge, overlap| {
-            if use_pid {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{provider_id}: there is no PiD decoder on this route"
-                )));
-            }
-            validate_decode(Some(edge), Some(overlap))
-        },
-    )?;
-    config.attention_chunk_size = context.selection.parameters.attention_chunk_size;
-    config.transformer_window = context.selection.parameters.transformer_window_size;
-    // The selected context is this thread's attention budget for the life of the scope.
-    Ok(Some(crate::memory_strategy::activate_request_scope(
-        config, context,
-    )))
 }
 
 fn registered_execution(
@@ -658,13 +603,6 @@ pub const IMAGE_MEMORY_REGISTRATION: candle_gen::gen_core::MemoryRegistration = 
     MEMORY_PROFILE,
     IMAGE_MODEL_ID,
     contract_for
-);
-
-/// The executable behavior seam every implemented optimized rung must have.
-pub const IMAGE_MEMORY_BEHAVIOR: candle_gen::gen_core::MemoryBehaviorRegistration = candle_gen::gen_core::profile_memory_behavior_registration!(
-    MEMORY_PROFILE,
-    IMAGE_MODEL_ID,
-    registered_scope
 );
 
 pub(crate) const fn image_memory_execution() -> candle_gen::gen_core::MemoryExecutionRegistration {

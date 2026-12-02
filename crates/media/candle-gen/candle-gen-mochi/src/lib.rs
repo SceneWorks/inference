@@ -305,19 +305,6 @@ impl Generator for MochiGenerator {
         })
     }
 
-    fn generate_with_scoped_execution_report(
-        &self,
-        req: &GenerationRequest,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_with_memory_execution(req, None, observer, on_progress)
-    }
-
     fn generate_with_memory_execution(
         &self,
         req: &GenerationRequest,

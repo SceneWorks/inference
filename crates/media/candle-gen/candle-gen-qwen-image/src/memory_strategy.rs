@@ -10,9 +10,9 @@ use candle_gen::gen_core::{
     self, AdapterResidencyMode, LoadShape, LoadSpec, MemoryAssetFacts, MemoryComponentKind,
     MemoryComponentResidency, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
     MemoryPrerequisiteScope, MemoryProfileGates, MemoryProfileTier, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, PerComponentBytes, Precision, ProviderMemoryProfile,
-    Quant, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision,
+    MemoryStrategy, PerComponentBytes, Precision, ProviderMemoryProfile, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
     RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
     RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
     RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
@@ -791,45 +791,6 @@ pub(crate) fn prepare_qwen_execution_with_action(
     ))
 }
 
-pub(crate) fn qwen_legacy_scope_config(
-    provider_id: &'static str,
-    device: Device,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<candle_gen::request_scope::CandleRequestScopeConfig> {
-    let mut cfg = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        provider_id,
-        device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        TRANSFORMER_BLOCKS as usize,
-        qwen_decode_validator(provider_id),
-    )?;
-    if contract.engages(context.selection.strategy, MemoryStrategy::BoundedAttention) {
-        cfg.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-    }
-    if contract.engages(
-        context.selection.strategy,
-        MemoryStrategy::BoundedTransformerResidency,
-    ) {
-        cfg.transformer_window = context.selection.parameters.transformer_window_size;
-    }
-    Ok(cfg)
-}
-
-pub(crate) fn begin_qwen_legacy_scope(
-    provider_id: &'static str,
-    device: Device,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Box<dyn MemoryRequestScope>> {
-    let cfg = qwen_legacy_scope_config(provider_id, device, contract, context)?;
-    Ok(Box::new(
-        candle_gen::request_scope::CandleRequestScopeCore::new(cfg),
-    ))
-}
-
 /// The weights-free twin of [`admission_safety_check`]. The bespoke edit route first binds its
 /// artifact recipe and adapter overlay, which only the load spec names.
 pub(crate) fn registered_safety_check(
@@ -918,41 +879,6 @@ pub(crate) fn registered_prepare_execution(
     Ok(Some(
         qwen_execution_plan(provider_id, Device::Cpu, contract, context)?.into_handle(),
     ))
-}
-
-pub(crate) fn registered_begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    if provider_id != "qwen_image_edit" {
-        return gen_core::standard_begin_request(
-            &MEMORY_PROFILE,
-            provider_id,
-            spec,
-            contract,
-            context,
-            registered_scope,
-        );
-    }
-    let recipe = crate::edit::validate_memory_artifact_recipe(spec)
-        .map_err(|error| gen_core::Error::Unsupported(error.to_string()))?;
-    crate::edit::validate_memory_recipe_context(recipe, context)
-        .map_err(|error| gen_core::Error::Unsupported(error.to_string()))?;
-    let quant = snapshot_quant_tier(spec, provider_id)?;
-    validate_edit_context(contract, context, quant, !spec.adapters.is_empty())?;
-    registered_scope(provider_id, spec, contract, context, bf16_tier(quant))
-}
-
-fn registered_scope(
-    provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_qwen_legacy_scope(provider_id, Device::Cpu, contract, context).map(Some)
 }
 
 #[cfg(test)]
@@ -1599,52 +1525,6 @@ mod tests {
             assert_eq!(tier.precision, Precision::Bf16);
             assert_eq!(tier.quant, Some(Quant::Q4));
         }
-    }
-
-    #[test]
-    fn weights_free_behavior_configures_and_finishes_the_exact_request_scope() {
-        let tmp = tempfile::tempdir().unwrap();
-        let spec = spec(&tmp);
-        let contract = provider_contract("qwen_image_edit", &spec).unwrap();
-        let mut fixture = registered_valid_fixture(
-            &spec,
-            &contract,
-            MemoryStrategy::BoundedTransformerResidency,
-        )
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-        fixture.context.selection.parameters.transformer_window_size = Some(4);
-        let mut scope =
-            registered_begin_request("qwen_image_edit", &spec, &contract, &fixture.context)
-                .unwrap()
-                .unwrap();
-        let admitted_request = fixture.request.clone();
-        scope.configure_request(&mut fixture.request).unwrap();
-        assert_eq!(
-            fixture.request.memory,
-            contract.generation_memory(&fixture.context.selection)
-        );
-        let mut missing_reference = admitted_request.clone();
-        missing_reference.conditioning.clear();
-        assert!(scope.configure_request(&mut missing_reference).is_err());
-        let mut extra_reference = admitted_request;
-        let duplicate_reference = extra_reference.conditioning[0].clone();
-        extra_reference.conditioning.push(duplicate_reference);
-        assert!(scope.configure_request(&mut extra_reference).is_err());
-        let mut wrong_decode_geometry = fixture.context.geometry;
-        wrong_decode_geometry.reference_count = 0;
-        assert!(scope
-            .configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, wrong_decode_geometry)
-            .is_err());
-        assert!(scope
-            .configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, fixture.context.geometry)
-            .is_ok());
-        assert!(scope.materialize_transformer_window(1, 4).is_err());
-        assert!(scope.materialize_transformer_window(0, 4).is_ok());
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
-        assert!(scope.finish(MemoryRunOutcome::Complete).is_err());
     }
 
     #[test]

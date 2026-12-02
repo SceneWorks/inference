@@ -71,6 +71,27 @@ class MemoryContractsGuardTests(unittest.TestCase):
             self.assertEqual(len(violations), 1, (rel, body, violations))
             self.assertIn("[legacy-memory-fixture-api]", violations[0])
 
+    def test_legacy_scope_and_behavior_apis_are_rejected(self) -> None:
+        cases = (
+            ("crates/contracts/gen-core/src/x.rs", "pub trait MemoryRequestScope {}\n"),
+            ("crates/contracts/gen-core/src/x.rs", "macro_rules! delegate_memory_request_scope { () => {}; }\n"),
+            ("crates/contracts/gen-core/src/x.rs", "pub struct MemoryBehaviorRegistration;\n"),
+            ("crates/media/mlx-gen/mlx-gen-demo/src/lib.rs", "fn b(r: R) { r.with_memory_behavior(a, b); }\n"),
+            ("crates/media/candle-gen/candle-gen-demo/src/lib.rs", "fn b(r: R) { r.with_memory_behavior_registration(REG); }\n"),
+            ("crates/media/mlx-gen/mlx-gen-demo/src/lib.rs", "fn b(r: R) { r.register_memory_behavior(REG); }\n"),
+            ("crates/contracts/gen-core/src/x.rs", "fn b(g: G) { g.begin_memory_strategy_request(c); }\n"),
+            ("crates/contracts/gen-core/src/x.rs", "fn b(g: G) { g.begin_planned_memory_strategy_request(p, c); }\n"),
+            ("crates/contracts/gen-core-flux3/src/x.rs", "pub trait ReferenceScope {}\n"),
+            ("crates/media/candle-gen/candle-gen-demo/src/lib.rs", "fn r() { let _ = RenderRun::new(&p, &c, None); }\n"),
+            ("crates/media/mlx-gen/mlx-gen-demo/src/lib.rs", "fn configure_decode(&mut self) -> Result<()> { Ok(()) }\n"),
+            ("crates/media/candle-gen/candle-gen-demo/src/lib.rs", "fn f() { provider.generate_planned_with_execution_report(a, b, c, d); }\n"),
+        )
+        for rel, body in cases:
+            root = self.tree({**VALID_CANONICAL_FILES, rel: body})
+            violations = guard.check(root)
+            self.assertEqual(len(violations), 1, (rel, body, violations))
+            self.assertIn("[legacy-memory-scope-api]", violations[0])
+
     def test_hand_authored_provider_contracts_are_rejected(self) -> None:
         cases = (
             (
@@ -180,7 +201,7 @@ fn route() -> RouteRecord {
         },
         bindings: RouteBindings::generator(d, l)
             .with_memory_registration(MEM)
-            .with_memory_behavior_registration(BEHAVIOR),
+            .with_memory_execution_registration(EXECUTION),
     }
 }
 

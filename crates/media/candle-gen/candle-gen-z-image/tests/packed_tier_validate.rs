@@ -435,19 +435,6 @@ fn render_base_ladder_at(
         cache_state: MemoryCacheState::Cold,
         evidence_revision: "sc-15815-real-weight-conformance".to_owned(),
     };
-    let mut scope = generator
-        .begin_memory_strategy_request(&context)
-        .unwrap()
-        .expect("Z-Image contract selection must create a request scope");
-    if contract.engages(strategy, MemoryStrategy::BoundedDecode) {
-        scope.configure_decode(512, 128, context.geometry).unwrap();
-    }
-    if contract.engages(strategy, MemoryStrategy::BoundedAttention) {
-        scope.configure_attention(64 * 1024 * 1024).unwrap();
-    }
-    if let Some(window) = transformer_window_size {
-        scope.materialize_transformer_window(0, window).unwrap();
-    }
     let mut request = GenerationRequest {
         prompt: "a photo of a rusty robot holding a lit candle, cinematic lighting".into(),
         width,
@@ -458,7 +445,26 @@ fn render_base_ladder_at(
         guidance: Some(1.0),
         ..Default::default()
     };
-    scope.configure_request(&mut request).unwrap();
+    let mut handle = generator
+        .prepare_memory_execution(&request, &context, None)
+        .unwrap()
+        .expect("Z-Image contract selection must create an execution handle");
+    {
+        let mut observer = handle.execution().observer();
+        if contract.engages(strategy, MemoryStrategy::BoundedDecode) {
+            gen_core::PhaseObserver::on_configure_decode(&mut observer, 512, 128, context.geometry)
+                .unwrap();
+        }
+        if contract.engages(strategy, MemoryStrategy::BoundedAttention) {
+            gen_core::PhaseObserver::on_configure_attention(&mut observer, 64 * 1024 * 1024)
+                .unwrap();
+        }
+        if let Some(window) = transformer_window_size {
+            gen_core::PhaseObserver::on_materialize_transformer_window(&mut observer, 0, window)
+                .unwrap();
+        }
+    }
+    handle.apply_to_request(&mut request).unwrap();
     let started = Instant::now();
     let mut last_step = started;
     let mut step_seconds = Vec::new();
@@ -477,7 +483,7 @@ fn render_base_ladder_at(
         Ok(other) => panic!("expected image output, got {other:?}"),
         Err(error) => {
             let message = error.to_string();
-            scope
+            handle
                 .finish(MemoryRunOutcome::Error {
                     message: message.clone(),
                 })
@@ -485,7 +491,7 @@ fn render_base_ladder_at(
             panic!("real-weight ladder render failed: {message}");
         }
     };
-    scope.finish(MemoryRunOutcome::Complete).unwrap();
+    handle.finish(MemoryRunOutcome::Complete).unwrap();
     (image, step_seconds)
 }
 

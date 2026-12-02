@@ -385,10 +385,9 @@ impl MemoryBehaviorFixture {
     /// [`MemoryGeometry::frames`](crate::MemoryGeometry) is a concrete frame count, while
     /// [`GenerationRequest::frames`](crate::GenerationRequest::frames) is optional, where `None`
     /// means *unstated* and delegates to the provider's own default clip length — every consumer
-    /// resolves it as `request.frames.unwrap_or(<that provider's default>)`, which is
-    /// `default_frames` in `MlxRequestScopeCore::configure_request` and
-    /// `CandleRequestScopeCore::configure_request`, and `1` in, for example,
-    /// `candle_gen_flux2::memory_strategy`. A shared builder cannot know that per-provider default,
+    /// Resolves it as `request.frames.unwrap_or(self.default_frames)` (`default_frames` on
+    /// [`PreparedMemoryExecution`](crate::PreparedMemoryExecution), typically `1`, as in
+    /// `candle_gen_flux2::memory_strategy`). A shared builder cannot know that per-provider default,
     /// so it *states* the geometry's count instead of delegating: `Some(frames)` re-reads as the
     /// admitted geometry for every provider, whereas `None` would only do so for one whose default
     /// happens to equal the geometry. A geometry of zero frames states no clip length at all and no
@@ -438,34 +437,14 @@ impl MemoryBehaviorFixture {
     }
 }
 
-pub type MemoryBehaviorBeginRequest = fn(
-    &LoadSpec,
-    &MemoryProviderContract,
-    &crate::MemoryRunContext,
-) -> Result<Option<Box<dyn crate::MemoryRequestScope>>>;
-
 pub type MemoryBehaviorPrepareExecution = fn(
     &LoadSpec,
     &MemoryProviderContract,
     &crate::MemoryRunContext,
 ) -> Result<Option<crate::MemoryRunHandle<'static>>>;
 
-/// Additive executable conformance seam paired by `provider_id` with a [`MemoryRegistration`].
-/// Existing resident-only adopters need no behavior registration; every provider advertising an
-/// optimized implemented rung must register one.
-#[derive(Clone, Copy)]
-pub struct MemoryBehaviorRegistration {
-    pub provider_id: &'static str,
-    pub valid_fixtures: fn(
-        &LoadSpec,
-        &MemoryProviderContract,
-        crate::MemoryStrategy,
-    ) -> Result<Vec<MemoryBehaviorFixture>>,
-    pub begin_request: MemoryBehaviorBeginRequest,
-}
-
-/// Replacement executable conformance seam paired by `provider_id` with a [`MemoryRegistration`]
-/// returning [`MemoryRunHandle`](crate::MemoryRunHandle) instead of `MemoryRequestScope` (`SW-7014`).
+/// Executable conformance seam paired by `provider_id` with a [`MemoryRegistration`]
+/// returning [`MemoryRunHandle`](crate::MemoryRunHandle) (`SW-7014`).
 #[derive(Clone, Copy)]
 pub struct MemoryExecutionRegistration {
     pub provider_id: &'static str,

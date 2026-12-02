@@ -44,9 +44,9 @@ use mlx_gen::gen_core::{
     MemoryContractSurfaceSelector, MemoryContractSurfaceSpec, MemoryContractSurfaceTier,
     MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaKind, MemoryFormulaVariable,
     MemoryNumericTier, MemoryPhase, MemoryProfileFixtures, MemoryProfileGates,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunHandle,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, Precision, ProviderMemoryProfile,
-    Quant, ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
+    MemoryProviderContract, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, Precision, ProviderMemoryProfile, Quant,
+    ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
     RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
     RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
     RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
@@ -801,63 +801,6 @@ pub(crate) fn prepare_execution(
     )
 }
 
-/// The executable admission seam: the shared MLX request scope, whose `configure_request`
-/// writes the admitted `GenerationMemory` onto the request that [`crate::model::Flux3Klein`]
-/// then honours.
-pub(crate) fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    let provider_id = if contract.provider_id == gen_core::flux3::BASE_MODEL_ID {
-        gen_core::flux3::BASE_MODEL_ID
-    } else {
-        MODEL_ID
-    };
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        provider_id,
-        spec,
-        contract,
-        context,
-        admitted_scope,
-    )
-}
-
-fn admitted_scope(
-    provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    let config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-        provider_id,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        contract
-            .architecture_facts
-            .transformer_blocks
-            .unwrap_or_default() as usize,
-        |_use_pid, _edge, _overlap| {
-            Err(CoreError::Unsupported(format!(
-                "{MODEL_ID}: {DECODE_NOT_ENABLED}"
-            )))
-        },
-    )?;
-    Ok(Some(
-        gen_core_flux3::references::guard_memory_scope_with_resources(
-            Box::new(mlx_gen::request_scope::MlxRequestScopeCore::with_cleanup(
-                config,
-                mlx_gen::request_scope::MlxScopeCleanup::Device,
-            )),
-            context.geometry,
-            context.reference_resources.clone(),
-        ),
-    ))
-}
-
 /// The regulatory surface derived from [`crate::model::route()`].
 #[cfg(test)]
 pub fn memory_contract_surface_specs() -> Vec<MemoryContractSurfaceSpec> {
@@ -917,27 +860,11 @@ pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
     safety_check,
 };
 
-/// The provider-owned valid fixtures and the executable admission seam.
-pub const MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
-    };
-
 pub const BASE_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
     provider_id: gen_core::flux3::BASE_MODEL_ID,
     contract: |spec| memory_strategy_contract(gen_core::flux3::BASE_MODEL_ID, spec),
     safety_check,
 };
-
-/// The provider-owned valid fixtures and the executable admission seam.
-pub const BASE_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: gen_core::flux3::BASE_MODEL_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
-    };
 
 pub const MEMORY_EXECUTION_REGISTRATION: gen_core::MemoryExecutionRegistration =
     gen_core::MemoryExecutionRegistration {

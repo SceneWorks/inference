@@ -13,16 +13,16 @@ use candle_gen::gen_core::{
     self, AdapterKind, GenerationMemory, GenerationRequest, LoadSpec, MemoryAssetFacts,
     MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryGeometry,
     MemoryMode, MemoryNumericTier, MemoryPrerequisiteScope, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunHandle,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, Precision,
-    PreparedMemoryExecution, Quant, ResidentRequestMemory, RouteAttentionMemorySpec,
-    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
-    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
-    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
-    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
-    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePrerequisiteEdge,
-    RoutePrerequisiteEmission, RouteStagedResidencyMode, RouteSynchronizedPhaseRelease,
-    RouteWindowOverlayPolicy, RouteWindowSequentialOffload, TransformerComponent, WeightsSource,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, Precision, PreparedMemoryExecution, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    TransformerComponent, WeightsSource,
 };
 use candle_gen::gen_core::{
     MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryBudget, MemoryCacheState,
@@ -1878,47 +1878,12 @@ impl AdmissionRegistry {
         Ok(token)
     }
 
-    fn begin(
-        &self,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-    ) -> gen_core::Result<u64> {
-        self.begin_inner(contract, context, true)
-    }
-
     fn begin_execution(
         &self,
         contract: &MemoryProviderContract,
         context: &MemoryRunContext,
     ) -> gen_core::Result<u64> {
         self.begin_inner(contract, context, false)
-    }
-
-    fn configure(&self, token: u64, request: &GenerationRequest) -> gen_core::Result<()> {
-        let mut state = candle_gen::lock_recover(&self.inner);
-        let active = state.active.as_mut().ok_or_else(|| {
-            gen_core::Error::Unsupported(format!(
-                "{}: memory scope is no longer active",
-                self.provider_id
-            ))
-        })?;
-        let binding = RequestBinding::from_request(request)?;
-        if active.token != token
-            || active.binding.is_some()
-            || active.consumed
-            || binding.geometry != active.context.geometry
-            || binding.memory != active.expected_memory
-            || binding.use_pid != active.context.use_pid
-            || binding.has_phases != active.context.has_phases
-            || !carrier_matches_context(binding.carrier, &active.context)
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: stale or changed admitted request",
-                self.provider_id
-            )));
-        }
-        active.binding = Some(binding);
-        Ok(())
     }
 
     fn configure_execution(
@@ -1981,23 +1946,6 @@ impl AdmissionRegistry {
         Ok(())
     }
 
-    fn finish(&self, token: u64) -> gen_core::Result<()> {
-        let mut state = candle_gen::lock_recover(&self.inner);
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.token == token)
-        {
-            state.active = None;
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: stale token cannot finish",
-                self.provider_id
-            )))
-        }
-    }
-
     fn abandon(&self, token: u64) {
         let mut state = candle_gen::lock_recover(&self.inner);
         if state
@@ -2008,69 +1956,6 @@ impl AdmissionRegistry {
             state.active = None;
         }
     }
-}
-
-fn ideogram_decode_validator(
-    provider_id: &'static str,
-) -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
-    move |use_pid, edge, overlap| {
-        if use_pid {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{provider_id}: native bounded decode requires {DECODE_TILE_EDGE}/{DECODE_OVERLAP} and is unavailable for PiD"
-            )));
-        }
-        candle_gen::request_scope::validate_r2_decode_domain(
-            provider_id,
-            &gen_core::KL2D_FLUX2_TILING_LAW,
-            &[DECODE_TILE_EDGE],
-            DECODE_OVERLAP,
-            Some(edge),
-            Some(overlap),
-        )
-    }
-}
-
-pub(crate) fn begin_bound_legacy_request(
-    provider_id: &'static str,
-    device: Device,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    admission: AdmissionRegistry,
-) -> gen_core::Result<Box<dyn MemoryRequestScope>> {
-    let token = admission.begin(contract, context)?;
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        provider_id,
-        device.clone(),
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        Ideogram4DitConfig::v4().num_layers,
-        ideogram_decode_validator(provider_id),
-    )?;
-    if contract.engages(context.selection.strategy, MemoryStrategy::BoundedAttention) {
-        config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-    }
-    if contract.engages(
-        context.selection.strategy,
-        MemoryStrategy::BoundedTransformerResidency,
-    ) {
-        config.transformer_window = Some(TRANSFORMER_WINDOW_SIZE);
-    }
-    let admission_for_config = admission.clone();
-    config.set_post_configure_hook(move |request| admission_for_config.configure(token, request));
-    let admission_for_cleanup = admission;
-    let core = candle_gen::request_scope::CandleRequestScopeCore::with_outcome_cleanup(
-        config,
-        move |_| {
-            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
-            )
-            .map_err(candle_gen::gen_core::Error::from);
-            let finish = admission_for_cleanup.finish(token);
-            sync.and(finish)
-        },
-    );
-    Ok(Box::new(core))
 }
 
 pub(crate) fn prepare_bound_execution(
@@ -2113,51 +1998,6 @@ pub(crate) fn prepare_bound_execution(
     )
 }
 
-fn request_scope(
-    provider_id: &'static str,
-    device: Device,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<candle_gen::request_scope::CandleRequestScopeCore> {
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        provider_id,
-        device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        Ideogram4DitConfig::v4().num_layers,
-        ideogram_decode_validator(provider_id),
-    )?;
-    if contract.engages(context.selection.strategy, MemoryStrategy::BoundedAttention) {
-        config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-    }
-    if contract.engages(
-        context.selection.strategy,
-        MemoryStrategy::BoundedTransformerResidency,
-    ) {
-        config.transformer_window = Some(TRANSFORMER_WINDOW_SIZE);
-    }
-    Ok(candle_gen::request_scope::CandleRequestScopeCore::new(
-        config,
-    ))
-}
-
-pub(crate) fn registered_begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        provider_id,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
 pub(crate) fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
@@ -2171,21 +2011,6 @@ pub(crate) fn registered_prepare_execution(
     let admission = AdmissionRegistry::new(provider_id);
     admission.approve(context)?;
     prepare_bound_execution(provider_id, Device::Cpu, contract, context, admission)
-}
-
-fn registered_scope(
-    provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    Ok(Some(Box::new(request_scope(
-        provider_id,
-        Device::Cpu,
-        contract,
-        context,
-    )?)))
 }
 
 pub(crate) fn registered_valid_fixture(

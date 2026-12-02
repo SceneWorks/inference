@@ -656,7 +656,7 @@ mod driver_conformance_tests {
             vec![make_constant(0.2), make_constant(-0.1), make_constant(0.05)],
             |_x: &Tensor, _t: &Tensor| Ok(make_constant(0.1)),
         );
-        let run = RenderRun::new(&s10, &cancel, None);
+        let run = RenderRun::with_phase_observer(&s10, &cancel, None);
         let out_hosted = run
             .decode_phase_with_driver_with(sde_driver.support(), 4, |driver_state| {
                 let mut cb = |_| {};

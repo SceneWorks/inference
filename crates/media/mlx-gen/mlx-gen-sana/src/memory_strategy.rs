@@ -41,8 +41,8 @@ use mlx_gen::asset_facts::ResidentProjection;
 use mlx_gen::gen_core::{
     ComponentLifetimes, DecoderTilingRealization, Error as CoreError, GenerationMemory,
     ImagePipelineArchitecture, MemoryAssetFacts, MemoryBehaviorFixture, MemoryCalibrationIdentity,
-    MemoryFormulaVariable, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope,
-    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile,
+    MemoryFormulaVariable, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRunContext,
+    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile,
     ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
     RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
     RouteControlOverlayRule, RouteDecoderWorkspaceSpec, RouteFormulaEnvelopeMode,
@@ -659,7 +659,7 @@ pub(crate) fn weights_free_memory_strategy_contract(
 /// **on the production `generate` path**, at the same layer for every rung.
 ///
 /// A caller can set [`GenerationMemory`] on a request without going through
-/// `begin_memory_strategy_request`, so admission-time validation alone leaves a hole through which
+/// `prepare_memory_execution`, so admission-time validation alone leaves a hole through which
 /// an unmeasured tile edge, score budget or block cadence reaches the engine and is silently
 /// executed. Every published parameter is checked here, including rung 2's, so the three rungs are
 /// enforced in one place rather than one of them being enforced twice and the others not at all.
@@ -890,104 +890,6 @@ fn prepare_with_cleanup(
                 )?)
         },
     )
-}
-
-pub(crate) fn registered_begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        provider_id,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: mlx_gen::gen_core::MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_cleanup(
-        provider_id,
-        spec,
-        contract,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::None,
-    )
-}
-
-pub(crate) fn begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    begin_with_cleanup(
-        provider_id,
-        spec,
-        contract,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::Device,
-    )
-}
-
-fn begin_with_cleanup(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    mlx_gen::request_scope::begin_scope(safety_check(spec, contract, context), cleanup, move || {
-        let routes = decode_routes(provider_id)?;
-        let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-            provider_id,
-            context.geometry,
-            contract.generation_memory(&context.selection),
-            context.use_pid,
-            crate::config::SanaTransformerConfig::sana_1600m().num_layers as usize,
-            move |use_pid, edge, overlap| {
-                if use_pid {
-                    return Err(CoreError::Unsupported(format!(
-                        "{provider_id}: SANA has no PiD decoder"
-                    )));
-                }
-                routes
-                    .validate(false, Some(edge), Some(overlap))
-                    .map_err(CoreError::Unsupported)
-            },
-        )?;
-        config.attention_chunk_size = contract
-            .engages(context.selection.strategy, MemoryStrategy::BoundedAttention)
-            .then(|| {
-                context
-                    .selection
-                    .parameters
-                    .attention_chunk_size
-                    .unwrap_or(ATTENTION_CHUNK_SIZE)
-            });
-        config.transformer_window = contract
-            .engages(
-                context.selection.strategy,
-                MemoryStrategy::BoundedTransformerResidency,
-            )
-            .then(|| {
-                context
-                    .selection
-                    .parameters
-                    .transformer_window_size
-                    .unwrap_or(TRANSFORMER_WINDOW_SIZE)
-            });
-        Ok(config)
-    })
 }
 
 pub fn declared_parameters() -> mlx_gen::gen_core::MemoryStrategyParameters {

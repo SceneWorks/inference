@@ -60,7 +60,7 @@
 //!
 //! [`run_windowed`] therefore performs the teardown synchronize itself, on **every** exit path
 //! including cancellation and failure, and it is the reason this adapter is not a two-line
-//! passthrough. Krea's [`MemoryRequestScope::finish`](gen_core::MemoryRequestScope) also
+//! passthrough. [`MemoryRunHandle::finish`](gen_core::MemoryRunHandle::finish) also
 //! synchronizes, so the production path is doubly covered; that is deliberate rather than redundant,
 //! because `finish` belongs to a lifecycle a family may not implement while this one runs for every
 //! caller of the driver.

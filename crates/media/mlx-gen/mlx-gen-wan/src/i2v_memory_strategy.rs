@@ -4,9 +4,8 @@ use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 use mlx_gen::gen_core::{
-    self, ComponentLifetimes, GenerationRequest, LoadSpec, MemoryFormulaVariable,
-    MemoryRequestScope, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy,
-    Precision, ResidentRequestMemory,
+    self, ComponentLifetimes, GenerationRequest, LoadSpec, MemoryFormulaVariable, MemoryRunContext,
+    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, Precision, ResidentRequestMemory,
 };
 
 pub use gen_core_memory_wan::{PreparedWanI2vMemory, WanI2vBackend};
@@ -197,18 +196,6 @@ pub(crate) fn wan_component_lifetimes(provider_id: &str) -> gen_core::Result<Com
     Ok(ComponentLifetimes::from_residency_surface(&surface))
 }
 
-fn wan_decode_validator(_use_pid: bool, edge: u32, overlap: u32) -> gen_core::Result<()> {
-    if gen_core_memory_wan::DECODE_TILE_EDGES.contains(&edge)
-        && gen_core_memory_wan::DECODE_OVERLAPS.contains(&overlap)
-    {
-        Ok(())
-    } else {
-        Err(gen_core::Error::Unsupported(
-            "Wan decode parameters crossed the sealed domain".to_owned(),
-        ))
-    }
-}
-
 /// The trunk and autoencoder geometry each Wan I2V route actually runs (epic SC-22657, E2).
 ///
 /// `gen_core_memory_wan` builds one shared contract for all four routes and publishes
@@ -375,45 +362,6 @@ pub fn prepare_execution(
         context,
         mlx_gen::request_scope::MlxScopeCleanup::Device,
     )
-}
-
-/// Legacy compatibility shim until `MemoryRequestScope` removal completes in Slice D.
-pub fn begin_request(
-    prepared: &PreparedWanI2vMemory,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core_memory_wan::validate_context(prepared, context)?;
-    let request_contract = request_contract_for_mode(prepared, context.mode.as_key())?;
-    let memory = request_contract.generation_memory(&context.selection);
-    let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-        prepared.route.provider_id(),
-        context.geometry,
-        memory,
-        false,
-        if prepared.route == gen_core_memory_wan::WanI2vRoute::Ti2v5b {
-            30
-        } else {
-            40
-        },
-        wan_decode_validator,
-    )?;
-    config.default_frames = context.geometry.frames;
-    config.load_shape = prepared.contract.load_shape;
-    let prepared_validate = prepared.clone();
-    let selection = context.selection;
-    let evidence_revision = context.evidence_revision.clone();
-    config.set_request_validator(move |request| {
-        gen_core_memory_wan::validate_request_evidence(
-            &prepared_validate,
-            request,
-            &selection,
-            &evidence_revision,
-        )
-        .map(|_| ())
-    });
-    Ok(Some(Box::new(
-        mlx_gen::request_scope::MlxRequestScopeCore::new(config),
-    )))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -737,41 +685,6 @@ fn a14b_prepare_execution(
     )))
 }
 
-fn a14b_begin_request(
-    spec: &LoadSpec,
-    contract: &gen_core::MemoryProviderContract,
-    context: &MemoryRunContext,
-    provider_id: &'static str,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    if !weights_free(contract) {
-        let prepared = prepare(spec, provider_id)?;
-        return begin_request(&prepared, context);
-    }
-    gen_core_memory_wan::validate_weights_free_context(
-        provider_id,
-        WanI2vBackend::Mlx,
-        spec,
-        contract,
-        context,
-    )?;
-    let route = a14b_route(provider_id)?;
-    let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-        provider_id,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        false,
-        // ONE expert's depth — the same axis `architecture_facts` publishes, read off the same
-        // preset rather than restated.
-        loader_config(route, None).num_layers,
-        wan_decode_validator,
-    )?;
-    config.default_frames = context.geometry.frames;
-    config.load_shape = contract.load_shape;
-    Ok(Some(Box::new(
-        mlx_gen::request_scope::MlxRequestScopeCore::new(config),
-    )))
-}
-
 macro_rules! a14b_registration {
     ($module:ident, $provider:path) => {
         /// Pre-load memory-strategy surface for one A14B route (sc-22736).
@@ -798,14 +711,6 @@ macro_rules! a14b_registration {
                 super::a14b_valid_fixtures(spec, contract, strategy, $provider)
             }
 
-            fn begin(
-                spec: &LoadSpec,
-                contract: &gen_core::MemoryProviderContract,
-                context: &MemoryRunContext,
-            ) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-                super::a14b_begin_request(spec, contract, context, $provider)
-            }
-
             fn prepare_exec(
                 spec: &LoadSpec,
                 contract: &gen_core::MemoryProviderContract,
@@ -819,13 +724,6 @@ macro_rules! a14b_registration {
                     provider_id: $provider,
                     contract,
                     safety_check,
-                };
-
-            pub const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-                gen_core::MemoryBehaviorRegistration {
-                    provider_id: $provider,
-                    valid_fixtures,
-                    begin_request: begin,
                 };
 
             pub const MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
@@ -948,18 +846,18 @@ mod tests {
             );
 
             // Reach, not just declaration: each rung the contract implements is admitted by the
-            // LOADED provider and opens a scope on it, driven by the route's own fixture context.
-            let behavior = registry
-                .memory_behavior_registrations()
-                .find(|behavior| behavior.provider_id == provider_id)
-                .unwrap_or_else(|| panic!("{provider_id}: no memory-behavior registration"));
+            // LOADED provider and opens an execution handle on it, driven by the route's fixture.
+            let execution_reg = registry
+                .memory_execution_registrations()
+                .find(|reg| reg.provider_id == provider_id)
+                .unwrap_or_else(|| panic!("{provider_id}: no memory-execution registration"));
             let prepared = prepare(&spec, provider_id).unwrap();
             let mut reached = 0_usize;
             for strategy in [
                 MemoryStrategy::StagedResidency,
                 MemoryStrategy::BoundedDecode,
             ] {
-                for fixture in (behavior.valid_fixtures)(&spec, &declared, strategy).unwrap() {
+                for fixture in (execution_reg.valid_fixtures)(&spec, &declared, strategy).unwrap() {
                     reached += 1;
                     let selection = fixture.context.selection;
                     let request = a14b_public_request(route, selection);

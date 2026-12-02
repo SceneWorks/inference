@@ -463,13 +463,6 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
             ));
         }
     }
-    if let Some((Some(pid), _, _)) = record.bindings.memory.behavior {
-        if pid != record.route_id {
-            errs.push(format!(
-                "{ctx}: memory behavior provider_id '{pid}' does not match route_id"
-            ));
-        }
-    }
     if let Some((Some(pid), _, _)) = record.bindings.memory.execution {
         if pid != record.route_id {
             errs.push(format!(

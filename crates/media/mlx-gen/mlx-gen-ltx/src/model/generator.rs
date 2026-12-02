@@ -133,14 +133,6 @@ impl Generator for Ltx25 {
             context,
         )
     }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        crate::memory_strategy_2_5::begin_request(&self.memory_strategy, self.memory_tier, context)
-    }
 }
 
 /// The request passed to every deterministic downstream stage after the text encoder has returned.
@@ -573,23 +565,6 @@ impl Generator for Ltx {
             return crate::memory_strategy_2_5::prepare_execution(contract, tier, context);
         }
         crate::memory_strategy::prepare_execution(
-            contract,
-            tier,
-            self.memory_overlay.as_deref(),
-            self.config.num_layers as usize,
-            context,
-        )
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
-            return Ok(None);
-        };
-        crate::memory_strategy::begin_request(
             contract,
             tier,
             self.memory_overlay.as_deref(),

@@ -165,7 +165,6 @@ pub fn route_quality() -> RouteRecord {
             .with_footprint(component_footprint)
             .with_memory_registration(QUALITY_MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-            .with_memory_behavior_registration(QUALITY_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(QUALITY_MEMORY_EXECUTION),
     }
 }
@@ -194,7 +193,6 @@ pub fn route_turbo() -> RouteRecord {
     .with_footprint(component_footprint)
     .with_memory_registration(TURBO_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR)
     .with_memory_execution_registration(TURBO_MEMORY_EXECUTION);
     route
 }
@@ -447,20 +445,6 @@ impl Generator for Ideogram4 {
         context: &mlx_gen::gen_core::MemoryRunContext,
     ) -> mlx_gen::gen_core::MemorySafetyDecision {
         crate::memory_strategy::safety_check(
-            &self.memory_strategy,
-            self.precision,
-            self.quant,
-            context,
-        )
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        crate::memory_strategy::begin_request(
-            self.descriptor.id,
             &self.memory_strategy,
             self.precision,
             self.quant,
@@ -795,39 +779,18 @@ pub(crate) fn component_footprint(
     )
 }
 
-/// Memory-strategy + weights-free behavior registrations (sc-22732), one pair per route.
+/// Memory-strategy registrations (sc-22732), one pair per route.
 pub(crate) const QUALITY_MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
     mlx_gen::gen_core::MemoryRegistration {
         provider_id: MODEL_ID,
         contract: |spec| crate::memory_strategy::memory_strategy_contract(MODEL_ID, spec),
         safety_check: crate::memory_strategy::registered_safety_check,
     };
-pub(crate) const QUALITY_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(MODEL_ID, spec, contract, context)
-        },
-    };
 pub(crate) const TURBO_MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
     mlx_gen::gen_core::MemoryRegistration {
         provider_id: MODEL_ID_TURBO,
         contract: |spec| crate::memory_strategy::memory_strategy_contract(MODEL_ID_TURBO, spec),
         safety_check: crate::memory_strategy::registered_safety_check,
-    };
-pub(crate) const TURBO_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID_TURBO,
-        valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(
-                MODEL_ID_TURBO,
-                spec,
-                contract,
-                context,
-            )
-        },
     };
 pub(crate) const QUALITY_MEMORY_EXECUTION: mlx_gen::gen_core::MemoryExecutionRegistration =
     mlx_gen::gen_core::MemoryExecutionRegistration {

@@ -267,60 +267,37 @@ fn registered_safety_check_refuses_an_unresolvable_tier() {
 }
 
 #[test]
-fn begin_request_resolves_admits_then_builds_the_scope() {
-    struct NoopScope;
-    impl MemoryRequestScope for NoopScope {
-        fn configure_request(&mut self, _: &mut GenerationRequest) -> Result<()> {
-            Ok(())
-        }
-        fn enter_phase(&mut self, _: MemoryPhase) -> Result<()> {
-            Ok(())
-        }
-        fn leave_phase(&mut self, _: MemoryPhase) -> Result<()> {
-            Ok(())
-        }
-        fn configure_decode(&mut self, _: u32, _: u32, _: MemoryGeometry) -> Result<()> {
-            Ok(())
-        }
-        fn configure_attention(&mut self, _: u32) -> Result<()> {
-            Ok(())
-        }
-        fn materialize_transformer_window(&mut self, _: u32, _: u32) -> Result<()> {
-            Ok(())
-        }
-        fn finish(&mut self, _: MemoryRunOutcome) -> Result<()> {
-            Ok(())
-        }
-    }
-    fn scope(
+fn prepare_execution_resolves_admits_then_builds_the_handle() {
+    fn prepare_handle(
         provider_id: &'static str,
         _: &LoadSpec,
-        _: &MemoryProviderContract,
-        _: &MemoryRunContext,
+        contract: &MemoryProviderContract,
+        context: &MemoryRunContext,
         tier: MemoryNumericTier,
-    ) -> Result<Option<Box<dyn MemoryRequestScope>>> {
+    ) -> Result<Option<crate::MemoryRunHandle<'static>>> {
         assert_eq!(
             (provider_id, tier.quant),
             ("test-provider", Some(Quant::Q4))
         );
-        Ok(Some(Box::new(NoopScope)))
+        let execution = crate::PreparedMemoryExecution::from_contract(contract, context)?;
+        Ok(Some(crate::MemoryRunHandle::noop(execution)))
     }
     let contract = adopted_contract();
     let context = admitted_context(&contract);
     let profile = ProviderMemoryProfile::STANDARD;
-    assert!(standard_begin_request(
+    assert!(standard_prepare_execution(
         &profile,
         "test-provider",
         &spec(),
         &contract,
         &context,
-        scope
+        prepare_handle
     )
     .unwrap()
     .is_some());
-    // The tier the context selected is not the tier this spec loads: refused before the scope.
+    // The tier the context selected is not the tier this spec loads: refused before building the handle.
     assert!(matches!(
-        standard_begin_request(&profile, "test-provider", &spec().with_quant(Quant::Q8), &contract, &context, scope),
+        standard_prepare_execution(&profile, "test-provider", &spec().with_quant(Quant::Q8), &contract, &context, prepare_handle),
         Err(Error::Unsupported(message)) if message.contains("does not match loaded tier")
     ));
     // A gate's typed error reaches the caller as typed: one rendering, no doubled prefix.
@@ -329,7 +306,14 @@ fn begin_request_resolves_admits_then_builds_the_scope() {
         ..profile
     };
     assert!(matches!(
-        standard_begin_request(&gated, "test-provider", &spec(), &contract, &context, scope),
+        standard_prepare_execution(
+            &gated,
+            "test-provider",
+            &spec(),
+            &contract,
+            &context,
+            prepare_handle
+        ),
         Err(Error::Msg(message)) if message == "after refused"
     ));
     fn unreadable(_: &LoadSpec, _: &MemoryProviderContract) -> Result<MemoryNumericTier> {
@@ -340,7 +324,14 @@ fn begin_request_resolves_admits_then_builds_the_scope() {
         ..profile
     };
     assert!(matches!(
-        standard_begin_request(&unresolvable, "test-provider", &spec(), &contract, &context, scope),
+        standard_prepare_execution(
+            &unresolvable,
+            "test-provider",
+            &spec(),
+            &contract,
+            &context,
+            prepare_handle
+        ),
         Err(Error::Msg(message)) if message == "no tier"
     ));
 }

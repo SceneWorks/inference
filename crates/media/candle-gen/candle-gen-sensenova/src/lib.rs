@@ -135,7 +135,6 @@ pub(crate) fn route_for(id: &'static str) -> gen_core::RouteRecord {
             .with_memory_load_validation(memory_strategy::validate_route_load)
             .with_memory_runtime_facts(memory_strategy::runtime_facts)
             .with_memory_registration(FAST_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(FAST_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(FAST_MEMORY_EXECUTION)
     } else {
         gen_core::RouteBindings::generator(descriptor, load)
@@ -143,7 +142,6 @@ pub(crate) fn route_for(id: &'static str) -> gen_core::RouteRecord {
             .with_memory_load_validation(memory_strategy::validate_route_load)
             .with_memory_runtime_facts(memory_strategy::runtime_facts)
             .with_memory_registration(QUALITY_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(QUALITY_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(QUALITY_MEMORY_EXECUTION)
     };
     gen_core::RouteRecord {
@@ -455,25 +453,6 @@ impl Generator for SenseNovaGenerator {
         )
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        memory_strategy::validate_context(
-            self.descriptor.id,
-            &self.memory_strategy,
-            context,
-            self.loaded_spec.quantize,
-        )?;
-        Ok(Some(Box::new(memory_strategy::request_scope(
-            self.descriptor.id,
-            self.device.clone(),
-            &self.memory_strategy,
-            context,
-            42,
-        )?)))
-    }
-
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -764,20 +743,6 @@ pub struct SenseNovaUnderstanding {
 impl SenseNovaUnderstanding {
     pub fn memory_strategy_contract(&self) -> &gen_core::MemoryProviderContract {
         &self.contract
-    }
-
-    pub fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Box<dyn gen_core::MemoryRequestScope + '_>> {
-        memory_strategy::validate_context(MODEL_ID, &self.contract, context, self.spec.quantize)?;
-        Ok(Box::new(memory_strategy::request_scope(
-            MODEL_ID,
-            self.device.clone(),
-            &self.contract,
-            context,
-            42,
-        )?))
     }
 
     pub fn prepare_memory_execution(
@@ -1360,10 +1325,8 @@ pub fn register_memory_contract_surfaces(
 ) -> gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(QUALITY_MEMORY_REGISTRATION)
-        .register_memory_behavior(QUALITY_MEMORY_BEHAVIOR)
         .register_memory_execution(QUALITY_MEMORY_EXECUTION)
         .register_memory_strategy(FAST_MEMORY_REGISTRATION)
-        .register_memory_behavior(FAST_MEMORY_BEHAVIOR)
         .register_memory_execution(FAST_MEMORY_EXECUTION)
 }
 
@@ -1378,24 +1341,6 @@ const FAST_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryR
     contract: |spec| memory_strategy::provider_contract(MODEL_ID_FAST, spec),
     safety_check: memory_strategy::registered_safety_check,
 };
-
-const QUALITY_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            memory_strategy::registered_begin_request(MODEL_ID, spec, contract, context)
-        },
-    };
-
-const FAST_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID_FAST,
-        valid_fixtures: memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            memory_strategy::registered_begin_request(MODEL_ID_FAST, spec, contract, context)
-        },
-    };
 
 const QUALITY_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
     gen_core::MemoryExecutionRegistration {
@@ -1431,11 +1376,6 @@ mod explicit_registry_tests {
             .collect();
 
         assert_eq!(explicit, ["sensenova_u1_8b", "sensenova_u1_8b_fast"]);
-        let behaviors: Vec<&str> = registry
-            .memory_behavior_registrations()
-            .map(|registration| registration.provider_id)
-            .collect();
-        assert_eq!(behaviors, [super::MODEL_ID, super::MODEL_ID_FAST]);
         let executions: Vec<&str> = registry
             .memory_execution_registrations()
             .map(|registration| registration.provider_id)

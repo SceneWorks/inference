@@ -207,7 +207,6 @@ pub fn route() -> RouteRecord {
             .with_render_plan(compile_kolors)
             .with_memory_registration(MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-            .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION)
             .with_memory_execution_registration(MEMORY_EXECUTION_REGISTRATION),
     }
 }
@@ -482,27 +481,17 @@ impl Generator for KolorsGenerator {
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
         self.validate(req)?;
         if let Some(plan) = compile_kolors_for_mode(&self.loaded_spec, req, false)? {
-            return self.generate_planned(req, &plan, None, on_progress);
+            return self.generate_planned_with_memory_execution(
+                req,
+                &plan,
+                None,
+                None,
+                on_progress,
+            );
         }
         let output =
             mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))?;
         Ok(mlx_gen::gen_core::GenerationReport::from_output(output))
-    }
-
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
-        mlx_gen::image_execution::without_capture(|| {
-            self.generate_planned_with_observer(req, plan, None, observer, on_progress)
-        })
     }
 
     fn generate_planned_with_memory_execution(
@@ -528,19 +517,6 @@ impl Generator for KolorsGenerator {
         context: &mlx_gen::gen_core::MemoryRunContext,
     ) -> mlx_gen::gen_core::MemorySafetyDecision {
         crate::memory_strategy::safety_check(&self.loaded_spec, &self.memory_strategy, context)
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        crate::memory_strategy::begin_request(
-            self.descriptor.id,
-            &self.loaded_spec,
-            &self.memory_strategy,
-            context,
-        )
     }
 
     fn prepare_memory_execution(
@@ -595,20 +571,6 @@ impl Generator for KolorsGenerator {
                     .map(mlx_gen::gen_core::GenerationReport::from_output)
             },
         )
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
-        self.generate_planned_with_execution(req, plan, None, observer, on_progress)
     }
 
     fn generate_planned_with_execution(
@@ -1969,17 +1931,6 @@ pub const MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
             crate::memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec)
         },
         safety_check: crate::memory_strategy::safety_check,
-    };
-
-/// The weights-free **behavioral** registration: valid fixtures plus a request scope, so the shared
-/// suite can drive every declared rung's lifecycle without loading a 6 GB tier.
-pub const MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(MODEL_ID, spec, contract, context)
-        },
     };
 
 pub const MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration =

@@ -34,7 +34,7 @@
 //! are `0..40`, low-noise blocks are `40..80` — rather than as two independent 40-block plans.
 //!
 //! That global indexing is load-bearing and it constrains the published cadence domain: the shared
-//! [`MlxRequestScopeCore`](mlx_gen::request_scope::MlxRequestScopeCore) requires a window start
+//! [`PreparedMemoryExecution`](mlx_gen::gen_core::PreparedMemoryExecution) requires a window start
 //! aligned to the window size, and the low expert's first block is index 40, so **every published
 //! window size must divide 40**. [`TRANSFORMER_WINDOW_SIZES`] is exactly the set of proper divisors
 //! of 40, and [`the_published_window_sizes_all_divide_one_expert`](self) pins it.
@@ -75,8 +75,8 @@ use mlx_gen::gen_core::{
     ComponentLifetimes, Error as CoreError, MemoryAssetFacts, MemoryBehaviorFixture,
     MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryExecutionRegistration,
     MemoryFingerprintTable, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
-    MemoryProfileGates, MemoryProfileTier, MemoryProviderContract, MemoryRequestScope,
-    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
+    MemoryProfileGates, MemoryProfileTier, MemoryProviderContract, MemoryRunContext,
+    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
     ProviderMemoryProfile, ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
     RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
     RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
@@ -2124,10 +2124,9 @@ fn prepare_execution_with_cleanup(
         contract,
         context,
         move |mut plan| {
-            // Adjust request-side `reference_count` so `PreparedMemoryExecution::validate_request`
-            // agrees with `GenerationRequest::memory_reference_count()` for VideoClip modes until
-            // Slice C/D aligns gen-core.
-            plan.execution.geometry.reference_count = request_refs;
+            // Request-side `reference_count` uses image references while hook geometry preserves
+            // total admitted clip+image sources (`SW-7014`).
+            plan = plan.with_request_reference_count(request_refs);
             if plan.execution.attention_chunk_size.is_none() {
                 plan.execution.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
             }
@@ -2140,53 +2139,6 @@ fn prepare_execution_with_cleanup(
                 .with_transformer_blocks(trunk_blocks())?
                 .with_request_validator(validator))
         },
-    )
-}
-
-pub(crate) fn registered_begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        provider_id,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _admitted_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_cleanup(
-        provider_id,
-        spec,
-        contract,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::None,
-    )
-}
-
-pub fn begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    begin_with_cleanup(
-        provider_id,
-        spec,
-        contract,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::Device,
     )
 }
 
@@ -2210,65 +2162,6 @@ pub fn loaded_safety_check(
         }
     }
     safety_check(spec, contract, context)
-}
-
-/// Request scope for a **loaded** generator: [`begin_request`] behind [`loaded_safety_check`].
-pub fn loaded_begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    loaded_expert_blocks: usize,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    mlx_gen::request_scope::admit(loaded_safety_check(
-        provider_id,
-        spec,
-        contract,
-        context,
-        loaded_expert_blocks,
-    ))?;
-    begin_request(provider_id, spec, contract, context)
-}
-
-fn begin_with_cleanup(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    mlx_gen::request_scope::admit(safety_check(spec, contract, context))?;
-    let (route, request_refs) = bernini_route_and_request_refs(context)?;
-    let expected_reference_receipt = source_receipt_from_overlay(context.overlay.as_deref());
-    let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-        provider_id,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        // The WHOLE trunk, both experts, in one global index space — see the module docs. Derived
-        // from the model config rather than written as 80.
-        trunk_blocks(),
-        move |use_pid, edge, overlap| {
-            if use_pid {
-                return Err(CoreError::Unsupported(format!(
-                    "{provider_id}: bernini has no PiD decoder"
-                )));
-            }
-            validate_decode(Some(edge), Some(overlap))
-        },
-    )?;
-    config.request_reference_count = Some(request_refs);
-    config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-    config.transformer_window =
-        mlx_gen::request_scope::selected_transformer_window(contract, context);
-    config.set_request_validator(bernini_request_validator(
-        provider_id,
-        route,
-        expected_reference_receipt,
-    ));
-    Ok(Some(Box::new(
-        mlx_gen::request_scope::MlxRequestScopeCore::with_cleanup(config, cleanup),
-    )))
 }
 
 fn validate_video_to_video_request(request: &GenerationRequest) -> CoreResult<()> {
@@ -2419,12 +2312,11 @@ enum BerniniMemoryRoute {
 /// The registry rows for one adopting provider.
 ///
 /// Both providers get the full set — contract, safety check, weights-free contract fixture,
-/// behaviour, and execution — because a half-registered family is exactly the "declaration is not
-/// reachability" hazard: a contract nothing resolves through cannot be walked by registry
-/// conformance, and a behaviour/execution registration without a contract fixture cannot be
-/// exercised weights-free.
+/// and execution — because a half-registered family is the "declaration is not reachability"
+/// hazard: a contract nothing resolves through cannot be walked by registry conformance, and an
+/// execution registration without a contract fixture cannot be exercised weights-free.
 macro_rules! memory_registration {
-    ($registration:ident, $behavior:ident, $execution:ident, $provider_id:expr) => {
+    ($registration:ident, $execution:ident, $provider_id:expr) => {
         pub(crate) const $registration: mlx_gen::gen_core::MemoryRegistration =
             mlx_gen::gen_core::MemoryRegistration {
                 provider_id: $provider_id,
@@ -2432,19 +2324,6 @@ macro_rules! memory_registration {
                     crate::memory_strategy::memory_strategy_contract($provider_id, spec)
                 },
                 safety_check: crate::memory_strategy::safety_check,
-            };
-        pub(crate) const $behavior: mlx_gen::gen_core::MemoryBehaviorRegistration =
-            mlx_gen::gen_core::MemoryBehaviorRegistration {
-                provider_id: $provider_id,
-                valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-                begin_request: |spec, contract, context| {
-                    crate::memory_strategy::registered_begin_request(
-                        $provider_id,
-                        spec,
-                        contract,
-                        context,
-                    )
-                },
             };
         pub(crate) const $execution: MemoryExecutionRegistration = MemoryExecutionRegistration {
             provider_id: $provider_id,
@@ -2463,16 +2342,10 @@ macro_rules! memory_registration {
 
 memory_registration!(
     RENDERER_MEMORY_REGISTRATION,
-    RENDERER_MEMORY_BEHAVIOR,
     RENDERER_MEMORY_EXECUTION,
     RENDERER_ID
 );
-memory_registration!(
-    FULL_MEMORY_REGISTRATION,
-    FULL_MEMORY_BEHAVIOR,
-    FULL_MEMORY_EXECUTION,
-    FULL_ID
-);
+memory_registration!(FULL_MEMORY_REGISTRATION, FULL_MEMORY_EXECUTION, FULL_ID);
 
 // ── Request-side resolution: the shared `GenerationMemory` signal → this provider's levers ────────
 
@@ -3057,7 +2930,7 @@ mod tests {
                 MemorySafetyDecision::Reject { .. }
             ));
             assert!(
-                registered_begin_request(provider_id, &spec, &contract, &context).is_err(),
+                registered_prepare_execution(provider_id, &spec, &contract, &context).is_err(),
                 "{provider_id}"
             );
         }
@@ -3224,8 +3097,8 @@ mod tests {
                     "{provider_id}/{frames} must be rejected before configure_request"
                 );
                 assert!(
-                    registered_begin_request(provider_id, &spec, &contract, &context).is_err(),
-                    "{provider_id}/{frames} crossed context reached request scope"
+                    registered_prepare_execution(provider_id, &spec, &contract, &context).is_err(),
+                    "{provider_id}/{frames} crossed context reached request execution"
                 );
             }
         }
@@ -3834,10 +3707,7 @@ mod tests {
         let phase_identity = mlx_gen::gen_core::render::RenderPhaseIdentity {
             pass: 0,
             phase: 0,
-            geometry: mlx_gen::gen_core::MemoryGeometry {
-                reference_count: 2,
-                ..context.geometry
-            },
+            geometry: context.geometry,
         };
         let mut handle = registered_prepare_execution(FULL_ID, &spec, &contract, &context)
             .unwrap()

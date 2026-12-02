@@ -6,7 +6,7 @@ use super::*;
 ///
 /// Static contract conformance runs for every registration. A contract that declares native/PiD
 /// decode routes receives four admission probes, starting from its provider-owned native/PiD
-/// behavior contexts: each route's own geometry must be accepted, and the same geometry presented to
+/// execution fixtures: each route's own geometry must be accepted, and the same geometry presented to
 /// the opposite route must be rejected. Using those exact contexts keeps mode, reference, phase, and
 /// overlay axes truthful. The matching-route controls keep the rejection proof non-vacuous — an
 /// always-rejecting safety check does not conform.
@@ -16,14 +16,12 @@ pub fn check_memory_strategy_registry(
 ) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     for registration in registry.memory_strategy_registrations() {
-        let behavior = registry
-            .memory_behavior_registrations()
-            .find(|behavior| behavior.provider_id == registration.provider_id);
+        let execution_reg = registry.memory_execution_registration(registration.provider_id);
         let route_record = registry.route_record(registration.provider_id);
-        check_memory_registration_with_route(
+        check_memory_execution_registration(
             registration,
             route_record,
-            behavior,
+            execution_reg,
             spec,
             &mut errors,
         );

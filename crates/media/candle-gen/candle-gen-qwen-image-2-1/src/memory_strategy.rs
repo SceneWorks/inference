@@ -87,7 +87,7 @@ use candle_gen::gen_core::{
     self, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture, MemoryFixtureOverlay,
     MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
     MemoryPhase, MemoryProfileFixtures, MemoryProfileGates, MemoryProviderContract,
-    MemoryRequestScope, MemoryRunContext, MemorySafetyDecision, MemoryStrategy, PrefixKvCacheMode,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, PrefixKvCacheMode,
     ProviderMemoryProfile, ResidentRequestMemory, RouteAttentionMemorySpec,
     RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
     RouteControlOverlayRule, RouteCudaCapabilityMode, RouteCudaWindowMaterialization,
@@ -961,33 +961,6 @@ pub(crate) fn registered_valid_fixture(
     gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
-pub(crate) fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core::standard_begin_request(&MEMORY_PROFILE, MODEL_ID, spec, contract, context, scope)
-}
-
-/// [`registered_begin_request`] for the Turbo id (sc-25901).
-pub(crate) fn registered_begin_turbo_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_for(TURBO_MODEL_ID, spec, contract, context)
-}
-
-/// The executable admission seam both engine ids share; `provider_id` only labels the scope.
-pub(crate) fn begin_request_for(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core::standard_begin_request(&MEMORY_PROFILE, provider_id, spec, contract, context, scope)
-}
-
 pub(crate) fn qwen21_component_lifetimes() -> candle_gen::residency::ComponentLifetimes {
     candle_gen::residency::ComponentLifetimes::for_staged_schedule(
         gen_core::StagedWeightSchedule::TwoStage,
@@ -1091,48 +1064,12 @@ pub(crate) fn turbo_memory_execution_registration() -> gen_core::MemoryExecution
     }
 }
 
-fn scope(
-    provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    let config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        provider_id,
-        candle_gen::default_device()?,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        crate::config::TransformerConfig::production().num_layers,
-        move |use_pid, edge, overlap| {
-            if use_pid {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{provider_id}: there is no PiD decoder on this route"
-                )));
-            }
-            validate_decode(provider_id, Some(edge), Some(overlap))
-        },
-    )?;
-    Ok(Some(Box::new(
-        candle_gen::request_scope::CandleRequestScopeCore::new(config),
-    )))
-}
-
 /// The shared-ladder registration pair this provider publishes.
 pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
     provider_id: MODEL_ID,
     contract: |spec| memory_strategy_contract(MODEL_ID, spec),
     safety_check,
 };
-
-/// Behaviour registration: the provider-owned valid fixtures and the executable admission seam.
-pub const MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
-    };
 
 /// [`MEMORY_REGISTRATION`] for the Turbo id (sc-25901): the same rungs and the same safety gate,
 /// priced from the Turbo snapshot under its own calibration identity.
@@ -1141,14 +1078,6 @@ pub const TURBO_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Me
     contract: |spec| memory_strategy_contract(TURBO_MODEL_ID, spec),
     safety_check,
 };
-
-/// [`MEMORY_BEHAVIOR_REGISTRATION`] for the Turbo id.
-pub const TURBO_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: TURBO_MODEL_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_turbo_request,
-    };
 
 #[cfg(test)]
 mod tests {
@@ -1425,15 +1354,6 @@ mod tests {
             MemorySafetyDecision::Accept,
             "a one-reference transparent edit must be admitted"
         );
-
-        let mut scope = registered_begin_request(&spec, &contract, &context)
-            .unwrap()
-            .expect("this provider publishes a request scope");
-        let mut executing = transparent.clone();
-        scope.configure_request(&mut executing).expect(
-            "the admitted transparent-reference request must pass the scope's geometry gate",
-        );
-        scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
 
         let mut handle = registered_prepare_execution(&spec, &contract, &context)
             .unwrap()

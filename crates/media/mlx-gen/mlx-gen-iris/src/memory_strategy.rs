@@ -72,16 +72,15 @@ use mlx_gen::gen_core::{
     MemoryContractSurfaceSpec, MemoryExecutionRegistration, MemoryFixtureMode,
     MemoryFixtureOverlay, MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaVariable,
     MemoryMode, MemoryNumericTier, MemoryPhase, MemoryProfileFixtures, MemoryProfileGates,
-    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
-    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, Precision, ProviderMemoryProfile,
-    ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
-    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
-    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
-    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
-    RouteStagedResidencyMode, RouteStaticActivationWidth, RouteStaticArchitectureFacts,
-    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
-    StagedWeightSchedule,
+    MemoryProviderContract, MemoryResidentComponent, MemoryRunContext, MemoryRunHandle,
+    MemorySafetyDecision, MemoryStrategy, Precision, ProviderMemoryProfile, ResidentRequestMemory,
+    Result as CoreResult, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RouteStagedResidencyMode,
+    RouteStaticActivationWidth, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
+    RouteWindowOverlayPolicy, RouteWindowSequentialOffload, StagedWeightSchedule,
 };
 use mlx_gen::gen_core::{GenerationRequest, MemoryGeometry};
 use mlx_gen::LoadSpec;
@@ -1376,70 +1375,6 @@ fn admitted_execution(
     Ok(Some(plan.into_handle(cleanup)))
 }
 
-/// Legacy compatibility wrapper until `MemoryRequestScope` removal completes in Slice D.
-pub(crate) fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        MODEL_ID,
-        spec,
-        contract,
-        context,
-        admitted_scope,
-    )
-}
-
-fn admitted_scope(
-    _family_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    let task = task_of(&contract.provider_id)?;
-    let windowed = context.selection.strategy == MemoryStrategy::BoundedTransformerResidency;
-    // The encoder-free routes take no `GenerationRequest`: their only request-scoped lever is the
-    // rung-4 window their deferred load runs, whose window bookkeeping the shared scope owns.
-    if !task.uses_text_encoder() && !windowed {
-        return Ok(None);
-    }
-    let id = provider_id(task);
-    let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-        id,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        // The trunk depth when the contract knows the checkpoint; weights-free, the window
-        // bookkeeping is bounded by the loaded stacks themselves.
-        contract
-            .architecture_facts
-            .transformer_blocks
-            .map_or(u32::MAX as usize, |blocks| blocks as usize),
-        move |_use_pid, _edge, _overlap| {
-            Err(CoreError::Unsupported(format!(
-                "{id}: pixel space has no decoder to tile"
-            )))
-        },
-    )?;
-    config.attention_chunk_size = config.memory.and_then(|m| m.attention_chunk_size);
-    config.load_shape = contract.load_shape;
-    config.transformer_window = windowed
-        .then_some(())
-        .and(context.selection.parameters.transformer_window_size);
-    if task.uses_text_encoder() {
-        config.set_request_validator(generation_request_validator(context.geometry.batch));
-    }
-    Ok(Some(Box::new(
-        mlx_gen::request_scope::MlxRequestScopeCore::with_cleanup(
-            config,
-            mlx_gen::request_scope::MlxScopeCleanup::Device,
-        ),
-    )))
-}
-
 /// The registry-load surface the two encoder-free routes witness: the one dense tier (their
 /// packed tiers are separate exports), eagerly materialized and deferred (rung 4), under both
 /// offload policies (advisory there: those tasks have one heavy component).
@@ -1477,13 +1412,6 @@ pub const RESTORE_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
         safety_check,
     };
 
-/// Generation: the provider-owned valid fixtures and the executable admission seam.
-pub const MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
-    };
 /// Generation: the R1/execution admission registration (`SW-7014`).
 pub const MEMORY_EXECUTION_REGISTRATION: MemoryExecutionRegistration =
     MemoryExecutionRegistration {
@@ -1491,26 +1419,12 @@ pub const MEMORY_EXECUTION_REGISTRATION: MemoryExecutionRegistration =
         valid_fixtures: registered_valid_fixture,
         prepare_execution: registered_prepare_execution,
     };
-/// Depth: the behavior seam (no optimized rung, so no fixtures and no request scope).
-pub const DEPTH_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: DEPTH_MODEL_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
-    };
 /// Depth: the R1/execution registration (`SW-7014`).
 pub const DEPTH_MEMORY_EXECUTION_REGISTRATION: MemoryExecutionRegistration =
     MemoryExecutionRegistration {
         provider_id: DEPTH_MODEL_ID,
         valid_fixtures: registered_valid_fixture,
         prepare_execution: registered_prepare_execution,
-    };
-/// Restoration: the behavior seam (no optimized rung, so no fixtures and no request scope).
-pub const RESTORE_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: RESTORE_MODEL_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
     };
 /// Restoration: the R1/execution registration (`SW-7014`).
 pub const RESTORE_MEMORY_EXECUTION_REGISTRATION: MemoryExecutionRegistration =
@@ -2055,7 +1969,7 @@ mod tests {
     /// A prompt batch denoises its rows together, so the admitted batch bounds
     /// `prompts x count`, not `count` alone.
     ///
-    /// *Mutation that reds this:* opening the bare `MlxRequestScopeCore` (it checks only
+    /// *Mutation that reds this:* opening the bare `MlxExecutionPlan` without the batch check (it checks only
     /// `count <= batch`, so a four-prompt request is admitted on a one-image admission).
     #[test]
     fn the_generation_scope_bounds_a_prompt_batch_by_the_admitted_batch() {
@@ -2449,11 +2363,6 @@ mod tests {
                 "{id}: route must declare structure.memory_contract"
             );
         }
-        let behaviors: Vec<_> = registry
-            .memory_behavior_registrations()
-            .map(|registration| registration.provider_id)
-            .collect();
-        assert_eq!(behaviors, ids);
         let executions: Vec<_> = registry
             .memory_execution_registrations()
             .map(|registration| registration.provider_id)

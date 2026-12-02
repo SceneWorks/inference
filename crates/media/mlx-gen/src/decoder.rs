@@ -265,7 +265,7 @@ mod tests {
         let plan =
             gen_core::RenderPlan::decode_stage(&desc, 64, 64, 1, 1, "euler", vec![1.0, 0.0], 1)
                 .unwrap();
-        let run = gen_core::RenderRun::new(&plan, &cancel, None);
+        let run = gen_core::RenderRun::with_phase_observer(&plan, &cancel, None);
         let got = decoder
             .decode_in_run(&input, Some(&run), Some(&cancel))
             .unwrap();

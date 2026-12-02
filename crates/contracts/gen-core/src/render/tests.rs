@@ -441,18 +441,8 @@ fn packed_image_plan_refuses_multiple_or_unsupported_conditioning() {
 #[derive(Default)]
 struct Scope(Vec<(bool, MemoryPhase)>);
 
-impl MemoryRequestScope for Scope {
-    fn configure_request(&mut self, _: &mut GenerationRequest) -> Result<()> {
-        panic!("caller owns configuration")
-    }
-    fn finish(&mut self, _: MemoryRunOutcome) -> Result<()> {
-        panic!("caller owns finish")
-    }
-    fn enter_phase(&mut self, phase: MemoryPhase) -> Result<()> {
-        self.0.push((true, phase));
-        Ok(())
-    }
-    fn enter_render_phase(&mut self, phase: MemoryPhase, id: &RenderPhaseIdentity) -> Result<()> {
+impl crate::PhaseObserver for Scope {
+    fn on_enter_phase(&mut self, phase: MemoryPhase, id: &RenderPhaseIdentity) -> Result<()> {
         assert_eq!((id.pass, id.phase), (0, 0));
         assert_eq!(
             id.geometry,
@@ -464,20 +454,12 @@ impl MemoryRequestScope for Scope {
                 reference_count: 0
             }
         );
-        self.enter_phase(phase)
-    }
-    fn leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
-        self.0.push((false, phase));
+        self.0.push((true, phase));
         Ok(())
     }
-    fn configure_decode(&mut self, _: u32, _: u32, _: MemoryGeometry) -> Result<()> {
-        unreachable!()
-    }
-    fn configure_attention(&mut self, _: u32) -> Result<()> {
-        unreachable!()
-    }
-    fn materialize_transformer_window(&mut self, _: u32, _: u32) -> Result<()> {
-        unreachable!()
+    fn on_leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
+        self.0.push((false, phase));
+        Ok(())
     }
 }
 
@@ -486,21 +468,8 @@ fn split_conditioning_covers_text_handoff_and_source_preparation_before_denoise(
     use std::{cell::RefCell, rc::Rc};
 
     struct TraceScope(Rc<RefCell<Vec<&'static str>>>);
-    impl MemoryRequestScope for TraceScope {
-        fn configure_request(&mut self, _: &mut GenerationRequest) -> Result<()> {
-            unreachable!()
-        }
-        fn finish(&mut self, _: MemoryRunOutcome) -> Result<()> {
-            unreachable!()
-        }
-        fn enter_phase(&mut self, _: MemoryPhase) -> Result<()> {
-            unreachable!()
-        }
-        fn enter_render_phase(
-            &mut self,
-            phase: MemoryPhase,
-            _: &RenderPhaseIdentity,
-        ) -> Result<()> {
+    impl crate::PhaseObserver for TraceScope {
+        fn on_enter_phase(&mut self, phase: MemoryPhase, _: &RenderPhaseIdentity) -> Result<()> {
             self.0.borrow_mut().push(match phase {
                 MemoryPhase::Conditioning => "conditioning-enter",
                 MemoryPhase::Denoise => "denoise-enter",
@@ -508,7 +477,7 @@ fn split_conditioning_covers_text_handoff_and_source_preparation_before_denoise(
             });
             Ok(())
         }
-        fn leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
+        fn on_leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
             self.0.borrow_mut().push(match phase {
                 MemoryPhase::Conditioning => "conditioning-leave",
                 MemoryPhase::Denoise => "denoise-leave",
@@ -516,22 +485,13 @@ fn split_conditioning_covers_text_handoff_and_source_preparation_before_denoise(
             });
             Ok(())
         }
-        fn configure_decode(&mut self, _: u32, _: u32, _: MemoryGeometry) -> Result<()> {
-            unreachable!()
-        }
-        fn configure_attention(&mut self, _: u32) -> Result<()> {
-            unreachable!()
-        }
-        fn materialize_transformer_window(&mut self, _: u32, _: u32) -> Result<()> {
-            unreachable!()
-        }
     }
 
     let request = GenerationRequest::default();
     let plan = plan(&request).unwrap();
     let trace = Rc::new(RefCell::new(Vec::new()));
     let mut scope = TraceScope(Rc::clone(&trace));
-    let run = RenderRun::new(&plan, &request.cancel, Some(&mut scope));
+    let run = RenderRun::with_phase_observer(&plan, &request.cancel, Some(&mut scope));
     run.begin_conditioning().unwrap();
     assert!(run.begin_conditioning().is_err());
     trace.borrow_mut().push("text-encode");
@@ -571,7 +531,7 @@ fn sequential_images_wrap_seed_and_drive_real_scope_per_operation() {
     };
     let plan = plan(&req).unwrap();
     let mut scope = Scope::default();
-    let run = RenderRun::new(&plan, &req.cancel, Some(&mut scope));
+    let run = RenderRun::with_phase_observer(&plan, &req.cancel, Some(&mut scope));
     let encoded = run.encode(|| Ok::<_, Error>(3)).unwrap();
     let out = run
         .images(
@@ -614,7 +574,7 @@ fn cancel_during_denoise_prevents_decode_and_all_later_images() {
     };
     let plan = plan(&req).unwrap();
     let mut scope = Scope::default();
-    let run = RenderRun::new(&plan, &req.cancel, Some(&mut scope));
+    let run = RenderRun::with_phase_observer(&plan, &req.cancel, Some(&mut scope));
     run.encode(|| Ok::<_, Error>(())).unwrap();
     let result = run.images(
         &mut |_| {},
@@ -742,20 +702,16 @@ struct PhaseScope {
     terminal: Vec<MemoryRunOutcome>,
 }
 
-impl MemoryRequestScope for PhaseScope {
-    fn configure_request(&mut self, _: &mut GenerationRequest) -> Result<()> {
-        unreachable!()
-    }
+impl PhaseScope {
     fn finish(&mut self, outcome: MemoryRunOutcome) -> Result<()> {
         self.active = None; // owner-side teardown after a failed phase
         self.terminal.push(outcome);
         Ok(())
     }
-    fn enter_phase(&mut self, phase: MemoryPhase) -> Result<()> {
-        self.events.push((true, phase, 0));
-        Ok(())
-    }
-    fn enter_render_phase(&mut self, phase: MemoryPhase, id: &RenderPhaseIdentity) -> Result<()> {
+}
+
+impl crate::PhaseObserver for PhaseScope {
+    fn on_enter_phase(&mut self, phase: MemoryPhase, id: &RenderPhaseIdentity) -> Result<()> {
         if phase == MemoryPhase::Denoise {
             assert!(self.active.replace(id.phase).is_none());
         }
@@ -766,7 +722,7 @@ impl MemoryRequestScope for PhaseScope {
         self.events.push((true, phase, id.phase));
         Ok(())
     }
-    fn leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
+    fn on_leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
         let index = if phase == MemoryPhase::Denoise {
             self.active.take().expect("denoise phase was entered")
         } else {
@@ -774,15 +730,6 @@ impl MemoryRequestScope for PhaseScope {
         };
         self.events.push((false, phase, index));
         Ok(())
-    }
-    fn configure_decode(&mut self, _: u32, _: u32, _: MemoryGeometry) -> Result<()> {
-        unreachable!()
-    }
-    fn configure_attention(&mut self, _: u32) -> Result<()> {
-        unreachable!()
-    }
-    fn materialize_transformer_window(&mut self, _: u32, _: u32) -> Result<()> {
-        unreachable!()
     }
 }
 
@@ -799,7 +746,7 @@ fn krea_runner_uses_contiguous_slices_and_the_original_seed_in_each_scope() {
     let mut scope = PhaseScope::default();
     let mut trace = Vec::new();
     let output = {
-        let run = RenderRun::new(&plan, &req.cancel, Some(&mut scope));
+        let run = RenderRun::with_phase_observer(&plan, &req.cancel, Some(&mut scope));
         run.encode(|| Ok::<_, Error>(())).unwrap();
         run.images_with_denoise_phases(
             &mut |_| {},
@@ -807,8 +754,8 @@ fn krea_runner_uses_contiguous_slices_and_the_original_seed_in_each_scope() {
             |seed, initial, _| {
                 run.denoise_adapter_phases(seed, initial, |phase, sigmas, phase_seed, latent| {
                     assert_eq!(latent, sigmas[0]);
-                    run.with_active_scope(|_| Ok(()))?
-                        .expect("body runs with the admitted scope");
+                    run.with_active_observer(|_| Ok(()))?
+                        .expect("body runs with the admitted observer");
                     trace.push((phase.index(), phase_seed, sigmas.to_vec()));
                     Ok(*sigmas.last().unwrap())
                 })
@@ -865,7 +812,7 @@ fn krea_runner_leaves_failed_phase_for_owner_teardown() {
     .unwrap();
     let mut scope = PhaseScope::default();
     {
-        let run = RenderRun::new(&plan, &req.cancel, Some(&mut scope));
+        let run = RenderRun::with_phase_observer(&plan, &req.cancel, Some(&mut scope));
         run.encode(|| Ok::<_, Error>(())).unwrap();
         let result = run.images_with_denoise_phases(
             &mut |_| {},
@@ -888,7 +835,7 @@ fn krea_runner_leaves_failed_phase_for_owner_teardown() {
 }
 
 #[test]
-#[allow(clippy::drop_non_drop)] // End RenderRun's scope borrow before inspecting the mock.
+#[allow(clippy::drop_non_drop)] // End RenderRun's observer borrow before inspecting the mock.
 fn two_inert_phases_enter_distinct_scopes_in_order_for_each_image() {
     let req = GenerationRequest {
         count: 2,
@@ -897,7 +844,7 @@ fn two_inert_phases_enter_distinct_scopes_in_order_for_each_image() {
     };
     let plan = plan(&req).unwrap().with_inert_split_at(1).unwrap();
     let mut scope = PhaseScope::default();
-    let run = RenderRun::new(&plan, &req.cancel, Some(&mut scope));
+    let run = RenderRun::with_phase_observer(&plan, &req.cancel, Some(&mut scope));
     run.encode(|| Ok::<_, Error>(())).unwrap();
     let images = run
         .images_with_denoise_phases(
@@ -939,12 +886,12 @@ fn two_inert_phases_enter_distinct_scopes_in_order_for_each_image() {
 }
 
 #[test]
-#[allow(clippy::drop_non_drop)] // End RenderRun's scope borrow before inspecting the mock.
+#[allow(clippy::drop_non_drop)] // End RenderRun's observer borrow before inspecting the mock.
 fn one_span_phase_path_keeps_one_denoise_scope() {
     let req = GenerationRequest::default();
     let plan = plan(&req).unwrap();
     let mut scope = PhaseScope::default();
-    let run = RenderRun::new(&plan, &req.cancel, Some(&mut scope));
+    let run = RenderRun::with_phase_observer(&plan, &req.cancel, Some(&mut scope));
     run.encode(|| Ok::<_, Error>(())).unwrap();
     run.images_with_denoise_phases(
         &mut |_| {},
@@ -973,12 +920,12 @@ fn one_span_phase_path_keeps_one_denoise_scope() {
 }
 
 #[test]
-#[allow(clippy::drop_non_drop)] // End RenderRun's scope borrow before owner teardown.
+#[allow(clippy::drop_non_drop)] // End RenderRun's observer borrow before owner teardown.
 fn cancellation_during_phase_preserves_cancel_for_owner_teardown() {
     let req = GenerationRequest::default();
     let plan = plan(&req).unwrap().with_inert_split_at(1).unwrap();
     let mut scope = PhaseScope::default();
-    let run = RenderRun::new(&plan, &req.cancel, Some(&mut scope));
+    let run = RenderRun::with_phase_observer(&plan, &req.cancel, Some(&mut scope));
     run.encode(|| Ok::<_, Error>(())).unwrap();
     let failure = run.images_with_denoise_phases(
         &mut |_| {},
@@ -999,12 +946,12 @@ fn cancellation_during_phase_preserves_cancel_for_owner_teardown() {
 }
 
 #[test]
-#[allow(clippy::drop_non_drop)] // End RenderRun's scope borrow before owner teardown.
+#[allow(clippy::drop_non_drop)] // End RenderRun's observer borrow before owner teardown.
 fn failed_phase_keeps_original_error_for_owner_teardown() {
     let req = GenerationRequest::default();
     let plan = plan(&req).unwrap().with_inert_split_at(1).unwrap();
     let mut scope = PhaseScope::default();
-    let run = RenderRun::new(&plan, &req.cancel, Some(&mut scope));
+    let run = RenderRun::with_phase_observer(&plan, &req.cancel, Some(&mut scope));
     run.encode(|| Ok::<_, Error>(())).unwrap();
     let failure = run.images_with_denoise_phases(
         &mut |_| {},
@@ -1063,7 +1010,7 @@ fn invalid_schedules_and_unaligned_geometry_refuse_before_any_stage() {
 fn owner_refuses_a_second_encode_or_out_of_order_trajectory() {
     let req = GenerationRequest::default();
     let plan = plan(&req).unwrap();
-    let run = RenderRun::new(&plan, &req.cancel, None);
+    let run = RenderRun::with_phase_observer(&plan, &req.cancel, None);
     let images = || {
         run.images(
             &mut |_| {},
@@ -1084,7 +1031,7 @@ fn failed_init_does_not_enter_the_denoise_scope() {
     let req = GenerationRequest::default();
     let plan = plan(&req).unwrap();
     let mut scope = Scope::default();
-    let run = RenderRun::new(&plan, &req.cancel, Some(&mut scope));
+    let run = RenderRun::with_phase_observer(&plan, &req.cancel, Some(&mut scope));
     run.encode(|| Ok::<_, Error>(())).unwrap();
     let failure = run
         .images(
@@ -1149,31 +1096,13 @@ fn reference(width: u32, height: u32, strength: Option<f32>) -> Conditioning {
 #[derive(Default)]
 struct RenderPhaseEntries(Vec<(MemoryPhase, RenderPhaseIdentity)>);
 
-impl MemoryRequestScope for RenderPhaseEntries {
-    fn configure_request(&mut self, _: &mut GenerationRequest) -> Result<()> {
-        Ok(())
-    }
-    fn finish(&mut self, _: MemoryRunOutcome) -> Result<()> {
-        Ok(())
-    }
-    fn enter_phase(&mut self, _: MemoryPhase) -> Result<()> {
-        Ok(())
-    }
-    fn enter_render_phase(&mut self, phase: MemoryPhase, id: &RenderPhaseIdentity) -> Result<()> {
+impl crate::PhaseObserver for RenderPhaseEntries {
+    fn on_enter_phase(&mut self, phase: MemoryPhase, id: &RenderPhaseIdentity) -> Result<()> {
         self.0.push((phase, *id));
         Ok(())
     }
-    fn leave_phase(&mut self, _: MemoryPhase) -> Result<()> {
+    fn on_leave_phase(&mut self, _: MemoryPhase) -> Result<()> {
         Ok(())
-    }
-    fn configure_decode(&mut self, _: u32, _: u32, _: MemoryGeometry) -> Result<()> {
-        unreachable!()
-    }
-    fn configure_attention(&mut self, _: u32) -> Result<()> {
-        unreachable!()
-    }
-    fn materialize_transformer_window(&mut self, _: u32, _: u32) -> Result<()> {
-        unreachable!()
     }
 }
 
@@ -1251,7 +1180,7 @@ fn multi_pass_plan_compiles_before_load_and_binds_produced_reference_by_shape() 
     let mut scope = RenderPhaseEntries::default();
     let cancel = CancelFlag::new();
     {
-        let run = RenderRun::new(second, &cancel, Some(&mut scope));
+        let run = RenderRun::with_phase_observer(second, &cancel, Some(&mut scope));
         run.encode(|| Ok::<_, Error>(())).unwrap();
     }
     let [(phase, identity)] = scope.0.as_slice() else {
@@ -1335,7 +1264,7 @@ fn exact_multi_pass_plan_retains_pins_and_terminal_reference_controls_across_pla
     let mut scope = RenderPhaseEntries::default();
     let cancel = CancelFlag::new();
     {
-        let run = RenderRun::new(second, &cancel, Some(&mut scope));
+        let run = RenderRun::with_phase_observer(second, &cancel, Some(&mut scope));
         run.encode(|| Ok::<_, Error>(())).unwrap();
         let images = run
             .images(
@@ -1695,7 +1624,7 @@ fn video_denoise_borrows_the_admitted_scope_once_and_preserves_failure_ownership
     let cancel = CancelFlag::new();
     let mut scope = PhaseScope::default();
     phase
-        .run(&cancel, Some(&mut scope), || Ok::<_, Error>(()))
+        .run_with_observer(&cancel, Some(&mut scope), || Ok::<_, Error>(()))
         .unwrap();
     assert_eq!(
         scope.events,
@@ -1705,14 +1634,14 @@ fn video_denoise_borrows_the_admitted_scope_once_and_preserves_failure_ownership
         ]
     );
     assert!(phase
-        .run(&cancel, Some(&mut scope), || Err::<(), _>(
+        .run_with_observer(&cancel, Some(&mut scope), || Err::<(), _>(
             Error::ProcessPoisoned("device".into())
         ))
         .is_err());
     assert_eq!(scope.active, Some(0));
     cancel.cancel();
     let events = scope.events.clone();
-    let result: Result<()> = phase.run(&cancel, Some(&mut scope), || {
+    let result: Result<()> = phase.run_with_observer(&cancel, Some(&mut scope), || {
         panic!("cancelled before phase entry")
     });
     assert!(matches!(result, Err(Error::Canceled)));
@@ -1835,7 +1764,7 @@ fn s10_decode_inner_driver_lifecycle_admission_accounting_and_output() {
 
     // Out-of-order calls before encode/rendering must refuse.
     {
-        let early_run = RenderRun::new(&plan, &req.cancel, None);
+        let early_run = RenderRun::with_phase_observer(&plan, &req.cancel, None);
         let mut progress = |_| {};
         let mut hooks = crate::driver::StepHooks::new(&mut progress);
         assert!(matches!(
@@ -1850,7 +1779,7 @@ fn s10_decode_inner_driver_lifecycle_admission_accounting_and_output() {
         ));
     }
 
-    let run = RenderRun::new(&plan, &req.cancel, Some(&mut scope));
+    let run = RenderRun::with_phase_observer(&plan, &req.cancel, Some(&mut scope));
     run.encode(|| Ok::<_, Error>(())).unwrap();
     run.begin_rendering().unwrap();
 
@@ -1991,7 +1920,7 @@ fn s10_decode_stage_plan_executes_inner_driver_and_refuses_denoise_or_encode() {
     let cancel = CancelFlag::new();
     let mut scope = PhaseScope::default();
     let driver = MockDecodeInnerDriver::new("mock_pid_stage");
-    let run = RenderRun::new(&plan, &cancel, Some(&mut scope));
+    let run = RenderRun::with_phase_observer(&plan, &cancel, Some(&mut scope));
 
     // Standalone decode stage plan refuses encode and denoise phases.
     assert!(matches!(
@@ -2061,7 +1990,7 @@ fn s10_decode_inner_driver_cancellation_preserves_scope_ownership() {
     .unwrap();
     let mut scope = PhaseScope::default();
     let driver = MockDecodeInnerDriver::new("mock_pid_cancel");
-    let run = RenderRun::new(&plan, &cancel, Some(&mut scope));
+    let run = RenderRun::with_phase_observer(&plan, &cancel, Some(&mut scope));
 
     let cancel_hook = cancel.clone();
     let mut on_progress = move |_: Progress| cancel_hook.cancel();

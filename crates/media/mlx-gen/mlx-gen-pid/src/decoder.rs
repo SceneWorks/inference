@@ -433,7 +433,7 @@ impl PidDecoder {
                     .map_err(Error::from)?;
                 let fallback_cancel = CancelFlag::new();
                 let run_cancel = cancel.unwrap_or(&fallback_cancel);
-                let local_run = RenderRun::new(&s10_plan, run_cancel, None);
+                let local_run = RenderRun::with_phase_observer(&s10_plan, run_cancel, None);
                 let decoded = local_run.decode_phase_with_driver_with(
                     &support,
                     expected_steps,
@@ -699,7 +699,7 @@ mod tests {
         let s10_plan = decoder.plan().render_plan(2, 2, 1).unwrap();
         let canceled = CancelFlag::new();
         canceled.cancel();
-        let canceled_run = RenderRun::new(&s10_plan, &canceled, None);
+        let canceled_run = RenderRun::with_phase_observer(&s10_plan, &canceled, None);
         assert!(matches!(
             decoder.decode_in_run(&zero_latents(), Some(&canceled_run), None),
             Err(Error::Canceled)
@@ -707,13 +707,13 @@ mod tests {
 
         // 2. Refused state (BeforeEncode) skips capture, draw_noise_eps, and predict body.
         let untripped = CancelFlag::new();
-        let before_encode_run = RenderRun::new(&packed_plan, &untripped, None);
+        let before_encode_run = RenderRun::with_phase_observer(&packed_plan, &untripped, None);
         assert!(decoder
             .decode_in_run(&zero_latents(), Some(&before_encode_run), None)
             .is_err());
 
         // 3. Refused active denoise phase skips capture, draw_noise_eps, and predict body.
-        let active_denoise_run = RenderRun::new(&packed_plan, &untripped, None);
+        let active_denoise_run = RenderRun::with_phase_observer(&packed_plan, &untripped, None);
         active_denoise_run.encode(|| Ok::<_, Error>(())).unwrap();
         active_denoise_run.begin_rendering().unwrap();
         active_denoise_run.begin_denoise_phase(0).unwrap();
@@ -725,7 +725,7 @@ mod tests {
         let bad_steps_plan =
             RenderPlan::decode_stage(&desc, 2, 2, 1, 9, "pid_sde", vec![0.999, 0.5, 0.0], 2)
                 .unwrap();
-        let bad_steps_run = RenderRun::new(&bad_steps_plan, &untripped, None);
+        let bad_steps_run = RenderRun::with_phase_observer(&bad_steps_plan, &untripped, None);
         assert!(decoder
             .decode_in_run(&zero_latents(), Some(&bad_steps_run), None)
             .is_err());

@@ -181,24 +181,7 @@ impl Generator for Sd3Generator {
         on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-        self.generate_planned_with_execution_report(req, &plan, None, on_progress)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &candle_gen::gen_core::GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
-    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            candle_gen::execution::unobserved_adapters(
-                self.adapters.len(),
-                "candle-gen-sd3/src/lib.rs",
-            );
-            candle_gen::execution::policy("loaded/dtype", format!("{:?}", self.dtype).into());
-            candle_gen::execution::policy("loaded/quant", format!("{:?}", self.quant).into());
-        })
+        self.generate_planned_with_execution(req, &plan, None, None, on_progress)
     }
 
     fn descriptor(&self) -> &ModelDescriptor {
@@ -231,25 +214,6 @@ impl Generator for Sd3Generator {
             return gen_core::MemorySafetyDecision::rejected(error);
         }
         gen_core::MemorySafetyDecision::from_validation(self.memory_admission.approve(context))
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        let receipt = self.load_receipt.as_ref().ok_or_else(|| {
-            gen_core::Error::Unsupported(format!(
-                "{}: immutable load receipt is missing",
-                self.model_id()
-            ))
-        })?;
-        memory_strategy::begin_request(
-            receipt,
-            &self.memory_contract,
-            self.memory_admission.clone(),
-            self.device.clone(),
-            context,
-        )
     }
 
     fn prepare_memory_execution(
@@ -300,20 +264,6 @@ impl Generator for Sd3Generator {
     ) -> gen_core::Result<gen_core::GenerationReport> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
         self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
-    }
-
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_planned_inner(req, plan, None, observer, on_progress)
     }
 
     fn generate_planned_with_memory_execution(
@@ -602,7 +552,6 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             gen_core::RouteBindings::generator(descriptor, load)
                 .with_render_plan(|spec, req| compile_variant_plan(Variant::Large, spec, req))
                 .with_memory_registration(LARGE_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(LARGE_MEMORY_BEHAVIOR)
                 .with_memory_execution_registration(LARGE_MEMORY_EXECUTION),
         ),
         Variant::LargeTurbo => (
@@ -612,7 +561,6 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             gen_core::RouteBindings::generator(descriptor_turbo, load_turbo)
                 .with_render_plan(|spec, req| compile_variant_plan(Variant::LargeTurbo, spec, req))
                 .with_memory_registration(TURBO_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR)
                 .with_memory_execution_registration(TURBO_MEMORY_EXECUTION),
         ),
         Variant::Medium => (
@@ -622,7 +570,6 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             gen_core::RouteBindings::generator(descriptor_medium, load_medium)
                 .with_render_plan(|spec, req| compile_variant_plan(Variant::Medium, spec, req))
                 .with_memory_registration(MEDIUM_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(MEDIUM_MEMORY_BEHAVIOR)
                 .with_memory_execution_registration(MEDIUM_MEMORY_EXECUTION),
         ),
     };
@@ -876,22 +823,6 @@ memory_surface!(
     MODEL_ID_MEDIUM
 );
 
-macro_rules! memory_behavior {
-    ($name:ident, $id:expr) => {
-        const $name: gen_core::MemoryBehaviorRegistration = gen_core::MemoryBehaviorRegistration {
-            provider_id: $id,
-            valid_fixtures: memory_strategy::registered_valid_fixture,
-            begin_request: |spec, contract, context| {
-                memory_strategy::registered_begin_request($id, spec, contract, context)
-            },
-        };
-    };
-}
-
-memory_behavior!(LARGE_MEMORY_BEHAVIOR, MODEL_ID);
-memory_behavior!(TURBO_MEMORY_BEHAVIOR, MODEL_ID_TURBO);
-memory_behavior!(MEDIUM_MEMORY_BEHAVIOR, MODEL_ID_MEDIUM);
-
 macro_rules! memory_execution {
     ($name:ident, $id:expr) => {
         const $name: gen_core::MemoryExecutionRegistration =
@@ -915,13 +846,10 @@ pub fn register_memory_contract_surfaces(
 ) -> gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(LARGE_MEMORY_REGISTRATION)
-        .register_memory_behavior(LARGE_MEMORY_BEHAVIOR)
         .register_memory_execution(LARGE_MEMORY_EXECUTION)
         .register_memory_strategy(TURBO_MEMORY_REGISTRATION)
-        .register_memory_behavior(TURBO_MEMORY_BEHAVIOR)
         .register_memory_execution(TURBO_MEMORY_EXECUTION)
         .register_memory_strategy(MEDIUM_MEMORY_REGISTRATION)
-        .register_memory_behavior(MEDIUM_MEMORY_BEHAVIOR)
         .register_memory_execution(MEDIUM_MEMORY_EXECUTION)
 }
 
@@ -959,8 +887,8 @@ mod explicit_registry_tests {
             .memory_strategy_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        let behaviors: Vec<&str> = registry
-            .memory_behavior_registrations()
+        let executions: Vec<&str> = registry
+            .memory_execution_registrations()
             .map(|registration| registration.provider_id)
             .collect();
 
@@ -977,7 +905,7 @@ mod explicit_registry_tests {
             );
         }
         assert_eq!(
-            behaviors,
+            executions,
             ["sd3_5_large", "sd3_5_large_turbo", "sd3_5_medium"]
         );
     }

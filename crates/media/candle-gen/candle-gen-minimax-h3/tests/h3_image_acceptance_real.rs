@@ -241,12 +241,12 @@ fn render_admitted(label: &str, spec: &LoadSpec, req: GenerationRequest, budget:
         MemorySafetyDecision::Accept,
         "{label}: the loaded generator must accept the admitted selection"
     );
-    let mut scope = generator
-        .begin_memory_strategy_request(&context)
-        .expect("open the admitted request scope")
-        .expect("a request scope");
+    let mut handle = generator
+        .prepare_memory_execution(&req, &context, None)
+        .expect("prepare the admitted execution")
+        .expect("a memory execution handle");
     let mut request = req.clone();
-    scope.configure_request(&mut request).expect("configure");
+    handle.apply_to_request(&mut request).expect("apply");
     let started = std::time::Instant::now();
     let mut steps = Vec::new();
     let output = generator
@@ -256,9 +256,9 @@ fn render_admitted(label: &str, spec: &LoadSpec, req: GenerationRequest, budget:
             }
         })
         .unwrap_or_else(|e| panic!("{label}: the render failed: {e}"));
-    scope
+    handle
         .finish(MemoryRunOutcome::Complete)
-        .expect("finish the request scope");
+        .expect("finish the execution handle");
     let seconds = started.elapsed().as_secs_f64();
     assert_eq!(steps, vec![1, 2, 3, 4, 5, 6], "one forward per fixed step");
     let GenerationOutput::Images(mut images) = output else {

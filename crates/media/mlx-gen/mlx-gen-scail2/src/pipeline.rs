@@ -410,19 +410,6 @@ impl Generator for Scail2 {
         self.generate_with_memory_execution(req, None, None, on_progress)
     }
 
-    fn generate_with_scoped_execution_report(
-        &self,
-        req: &GenerationRequest,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
-        self.generate_with_memory_execution(req, None, observer, on_progress)
-    }
-
     fn generate_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -548,17 +535,6 @@ impl Generator for Scail2 {
             return Ok(None);
         };
         crate::memory_strategy::prepare_execution(memory, context)
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        let Some(memory) = &self.memory_strategy else {
-            return Ok(None);
-        };
-        crate::memory_strategy::begin_request(memory, context)
     }
 }
 

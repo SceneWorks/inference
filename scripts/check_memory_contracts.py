@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
-"""SW-7013 / ENG-13 / E1 / MEM-1 / MEM-2 / DEC-6 structural guard for route-derived
-memory contracts.
+"""SW-7013 / SW-7014 / ENG-13 / E1 / MEM-1 / MEM-2 / MEM-5 / DEC-6 structural guard for
+route-derived memory contracts and retired `MemoryRequestScope` / legacy scope-behavior APIs.
 
 Enforces single-owner route-derived memory contract construction
 (`crates/contracts/gen-core/src/route/memory_derive.rs`), complete removal of legacy fixture /
-surface-resolver / resident-only registration APIs, zero hand-authored `MemoryProviderContract` /
-`MemoryStrategyCapability` / `MemoryStrategySupport` construction inside `crates/media/**`
-production code, and `RouteStructure::memory_contract` coverage on every memory-bound route —
-using pure static source inspection with zero Cargo builds or model execution.
+surface-resolver / resident-only registration APIs, complete retirement of `MemoryRequestScope`,
+`MemoryBehaviorRegistration`, and legacy scope/behavior shims, zero hand-authored
+`MemoryProviderContract` / `MemoryStrategyCapability` / `MemoryStrategySupport` construction inside
+`crates/media/**` production code, and `RouteStructure::memory_contract` coverage on every
+memory-bound route — using pure static source inspection with zero Cargo builds or model execution.
 
-Three classes of regressions are rejected:
+Four classes of regressions are rejected:
 1. `legacy-memory-fixture-api`: reintroducing any removed `MemoryContractFixtureRegistration`,
    `MemoryContractSurfaceResolverRegistration`, `ResidentOnlyMemoryContractRegistration`,
    `register_*fixture*`, `register_resident_only_memory_contract`, `with_memory_fixture*`,
    `with_memory_surface_resolver*`, `with_resident_only_memory*`, or
    `*_registrations()` API symbol in production Rust code under `crates/`.
-2. `hand-authored-provider-contract`: constructing `MemoryProviderContract { ... }`,
+2. `legacy-memory-scope-api`: reintroducing `MemoryRequestScope`, `delegate_memory_request_scope`,
+   `MemoryBehaviorRegistration`, `with_memory_behavior*`, `register_memory_behavior`,
+   `begin_memory_strategy_request`, `begin_planned_memory_strategy_request`, or retired request
+   scope / behavior shims in production Rust code under `crates/` (`SW-7014` / `MEM-1` / `MEM-5`).
+3. `hand-authored-provider-contract`: constructing `MemoryProviderContract { ... }`,
    `MemoryStrategyCapability { ... }`, `.support = ...`, `support: MemoryStrategySupport::...`,
    non-comparison/non-pattern `MemoryStrategySupport::{Implemented,Missing,StructurallyNotApplicable}`
    expressions, or unallowlisted `MemoryProviderContract::compatibility_default(...)` calls inside
    `crates/media/**` production code (`MEM-2`).
-3. `single-owner-memory-derivation` / `route-memory-contract-derivation`: defining
+4. `single-owner-memory-derivation` / `route-memory-contract-derivation`: defining
    `derive_memory_contract*` outside `crates/contracts/gen-core/src/route/memory_derive.rs`,
    weakening `ProviderRegistry::memory_contract_surfaces()` away from `route_record` +
    `derive_memory_contract`, or attaching `.with_*memory*` bindings in a `crates/media/**` crate
@@ -69,6 +74,40 @@ FORBIDDEN_LEGACY_FIXTURE_SYMBOLS: tuple[tuple[str, re.Pattern[str]], ...] = tupl
     )
 )
 
+FORBIDDEN_LEGACY_SCOPE_SYMBOLS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (sym, re.compile(rf"\b{re.escape(sym)}\b"))
+    for sym in (
+        "MemoryRequestScope",
+        "delegate_memory_request_scope",
+        "MemoryBehaviorRegistration",
+        "MemoryBehaviorBeginRequest",
+        "with_memory_behavior",
+        "with_memory_behavior_registration",
+        "register_memory_behavior",
+        "memory_behavior_registrations",
+        "begin_memory_strategy_request",
+        "begin_planned_memory_strategy_request",
+        "generate_planned_with_execution_report",
+        "generate_with_scoped_execution_report",
+        "generate_video_planned_with_execution_report",
+        "LegacyScopePhaseObserver",
+        "ReferenceScope",
+        "ScopeLifecycleRecorder",
+        "VideoScope",
+        "CandleRequestScopeCore",
+        "CandleRequestScopeConfig",
+        "MlxRequestScopeCore",
+        "MlxRequestScopeConfig",
+        "profile_memory_behavior_registration",
+        "standard_begin_request",
+        "registered_begin_request",
+        "run_request_scoped",
+    )
+) + (
+    ("RenderRun::new", re.compile(r"\bRenderRun::new\b")),
+    ("fn configure_decode", re.compile(r"\bfn\s+configure_decode\b")),
+)
+
 STRUCT_LITERAL_START = re.compile(r"\b(MemoryStrategyCapability|MemoryProviderContract)\s*\{")
 DOT_SUPPORT_ASSIGN = re.compile(r"\.\s*support\s*=(?!=)")
 FIELD_SUPPORT_INIT = re.compile(
@@ -96,7 +135,7 @@ DERIVE_FN_DEF = re.compile(
     r"\bfn\s+(derive_memory_contract(?:_with_overrides|_surfaces)?)\b"
 )
 WITH_MEMORY_BINDING = re.compile(
-    r"\.\s*with_(?:composed_)?memory(?:_registration|_behavior|_behavior_registration)?\s*\("
+    r"\.\s*with_(?:composed_)?memory(?:_registration|_execution|_execution_registration)?\s*\("
 )
 ROUTE_RECORD_LITERAL = re.compile(r"\b(?:[A-Za-z_][A-Za-z0-9_]*::)*RouteRecord\s*\{")
 MEMORY_CONTRACT_SOME = re.compile(r"\bmemory_contract\s*:\s*Some\s*\(")
@@ -305,6 +344,16 @@ def check(root: Path = ROOT) -> list[str]:
                     f"removed legacy fixture/resolver/resident-only API `{sym}` must stay deleted (`MEM-2`)"
                 )
 
+        # 1b. `legacy-memory-scope-api`: zero occurrences of retired MemoryRequestScope /
+        # MemoryBehaviorRegistration / scope-shim APIs in any production file under `crates/`.
+        for sym, pat in FORBIDDEN_LEGACY_SCOPE_SYMBOLS:
+            m = pat.search(mask)
+            if m is not None:
+                violations.append(
+                    f"{rel}:{_line_no(mask, m.start())}: [legacy-memory-scope-api] "
+                    f"retired request-scope/behavior API `{sym}` must stay deleted (`SW-7014` / `ENG-13`)"
+                )
+
         # 3a. Single-owner `derive_memory_contract*` definitions.
         for m_fn in DERIVE_FN_DEF.finditer(mask):
             if rel != CANONICAL_MEMORY_DERIVE:
@@ -418,7 +467,8 @@ def main() -> int:
     if not violations:
         print(
             "Memory contracts guard OK "
-            "(no legacy fixtures, no hand-authored provider contracts, single-owner RouteRecord derivation)"
+            "(no legacy fixtures, no retired request-scope/behavior APIs, "
+            "no hand-authored provider contracts, single-owner RouteRecord derivation)"
         )
     return 1 if violations else 0
 

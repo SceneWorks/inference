@@ -190,7 +190,6 @@ pub(crate) fn route_qwen_image() -> gen_core::RouteRecord {
         .with_activation_memory(crate::ACTIVATION_MEMORY_REGISTRATION.anchor)
         .with_memory_registration(MEMORY_REGISTRATION)
         .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-        .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION)
         .with_memory_execution_registration(MEMORY_EXECUTION_REGISTRATION),
     }
 }
@@ -452,19 +451,6 @@ impl Generator for QwenImage {
         )
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::begin_request(
-            MODEL_ID,
-            &self.memory_strategy,
-            self.precision,
-            self.quant,
-            context,
-        )
-    }
-
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -486,7 +472,9 @@ impl Generator for QwenImage {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         let plan = compile_trajectory_for(req)?;
-        self.generate_planned(req, &plan, None, on_progress)
+        mlx_gen::image_execution::without_capture(|| {
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
+        })
     }
 
     fn generate_with_execution_report(
@@ -509,22 +497,6 @@ impl Generator for QwenImage {
         }
         let plan = compile_trajectory_for(req)?;
         self.generate_planned_with_execution(req, &plan, execution, observer, on_progress)
-    }
-
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        mlx_gen::image_execution::without_capture(|| {
-            self.generate_planned_with_memory_execution(req, plan, None, observer, on_progress)
-        })
     }
 
     fn generate_planned_with_memory_execution(
@@ -557,20 +529,6 @@ impl Generator for QwenImage {
             self.generate_with_report_observed_with_run(req, execution, Some(&run), on_progress)?;
         report.low_res_start = low_res_start_report(plan)?;
         Ok(report)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_planned_with_execution(req, plan, None, observer, on_progress)
     }
 
     fn generate_planned_with_execution(
@@ -618,11 +576,11 @@ impl QwenImage {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         let plan = compile_trajectory_for(req)?;
-        self.generate_planned(req, &plan, None, on_progress)?
-            .output
-            .ok_or_else(|| {
-                gen_core::Error::Msg(format!("{MODEL_ID}: the render produced no output"))
-            })
+        mlx_gen::image_execution::without_capture(|| {
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
+        })?
+        .output
+        .ok_or_else(|| gen_core::Error::Msg(format!("{MODEL_ID}: the render produced no output")))
     }
 
     fn generate_with_report_observed_with_run(
@@ -1087,14 +1045,6 @@ pub const MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
         provider_id: MODEL_ID,
         contract: |spec| crate::memory_strategy::memory_strategy_contract(MODEL_ID, spec),
         safety_check: crate::memory_strategy::registered_safety_check,
-    };
-pub const MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(MODEL_ID, spec, contract, context)
-        },
     };
 pub const MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration =
     mlx_gen::gen_core::MemoryExecutionRegistration {

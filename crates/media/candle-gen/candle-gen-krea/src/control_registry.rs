@@ -30,7 +30,6 @@ pub(crate) fn route_control() -> gen_core::RouteRecord {
     {
         bindings = bindings
             .with_memory_registration(crate::CONTROL_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(crate::CONTROL_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(crate::CONTROL_MEMORY_EXECUTION);
     }
     route.bindings = bindings;
@@ -113,28 +112,6 @@ impl Generator for ControlGenerator {
         }
         #[cfg(feature = "cuda")]
         return crate::prepare_krea_execution(
-            self.descriptor.id,
-            self.device.clone(),
-            &self.memory_contract,
-            context,
-            None,
-        )
-        .map(Some);
-        #[cfg(not(feature = "cuda"))]
-        Ok(None)
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        if let gen_core::MemorySafetyDecision::Reject { reason } =
-            self.memory_strategy_safety_check(context)
-        {
-            return Err(gen_core::Error::Unsupported(reason));
-        }
-        #[cfg(feature = "cuda")]
-        return crate::begin_krea_legacy_scope(
             self.descriptor.id,
             self.device.clone(),
             &self.memory_contract,

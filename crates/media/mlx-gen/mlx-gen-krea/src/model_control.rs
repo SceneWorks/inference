@@ -59,7 +59,6 @@ pub fn route_control() -> gen_core::RouteRecord {
             .with_memory_registration(MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_load_validation(crate::memory_strategy::validate_load)
-            .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION)
             .with_memory_execution_registration(MEMORY_EXECUTION_REGISTRATION);
     route
 }
@@ -864,19 +863,6 @@ impl Generator for KreaTurboControl {
         )
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::begin_request(
-            KREA_2_TURBO_CONTROL_ID,
-            &self.memory_strategy,
-            self.loaded_precision,
-            self.loaded_quant,
-            context,
-        )
-    }
-
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -969,19 +955,6 @@ pub const MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
             crate::memory_strategy::memory_strategy_contract(KREA_2_TURBO_CONTROL_ID, spec)
         },
         safety_check: crate::memory_strategy::registered_safety_check,
-    };
-pub const MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
-        provider_id: KREA_2_TURBO_CONTROL_ID,
-        valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(
-                KREA_2_TURBO_CONTROL_ID,
-                spec,
-                contract,
-                context,
-            )
-        },
     };
 pub const MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration =
     mlx_gen::gen_core::MemoryExecutionRegistration {

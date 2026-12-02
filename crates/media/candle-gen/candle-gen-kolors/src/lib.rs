@@ -415,7 +415,7 @@ impl Generator for KolorsGenerator {
         on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
         if let Some(plan) = compile_kolors_for_mode(&self.loaded_spec, req, false)? {
-            return self.generate_planned_with_execution_report(req, &plan, None, on_progress);
+            return self.generate_planned_with_execution(req, &plan, None, None, on_progress);
         }
         candle_gen::execution::capture_with(self, req, on_progress, || {
             candle_gen::execution::unobserved_adapters(
@@ -443,23 +443,6 @@ impl Generator for KolorsGenerator {
         Ok(gen_core::GenerationReport::from_output(output))
     }
 
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        let output = self.run_generate(req, Some(plan), None, observer, on_progress)?;
-        let mut report = gen_core::GenerationReport::from_output(output);
-        report.low_res_start = plan.low_res_start_execution_report("f32", 4, "base_unet")?;
-        Ok(report)
-    }
-
     fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -475,33 +458,6 @@ impl Generator for KolorsGenerator {
         let mut report = gen_core::GenerationReport::from_output(output);
         report.low_res_start = plan.low_res_start_execution_report("f32", 4, "base_unet")?;
         Ok(report)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        let completed = candle_gen::execution::capture_planned_with(
-            self,
-            req,
-            plan,
-            scope,
-            on_progress,
-            || {
-                candle_gen::execution::unobserved_adapters(
-                    self.adapters.len(),
-                    "candle-gen-kolors/src/lib.rs",
-                );
-            },
-        )?;
-        gen_core::generator::CompletedGeneration::new(
-            completed.generation,
-            completed.execution,
-            self.descriptor(),
-        )
     }
 
     fn generate_planned_with_execution(
@@ -571,25 +527,6 @@ impl Generator for KolorsGenerator {
                 reject
             }
         }
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        let seal = self.load_seal.as_ref().ok_or_else(|| {
-            gen_core::Error::Unsupported("kolors: physical load seal is unavailable".into())
-        })?;
-        seal.ensure_unchanged()?;
-        let tier = seal.tier();
-        memory_strategy::validate_context(&self.memory_contract, context, tier)?;
-        memory_strategy::begin_bound_legacy_request(
-            self.device.clone(),
-            &self.memory_contract,
-            context,
-            self.memory_admission.clone(),
-        )
-        .map(Some)
     }
 
     fn prepare_memory_execution(
@@ -871,7 +808,6 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
             .with_render_plan(compile_kolors)
             .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
             .with_memory_registration(memory_strategy::memory_registration())
-            .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR)
             .with_memory_execution_registration(memory_strategy::memory_execution()),
     }
 }
@@ -892,7 +828,6 @@ pub(crate) fn route_ip_composed() -> gen_core::RouteRecord {
     route.bindings = gen_core::RouteBindings::default()
         .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
         .with_composed_memory_registration(memory_strategy::IP_MEMORY_REGISTRATION)
-        .with_memory_behavior_registration(memory_strategy::IP_MEMORY_BEHAVIOR)
         .with_memory_execution_registration(memory_strategy::ip_memory_execution());
     route
 }
@@ -917,7 +852,6 @@ pub(crate) fn route_control_composed() -> gen_core::RouteRecord {
     route.bindings = gen_core::RouteBindings::default()
         .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
         .with_composed_memory_registration(memory_strategy::CONTROL_MEMORY_REGISTRATION)
-        .with_memory_behavior_registration(memory_strategy::CONTROL_MEMORY_BEHAVIOR)
         .with_memory_execution_registration(memory_strategy::control_memory_execution());
     route
 }
@@ -954,13 +888,10 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::memory_registration())
-        .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR)
         .register_memory_execution(memory_strategy::memory_execution())
         .register_composed_memory_strategy(memory_strategy::IP_MEMORY_REGISTRATION)
-        .register_memory_behavior(memory_strategy::IP_MEMORY_BEHAVIOR)
         .register_memory_execution(memory_strategy::ip_memory_execution())
         .register_composed_memory_strategy(memory_strategy::CONTROL_MEMORY_REGISTRATION)
-        .register_memory_behavior(memory_strategy::CONTROL_MEMORY_BEHAVIOR)
         .register_memory_execution(memory_strategy::control_memory_execution())
 }
 
@@ -1050,14 +981,14 @@ mod explicit_registry_tests {
         );
         assert_eq!(
             registry
-                .memory_behavior_registrations()
+                .memory_execution_registrations()
                 .map(|registration| registration.provider_id)
                 .collect::<BTreeSet<_>>(),
             expected
         );
 
         gen_core_testkit::memory_contract_surface_registry_conformance(&registry);
-        gen_core_testkit::memory_strategy_registry_conformance(
+        gen_core_testkit::memory_execution_registry_conformance(
             &registry,
             &LoadSpec::new(WeightsSource::Dir("/__weights_free__".into())),
         );

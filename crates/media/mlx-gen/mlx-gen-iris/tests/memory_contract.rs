@@ -74,7 +74,7 @@ fn render(generator: &dyn mlx_gen::Generator, req: &GenerationRequest) -> (Vec<S
 /// components inside the request, text encoder first and the backbone after the encode.
 ///
 /// *Mutation that reds this:* `Iris3b::generate_impl` calling `Residency::run` (the load policy's
-/// default) instead of `run_request_scoped(stage_residency_for(..))` — the staged request then
+/// default) instead of `stage_driver(..., stage_residency_for(..), ...)` — the staged request then
 /// loads nothing and reports encoding followed by its steps.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]

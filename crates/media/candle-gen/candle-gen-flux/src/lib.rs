@@ -297,19 +297,6 @@ impl Generator for FluxGenerator {
         candle_gen::execution::capture_with(self, req, on_progress, || self.observe_loaded())
     }
 
-    /// The admitted runner's entry: the same planned body, captured as one attempt.
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            self.observe_loaded()
-        })
-    }
-
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
     }
@@ -326,23 +313,6 @@ impl Generator for FluxGenerator {
             return gen_core::MemorySafetyDecision::Accept;
         };
         memory_strategy::admission_safety_check(contract, context, self.loaded_quant)
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        let Some(contract) = self.memory_strategy.as_ref() else {
-            return Ok(None);
-        };
-        memory_strategy::validate_context(contract, context, self.loaded_quant)?;
-        memory_strategy::begin_legacy_request(
-            self.variant.model_id(),
-            self.pipe.device().clone(),
-            contract,
-            context,
-        )
-        .map(Some)
     }
 
     fn prepare_memory_execution(
@@ -383,21 +353,7 @@ impl Generator for FluxGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationReport> {
         let plan = compile_base_plan(self.variant, req)?;
-        self.generate_planned(req, &plan, None, on_progress)
-    }
-
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<GenerationReport> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_planned_inner(req, plan, None, observer, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 
     fn generate_planned_with_memory_execution(
@@ -722,11 +678,9 @@ pub(crate) fn route_base(variant: Variant) -> gen_core::RouteRecord {
         bindings = match variant {
             Variant::Schnell => bindings
                 .with_memory_registration(SCHNELL_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(SCHNELL_MEMORY_BEHAVIOR)
                 .with_memory_execution_registration(SCHNELL_MEMORY_EXECUTION),
             Variant::Dev => bindings
                 .with_memory_registration(DEV_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(DEV_MEMORY_BEHAVIOR)
                 .with_memory_execution_registration(DEV_MEMORY_EXECUTION),
         };
     }
@@ -1041,10 +995,8 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(SCHNELL_MEMORY_REGISTRATION)
-        .register_memory_behavior(SCHNELL_MEMORY_BEHAVIOR)
         .register_memory_execution(SCHNELL_MEMORY_EXECUTION)
         .register_memory_strategy(DEV_MEMORY_REGISTRATION)
-        .register_memory_behavior(DEV_MEMORY_BEHAVIOR)
         .register_memory_execution(DEV_MEMORY_EXECUTION)
 }
 
@@ -1071,24 +1023,6 @@ const DEV_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
     contract: registered_dev_memory_contract,
     safety_check: memory_strategy::registered_safety_check,
 };
-
-const SCHNELL_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: FLUX1_SCHNELL_ID,
-        valid_fixtures: memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            memory_strategy::registered_begin_request(FLUX1_SCHNELL_ID, spec, contract, context)
-        },
-    };
-
-const DEV_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: FLUX1_DEV_ID,
-        valid_fixtures: memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            memory_strategy::registered_begin_request(FLUX1_DEV_ID, spec, contract, context)
-        },
-    };
 
 const SCHNELL_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
     gen_core::MemoryExecutionRegistration {
@@ -2095,7 +2029,7 @@ mod execution_policy_tests {
 
         let trace_off = RefCell::new(Vec::<(usize, u32, u32, usize, u32)>::new());
         let mut progress_off = Vec::new();
-        let run_off = RenderRun::new(&plan_off, &base_req.cancel, None);
+        let run_off = RenderRun::with_phase_observer(&plan_off, &base_req.cancel, None);
         run_off.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
         let out_off = run_off
             .images_with_denoise_phases(
@@ -2127,7 +2061,7 @@ mod execution_policy_tests {
 
         let trace_ref = RefCell::new(Vec::<(usize, u32, u32, usize, u32)>::new());
         let mut progress_ref = Vec::new();
-        let run_ref = RenderRun::new(&plan_off, &base_req.cancel, None);
+        let run_ref = RenderRun::with_phase_observer(&plan_off, &base_req.cancel, None);
         run_ref.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
         let out_ref = run_ref
             .images_with_denoise_phases(
@@ -2431,7 +2365,7 @@ mod execution_policy_tests {
             let run_policy = |req: &GenerationRequest, plan: &gen_core::RenderPlan| {
                 let trace = RefCell::new(Vec::<(usize, u32, u32, usize, u32)>::new());
                 let mut progress = Vec::new();
-                let run = RenderRun::new(plan, &req.cancel, None);
+                let run = RenderRun::with_phase_observer(plan, &req.cancel, None);
                 run.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
                 let out = run
                     .images_with_denoise_phases(

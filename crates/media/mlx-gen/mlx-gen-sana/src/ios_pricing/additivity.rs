@@ -552,16 +552,15 @@ impl Request {
         )?;
         let streams = mlx_gen::ios_quantum::NativeRetirementStreams::prepare()?;
         streams.drain()?;
-        let mut scope =
-            crate::memory_strategy::begin_request(provider, &self.spec, &contract, &context)?
-                .ok_or_else(|| {
-                    Error::Unsupported("actual fixture provider has no lifecycle".into())
-                })?;
-        if let Err(primary) = scope.configure_admitted_request(actual) {
+        let mut handle = crate::memory_strategy::prepare_execution(
+            provider, &self.spec, &contract, &context,
+        )?
+        .ok_or_else(|| Error::Unsupported("actual fixture provider has no lifecycle".into()))?;
+        if let Err(primary) = handle.validate_admitted_request(actual) {
             if let Err(cleanup) = streams.drain() {
                 eprintln!("fixture configure drain failed: {cleanup}");
             }
-            if let Err(cleanup) = scope.finish(MemoryRunOutcome::Error {
+            if let Err(cleanup) = handle.finish(MemoryRunOutcome::Error {
                 message: primary.to_string(),
             }) {
                 eprintln!("fixture provider cleanup failed: {cleanup}");
@@ -597,7 +596,7 @@ impl Request {
             actual,
             body,
             |outcome| {
-                let result = scope.finish(outcome);
+                let result = handle.finish(outcome);
                 registration.invalidate();
                 result.map_err(Error::from)
             },

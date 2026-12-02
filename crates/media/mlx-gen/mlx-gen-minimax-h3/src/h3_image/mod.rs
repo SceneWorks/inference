@@ -77,7 +77,6 @@ mod registry_tests {
         ] {
             let spec =
                 LoadSpec::new(WeightsSource::Dir("/nonexistent".into())).with_load_shape(shape);
-            gen_core_testkit::memory_strategy_registry_conformance(&registry, &spec);
             gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
         }
         gen_core_testkit::memory_contract_surface_registry_conformance(&registry);

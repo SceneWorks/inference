@@ -1,5 +1,5 @@
 //! Plan-based multi-phase / multi-stream live-set memory pricing (`MEM-3`, `§3.9`),
-//! equivalent-only admission (`MEM-4`), scope identity lifecycle verification (`MEM-5`),
+//! equivalent-only admission (`MEM-4`), phase identity lifecycle verification (`MEM-5`),
 //! and the `B4` six-buffer `low_res_start` transition workspace / real-evidence posture (`§6.12`, `E4`, `SW-6941`).
 //!
 //! Nothing here executes tensor operations or invents a model-ID capability table:
@@ -13,9 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     Error, EstimateSource, FeatureClass, MemoryBudget, MemoryDecodePolicyQuery, MemoryGeometry,
-    MemoryPhase, MemoryProviderContract, MemoryRequestScope, MemoryRunOutcome, MemoryStrategy,
-    MemoryStrategyCapability, MemoryStrategyParameters, MemoryStrategySupport, PhaseObserver,
-    RenderPlan, RenderRun, ResolvedLowResStartPlan, Result,
+    MemoryPhase, MemoryProviderContract, MemoryStrategy, MemoryStrategyCapability,
+    MemoryStrategyParameters, MemoryStrategySupport, PhaseObserver, RenderPlan, RenderRun,
+    ResolvedLowResStartPlan, Result,
 };
 
 // -------------------------------------------------------------------------------------------------
@@ -2359,128 +2359,8 @@ pub fn qualify_flux1_low_res_transition_bound(
 }
 
 // -------------------------------------------------------------------------------------------------
-// MEM-5: Scope Identity Lifecycle Trace and Multi-Phase Rung Persistence
+// MEM-5: Phase Identity Lifecycle Trace and Multi-Phase Rung Persistence
 // -------------------------------------------------------------------------------------------------
-
-/// One recorded lifecycle event on a [`MemoryRequestScope`] during a planned render (`MEM-5`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RecordedScopeLifecycleEvent {
-    EnterRenderPhase {
-        phase: MemoryPhase,
-        pass_index: usize,
-        phase_index: usize,
-        geometry: MemoryGeometry,
-    },
-    LeavePhase {
-        phase: MemoryPhase,
-    },
-    ConfigureAttention {
-        chunk_size: u32,
-        active_phase: Option<(MemoryPhase, usize, MemoryGeometry)>,
-    },
-    MaterializeTransformerWindow {
-        first_block: u32,
-        block_count: u32,
-        active_phase: Option<(MemoryPhase, usize, MemoryGeometry)>,
-    },
-    ConfigureDecode {
-        tile_edge: u32,
-        overlap: u32,
-        geometry: MemoryGeometry,
-    },
-    Finish {
-        outcome: MemoryRunOutcome,
-    },
-}
-
-/// Recording wrapper around any [`MemoryRequestScope`] that captures the exact sequence of phase
-/// transitions, phase identities, and rung hook invocations (`MEM-5`, `E4`).
-pub struct ScopeLifecycleRecorder<'a> {
-    inner: &'a mut dyn MemoryRequestScope,
-    events: Vec<RecordedScopeLifecycleEvent>,
-    active_phase: Option<(MemoryPhase, usize, MemoryGeometry)>,
-}
-
-impl<'a> ScopeLifecycleRecorder<'a> {
-    pub fn new(inner: &'a mut dyn MemoryRequestScope) -> Self {
-        Self {
-            inner,
-            events: Vec::new(),
-            active_phase: None,
-        }
-    }
-
-    pub fn events(&self) -> &[RecordedScopeLifecycleEvent] {
-        &self.events
-    }
-
-    pub fn into_events(self) -> Vec<RecordedScopeLifecycleEvent> {
-        self.events
-    }
-
-    /// Verify the `MEM-5` two-phase `low_res_start` lifecycle invariants for a single-pass render:
-    /// 1. `Conditioning` enters and leaves at target geometry `(full_w, full_h)`.
-    /// 2. `Denoise` phase `0` enters at `(low_w, low_h)` with `(pass: 0, phase: 0)` — never reusing
-    ///    the final-phase `(full_w, full_h)` or `phase: 1` identity — and leaves cleanly before phase 1.
-    /// 3. `Denoise` phase `1` enters at `(full_w, full_h)` with `(pass: 0, phase: 1)` and leaves cleanly.
-    /// 4. `Decode` enters and leaves at `(full_w, full_h)` with `(pass: 0, phase: 0)`.
-    /// 5. If bounded attention, transformer windowing, or tiled decode were exercised, verify they
-    ///    remained active and accepted across both denoise phases and decode.
-    pub fn verify_low_res_start_lifecycle(
-        &self,
-        low_res_plan: &ResolvedLowResStartPlan,
-        expect_attention_chunk: Option<u32>,
-        expect_transformer_window: Option<(u32, u32)>,
-        expect_decode_tile: Option<(u32, u32)>,
-    ) -> Result<()> {
-        let mut phase_entries = Vec::new();
-        let mut attention_configs = Vec::new();
-        let mut window_configs = Vec::new();
-        let mut decode_configs = Vec::new();
-        for event in &self.events {
-            match event {
-                RecordedScopeLifecycleEvent::EnterRenderPhase {
-                    phase,
-                    pass_index,
-                    phase_index,
-                    geometry,
-                } => phase_entries.push((
-                    *phase,
-                    *pass_index,
-                    *phase_index,
-                    geometry.width,
-                    geometry.height,
-                )),
-                RecordedScopeLifecycleEvent::ConfigureAttention {
-                    chunk_size,
-                    active_phase,
-                } => attention_configs.push((*chunk_size, *active_phase)),
-                RecordedScopeLifecycleEvent::MaterializeTransformerWindow {
-                    first_block,
-                    block_count,
-                    active_phase,
-                } => window_configs.push((*first_block, *block_count, *active_phase)),
-                RecordedScopeLifecycleEvent::ConfigureDecode {
-                    tile_edge,
-                    overlap,
-                    geometry,
-                } => decode_configs.push((*tile_edge, *overlap, *geometry)),
-                RecordedScopeLifecycleEvent::LeavePhase { .. }
-                | RecordedScopeLifecycleEvent::Finish { .. } => {}
-            }
-        }
-        verify_low_res_lifecycle_entries(
-            &phase_entries,
-            &attention_configs,
-            &window_configs,
-            &decode_configs,
-            low_res_plan,
-            expect_attention_chunk,
-            expect_transformer_window,
-            expect_decode_tile,
-        )
-    }
-}
 
 fn verify_low_res_lifecycle_entries(
     phase_entries: &[(MemoryPhase, usize, usize, u32, u32)],
@@ -2589,128 +2469,6 @@ fn verify_low_res_lifecycle_entries(
     }
 
     Ok(())
-}
-
-impl MemoryRequestScope for ScopeLifecycleRecorder<'_> {
-    fn configure_request(&mut self, request: &mut crate::GenerationRequest) -> Result<()> {
-        self.inner.configure_request(request)
-    }
-
-    fn configure_admitted_request(&mut self, request: &crate::GenerationRequest) -> Result<()> {
-        self.inner.configure_admitted_request(request)
-    }
-
-    fn enter_phase(&mut self, phase: MemoryPhase) -> Result<()> {
-        self.inner.enter_phase(phase)
-    }
-
-    fn enter_render_phase(
-        &mut self,
-        phase: MemoryPhase,
-        identity: &crate::render::RenderPhaseIdentity,
-    ) -> Result<()> {
-        self.inner.enter_render_phase(phase, identity)?;
-        self.active_phase = Some((phase, identity.phase, identity.geometry));
-        self.events
-            .push(RecordedScopeLifecycleEvent::EnterRenderPhase {
-                phase,
-                pass_index: identity.pass,
-                phase_index: identity.phase,
-                geometry: identity.geometry,
-            });
-        Ok(())
-    }
-
-    fn leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
-        self.inner.leave_phase(phase)?;
-        self.active_phase = None;
-        self.events
-            .push(RecordedScopeLifecycleEvent::LeavePhase { phase });
-        Ok(())
-    }
-
-    fn configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        mut geometry: MemoryGeometry,
-    ) -> Result<()> {
-        if geometry.reference_count == 0 {
-            if let Some((_, _, active_geom)) = self.active_phase {
-                geometry.reference_count = active_geom.reference_count;
-            }
-        }
-        self.inner.configure_decode(tile_edge, overlap, geometry)?;
-        self.events
-            .push(RecordedScopeLifecycleEvent::ConfigureDecode {
-                tile_edge,
-                overlap,
-                geometry,
-            });
-        Ok(())
-    }
-
-    fn configure_attention(&mut self, chunk_size: u32) -> Result<()> {
-        self.inner.configure_attention(chunk_size)?;
-        self.events
-            .push(RecordedScopeLifecycleEvent::ConfigureAttention {
-                chunk_size,
-                active_phase: self.active_phase,
-            });
-        Ok(())
-    }
-
-    fn materialize_transformer_window(&mut self, first_block: u32, block_count: u32) -> Result<()> {
-        self.inner
-            .materialize_transformer_window(first_block, block_count)?;
-        self.events
-            .push(RecordedScopeLifecycleEvent::MaterializeTransformerWindow {
-                first_block,
-                block_count,
-                active_phase: self.active_phase,
-            });
-        Ok(())
-    }
-
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> Result<()> {
-        self.inner.finish(outcome.clone())?;
-        self.active_phase = None;
-        self.events
-            .push(RecordedScopeLifecycleEvent::Finish { outcome });
-        Ok(())
-    }
-}
-
-/// Drive a two-phase `RenderPlan` through a [`MemoryRequestScope`] and return the recorded
-/// [`RecordedScopeLifecycleEvent`] trace (`MEM-5`, `E4`).
-pub fn trace_planned_low_res_scope_lifecycle(
-    plan: &RenderPlan,
-    cancel: &crate::CancelFlag,
-    scope: &mut dyn MemoryRequestScope,
-    attention_chunk_size: Option<u32>,
-    transformer_window: Option<(u32, u32)>,
-    decode_tile: Option<(u32, u32)>,
-) -> Result<Vec<RecordedScopeLifecycleEvent>> {
-    let low_res = require_low_res_plan(plan)?;
-    let mut recorder = ScopeLifecycleRecorder::new(scope);
-    {
-        let run = RenderRun::new(plan, cancel, Some(&mut recorder));
-        drive_planned_low_res_run(
-            plan,
-            &run,
-            attention_chunk_size,
-            transformer_window,
-            decode_tile,
-        )?;
-    }
-    recorder.verify_low_res_start_lifecycle(
-        &low_res,
-        attention_chunk_size,
-        transformer_window,
-        decode_tile,
-    )?;
-    recorder.finish(MemoryRunOutcome::Complete)?;
-    Ok(recorder.into_events())
 }
 
 /// One recorded lifecycle event on a [`PhaseObserver`] during a planned render (`SW-7014` / `MEM-5`).

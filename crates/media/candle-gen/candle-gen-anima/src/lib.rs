@@ -96,7 +96,6 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
                 .with_memory_runtime_facts(memory_strategy::runtime_facts)
                 .with_memory_registration(memory_strategy::BASE_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR)
                 .with_memory_execution_registration(BASE_MEMORY_EXECUTION),
         ),
         Variant::Aesthetic => (
@@ -106,7 +105,6 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
                 .with_memory_runtime_facts(memory_strategy::runtime_facts)
                 .with_memory_registration(memory_strategy::AESTHETIC_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(AESTHETIC_MEMORY_BEHAVIOR)
                 .with_memory_execution_registration(AESTHETIC_MEMORY_EXECUTION),
         ),
         Variant::Turbo => (
@@ -116,7 +114,6 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
                 .with_memory_runtime_facts(memory_strategy::runtime_facts)
                 .with_memory_registration(memory_strategy::TURBO_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR)
                 .with_memory_execution_registration(TURBO_MEMORY_EXECUTION),
         ),
     };
@@ -418,22 +415,7 @@ impl Generator for Anima {
         on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-        self.generate_planned_with_execution_report(req, &plan, None, on_progress)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &candle_gen::gen_core::GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
-    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            candle_gen::execution::unobserved_adapters(
-                self.adapters.len(),
-                "candle-gen-anima/src/lib.rs",
-            );
-        })
+        self.generate_planned_with_execution(req, &plan, None, None, on_progress)
     }
 
     fn descriptor(&self) -> &ModelDescriptor {
@@ -458,27 +440,6 @@ impl Generator for Anima {
                     context,
                 )
             })
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        let Some(contract) = self.memory_contract.as_ref() else {
-            return Ok(None);
-        };
-        if let gen_core::MemorySafetyDecision::Reject { reason } =
-            self.memory_strategy_safety_check(context)
-        {
-            return Err(gen_core::Error::Unsupported(reason));
-        }
-        memory_strategy::begin_legacy_request(
-            self.descriptor.id,
-            self.device.clone(),
-            contract,
-            context,
-        )
-        .map(Some)
     }
 
     fn prepare_memory_execution(
@@ -526,20 +487,6 @@ impl Generator for Anima {
     ) -> gen_core::Result<gen_core::GenerationReport> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
         self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
-    }
-
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_planned_inner(req, plan, None, observer, on_progress)
     }
 
     fn generate_planned_with_memory_execution(
@@ -823,34 +770,10 @@ pub fn register_memory_contract_surfaces(
         .register_memory_strategy(memory_strategy::BASE_MEMORY_REGISTRATION)
         .register_memory_strategy(memory_strategy::AESTHETIC_MEMORY_REGISTRATION)
         .register_memory_strategy(memory_strategy::TURBO_MEMORY_REGISTRATION)
-        .register_memory_behavior(BASE_MEMORY_BEHAVIOR)
-        .register_memory_behavior(AESTHETIC_MEMORY_BEHAVIOR)
-        .register_memory_behavior(TURBO_MEMORY_BEHAVIOR)
         .register_memory_execution(BASE_MEMORY_EXECUTION)
         .register_memory_execution(AESTHETIC_MEMORY_EXECUTION)
         .register_memory_execution(TURBO_MEMORY_EXECUTION)
 }
-
-const BASE_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: "anima_base",
-        valid_fixtures: memory_strategy::registered_valid_fixture,
-        begin_request: memory_strategy::registered_begin_request,
-    };
-
-const AESTHETIC_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: "anima_aesthetic",
-        valid_fixtures: memory_strategy::registered_valid_fixture,
-        begin_request: memory_strategy::registered_begin_request,
-    };
-
-const TURBO_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: "anima_turbo",
-        valid_fixtures: memory_strategy::registered_valid_fixture,
-        begin_request: memory_strategy::registered_begin_request,
-    };
 
 const BASE_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
     gen_core::MemoryExecutionRegistration {
@@ -925,10 +848,10 @@ mod explicit_registry_tests {
     /// lifecycle conformance never saw it on any CPU config. Nothing here needs a CUDA device to
     /// construct, so every build must register all three.
     #[test]
-    fn every_route_registers_its_memory_behavior_on_a_non_cuda_build() {
+    fn every_route_registers_its_memory_execution_on_a_non_cuda_build() {
         let registry = super::provider_registry().unwrap();
         let registered: Vec<&str> = registry
-            .memory_behavior_registrations()
+            .memory_execution_registrations()
             .map(|registration| registration.provider_id)
             .collect();
 
@@ -1264,31 +1187,36 @@ mod tests {
             },
         );
         let run = |staged: bool, fail_encode: bool, cancel: &gen_core::CancelFlag| {
-            residency.run_request_scoped(
-                staged,
-                false,
-                cancel,
-                false,
-                &mut |_| {},
-                |text| {
-                    candle_gen::lock_recover(&events).push("encode");
-                    if fail_encode {
-                        Err(candle_gen::CandleError::Msg(
-                            "synthetic encode failure".to_owned(),
-                        ))
-                    } else {
-                        Ok(*text)
-                    }
-                },
-                |_| {
-                    candle_gen::lock_recover(&events).push("synchronize");
-                    Ok(())
-                },
-                |heavy, text, _| {
-                    candle_gen::lock_recover(&events).push("render");
-                    Ok::<_, candle_gen::CandleError>(u32::from(*heavy) + u32::from(text))
-                },
-            )
+            residency
+                .stage_driver(
+                    None,
+                    memory_strategy::anima_component_lifetimes(),
+                    staged,
+                    false,
+                )?
+                .run_two_phase(
+                    cancel,
+                    false,
+                    &mut |_| {},
+                    |text| {
+                        candle_gen::lock_recover(&events).push("encode");
+                        if fail_encode {
+                            Err(candle_gen::CandleError::Msg(
+                                "synthetic encode failure".to_owned(),
+                            ))
+                        } else {
+                            Ok(*text)
+                        }
+                    },
+                    |_| {
+                        candle_gen::lock_recover(&events).push("synchronize");
+                        Ok(())
+                    },
+                    |heavy, text, _| {
+                        candle_gen::lock_recover(&events).push("render");
+                        Ok::<_, candle_gen::CandleError>(u32::from(*heavy) + u32::from(text))
+                    },
+                )
         };
 
         let live = gen_core::CancelFlag::new();

@@ -1027,20 +1027,6 @@ impl Generator for Flux2 {
         })
     }
 
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
-        self.generate_planned_with_memory_execution(req, plan, None, observer, on_progress)
-    }
-
     fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -1116,26 +1102,6 @@ impl Generator for Flux2 {
         )
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        let Some(contract) = self.memory_strategy.as_ref() else {
-            return Ok(None);
-        };
-        if matches!(self.variant, Flux2Variant::Dev | Flux2Variant::DevEdit) {
-            let expected_tier = self.memory_numeric_tier.ok_or_else(|| {
-                mlx_gen::gen_core::Error::Unsupported(format!(
-                    "{} has no loaded numeric tier for memory admission",
-                    self.descriptor.id
-                ))
-            })?;
-            return crate::memory_strategy::begin_dev_request(contract, context, expected_tier);
-        }
-        crate::memory_strategy::begin_klein_request(&self.loaded_spec, contract, context)
-    }
-
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -1164,20 +1130,6 @@ impl Generator for Flux2 {
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
         self.generate_planned_with_execution(req, &plan, None, None, on_progress)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
-        self.generate_planned_with_execution(req, plan, None, observer, on_progress)
     }
 
     fn generate_planned_with_execution(
@@ -1243,7 +1195,7 @@ impl Flux2 {
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
         self.validate(req)?;
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-        self.generate_planned(req, &plan, None, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 }
 
@@ -1319,7 +1271,7 @@ fn classify_upsample_output(
 }
 
 impl Flux2 {
-    /// The rich-`Result` body behind [`Generator::generate_planned`]. Kept on the crate's own
+    /// The rich-`Result` body behind [`Generator::generate_planned_with_memory_execution`]. Kept on the crate's own
     /// [`mlx_gen::Error`] so the `?` operator lifts both `mlx_rs` device exceptions and the family
     /// helpers transparently; the trait wrapper bridges the tail into [`gen_core::Error`] (epic 3720).
     fn generate_planned_with_observer(
@@ -2569,7 +2521,6 @@ pub fn route_klein() -> mlx_gen::gen_core::RouteRecord {
     .with_memory_registration(KLEIN_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::klein_runtime_facts)
     .with_memory_load_validation(crate::memory_strategy::validate_klein_load)
-    .with_memory_behavior_registration(KLEIN_MEMORY_BEHAVIOR)
     .with_memory_execution_registration(KLEIN_MEMORY_EXECUTION);
     route
 }
@@ -2585,7 +2536,6 @@ pub fn route_klein_edit() -> mlx_gen::gen_core::RouteRecord {
         .with_memory_registration(KLEIN_EDIT_MEMORY_REGISTRATION)
         .with_memory_runtime_facts(crate::memory_strategy::klein_runtime_facts)
         .with_memory_load_validation(crate::memory_strategy::validate_klein_load)
-        .with_memory_behavior_registration(KLEIN_EDIT_MEMORY_BEHAVIOR)
         .with_memory_execution_registration(KLEIN_EDIT_MEMORY_EXECUTION);
     route
 }
@@ -2601,7 +2551,6 @@ pub fn route_klein_kv_edit() -> mlx_gen::gen_core::RouteRecord {
         .with_memory_registration(KLEIN_KV_EDIT_MEMORY_REGISTRATION)
         .with_memory_runtime_facts(crate::memory_strategy::klein_runtime_facts)
         .with_memory_load_validation(crate::memory_strategy::validate_klein_load)
-        .with_memory_behavior_registration(KLEIN_KV_EDIT_MEMORY_BEHAVIOR)
         .with_memory_execution_registration(KLEIN_KV_EDIT_MEMORY_EXECUTION);
     route
 }
@@ -2615,7 +2564,6 @@ pub fn route_dev() -> mlx_gen::gen_core::RouteRecord {
     .with_render_plan(|spec, req| compile_base(Flux2Variant::Dev, spec, req))
     .with_memory_registration(DEV_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::dev_runtime_facts)
-    .with_memory_behavior_registration(DEV_MEMORY_BEHAVIOR)
     .with_memory_execution_registration(DEV_MEMORY_EXECUTION);
     route
 }
@@ -2629,7 +2577,6 @@ pub fn route_dev_edit() -> mlx_gen::gen_core::RouteRecord {
     .with_render_plan(|spec, req| compile_base(Flux2Variant::DevEdit, spec, req))
     .with_memory_registration(DEV_EDIT_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::dev_runtime_facts)
-    .with_memory_behavior_registration(DEV_EDIT_MEMORY_BEHAVIOR)
     .with_memory_execution_registration(DEV_EDIT_MEMORY_EXECUTION);
     route
 }
@@ -2674,41 +2621,6 @@ pub(crate) const KLEIN_KV_EDIT_MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryReg
             )
         },
         safety_check: crate::memory_strategy::registered_klein_safety_check,
-    };
-
-pub(crate) const KLEIN_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
-        provider_id: crate::config::FLUX2_KLEIN_9B_ID,
-        valid_fixtures: crate::memory_strategy::registered_klein_fixture,
-        begin_request: crate::memory_strategy::registered_klein_begin_request,
-    };
-
-pub(crate) const KLEIN_EDIT_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
-        provider_id: crate::config::FLUX2_KLEIN_9B_EDIT_ID,
-        valid_fixtures: crate::memory_strategy::registered_klein_fixture,
-        begin_request: crate::memory_strategy::registered_klein_begin_request,
-    };
-
-pub(crate) const KLEIN_KV_EDIT_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
-        provider_id: crate::config::FLUX2_KLEIN_9B_KV_EDIT_ID,
-        valid_fixtures: crate::memory_strategy::registered_klein_fixture,
-        begin_request: crate::memory_strategy::registered_klein_begin_request,
-    };
-
-pub(crate) const DEV_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
-        provider_id: crate::config::FLUX2_DEV_ID,
-        valid_fixtures: crate::memory_strategy::registered_dev_fixture,
-        begin_request: crate::memory_strategy::registered_dev_begin_request,
-    };
-
-pub(crate) const DEV_EDIT_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
-        provider_id: crate::config::FLUX2_DEV_EDIT_ID,
-        valid_fixtures: crate::memory_strategy::registered_dev_fixture,
-        begin_request: crate::memory_strategy::registered_dev_begin_request,
     };
 
 pub(crate) const KLEIN_MEMORY_EXECUTION: mlx_gen::gen_core::MemoryExecutionRegistration =
@@ -5235,12 +5147,13 @@ mod execution_policy_tests {
         .arm();
 
         let err = model
-            .generate_planned(&req, &plan, None, &mut |_| {})
+            .generate_planned_with_memory_execution(&req, &plan, None, None, &mut |_| {})
             .unwrap_err()
             .to_string();
         assert!(err.contains("not loaded"), "unexpected error: {err}");
-        let events = std::fs::read_to_string(&events_path)
-            .expect("generate_planned must activate the armed SC-20686 session and write events");
+        let events = std::fs::read_to_string(&events_path).expect(
+            "generate_planned_with_memory_execution must activate the armed SC-20686 session and write events",
+        );
         assert!(
             events.contains("\"phase\":\"phase-window\"")
                 && events.contains("\"operation\":\"encode\"")

@@ -1995,16 +1995,6 @@ impl Generator for LtxGenerator {
         memory_strategy::safety_check_for_tier(contract, tier, context)
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
-            return Ok(None);
-        };
-        memory_strategy::begin_request(contract, tier, self.device.clone(), context)
-    }
-
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -2037,7 +2027,6 @@ pub(crate) fn route_ltx_2_3() -> gen_core::RouteRecord {
     {
         bindings = bindings
             .with_memory_registration(memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR)
             .with_memory_execution_registration(memory_strategy::memory_execution());
     }
 
@@ -2236,9 +2225,6 @@ pub(crate) fn route_ltx_2_5_for_variant(
     {
         bindings = bindings
             .with_memory_registration(memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(
-                memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_BEHAVIOR,
-            )
             .with_memory_execution_registration(
                 memory_strategy_2_5::ltx_2_5_distilled_memory_execution(),
             );
@@ -2905,23 +2891,6 @@ impl Generator for Ltx25Generator {
         memory_strategy_2_5::safety_check(contract, tier, overlay.as_deref(), context)
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
-            return Ok(None);
-        };
-        let overlay = gen_core::adapter_stack_identity(&self.adapters);
-        memory_strategy_2_5::begin_request(
-            contract,
-            tier,
-            overlay.as_deref(),
-            self.device.clone(),
-            context,
-        )
-    }
-
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -2962,10 +2931,8 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
-        .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR)
         .register_memory_execution(memory_strategy::memory_execution())
         .register_memory_strategy(memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_REGISTRATION)
-        .register_memory_behavior(memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_BEHAVIOR)
         .register_memory_execution(memory_strategy_2_5::ltx_2_5_distilled_memory_execution())
 }
 
@@ -3044,8 +3011,8 @@ mod explicit_registry_tests {
             .memory_strategy_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        let behavior_ids: Vec<_> = registry
-            .memory_behavior_registrations()
+        let execution_ids: Vec<_> = registry
+            .memory_execution_registrations()
             .map(|registration| registration.provider_id)
             .collect();
         let surface_ids: std::collections::BTreeSet<_> = registry
@@ -3063,7 +3030,7 @@ mod explicit_registry_tests {
                 "expected route '{id}' to derive memory contract"
             );
         }
-        assert_eq!(behavior_ids, [super::MODEL_ID, super::MODEL_25_ID]);
+        assert_eq!(execution_ids, [super::MODEL_ID, super::MODEL_25_ID]);
         assert_eq!(
             surface_ids,
             [super::MODEL_ID.to_owned(), super::MODEL_25_ID.to_owned()]
@@ -3645,7 +3612,7 @@ mod tests {
         assert!(provider.contains("let key = Ltx25ComponentsKey"));
         assert!(provider.contains("pipe.load_components_split("));
         assert!(provider.contains("memory_strategy_2_5::safety_check("));
-        assert!(provider.contains("memory_strategy_2_5::begin_request("));
+        assert!(provider.contains("memory_strategy_2_5::prepare_execution("));
     }
 
     #[test]

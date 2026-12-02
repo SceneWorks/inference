@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::{
-    self, GenerationRequest, LoadSpec, MemoryRequestScope, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, OffloadPolicy,
+    self, GenerationRequest, LoadSpec, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
+    OffloadPolicy,
 };
 
 pub use gen_core_memory_wan::{PreparedWanI2vMemory, WanI2vBackend};
@@ -205,80 +205,6 @@ pub fn request_contract_for_mode(
     let mut contract = gen_core_memory_wan::contract_for_mode_key(prepared, mode)?;
     contract.architecture_facts = architecture_facts(prepared.route);
     Ok(contract)
-}
-
-/// The request scope owns a CLONE of the receipt, so the returned box borrows nothing from
-/// `prepared` and the registry seam can build one from a receipt it prepared itself (sc-22736).
-pub fn begin_request(
-    prepared: &PreparedWanI2vMemory,
-    device: Device,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core_memory_wan::validate_context(prepared, context)?;
-    let request_contract = request_contract_for_mode(prepared, context.mode.as_key())?;
-    let memory = request_contract.generation_memory(&context.selection);
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        prepared.route.provider_id(),
-        device.clone(),
-        context.geometry,
-        memory,
-        false,
-        if prepared.route == gen_core_memory_wan::WanI2vRoute::Ti2v5b {
-            30
-        } else {
-            40
-        },
-        |_pid, edge, overlap| {
-            if gen_core_memory_wan::DECODE_TILE_EDGES.contains(&edge)
-                && gen_core_memory_wan::DECODE_OVERLAPS.contains(&overlap)
-            {
-                Ok(())
-            } else {
-                Err(gen_core::Error::Unsupported(
-                    "Wan decode parameters crossed the sealed domain".to_owned(),
-                ))
-            }
-        },
-    )?;
-    config.default_frames = context.geometry.frames;
-    let active_guard = Arc::new(Mutex::new(ActiveEvidenceGuard::default()));
-    let pending_evidence = Arc::new(Mutex::new(None::<String>));
-    let prepared_for_validate = prepared.clone();
-    let selection_for_validate = context.selection;
-    let evidence_for_validate = context.evidence_revision.clone();
-    let pending_for_validate = Arc::clone(&pending_evidence);
-    config.set_request_validator(move |request| {
-        let actual = gen_core_memory_wan::validate_request_evidence(
-            &prepared_for_validate,
-            request,
-            &selection_for_validate,
-            &evidence_for_validate,
-        )?;
-        *candle_gen::lock_recover(&pending_for_validate) = Some(actual);
-        Ok(())
-    });
-    let guard_for_hook = Arc::clone(&active_guard);
-    config.set_post_configure_hook(move |_request| {
-        let actual = candle_gen::lock_recover(&pending_evidence)
-            .take()
-            .ok_or_else(|| {
-                gen_core::Error::Unsupported("Wan active evidence missing before arm".to_owned())
-            })?;
-        candle_gen::lock_recover(&guard_for_hook).arm(actual)
-    });
-    Ok(Some(Box::new(
-        candle_gen::request_scope::CandleRequestScopeCore::with_outcome_cleanup(
-            config,
-            move |_| {
-                let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                    &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
-                )
-                .map_err(gen_core::Error::from);
-                candle_gen::lock_recover(&active_guard).clear();
-                sync
-            },
-        ),
-    )))
 }
 
 fn route_lifetimes_for_prepared(
@@ -642,60 +568,6 @@ fn a14b_valid_fixtures(
     Ok(vec![fixture])
 }
 
-fn a14b_begin_request(
-    spec: &LoadSpec,
-    contract: &gen_core::MemoryProviderContract,
-    context: &MemoryRunContext,
-    provider_id: &'static str,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    if !weights_free(contract) {
-        let prepared = prepare(spec, provider_id)?;
-        return begin_request(&prepared, Device::Cpu, context);
-    }
-    gen_core_memory_wan::validate_weights_free_context(
-        provider_id,
-        WanI2vBackend::Candle,
-        spec,
-        contract,
-        context,
-    )?;
-    let route = a14b_route(provider_id)?;
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        provider_id,
-        // The weights-free seam never touches an accelerator, exactly as the TI2V-5B registration's
-        // `registered_begin_request` does not.
-        Device::Cpu,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        false,
-        // ONE expert's depth, read off the same preset `architecture_facts` publishes.
-        architecture_facts(route)
-            .transformer_blocks
-            .ok_or_else(|| {
-                gen_core::Error::Unsupported(format!("{provider_id}: undeclared trunk depth"))
-            })?
-            .try_into()
-            .map_err(|_| {
-                gen_core::Error::Unsupported(format!("{provider_id}: trunk depth exceeds usize"))
-            })?,
-        |_pid, edge, overlap| {
-            if gen_core_memory_wan::DECODE_TILE_EDGES.contains(&edge)
-                && gen_core_memory_wan::DECODE_OVERLAPS.contains(&overlap)
-            {
-                Ok(())
-            } else {
-                Err(gen_core::Error::Unsupported(
-                    "Wan decode parameters crossed the sealed domain".to_owned(),
-                ))
-            }
-        },
-    )?;
-    config.default_frames = context.geometry.frames;
-    Ok(Some(Box::new(
-        candle_gen::request_scope::CandleRequestScopeCore::new(config),
-    )))
-}
-
 fn a14b_prepare_execution(
     spec: &LoadSpec,
     contract: &gen_core::MemoryProviderContract,
@@ -766,14 +638,6 @@ macro_rules! a14b_registration {
                 super::a14b_valid_fixtures(spec, contract, strategy, $provider)
             }
 
-            fn begin(
-                spec: &LoadSpec,
-                contract: &gen_core::MemoryProviderContract,
-                context: &MemoryRunContext,
-            ) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-                super::a14b_begin_request(spec, contract, context, $provider)
-            }
-
             fn prepare_exec(
                 spec: &LoadSpec,
                 contract: &gen_core::MemoryProviderContract,
@@ -787,13 +651,6 @@ macro_rules! a14b_registration {
                     provider_id: $provider,
                     contract,
                     safety_check,
-                };
-
-            pub const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-                gen_core::MemoryBehaviorRegistration {
-                    provider_id: $provider,
-                    valid_fixtures,
-                    begin_request: begin,
                 };
 
             pub const fn memory_execution() -> gen_core::MemoryExecutionRegistration {

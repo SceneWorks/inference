@@ -77,7 +77,6 @@ pub(crate) fn route_renderer() -> gen_core::RouteRecord {
         bindings =
             bindings
                 .with_memory_registration(crate::memory_strategy::RENDERER_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(crate::memory_strategy::RENDERER_MEMORY_BEHAVIOR)
                 .with_memory_execution_registration(
                     crate::memory_strategy::renderer_memory_execution(),
                 );
@@ -1057,16 +1056,6 @@ impl Generator for BerniniRenderer {
             };
         };
         crate::memory_strategy::safety_check(contract, tier, context)
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        let (Some(contract), Some(tier)) = (&self.memory_strategy, self.memory_tier) else {
-            return Err(gen_core::Error::Unsupported(self.memory_refusal.clone()));
-        };
-        crate::memory_strategy::begin_request(contract, tier, self.device.clone(), context)
     }
 
     fn prepare_memory_execution(

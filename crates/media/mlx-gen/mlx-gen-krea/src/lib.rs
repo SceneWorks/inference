@@ -508,10 +508,10 @@ mod explicit_registry_tests {
             mlx_gen::WeightsSource::File(wan_vae),
         );
 
-        let behavior = registry
-            .memory_behavior_registrations()
+        let execution = registry
+            .memory_execution_registrations()
             .find(|registration| registration.provider_id == crate::KREA_2_RAW_ID)
-            .expect("Raw memory behavior registration");
+            .expect("Raw memory execution registration");
         for (profile, spec) in [
             ("plain", base),
             ("lora", lora),
@@ -532,7 +532,7 @@ mod explicit_registry_tests {
                 mlx_gen::gen_core::MemoryStrategySupport::Implemented,
                 "{profile}"
             );
-            let fixtures = (behavior.valid_fixtures)(
+            let fixtures = (execution.valid_fixtures)(
                 &spec,
                 &contract,
                 mlx_gen::gen_core::MemoryStrategy::BoundedTransformerResidency,
@@ -626,15 +626,15 @@ mod explicit_registry_tests {
                     && surface.selector.load_shape == LoadShape::DeferredMaterialization
             })
             .expect("q4 sequential deferred pose-control surface");
-        let behavior = registry
-            .memory_behavior_registrations()
-            .find(|behavior| behavior.provider_id == crate::KREA_2_TURBO_CONTROL_ID)
-            .expect("pose-control memory behavior");
+        let execution = registry
+            .memory_execution_registrations()
+            .find(|exec| exec.provider_id == crate::KREA_2_TURBO_CONTROL_ID)
+            .expect("pose-control memory execution");
         let registration = registry
             .memory_strategy_registrations()
             .find(|registration| registration.provider_id == crate::KREA_2_TURBO_CONTROL_ID)
             .expect("pose-control memory registration");
-        let mut fixtures = (behavior.valid_fixtures)(
+        let mut fixtures = (execution.valid_fixtures)(
             &surface.spec,
             &surface.contract,
             MemoryStrategy::BoundedTransformerResidency,
@@ -649,11 +649,11 @@ mod explicit_registry_tests {
             MemorySafetyDecision::Accept
         );
 
-        let mut scope =
-            (behavior.begin_request)(&surface.spec, &surface.contract, &fixture.context)
+        let mut handle =
+            (execution.prepare_execution)(&surface.spec, &surface.contract, &fixture.context)
                 .unwrap()
-                .expect("the declared rung must open a request scope");
-        scope.configure_request(&mut fixture.request).unwrap();
+                .expect("the declared rung must open a prepared memory execution");
+        handle.apply_to_request(&mut fixture.request).unwrap();
         let memory = fixture.request.memory.expect("configured request memory");
         // The SELECTED parameters, not defaults: the engine reads exactly these.
         assert!(memory.stream_transformer_blocks);
@@ -691,8 +691,8 @@ mod explicit_registry_tests {
                 "{case} must be refused at admission"
             );
             assert!(
-                (behavior.begin_request)(&surface.spec, &surface.contract, context).is_err(),
-                "{case} must not open a request scope"
+                (execution.prepare_execution)(&surface.spec, &surface.contract, context).is_err(),
+                "{case} must not open a prepared memory execution"
             );
         };
         let mut pid = fixture.context.clone();

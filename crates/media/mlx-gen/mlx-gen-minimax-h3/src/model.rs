@@ -296,7 +296,7 @@ const _: () = {
 /// **no** contract:
 ///
 /// * `memory_strategy_safety_check`'s default rejects every non-`Resident` selection outright;
-/// * `begin_memory_strategy_request`'s default hard-errors ("advertises an implemented optimized
+/// * `prepare_memory_execution`'s default hard-errors for any contract declaring an implemented
 ///   memory strategy but does not open a request scope") for any contract declaring an implemented
 ///   optimized rung — and this one declares two, `StagedResidency` and `BoundedDecode`, plus
 ///   `BoundedTransformerResidency` on a deferred load.
@@ -438,17 +438,6 @@ impl Generator for MiniMaxH3 {
         _plan: Option<&mlx_gen::gen_core::RenderPlan>,
     ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
         crate::memory_strategy::prepare_execution(&self.memory_strategy, self.memory_tier, context)
-    }
-
-    /// Open the request scope the accepted selection needs, re-running the safety check first so a
-    /// caller that skipped it cannot open a scope over a refused selection. The production entry
-    /// point, so its terminal cleanup drains the MLX allocator cache.
-    fn begin_memory_strategy_request(
-        &self,
-        context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        crate::memory_strategy::begin_request(&self.memory_strategy, self.memory_tier, context)
     }
 }
 

@@ -2072,7 +2072,7 @@ mod tests {
                 &composite_contract,
                 &composite_context,
             );
-            let begin = crate::memory_strategy::registered_begin_request(
+            let begin = crate::memory_strategy::registered_prepare_execution(
                 "qwen_image_edit",
                 &user_on_lightning,
                 &composite_contract,

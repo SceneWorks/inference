@@ -2,10 +2,8 @@
 
 use super::*;
 use candle_gen::candle_core::Device;
-use candle_gen::gen_core::{MemoryRequestScope, MemoryRunHandle};
-use candle_gen::request_scope::{
-    CandleExecutionPlan, CandleRequestScopeConfig, CandleRequestScopeCore,
-};
+use candle_gen::gen_core::MemoryRunHandle;
+use candle_gen::request_scope::CandleExecutionPlan;
 use std::cell::RefCell;
 
 thread_local! {
@@ -60,32 +58,6 @@ impl Drop for ActiveH3ContextGuard {
     }
 }
 
-pub fn begin_request(
-    contract: &MemoryProviderContract,
-    device: Device,
-    context: &MemoryRunContext,
-) -> candle_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    candle_gen::request_scope::admit(super::safety_check_loaded(contract, context))?;
-    if active_context().is_some() {
-        return Err(candle_gen::gen_core::Error::Unsupported(
-            "minimax_h3: a memory request is already active on this thread".into(),
-        ));
-    }
-    let mut config = CandleRequestScopeConfig::new(
-        MODEL_ID,
-        device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        crate::dit::MiniMaxH3DitConfig::default().num_layers,
-        |_pid, edge, overlap| super::routes::validate_decode(edge, overlap),
-    )?;
-    config.default_frames = context.geometry.frames;
-    config.attention_chunk_size = context.selection.parameters.attention_chunk_size;
-    config.transformer_window = context.selection.parameters.transformer_window_size;
-    Ok(Some(activate(config, context)))
-}
-
 pub(crate) fn prepare_execution(
     contract: &MemoryProviderContract,
     device: Device,
@@ -108,36 +80,9 @@ pub(crate) fn prepare_execution(
     )?))
 }
 
-/// Install `context` as this thread's selected H3 memory policy for the life of the returned
-/// scope — the attention budget (`crate::nn::attention_budget`) reads it — and observe the
-/// completed attention routes on exit. Shared by H3 video and MiniMax-H3-Image (SW-7095); the
-/// caller has already admitted the context.
-pub(crate) fn activate(
-    config: CandleRequestScopeConfig,
-    context: &MemoryRunContext,
-) -> Box<dyn MemoryRequestScope> {
-    let device = config.device.clone();
-    let provider_id = config.provider_id;
-    let guard = ActiveH3ContextGuard::install(provider_id, context)
-        .expect("activate caller must verify no active thread-local H3 memory request");
-    let mut active_guard = Some(guard);
-    Box::new(CandleRequestScopeCore::with_outcome_cleanup(
-        config,
-        move |_| {
-            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
-            )
-            .map_err(candle_gen::gen_core::Error::from);
-            if let Some(mut guard) = active_guard.take() {
-                guard.clear();
-            }
-            sync
-        },
-    ))
-}
-
-/// Execution-plan sibling of [`activate`], binding `ACTIVE` to the returned [`MemoryRunHandle`]
-/// so both `finish` and early `Drop` emit attention route telemetry and restore thread state.
+/// Install `context` as this thread's selected H3 memory policy — the attention budget
+/// (`crate::nn::attention_budget`) reads it — bound to the returned [`MemoryRunHandle`] so both
+/// `finish` and early `Drop` emit attention route telemetry and restore thread state.
 pub(crate) fn activate_execution(
     provider_id: &str,
     device: Device,

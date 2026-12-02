@@ -36,32 +36,28 @@ pub fn route_for(variant: Variant) -> RouteRecord {
     let cfg_capable = true;
     let id = variant.id();
     type LoadFn = fn(&LoadSpec) -> mlx_gen::gen_core::Result<Box<dyn Generator>>;
-    let (descriptor_fn, load_fn, mem_reg, mem_beh, mem_exec): (
+    let (descriptor_fn, load_fn, mem_reg, mem_exec): (
         fn() -> ModelDescriptor,
         LoadFn,
         mlx_gen::gen_core::MemoryRegistration,
-        mlx_gen::gen_core::MemoryBehaviorRegistration,
         mlx_gen::gen_core::MemoryExecutionRegistration,
     ) = match variant {
         Variant::Base => (
             descriptor_base,
             |spec| load_base(spec).map_err(Into::into),
             BASE_MEMORY_REGISTRATION,
-            BASE_MEMORY_BEHAVIOR,
             BASE_MEMORY_EXECUTION,
         ),
         Variant::Aesthetic => (
             descriptor_aesthetic,
             |spec| load_aesthetic(spec).map_err(Into::into),
             AESTHETIC_MEMORY_REGISTRATION,
-            AESTHETIC_MEMORY_BEHAVIOR,
             AESTHETIC_MEMORY_EXECUTION,
         ),
         Variant::Turbo => (
             descriptor_turbo,
             |spec| load_turbo(spec).map_err(Into::into),
             TURBO_MEMORY_REGISTRATION,
-            TURBO_MEMORY_BEHAVIOR,
             TURBO_MEMORY_EXECUTION,
         ),
     };
@@ -74,7 +70,6 @@ pub fn route_for(variant: Variant) -> RouteRecord {
         })
         .with_memory_registration(mem_reg)
         .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-        .with_memory_behavior_registration(mem_beh)
         .with_memory_execution_registration(mem_exec);
     if variant == Variant::Base {
         bindings =
@@ -362,32 +357,8 @@ impl Generator for Anima {
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
         mlx_gen::image_execution::without_capture(|| {
             let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-            self.generate_planned(req, &plan, None, on_progress)
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
         })
-    }
-
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
-        let output = self.generate_planned_with_observer(
-            req,
-            plan,
-            None,
-            observer,
-            &req.preview,
-            on_progress,
-        )?;
-        let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
-        report.low_res_start = plan.low_res_start_execution_report("bf16", 2, "base_dit")?;
-        Ok(report)
     }
 
     fn generate_planned_with_memory_execution(
@@ -421,20 +392,6 @@ impl Generator for Anima {
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
         self.generate_planned_with_execution(req, &plan, None, None, on_progress)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
-        self.generate_planned_with_execution(req, plan, None, observer, on_progress)
     }
 
     fn generate_planned_with_execution(
@@ -482,19 +439,6 @@ impl Generator for Anima {
         context: &mlx_gen::gen_core::MemoryRunContext,
     ) -> mlx_gen::gen_core::MemorySafetyDecision {
         crate::memory_strategy::safety_check(&self.loaded_spec, &self.memory_strategy, context)
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        crate::memory_strategy::begin_request(
-            self.descriptor.id,
-            &self.loaded_spec,
-            &self.memory_strategy,
-            context,
-        )
     }
 
     fn prepare_memory_execution(
@@ -930,7 +874,7 @@ pub(crate) fn compile_variant_plan(
 /// SAME contract builder and safety check — the implementation is shared by construction — while the
 /// contract itself is still built per `LoadSpec`, so rung 4's per-LOAD declaration is preserved.
 macro_rules! memory_registration {
-    ($registration:ident, $behavior:ident, $execution:ident, $provider_id:expr) => {
+    ($registration:ident, $execution:ident, $provider_id:expr) => {
         pub(crate) const $registration: mlx_gen::gen_core::MemoryRegistration =
             mlx_gen::gen_core::MemoryRegistration {
                 provider_id: $provider_id,
@@ -938,19 +882,6 @@ macro_rules! memory_registration {
                     crate::memory_strategy::memory_strategy_contract($provider_id, spec)
                 },
                 safety_check: crate::memory_strategy::safety_check,
-            };
-        pub(crate) const $behavior: mlx_gen::gen_core::MemoryBehaviorRegistration =
-            mlx_gen::gen_core::MemoryBehaviorRegistration {
-                provider_id: $provider_id,
-                valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-                begin_request: |spec, contract, context| {
-                    crate::memory_strategy::registered_begin_request(
-                        $provider_id,
-                        spec,
-                        contract,
-                        context,
-                    )
-                },
             };
         pub(crate) const $execution: mlx_gen::gen_core::MemoryExecutionRegistration =
             mlx_gen::gen_core::MemoryExecutionRegistration {
@@ -970,19 +901,16 @@ macro_rules! memory_registration {
 
 memory_registration!(
     BASE_MEMORY_REGISTRATION,
-    BASE_MEMORY_BEHAVIOR,
     BASE_MEMORY_EXECUTION,
     "anima_base"
 );
 memory_registration!(
     AESTHETIC_MEMORY_REGISTRATION,
-    AESTHETIC_MEMORY_BEHAVIOR,
     AESTHETIC_MEMORY_EXECUTION,
     "anima_aesthetic"
 );
 memory_registration!(
     TURBO_MEMORY_REGISTRATION,
-    TURBO_MEMORY_BEHAVIOR,
     TURBO_MEMORY_EXECUTION,
     "anima_turbo"
 );

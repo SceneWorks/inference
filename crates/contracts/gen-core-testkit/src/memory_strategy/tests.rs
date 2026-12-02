@@ -1,10 +1,12 @@
 use super::*;
 use gen_core::{
-    standard_memory_strategy_safety_check, MemoryBackendRealization, MemoryBehaviorBeginRequest,
-    MemoryCacheState, MemoryCalibrationIdentity, MemoryDecodeRouteDomain, MemoryGeometry,
+    standard_memory_strategy_safety_check, MemoryBackendRealization,
+    MemoryBehaviorPrepareExecution, MemoryCacheState, MemoryCalibrationIdentity,
+    MemoryDecodeRouteDomain, MemoryExecutionRegistration, MemoryGeometry,
     MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier, MemoryOptimizationAuthority,
-    MemoryParameterRanges, MemoryPidDecodeRoutes, MemoryRequestScope, MemoryRunOutcome,
-    MemorySelection, MemoryStrategyCapability, WeightsSource,
+    MemoryParameterRanges, MemoryPidDecodeRoutes, MemoryRunHandle, MemoryRunOutcome,
+    MemorySelection, MemoryStrategyCapability, PreparedMemoryExecution, RequestExecutionGuard,
+    WeightsSource,
 };
 
 fn route_context(
@@ -629,7 +631,7 @@ fn mixed_catalog_conformance_uses_each_providers_valid_load_shape() {
         .with_load_shape(gen_core::LoadShape::DeferredMaterialization);
     let mut errors = Vec::new();
 
-    check_memory_registration(&registration, None, None, &spec, &mut errors);
+    check_memory_execution_registration(&registration, None, None, &spec, &mut errors);
 
     assert_eq!(errors, Vec::<String>::new());
 }
@@ -715,56 +717,6 @@ fn route_aware_safety(
     )
 }
 
-struct FixtureScope {
-    memory: Option<gen_core::GenerationMemory>,
-    finished: bool,
-}
-
-impl MemoryRequestScope for FixtureScope {
-    fn configure_request(
-        &mut self,
-        request: &mut gen_core::GenerationRequest,
-    ) -> gen_core::Result<()> {
-        if self.finished {
-            return Err(gen_core::Error::Msg("finished".into()));
-        }
-        request.memory = self.memory;
-        Ok(())
-    }
-    fn enter_phase(&mut self, _phase: MemoryPhase) -> gen_core::Result<()> {
-        if self.finished {
-            Err(gen_core::Error::Msg("finished".into()))
-        } else {
-            Ok(())
-        }
-    }
-    fn leave_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
-        self.enter_phase(phase)
-    }
-    fn configure_decode(
-        &mut self,
-        _edge: u32,
-        _overlap: u32,
-        _geometry: MemoryGeometry,
-    ) -> gen_core::Result<()> {
-        self.enter_phase(MemoryPhase::Decode)
-    }
-    fn configure_attention(&mut self, _chunk: u32) -> gen_core::Result<()> {
-        self.enter_phase(MemoryPhase::Denoise)
-    }
-    fn materialize_transformer_window(&mut self, _first: u32, _count: u32) -> gen_core::Result<()> {
-        self.enter_phase(MemoryPhase::Denoise)
-    }
-    fn finish(&mut self, _outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        if self.finished {
-            Err(gen_core::Error::Msg("finished".into()))
-        } else {
-            self.finished = true;
-            Ok(())
-        }
-    }
-}
-
 fn pid_fixture(
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
@@ -795,21 +747,19 @@ fn pid_fixture(
     ])
 }
 
-fn pid_begin(
+fn pid_prepare(
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    Ok(Some(Box::new(FixtureScope {
-        memory: contract.generation_memory(&context.selection),
-        finished: false,
-    })))
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let execution = PreparedMemoryExecution::from_contract(contract, context)?;
+    Ok(Some(MemoryRunHandle::noop(execution)))
 }
 
-const PID_BEHAVIOR: MemoryBehaviorRegistration = MemoryBehaviorRegistration {
+const PID_EXECUTION: MemoryExecutionRegistration = MemoryExecutionRegistration {
     provider_id: "pid-provider",
     valid_fixtures: pid_fixture,
-    begin_request: pid_begin,
+    prepare_execution: pid_prepare,
 };
 
 #[test]
@@ -820,10 +770,10 @@ fn route_aware_registration_accepts_matching_routes_and_rejects_cross_routes() {
         safety_check: route_aware_safety,
     };
     let mut errors = Vec::new();
-    check_memory_registration(
+    check_memory_execution_registration(
         &registration,
         None,
-        Some(&PID_BEHAVIOR),
+        Some(&PID_EXECUTION),
         &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
         &mut errors,
     );
@@ -872,16 +822,16 @@ fn estimated_errors_for(
         contract: estimated_pid_contract,
         safety_check,
     };
-    let behavior = MemoryBehaviorRegistration {
+    let execution_reg = MemoryExecutionRegistration {
         provider_id: "pid-provider",
         valid_fixtures: estimated_pid_fixture,
-        begin_request: pid_begin,
+        prepare_execution: pid_prepare,
     };
     let mut errors = Vec::new();
-    check_memory_registration(
+    check_memory_execution_registration(
         &registration,
         None,
-        Some(&behavior),
+        Some(&execution_reg),
         &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
         &mut errors,
     );
@@ -1147,18 +1097,18 @@ fn conformance_uses_route_derived_weights_free_factory_and_promotes_r4_deferred_
         contract: production_requires_assets,
         safety_check: route_aware_safety,
     };
-    let behavior = MemoryBehaviorRegistration {
+    let execution_reg = MemoryExecutionRegistration {
         provider_id: "pid-provider",
         valid_fixtures: r4_and_pid_fixtures,
-        begin_request: pid_begin,
+        prepare_execution: pid_prepare,
     };
     let mut errors = Vec::new();
     // Probe starts at EagerMaterialization while the route exposes unconditional R4;
     // conformance must promote to DeferredMaterialization so R4 behavior & calibration match.
-    check_memory_registration(
+    check_memory_execution_registration(
         &registration,
         Some(&route),
-        Some(&behavior),
+        Some(&execution_reg),
         &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
         &mut errors,
     );
@@ -1184,10 +1134,10 @@ fn route_blind_safety_fails_both_cross_route_probes() {
         },
     };
     let mut errors = Vec::new();
-    check_memory_registration(
+    check_memory_execution_registration(
         &registration,
         None,
-        Some(&PID_BEHAVIOR),
+        Some(&PID_EXECUTION),
         &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
         &mut errors,
     );
@@ -1286,112 +1236,67 @@ fn overlap_blind(
     route_aware_safety(spec, contract, &admitted)
 }
 
-fn wrong_begin(
+fn wrong_prepare(
     _spec: &LoadSpec,
-    _contract: &MemoryProviderContract,
-    _context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    Ok(Some(Box::new(FixtureScope {
-        memory: None,
-        finished: false,
-    })))
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let mut execution = PreparedMemoryExecution::from_contract(contract, context)?;
+    execution.memory = None;
+    Ok(Some(MemoryRunHandle::noop(execution)))
 }
 
-fn no_scope(
+fn no_handle(
     _spec: &LoadSpec,
     _contract: &MemoryProviderContract,
     _context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     Ok(None)
 }
 
-fn native_only_begin(
+fn native_only_prepare(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     if context.use_pid {
         Ok(None)
     } else {
-        pid_begin(spec, contract, context)
+        pid_prepare(spec, contract, context)
     }
 }
 
-struct DoubleFinishScope {
-    memory: Option<gen_core::GenerationMemory>,
-}
-impl MemoryRequestScope for DoubleFinishScope {
-    fn configure_request(
+struct DoubleFinishGuard;
+impl RequestExecutionGuard for DoubleFinishGuard {
+    fn on_apply(
         &mut self,
-        request: &mut gen_core::GenerationRequest,
+        _execution: &PreparedMemoryExecution,
+        _request: &gen_core::GenerationRequest,
     ) -> gen_core::Result<()> {
-        request.memory = self.memory;
         Ok(())
-    }
-    fn enter_phase(&mut self, _phase: MemoryPhase) -> gen_core::Result<()> {
-        Err(gen_core::Error::Msg("finished".into()))
-    }
-    fn leave_phase(&mut self, _phase: MemoryPhase) -> gen_core::Result<()> {
-        Err(gen_core::Error::Msg("finished".into()))
-    }
-    fn configure_decode(
-        &mut self,
-        _edge: u32,
-        _overlap: u32,
-        _geometry: MemoryGeometry,
-    ) -> gen_core::Result<()> {
-        Err(gen_core::Error::Msg("finished".into()))
-    }
-    fn configure_attention(&mut self, _chunk: u32) -> gen_core::Result<()> {
-        Err(gen_core::Error::Msg("finished".into()))
-    }
-    fn materialize_transformer_window(&mut self, _first: u32, _count: u32) -> gen_core::Result<()> {
-        Err(gen_core::Error::Msg("finished".into()))
     }
     fn finish(&mut self, _outcome: MemoryRunOutcome) -> gen_core::Result<()> {
         Ok(())
     }
 }
-fn double_finish_begin(
+fn double_finish_prepare(
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    Ok(Some(Box::new(DoubleFinishScope {
-        memory: contract.generation_memory(&context.selection),
-    })))
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let execution = PreparedMemoryExecution::from_contract(contract, context)?;
+    Ok(Some(MemoryRunHandle::new(execution, DoubleFinishGuard)))
 }
 
-struct PostFinishHooksScope {
-    memory: Option<gen_core::GenerationMemory>,
+struct PostFinishAppliesGuard {
     finished: bool,
 }
-impl MemoryRequestScope for PostFinishHooksScope {
-    fn configure_request(
+impl RequestExecutionGuard for PostFinishAppliesGuard {
+    fn on_apply(
         &mut self,
-        request: &mut gen_core::GenerationRequest,
+        _execution: &PreparedMemoryExecution,
+        _request: &gen_core::GenerationRequest,
     ) -> gen_core::Result<()> {
-        request.memory = self.memory;
-        Ok(())
-    }
-    fn enter_phase(&mut self, _phase: MemoryPhase) -> gen_core::Result<()> {
-        Ok(())
-    }
-    fn leave_phase(&mut self, _phase: MemoryPhase) -> gen_core::Result<()> {
-        Ok(())
-    }
-    fn configure_decode(
-        &mut self,
-        _edge: u32,
-        _overlap: u32,
-        _geometry: MemoryGeometry,
-    ) -> gen_core::Result<()> {
-        Ok(())
-    }
-    fn configure_attention(&mut self, _chunk: u32) -> gen_core::Result<()> {
-        Ok(())
-    }
-    fn materialize_transformer_window(&mut self, _first: u32, _count: u32) -> gen_core::Result<()> {
         Ok(())
     }
     fn finish(&mut self, _outcome: MemoryRunOutcome) -> gen_core::Result<()> {
@@ -1403,36 +1308,37 @@ impl MemoryRequestScope for PostFinishHooksScope {
         }
     }
 }
-fn post_finish_hooks_begin(
+fn post_finish_hooks_prepare(
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    Ok(Some(Box::new(PostFinishHooksScope {
-        memory: contract.generation_memory(&context.selection),
-        finished: false,
-    })))
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let execution = PreparedMemoryExecution::from_contract(contract, context)?;
+    Ok(Some(MemoryRunHandle::new(
+        execution,
+        PostFinishAppliesGuard { finished: false },
+    )))
 }
 
 fn errors_for(
     safety_check: fn(&LoadSpec, &MemoryProviderContract, &MemoryRunContext) -> MemorySafetyDecision,
-    begin_request: MemoryBehaviorBeginRequest,
+    prepare_execution: MemoryBehaviorPrepareExecution,
 ) -> Vec<String> {
     let registration = MemoryRegistration {
         provider_id: "pid-provider",
         contract: pid_contract,
         safety_check,
     };
-    let behavior = MemoryBehaviorRegistration {
+    let execution_reg = MemoryExecutionRegistration {
         provider_id: "pid-provider",
         valid_fixtures: pid_fixture,
-        begin_request,
+        prepare_execution,
     };
     let mut errors = Vec::new();
-    check_memory_registration(
+    check_memory_execution_registration(
         &registration,
         None,
-        Some(&behavior),
+        Some(&execution_reg),
         &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
         &mut errors,
     );
@@ -1441,7 +1347,7 @@ fn errors_for(
 
 #[test]
 fn overlap_blind_admission_is_killed_by_the_edge_overlap_cross_product() {
-    let errors = errors_for(overlap_blind, pid_begin);
+    let errors = errors_for(overlap_blind, pid_prepare);
     assert!(
         errors
             .iter()
@@ -1457,11 +1363,11 @@ fn overlap_blind_admission_is_killed_by_the_edge_overlap_cross_product() {
 }
 
 #[test]
-fn native_only_scope_is_killed_by_the_pid_lifecycle_fixture() {
-    let errors = errors_for(route_aware_safety, native_only_begin);
+fn native_only_execution_is_killed_by_the_pid_lifecycle_fixture() {
+    let errors = errors_for(route_aware_safety, native_only_prepare);
     assert!(
         errors.iter().any(|error| {
-            error.contains("returned no scope") && error.contains("BoundedDecode")
+            error.contains("returned no handle") && error.contains("BoundedDecode")
         }),
         "{errors:#?}"
     );
@@ -1469,25 +1375,20 @@ fn native_only_scope_is_killed_by_the_pid_lifecycle_fixture() {
 
 #[test]
 fn rejecting_a_second_finish_does_not_mask_succeeding_post_finish_hooks() {
-    let errors = errors_for(route_aware_safety, post_finish_hooks_begin);
+    let errors = errors_for(route_aware_safety, post_finish_hooks_prepare);
     assert!(
         !errors
             .iter()
             .any(|error| error.contains("second finish succeeded")),
         "{errors:#?}"
     );
-    for hook in [
-        "enter_phase",
-        "leave_phase",
-        "configure_decode",
-        "configure_attention",
-        "materialize_transformer_window",
+    for needle in [
+        "apply_to_request succeeded after finish",
+        "validate_admitted_request succeeded after finish",
     ] {
         assert!(
-            errors
-                .iter()
-                .any(|error| { error.contains(hook) && error.contains("succeeded after finish") }),
-            "{hook} was not independently killed: {errors:#?}"
+            errors.iter().any(|error| error.contains(needle)),
+            "{needle} was not independently killed: {errors:#?}"
         );
     }
 }
@@ -1497,57 +1398,57 @@ fn mutation_probes_reject_deliberately_broken_adopters() {
     let cases = [
         (
             "always accept",
-            errors_for(always_accept, pid_begin),
+            errors_for(always_accept, pid_prepare),
             "mutated calibration ABI",
         ),
         (
             "always reject",
-            errors_for(always_reject, pid_begin),
+            errors_for(always_reject, pid_prepare),
             "rejects its provider-owned valid context",
         ),
         (
             "handshake blind",
-            errors_for(handshake_blind, pid_begin),
+            errors_for(handshake_blind, pid_prepare),
             "mutated calibration ABI",
         ),
         (
             "tier blind",
-            errors_for(tier_blind, pid_begin),
+            errors_for(tier_blind, pid_prepare),
             "numeric-tier mutation",
         ),
         (
             "budget blind",
-            errors_for(budget_blind, pid_begin),
+            errors_for(budget_blind, pid_prepare),
             "impossible budget",
         ),
         (
             "overlap blind",
-            errors_for(overlap_blind, pid_begin),
+            errors_for(overlap_blind, pid_prepare),
             "overlap 256 on native route",
         ),
         (
             "wrong translation",
-            errors_for(route_aware_safety, wrong_begin),
-            "configured None",
+            errors_for(route_aware_safety, wrong_prepare),
+            "applied None",
         ),
         (
-            "no scope",
-            errors_for(route_aware_safety, no_scope),
-            "returned no scope",
+            "no handle",
+            errors_for(route_aware_safety, no_handle),
+            "returned no handle",
         ),
         (
-            "native-only scope",
-            errors_for(route_aware_safety, native_only_begin),
-            "returned no scope",
+            "native-only handle",
+            errors_for(route_aware_safety, native_only_prepare),
+            "returned no handle",
         ),
         (
             "double finish",
-            errors_for(route_aware_safety, double_finish_begin),
-            "second finish succeeded",
+            errors_for(route_aware_safety, double_finish_prepare),
+            "second handle.finish succeeded",
         ),
         (
             "post-finish hooks",
-            errors_for(route_aware_safety, post_finish_hooks_begin),
+            errors_for(route_aware_safety, post_finish_hooks_prepare),
             "succeeded after finish",
         ),
     ];

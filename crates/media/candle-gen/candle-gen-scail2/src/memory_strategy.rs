@@ -11,15 +11,15 @@ use candle_gen::gen_core::MemoryStrategySupport;
 use candle_gen::gen_core::{
     self, AdapterKind, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
     MemoryCalibrationIdentity, MemoryFormulaVariable, MemoryNumericTier, MemoryProviderContract,
-    MemoryRequestScope, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    MemoryStructuralResidentEvidence, Precision, Quant, ResidentRequestMemory,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
-    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
-    RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
-    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
-    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
-    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
-    RouteSynchronizedPhaseRelease, WeightsSource, MEMORY_STRUCTURAL_RESIDENT_EVIDENCE_ABI,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStructuralResidentEvidence,
+    Precision, Quant, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
+    MEMORY_STRUCTURAL_RESIDENT_EVIDENCE_ABI,
 };
 use sha2::{Digest, Sha256};
 
@@ -1181,50 +1181,6 @@ pub(crate) fn validate_generation_request(request: &GenerationRequest) -> gen_co
     Ok(())
 }
 
-pub(crate) fn begin_request<'a>(
-    memory: &'a PreparedMemory,
-    device: Device,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + 'a>>> {
-    memory.artifact.ensure_unchanged()?;
-    validate_context_identity(memory, context)?;
-    validate_route(&memory.contract, memory.tier, context)?;
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        PROVIDER_ID,
-        device.clone(),
-        context.geometry,
-        memory.contract.generation_memory(&context.selection),
-        false,
-        0,
-        |_pid, _edge, _overlap| {
-            Err(gen_core::Error::Unsupported(format!(
-                "{PROVIDER_ID}: bounded decode is Missing"
-            )))
-        },
-    )?;
-    config.default_frames = context.geometry.frames;
-    let memory_for_validate = memory.clone();
-    let context_for_validate = context.clone();
-    config.set_request_validator(move |request| {
-        validate_request_identity(&memory_for_validate, &context_for_validate, request)
-    });
-    let mut active_guard = Some(ActiveScail2ContextGuard::install(memory, context));
-    let core = candle_gen::request_scope::CandleRequestScopeCore::with_outcome_cleanup(
-        config,
-        move |_| {
-            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
-            )
-            .map_err(candle_gen::gen_core::Error::from);
-            if let Some(mut guard) = active_guard.take() {
-                guard.clear();
-            }
-            sync
-        },
-    );
-    Ok(Some(Box::new(core)))
-}
-
 pub(crate) fn prepare_execution(
     memory: &PreparedMemory,
     device: Device,
@@ -1636,12 +1592,12 @@ pub(crate) mod tests {
                     safety_check(&prepared, &context),
                     MemorySafetyDecision::Accept
                 );
-                let mut scope = begin_request(&prepared, Device::Cpu, &context)
+                let mut handle = prepare_execution(&prepared, Device::Cpu, &context)
                     .unwrap()
                     .unwrap();
                 let mut exact = req.clone();
-                scope.configure_request(&mut exact).unwrap();
-                scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+                handle.apply_to_request(&mut exact).unwrap();
+                handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
             }
         }
         let req = request("replacement", 832, 480, 45);
@@ -1689,31 +1645,33 @@ pub(crate) mod tests {
             carrier_source_digest(&admitted).unwrap()
         );
 
-        let mut scope = begin_request(&prepared, Device::Cpu, &context)
+        let mut handle = prepare_execution(&prepared, Device::Cpu, &context)
             .unwrap()
             .unwrap();
-        let mut crossed_scope_request = crossed.clone();
-        assert!(scope.configure_request(&mut crossed_scope_request).is_err());
-        scope.configure_request(&mut admitted.clone()).unwrap();
+        let mut crossed_handle_request = crossed.clone();
+        assert!(handle
+            .apply_to_request(&mut crossed_handle_request)
+            .is_err());
+        handle.apply_to_request(&mut admitted.clone()).unwrap();
 
-        // ... and the executing generate must consult the admitted scope, not just the scope's own
-        // `configure_request`.
+        // ... and the executing generate must consult the admitted handle, not just the handle's
+        // own `apply_to_request`.
         let mut executing = crossed;
         executing.memory = Some(gen_core::GenerationMemory::default());
         assert!(validate_active_request(&prepared, &executing).is_err());
         let mut exact = admitted;
         exact.memory = Some(gen_core::GenerationMemory::default());
         validate_active_request(&prepared, &exact).unwrap();
-        scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
 
-        // The scope is closed: the same request no longer executes under a stale admission.
+        // The handle is closed: the same request no longer executes under a stale admission.
         assert!(validate_active_request(&prepared, &exact).is_err());
-        // A request that asks for no memory at all is not gated by the scope.
+        // A request that asks for no memory at all is not gated by the execution handle.
         let plain = request("animation", 832, 480, 45);
         assert!(plain.memory.is_none());
         validate_active_request(&prepared, &plain).unwrap();
 
-        // Repeat the same identity-binding and Drop cleanup verification for `prepare_execution`.
+        // Repeat the identity-binding and Drop cleanup verification for `prepare_execution`.
         let mut handle = prepare_execution(&prepared, Device::Cpu, &context)
             .unwrap()
             .unwrap();

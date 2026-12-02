@@ -2975,7 +2975,7 @@ mod tests {
         );
 
         let generate = |plan, staged| {
-            let run = gen_core::RenderRun::new(plan, &req.cancel, None);
+            let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, None);
             run.encode(|| Ok::<_, CandleError>(())).unwrap();
             run.begin_rendering().unwrap();
             let mut steps = Vec::new();
@@ -3068,7 +3068,7 @@ mod tests {
 
         let run_for_plan = |plan: &gen_core::RenderPlan| -> Vec<f32> {
             let cancel = gen_core::CancelFlag::default();
-            let run = gen_core::RenderRun::new(plan, &cancel, None);
+            let run = gen_core::RenderRun::with_phase_observer(plan, &cancel, None);
             run.encode(|| Ok::<_, CandleError>(())).unwrap();
             run.begin_rendering().unwrap();
             let mut denoise_fn =

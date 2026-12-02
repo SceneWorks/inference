@@ -1326,7 +1326,7 @@ mod tests {
             let preview = crate::preview::hook_for_plan(&inert, &plan);
 
             let mut resident_denoise_steps = 0usize;
-            let resident_run = RenderRun::new(&plan, &cancel, None);
+            let resident_run = RenderRun::with_phase_observer(&plan, &cancel, None);
             resident_run
                 .encode(|| Ok::<_, candle_gen::CandleError>(()))
                 .unwrap();
@@ -1362,7 +1362,7 @@ mod tests {
             assert_eq!(resident_img.pixels, direct.pixels, "steps={steps}");
 
             let mut staged_denoise_steps = 0usize;
-            let staged_run = RenderRun::new(&plan, &cancel, None);
+            let staged_run = RenderRun::with_phase_observer(&plan, &cancel, None);
             staged_run
                 .encode(|| Ok::<_, candle_gen::CandleError>(()))
                 .unwrap();
@@ -1799,7 +1799,8 @@ mod tests {
             crate::compile_trajectory_for(Variant::Large, &req_strength_one).unwrap();
         assert_eq!(plan_strength_one.executed_steps(), 0);
         assert_eq!(plan_strength_one.denoise_sigmas(), &[0.0]);
-        let resident_run = candle_gen::gen_core::RenderRun::new(&plan_strength_one, &cancel, None);
+        let resident_run =
+            candle_gen::gen_core::RenderRun::with_phase_observer(&plan_strength_one, &cancel, None);
         resident_run
             .encode(|| Ok::<_, candle_gen::CandleError>(()))
             .unwrap();
@@ -1829,7 +1830,8 @@ mod tests {
         resident_run.finish_rendering();
         assert_eq!(resident_roundtrip.pixels, direct.pixels);
 
-        let staged_run = candle_gen::gen_core::RenderRun::new(&plan_strength_one, &cancel, None);
+        let staged_run =
+            candle_gen::gen_core::RenderRun::with_phase_observer(&plan_strength_one, &cancel, None);
         staged_run
             .encode(|| Ok::<_, candle_gen::CandleError>(()))
             .unwrap();

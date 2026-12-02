@@ -9,9 +9,9 @@ use candle_gen::gen_core::{
     self, GenerationRequest, LoadSpec, MemoryAssetFacts, MemoryCalibrationIdentity,
     MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryMode,
     MemoryNumericTier, MemoryPrerequisiteScope, MemoryProfileGates, MemoryProfileTier,
-    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, PerComponentBytes, Precision, ProviderMemoryProfile,
-    Quant, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    MemoryProviderContract, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, PerComponentBytes, Precision, ProviderMemoryProfile, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
     RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
     RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
     RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
@@ -896,53 +896,6 @@ fn flux_low_res_request_validator(
     }
 }
 
-pub(crate) fn begin_legacy_request(
-    provider_id: &'static str,
-    device: Device,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Box<dyn MemoryRequestScope>> {
-    let mut cfg = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        provider_id,
-        device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        TRANSFORMER_BLOCKS as usize,
-        decode_validator(provider_id),
-    )?;
-    cfg.attention_chunk_size = contract
-        .engages(context.selection.strategy, MemoryStrategy::BoundedAttention)
-        .then_some(
-            context
-                .selection
-                .parameters
-                .attention_chunk_size
-                .unwrap_or(ATTENTION_CHUNK_SIZE),
-        );
-    cfg.transformer_window = contract
-        .engages(
-            context.selection.strategy,
-            MemoryStrategy::BoundedTransformerResidency,
-        )
-        .then_some(context.selection.parameters.transformer_window_size)
-        .flatten();
-    cfg.set_request_validator(flux_low_res_request_validator(provider_id, context));
-    Ok(Box::new(
-        candle_gen::request_scope::CandleRequestScopeCore::new(cfg),
-    ))
-}
-
-fn registered_scope(
-    provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_legacy_request(provider_id, Device::Cpu, contract, context).map(Some)
-}
-
 pub(crate) fn prepare_admitted_execution(
     provider_id: &'static str,
     device: Device,
@@ -999,18 +952,6 @@ pub fn reference_backbone_execution(
             "{provider_id}: missing FLUX reference-backbone execution handle"
         ))
     })
-}
-
-/// Request scope for bespoke FLUX-backed routes that retain an exact admitted context.
-/// The owned scope carries the same rung parameters and geometry as registered FLUX renders.
-pub fn reference_backbone_request_scope(
-    provider_id: &'static str,
-    device: Device,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> Box<dyn MemoryRequestScope> {
-    begin_legacy_request(provider_id, device, contract, context)
-        .expect("FLUX transformer block count fits CandleRequestScopeConfig")
 }
 
 /// Qualify the conservative transition bound for a Candle FLUX.1 (`flux1_schnell`, `flux1_dev`)
@@ -1099,22 +1040,6 @@ pub(crate) fn registered_prepare_execution(
         contract,
         context,
         registered_execution,
-    )
-}
-
-pub(crate) fn registered_begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        provider_id,
-        spec,
-        contract,
-        context,
-        registered_scope,
     )
 }
 
@@ -1839,15 +1764,19 @@ mod tests {
         .pop()
         .unwrap();
         fixture.context.selection.parameters.transformer_window_size = Some(1);
-        let mut scope =
-            registered_begin_request(crate::FLUX1_DEV_ID, &spec, &contract, &fixture.context)
+        let mut handle =
+            registered_prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &fixture.context)
                 .unwrap()
                 .unwrap();
-        scope.configure_request(&mut fixture.request).unwrap();
-        scope.materialize_transformer_window(0, 1).unwrap();
-        scope.materialize_transformer_window(56, 1).unwrap();
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
-        assert!(scope.finish(MemoryRunOutcome::Complete).is_err());
+        handle.apply_to_request(&mut fixture.request).unwrap();
+        {
+            use gen_core::PhaseObserver;
+            let mut observer = handle.execution().observer();
+            observer.on_materialize_transformer_window(0, 1).unwrap();
+            observer.on_materialize_transformer_window(56, 1).unwrap();
+        }
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
+        assert!(handle.finish(MemoryRunOutcome::Complete).is_err());
     }
 
     #[test]
@@ -2075,16 +2004,16 @@ mod tests {
             registered_safety_check(&spec, &contract, &exact_ctx),
             MemorySafetyDecision::Accept
         );
-        let mut exact_scope =
-            registered_begin_request(crate::FLUX1_DEV_ID, &spec, &contract, &exact_ctx)
+        let mut exact_handle =
+            registered_prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &exact_ctx)
                 .unwrap()
                 .unwrap();
         let mut exact_req = fixture.request.clone();
-        exact_scope.configure_request(&mut exact_req).unwrap();
+        exact_handle.apply_to_request(&mut exact_req).unwrap();
 
         // 2. One byte under (17,655,793,561 B): ordinary T2I (17,651,074,970 B) still admits,
         // but low_res_start is refused by BOTH registered_safety_check (when bound on context)
-        // AND the request validator (configure_request / apply_to_request, even on ordinary context):
+        // AND the request validator (apply_to_request / validate_admitted_request):
         let mut one_under_t2i_ctx = fixture.context.clone();
         one_under_t2i_ctx.budget = gen_core::MemoryBudget {
             total_bytes: gen_core::CANDLE_FLUX1_DEV_Q4_1024_CONDITIONAL_LOW_RES_PEAK_BYTES - 1,
@@ -2102,19 +2031,19 @@ mod tests {
             registered_safety_check(&spec, &contract, &one_under_low_res_ctx),
             MemorySafetyDecision::Reject { ref reason } if reason.contains("17655793562 B exceeds effective budget 17655793561 B by 1 B")
         ));
-        let mut one_under_scope =
-            registered_begin_request(crate::FLUX1_DEV_ID, &spec, &contract, &one_under_t2i_ctx)
+        let mut one_under_handle =
+            registered_prepare_execution(crate::FLUX1_DEV_ID, &spec, &contract, &one_under_t2i_ctx)
                 .unwrap()
                 .unwrap();
         let mut ordinary_req = fixture.request.clone();
         ordinary_req.features.low_res_start = None;
-        one_under_scope
-            .configure_request(&mut ordinary_req)
-            .expect("ordinary T2I configure_request must succeed");
+        one_under_handle
+            .apply_to_request(&mut ordinary_req)
+            .expect("ordinary T2I apply_to_request must succeed");
         let mut low_res_req = fixture.request.clone();
-        let err = one_under_scope
-            .configure_request(&mut low_res_req)
-            .expect_err("configure_request must refuse 1-byte-under low_res_start transition");
+        let err = one_under_handle
+            .apply_to_request(&mut low_res_req)
+            .expect_err("apply_to_request must refuse 1-byte-under low_res_start transition");
         assert!(
             err.to_string()
                 .contains("17655793562 B exceeds effective budget 17655793561 B by 1 B"),
@@ -2139,7 +2068,7 @@ mod tests {
             registered_safety_check(&spec, &contract, &unqualified_posture_ctx),
             MemorySafetyDecision::Accept
         );
-        let mut unqualified_scope = registered_begin_request(
+        let mut unqualified_handle = registered_prepare_execution(
             crate::FLUX1_DEV_ID,
             &spec,
             &contract,
@@ -2149,12 +2078,12 @@ mod tests {
         .unwrap();
         let mut ordinary_req = fixture.request.clone();
         ordinary_req.features.low_res_start = None;
-        unqualified_scope
-            .configure_request(&mut ordinary_req)
+        unqualified_handle
+            .apply_to_request(&mut ordinary_req)
             .expect("ordinary T2I under UnqualifiedRealEvidence must succeed");
         let mut low_res_req = fixture.request.clone();
-        let err = unqualified_scope
-            .configure_request(&mut low_res_req)
+        let err = unqualified_handle
+            .apply_to_request(&mut low_res_req)
             .expect_err("low_res_start under UnqualifiedRealEvidence must refuse fail-closed");
         assert!(
             err.to_string()
@@ -2163,7 +2092,7 @@ mod tests {
         );
 
         // 4. Posture-only context (`plan: None`) on an ordinary control-conditioned route
-        // (`overlay: Some("control")`) is accepted by safety_check and configure_request when the
+        // (`overlay: Some("control")`) is accepted by safety_check and apply_to_request when the
         // request is ordinary, and refused only when a plan is attached or the request enables
         // low_res_start:
         let control_spec = spec
@@ -2198,7 +2127,7 @@ mod tests {
             MemorySafetyDecision::Accept,
             "ordinary control-conditioned context with posture-only attachment must pass safety_check"
         );
-        let mut control_scope = registered_begin_request(
+        let mut control_handle = registered_prepare_execution(
             crate::FLUX1_DEV_ID,
             &control_spec,
             &control_contract,
@@ -2207,18 +2136,18 @@ mod tests {
         .unwrap()
         .unwrap();
         let mut ordinary_control_req = control_fixture.request.clone();
-        control_scope
-            .configure_request(&mut ordinary_control_req)
+        control_handle
+            .apply_to_request(&mut ordinary_control_req)
             .expect(
-                "ordinary control request with posture-only context must pass configure_request",
+                "ordinary control request with posture-only context must pass apply_to_request",
             );
         let mut low_res_control_req = control_fixture.request.clone();
         low_res_control_req.features.low_res_start =
             Some(gen_core::LowResStartSpec::new(4, Some(0.5)));
-        let control_err = control_scope
-            .configure_request(&mut low_res_control_req)
+        let control_err = control_handle
+            .apply_to_request(&mut low_res_control_req)
             .expect_err(
-                "control request enabling low_res_start must be refused at configure_request",
+                "control request enabling low_res_start must be refused at apply_to_request",
             );
         assert!(
             control_err.to_string().contains(

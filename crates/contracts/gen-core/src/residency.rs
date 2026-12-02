@@ -185,7 +185,7 @@ impl ComponentLifetimes {
 ///
 /// MLX flushes its allocator cache after a component drops. Candle deliberately does nothing here:
 /// its device synchronization is a fallible, request-local operation supplied as the
-/// `materialize_before_text_drop` closure to [`Residency::run_request_scoped`].
+/// `materialize_before_text_drop` closure to [`ResidencyStageDriver::run_two_phase`].
 pub trait ResidencyRuntime {
     type Error: From<Error>;
 
@@ -337,7 +337,7 @@ impl<Text, Heavy, R: ResidencyRuntime> Residency<Text, Heavy, R> {
 
     /// Construct request-scoped residency whose staged loaders can observe the active request's
     /// cancellation flag. The distinct warm aggregate remains request-independent; only loads that
-    /// occur inside [`Self::run_request_scoped`] receive the flag.
+    /// occur inside [`ResidencyStageDriver`] receive the flag.
     pub fn request_scoped_with_resident_cancelable(
         load_warm: impl Fn(bool) -> RuntimeResult<R, (Text, Heavy)> + Send + Sync + 'static,
         load_text: impl Fn(bool, &CancelFlag) -> RuntimeResult<R, Text> + Send + Sync + 'static,
@@ -501,7 +501,7 @@ impl<Text, Heavy, R: ResidencyRuntime> Residency<Text, Heavy, R> {
     }
 
     /// Evict a warm pair before a backend-specific multi-stage path starts loading its first phase.
-    /// Ordinary two-phase callers should use [`run_request_scoped`](Self::run_request_scoped), which
+    /// Ordinary two-phase callers should use [`ResidencyStageDriver`], which
     /// keeps the lifecycle lock for the whole request. This escape hatch is for already-established
     /// serialized video-like phase bodies whose order is intentionally not collapsed into this seam.
     pub fn evict_warm(&self) -> RuntimeResult<R, bool> {
@@ -554,7 +554,7 @@ impl<Text, Heavy, R: ResidencyRuntime> Residency<Text, Heavy, R> {
     /// before the prompt encode, so emitting from here produced back-to-back
     /// `Loading(TextEncoder)`/`Loading(Renderer)` ahead of the encode and left the
     /// conditioning/denoise boundary the memory contracts declare unobservable (sc-22738). The
-    /// `run_*_request_scoped` warm arms own that emission instead, gated on
+    /// `ResidencyStageDriver` warm arms own that emission instead, gated on
     /// [`Self::warm_needs_load`] so the events still mean "a load happened".
     fn ensure_warm_locked(
         &self,
@@ -624,90 +624,6 @@ impl<Text, Heavy, R: ResidencyRuntime> Residency<Text, Heavy, R> {
         Ok(())
     }
 
-    /// Compatibility entry point for fixed-policy providers.
-    #[allow(clippy::too_many_arguments)]
-    pub fn run<Encoded, Out>(
-        &self,
-        cancel: &CancelFlag,
-        use_pid: bool,
-        on_progress: &mut dyn FnMut(Progress),
-        encode: impl FnOnce(&Text) -> RuntimeResult<R, Encoded>,
-        materialize_before_text_drop: impl FnOnce(Option<&Encoded>) -> RuntimeResult<R, ()>,
-        render: impl FnOnce(&Heavy, Encoded, &mut dyn FnMut(Progress)) -> RuntimeResult<R, Out>,
-    ) -> RuntimeResult<R, Out> {
-        self.run_request_scoped(
-            self.default_stage_residency,
-            false,
-            cancel,
-            use_pid,
-            on_progress,
-            encode,
-            materialize_before_text_drop,
-            render,
-        )
-    }
-
-    /// Execute one request. `stage_residency` is the sole production lifecycle authority.
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_request_scoped<Encoded, Out>(
-        &self,
-        stage_residency: bool,
-        streamable: bool,
-        cancel: &CancelFlag,
-        use_pid: bool,
-        on_progress: &mut dyn FnMut(Progress),
-        encode: impl FnOnce(&Text) -> RuntimeResult<R, Encoded>,
-        materialize_before_text_drop: impl FnOnce(Option<&Encoded>) -> RuntimeResult<R, ()>,
-        render: impl FnOnce(&Heavy, Encoded, &mut dyn FnMut(Progress)) -> RuntimeResult<R, Out>,
-    ) -> RuntimeResult<R, Out> {
-        self.run_request_scoped_with_prepare(
-            stage_residency,
-            streamable,
-            cancel,
-            use_pid,
-            on_progress,
-            |_| Ok(()),
-            |text, ()| encode(text),
-            materialize_before_text_drop,
-            render,
-        )
-    }
-
-    /// Execute request preparation while holding the SAME exclusive lifecycle lock as encoding
-    /// and rendering. A staged request sheds any previous warm pair BEFORE preparation, so a
-    /// separate VLM cannot overlap the old resident image weights outside its admitted envelope.
-    /// Preparation runs before image components load, with cancellation checked on both sides.
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_request_scoped_with_prepare<Prepared, Encoded, Out>(
-        &self,
-        stage_residency: bool,
-        streamable: bool,
-        cancel: &CancelFlag,
-        use_pid: bool,
-        on_progress: &mut dyn FnMut(Progress),
-        prepare: impl FnOnce(&mut dyn FnMut(Progress)) -> RuntimeResult<R, Prepared>,
-        encode: impl FnOnce(&Text, Prepared) -> RuntimeResult<R, Encoded>,
-        materialize_before_text_drop: impl FnOnce(Option<&Encoded>) -> RuntimeResult<R, ()>,
-        render: impl FnOnce(&Heavy, Encoded, &mut dyn FnMut(Progress)) -> RuntimeResult<R, Out>,
-    ) -> RuntimeResult<R, Out> {
-        check_cancel::<R>(cancel)?;
-        let driver = ResidencyStageDriver::new(
-            self,
-            ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
-            stage_residency,
-            streamable,
-        )?;
-        driver.run_two_phase_with_prepare(
-            cancel,
-            use_pid,
-            on_progress,
-            prepare,
-            encode,
-            materialize_before_text_drop,
-            render,
-        )
-    }
-
     /// Run an established backend-specific staged body while keeping this owner's lifecycle lock.
     ///
     /// This is intentionally not a second phase-order driver: the backend closure retains its
@@ -725,130 +641,6 @@ impl<Text, Heavy, R: ResidencyRuntime> Residency<Text, Heavy, R> {
         let result = body();
         drop(warm);
         result
-    }
-}
-
-impl<Text, Heavy: StagedHeavy, R: ResidencyRuntime> Residency<Text, Heavy, R> {
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_staged<Encoded, Mid, Out>(
-        &self,
-        cancel: &CancelFlag,
-        use_pid: bool,
-        on_progress: &mut dyn FnMut(Progress),
-        encode: impl FnOnce(&Text) -> RuntimeResult<R, Encoded>,
-        materialize_encoded: impl FnOnce(Option<&Encoded>) -> RuntimeResult<R, ()>,
-        denoise: impl FnOnce(&Heavy, Encoded, &mut dyn FnMut(Progress)) -> RuntimeResult<R, Mid>,
-        materialize_mid: impl FnOnce(&Mid) -> RuntimeResult<R, ()>,
-        decode: impl FnOnce(
-            Heavy::DecodeView<'_>,
-            Mid,
-            &mut dyn FnMut(Progress),
-        ) -> RuntimeResult<R, Out>,
-    ) -> RuntimeResult<R, Out> {
-        self.run_staged_request_scoped(
-            self.default_stage_residency,
-            false,
-            cancel,
-            use_pid,
-            on_progress,
-            encode,
-            materialize_encoded,
-            denoise,
-            materialize_mid,
-            decode,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_staged_request_scoped<Encoded, Mid, Out>(
-        &self,
-        stage_residency: bool,
-        streamable: bool,
-        cancel: &CancelFlag,
-        use_pid: bool,
-        on_progress: &mut dyn FnMut(Progress),
-        encode: impl FnOnce(&Text) -> RuntimeResult<R, Encoded>,
-        materialize_encoded: impl FnOnce(Option<&Encoded>) -> RuntimeResult<R, ()>,
-        denoise: impl FnOnce(&Heavy, Encoded, &mut dyn FnMut(Progress)) -> RuntimeResult<R, Mid>,
-        materialize_mid: impl FnOnce(&Mid) -> RuntimeResult<R, ()>,
-        decode: impl FnOnce(
-            Heavy::DecodeView<'_>,
-            Mid,
-            &mut dyn FnMut(Progress),
-        ) -> RuntimeResult<R, Out>,
-    ) -> RuntimeResult<R, Out> {
-        // Keep an unused legacy FnOnce alive through the complete compatibility
-        // call, including errors where the new API invokes its None cleanup arm.
-        let mut legacy_mid = Some(materialize_mid);
-        self.run_staged_request_scoped_with_prepare(
-            stage_residency,
-            streamable,
-            cancel,
-            use_pid,
-            on_progress,
-            None::<fn() -> RuntimeResult<R, ()>>,
-            |_| Ok(()),
-            |text, ()| encode(text),
-            materialize_encoded,
-            denoise,
-            |mid| match mid {
-                Some(mid) => {
-                    legacy_mid
-                        .take()
-                        .expect("FnOnce materializer called at most once")(mid)
-                }
-                None => Ok(()),
-            },
-            decode,
-        )
-    }
-
-    /// Three-phase execution with exclusive preparation. A staged warm cache is
-    /// fenced (when supplied) and ACTUALLY evicted under the same mutex BEFORE
-    /// PUP/preparation. The new mid materializer also receives None on errors so
-    /// a backend can fence queued work without masking the primary error.
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_staged_request_scoped_with_prepare<Prepared, Encoded, Mid, Out, WarmFence>(
-        &self,
-        stage_residency: bool,
-        streamable: bool,
-        cancel: &CancelFlag,
-        use_pid: bool,
-        on_progress: &mut dyn FnMut(Progress),
-        synchronize_warm: Option<WarmFence>,
-        prepare: impl FnOnce(&mut dyn FnMut(Progress)) -> RuntimeResult<R, Prepared>,
-        encode: impl FnOnce(&Text, Prepared) -> RuntimeResult<R, Encoded>,
-        materialize_encoded: impl FnOnce(Option<&Encoded>) -> RuntimeResult<R, ()>,
-        denoise: impl FnOnce(&Heavy, Encoded, &mut dyn FnMut(Progress)) -> RuntimeResult<R, Mid>,
-        materialize_mid: impl FnOnce(Option<&Mid>) -> RuntimeResult<R, ()>,
-        decode: impl FnOnce(
-            Heavy::DecodeView<'_>,
-            Mid,
-            &mut dyn FnMut(Progress),
-        ) -> RuntimeResult<R, Out>,
-    ) -> RuntimeResult<R, Out>
-    where
-        WarmFence: FnOnce() -> RuntimeResult<R, ()>,
-    {
-        check_cancel::<R>(cancel)?;
-        let driver = ResidencyStageDriver::new(
-            self,
-            ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::ThreeStage),
-            stage_residency,
-            streamable,
-        )?;
-        driver.run_three_phase_with_prepare(
-            cancel,
-            use_pid,
-            on_progress,
-            synchronize_warm,
-            prepare,
-            encode,
-            materialize_encoded,
-            denoise,
-            materialize_mid,
-            decode,
-        )
     }
 }
 
@@ -1621,9 +1413,14 @@ mod tests {
             },
         );
         owner
-            .run_request_scoped(
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
                 false,
                 false,
+            )
+            .unwrap()
+            .run_two_phase(
                 &CancelFlag::new(),
                 false,
                 &mut |_| {},
@@ -1703,38 +1500,45 @@ mod tests {
                     }
                 },
             );
-            let result: Result<(), Error> = owner.run_staged_request_scoped_with_prepare(
-                true,
-                false,
-                &CancelFlag::new(),
-                false,
-                &mut |_| {},
-                None::<fn() -> Result<(), Error>>,
-                |_| Ok(()),
-                |_, ()| {
-                    if fault == "encode" {
-                        Err(Error::ProcessPoisoned(fault.into()))
-                    } else {
-                        Ok((fault == "load-heavy").then(|| EncodedDrop(encoded_drops_for_encode)))
-                    }
-                },
-                |_| {
-                    log.lock().unwrap().push("encoded-fence");
-                    Ok(())
-                },
-                |_, _, _| {
-                    if fault == "denoise" {
-                        Err(Error::ProcessPoisoned(fault.into()))
-                    } else {
+            let result: Result<(), Error> = owner
+                .stage_driver(
+                    None,
+                    ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::ThreeStage),
+                    true,
+                    false,
+                )
+                .unwrap()
+                .run_three_phase_with_prepare(
+                    &CancelFlag::new(),
+                    false,
+                    &mut |_| {},
+                    None::<fn() -> Result<(), Error>>,
+                    |_| Ok(()),
+                    |_, ()| {
+                        if fault == "encode" {
+                            Err(Error::ProcessPoisoned(fault.into()))
+                        } else {
+                            Ok((fault == "load-heavy")
+                                .then(|| EncodedDrop(encoded_drops_for_encode)))
+                        }
+                    },
+                    |_| {
+                        log.lock().unwrap().push("encoded-fence");
                         Ok(())
-                    }
-                },
-                |_| {
-                    log.lock().unwrap().push("mid-fence");
-                    Ok(())
-                },
-                |_, (), _| Err(Error::ProcessPoisoned(fault.into())),
-            );
+                    },
+                    |_, _, _| {
+                        if fault == "denoise" {
+                            Err(Error::ProcessPoisoned(fault.into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |_| {
+                        log.lock().unwrap().push("mid-fence");
+                        Ok(())
+                    },
+                    |_, (), _| Err(Error::ProcessPoisoned(fault.into())),
+                );
             assert!(matches!(result, Err(Error::ProcessPoisoned(ref detail)) if detail == fault));
             let expected = match fault {
                 "encode" => vec![],
@@ -1850,19 +1654,26 @@ mod tests {
                         |_| unreachable!(),
                         |_, _| unreachable!(),
                     );
-                owner.run_request_scoped(
-                    false,
-                    false,
-                    &CancelFlag::new(),
-                    false,
-                    &mut |_| {},
-                    |_| Ok(()),
-                    |_| {
-                        materialize_calls.fetch_add(1, Ordering::SeqCst);
-                        Ok(())
-                    },
-                    |_, _, _| Ok(()),
-                )
+                owner
+                    .stage_driver(
+                        None,
+                        ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
+                        false,
+                        false,
+                    )
+                    .and_then(|driver| {
+                        driver.run_two_phase(
+                            &CancelFlag::new(),
+                            false,
+                            &mut |_| {},
+                            |_| Ok(()),
+                            |_| {
+                                materialize_calls.fetch_add(1, Ordering::SeqCst);
+                                Ok(())
+                            },
+                            |_, _, _| Ok(()),
+                        )
+                    })
             } else {
                 let text_log = Arc::clone(&log);
                 let heavy_log = Arc::clone(&log);
@@ -1888,19 +1699,26 @@ mod tests {
                         }
                     },
                 );
-                owner.run_request_scoped(
-                    false,
-                    false,
-                    &CancelFlag::new(),
-                    false,
-                    &mut |_| {},
-                    |_| Err::<(), _>(Error::ProviderPoisoned(warm_fault.into())),
-                    |_| {
-                        materialize_calls.fetch_add(1, Ordering::SeqCst);
-                        Ok(())
-                    },
-                    |_, _, _| Ok(()),
-                )
+                owner
+                    .stage_driver(
+                        None,
+                        ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
+                        false,
+                        false,
+                    )
+                    .and_then(|driver| {
+                        driver.run_two_phase(
+                            &CancelFlag::new(),
+                            false,
+                            &mut |_| {},
+                            |_| Err::<(), _>(Error::ProviderPoisoned(warm_fault.into())),
+                            |_| {
+                                materialize_calls.fetch_add(1, Ordering::SeqCst);
+                                Ok(())
+                            },
+                            |_, _, _| Ok(()),
+                        )
+                    })
             };
             assert!(
                 matches!(result, Err(Error::ProviderPoisoned(ref detail)) if detail == warm_fault),
@@ -1961,38 +1779,45 @@ mod tests {
                     }
                 },
             );
-            let result: Result<(), Error> = owner.run_staged_request_scoped_with_prepare(
-                staged,
-                false,
-                &CancelFlag::new(),
-                false,
-                &mut |_| {},
-                None::<fn() -> Result<(), Error>>,
-                |_| Ok(()),
-                |_, ()| {
-                    if fault == "encode" {
-                        Err(Error::ProviderPoisoned(fault.into()))
-                    } else {
-                        Ok((fault == "load-heavy").then(|| EncodedDrop(encoded_drops_for_encode)))
-                    }
-                },
-                |_| {
-                    log.lock().unwrap().push("encoded-fence");
-                    Ok(())
-                },
-                |_, _, _| {
-                    if fault == "denoise" {
-                        Err(Error::ProviderPoisoned(fault.into()))
-                    } else {
+            let result: Result<(), Error> = owner
+                .stage_driver(
+                    None,
+                    ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::ThreeStage),
+                    staged,
+                    false,
+                )
+                .unwrap()
+                .run_three_phase_with_prepare(
+                    &CancelFlag::new(),
+                    false,
+                    &mut |_| {},
+                    None::<fn() -> Result<(), Error>>,
+                    |_| Ok(()),
+                    |_, ()| {
+                        if fault == "encode" {
+                            Err(Error::ProviderPoisoned(fault.into()))
+                        } else {
+                            Ok((fault == "load-heavy")
+                                .then(|| EncodedDrop(encoded_drops_for_encode)))
+                        }
+                    },
+                    |_| {
+                        log.lock().unwrap().push("encoded-fence");
                         Ok(())
-                    }
-                },
-                |_| {
-                    log.lock().unwrap().push("mid-fence");
-                    Ok(())
-                },
-                |_, (), _| Err(Error::ProviderPoisoned(fault.into())),
-            );
+                    },
+                    |_, _, _| {
+                        if fault == "denoise" {
+                            Err(Error::ProviderPoisoned(fault.into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |_| {
+                        log.lock().unwrap().push("mid-fence");
+                        Ok(())
+                    },
+                    |_, (), _| Err(Error::ProviderPoisoned(fault.into())),
+                );
             assert!(
                 matches!(result, Err(Error::ProviderPoisoned(ref detail)) if detail == fault),
                 "staged={staged} fault={fault}: {result:?}"
@@ -2061,9 +1886,14 @@ mod tests {
             },
         );
         owner
-            .run_request_scoped(
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
                 false,
                 false,
+            )
+            .unwrap()
+            .run_two_phase(
                 &CancelFlag::new(),
                 false,
                 &mut |_| {},
@@ -2082,9 +1912,14 @@ mod tests {
         let owner = prepared_three_owner(&log);
         let settings = (2032u32, 64u32, 7u32, 3.5f64, 2u32, vec![11u8, 7, 11]);
         let output = owner
-            .run_staged_request_scoped_with_prepare(
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::ThreeStage),
                 true,
                 false,
+            )
+            .unwrap()
+            .run_three_phase_with_prepare(
                 &CancelFlag::new(),
                 false,
                 &mut |_| {},
@@ -2158,23 +1993,29 @@ mod tests {
     fn prepared_three_phase_failed_warm_fence_retains_cache_and_never_prepares() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let owner = prepared_three_owner(&log);
-        let result: crate::Result<()> = owner.run_staged_request_scoped_with_prepare(
-            true,
-            false,
-            &CancelFlag::new(),
-            false,
-            &mut |_| {},
-            Some(|| {
-                log.lock().unwrap().push("failed-warm-fence");
-                Err(Error::Msg("warm fence failed".into()))
-            }),
-            |_| -> crate::Result<()> { panic!("PUP must not start") },
-            |_, ()| Ok(()),
-            |_| Ok(()),
-            |_, (), _| Ok(()),
-            |_| Ok(()),
-            |_, (), _| Ok(()),
-        );
+        let result: crate::Result<()> = owner
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::ThreeStage),
+                true,
+                false,
+            )
+            .unwrap()
+            .run_three_phase_with_prepare(
+                &CancelFlag::new(),
+                false,
+                &mut |_| {},
+                Some(|| {
+                    log.lock().unwrap().push("failed-warm-fence");
+                    Err(Error::Msg("warm fence failed".into()))
+                }),
+                |_| -> crate::Result<()> { panic!("PUP must not start") },
+                |_, ()| Ok(()),
+                |_| Ok(()),
+                |_, (), _| Ok(()),
+                |_| Ok(()),
+                |_, (), _| Ok(()),
+            );
         assert!(matches!(result,Err(Error::Msg(message))if message=="warm fence failed"));
         assert!(owner.warm.lock().unwrap().is_some());
         assert_eq!(*log.lock().unwrap(), vec!["failed-warm-fence"]);
@@ -2185,9 +2026,14 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let owner = prepared_three_owner(&log);
         let output = owner
-            .run_staged_request_scoped_with_prepare(
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::ThreeStage),
                 false,
                 false,
+            )
+            .unwrap()
+            .run_three_phase_with_prepare(
                 &CancelFlag::new(),
                 false,
                 &mut |_| {},
@@ -2214,27 +2060,33 @@ mod tests {
     fn prepared_three_phase_denoise_error_attempts_cleanup_without_masking_primary() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let owner = prepared_three_owner(&log);
-        let result: crate::Result<()> = owner.run_staged_request_scoped_with_prepare(
-            true,
-            false,
-            &CancelFlag::new(),
-            false,
-            &mut |_| {},
-            Some(|| Ok(())),
-            |_| Ok(()),
-            |_, ()| Ok(()),
-            |_| Ok(()),
-            |_, (), _| {
-                log.lock().unwrap().push("denoise-error");
-                Err(Error::Msg("primary denoise error".into()))
-            },
-            |mid: Option<&()>| {
-                assert!(mid.is_none());
-                log.lock().unwrap().push("mid-error-fence");
-                Err(Error::Msg("cleanup failure".into()))
-            },
-            |_, (), _| -> crate::Result<()> { panic!("decode after error") },
-        );
+        let result: crate::Result<()> = owner
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::ThreeStage),
+                true,
+                false,
+            )
+            .unwrap()
+            .run_three_phase_with_prepare(
+                &CancelFlag::new(),
+                false,
+                &mut |_| {},
+                Some(|| Ok(())),
+                |_| Ok(()),
+                |_, ()| Ok(()),
+                |_| Ok(()),
+                |_, (), _| {
+                    log.lock().unwrap().push("denoise-error");
+                    Err(Error::Msg("primary denoise error".into()))
+                },
+                |mid: Option<&()>| {
+                    assert!(mid.is_none());
+                    log.lock().unwrap().push("mid-error-fence");
+                    Err(Error::Msg("cleanup failure".into()))
+                },
+                |_, (), _| -> crate::Result<()> { panic!("decode after error") },
+            );
         assert!(matches!(result,Err(Error::Msg(message))if message=="primary denoise error"));
         let events = log.lock().unwrap();
         assert!(events.ends_with(&["denoise-error", "mid-error-fence", "drop-dit", "drop-ae"]));
@@ -2245,9 +2097,14 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let owner = prepared_owner(&log);
         let output = owner
-            .run_request_scoped_with_prepare(
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
                 true,
                 false,
+            )
+            .unwrap()
+            .run_two_phase_with_prepare(
                 &CancelFlag::new(),
                 false,
                 &mut |_| {},
@@ -2299,9 +2156,14 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let owner = prepared_owner(&log);
         owner
-            .run_request_scoped_with_prepare(
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
                 false,
                 false,
+            )
+            .unwrap()
+            .run_two_phase_with_prepare(
                 &CancelFlag::new(),
                 false,
                 &mut |_| {},
@@ -2330,20 +2192,26 @@ mod tests {
         for stage in [false, true] {
             let log = Arc::new(Mutex::new(Vec::new()));
             let owner = prepared_owner(&log);
-            let result: crate::Result<()> = owner.run_request_scoped_with_prepare(
-                stage,
-                false,
-                &CancelFlag::new(),
-                false,
-                &mut |_| {},
-                |_| {
-                    log.lock().unwrap().push("pup-error");
-                    Err::<(), _>(Error::Msg("primary preparation error".into()))
-                },
-                |_, ()| panic!("no image encode after failed preparation"),
-                |_| Err(Error::Msg("secondary materialization error".into())),
-                |_, (), _| panic!("no image render after failed preparation"),
-            );
+            let result: crate::Result<()> = owner
+                .stage_driver(
+                    None,
+                    ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
+                    stage,
+                    false,
+                )
+                .unwrap()
+                .run_two_phase_with_prepare(
+                    &CancelFlag::new(),
+                    false,
+                    &mut |_| {},
+                    |_| {
+                        log.lock().unwrap().push("pup-error");
+                        Err::<(), _>(Error::Msg("primary preparation error".into()))
+                    },
+                    |_, ()| panic!("no image encode after failed preparation"),
+                    |_| Err(Error::Msg("secondary materialization error".into())),
+                    |_, (), _| panic!("no image render after failed preparation"),
+                );
             assert!(
                 matches!(result, Err(Error::Msg(ref message)) if message == "primary preparation error")
             );
@@ -2370,21 +2238,27 @@ mod tests {
                 if cancel_before {
                     cancel.cancel();
                 }
-                let result: crate::Result<()> = owner.run_request_scoped_with_prepare(
-                    stage,
-                    false,
-                    &cancel,
-                    false,
-                    &mut |_| {},
-                    |_| {
-                        log.lock().unwrap().push("pup-cancel");
-                        cancel.cancel();
-                        Ok(())
-                    },
-                    |_, ()| panic!("no image encode after cancellation"),
-                    |_| panic!("no materialization after cancellation before image load"),
-                    |_, (), _| panic!("no image render after cancellation"),
-                );
+                let result: crate::Result<()> = owner
+                    .stage_driver(
+                        None,
+                        ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
+                        stage,
+                        false,
+                    )
+                    .unwrap()
+                    .run_two_phase_with_prepare(
+                        &cancel,
+                        false,
+                        &mut |_| {},
+                        |_| {
+                            log.lock().unwrap().push("pup-cancel");
+                            cancel.cancel();
+                            Ok(())
+                        },
+                        |_, ()| panic!("no image encode after cancellation"),
+                        |_| panic!("no materialization after cancellation before image load"),
+                        |_, (), _| panic!("no image render after cancellation"),
+                    );
                 assert!(matches!(result, Err(Error::Canceled)));
                 let expected = if cancel_before {
                     vec![]
@@ -2427,25 +2301,30 @@ mod tests {
         let cancel = CancelFlag::new();
 
         let run = |stage, log: &Arc<Mutex<Vec<&'static str>>>| {
-            residency.run_request_scoped(
-                stage,
-                false,
-                &cancel,
-                false,
-                &mut |_| {},
-                |_| {
-                    log.lock().unwrap().push("encode");
-                    Ok(())
-                },
-                |_| {
-                    log.lock().unwrap().push("materialize");
-                    Ok(())
-                },
-                |_, _, _| {
-                    log.lock().unwrap().push("render");
-                    Ok(())
-                },
-            )
+            residency
+                .stage_driver(
+                    None,
+                    ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
+                    stage,
+                    false,
+                )?
+                .run_two_phase(
+                    &cancel,
+                    false,
+                    &mut |_| {},
+                    |_| {
+                        log.lock().unwrap().push("encode");
+                        Ok(())
+                    },
+                    |_| {
+                        log.lock().unwrap().push("materialize");
+                        Ok(())
+                    },
+                    |_, _, _| {
+                        log.lock().unwrap().push("render");
+                        Ok(())
+                    },
+                )
         };
 
         run(false, &log).unwrap();
@@ -2481,25 +2360,30 @@ mod tests {
         let callbacks = AtomicUsize::new(0);
         let progress = Mutex::new(Vec::new());
         let run = |stage_residency, streamable| {
-            residency.run_request_scoped(
-                stage_residency,
-                streamable,
-                &CancelFlag::new(),
-                false,
-                &mut |event| progress.lock().unwrap().push(event),
-                |text| {
-                    callbacks.fetch_add(1, Ordering::SeqCst);
-                    Ok(*text)
-                },
-                |_| {
-                    callbacks.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                },
-                |heavy, encoded, _| {
-                    callbacks.fetch_add(1, Ordering::SeqCst);
-                    Ok(*heavy + encoded)
-                },
-            )
+            residency
+                .stage_driver(
+                    None,
+                    ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
+                    stage_residency,
+                    streamable,
+                )?
+                .run_two_phase(
+                    &CancelFlag::new(),
+                    false,
+                    &mut |event| progress.lock().unwrap().push(event),
+                    |text| {
+                        callbacks.fetch_add(1, Ordering::SeqCst);
+                        Ok(*text)
+                    },
+                    |_| {
+                        callbacks.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                    |heavy, encoded, _| {
+                        callbacks.fetch_add(1, Ordering::SeqCst);
+                        Ok(*heavy + encoded)
+                    },
+                )
         };
 
         for (stage_residency, streamable) in [(true, false), (false, true)] {
@@ -2544,16 +2428,21 @@ mod tests {
     fn every_residency_accessor_fails_closed_after_mutex_poisoning() {
         let residency = Residency::<u8, u8, Runtime>::request_scoped(|_| Ok(2), |_, _| Ok(3));
         let ordinary_run = || {
-            residency.run_request_scoped(
-                false,
-                false,
-                &CancelFlag::new(),
-                false,
-                &mut |_| {},
-                |text| Ok(*text),
-                |_| Ok(()),
-                |heavy, encoded, _| Ok(*heavy + encoded),
-            )
+            residency
+                .stage_driver(
+                    None,
+                    ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
+                    false,
+                    false,
+                )?
+                .run_two_phase(
+                    &CancelFlag::new(),
+                    false,
+                    &mut |_| {},
+                    |text| Ok(*text),
+                    |_| Ok(()),
+                    |heavy, encoded, _| Ok(*heavy + encoded),
+                )
         };
         assert_eq!(ordinary_run().unwrap(), 5);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2585,19 +2474,25 @@ mod tests {
         );
         let cancel = CancelFlag::new();
         let cancel_at_boundary = cancel.clone();
-        let result: Result<(), Error> = residency.run_request_scoped(
-            true,
-            false,
-            &cancel,
-            false,
-            &mut |_| {},
-            |_| Ok(4),
-            |_| {
-                cancel_at_boundary.cancel();
-                Ok(())
-            },
-            |_, _, _| Ok(()),
-        );
+        let result: Result<(), Error> = residency
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
+                true,
+                false,
+            )
+            .unwrap()
+            .run_two_phase(
+                &cancel,
+                false,
+                &mut |_| {},
+                |_| Ok(4),
+                |_| {
+                    cancel_at_boundary.cancel();
+                    Ok(())
+                },
+                |_, _, _| Ok(()),
+            );
 
         assert!(matches!(result, Err(Error::Canceled)));
         assert_eq!(heavy_loads.load(Ordering::SeqCst), 0);
@@ -2622,14 +2517,21 @@ mod tests {
         assert_eq!(warm_loads.load(Ordering::SeqCst), 0);
 
         let run = || {
-            residency.run(
-                &CancelFlag::new(),
-                false,
-                &mut |_| {},
-                |text| Ok(*text),
-                |_| Ok(()),
-                |heavy, encoded, _| Ok(*heavy + encoded),
-            )
+            residency
+                .stage_driver(
+                    None,
+                    ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
+                    false,
+                    false,
+                )?
+                .run_two_phase(
+                    &CancelFlag::new(),
+                    false,
+                    &mut |_| {},
+                    |text| Ok(*text),
+                    |_| Ok(()),
+                    |heavy, encoded, _| Ok(*heavy + encoded),
+                )
         };
         assert_eq!(run().unwrap(), 5);
         assert_eq!(run().unwrap(), 5);
@@ -2658,9 +2560,14 @@ mod tests {
         assert_eq!(heavy_loads.load(Ordering::SeqCst), 1);
 
         let output = residency
-            .run_request_scoped(
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
                 true,
                 false,
+            )
+            .unwrap()
+            .run_two_phase(
                 &CancelFlag::new(),
                 false,
                 &mut |_| {},
@@ -2690,16 +2597,22 @@ mod tests {
             |_| Ok(2),
             |_, _| Err(Error::Msg("heavy failed".into())),
         );
-        let result: Result<(), Error> = residency.run_request_scoped(
-            false,
-            false,
-            &CancelFlag::new(),
-            false,
-            &mut |_| {},
-            |_| Ok(()),
-            |_| Ok(()),
-            |_, _, _| Ok(()),
-        );
+        let result: Result<(), Error> = residency
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
+                false,
+                false,
+            )
+            .unwrap()
+            .run_two_phase(
+                &CancelFlag::new(),
+                false,
+                &mut |_| {},
+                |_| Ok(()),
+                |_| Ok(()),
+                |_, _, _| Ok(()),
+            );
         assert!(matches!(result, Err(Error::Msg(ref message)) if message == "heavy failed"));
         assert_eq!(WARM_FAILURE_CLEANUPS.load(Ordering::SeqCst), 1);
     }
@@ -2822,9 +2735,9 @@ mod tests {
     /// Every shipped MLX Mage-Flow tier runs `MemoryStrategy::Resident`, i.e. this arm. It used to
     /// emit `Loading(TextEncoder)` and `Loading(Renderer)` back to back from the warm *load*, so
     /// the conditioning/denoise boundary the memory contract declares did not exist on a cold
-    /// request, and no boundary at all existed on a warm one. Both `run_request_scoped` and
-    /// `run_staged_request_scoped` now open conditioning before the text component is touched and
-    /// the renderer phase after the prompt encode, on every request.
+    /// request, and no boundary at all existed on a warm one. Both `run_two_phase*` and
+    /// `run_three_phase*` on [`ResidencyStageDriver`] now open conditioning before the text
+    /// component is touched and the renderer phase after the prompt encode, on every request.
     fn warm_arm_boundary_log(
         residency: &Residency<u8, u8, Runtime>,
         log: &Arc<Mutex<Vec<&'static str>>>,
@@ -2833,9 +2746,14 @@ mod tests {
         let encode_log = Arc::clone(log);
         let render_log = Arc::clone(log);
         let output = residency
-            .run_request_scoped(
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
                 false,
                 false,
+            )
+            .unwrap()
+            .run_two_phase(
                 &CancelFlag::new(),
                 false,
                 &mut |progress| match progress {
@@ -2935,9 +2853,14 @@ mod tests {
             let denoise_log = Arc::clone(&log);
             let decode_log = Arc::clone(&log);
             residency
-                .run_staged_request_scoped(
+                .stage_driver(
+                    None,
+                    ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::ThreeStage),
                     stage_residency,
                     false,
+                )
+                .unwrap()
+                .run_three_phase_with_prepare(
                     &CancelFlag::new(),
                     false,
                     &mut |progress| match progress {
@@ -2955,7 +2878,9 @@ mod tests {
                         }
                         _ => {}
                     },
-                    |text| {
+                    None::<fn() -> crate::Result<()>>,
+                    |_| Ok(()),
+                    |text, ()| {
                         encode_log.lock().unwrap().push("encode");
                         Ok(*text)
                     },

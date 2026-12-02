@@ -178,13 +178,14 @@ impl Generator for Mock {
             audio: None,
         })
     }
-    fn generate_with_scoped_execution_report(
+    fn generate_with_memory_execution(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn MemoryRequestScope>,
+        _execution: Option<&crate::PreparedMemoryExecution>,
+        observer: Option<&mut dyn crate::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<CompletedGeneration> {
-        let scope = scope.expect("normal planned runner supplies a phase scope");
+        let observer = observer.expect("normal planned runner supplies a phase observer");
         let identity = RenderPhaseIdentity {
             pass: 0,
             phase: 0,
@@ -196,9 +197,9 @@ impl Generator for Mock {
                 reference_count: 1,
             },
         };
-        scope.enter_video_phase(&identity, self.latent_frames)?;
+        observer.on_enter_video_phase(&identity, self.latent_frames)?;
         let report = self.generate_with_execution_report(req, on_progress)?;
-        scope.leave_phase(MemoryPhase::Denoise)?;
+        observer.on_leave_phase(MemoryPhase::Denoise)?;
         Ok(report)
     }
 }
@@ -229,7 +230,7 @@ fn registry_video_provider_keeps_phase_scope_and_prepared_file_guard() {
     let mut scope = BorrowedScope::default();
     let mut progress = 0;
     provider
-        .generate_video_planned_with_execution_report(&req, &plan, Some(&mut scope), &mut |_| {
+        .generate_video_planned_with_execution(&req, &plan, None, Some(&mut scope), &mut |_| {
             assert!(crate::CheckpointReceiptScope::current().is_some());
             progress += 1;
         })
@@ -238,19 +239,22 @@ fn registry_video_provider_keeps_phase_scope_and_prepared_file_guard() {
     assert_eq!(scope.events, [true, false]);
     assert!(crate::CheckpointReceiptScope::current().is_none());
 
-    let result =
-        provider.generate_with_scoped_execution_report(&req, Some(&mut scope), &mut |_| {
-            assert!(crate::CheckpointReceiptScope::current().is_some());
-            std::fs::write(&path, b"replaced during callback").unwrap();
-        });
+    let result = provider.generate_with_memory_execution(&req, None, Some(&mut scope), &mut |_| {
+        assert!(crate::CheckpointReceiptScope::current().is_some());
+        std::fs::write(&path, b"replaced during callback").unwrap();
+    });
     assert!(result.is_err());
     assert_eq!(scope.events, [true, false, true, false]);
     assert!(provider.validate_video_plan(&plan, &req).is_err());
     assert!(provider.video_memory_evidence_tier(&plan, &req).is_err());
     assert!(provider
-        .generate_video_planned_with_execution_report(&req, &plan, Some(&mut scope), &mut |_| {
-            panic!("changed source reached provider")
-        })
+        .generate_video_planned_with_execution(
+            &req,
+            &plan,
+            None,
+            Some(&mut scope),
+            &mut |_| panic!("changed source reached provider"),
+        )
         .is_err());
     assert_eq!(scope.events.len(), 4);
 }
@@ -270,7 +274,7 @@ fn cached_placement_and_real_pixels_are_bound_before_provider_work() {
         .unwrap();
     let admitted = plan.bind_admission(&spec, None, &req).unwrap();
     let execute = |model: &Mock, req: &GenerationRequest| {
-        model.generate_video_planned_with_execution_report(req, &admitted, None, &mut |_| {})
+        model.generate_video_planned_with_execution(req, &admitted, None, None, &mut |_| {})
     };
     assert!(execute(&previous, &req).is_err());
     actual.desc.backend = "other";
@@ -426,16 +430,16 @@ fn resident_defaults_preserve_optional_scope_and_optimized_requires_one() {
     let mock = Mock::new(&spec);
     let bound = plan.bind_admission(&spec, Some(&context), &req).unwrap();
     assert!(mock
-        .begin_memory_strategy_request(&context)
+        .prepare_memory_execution(&req, &context, None)
         .unwrap()
         .is_none());
     assert!(mock
-        .generate_video_planned_with_execution_report(&req, &bound, None, &mut |_| {})
+        .generate_video_planned_with_execution(&req, &bound, None, None, &mut |_| {})
         .is_ok());
     context.selection.strategy = MemoryStrategy::StagedResidency;
     let forged = plan.bind_admission(&spec, Some(&context), &req).unwrap();
     assert!(mock
-        .generate_video_planned_with_execution_report(&req, &forged, None, &mut |_| {})
+        .generate_video_planned_with_execution(&req, &forged, None, None, &mut |_| {})
         .is_err());
     assert_eq!(mock.forward_calls.get(), 1);
     let mut mock = mock;
@@ -457,16 +461,20 @@ fn resident_defaults_preserve_optional_scope_and_optimized_requires_one() {
     let mut req = req;
     let selected = contract.generation_memory(&context.selection);
     req.memory = selected;
-    mock.contract = Some(contract);
+    mock.contract = Some(contract.clone());
     let bound = plan.bind_admission(&spec, Some(&context), &req).unwrap();
     assert!(mock
-        .generate_video_planned_with_execution_report(&req, &bound, None, &mut |_| {})
+        .generate_video_planned_with_execution(&req, &bound, None, None, &mut |_| {})
         .is_err());
+    let execution = crate::PreparedMemoryExecution::from_contract(&contract, &context)
+        .unwrap()
+        .with_default_frames(5);
     let mut borrowed = BorrowedScope::default();
     assert!(mock
-        .generate_video_planned_with_execution_report(
+        .generate_video_planned_with_execution(
             &req,
             &bound,
+            Some(&execution),
             Some(&mut borrowed),
             &mut |_| {}
         )
@@ -475,9 +483,10 @@ fn resident_defaults_preserve_optional_scope_and_optimized_requires_one() {
     req.memory = None;
     let incorrectly_configured = plan.bind_admission(&spec, Some(&context), &req).unwrap();
     assert!(mock
-        .generate_video_planned_with_execution_report(
+        .generate_video_planned_with_execution(
             &req,
             &incorrectly_configured,
+            Some(&execution),
             Some(&mut borrowed),
             &mut |_| {}
         )
@@ -489,31 +498,20 @@ fn resident_defaults_preserve_optional_scope_and_optimized_requires_one() {
 struct BorrowedScope {
     events: Vec<bool>,
 }
-impl MemoryRequestScope for BorrowedScope {
-    fn configure_request(&mut self, _: &mut GenerationRequest) -> Result<()> {
-        panic!("caller owns configure")
-    }
-    fn finish(&mut self, _: MemoryRunOutcome) -> Result<()> {
-        panic!("caller owns finish")
-    }
-    fn enter_phase(&mut self, phase: MemoryPhase) -> Result<()> {
+impl crate::PhaseObserver for BorrowedScope {
+    fn on_enter_phase(
+        &mut self,
+        phase: MemoryPhase,
+        _identity: &RenderPhaseIdentity,
+    ) -> Result<()> {
         assert_eq!(phase, MemoryPhase::Denoise);
         self.events.push(true);
         Ok(())
     }
-    fn leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
+    fn on_leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
         assert_eq!(phase, MemoryPhase::Denoise);
         self.events.push(false);
         Ok(())
-    }
-    fn configure_decode(&mut self, _: u32, _: u32, _: MemoryGeometry) -> Result<()> {
-        unreachable!()
-    }
-    fn configure_attention(&mut self, _: u32) -> Result<()> {
-        unreachable!()
-    }
-    fn materialize_transformer_window(&mut self, _: u32, _: u32) -> Result<()> {
-        unreachable!()
     }
 }
 

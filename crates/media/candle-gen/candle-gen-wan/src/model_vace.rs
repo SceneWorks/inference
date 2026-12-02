@@ -530,18 +530,6 @@ impl Generator for WanVaceGenerator {
         )
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        match &self.i2v_memory {
-            Some(prepared) => {
-                crate::i2v_memory_strategy::begin_request(prepared, self.device.clone(), context)
-            }
-            None => Ok(None),
-        }
-    }
-
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,

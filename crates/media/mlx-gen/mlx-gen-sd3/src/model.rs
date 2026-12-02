@@ -373,25 +373,8 @@ impl Generator for Sd3Large {
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
         mlx_gen::image_execution::without_capture(|| {
             let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-            self.generate_planned(req, &plan, None, on_progress)
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
         })
-    }
-
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
-        let output = self.generate_planned_with_observer(req, plan, None, observer, on_progress)?;
-        let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
-        report.low_res_start = plan.low_res_start_execution_report("f32", 4, "base_mmdit")?;
-        Ok(report)
     }
 
     fn generate_planned_with_memory_execution(
@@ -428,17 +411,6 @@ impl Generator for Sd3Large {
         )
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        let Some(contract) = self.memory_strategy.as_ref() else {
-            return Ok(None);
-        };
-        crate::memory_strategy::begin_request(&self.loaded_spec, contract, context)
-    }
-
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -458,20 +430,6 @@ impl Generator for Sd3Large {
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
         self.generate_planned_with_execution(req, &plan, None, None, on_progress)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
-        self.generate_planned_with_execution(req, plan, None, observer, on_progress)
     }
 
     fn generate_planned_with_execution(
@@ -512,7 +470,7 @@ impl Generator for Sd3Large {
 }
 
 impl Sd3Large {
-    /// The rich-`Result` body behind [`Generator::generate_planned`]. The staged residency lifecycle
+    /// The rich-`Result` body behind [`Generator::generate_planned_with_memory_execution`]. The staged residency lifecycle
     /// (triple-TE encode → **drop the three encoders** when staged → load the MMDiT/VAE → denoise →
     /// shed MMDiT → decode → free the heavy bundle) is driven by [`ResidencyStageDriver::run_three_phase_with_prepare`]
     /// and [`mlx_gen::gen_core::RenderRun`], which own the eval/drop/clear discipline, the stage-boundary
@@ -915,18 +873,12 @@ fn projected_conditioning_bytes(root: &std::path::Path) -> Option<u64> {
 }
 
 macro_rules! memory_registration {
-    ($registration:ident, $behavior:ident, $execution:ident, $provider_id:expr) => {
+    ($registration:ident, $execution:ident, $provider_id:expr) => {
         pub(crate) const $registration: mlx_gen::gen_core::MemoryRegistration =
             mlx_gen::gen_core::MemoryRegistration {
                 provider_id: $provider_id,
                 contract: |spec| crate::memory_strategy::contract_for($provider_id, spec),
                 safety_check: crate::memory_strategy::safety_check,
-            };
-        pub(crate) const $behavior: mlx_gen::gen_core::MemoryBehaviorRegistration =
-            mlx_gen::gen_core::MemoryBehaviorRegistration {
-                provider_id: $provider_id,
-                valid_fixtures: crate::memory_strategy::registered_fixture,
-                begin_request: crate::memory_strategy::registered_begin_request,
             };
         pub(crate) const $execution: mlx_gen::gen_core::MemoryExecutionRegistration =
             mlx_gen::gen_core::MemoryExecutionRegistration {
@@ -937,21 +889,14 @@ macro_rules! memory_registration {
     };
 }
 
-memory_registration!(
-    LARGE_MEMORY_REGISTRATION,
-    LARGE_MEMORY_BEHAVIOR,
-    LARGE_MEMORY_EXECUTION,
-    MODEL_ID
-);
+memory_registration!(LARGE_MEMORY_REGISTRATION, LARGE_MEMORY_EXECUTION, MODEL_ID);
 memory_registration!(
     TURBO_MEMORY_REGISTRATION,
-    TURBO_MEMORY_BEHAVIOR,
     TURBO_MEMORY_EXECUTION,
     TURBO_MODEL_ID
 );
 memory_registration!(
     MEDIUM_MEMORY_REGISTRATION,
-    MEDIUM_MEMORY_BEHAVIOR,
     MEDIUM_MEMORY_EXECUTION,
     MEDIUM_MODEL_ID
 );
@@ -964,7 +909,6 @@ pub(crate) fn route_large() -> mlx_gen::gen_core::RouteRecord {
     .with_render_plan(|spec, req| compile_base(Sd3Variant::Large, spec, req))
     .with_memory_registration(LARGE_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(LARGE_MEMORY_BEHAVIOR)
     .with_memory_execution_registration(LARGE_MEMORY_EXECUTION);
     route
 }
@@ -978,7 +922,6 @@ pub(crate) fn route_turbo() -> mlx_gen::gen_core::RouteRecord {
     .with_render_plan(|spec, req| compile_base(Sd3Variant::LargeTurbo, spec, req))
     .with_memory_registration(TURBO_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR)
     .with_memory_execution_registration(TURBO_MEMORY_EXECUTION);
     route
 }
@@ -992,7 +935,6 @@ pub(crate) fn route_medium() -> mlx_gen::gen_core::RouteRecord {
     .with_render_plan(|spec, req| compile_base(Sd3Variant::Medium, spec, req))
     .with_memory_registration(MEDIUM_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(MEDIUM_MEMORY_BEHAVIOR)
     .with_memory_execution_registration(MEDIUM_MEMORY_EXECUTION);
     route
 }

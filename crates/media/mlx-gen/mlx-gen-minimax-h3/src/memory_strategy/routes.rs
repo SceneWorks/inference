@@ -31,8 +31,8 @@ pub(super) fn routes() -> Vec<(MemoryMode, u32)> {
 
 /// Admit a bounded-decode geometry — **the** rung-2 predicate, and the only one.
 ///
-/// Both admission seams call this: `route_gate` (the `safety_check` half) and the request scope's
-/// `decode_validator` (the `configure_decode` half). Sharing one predicate is not tidiness — it is
+/// Both admission seams enforce this: `route_gate` (the `safety_check` half) and decode geometry
+/// validation (`validate_decode_geometry`). Sharing one predicate is not tidiness — it is
 /// what stops the pair drifting, which is the failure this family has already shipped twice, most
 /// recently when `encode_clip` hardcoded its tile constants while `decode_clip` read `self.tiling`
 /// so `disable_tiling()` disabled only half the VAE (sc-19008).
@@ -233,79 +233,6 @@ pub fn registered_fixture(
         .collect()
 }
 
-pub(super) fn begin_request_with_cleanup(
-    contract: &MemoryProviderContract,
-    tier: MemoryNumericTier,
-    context: &MemoryRunContext,
-    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::request_scope::begin_scope(
-        safety_check_at_tier(contract, tier, context),
-        cleanup,
-        move || {
-            let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-                MODEL_ID,
-                context.geometry,
-                contract.generation_memory(&context.selection),
-                context.use_pid,
-                DIT_BLOCKS as usize,
-                // sc-18660. The same predicate the `safety_check` route gate uses, so `configure_decode`
-                // and admission cannot disagree about what is legal.
-                |_use_pid, edge, overlap| validate_decode_geometry(edge, overlap),
-            )?;
-            // sc-18662. **Declaration is not enforcement.** Publishing `transformer_window_sizes` without
-            // this leaves `materialize_transformer_window` refusing every window the contract just
-            // advertised — the registry conformance walk drives the declared parameter through the scope and
-            // caught exactly that. Guarded by contract-aware `engages` rather than an ordinal compare, so a
-            // resident load (where rung 4 is `Missing`) never admits a window.
-            config.transformer_window = contract
-                .engages(
-                    context.selection.strategy,
-                    MemoryStrategy::BoundedTransformerResidency,
-                )
-                .then(|| {
-                    context
-                        .selection
-                        .parameters
-                        .transformer_window_size
-                        .unwrap_or(TRANSFORMER_WINDOW_SIZE)
-                });
-            Ok(config)
-        },
-    )
-}
-
-/// Registry-facing entry point: no device cleanup, because the weights-free probe never allocated.
-pub fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        MODEL_ID,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-pub(super) fn registered_scope(
-    _provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    tier: MemoryNumericTier,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_with_cleanup(
-        contract,
-        tier,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::None,
-    )
-}
-
 pub fn component_lifetimes() -> mlx_gen::gen_core::ComponentLifetimes {
     mlx_gen::gen_core::ComponentLifetimes::from_residency_surface(
         &crate::model::route().structure.residency,
@@ -400,22 +327,13 @@ pub fn prepare_execution(
     )
 }
 
-/// Production entry point: terminal cleanup drains the MLX allocator cache.
-///
-/// This is what `Generator::begin_memory_strategy_request` calls on the loaded generator (sc-18650).
-/// Until that override existed the function was reachable from nothing: the macro-emitted
-/// `impl Generator` left the trait default in the vtable slot, so a shipped render opened no scope.
-pub fn begin_request(
-    contract: &MemoryProviderContract,
-    tier: MemoryNumericTier,
-    context: &MemoryRunContext,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_with_cleanup(
-        contract,
-        tier,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::Device,
-    )
+#[cfg(test)]
+pub(super) fn execution_observer(
+    execution: &mlx_gen::gen_core::PreparedMemoryExecution,
+) -> mlx_gen::gen_core::PreparedExecutionObserver<'_> {
+    execution
+        .observer()
+        .with_decode_validator(|_, edge, overlap| validate_decode_geometry(edge, overlap))
 }
 
 /// Request-only sparse estimate; off leaves the dense memory contract byte-for-byte unchanged.

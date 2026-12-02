@@ -313,9 +313,14 @@ mod tests {
         let _stub = reset_counters();
         let residency = Residency::request_scoped(|_| Ok(2u8), |_, _| Ok(3u8));
         let output = residency
-            .run_request_scoped(
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(gen_core::StagedWeightSchedule::TwoStage),
                 true,
                 false,
+            )
+            .unwrap()
+            .run_two_phase(
                 &CancelFlag::new(),
                 false,
                 &mut |_| {},
@@ -337,16 +342,23 @@ mod tests {
         let _stub = reset_counters();
         let residency = Residency::request_scoped(|_| Ok(2u8), |_, _| Ok(3u8));
         let run = |stage| -> Result<u8> {
-            residency.run_request_scoped(
-                stage,
-                false,
-                &CancelFlag::new(),
-                false,
-                &mut |_| {},
-                |text| Ok(*text),
-                |_| Ok(()),
-                |heavy, encoded, _| Ok(*heavy + encoded),
-            )
+            residency
+                .stage_driver(
+                    None,
+                    ComponentLifetimes::for_staged_schedule(
+                        gen_core::StagedWeightSchedule::TwoStage,
+                    ),
+                    stage,
+                    false,
+                )?
+                .run_two_phase(
+                    &CancelFlag::new(),
+                    false,
+                    &mut |_| {},
+                    |text| Ok(*text),
+                    |_| Ok(()),
+                    |heavy, encoded, _| Ok(*heavy + encoded),
+                )
         };
         assert_eq!(run(false).unwrap(), 5);
         assert_eq!(run(true).unwrap(), 5);
@@ -358,16 +370,22 @@ mod tests {
     fn staged_error_still_flushes_the_loaded_phase() {
         let _stub = reset_counters();
         let residency = Residency::<u8, u8>::request_scoped(|_| Ok(2), |_, _| Ok(3));
-        let output: Result<()> = residency.run_request_scoped(
-            true,
-            false,
-            &CancelFlag::new(),
-            false,
-            &mut |_| {},
-            |_| -> Result<u8> { Err(Error::Msg("encode failed".into())) },
-            |_| Ok(()),
-            |_, _, _| Ok(()),
-        );
+        let output: Result<()> = residency
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(gen_core::StagedWeightSchedule::TwoStage),
+                true,
+                false,
+            )
+            .unwrap()
+            .run_two_phase(
+                &CancelFlag::new(),
+                false,
+                &mut |_| {},
+                |_| -> Result<u8> { Err(Error::Msg("encode failed".into())) },
+                |_| Ok(()),
+                |_, _, _| Ok(()),
+            );
         assert!(matches!(output, Err(Error::Msg(ref message)) if message == "encode failed"));
         assert_eq!(stub::release_points(), 1);
         assert_eq!(stub::sweeps(), SWEEPS_PER_RELEASE);
@@ -403,16 +421,22 @@ mod tests {
             move |_| Ok(DropWitness(Arc::clone(&drops_text))),
             |_, _| Ok(3),
         );
-        let output: Result<()> = residency.run_request_scoped(
-            true,
-            false,
-            &CancelFlag::new(),
-            false,
-            &mut |_| {},
-            |_| Err::<u8, _>(Error::ProviderPoisoned("provider wedged".into())),
-            |_| Ok(()),
-            |_, _, _| Ok(()),
-        );
+        let output: Result<()> = residency
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(gen_core::StagedWeightSchedule::TwoStage),
+                true,
+                false,
+            )
+            .unwrap()
+            .run_two_phase(
+                &CancelFlag::new(),
+                false,
+                &mut |_| {},
+                |_| Err::<u8, _>(Error::ProviderPoisoned("provider wedged".into())),
+                |_| Ok(()),
+                |_, _, _| Ok(()),
+            );
         assert!(
             matches!(output, Err(Error::ProviderPoisoned(ref message)) if message == "provider wedged")
         );

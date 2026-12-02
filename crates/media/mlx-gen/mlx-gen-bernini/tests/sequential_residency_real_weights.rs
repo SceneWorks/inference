@@ -165,7 +165,7 @@ fn staged_peak_bounds_below_whole_model_sum() {
 /// the contract admits. Both render the same request, so a peak drop that comes with a changed image
 /// is a regression, not a saving.
 ///
-/// Driving it through `begin_memory_strategy_request` is the point: that is the seam the worker uses,
+/// Driving it through `prepare_memory_execution` is the point: that is the seam the worker uses,
 /// and until sc-18609 the loaded generator did not implement it at all, so an evidence run that set
 /// `req.memory` directly would have measured a mechanism no production route could select.
 ///

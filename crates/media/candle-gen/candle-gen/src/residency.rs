@@ -237,9 +237,15 @@ mod tests {
 
         let warm_sync_calls = std::cell::Cell::new(0);
         let warm_residency = Residency::<u8, u8>::request_scoped(|_| Ok(2), |_, _| Ok(3));
-        let warm_result: Result<()> = warm_residency.run_request_scoped(
-            false,
-            false,
+        let warm_driver = warm_residency
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(gen_core::StagedWeightSchedule::TwoStage),
+                false,
+                false,
+            )
+            .unwrap();
+        let warm_result: Result<()> = warm_driver.run_two_phase(
             &CancelFlag::new(),
             false,
             &mut |_| {},
@@ -360,9 +366,13 @@ mod tests {
             },
         );
         let run = |stage| {
-            residency.run_request_scoped(
+            let driver = residency.stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(gen_core::StagedWeightSchedule::TwoStage),
                 stage,
                 false,
+            )?;
+            driver.run_two_phase(
                 &CancelFlag::new(),
                 false,
                 &mut |_| {},

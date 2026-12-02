@@ -12,8 +12,8 @@ use candle_gen::gen_core::RouteMemoryDerivationMode;
 use candle_gen::gen_core::{
     self, GenerationRequest, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture,
     MemoryBehaviorRoute, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategySupport, Quant, ResidentRequestMemory, RouteAttentionMemorySpec,
+    MemoryProviderContract, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
+    MemoryStrategySupport, Quant, ResidentRequestMemory, RouteAttentionMemorySpec,
     RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
     RouteControlOverlayRule, RouteCudaCapabilityMode, RouteCudaWindowMaterialization,
     RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
@@ -639,52 +639,6 @@ fn registered_safety_check(
     }
 }
 
-fn begin(
-    contract: &MemoryProviderContract,
-    loaded_tier: MemoryNumericTier,
-    expected_overlay: Option<&str>,
-    device: Device,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    if let MemorySafetyDecision::Reject { reason } =
-        safety_check(contract, loaded_tier, expected_overlay, context)
-    {
-        return Err(gen_core::Error::Unsupported(reason));
-    }
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        LTX_2_5_DISTILLED_MODEL_ID,
-        device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        false,
-        48,
-        |_use_pid, edge, overlap| validate_decode(Some(edge), Some(overlap)),
-    )?;
-    config.default_frames = DEFAULT_FRAMES;
-    if contract.engages_selection(&context.selection, MemoryStrategy::BoundedAttention) {
-        config.attention_chunk_size = context.selection.parameters.attention_chunk_size;
-    }
-    if contract.engages_selection(
-        &context.selection,
-        MemoryStrategy::BoundedTransformerResidency,
-    ) {
-        config.transformer_window = context.selection.parameters.transformer_window_size;
-    }
-    Ok(Some(Box::new(
-        candle_gen::request_scope::CandleRequestScopeCore::new(config),
-    )))
-}
-
-pub(crate) fn begin_request(
-    contract: &MemoryProviderContract,
-    loaded_tier: MemoryNumericTier,
-    expected_overlay: Option<&str>,
-    device: Device,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin(contract, loaded_tier, expected_overlay, device, context)
-}
-
 pub(crate) fn prepare_execution(
     contract: &MemoryProviderContract,
     loaded_tier: MemoryNumericTier,
@@ -719,26 +673,6 @@ pub(crate) fn prepare_execution(
             .with_transformer_window(context.selection.parameters.transformer_window_size);
     }
     Ok(Some(plan.into_handle()))
-}
-
-fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    match registered_contract_matches(spec, contract) {
-        Ok(true) => begin(
-            contract,
-            resolved_numeric_tier(spec)?,
-            gen_core::adapter_stack_identity(&spec.adapters).as_deref(),
-            Device::Cpu,
-            context,
-        ),
-        Ok(false) => Err(gen_core::Error::Unsupported(format!(
-            "{LTX_2_5_DISTILLED_MODEL_ID}: caller contract differs from the exact registered load contract"
-        ))),
-        Err(error) => Err(error),
-    }
 }
 
 fn registered_prepare_execution(
@@ -808,14 +742,6 @@ pub(crate) const LTX_2_5_DISTILLED_MEMORY_REGISTRATION: gen_core::MemoryRegistra
         provider_id: LTX_2_5_DISTILLED_MODEL_ID,
         contract: memory_strategy_contract,
         safety_check: registered_safety_check,
-    };
-
-/// Executable weights-free request-scope behavior for every implemented optimized rung.
-pub(crate) const LTX_2_5_DISTILLED_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: LTX_2_5_DISTILLED_MODEL_ID,
-        valid_fixtures: registered_valid_fixtures,
-        begin_request: registered_begin_request,
     };
 
 pub(crate) const fn ltx_2_5_distilled_memory_execution() -> gen_core::MemoryExecutionRegistration {
@@ -1282,7 +1208,7 @@ mod tests {
         );
         assert!(crate::route_ltx_2_5().structure.memory_contract.is_some());
         assert_eq!(
-            LTX_2_5_DISTILLED_MEMORY_BEHAVIOR.provider_id,
+            ltx_2_5_distilled_memory_execution().provider_id,
             LTX_2_5_DISTILLED_MODEL_ID
         );
         assert_ne!(
@@ -1331,11 +1257,10 @@ mod tests {
         }
     }
 
-    /// sc-27307: registry admission and `begin_request` decide a production contract the same way.
-    /// `begin_request` accepted only the weights-free witness, so a production contract the registry
-    /// safety check admitted was refused when its scope began.
+    /// sc-27307: registry admission and `prepare_execution` decide a production contract the same
+    /// way.
     #[test]
-    fn registered_begin_request_admits_the_production_contract_registry_safety_admits() {
+    fn registered_prepare_execution_admits_the_production_contract_registry_safety_admits() {
         let directory = tempfile::tempdir().unwrap();
         let load = physical_spec(directory.path(), false, true);
         let contract = memory_strategy_contract(&load).unwrap();
@@ -1356,7 +1281,7 @@ mod tests {
             registered_safety_check(&load, &contract, &context),
             MemorySafetyDecision::Accept
         );
-        assert!(registered_begin_request(&load, &contract, &context)
+        assert!(registered_prepare_execution(&load, &contract, &context)
             .unwrap()
             .is_some());
         let mut crossed = contract.clone();
@@ -1365,7 +1290,7 @@ mod tests {
             registered_safety_check(&load, &crossed, &context),
             MemorySafetyDecision::Reject { .. }
         ));
-        assert!(registered_begin_request(&load, &crossed, &context).is_err());
+        assert!(registered_prepare_execution(&load, &crossed, &context).is_err());
     }
 
     #[test]
@@ -1662,7 +1587,7 @@ mod tests {
         context.geometry.width = 512;
         context.geometry.height = 512;
         context.geometry.frames = 17;
-        let mut scope = begin(
+        let mut handle = prepare_execution(
             &contract,
             resolved_numeric_tier(&load).unwrap(),
             None,
@@ -1678,7 +1603,7 @@ mod tests {
             frames: Some(17),
             ..Default::default()
         };
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
         let execution = transformer_execution(&request, Some(&contract), false).unwrap();
         assert_eq!(
             execution.attention_chunk_size,
@@ -1770,7 +1695,7 @@ mod tests {
             registered_safety_check(&load, &wrong_contract, context),
             MemorySafetyDecision::Reject { .. }
         ));
-        assert!(registered_begin_request(&load, &wrong_contract, context).is_err());
+        assert!(registered_prepare_execution(&load, &wrong_contract, context).is_err());
     }
 
     #[test]
@@ -1795,6 +1720,7 @@ mod tests {
         gen_core_testkit::memory_contract_surface_registry_conformance(&registry);
         let generic = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
         gen_core_testkit::memory_strategy_registry_conformance(&registry, &generic);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &generic);
     }
 
     #[test]

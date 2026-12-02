@@ -223,7 +223,6 @@ pub fn route_renderer() -> RouteRecord {
             .with_footprint(component_footprint)
             .with_memory_registration(crate::memory_strategy::RENDERER_MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-            .with_memory_behavior_registration(crate::memory_strategy::RENDERER_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(crate::memory_strategy::RENDERER_MEMORY_EXECUTION),
     }
 }
@@ -1094,20 +1093,6 @@ impl Generator for BerniniRenderer {
         _plan: Option<&mlx_gen::gen_core::RenderPlan>,
     ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
         crate::memory_strategy::loaded_prepare_execution(
-            MODEL_ID,
-            &self.loaded_spec,
-            &self.memory_strategy,
-            context,
-            self.config.num_layers,
-        )
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        crate::memory_strategy::loaded_begin_request(
             MODEL_ID,
             &self.loaded_spec,
             &self.memory_strategy,

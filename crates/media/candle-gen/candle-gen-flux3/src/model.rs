@@ -233,7 +233,6 @@ pub(crate) fn route_distilled_for_target(cuda_target: bool) -> gen_core::RouteRe
             .with_snapshot_architecture(crate::memory_strategy::snapshot_architecture_facts)
             .with_memory_load_validation(crate::memory_strategy::validate_production_load)
             .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR_REGISTRATION)
             .with_memory_execution_registration(
                 crate::memory_strategy::memory_execution_registration(),
             ),
@@ -273,9 +272,6 @@ pub(crate) fn route_base_for_target(cuda_target: bool) -> gen_core::RouteRecord 
         .with_snapshot_architecture(crate::memory_strategy::snapshot_architecture_facts)
         .with_memory_load_validation(crate::memory_strategy::validate_production_load)
         .with_memory_registration(crate::memory_strategy::BASE_MEMORY_REGISTRATION)
-        .with_memory_behavior_registration(
-            crate::memory_strategy::BASE_MEMORY_BEHAVIOR_REGISTRATION,
-        )
         .with_memory_execution_registration(
             crate::memory_strategy::base_memory_execution_registration(),
         );
@@ -933,9 +929,9 @@ impl Generator for Flux3Klein {
         crate::memory_strategy::safety_check(&self.spec, &self.memory_strategy, context)
     }
 
-    /// The registered executable seam on the loaded generator: the scope's `configure_request`
-    /// writes the admitted `GenerationMemory` onto the request, which [`Self::generate`] honours
-    /// through `Residency::run_request_scoped`.
+    /// The registered executable seam on the loaded generator: [`Self::prepare_memory_execution`]
+    /// returns an execution handle whose `apply_to_request` writes the admitted `GenerationMemory`
+    /// onto the request, which [`Self::generate`] honours via `ResidencyStageDriver`.
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -952,13 +948,6 @@ impl Generator for Flux3Klein {
             &self.memory_strategy,
             context,
         )
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::registered_begin_request(&self.spec, &self.memory_strategy, context)
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {

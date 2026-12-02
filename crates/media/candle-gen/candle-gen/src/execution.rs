@@ -361,25 +361,9 @@ pub fn capture_with<G: Generator + ?Sized>(
     })
 }
 
-/// The admitted-runner counterpart of [`capture_with`]: one attempt around the provider's
-/// planned body, so observations made inside the scope's Conditioning/Denoise/Decode phases bind
-/// to this output. The consumer's progress callback stays outside the attempt.
-pub fn capture_planned_with<G: Generator + ?Sized>(
-    generator: &G,
-    req: &GenerationRequest,
-    plan: &gen_core::RenderPlan,
-    scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-    on_progress: &mut dyn FnMut(Progress),
-    loaded_policy: impl FnOnce(),
-) -> gen_core::Result<CompletedGeneration> {
-    capture_generation(generator.descriptor(), req, on_progress, |on_progress| {
-        loaded_policy();
-        generator.generate_planned(req, plan, scope, on_progress)
-    })
-}
-
-/// The admitted-runner counterpart backed by [`PreparedMemoryExecution`](gen_core::PreparedMemoryExecution)
-/// and [`PhaseObserver`](gen_core::PhaseObserver) (`SW-7014`).
+/// The admitted-runner counterpart of [`capture_with`] backed by
+/// [`PreparedMemoryExecution`](gen_core::PreparedMemoryExecution) and
+/// [`PhaseObserver`](gen_core::PhaseObserver) (`SW-7014`).
 pub fn capture_planned_with_execution<G: Generator + ?Sized>(
     generator: &G,
     req: &GenerationRequest,
@@ -745,19 +729,6 @@ mod tests {
         ) -> gen_core::Result<CompletedGeneration> {
             capture(self, req, progress)
         }
-        fn generate_planned(
-            &self,
-            req: &GenerationRequest,
-            plan: &gen_core::RenderPlan,
-            scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-            progress: &mut dyn FnMut(Progress),
-        ) -> gen_core::Result<gen_core::GenerationReport> {
-            let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-            let observer = scope_observer
-                .as_mut()
-                .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-            self.generate_planned_with_memory_execution(req, plan, None, observer, progress)
-        }
         fn generate_planned_with_memory_execution(
             &self,
             req: &GenerationRequest,
@@ -782,17 +753,6 @@ mod tests {
                 },
             )?;
             Ok(gen_core::GenerationReport::from_output(outputs.remove(0)))
-        }
-        fn generate_planned_with_execution_report(
-            &self,
-            req: &GenerationRequest,
-            plan: &gen_core::RenderPlan,
-            scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-            progress: &mut dyn FnMut(Progress),
-        ) -> gen_core::Result<CompletedGeneration> {
-            capture_planned_with(self, req, plan, scope, progress, || {
-                policy("fixture/loaded", json!("at_load"));
-            })
         }
         fn generate_planned_with_execution(
             &self,
@@ -1297,9 +1257,10 @@ mod tests {
             ..Default::default()
         };
         let signal = canceled.cancel.clone();
-        let result = Fixture.generate_planned_with_execution_report(
+        let result = Fixture.generate_planned_with_execution(
             &canceled,
             &fixture_plan(&canceled),
+            None,
             None,
             &mut |_| signal.cancel(),
         );

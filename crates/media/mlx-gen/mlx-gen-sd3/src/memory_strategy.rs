@@ -53,9 +53,8 @@
 use mlx_gen::gen_core::{
     self, ComponentLifetimes, Error as CoreError, LoadShape, LoadSpec, MemoryAssetFacts,
     MemoryCalibrationIdentity, MemoryFormulaVariable, MemoryMode, MemoryPrerequisiteScope,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunHandle,
-    MemorySafetyDecision, MemoryStrategy, ResidentRequestMemory, RouteMemoryRuntimeFacts,
-    TransformerComponent,
+    MemoryProviderContract, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, ResidentRequestMemory, RouteMemoryRuntimeFacts, TransformerComponent,
 };
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::{GenerationRequest, OffloadPolicy};
@@ -574,76 +573,6 @@ pub(crate) fn prepare_execution(
     )
 }
 
-fn begin_request_with_cleanup(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::request_scope::begin_scope(safety_check(spec, contract, context), cleanup, move || {
-        let provider = provider_static(&contract.provider_id)?;
-        let blocks = match variant_for(provider)? {
-            Sd3Variant::Large | Sd3Variant::LargeTurbo => LARGE_NUM_LAYERS,
-            Sd3Variant::Medium => MEDIUM_NUM_LAYERS,
-        };
-        let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-            provider,
-            context.geometry,
-            contract.generation_memory(&context.selection),
-            false,
-            blocks,
-            |_use_pid, edge, overlap| validate_decode(edge, overlap),
-        )?;
-        config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-        config.transformer_window =
-            mlx_gen::request_scope::selected_transformer_window(contract, context);
-        Ok(config)
-    })
-}
-
-pub(crate) fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        provider_static(&contract.provider_id)?,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
-    _provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: mlx_gen::gen_core::MemoryNumericTier,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_with_cleanup(
-        spec,
-        contract,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::None,
-    )
-}
-
-pub(crate) fn begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_with_cleanup(
-        spec,
-        contract,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::Device,
-    )
-}
-
 /// Rung 3: the shared constrained-budget plan (an unselected request keeps the exact historical
 /// unbounded, uncancellable plan).
 pub(crate) use mlx_gen::request_scope::constrained_attention_plan as attention_plan;
@@ -1008,10 +937,10 @@ mod tests {
                 "{provider}"
             );
 
-            let mut scope = registered_begin_request(&spec, &production, &fixture.context)
+            let mut handle = registered_prepare_execution(&spec, &production, &fixture.context)
                 .unwrap()
-                .unwrap_or_else(|| panic!("{provider} must open a rung-4 request scope"));
-            scope.configure_request(&mut fixture.request).unwrap();
+                .unwrap_or_else(|| panic!("{provider} must open a rung-4 execution handle"));
+            handle.apply_to_request(&mut fixture.request).unwrap();
 
             // Reachability, not declaration: the request the scope wrote must drive the engine's
             // own window/tiling/attention consumers.
@@ -1032,7 +961,7 @@ mod tests {
                 AttentionBudget::UNBOUNDED,
                 "{provider} must bound attention when the scope engages rung 3"
             );
-            scope
+            handle
                 .finish(mlx_gen::gen_core::MemoryRunOutcome::Complete)
                 .unwrap();
         }
@@ -1524,8 +1453,8 @@ mod tests {
                     "{provider}: {label} outside the declared domain must be refused"
                 );
                 assert!(
-                    registered_begin_request(&spec, &production, &context).is_err(),
-                    "{provider}: {label} must not open a request scope"
+                    registered_prepare_execution(&spec, &production, &context).is_err(),
+                    "{provider}: {label} must not open an execution handle"
                 );
             }
         }

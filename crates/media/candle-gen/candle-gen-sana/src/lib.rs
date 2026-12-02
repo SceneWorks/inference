@@ -110,10 +110,8 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::CANDLE_BASE_MEMORY_REGISTRATION)
-        .register_memory_behavior(memory_strategy::BASE_MEMORY_BEHAVIOR)
         .register_memory_execution(memory_strategy::base_memory_execution())
         .register_memory_strategy(memory_strategy::CANDLE_SPRINT_MEMORY_REGISTRATION)
-        .register_memory_behavior(memory_strategy::SPRINT_MEMORY_BEHAVIOR)
         .register_memory_execution(memory_strategy::sprint_memory_execution())
 }
 
@@ -150,11 +148,11 @@ mod explicit_registry_tests {
             "a selector cannot price a route with no memory-strategy registration"
         );
 
-        let behaviors: Vec<&str> = registry
-            .memory_behavior_registrations()
+        let executions: Vec<&str> = registry
+            .memory_execution_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        assert_eq!(behaviors, [super::MODEL_ID, super::SPRINT_MODEL_ID]);
+        assert_eq!(executions, [super::MODEL_ID, super::SPRINT_MODEL_ID]);
 
         // Route-derived weights-free contract surfaces cover every published selector without
         // touching disk.

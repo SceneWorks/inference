@@ -11,22 +11,21 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use candle_gen::gen_core::snapshot_inventory::{hex_lower, update_framed};
+#[cfg(test)]
+use candle_gen::gen_core::MemoryRunOutcome;
 use candle_gen::gen_core::{
     self, AdapterKind, AdapterSpec, GenerationMemory, GenerationRequest, LoadSpec,
     MemoryAssetFacts, MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
     MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunHandle,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, PidWeights, Precision,
-    PreparedMemoryExecution, Quant, ResidentRequestMemory, RouteAttentionMemorySpec,
-    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
-    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
-    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
-    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
-    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
-    RouteSynchronizedPhaseRelease, TransformerComponent, WeightsSource,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, PidWeights, Precision, PreparedMemoryExecution, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, TransformerComponent, WeightsSource,
 };
-#[cfg(test)]
-use candle_gen::gen_core::{MemoryPhase, MemoryRunOutcome};
 use sha2::{Digest, Sha256};
 
 pub const REQUEST_EVIDENCE_REVISION: &str = "kolors-candle-request-contract-v1";
@@ -1455,16 +1454,15 @@ pub fn request_memory(
 
 /// Open the shared Candle request lifecycle for one bespoke IP-Adapter / ControlNet run.
 ///
-/// The bespoke routes are driven directly by the worker rather than through the registry, so they
-/// previously ran with no [`MemoryRequestScope`] at all: no geometry bind between the admitted
-/// memory key and the request actually rendered, no cancellation/error cleanup contract, and no
-/// double-finish rejection. Routing them through
-/// [`CandleRequestScopeCore`](candle_gen::request_scope::CandleRequestScopeCore) — the same core the
-/// registered route and every SDXL bespoke route use — closes all three (sc-20762 review).
+/// The bespoke routes are driven directly by the worker rather than through the registry; routing
+/// them through [`prepare_candle_execution`](candle_gen::request_scope::prepare_candle_execution)
+/// binds the admitted memory key to the request actually rendered, enforces the cancellation/error
+/// cleanup contract, and rejects double-finish (sc-20762 review).
 ///
-/// The caller binds the exact request axes here, then finishes the returned scope with the run's
-/// [`MemoryRunOutcome`]; `finish` performs the device synchronization the contract's cleanup
-/// semantics promise, and `Drop` performs it for an early return.
+/// The caller binds the exact request axes here, then finishes the returned [`MemoryRunHandle`]
+/// with the run's [`MemoryRunOutcome`](candle_gen::gen_core::MemoryRunOutcome); `finish` performs
+/// the device synchronization the contract's cleanup semantics promise, and `Drop` performs it for
+/// an early return.
 pub fn bespoke_prepare_execution(
     provider_id: &'static str,
     device: candle_gen::candle_core::Device,
@@ -1506,40 +1504,6 @@ pub fn bespoke_prepare_execution(
     .ok_or_else(|| gen_core::Error::Unsupported(format!("{provider_id}: missing execution handle")))
 }
 
-pub fn bespoke_request_scope(
-    provider_id: &'static str,
-    device: candle_gen::candle_core::Device,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    width: u32,
-    height: u32,
-    use_pid: bool,
-) -> gen_core::Result<candle_gen::request_scope::CandleRequestScopeCore> {
-    if contract.provider_id != provider_id {
-        return Err(gen_core::Error::Unsupported(format!(
-            "{provider_id}: admitted contract belongs to {}",
-            contract.provider_id
-        )));
-    }
-    if context.geometry.width != width
-        || context.geometry.height != height
-        || context.geometry.batch != 1
-        || context.geometry.frames != 1
-        || context.use_pid != use_pid
-    {
-        return Err(gen_core::Error::Unsupported(format!(
-            "{provider_id}: request {width}x{height} pid={use_pid} does not equal the admitted \
-             {}x{}x{} frames={} pid={}",
-            context.geometry.width,
-            context.geometry.height,
-            context.geometry.batch,
-            context.geometry.frames,
-            context.use_pid
-        )));
-    }
-    route_request_scope(provider_id, device, contract, context)
-}
-
 pub(crate) fn decode_validator(
     provider_id: &'static str,
 ) -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
@@ -1552,26 +1516,6 @@ pub(crate) fn decode_validator(
 
 pub(crate) fn kolors_component_lifetimes() -> gen_core::ComponentLifetimes {
     gen_core::ComponentLifetimes::from_residency_surface(&crate::route_base().structure.residency)
-}
-
-fn route_request_scope(
-    provider_id: &'static str,
-    device: candle_gen::candle_core::Device,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<candle_gen::request_scope::CandleRequestScopeCore> {
-    let config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        provider_id,
-        device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        1,
-        decode_validator(provider_id),
-    )?;
-    Ok(candle_gen::request_scope::CandleRequestScopeCore::new(
-        config,
-    ))
 }
 
 fn prepare_route_execution(
@@ -1693,36 +1637,6 @@ pub fn registered_valid_fixtures(
     Ok(vec![gen_core::MemoryBehaviorFixture::new(context)])
 }
 
-pub fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope>>> {
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        crate::MODEL_ID,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
-    provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope>>> {
-    Ok(Some(Box::new(route_request_scope(
-        provider_id,
-        candle_gen::candle_core::Device::Cpu,
-        contract,
-        context,
-    )?)))
-}
-
 pub(crate) fn registered_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
@@ -1736,13 +1650,6 @@ pub(crate) fn registered_prepare_execution(
         registered_safety_check(spec, contract, context),
     )
 }
-
-pub(crate) const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: crate::MODEL_ID,
-        valid_fixtures: registered_valid_fixtures,
-        begin_request: registered_begin_request,
-    };
 
 pub(crate) const fn memory_execution() -> gen_core::MemoryExecutionRegistration {
     gen_core::MemoryExecutionRegistration {
@@ -1874,27 +1781,6 @@ pub fn composed_valid_fixtures(
     Ok(vec![gen_core::MemoryBehaviorFixture::new(context)])
 }
 
-pub fn composed_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope>>> {
-    let provider_id = composed_route_id(contract)?;
-    validate_bespoke_context_with_tier(
-        contract,
-        context,
-        weights_free_tier(spec),
-        true,
-        contract_carries_pid(contract),
-    )?;
-    Ok(Some(Box::new(route_request_scope(
-        provider_id,
-        candle_gen::candle_core::Device::Cpu,
-        contract,
-        context,
-    )?)))
-}
-
 pub(crate) const IP_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
     gen_core::MemoryRegistration {
         provider_id: IP_PROVIDER_ID,
@@ -1924,20 +1810,6 @@ pub(crate) fn composed_prepare_execution(
         decision,
     )
 }
-
-pub(crate) const IP_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: IP_PROVIDER_ID,
-        valid_fixtures: composed_valid_fixtures,
-        begin_request: composed_begin_request,
-    };
-
-pub(crate) const CONTROL_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: CONTROL_PROVIDER_ID,
-        valid_fixtures: composed_valid_fixtures,
-        begin_request: composed_begin_request,
-    };
 
 pub(crate) const fn ip_memory_execution() -> gen_core::MemoryExecutionRegistration {
     gen_core::MemoryExecutionRegistration {
@@ -2057,30 +1929,23 @@ impl AdmissionRegistry {
         candle_gen::lock_recover(&self.inner).approved_context = None;
     }
 
-    fn begin_inner(
+    fn begin_execution(
         &self,
         contract: &MemoryProviderContract,
         context: &MemoryRunContext,
-        require_pre_approved: bool,
     ) -> gen_core::Result<u64> {
         let mut state = candle_gen::lock_recover(&self.inner);
         if state.active.is_some() {
             return Err(gen_core::Error::Unsupported(
-                "kolors: another memory request scope is active".into(),
+                "kolors: another memory execution guard is active".into(),
             ));
         }
-        match state.approved_context.take() {
-            Some(approved) if approved != *context => {
+        if let Some(approved) = state.approved_context.take() {
+            if approved != *context {
                 return Err(gen_core::Error::Unsupported(
                     "kolors: memory context changed after safety approval".into(),
                 ));
             }
-            None if require_pre_approved => {
-                return Err(gen_core::Error::Unsupported(
-                    "kolors: memory request skipped safety approval".into(),
-                ));
-            }
-            _ => {}
         }
         state.next_token = state.next_token.wrapping_add(1).max(1);
         let token = state.next_token;
@@ -2092,43 +1957,6 @@ impl AdmissionRegistry {
             consumed: false,
         });
         Ok(token)
-    }
-
-    fn begin(
-        &self,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-    ) -> gen_core::Result<u64> {
-        self.begin_inner(contract, context, true)
-    }
-
-    fn begin_execution(
-        &self,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-    ) -> gen_core::Result<u64> {
-        self.begin_inner(contract, context, false)
-    }
-
-    fn configure(&self, token: u64, request: &GenerationRequest) -> gen_core::Result<()> {
-        let mut state = candle_gen::lock_recover(&self.inner);
-        let active = state.active.as_mut().ok_or_else(|| {
-            gen_core::Error::Unsupported("kolors: memory request scope is inactive".into())
-        })?;
-        let binding = RequestBinding::from_request(request);
-        if active.token != token
-            || active.binding.is_some()
-            || active.consumed
-            || binding.geometry != active.context.geometry
-            || binding.memory != active.expected_memory
-            || binding.use_pid != active.context.use_pid
-        {
-            return Err(gen_core::Error::Unsupported(
-                "kolors: stale or changed memory request".into(),
-            ));
-        }
-        active.binding = Some(binding);
-        Ok(())
     }
 
     fn configure_execution(
@@ -2183,22 +2011,6 @@ impl AdmissionRegistry {
         Ok(())
     }
 
-    fn finish(&self, token: u64) -> gen_core::Result<()> {
-        let mut state = candle_gen::lock_recover(&self.inner);
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.token == token)
-        {
-            state.active = None;
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(
-                "kolors: stale memory token cannot finish".into(),
-            ))
-        }
-    }
-
     fn abandon(&self, token: u64) {
         let mut state = candle_gen::lock_recover(&self.inner);
         if state
@@ -2209,39 +2021,6 @@ impl AdmissionRegistry {
             state.active = None;
         }
     }
-}
-
-pub(crate) fn begin_bound_legacy_request(
-    device: candle_gen::candle_core::Device,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    admission: AdmissionRegistry,
-) -> gen_core::Result<Box<dyn MemoryRequestScope>> {
-    let token = admission.begin(contract, context)?;
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        crate::MODEL_ID,
-        device.clone(),
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        1,
-        decode_validator(crate::MODEL_ID),
-    )?;
-    let admission_for_config = admission.clone();
-    config.set_post_configure_hook(move |request| admission_for_config.configure(token, request));
-    let admission_for_cleanup = admission;
-    let core = candle_gen::request_scope::CandleRequestScopeCore::with_outcome_cleanup(
-        config,
-        move |_| {
-            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
-            )
-            .map_err(candle_gen::gen_core::Error::from);
-            let finish = admission_for_cleanup.finish(token);
-            sync.and(finish)
-        },
-    );
-    Ok(Box::new(core))
 }
 
 pub(crate) fn prepare_bound_execution(
@@ -3216,12 +2995,11 @@ mod tests {
         }
     }
 
-    /// sc-20762 review (MAJOR 14): the bespoke routes ran with no request scope at all — nothing
-    /// bound the admitted geometry to the request rendered, and nothing rejected a second finish.
+    /// sc-20762 review (MAJOR 14): the bespoke routes previously ran without execution binding —
+    /// nothing bound the admitted geometry to the request rendered, and nothing rejected a second finish.
     #[test]
-    fn bespoke_request_scope_binds_geometry_and_owns_the_run_lifecycle() {
+    fn bespoke_prepare_execution_binds_geometry_and_owns_the_run_lifecycle() {
         use candle_gen::candle_core::Device;
-        use gen_core::MemoryRequestScope as _;
 
         let temp = tempfile::tempdir().unwrap();
         let base = canonical_base(&temp);
@@ -3243,58 +3021,7 @@ mod tests {
         let mut admitted = context(CONTROL_PROVIDER_ID, MemoryStrategy::StagedResidency);
         admitted.overlay = provider_overlay_identity(&contract);
 
-        // A request that does not equal the admitted geometry never opens a scope.
-        assert!(bespoke_request_scope(
-            CONTROL_PROVIDER_ID,
-            Device::Cpu,
-            &contract,
-            &admitted,
-            512,
-            1024,
-            false
-        )
-        .is_err());
-        // Nor does a crossed provider identity.
-        assert!(bespoke_request_scope(
-            IP_PROVIDER_ID,
-            Device::Cpu,
-            &contract,
-            &admitted,
-            1024,
-            1024,
-            false
-        )
-        .is_err());
-        // Nor a PiD request against a non-PiD admission.
-        assert!(bespoke_request_scope(
-            CONTROL_PROVIDER_ID,
-            Device::Cpu,
-            &contract,
-            &admitted,
-            1024,
-            1024,
-            true
-        )
-        .is_err());
-
-        let mut scope = bespoke_request_scope(
-            CONTROL_PROVIDER_ID,
-            Device::Cpu,
-            &contract,
-            &admitted,
-            1024,
-            1024,
-            false,
-        )
-        .unwrap();
-        // Bounded decode is Missing on this route; no tile was ever admitted.
-        assert!(scope.configure_decode(512, 64, admitted.geometry).is_err());
-        // A canceled run still gets the contract's cleanup, exactly once.
-        scope.finish(MemoryRunOutcome::Canceled).unwrap();
-        assert!(scope.finish(MemoryRunOutcome::Canceled).is_err());
-        assert!(scope.enter_phase(MemoryPhase::Denoise).is_err());
-
-        // The execution handle equivalent enforces the exact same geometry, route, and cleanup.
+        // A request that does not equal the admitted geometry never opens an execution handle.
         assert!(bespoke_prepare_execution(
             CONTROL_PROVIDER_ID,
             Device::Cpu,
@@ -3303,6 +3030,28 @@ mod tests {
             512,
             1024,
             false,
+        )
+        .is_err());
+        // Nor does a crossed provider identity.
+        assert!(bespoke_prepare_execution(
+            IP_PROVIDER_ID,
+            Device::Cpu,
+            &contract,
+            &admitted,
+            1024,
+            1024,
+            false,
+        )
+        .is_err());
+        // Nor a PiD request against a non-PiD admission.
+        assert!(bespoke_prepare_execution(
+            CONTROL_PROVIDER_ID,
+            Device::Cpu,
+            &contract,
+            &admitted,
+            1024,
+            1024,
+            true,
         )
         .is_err());
         let mut handle = bespoke_prepare_execution(
@@ -3579,7 +3328,8 @@ mod tests {
         run.overlay = None;
         let admission = AdmissionRegistry::new();
         admission.approve(&run).unwrap();
-        let token = admission.begin(&contract, &run).unwrap();
+        let execution = PreparedMemoryExecution::from_contract(&contract, &run).unwrap();
+        let token = admission.begin_execution(&contract, &run).unwrap();
         assert!(admission.approve(&run).is_err());
         let mut request = GenerationRequest {
             prompt: "sealed prompt".into(),
@@ -3589,22 +3339,39 @@ mod tests {
             memory: contract.generation_memory(&run.selection),
             ..Default::default()
         };
-        admission.configure(token, &request).unwrap();
+        admission
+            .configure_execution(token, &execution, &request)
+            .unwrap();
         request.prompt.push_str(" crossed");
         assert!(admission.consume_for_generate(&request).is_err());
         admission.abandon(token);
 
         admission.approve(&run).unwrap();
-        let token = admission.begin(&contract, &run).unwrap();
+        let mut handle = prepare_bound_execution(
+            candle_gen::candle_core::Device::Cpu,
+            &contract,
+            &run,
+            admission.clone(),
+        )
+        .unwrap()
+        .unwrap();
         request.prompt = "sealed prompt".into();
-        admission.configure(token, &request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
         admission.consume_for_generate(&request).unwrap();
         assert!(admission.consume_for_generate(&request).is_err());
-        admission.finish(token).unwrap();
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
 
         admission.approve(&run).unwrap();
-        let token = admission.begin(&contract, &run).unwrap();
-        admission.abandon(token);
+        drop(
+            prepare_bound_execution(
+                candle_gen::candle_core::Device::Cpu,
+                &contract,
+                &run,
+                admission.clone(),
+            )
+            .unwrap()
+            .unwrap(),
+        );
         admission.approve(&run).unwrap();
     }
 }

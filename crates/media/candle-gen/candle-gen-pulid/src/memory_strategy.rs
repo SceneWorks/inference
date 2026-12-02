@@ -185,38 +185,6 @@ pub(crate) fn registered_valid_fixture(
     gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
-fn registered_scope(
-    provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: gen_core::MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope>>> {
-    Ok(Some(
-        candle_gen_flux::memory_strategy::reference_backbone_request_scope(
-            provider_id,
-            candle_core::Device::Cpu,
-            contract,
-            context,
-        ),
-    ))
-}
-
-pub(crate) fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope>>> {
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        PROVIDER_ID,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
 pub(crate) fn registered_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
@@ -261,13 +229,6 @@ pub(crate) const PULID_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
         provider_id: PROVIDER_ID,
         contract: registered_provider_contract,
         safety_check: registered_safety_check,
-    };
-
-pub(crate) const PULID_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: PROVIDER_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
     };
 
 fn identity_route_gate(

@@ -15,8 +15,8 @@ use mlx_gen::gen_core::RouteMemoryDerivationMode;
 use mlx_gen::gen_core::{
     ComponentLifetimes, Error as CoreError, MemoryAssetFacts, MemoryCalibrationIdentity,
     MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryNumericTier,
-    MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, ResidentRequestMemory,
+    MemoryPrerequisiteScope, MemoryProviderContract, MemoryResidentComponent, MemoryRunContext,
+    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, ResidentRequestMemory,
     Result as CoreResult, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
     RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
     RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
@@ -726,96 +726,12 @@ fn prepare_execution_with_cleanup(
     )
 }
 
-pub(crate) fn registered_begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        provider_id,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
-    provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    loaded_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_with_cleanup(
-        provider_id,
-        contract,
-        loaded_tier.precision,
-        loaded_tier.quant,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::None,
-    )
-}
-
 #[cfg(test)]
 fn qwen_generation_memory(
     contract: &MemoryProviderContract,
     selection: &mlx_gen::gen_core::MemorySelection,
 ) -> Option<GenerationMemory> {
     contract.generation_memory(selection)
-}
-
-pub(crate) fn begin_request(
-    provider_id: &'static str,
-    contract: &MemoryProviderContract,
-    precision: Precision,
-    quant: Option<mlx_gen::Quant>,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    begin_request_with_cleanup(
-        provider_id,
-        contract,
-        precision,
-        quant,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::Device,
-    )
-}
-
-fn begin_request_with_cleanup(
-    provider_id: &'static str,
-    contract: &MemoryProviderContract,
-    precision: Precision,
-    quant: Option<mlx_gen::Quant>,
-    context: &MemoryRunContext,
-    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    mlx_gen::request_scope::begin_scope(
-        safety_check(contract, precision, quant, context),
-        cleanup,
-        move || {
-            let routes = decode_routes(provider_id)?;
-            let transformer_blocks = transformer_blocks(provider_id);
-            let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-                provider_id,
-                context.geometry,
-                contract.generation_memory(&context.selection),
-                context.use_pid,
-                transformer_blocks,
-                move |use_pid, edge, overlap| {
-                    routes
-                        .validate(use_pid, Some(edge), Some(overlap))
-                        .map_err(CoreError::Unsupported)
-                },
-            )?;
-            config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-            config.transformer_window =
-                mlx_gen::request_scope::selected_transformer_window(contract, context);
-            Ok(config)
-        },
-    )
 }
 
 #[cfg(test)]

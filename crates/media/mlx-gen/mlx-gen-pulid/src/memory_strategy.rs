@@ -36,17 +36,17 @@ use mlx_gen::gen_core::{
     MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryComponentKind,
     MemoryComponentResidency, MemoryFingerprintPin, MemoryFingerprintTable, MemoryFormulaKind,
     MemoryFormulaVariable, MemoryMode, MemoryNumericTier, MemoryOptimizationAuthority,
-    MemoryPrerequisiteScope, MemoryProfileGates, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
-    MemoryStrategy, ProviderMemoryProfile, ResidentRequestMemory, Result as CoreResult,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
-    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
-    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
-    RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy,
-    RouteWindowSequentialOffload, StagedWeightSchedule, TransformerComponent,
+    MemoryPrerequisiteScope, MemoryProfileGates, MemoryProviderContract, MemoryResidentComponent,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile,
+    ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RoutePrerequisiteEdge,
+    RoutePrerequisiteEmission, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    StagedWeightSchedule, TransformerComponent,
 };
 use mlx_gen::{LoadSpec, WeightsSource};
 
@@ -567,82 +567,6 @@ pub fn prepare_execution(
     )
 }
 
-pub fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        crate::pulid_flux::MODEL_ID,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
-    _provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with(
-        spec,
-        contract,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::None,
-    )
-}
-
-pub fn begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with(
-        spec,
-        contract,
-        context,
-        mlx_gen::request_scope::MlxScopeCleanup::Device,
-    )
-}
-
-fn begin_with(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    // The one place a refused route becomes a TYPED error. `MemorySafetyDecision::Reject` carries an
-    // already-rendered string, so the route gate deliberately hands back plain reasons (see
-    // `safety_check`) and the `unsupported: ` prefix is applied exactly once, here.
-    mlx_gen::request_scope::begin_scope(safety_check(spec, contract, context), cleanup, move || {
-        let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-            crate::pulid_flux::MODEL_ID,
-            context.geometry,
-            contract.generation_memory(&context.selection),
-            false,
-            57,
-            |_pid, edge, overlap| {
-                if DECODE_TILE_EDGES.contains(&edge) && overlap == DECODE_OVERLAP {
-                    Ok(())
-                } else {
-                    Err(CoreError::Unsupported(format!(
-                        "pulid_flux: decode tile {edge}/{overlap} is outside the production domain"
-                    )))
-                }
-            },
-        )?;
-        config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-        config.transformer_window =
-            mlx_gen::request_scope::selected_transformer_window(contract, context);
-        Ok(config)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,7 +678,7 @@ mod tests {
             safety_check(&spec, &contract, &phases),
             MemorySafetyDecision::Reject { .. }
         ));
-        assert!(registered_begin_request(&spec, &contract, &phases).is_err());
+        assert!(registered_prepare_execution(&spec, &contract, &phases).is_err());
     }
 
     /// Engine-legal, off-measured-cell geometries a real `pulid_flux_dev` request can name. The
@@ -846,7 +770,7 @@ mod tests {
                         "{label}"
                     );
                     assert!(
-                        registered_begin_request(&spec, &contract, &context)
+                        registered_prepare_execution(&spec, &contract, &context)
                             .unwrap_or_else(|error| panic!("{label}: {error}"))
                             .is_some(),
                         "{label}"
@@ -900,7 +824,7 @@ mod tests {
                 "{label}: a measured claim off the campaign cell must fail closed"
             );
             assert!(
-                registered_begin_request(&spec, &contract, &context).is_err(),
+                registered_prepare_execution(&spec, &contract, &context).is_err(),
                 "{label}"
             );
         }
@@ -952,15 +876,15 @@ mod tests {
                 "{label}: structural refusal must survive the legacy degrade"
             );
             assert!(
-                registered_begin_request(&spec, &contract, &context).is_err(),
+                registered_prepare_execution(&spec, &contract, &context).is_err(),
                 "{label}"
             );
         }
     }
 
-    /// sc-20569 twin secondary: `begin_with` used to double-stringify a route-gate refusal —
+    /// sc-20569 twin secondary: `prepare_with_cleanup` used to double-stringify a route-gate refusal —
     /// `standard_memory_strategy_safety_check` renders the route gate's error into
-    /// `MemorySafetyDecision::Reject` once (`error.to_string()`), and `begin_with` typed that
+    /// `MemorySafetyDecision::Reject` once (`error.to_string()`), and `prepare_with_cleanup` typed that
     /// already-rendered string as `Unsupported` again, printing
     /// `unsupported: unsupported: pulid_flux: …`. Exactly one prefix must reach the caller.
     #[test]
@@ -974,7 +898,7 @@ mod tests {
         );
         context.geometry.width = 768;
         context.geometry.height = 768;
-        let error = match registered_begin_request(&spec, &contract, &context) {
+        let error = match registered_prepare_execution(&spec, &contract, &context) {
             Ok(_) => panic!("a measured claim off the campaign cell must still refuse"),
             Err(error) => error.to_string(),
         };

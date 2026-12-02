@@ -424,27 +424,32 @@ impl candle_gen::gen_core::Generator for Flux1DevControlGenerator {
                 "flux1_dev_control: failed to compile control render plan".into(),
             )
         })?;
-        self.generate_planned_with_execution_report(req, &plan, None, on_progress)
+        self.generate_planned_with_execution(req, &plan, None, None, on_progress)
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &candle_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&candle_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn candle_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
-        self.generate_planned_with_execution_report(req, plan, scope, on_progress)
+        self.generate_planned_with_execution(req, plan, execution, observer, on_progress)
             .map(|completed| completed.generation)
     }
 
-    fn generate_planned_with_execution_report(
+    fn generate_planned_with_execution(
         &self,
         req: &GenerationRequest,
         plan: &candle_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&candle_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn candle_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         self.validate(req)?;
         plan.check_request(&self.descriptor, req)?;
         plan.check_load(&candle_gen::gen_core::RenderLoadBinding::from_spec(
@@ -481,9 +486,24 @@ impl candle_gen::gen_core::Generator for Flux1DevControlGenerator {
             pag: req.features.pag.clone(),
             cancel: req.cancel.clone(),
         };
-        let _run = candle_gen::gen_core::RenderRun::new(plan, &req.cancel, scope);
-        self.model
-            .generate_with_execution_report(&control_req, control_image, plan, on_progress)
+        let mut default_observer = if observer.is_none() {
+            execution.map(candle_gen::gen_core::PreparedMemoryExecution::observer)
+        } else {
+            None
+        };
+        let active_observer: Option<&mut dyn candle_gen::gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn candle_gen::gen_core::PhaseObserver),
+        };
+        self.model.render_with_execution_report_with_observer(
+            &control_req,
+            control_image,
+            plan,
+            active_observer,
+            on_progress,
+        )
     }
 
     fn validate(&self, request: &GenerationRequest) -> candle_gen::gen_core::Result<()> {
@@ -751,14 +771,36 @@ impl Flux1DevControl {
         plan: &RenderPlan,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        self.render_with_execution_report_with_observer(req, control_image, plan, None, on_progress)
+    }
+
+    pub(crate) fn render_with_execution_report_with_observer(
+        &self,
+        req: &Flux1ControlRequest,
+        control_image: &Image,
+        plan: &RenderPlan,
+        observer: Option<&mut dyn PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        if self.admitted_context.is_some() {
+            return Err(candle_gen::gen_core::Error::Msg(
+                "FLUX.1 ControlNet admitted model requires a memory context".into(),
+            ));
+        }
         let pag = resolve_control_pag_report(req, plan)?;
         complete_control_image_with_pag(
             &req.cancel,
             "flux/control_provider/generate",
             on_progress,
             |progress| {
-                let image =
-                    self.generate_with_injector_planned(req, control_image, None, plan, progress)?;
+                let image = self.generate_with_injector_planned_scoped(
+                    req,
+                    control_image,
+                    None,
+                    plan,
+                    observer,
+                    progress,
+                )?;
                 Ok((image, pag))
             },
         )

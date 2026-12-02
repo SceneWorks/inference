@@ -10,13 +10,13 @@ use mlx_gen::gen_core::MemoryStrategySupport;
 use mlx_gen::gen_core::{
     self, AdapterKind, ComponentLifetimes, GenerationRequest, LoadShape, LoadSpec,
     MemoryAssetFacts, MemoryCalibrationIdentity, MemoryFormulaVariable, MemoryNumericTier,
-    MemoryPhase, MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunHandle,
-    MemorySafetyDecision, MemoryStrategy, MemoryStructuralResidentEvidence, Precision, Quant,
-    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
-    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
-    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
-    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    MemoryPhase, MemoryProviderContract, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, MemoryStructuralResidentEvidence, Precision, Quant, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
     RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
     WeightsSource, MEMORY_STRUCTURAL_RESIDENT_EVIDENCE_ABI,
 };
@@ -1195,45 +1195,6 @@ pub(crate) fn prepare_execution<'a>(
             active_guard.borrow_mut().disarm();
             mlx_gen::request_scope::mlx_device_cleanup()
         },
-    )))
-}
-
-pub(crate) fn begin_request<'a>(
-    memory: &'a PreparedMemory,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + 'a>>> {
-    memory.artifact.ensure_unchanged()?;
-    validate_context_identity(memory, context)?;
-    validate_route(&memory.contract, memory.tier, context)?;
-    let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-        PROVIDER_ID,
-        context.geometry,
-        memory.contract.generation_memory(&context.selection),
-        false,
-        0,
-        |_pid, _edge, _overlap| {
-            Err(gen_core::Error::Unsupported(format!(
-                "{PROVIDER_ID}: bounded decode is Missing"
-            )))
-        },
-    )?;
-    config.default_frames = context.geometry.frames;
-    config.load_shape = memory.contract.load_shape;
-    let structural_evidence = memory.structural_evidence.clone();
-    let expected_context = context.clone();
-    config.set_request_validator(move |request| {
-        validate_structural_request_identity(&structural_evidence, &expected_context, request)
-    });
-    *memory.active_context.lock().expect("SCAIL active context") = Some(context.clone());
-    let slot = Arc::clone(&memory.active_context);
-    Ok(Some(Box::new(
-        mlx_gen::request_scope::MlxRequestScopeCore::with_extra_cleanup(
-            config,
-            mlx_gen::request_scope::MlxScopeCleanup::Device,
-            move || {
-                *slot.lock().expect("SCAIL active context") = None;
-            },
-        ),
     )))
 }
 

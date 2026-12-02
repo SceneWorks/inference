@@ -131,22 +131,7 @@ impl Generator for ChromaGenerator {
         on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-        self.generate_planned_with_execution_report(req, &plan, None, on_progress)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &candle_gen::gen_core::GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
-    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            candle_gen::execution::unobserved_adapters(
-                self.adapters.len(),
-                "candle-gen-chroma/src/lib.rs",
-            );
-        })
+        self.generate_planned_with_execution(req, &plan, None, None, on_progress)
     }
 
     fn descriptor(&self) -> &ModelDescriptor {
@@ -197,29 +182,6 @@ impl Generator for ChromaGenerator {
                 reject
             }
         }
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        if let Some(receipt) = &self.load_receipt {
-            receipt.ensure_unchanged()?;
-        }
-        memory_strategy::validate_context(
-            self.descriptor.id,
-            &self.memory_contract,
-            context,
-            self.load_receipt.as_ref().and_then(|receipt| receipt.tier),
-        )?;
-        memory_strategy::begin_bound_legacy_request(
-            self.descriptor.id,
-            self.device.clone(),
-            &self.memory_contract,
-            context,
-            self.memory_admission.clone(),
-        )
-        .map(Some)
     }
 
     fn prepare_memory_execution(
@@ -283,20 +245,6 @@ impl Generator for ChromaGenerator {
     ) -> gen_core::Result<gen_core::GenerationReport> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
         self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
-    }
-
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_planned_inner(req, plan, None, observer, on_progress)
     }
 
     fn generate_planned_with_memory_execution(
@@ -593,17 +541,14 @@ pub(crate) fn route_for(variant: ChromaVariant) -> gen_core::RouteRecord {
         ChromaVariant::Hd => gen_core::RouteBindings::generator(descriptor_hd, load_hd)
             .with_render_plan(|spec, req| compile_variant_plan(ChromaVariant::Hd, spec, req))
             .with_memory_registration(HD_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(HD_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(HD_MEMORY_EXECUTION),
         ChromaVariant::Base => gen_core::RouteBindings::generator(descriptor_base, load_base)
             .with_render_plan(|spec, req| compile_variant_plan(ChromaVariant::Base, spec, req))
             .with_memory_registration(BASE_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(BASE_MEMORY_EXECUTION),
         ChromaVariant::Flash => gen_core::RouteBindings::generator(descriptor_flash, load_flash)
             .with_render_plan(|spec, req| compile_variant_plan(ChromaVariant::Flash, spec, req))
             .with_memory_registration(FLASH_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(FLASH_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(FLASH_MEMORY_EXECUTION),
     }
     .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
@@ -779,22 +724,6 @@ const FLASH_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Memory
     safety_check: memory_strategy::registered_safety_check,
 };
 
-macro_rules! memory_behavior {
-    ($name:ident, $id:expr) => {
-        const $name: gen_core::MemoryBehaviorRegistration = gen_core::MemoryBehaviorRegistration {
-            provider_id: $id,
-            valid_fixtures: memory_strategy::registered_valid_fixture,
-            begin_request: |spec, contract, context| {
-                memory_strategy::registered_begin_request($id, spec, contract, context)
-            },
-        };
-    };
-}
-
-memory_behavior!(HD_MEMORY_BEHAVIOR, CHROMA1_HD_ID);
-memory_behavior!(BASE_MEMORY_BEHAVIOR, CHROMA1_BASE_ID);
-memory_behavior!(FLASH_MEMORY_BEHAVIOR, CHROMA1_FLASH_ID);
-
 macro_rules! memory_execution {
     ($name:ident, $id:expr) => {
         const $name: gen_core::MemoryExecutionRegistration =
@@ -818,13 +747,10 @@ pub fn register_memory_contract_surfaces(
 ) -> gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(HD_MEMORY_REGISTRATION)
-        .register_memory_behavior(HD_MEMORY_BEHAVIOR)
         .register_memory_execution(HD_MEMORY_EXECUTION)
         .register_memory_strategy(BASE_MEMORY_REGISTRATION)
-        .register_memory_behavior(BASE_MEMORY_BEHAVIOR)
         .register_memory_execution(BASE_MEMORY_EXECUTION)
         .register_memory_strategy(FLASH_MEMORY_REGISTRATION)
-        .register_memory_behavior(FLASH_MEMORY_BEHAVIOR)
         .register_memory_execution(FLASH_MEMORY_EXECUTION)
 }
 
@@ -882,7 +808,7 @@ mod explicit_registry_tests {
     /// The registry-level memory lifecycle seams must be reachable on a build with no CUDA
     /// feature: building the provider catalog is contract-only (no device, no weights), so
     /// `register_providers` publishes the memory-strategy, weights-free contract-fixture and
-    /// memory-behavior rows on every platform. Gating these behind `cuda` left registry
+    /// memory-execution rows on every platform. Gating these behind `cuda` left registry
     /// lifecycle conformance running on no CPU CI configuration at all.
     #[test]
     fn register_providers_publishes_memory_lifecycle_seams_without_cuda() {
@@ -892,8 +818,8 @@ mod explicit_registry_tests {
             .memory_strategy_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        let behaviors: Vec<&str> = registry
-            .memory_behavior_registrations()
+        let executions: Vec<&str> = registry
+            .memory_execution_registrations()
             .map(|registration| registration.provider_id)
             .collect();
 
@@ -906,7 +832,7 @@ mod explicit_registry_tests {
                 "expected route '{id}' to derive memory contract"
             );
         }
-        assert_eq!(behaviors, ["chroma1_hd", "chroma1_base", "chroma1_flash"]);
+        assert_eq!(executions, ["chroma1_hd", "chroma1_base", "chroma1_flash"]);
     }
 }
 

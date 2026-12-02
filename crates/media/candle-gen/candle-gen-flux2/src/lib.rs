@@ -1838,18 +1838,6 @@ impl Generator for Flux2Generator {
         })
     }
 
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            self.observe_loaded();
-        })
-    }
-
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
     }
@@ -1923,25 +1911,6 @@ impl Generator for Flux2Generator {
         .map(Some)
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        let Some(contract) = self.memory_strategy.as_ref() else {
-            return Ok(None);
-        };
-        memory_strategy::validate_context(contract, context, self.loaded_quant)?;
-        memory_strategy::validate_registered_generator_context(context)?;
-        memory_strategy::begin_bound_legacy_request(
-            self.descriptor.id,
-            self.pipe.device.clone(),
-            contract,
-            context,
-            self.memory_admission.clone(),
-        )
-        .map(Some)
-    }
-
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
         validate_base_request(self.pipe.variant, req)
     }
@@ -1962,21 +1931,7 @@ impl Generator for Flux2Generator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         let plan = compile_base_plan(self.pipe.variant, req)?;
-        self.generate_planned(req, &plan, None, on_progress)
-    }
-
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_planned_inner(req, plan, None, observer, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 
     fn generate_planned_with_memory_execution(
@@ -2154,11 +2109,9 @@ pub(crate) fn route_base(variant: Flux2Variant) -> gen_core::RouteRecord {
         bindings = match variant {
             Flux2Variant::Klein9b => bindings
                 .with_memory_registration(KLEIN_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(KLEIN_MEMORY_BEHAVIOR)
                 .with_memory_execution_registration(KLEIN_MEMORY_EXECUTION),
             Flux2Variant::Dev => bindings
                 .with_memory_registration(DEV_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(DEV_MEMORY_BEHAVIOR)
                 .with_memory_execution_registration(DEV_MEMORY_EXECUTION),
         };
     }
@@ -2632,10 +2585,8 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(KLEIN_MEMORY_REGISTRATION)
-        .register_memory_behavior(KLEIN_MEMORY_BEHAVIOR)
         .register_memory_execution(KLEIN_MEMORY_EXECUTION)
         .register_memory_strategy(DEV_MEMORY_REGISTRATION)
-        .register_memory_behavior(DEV_MEMORY_BEHAVIOR)
         .register_memory_execution(DEV_MEMORY_EXECUTION)
 }
 
@@ -2650,20 +2601,6 @@ const KLEIN_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Memory
     contract: memory_strategy::klein_provider_contract,
     safety_check: memory_strategy::registered_safety_check,
 };
-
-const DEV_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: config::FLUX2_DEV_ID,
-        valid_fixtures: memory_strategy::registered_valid_fixture,
-        begin_request: memory_strategy::registered_begin_request,
-    };
-
-const KLEIN_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: config::FLUX2_KLEIN_9B_ID,
-        valid_fixtures: memory_strategy::registered_valid_fixture,
-        begin_request: memory_strategy::registered_begin_request,
-    };
 
 const DEV_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
     gen_core::MemoryExecutionRegistration {
@@ -3179,14 +3116,16 @@ mod tests {
             ..Default::default()
         };
         assert!(generator.generate(&manual, &mut |_| {}).is_err());
-        assert!(generator.begin_memory_strategy_request(&context).is_err());
+        assert!(generator
+            .prepare_memory_execution(&manual, &context, None)
+            .is_err());
 
         assert!(matches!(
             generator.memory_strategy_safety_check(&context),
             gen_core::MemorySafetyDecision::Accept
         ));
         let mut unconfigured = generator
-            .begin_memory_strategy_request(&context)
+            .prepare_memory_execution(&manual, &context, None)
             .unwrap()
             .unwrap();
         assert!(generator
@@ -3225,7 +3164,9 @@ mod tests {
                 generator.memory_strategy_safety_check(&context),
                 gen_core::MemorySafetyDecision::Accept
             ));
-            assert!(generator.begin_memory_strategy_request(&mutated).is_err());
+            assert!(generator
+                .prepare_memory_execution(&manual, &mutated, None)
+                .is_err());
         }
 
         let alternate = gen_core::standard_memory_behavior_context(
@@ -3245,21 +3186,23 @@ mod tests {
             generator.memory_strategy_safety_check(&context),
             gen_core::MemorySafetyDecision::Accept
         ));
-        assert!(generator.begin_memory_strategy_request(&alternate).is_err());
+        assert!(generator
+            .prepare_memory_execution(&manual, &alternate, None)
+            .is_err());
 
         assert!(matches!(
             generator.memory_strategy_safety_check(&context),
             gen_core::MemorySafetyDecision::Accept
         ));
-        let mut scope = generator
-            .begin_memory_strategy_request(&context)
-            .unwrap()
-            .unwrap();
         let mut configured = GenerationRequest {
             prompt: "configured".to_owned(),
             ..Default::default()
         };
-        scope.configure_request(&mut configured).unwrap();
+        let mut handle = generator
+            .prepare_memory_execution(&configured, &context, None)
+            .unwrap()
+            .unwrap();
+        handle.apply_to_request(&mut configured).unwrap();
         let copied = configured.clone();
         assert!(generator.generate(&copied, &mut |_| {}).is_err());
         configured.width /= 2;
@@ -3278,7 +3221,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(replay.contains("already consumed"), "{replay}");
-        scope
+        handle
             .finish(gen_core::MemoryRunOutcome::Error {
                 message: "adversarial rejection".to_owned(),
             })
@@ -4369,19 +4312,19 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
             g.memory_strategy_safety_check(&context),
             gen_core::MemorySafetyDecision::Accept
         ));
-        let mut scope = g
-            .begin_memory_strategy_request(&context)
-            .expect("begin memory request")
-            .expect("memory request scope");
-        scope
-            .configure_request(&mut req)
-            .expect("configure memory request");
+        let mut handle = g
+            .prepare_memory_execution(&req, &context, None)
+            .expect("prepare memory execution")
+            .expect("memory execution handle");
+        handle
+            .apply_to_request(&mut req)
+            .expect("apply memory execution");
         let generate_phase = probe.phase();
         let output = g.generate(&req, &mut |_| {}).expect("generate");
         probe.end_gen(generate_phase);
-        scope
+        handle
             .finish(gen_core::MemoryRunOutcome::Complete)
-            .expect("finish memory request");
+            .expect("finish memory execution");
         let report = probe.report().assert_trustworthy(1.0);
         let live_peak_bytes = candle_gen::testkit::cuda_mempool_used_high_bytes(0)
             .expect("read CUDA live-allocation high-water");

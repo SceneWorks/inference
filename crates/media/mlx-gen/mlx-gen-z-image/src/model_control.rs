@@ -62,7 +62,6 @@ pub(crate) fn route_turbo_control() -> mlx_gen::gen_core::RouteRecord {
     .with_feature_route(Some(crate::model::MODEL_ID), descriptor)
     .with_memory_registration(MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION)
     .with_memory_execution_registration(MEMORY_EXECUTION_REGISTRATION);
     route
 }
@@ -653,18 +652,6 @@ impl Generator for ZImageTurboControl {
         crate::memory_strategy::safety_check(&self.memory_strategy, self.loaded_tier, context)
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::begin_request(
-            MODEL_ID,
-            &self.memory_strategy,
-            self.loaded_tier,
-            context,
-        )
-    }
-
     fn prepare_memory_execution(
         &self,
         _request: &GenerationRequest,
@@ -687,11 +674,6 @@ pub const MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration = mlx_gen::
     crate::memory_strategy::CONTROL_MEMORY_PROFILE,
     MODEL_ID,
     |spec| crate::memory_strategy::memory_strategy_contract(MODEL_ID, spec),
-);
-pub const MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistration = mlx_gen::gen_core::profile_memory_behavior_registration!(
-    crate::memory_strategy::CONTROL_MEMORY_PROFILE,
-    MODEL_ID,
-    crate::memory_strategy::registered_scope,
 );
 pub const MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration = mlx_gen::gen_core::profile_memory_execution_registration!(
     crate::memory_strategy::CONTROL_MEMORY_PROFILE,

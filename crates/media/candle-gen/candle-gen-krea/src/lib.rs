@@ -576,61 +576,6 @@ pub(crate) fn prepare_krea_execution(
     Ok(plan.into_handle())
 }
 
-pub(crate) fn begin_krea_legacy_scope(
-    provider_id: &'static str,
-    device: Device,
-    contract: &gen_core::MemoryProviderContract,
-    context: &gen_core::MemoryRunContext,
-    produced_reference: Option<(gen_core::MemoryGeometry, gen_core::ProducedReference)>,
-) -> gen_core::Result<Box<dyn gen_core::MemoryRequestScope>> {
-    let expected_reference_count = context.geometry.reference_count;
-    let expected_mode = context.mode.clone();
-    let expected_use_pid = context.use_pid;
-    let expected_has_phases = context.has_phases;
-    let mut cfg = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        provider_id,
-        device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        Krea2Config::turbo().num_layers,
-        krea_decode_validator(provider_id),
-    )?;
-    cfg.attention_chunk_size = (produced_reference.is_none()
-        && contract.engages(
-            context.selection.strategy,
-            gen_core::MemoryStrategy::BoundedAttention,
-        ))
-    .then_some(
-        context
-            .selection
-            .parameters
-            .attention_chunk_size
-            .unwrap_or(pipeline::CONSTRAINED_ATTN_SCORES_BUDGET as u32),
-    );
-    cfg.transformer_window = (produced_reference.is_none()
-        && contract.engages(
-            context.selection.strategy,
-            gen_core::MemoryStrategy::BoundedTransformerResidency,
-        ))
-    .then_some(context.selection.parameters.transformer_window_size)
-    .flatten();
-    cfg.set_request_validator(move |request| {
-        validate_krea_conditioning_and_flags(
-            provider_id,
-            expected_reference_count,
-            &expected_mode,
-            expected_use_pid,
-            expected_has_phases,
-            produced_reference,
-            request,
-        )
-    });
-    Ok(Box::new(
-        candle_gen::request_scope::CandleRequestScopeCore::new(cfg),
-    ))
-}
-
 #[cfg(any(feature = "cuda", test))]
 struct KreaProducedReferenceObserver<'a> {
     pass: usize,
@@ -852,18 +797,6 @@ impl Generator for KreaGenerator {
         candle_gen::execution::capture_with(self, req, on_progress, || self.observe_loaded())
     }
 
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            self.observe_loaded()
-        })
-    }
-
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
     }
@@ -967,67 +900,6 @@ impl Generator for KreaGenerator {
         }
     }
 
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        #[cfg(feature = "cuda")]
-        {
-            if let gen_core::MemorySafetyDecision::Reject { reason } =
-                self.memory_strategy_safety_check(context)
-            {
-                return Err(gen_core::Error::Unsupported(reason));
-            }
-            let Some(contract) = self.memory_strategy_contract() else {
-                return Ok(None);
-            };
-            begin_krea_legacy_scope(
-                self.descriptor.id,
-                self.device.clone(),
-                contract,
-                context,
-                None,
-            )
-            .map(Some)
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = context;
-            Ok(None)
-        }
-    }
-
-    fn begin_planned_memory_strategy_request(
-        &self,
-        request: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        if self.descriptor.id == KREA_2_TURBO_ID && plan.produced_reference().is_some() {
-            #[cfg(any(feature = "cuda", test))]
-            {
-                let (contract, geometry, reference) =
-                    self.validate_imported_turbo_refine_context(request, plan, context)?;
-                return begin_krea_legacy_scope(
-                    self.descriptor.id,
-                    self.device.clone(),
-                    contract,
-                    context,
-                    Some((geometry, reference)),
-                )
-                .map(Some);
-            }
-            #[cfg(not(any(feature = "cuda", test)))]
-            let _ = (request, plan);
-        }
-        if let gen_core::MemorySafetyDecision::Reject { reason } =
-            self.memory_strategy_safety_check(context)
-        {
-            return Err(gen_core::Error::Unsupported(reason));
-        }
-        self.begin_memory_strategy_request(context)
-    }
-
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
         validate_krea_request(&self.descriptor, req)
     }
@@ -1062,21 +934,6 @@ impl Generator for KreaGenerator {
             None
         };
         self.render(req, plan.as_ref(), None, None, on_progress)
-    }
-
-    fn generate_planned(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        let has_admission = scope.is_some();
-        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
-        let observer = scope_observer
-            .as_mut()
-            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
-        self.generate_planned_checked(req, plan, None, observer, has_admission, on_progress)
     }
 
     fn generate_planned_with_memory_execution(
@@ -1441,9 +1298,9 @@ impl KreaGenerator {
                     self.descriptor.id
                 )));
             }
-            // SC-15792: re-validate the rung-4 window here, not only in `MemoryRequestScope`.
+            // SC-15792: re-validate the rung-4 window here, not only in `PhaseObserver`.
             // `materialize_transformer_window` guards the calibration lifecycle, but this arm is
-            // reachable with a hand-built `GenerationMemory` that never opens a scope — and since
+            // reachable with a hand-built `GenerationMemory` without a prepared observer — and since
             // the window is now genuinely honoured, an out-of-domain value would execute a schedule
             // the provider never declared. gen-core's rule for these fields is that an unsupported
             // value is "a typed rejection rather than a silently different execution than the
@@ -1754,7 +1611,6 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
     {
         bindings = bindings
             .with_memory_registration(TURBO_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(TURBO_MEMORY_EXECUTION);
     }
 
@@ -1911,7 +1767,6 @@ pub(crate) fn route_raw() -> gen_core::RouteRecord {
     {
         bindings = bindings
             .with_memory_registration(RAW_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(RAW_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(RAW_MEMORY_EXECUTION);
     }
     route.bindings = bindings;
@@ -1946,7 +1801,6 @@ pub(crate) fn route_edit() -> gen_core::RouteRecord {
     {
         bindings = bindings
             .with_memory_registration(EDIT_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(EDIT_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(EDIT_MEMORY_EXECUTION);
     }
     route.bindings = bindings;
@@ -1980,7 +1834,6 @@ pub(crate) fn route_turbo_edit() -> gen_core::RouteRecord {
     {
         bindings = bindings
             .with_memory_registration(TURBO_EDIT_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(TURBO_EDIT_MEMORY_BEHAVIOR)
             .with_memory_execution_registration(TURBO_EDIT_MEMORY_EXECUTION);
     }
     route.bindings = bindings;
@@ -3973,20 +3826,6 @@ fn registered_krea_valid_fixture(
         .collect()
 }
 
-fn registered_krea_begin_request(
-    spec: &LoadSpec,
-    contract: &gen_core::MemoryProviderContract,
-    context: &gen_core::MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope>>> {
-    if let gen_core::MemorySafetyDecision::Reject { reason } =
-        registered_krea_safety_check(spec, contract, context)
-    {
-        return Err(gen_core::Error::Unsupported(reason));
-    }
-    let provider_id = provider_id_static(&contract.provider_id)?;
-    begin_krea_legacy_scope(provider_id, Device::Cpu, contract, context, None).map(Some)
-}
-
 fn registered_krea_prepare_execution(
     spec: &LoadSpec,
     contract: &gen_core::MemoryProviderContract,
@@ -4403,12 +4242,6 @@ const TURBO_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Memory
     contract: registered_krea_turbo_memory_strategy_contract,
     safety_check: registered_krea_safety_check,
 };
-const TURBO_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: KREA_2_TURBO_ID,
-        valid_fixtures: registered_krea_valid_fixture,
-        begin_request: registered_krea_begin_request,
-    };
 const TURBO_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
     gen_core::MemoryExecutionRegistration {
         provider_id: KREA_2_TURBO_ID,
@@ -4419,7 +4252,6 @@ const TURBO_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
 macro_rules! request_scoped_memory_registration {
     (
         $registration:ident,
-        $behavior:ident,
         $execution:ident,
         $registered_contract:ident,
         $provider_id:expr
@@ -4436,13 +4268,6 @@ macro_rules! request_scoped_memory_registration {
             safety_check: registered_krea_safety_check,
         };
 
-        const $behavior: gen_core::MemoryBehaviorRegistration =
-            gen_core::MemoryBehaviorRegistration {
-                provider_id: $provider_id,
-                valid_fixtures: registered_krea_valid_fixture,
-                begin_request: registered_krea_begin_request,
-            };
-
         const $execution: gen_core::MemoryExecutionRegistration =
             gen_core::MemoryExecutionRegistration {
                 provider_id: $provider_id,
@@ -4454,21 +4279,18 @@ macro_rules! request_scoped_memory_registration {
 
 request_scoped_memory_registration!(
     RAW_MEMORY_REGISTRATION,
-    RAW_MEMORY_BEHAVIOR,
     RAW_MEMORY_EXECUTION,
     registered_krea_raw_memory_strategy_contract,
     KREA_2_RAW_ID
 );
 request_scoped_memory_registration!(
     EDIT_MEMORY_REGISTRATION,
-    EDIT_MEMORY_BEHAVIOR,
     EDIT_MEMORY_EXECUTION,
     registered_krea_edit_memory_strategy_contract,
     KREA_2_EDIT_ID
 );
 request_scoped_memory_registration!(
     TURBO_EDIT_MEMORY_REGISTRATION,
-    TURBO_EDIT_MEMORY_BEHAVIOR,
     TURBO_EDIT_MEMORY_EXECUTION,
     registered_krea_turbo_edit_memory_strategy_contract,
     KREA_2_TURBO_EDIT_ID
@@ -4679,12 +4501,6 @@ const CONTROL_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Memo
     contract: registered_krea_control_memory_strategy_contract,
     safety_check: registered_krea_safety_check,
 };
-const CONTROL_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: "krea_2_turbo_control",
-        valid_fixtures: registered_krea_valid_fixture,
-        begin_request: registered_krea_begin_request,
-    };
 const CONTROL_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
     gen_core::MemoryExecutionRegistration {
         provider_id: "krea_2_turbo_control",
@@ -4778,21 +4594,16 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(TURBO_MEMORY_REGISTRATION)
-        .register_memory_behavior(TURBO_MEMORY_BEHAVIOR)
         .register_memory_execution(TURBO_MEMORY_EXECUTION)
         .register_memory_strategy(RAW_MEMORY_REGISTRATION)
-        .register_memory_behavior(RAW_MEMORY_BEHAVIOR)
         .register_memory_execution(RAW_MEMORY_EXECUTION)
         .register_memory_strategy(EDIT_MEMORY_REGISTRATION)
-        .register_memory_behavior(EDIT_MEMORY_BEHAVIOR)
         .register_memory_execution(EDIT_MEMORY_EXECUTION)
         .register_memory_strategy(TURBO_EDIT_MEMORY_REGISTRATION)
-        .register_memory_behavior(TURBO_EDIT_MEMORY_BEHAVIOR)
         .register_memory_execution(TURBO_EDIT_MEMORY_EXECUTION)
         // The direct CUDA control runtime composes the registered Krea base with a native control
         // overlay in SceneWorks; it is a real route, but not a standalone gen-core Generator.
         .register_memory_strategy(CONTROL_MEMORY_REGISTRATION)
-        .register_memory_behavior(CONTROL_MEMORY_BEHAVIOR)
         .register_memory_execution(CONTROL_MEMORY_EXECUTION)
 }
 
@@ -9093,7 +8904,7 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         assert_eq!(plan.sampler(), "euler");
         assert!(plan.check_request(&descriptor(), &request).is_ok());
         assert!(plan.check_load_spec(&spec).is_ok());
-        let run = gen_core::RenderRun::new(&plan, &request.cancel, None);
+        let run = gen_core::RenderRun::with_phase_observer(&plan, &request.cancel, None);
         run.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
         let seeds = run
             .images(
@@ -9319,10 +9130,6 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
             .prepare_memory_execution(&refine, &context, Some(&standalone))
             .is_err());
         assert!(matches!(
-            generator.generate_planned(&refine, refiner, None, &mut |_| {}),
-            Err(gen_core::Error::Unsupported(message)) if message.contains("admitted planned request scope")
-        ));
-        assert!(matches!(
             generator.generate_planned_with_memory_execution(&refine, refiner, None, None, &mut |_| {}),
             Err(gen_core::Error::Unsupported(message)) if message.contains("admitted planned request scope")
         ));
@@ -9444,7 +9251,13 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
             .prepare_memory_execution(&refine, &context, Some(refiner))
             .is_err());
         assert!(matches!(
-            generator.generate_planned(&refine, convrot_refiner, None, &mut |_| {}),
+            generator.generate_planned_with_memory_execution(
+                &refine,
+                convrot_refiner,
+                None,
+                None,
+                &mut |_| {}
+            ),
             Err(gen_core::Error::Unsupported(message)) if message.contains("admitted planned request scope")
         ));
         let mut handle = generator
@@ -9548,12 +9361,18 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
                 .unwrap()
                 .unwrap();
             assert!(matches!(
-                generator.generate_planned(&req, &plan, None, &mut |_| {}),
+                generator.generate_planned_with_memory_execution(&req, &plan, None, None, &mut |_| {}),
                 Err(gen_core::Error::Unsupported(message)) if message.contains("different model or adapter stack")
             ));
             let generator = registry.load(KREA_2_TURBO_ID, &prepared).unwrap();
             assert!(matches!(
-                generator.generate_planned(&req, &plan, None, &mut |_| {}),
+                generator.generate_planned_with_memory_execution(
+                    &req,
+                    &plan,
+                    None,
+                    None,
+                    &mut |_| {}
+                ),
                 Err(gen_core::Error::Canceled)
             ));
         }

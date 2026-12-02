@@ -947,21 +947,20 @@ fn loads_renderer(events: &[mlx_gen::gen_core::Progress]) -> bool {
 
 /// **The shared memory-strategy seam reaches the loaded generator** (sc-24114). The SceneWorks
 /// worker never calls the crate's `registered_*` functions; it calls the `Generator` trait —
-/// `memory_strategy_contract`, `memory_strategy_safety_check`, `begin_memory_strategy_request` —
+/// `memory_strategy_contract`, `memory_strategy_safety_check`, `prepare_memory_execution` —
 /// and before this the 2.1 generators inherited the trait defaults, which publish no contract and
 /// reject every optimized selection ("has not adopted the shared memory-strategy contract"), so a
 /// card admitted only through the staged rung rendered straight into a typed failure.
 ///
 /// Through the trait, at every tier: the published contract IS the registered one; a staged
-/// selection is accepted, opens a scope, and the scope-configured request renders **byte-identical
+/// selection is accepted, opens a handle, and the handle-configured request renders **byte-identical
 /// to the resident render** — while actually staging: the warm pair is evicted and reloaded
 /// (`Loading(TextEncoder)` / `Loading(Renderer)` on the progress stream), which a plain request on
 /// the same warm generator never does.
 ///
 /// *Mutations that red this:* removing the `memory_strategy_contract` override (`None != Some`);
-/// removing the `begin_memory_strategy_request` override (the default refuses to open a scope for
-/// an implemented optimized rung); reverting `generate_impl` from `run_request_scoped(stage, …)`
-/// to `run(…)` (the staged request then renders warm and emits no `Loading` event).
+/// removing the `prepare_memory_execution` override (the default refuses to open a handle for
+/// an implemented optimized rung); reverting `generate_impl` to always run warm (no `Loading`).
 #[ignore = "model inference; explicit model-proof workflow"]
 #[test]
 fn a_staged_selection_through_the_generator_trait_stages_and_preserves_the_resident_output() {
@@ -1066,8 +1065,8 @@ fn a_staged_selection_through_the_generator_trait_stages_and_preserves_the_resid
 /// dense tier only — the packed tiers' bounded decode is covered by
 /// `bounded_decode_preserves_the_untiled_output_at_every_tier` through the same request field.
 ///
-/// *Mutation that reds this:* removing the `begin_memory_strategy_request` override, or the
-/// scope no longer writing `GenerationMemory::tile_vae_decode` (the tiling assertions fail).
+/// *Mutation that reds this:* removing the `prepare_memory_execution` override, or the
+/// handle no longer writing `GenerationMemory::tile_vae_decode` (the tiling assertions fail).
 #[ignore = "model inference; explicit model-proof workflow"]
 #[test]
 fn a_bounded_decode_selection_through_the_generator_trait_tiles_the_decode() {

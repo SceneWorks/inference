@@ -4,7 +4,7 @@
 //! around the shared pipeline: resolve the loaded numeric tier from the [`LoadSpec`], run
 //! [`standard_memory_strategy_safety_check`] with a provider route gate, wrap it for the
 //! weights-free registry, assemble the behavior fixtures, resolve the tier again for
-//! `begin_request`, and spell the calibration fingerprint from a route label and a tier label.
+//! `prepare_execution`, and spell the calibration fingerprint from a route label and a tier label.
 //! The copies had drifted in signature (`(spec, contract, context)`, `(contract, tier, context)`,
 //! `(provider_id, contract, context, loaded_quant)`) and in where a provider-owned refusal ran
 //! relative to the shared handshake.
@@ -17,7 +17,7 @@
 //! | loaded-tier safety check              | [`standard_safety_check`]                 |
 //! | the same check, `Result`-shaped       | [`standard_validate_context`]             |
 //! | weights-free registry safety check    | [`standard_registered_safety_check`]      |
-//! | weights-free `begin_request`          | [`standard_begin_request`]                |
+//! | weights-free `prepare_execution`      | [`standard_prepare_execution`]            |
 //! | weights-free behavior fixtures        | [`standard_registered_valid_fixture`]     |
 //! | calibration fingerprint spelling      | [`MemoryFingerprintTable::fingerprint`]   |
 //! | architecture facts weights-free guard | [`standard_architecture_facts`]           |
@@ -25,9 +25,9 @@
 //! What a provider genuinely owns stays an explicit hook on the profile rather than a hand-rolled
 //! copy of the whole skeleton: how its artifact names the loaded tier ([`MemoryProfileTier`]), its
 //! route refusals and where they run ([`MemoryProfileGates`]), and how its geometry is derived
-//! from a snapshot ([`MemoryArchitectureSource`]). Request-scope construction is backend-owned, so
-//! [`standard_begin_request`] takes it as a [`MemoryProfileScope`] argument rather than as profile
-//! data (a backend may compile it only on the lane that executes it). `check-workspace.py`
+//! from a snapshot ([`MemoryArchitectureSource`]). Execution-handle construction is backend-owned,
+//! so [`standard_prepare_execution`] takes it as a [`MemoryProfileExecution`] argument rather than
+//! as profile data (a backend may compile it only on the lane that executes it). `check-workspace.py`
 //! ratchets the providers that still define a bespoke skeleton instead of a profile, so the count
 //! can only fall.
 //!
@@ -55,22 +55,10 @@ pub type MemoryProfileGate =
 pub type MemoryProfileTierResolver =
     fn(&LoadSpec, &MemoryProviderContract) -> Result<MemoryNumericTier>;
 
-/// Build the provider's request scope for an already-admitted weights-free request.
-///
-/// [`standard_begin_request`] runs the profile's safety check before calling this, so the hook
-/// owns construction only. A hook that re-runs its own (identical) admission is harmless.
-pub type MemoryProfileScope = fn(
-    &'static str,
-    &LoadSpec,
-    &MemoryProviderContract,
-    &MemoryRunContext,
-    MemoryNumericTier,
-) -> Result<Option<Box<dyn MemoryRequestScope>>>;
-
 /// Build the provider's execution handle for an already-admitted weights-free request (`SW-7014`).
 ///
 /// [`standard_prepare_execution`] runs the profile's safety check before calling this, so the hook
-/// owns construction only.
+/// owns construction only. A hook that re-runs its own (identical) admission is harmless.
 pub type MemoryProfileExecution = fn(
     &'static str,
     &LoadSpec,
@@ -410,7 +398,7 @@ pub enum MemoryRejectionRendering {
     Reason,
     /// The rendering of the typed [`standard_validate_context`] error, so a shared refusal reads
     /// `unsupported: <reason>`. The Candle convention: a provider's loaded and registered decisions
-    /// read exactly as its `begin_request` error does.
+    /// read exactly as its `prepare_execution` error does.
     ValidationError,
 }
 
@@ -494,7 +482,7 @@ pub fn standard_safety_check(
     }
 }
 
-/// [`standard_safety_check`] as a `Result`, for a provider's request-scope admission.
+/// [`standard_safety_check`] as a `Result`, for a provider's execution admission.
 ///
 /// A shared-pipeline refusal is [`Error::Unsupported`] carrying its reason; a `before` or `after`
 /// gate's error is returned as the gate typed it, not re-rendered.
@@ -540,24 +528,7 @@ pub fn standard_prepare_execution(
     execution(provider_id, spec, contract, context, tier)
 }
 
-/// The weights-free `begin_request` ([`crate::MemoryBehaviorRegistration::begin_request`]):
-/// resolve the tier (an unresolvable tier is returned as typed), admit the context through
-/// [`standard_validate_context`] (so a gate's typed error is not re-rendered into a second
-/// `unsupported: ` prefix), then build the request scope with the provider's `scope` hook.
-pub fn standard_begin_request(
-    profile: &ProviderMemoryProfile,
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    scope: MemoryProfileScope,
-) -> Result<Option<Box<dyn MemoryRequestScope>>> {
-    let tier = profile.tier.resolve(spec, contract)?;
-    standard_validate_context(profile, contract, context, tier)?;
-    scope(provider_id, spec, contract, context, tier)
-}
-
-/// The weights-free behavior fixtures ([`crate::MemoryBehaviorRegistration::valid_fixtures`]) the
+/// The weights-free behavior fixtures ([`crate::MemoryExecutionRegistration::valid_fixtures`]) the
 /// profile declares for `strategy`: none for the resident rung (or a strategy the profile's
 /// [`MemoryProfileFixtures`] gates out), otherwise one per route plus its PiD copy.
 pub fn standard_registered_valid_fixture(
@@ -648,32 +619,6 @@ macro_rules! profile_memory_registration {
             contract: $contract,
             safety_check: |spec, contract, context| {
                 $crate::standard_registered_safety_check(&$profile, spec, contract, context)
-            },
-        }
-    };
-}
-
-/// A [`MemoryBehaviorRegistration`](crate::MemoryBehaviorRegistration) whose fixtures and
-/// `begin_request` are [`standard_registered_valid_fixture`] and [`standard_begin_request`] over
-/// `$profile` for the route `$provider_id`, building its request scope with `$scope` (a
-/// [`MemoryProfileScope`]).
-#[macro_export]
-macro_rules! profile_memory_behavior_registration {
-    ($profile:expr, $provider_id:expr, $scope:expr $(,)?) => {
-        $crate::MemoryBehaviorRegistration {
-            provider_id: $provider_id,
-            valid_fixtures: |spec, contract, strategy| {
-                $crate::standard_registered_valid_fixture(&$profile, spec, contract, strategy)
-            },
-            begin_request: |spec, contract, context| {
-                $crate::standard_begin_request(
-                    &$profile,
-                    $provider_id,
-                    spec,
-                    contract,
-                    context,
-                    $scope,
-                )
             },
         }
     };

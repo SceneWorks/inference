@@ -46,14 +46,14 @@ use candle_gen::gen_core::MemoryBehaviorFixture;
 use candle_gen::gen_core::{
     self, Error as CoreError, LoadShape, LoadSpec, MemoryArchitectureFacts, MemoryAssetFacts,
     MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
-    MemoryNumericTier, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, OffloadPolicy, Precision, Quant, ResidentRequestMemory,
-    Result as CoreResult, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
-    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
-    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
-    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
-    RoutePhaseFactsSpec, RouteStagedResidencyMode, RouteSynchronizedPhaseRelease,
+    MemoryNumericTier, MemoryProviderContract, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, OffloadPolicy, Precision, Quant, ResidentRequestMemory, Result as CoreResult,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease,
 };
 #[cfg(test)]
 use candle_gen::gen_core::{
@@ -1018,54 +1018,6 @@ fn prepare_execution(
     prepare_execution_with_device(id, candle_gen::candle_core::Device::Cpu, contract, context)
 }
 
-/// The executable admission seam: the shared Candle request scope, whose `configure_request`
-/// writes the admitted `GenerationMemory` onto the request that [`crate::model::Flux3Klein`]
-/// then honours.
-pub(crate) fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    let id = route_id(&contract.provider_id)?;
-    gen_core::standard_begin_request(&MEMORY_PROFILE, id, spec, contract, context, request_scope)
-}
-
-fn request_scope(
-    id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    let config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        id,
-        candle_gen::default_device()?,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        // Rung 4 is not selectable, so no window is ever checked against this count; a resolved
-        // load states its block depth, a weights-free surface has none to state.
-        contract
-            .architecture_facts
-            .transformer_blocks
-            .unwrap_or_default() as usize,
-        move |_use_pid, _edge, _overlap| {
-            Err(CoreError::Unsupported(format!(
-                "{id}: {DECODE_NOT_ENABLED}"
-            )))
-        },
-    )?;
-    Ok(Some(
-        gen_core_flux3::references::guard_memory_scope_with_resources(
-            Box::new(candle_gen::request_scope::CandleRequestScopeCore::new(
-                config,
-            )),
-            context.geometry,
-            context.reference_resources.clone(),
-        ),
-    ))
-}
-
 /// The registry-load surface the route witnesses: derived from `RouteRecord`.
 #[cfg(test)]
 pub fn memory_contract_surface_specs() -> Vec<gen_core::MemoryContractSurfaceSpec> {
@@ -1131,14 +1083,6 @@ pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
     safety_check,
 };
 
-/// The provider-owned valid fixtures and the executable admission seam.
-pub const MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
-    };
-
 pub(crate) fn memory_execution_registration() -> gen_core::MemoryExecutionRegistration {
     gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID,
@@ -1152,14 +1096,6 @@ pub const BASE_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Mem
     contract: |spec| memory_strategy_contract(gen_core::flux3::BASE_MODEL_ID, spec),
     safety_check,
 };
-
-/// The provider-owned valid fixtures and the executable admission seam.
-pub const BASE_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: gen_core::flux3::BASE_MODEL_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
-    };
 
 pub(crate) fn base_memory_execution_registration() -> gen_core::MemoryExecutionRegistration {
     gen_core::MemoryExecutionRegistration {
