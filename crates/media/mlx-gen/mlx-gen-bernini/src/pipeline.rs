@@ -223,7 +223,8 @@ pub fn route_renderer() -> RouteRecord {
             .with_footprint(component_footprint)
             .with_memory_registration(crate::memory_strategy::RENDERER_MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-            .with_memory_behavior_registration(crate::memory_strategy::RENDERER_MEMORY_BEHAVIOR),
+            .with_memory_behavior_registration(crate::memory_strategy::RENDERER_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(crate::memory_strategy::RENDERER_MEMORY_EXECUTION),
     }
 }
 
@@ -1030,6 +1031,19 @@ impl Generator for BerniniRenderer {
         req: &mlx_gen::GenerationRequest,
         on_progress: &mut dyn FnMut(mlx_gen::Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &mlx_gen::GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        _observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(mlx_gen::Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
             self.generate_execution_attempt(req, &mut |event| {
                 mlx_gen::video_execution::without_capture(|| on_progress(event));
@@ -1065,6 +1079,21 @@ impl Generator for BerniniRenderer {
         context: &mlx_gen::gen_core::MemoryRunContext,
     ) -> mlx_gen::gen_core::MemorySafetyDecision {
         crate::memory_strategy::loaded_safety_check(
+            MODEL_ID,
+            &self.loaded_spec,
+            &self.memory_strategy,
+            context,
+            self.config.num_layers,
+        )
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &mlx_gen::gen_core::MemoryRunContext,
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::loaded_prepare_execution(
             MODEL_ID,
             &self.loaded_spec,
             &self.memory_strategy,

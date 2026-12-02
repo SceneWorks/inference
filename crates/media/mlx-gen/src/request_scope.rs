@@ -62,6 +62,10 @@ enum LifecycleState {
 pub struct MlxRequestScopeConfig {
     pub provider_id: &'static str,
     pub geometry: MemoryGeometry,
+    /// Optional override for `request.memory_reference_count()` in legacy compatibility shims where
+    /// `geometry.reference_count` includes non-image sources (`VideoClip`) that
+    /// `GenerationRequest::memory_reference_count()` omits (`SW-7014`).
+    pub request_reference_count: Option<u32>,
     pub load_shape: LoadShape,
     /// Provider default used when [`GenerationRequest::frames`] is omitted. Image providers retain
     /// the historical value `1`; video providers set their real default so an omitted request value
@@ -152,6 +156,7 @@ impl MlxRequestScopeConfig {
         Ok(Self {
             provider_id,
             geometry,
+            request_reference_count: None,
             load_shape: LoadShape::EagerMaterialization,
             default_frames: 1,
             memory,
@@ -331,6 +336,23 @@ impl MlxRequestScopeCore {
         Self::with_cleanup_action(config, make_mlx_cleanup_action(cleanup))
     }
 
+    /// Construct a core scope with an extra teardown hook invoked before device cleanup on
+    /// both [`finish`](MemoryRequestScope::finish) and [`Drop`] (`SW-7014`).
+    pub fn with_extra_cleanup(
+        config: MlxRequestScopeConfig,
+        cleanup: MlxScopeCleanup,
+        mut extra: impl FnMut() + 'static,
+    ) -> Self {
+        let mut device = make_mlx_cleanup_action(cleanup);
+        Self::with_cleanup_action(
+            config,
+            Box::new(move || {
+                extra();
+                device()
+            }),
+        )
+    }
+
     fn with_cleanup_action(config: MlxRequestScopeConfig, cleanup: CleanupAction) -> Self {
         Self {
             config,
@@ -443,12 +465,16 @@ impl MlxRequestScopeCore {
                 self.config.use_pid
             )));
         }
+        let expected_refs = self
+            .config
+            .request_reference_count
+            .unwrap_or(self.config.geometry.reference_count);
         if request.width != self.config.geometry.width
             || request.height != self.config.geometry.height
             || request.count == 0
             || request.count > self.config.geometry.batch
             || request.frames.unwrap_or(self.config.default_frames) != self.config.geometry.frames
-            || request.memory_reference_count() != self.config.geometry.reference_count
+            || request.memory_reference_count() != expected_refs
         {
             return Err(Error::Unsupported(format!(
                 "{}: request geometry {}x{}x{} frames={} references={} does not fit admitted {}x{}x{} frames={} references={}",
@@ -462,7 +488,7 @@ impl MlxRequestScopeCore {
                 self.config.geometry.height,
                 self.config.geometry.batch,
                 self.config.geometry.frames,
-                self.config.geometry.reference_count
+                expected_refs
             )));
         }
         if let Some(validator) = &self.config.request_validator {

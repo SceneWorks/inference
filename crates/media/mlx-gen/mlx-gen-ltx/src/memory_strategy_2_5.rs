@@ -33,16 +33,17 @@ use gen_core::LoadShape;
 use gen_core::{AdapterKind, AdapterResidencyMode};
 use gen_core::{
     GenerationMemory, GenerationRequest, LoadSpec, MemoryBehaviorFixture, MemoryBehaviorRoute,
-    MemoryComponentKind, MemoryComponentResidency, MemoryMode, MemoryNumericTier,
-    MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
-    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
-    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
-    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
-    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePrerequisiteEdge,
-    RoutePrerequisiteEmission, RouteStagedResidencyMode, RouteSynchronizedPhaseRelease,
-    RouteWindowOverlayPolicy, RouteWindowSequentialOffload, TransformerComponent, WeightsSource,
+    MemoryComponentKind, MemoryComponentResidency, MemoryExecutionRegistration, MemoryMode,
+    MemoryNumericTier, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    TransformerComponent, WeightsSource,
 };
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 use mlx_gen::gen_core;
@@ -773,6 +774,74 @@ fn registered_safety_check(
     }
 }
 
+fn prepare_execution_with_cleanup(
+    contract: &MemoryProviderContract,
+    loaded_tier: MemoryNumericTier,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = crate::memory_strategy::ltx_component_lifetimes(LTX_2_5_MODEL_ID)?;
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(contract, loaded_tier, context),
+        cleanup,
+        LTX_2_5_MODEL_ID,
+        contract,
+        context,
+        move |plan| {
+            plan.with_component_lifetimes(Some(lifetimes))
+                .with_default_frames(context.geometry.frames)
+                .with_transformer_blocks(48)
+                .map_err(gen_core::Error::from)
+        },
+    )
+}
+
+pub(crate) fn prepare_execution(
+    contract: &MemoryProviderContract,
+    loaded_tier: MemoryNumericTier,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        contract,
+        loaded_tier,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    if !registered_contract_matches(spec, contract)? {
+        return Err(gen_core::Error::Unsupported(CROSSED_CONTRACT.to_owned()));
+    }
+    gen_core::standard_prepare_execution(
+        &LTX_2_5_MEMORY_PROFILE,
+        LTX_2_5_MODEL_ID,
+        spec,
+        contract,
+        context,
+        registered_execution,
+    )
+}
+
+fn registered_execution(
+    _provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    loaded_tier: MemoryNumericTier,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        contract,
+        loaded_tier,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
 fn begin_with_cleanup(
     contract: &MemoryProviderContract,
     loaded_tier: MemoryNumericTier,
@@ -908,6 +977,12 @@ pub const LTX_2_5_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
         valid_fixtures: registered_valid_fixtures,
         begin_request: registered_begin_request,
     };
+
+pub const LTX_2_5_MEMORY_EXECUTION: MemoryExecutionRegistration = MemoryExecutionRegistration {
+    provider_id: LTX_2_5_MODEL_ID,
+    valid_fixtures: registered_valid_fixtures,
+    prepare_execution: registered_prepare_execution,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1482,11 +1557,11 @@ mod tests {
                 MemorySafetyDecision::Accept
             ));
             let mut request = fixture.request;
-            let mut scope = registered_begin_request(&spec, &contract, &fixture.context)
+            let mut handle = registered_prepare_execution(&spec, &contract, &fixture.context)
                 .unwrap()
-                .expect("MLX memory rung must open a request scope");
-            scope.configure_request(&mut request).unwrap();
-            let memory = request.memory.expect("scope installs generation memory");
+                .expect("MLX memory rung must open an execution handle");
+            handle.apply_to_request(&mut request).unwrap();
+            let memory = request.memory.expect("handle installs generation memory");
             match strategy {
                 MemoryStrategy::BoundedAttention => {
                     assert!(memory.chunk_attention);
@@ -1507,8 +1582,9 @@ mod tests {
         }
     }
 
-    /// sc-27307: `begin_request` refuses the crossed contract registry admission refuses. It used
-    /// to check no contract identity, so it opened a scope the safety check would not admit.
+    /// sc-27307: `prepare_execution` / `begin_request` refuses the crossed contract registry
+    /// admission refuses. It used to check no contract identity, so it opened a handle/scope the
+    /// safety check would not admit.
     #[test]
     fn registered_begin_request_rejects_a_contract_not_built_for_the_load() {
         let spec = spec(LoadShape::DeferredMaterialization);
@@ -1522,15 +1598,18 @@ mod tests {
         .into_iter()
         .next()
         .unwrap();
-        assert!(registered_begin_request(&spec, &contract, &fixture.context)
-            .unwrap()
-            .is_some());
+        assert!(
+            registered_prepare_execution(&spec, &contract, &fixture.context)
+                .unwrap()
+                .is_some()
+        );
         let mut forged = contract.clone();
         forged.provider_id = crate::MODEL_ID.to_owned();
         assert!(matches!(
             registered_safety_check(&spec, &forged, &fixture.context),
             MemorySafetyDecision::Reject { .. }
         ));
+        assert!(registered_prepare_execution(&spec, &forged, &fixture.context).is_err());
         assert!(registered_begin_request(&spec, &forged, &fixture.context).is_err());
     }
 

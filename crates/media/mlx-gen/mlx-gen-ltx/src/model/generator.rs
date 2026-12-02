@@ -25,6 +25,19 @@ impl Generator for Ltx25 {
         req: &mlx_gen::GenerationRequest,
         on_progress: &mut dyn FnMut(mlx_gen::Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &mlx_gen::GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        _observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(mlx_gen::Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
             self.generate_with_report(req, &mut |event| {
                 mlx_gen::video_execution::without_capture(|| on_progress(event));
@@ -106,6 +119,19 @@ impl Generator for Ltx25 {
         context: &mlx_gen::gen_core::MemoryRunContext,
     ) -> mlx_gen::gen_core::MemorySafetyDecision {
         crate::memory_strategy_2_5::safety_check(&self.memory_strategy, self.memory_tier, context)
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &mlx_gen::gen_core::MemoryRunContext,
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy_2_5::prepare_execution(
+            &self.memory_strategy,
+            self.memory_tier,
+            context,
+        )
     }
 
     fn begin_memory_strategy_request(
@@ -434,6 +460,19 @@ impl Generator for Ltx {
         req: &mlx_gen::GenerationRequest,
         on_progress: &mut dyn FnMut(mlx_gen::Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &mlx_gen::GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        _observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(mlx_gen::Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
             self.generate_with_report(req, &mut |event| {
                 mlx_gen::video_execution::without_capture(|| on_progress(event));
@@ -517,6 +556,27 @@ impl Generator for Ltx {
             contract,
             tier,
             self.memory_overlay.as_deref(),
+            context,
+        )
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &mlx_gen::gen_core::MemoryRunContext,
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
+        let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
+            return Ok(None);
+        };
+        if self.descriptor.id == MODEL_25_ID {
+            return crate::memory_strategy_2_5::prepare_execution(contract, tier, context);
+        }
+        crate::memory_strategy::prepare_execution(
+            contract,
+            tier,
+            self.memory_overlay.as_deref(),
+            self.config.num_layers as usize,
             context,
         )
     }

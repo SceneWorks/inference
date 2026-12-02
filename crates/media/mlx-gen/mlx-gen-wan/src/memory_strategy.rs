@@ -10,12 +10,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use mlx_gen::gen_core::weightsmeta::{Dtype, SafetensorsTensorHeader};
+#[cfg(test)]
+use mlx_gen::gen_core::MemoryRunOutcome;
 use mlx_gen::gen_core::{
     self, ComponentPrecisionFloor, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
-    MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryFormulaVariable,
-    MemoryMode, MemoryNumericTier, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy,
-    Precision, PrecisionFloorComponent, Quant, ResidentRequestMemory, WeightsSource,
+    MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity,
+    MemoryExecutionRegistration, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
+    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunHandle,
+    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy, Precision,
+    PrecisionFloorComponent, Quant, ResidentRequestMemory, WeightsSource,
 };
 
 use crate::config::{WanModelConfig, WanQuant, MAX_AREA_5B, MIN_SIZE, SIZE_MULTIPLE};
@@ -1212,104 +1215,154 @@ pub(crate) fn registered_valid_fixtures(
     Ok(vec![fixture])
 }
 
-struct WanMemoryRequestScope {
-    inner: mlx_gen::request_scope::MlxRequestScopeCore,
-}
-
-impl WanMemoryRequestScope {
-    fn validate_request(request: &GenerationRequest) -> gen_core::Result<()> {
-        if !request.conditioning.is_empty()
-            || request.strength.is_some()
-            || request.control_scale.is_some()
-            || request
-                .extensions
-                .krea
-                .as_ref()
-                .and_then(|ext| ext.text_style_gain)
-                .is_some()
-            || request.image_guidance.is_some()
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: calibrated memory route requires empty T2V conditioning and no conditioning-only controls"
-            )));
-        }
-        if request.audio.is_some() || request.features.phases.is_some() {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: calibrated memory route does not include audio or multi-phase generation"
-            )));
-        }
-        if request.video_mode.is_some()
-            || request
-                .extensions
-                .wan
-                .as_ref()
-                .and_then(|ext| ext.trim_first_frames)
-                .is_some()
-            || request.duration.is_some()
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: calibrated memory route does not include video mode, trim, or duration variants"
-            )));
-        }
-        if request.extensions.svd.as_ref().is_some_and(|svd| {
-            svd.motion_bucket_id.is_some()
-                || svd.noise_aug_strength.is_some()
-                || svd.decode_chunk_size.is_some()
-                || svd.conditioning_fps.is_some()
-        }) {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: calibrated memory route does not include SVD controls"
-            )));
-        }
-        if request.enhance_prompt
-            || request
-                .extensions
-                .ltx
-                .as_ref()
-                .is_some_and(|ltx| ltx.use_uncensored_enhancer)
-            || request.enhance_max_tokens.is_some()
-            || request.enhance_temperature.is_some()
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: calibrated memory route does not include prompt enhancement"
-            )));
-        }
-        if request
+fn validate_t2v_execution_request(request: &GenerationRequest) -> gen_core::Result<()> {
+    if !request.conditioning.is_empty()
+        || request.strength.is_some()
+        || request.control_scale.is_some()
+        || request
             .extensions
-            .seedvr2
+            .krea
             .as_ref()
-            .and_then(|ext| ext.softness)
+            .and_then(|ext| ext.text_style_gain)
             .is_some()
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: calibrated memory route does not include SeedVR2 controls"
-            )));
-        }
-        if request.use_pid() || request.pid_capture_sigma().is_some() {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: calibrated memory route uses the native Wan VAE, not PiD"
-            )));
-        }
-        let fps = request.fps.unwrap_or(24);
-        if !(24..=30).contains(&fps) {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: calibrated memory route requires fps in 24..=30, got {fps}"
-            )));
-        }
-        Ok(())
+        || request.image_guidance.is_some()
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: calibrated memory route requires empty T2V conditioning and no conditioning-only controls"
+        )));
     }
+    if request.audio.is_some() || request.features.phases.is_some() {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: calibrated memory route does not include audio or multi-phase generation"
+        )));
+    }
+    if request.video_mode.is_some()
+        || request
+            .extensions
+            .wan
+            .as_ref()
+            .and_then(|ext| ext.trim_first_frames)
+            .is_some()
+        || request.duration.is_some()
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: calibrated memory route does not include video mode, trim, or duration variants"
+        )));
+    }
+    if request.extensions.svd.as_ref().is_some_and(|svd| {
+        svd.motion_bucket_id.is_some()
+            || svd.noise_aug_strength.is_some()
+            || svd.decode_chunk_size.is_some()
+            || svd.conditioning_fps.is_some()
+    }) {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: calibrated memory route does not include SVD controls"
+        )));
+    }
+    if request.enhance_prompt
+        || request
+            .extensions
+            .ltx
+            .as_ref()
+            .is_some_and(|ltx| ltx.use_uncensored_enhancer)
+        || request.enhance_max_tokens.is_some()
+        || request.enhance_temperature.is_some()
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: calibrated memory route does not include prompt enhancement"
+        )));
+    }
+    if request
+        .extensions
+        .seedvr2
+        .as_ref()
+        .and_then(|ext| ext.softness)
+        .is_some()
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: calibrated memory route does not include SeedVR2 controls"
+        )));
+    }
+    if request.use_pid() || request.pid_capture_sigma().is_some() {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: calibrated memory route uses the native Wan VAE, not PiD"
+        )));
+    }
+    let fps = request.fps.unwrap_or(24);
+    if !(24..=30).contains(&fps) {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: calibrated memory route requires fps in 24..=30, got {fps}"
+        )));
+    }
+    Ok(())
 }
 
-impl MemoryRequestScope for WanMemoryRequestScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        Self::validate_request(request)?;
-        self.inner.configure_request(request)
-    }
-    mlx_gen::gen_core::delegate_memory_request_scope!(inner);
+fn prepare_execution_with_cleanup(
+    contract: &MemoryProviderContract,
+    loaded_tier: MemoryNumericTier,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let default_frames = calibrated_default_frames()?;
+    let lifetimes = crate::i2v_memory_strategy::wan_component_lifetimes(MODEL_ID)?;
+    let blocks = WanModelConfig::wan22_ti2v_5b().num_layers as usize;
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(contract, loaded_tier, context),
+        cleanup,
+        MODEL_ID,
+        contract,
+        context,
+        move |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_default_frames(default_frames)
+                .with_transformer_blocks(blocks)?
+                .with_request_validator(validate_t2v_execution_request))
+        },
+    )
+}
 
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        self.inner.finish(outcome)
-    }
+pub(crate) fn prepare_execution(
+    contract: &MemoryProviderContract,
+    loaded_tier: MemoryNumericTier,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        contract,
+        loaded_tier,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+pub(crate) fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        MODEL_ID,
+        spec,
+        contract,
+        context,
+        registered_execution,
+    )
+}
+
+fn registered_execution(
+    _provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    loaded_tier: MemoryNumericTier,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        contract,
+        loaded_tier,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
 }
 
 fn begin_with_cleanup(
@@ -1318,7 +1371,7 @@ fn begin_with_cleanup(
     context: &MemoryRunContext,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
 ) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    let inner = mlx_gen::request_scope::MlxRequestScopeCore::begin(
+    mlx_gen::request_scope::begin_scope(
         safety_check(contract, loaded_tier, context),
         cleanup,
         move || {
@@ -1331,10 +1384,10 @@ fn begin_with_cleanup(
                 |_use_pid, edge, overlap| validate_decode(Some(edge), Some(overlap)),
             )?;
             config.default_frames = calibrated_default_frames()?;
+            config.set_request_validator(validate_t2v_execution_request);
             Ok(config)
         },
-    )?;
-    Ok(Some(Box::new(WanMemoryRequestScope { inner })))
+    )
 }
 
 pub(crate) fn begin_request(
@@ -1460,6 +1513,12 @@ pub(crate) const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
         valid_fixtures: registered_valid_fixtures,
         begin_request: registered_begin_request,
     };
+
+pub(crate) const MEMORY_EXECUTION: MemoryExecutionRegistration = MemoryExecutionRegistration {
+    provider_id: MODEL_ID,
+    valid_fixtures: registered_valid_fixtures,
+    prepare_execution: registered_prepare_execution,
+};
 
 #[cfg(test)]
 mod tests {
@@ -2483,15 +2542,15 @@ mod tests {
             request.memory, None,
             "rejected request started with a memory carrier"
         );
-        let mut scope = registered_begin_request(spec, contract, &fixture.context)
+        let mut handle = registered_prepare_execution(spec, contract, &fixture.context)
             .unwrap()
             .unwrap();
-        assert!(scope.configure_request(&mut request).is_err());
+        assert!(handle.apply_to_request(&mut request).is_err());
         assert_eq!(
             request.memory, None,
             "rejected request installed a memory carrier"
         );
-        scope
+        handle
             .finish(MemoryRunOutcome::Error {
                 message: "expected mutation rejection".into(),
             })
@@ -2506,7 +2565,7 @@ mod tests {
         assert_eq!(fixture.context.geometry.frames, default_frames);
         for frames in [None, Some(default_frames)] {
             for fps in [None, Some(24), Some(25), Some(30)] {
-                let mut scope = registered_begin_request(&spec, &contract, &fixture.context)
+                let mut handle = registered_prepare_execution(&spec, &contract, &fixture.context)
                     .unwrap()
                     .unwrap();
                 let mut request = GenerationRequest {
@@ -2520,7 +2579,7 @@ mod tests {
                     fps,
                     ..fixture.request.clone()
                 };
-                scope.configure_request(&mut request).unwrap();
+                handle.apply_to_request(&mut request).unwrap();
                 assert_eq!(
                     request.memory,
                     Some(GenerationMemory {
@@ -2530,8 +2589,8 @@ mod tests {
                         ..Default::default()
                     })
                 );
-                scope.finish(MemoryRunOutcome::Complete).unwrap();
-                assert!(scope.finish(MemoryRunOutcome::Complete).is_err());
+                handle.finish(MemoryRunOutcome::Complete).unwrap();
+                assert!(handle.finish(MemoryRunOutcome::Complete).is_err());
             }
         }
         for frames in [1, 77, 85] {
@@ -2679,6 +2738,7 @@ mod tests {
     fn explicit_registry_behavior_conforms_and_other_wan_routes_have_no_selected_profile() {
         let registry = crate::provider_registry().unwrap();
         gen_core_testkit::memory_strategy_registry_conformance(&registry, &fixture_spec());
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &fixture_spec());
         for provider in [
             crate::MODEL_ID_T2V_14B,
             crate::MODEL_ID_I2V_14B,

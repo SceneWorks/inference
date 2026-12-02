@@ -144,7 +144,8 @@ pub fn route() -> RouteRecord {
             .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_load_validation(crate::memory_strategy::validate_load)
-            .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR),
+            .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(crate::memory_strategy::MEMORY_EXECUTION),
     }
 }
 
@@ -187,7 +188,10 @@ pub fn route_25() -> RouteRecord {
         RouteBindings::generator(descriptor_25, |spec| load_25(spec).map_err(Into::into))
             .with_memory_registration(crate::memory_strategy_2_5::LTX_2_5_MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::memory_strategy_2_5::runtime_facts)
-            .with_memory_behavior_registration(crate::memory_strategy_2_5::LTX_2_5_MEMORY_BEHAVIOR);
+            .with_memory_behavior_registration(crate::memory_strategy_2_5::LTX_2_5_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(
+                crate::memory_strategy_2_5::LTX_2_5_MEMORY_EXECUTION,
+            );
     out
 }
 

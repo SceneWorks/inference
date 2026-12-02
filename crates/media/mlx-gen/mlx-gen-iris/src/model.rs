@@ -155,8 +155,9 @@ pub fn route() -> RouteRecord {
             .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
             .with_memory_load_validation(crate::memory_strategy::validate_load)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-            .with_memory_behavior_registration(
-                crate::memory_strategy::MEMORY_BEHAVIOR_REGISTRATION,
+            .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR_REGISTRATION)
+            .with_memory_execution_registration(
+                crate::memory_strategy::MEMORY_EXECUTION_REGISTRATION,
             ),
     }
 }
@@ -215,6 +216,9 @@ pub fn route_depth() -> RouteRecord {
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_behavior_registration(
                 crate::memory_strategy::DEPTH_MEMORY_BEHAVIOR_REGISTRATION,
+            )
+            .with_memory_execution_registration(
+                crate::memory_strategy::DEPTH_MEMORY_EXECUTION_REGISTRATION,
             ),
     }
 }
@@ -273,6 +277,9 @@ pub fn route_restore() -> RouteRecord {
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_behavior_registration(
                 crate::memory_strategy::RESTORE_MEMORY_BEHAVIOR_REGISTRATION,
+            )
+            .with_memory_execution_registration(
+                crate::memory_strategy::RESTORE_MEMORY_EXECUTION_REGISTRATION,
             ),
     }
 }
@@ -673,6 +680,7 @@ impl Iris3b {
     fn generate_impl(
         &self,
         req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationReport> {
         self.validate_impl(req)?;
@@ -695,11 +703,32 @@ impl Iris3b {
         // Progress is a u32 UI counter; exact execution counts are emitted as u64 metadata.
         let total = (params.steps as u32).saturating_mul(req.count);
         let flow = self.config.flow.clone();
-        // Staged residency is a per-request execution decision: the shared worker selects it
-        // through the memory-strategy scope, which writes `GenerationMemory` onto the request.
-        let (images, warnings) = self.residency.run_request_scoped(
-            stage_residency_for(&self.spec, req),
-            false,
+        // Staged residency is a per-request execution decision driven via R1 `ComponentLifetimes`
+        // and `Residency::stage_driver` (falling back to `stage_residency_for` standalone). Since
+        // Iris selects streamed loaders at model load rather than per-request inside `Residency`,
+        // avoid triggering spurious reloads when rung-4 `transformer_window` is active.
+        let default_lifetimes = crate::memory_strategy::iris_component_lifetimes(MODEL_ID)?;
+        let driver = match execution {
+            Some(exec) if exec.transformer_window.is_some() => {
+                let lifetimes = exec
+                    .component_lifetimes
+                    .clone()
+                    .unwrap_or(default_lifetimes);
+                mlx_gen::ResidencyStageDriver::new(
+                    &self.residency,
+                    lifetimes,
+                    stage_residency_for(&self.spec, req) || exec.stage_residency(),
+                    false,
+                )?
+            }
+            _ => self.residency.stage_driver(
+                execution,
+                default_lifetimes,
+                stage_residency_for(&self.spec, req),
+                false,
+            )?,
+        };
+        let (images, warnings) = driver.run_two_phase(
             &req.cancel,
             false,
             on_progress,
@@ -950,9 +979,17 @@ impl Generator for Iris3b {
         crate::memory_strategy::safety_check(&self.spec, &self.memory_strategy, context)
     }
 
-    /// The registered executable seam on the loaded generator: the scope's `configure_request`
-    /// writes the admitted `GenerationMemory` onto the request, which [`Self::generate`] honours
-    /// through `Residency::run_request_scoped`.
+    /// The registered executable seam on the loaded generator (`SW-7014`).
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(&self.spec, &self.memory_strategy, context)
+    }
+
+    /// Legacy compatibility wrapper until `MemoryRequestScope` removal completes in Slice D.
     fn begin_memory_strategy_request(
         &self,
         context: &gen_core::MemoryRunContext,
@@ -987,52 +1024,79 @@ impl Generator for Iris3b {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        _observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         mlx_gen::image_execution::complete_image_report_attempt(
             self.descriptor(),
             &req.cancel,
             || {
-                mlx_gen::image_execution::policy_debug("Iris3b.streamed", &self.streamed);
-                mlx_gen::image_execution::policy_debug(
-                    "Iris3b.loaded_sequential_residency",
-                    &self.residency.is_sequential(),
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "Iris3b.load_precision_policy",
-                    &self.spec.precision,
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "Iris3b.load_quantization_policy",
-                    &self.spec.quantize,
-                );
-                mlx_gen::image_execution::applied_adapter_controls(
-                    "Iris3b.applied_adapter_controls",
-                    &self.spec.adapters,
-                );
+                self.observe_loaded();
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_with_report_observed(req, &mut progress)
+                self.generate_with_report_observed_with_execution(req, execution, &mut progress)
             },
         )
     }
 }
 
 impl Iris3b {
+    fn observe_loaded(&self) {
+        mlx_gen::image_execution::policy_debug("Iris3b.streamed", &self.streamed);
+        mlx_gen::image_execution::policy_debug(
+            "Iris3b.loaded_sequential_residency",
+            &self.residency.is_sequential(),
+        );
+        mlx_gen::image_execution::policy_debug(
+            "Iris3b.load_precision_policy",
+            &self.spec.precision,
+        );
+        mlx_gen::image_execution::policy_debug(
+            "Iris3b.load_quantization_policy",
+            &self.spec.quantize,
+        );
+        mlx_gen::image_execution::applied_adapter_controls(
+            "Iris3b.applied_adapter_controls",
+            &self.spec.adapters,
+        );
+    }
+
     fn generate_observed(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        let report = self.generate_impl(req, on_progress)?;
+        let report = self.generate_impl(req, None, on_progress)?;
         report
             .output
             .ok_or_else(|| gen_core::Error::Msg("iris: the render produced no output".into()))
     }
+
     fn generate_with_report_observed(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationReport> {
-        let mut report = self.generate_impl(req, on_progress)?;
+        self.generate_with_report_observed_with_execution(req, None, on_progress)
+    }
+
+    fn generate_with_report_observed_with_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationReport> {
+        let mut report = self.generate_impl(req, execution, on_progress)?;
         report.adapter_apply_reports = self
             .adapter_reports
             .lock()

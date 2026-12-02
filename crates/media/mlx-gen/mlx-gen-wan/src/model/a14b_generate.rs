@@ -6,7 +6,7 @@ impl Wan14b {
     fn generate_execution_attempt(
         &self,
         request: &GenerationRequest,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
         // SC-20686 Metal lane: a direct `generate_impl` call unless a campaign is armed.
@@ -16,7 +16,7 @@ impl Wan14b {
             self.descriptor.id,
             || mlx_gen::sc20686::RequestFacts::from_request(request),
             on_progress,
-            |on_progress| self.generate_impl(request, scope, on_progress),
+            |on_progress| self.generate_impl(request, observer, on_progress),
         )
         .map_err(Into::into)
     }
@@ -76,7 +76,7 @@ impl Generator for Wan14b {
         req: &mlx_gen::GenerationRequest,
         on_progress: &mut dyn FnMut(mlx_gen::Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        self.generate_with_scoped_execution_report(req, None, on_progress)
+        self.generate_with_memory_execution(req, None, None, on_progress)
     }
 
     fn generate_with_report(
@@ -102,8 +102,35 @@ impl Generator for Wan14b {
         scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
         on_progress: &mut dyn FnMut(mlx_gen::Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
+        let observer = scope_observer
+            .as_mut()
+            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
+        self.generate_with_memory_execution(req, None, observer, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &mlx_gen::GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(mlx_gen::Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(exec.observer()),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver),
+        };
         mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
-            let output = self.generate_execution_attempt(req, scope, &mut |event| {
+            let output = self.generate_execution_attempt(req, active_observer, &mut |event| {
                 mlx_gen::video_execution::without_capture(|| on_progress(event));
             })?;
             let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
@@ -157,6 +184,18 @@ impl Generator for Wan14b {
             },
             |prepared| crate::i2v_memory_strategy::safety_check(prepared, context),
         )
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &mlx_gen::gen_core::MemoryRunContext,
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
+        match &self.i2v_memory {
+            Some(prepared) => crate::i2v_memory_strategy::prepare_execution(prepared, context),
+            None => Ok(None),
+        }
     }
 
     fn begin_memory_strategy_request(
@@ -262,7 +301,7 @@ impl Wan14b {
     pub(super) fn generate_impl(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         // Reject anything outside the advertised surface before doing expensive work — in particular
@@ -440,7 +479,13 @@ impl Wan14b {
             .transpose()?;
         let active = curated
             .as_ref()
-            .map(|phase| phase.enter(&req.cancel, scope))
+            .map(|phase| {
+                mlx_gen::video_execution::enter_video_phase_with_observer(
+                    phase,
+                    &req.cancel,
+                    observer,
+                )
+            })
             .transpose()?;
         let latents = if let (true, Some(phase)) = (sequential, curated.as_ref()) {
             let low_report: std::cell::Cell<Option<WanLoraReport>> = std::cell::Cell::new(None);

@@ -1534,8 +1534,6 @@ fn actual_output_cardinality_is_checked_never_clamped_or_promoted_from_zero() {
 
 #[test]
 fn ios_admission_carries_explicit_low_res_posture_into_request_configuration() {
-    use mlx_gen::gen_core::MemoryRequestScope;
-
     let registry = crate::provider_registry().unwrap();
     let root = crate::sdxl::tests::fixture();
     let mut candidate =
@@ -1573,39 +1571,37 @@ fn ios_admission_carries_explicit_low_res_posture_into_request_configuration() {
     );
 
     let admitted_context = receipt.context.clone();
-    let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-        "sdxl",
-        receipt.context.geometry,
-        None,
-        false,
-        1,
-        |_, _, _| Ok(()),
-    )
-    .unwrap();
-    config.set_request_validator(move |req| {
-        if req.features.low_res_start.is_some() {
-            if let Some(low_res) = admitted_context.low_res_start() {
-                if low_res.posture
-                    == mlx_gen::gen_core::LowResTransitionPricingPosture::UnqualifiedRealEvidence
-                {
-                    return Err(mlx_gen::gen_core::Error::Unsupported(
-                        "low_res_start refused under UnqualifiedRealEvidence posture carried through iOS admission"
-                            .into(),
-                    ));
+    let contract = registry
+        .memory_strategy_contract("sdxl", &receipt.spec)
+        .unwrap()
+        .unwrap();
+    let plan =
+        mlx_gen::request_scope::MlxExecutionPlan::from_contract("sdxl", &contract, &receipt.context)
+            .unwrap()
+        .with_request_validator(move |req| {
+            if req.features.low_res_start.is_some() {
+                if let Some(low_res) = admitted_context.low_res_start() {
+                    if low_res.posture
+                        == mlx_gen::gen_core::LowResTransitionPricingPosture::UnqualifiedRealEvidence
+                    {
+                        return Err(mlx_gen::gen_core::Error::Unsupported(
+                            "low_res_start refused under UnqualifiedRealEvidence posture carried through iOS admission"
+                                .into(),
+                        ));
+                    }
                 }
             }
-        }
-        Ok(())
-    });
-    let mut scope = mlx_gen::request_scope::MlxRequestScopeCore::new(config);
+            Ok(())
+        });
+    let mut handle = plan.into_handle(mlx_gen::request_scope::MlxScopeCleanup::None);
     let mut ordinary = GenerationRequest {
         width: 512,
         height: 512,
         count: 1,
         ..Default::default()
     };
-    scope
-        .configure_request(&mut ordinary)
+    handle
+        .apply_to_request(&mut ordinary)
         .expect("ordinary request without low_res_start remains admitted");
     let mut low_res_req = GenerationRequest {
         width: 512,
@@ -1617,8 +1613,8 @@ fn ios_admission_carries_explicit_low_res_posture_into_request_configuration() {
         },
         ..Default::default()
     };
-    let err = scope
-        .configure_request(&mut low_res_req)
-        .expect_err("configure_request must enforce UnqualifiedRealEvidence posture preserved across iOS admission");
+    let err = handle
+        .apply_to_request(&mut low_res_req)
+        .expect_err("apply_to_request must enforce UnqualifiedRealEvidence posture preserved across iOS admission");
     assert!(err.to_string().contains("UnqualifiedRealEvidence"), "{err}");
 }

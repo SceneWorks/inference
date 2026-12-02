@@ -130,7 +130,8 @@ pub(crate) fn route_ti2v() -> gen_core::RouteRecord {
         .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
         .with_memory_load_validation(crate::memory_strategy::validate_load)
         .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-        .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR),
+        .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR)
+        .with_memory_execution_registration(crate::memory_strategy::MEMORY_EXECUTION),
     }
 }
 
@@ -204,7 +205,8 @@ pub(crate) fn route_t2v_14b() -> gen_core::RouteRecord {
     })
     .with_memory_registration(crate::i2v_memory_strategy::t2v_14b::MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::i2v_memory_strategy::a14b_runtime_facts)
-    .with_memory_behavior_registration(crate::i2v_memory_strategy::t2v_14b::MEMORY_BEHAVIOR);
+    .with_memory_behavior_registration(crate::i2v_memory_strategy::t2v_14b::MEMORY_BEHAVIOR)
+    .with_memory_execution_registration(crate::i2v_memory_strategy::t2v_14b::MEMORY_EXECUTION);
     route
 }
 
@@ -229,7 +231,8 @@ pub(crate) fn route_i2v_14b() -> gen_core::RouteRecord {
     })
     .with_memory_registration(crate::i2v_memory_strategy::i2v_14b::MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::i2v_memory_strategy::a14b_runtime_facts)
-    .with_memory_behavior_registration(crate::i2v_memory_strategy::i2v_14b::MEMORY_BEHAVIOR);
+    .with_memory_behavior_registration(crate::i2v_memory_strategy::i2v_14b::MEMORY_BEHAVIOR)
+    .with_memory_execution_registration(crate::i2v_memory_strategy::i2v_14b::MEMORY_EXECUTION);
     route
 }
 

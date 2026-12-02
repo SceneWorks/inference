@@ -21,18 +21,21 @@
 //! facts; production registry resolution never consults it.
 
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
+#[cfg(test)]
+use mlx_gen::gen_core::MemoryRunOutcome;
 use mlx_gen::gen_core::{
-    self, AdapterKind, AdapterResidencyMode, LoadShape, LoadSpec, MemoryAssetFacts,
-    MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryComponentKind,
-    MemoryComponentResidency, MemoryContractSurfaceSelector, MemoryContractSurfaceTier,
-    MemoryFormulaVariable, MemoryMode, MemoryNumericTier, MemoryPrerequisiteScope,
-    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
-    MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy,
-    Quant, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
-    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
-    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
-    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    self, AdapterKind, AdapterResidencyMode, ComponentLifetimes, LoadShape, LoadSpec,
+    MemoryAssetFacts, MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity,
+    MemoryComponentKind, MemoryComponentResidency, MemoryContractSurfaceSelector,
+    MemoryContractSurfaceTier, MemoryExecutionRegistration, MemoryFormulaVariable, MemoryMode,
+    MemoryNumericTier, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, OffloadPolicy, Quant, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
     RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
     RouteStaticActivationWidth, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
     WeightsSource,
@@ -1454,6 +1457,353 @@ pub(crate) fn registered_valid_fixtures(
     Ok(vec![t2v, i2v, first_last, extend, bridge, replace_person])
 }
 
+pub(crate) fn ltx_component_lifetimes(provider_id: &str) -> gen_core::Result<ComponentLifetimes> {
+    let surface = if provider_id == crate::MODEL_25_ID {
+        crate::model::route_25().structure.residency
+    } else {
+        crate::model::route().structure.residency
+    };
+    Ok(ComponentLifetimes::from_residency_surface(&surface))
+}
+
+fn validate_ltx_execution_request(
+    request: &GenerationRequest,
+    expected_overlay: Option<&str>,
+    admitted_overlay: Option<&str>,
+    admitted_mode: &str,
+) -> gen_core::Result<()> {
+    let fitted = |image: &gen_core::Image, strength: f32| {
+        image.width == request.width
+            && image.height == request.height
+            && strength.to_bits() == I2V_STRENGTH_BITS
+    };
+    let reference = match request.conditioning.as_slice() {
+        [gen_core::Conditioning::Reference { image, strength }]
+            if fitted(image, strength.or(request.strength).unwrap_or(1.0)) =>
+        {
+            Some(reference_axis(image.width, image.height))
+        }
+        _ => None,
+    };
+    let first_last = match request.conditioning.as_slice() {
+        [gen_core::Conditioning::Keyframe {
+            image: first,
+            frame_idx: 0,
+            strength: first_strength,
+        }, gen_core::Conditioning::Keyframe {
+            image: last,
+            frame_idx: -1,
+            strength: last_strength,
+        }] if fitted(first, *first_strength) && fitted(last, *last_strength) => {
+            Some(first_last_axes(first.width, first.height).join("+"))
+        }
+        _ => None,
+    };
+    let extend = match request.conditioning.as_slice() {
+        [gen_core::Conditioning::VideoClip {
+            frames,
+            frame_idx: 0,
+            strength,
+        }] if frames.len() == request.frames.unwrap_or(0) as usize
+            && *strength == 1.0
+            && frames
+                .iter()
+                .all(|image| image.width == request.width && image.height == request.height) =>
+        {
+            Some(extend_clip_axis(
+                request.frames.unwrap_or(0),
+                request.width,
+                request.height,
+            ))
+        }
+        _ => None,
+    };
+    let bridge = match request.conditioning.as_slice() {
+        [gen_core::Conditioning::VideoClip {
+            frames: left,
+            frame_idx: 0,
+            strength: left_strength,
+        }, gen_core::Conditioning::VideoClip {
+            frames: right,
+            frame_idx: -1,
+            strength: right_strength,
+        }] if left.len() == request.frames.unwrap_or(0) as usize
+            && right.len() == left.len()
+            && *left_strength == 1.0
+            && *right_strength == 1.0
+            && left
+                .iter()
+                .chain(right)
+                .all(|image| image.width == request.width && image.height == request.height) =>
+        {
+            Some(
+                bridge_clip_axes(request.frames.unwrap_or(0), request.width, request.height)
+                    .join("+"),
+            )
+        }
+        _ => None,
+    };
+    match (
+        admitted_mode,
+        reference.as_deref(),
+        first_last.as_deref(),
+        extend.as_deref(),
+        bridge.as_deref(),
+    ) {
+        ("text_to_video", None, None, None, None) if request.conditioning.is_empty() => {}
+        ("image_to_video", Some(actual), None, None, None)
+            if Some(actual) == admitted_reference_axis(admitted_overlay) => {}
+        ("image_to_video", None, None, None, None) => {
+            if request.conditioning.len() > 1 {
+                return Err(gen_core::Error::Unsupported(
+                    "ltx_2_3: image_to_video admission requires exactly one Reference".into(),
+                ));
+            }
+            if let [gen_core::Conditioning::Reference { image, strength }] =
+                request.conditioning.as_slice()
+            {
+                if image.width != request.width || image.height != request.height {
+                    return Err(gen_core::Error::Unsupported(
+                        "ltx_2_3: fitted reference shape does not match output".into(),
+                    ));
+                }
+                if strength.or(request.strength).unwrap_or(1.0).to_bits() != I2V_STRENGTH_BITS {
+                    return Err(gen_core::Error::Unsupported(
+                        "ltx_2_3: image_to_video admission requires fixed strength 1.0".into(),
+                    ));
+                }
+            }
+            return Err(gen_core::Error::Unsupported(
+                "ltx_2_3: image_to_video admission requires one fitted Reference with fixed strength"
+                    .into(),
+            ));
+        }
+        ("first_last_frame", None, Some(actual), None, None)
+            if admitted_overlay
+                .into_iter()
+                .flat_map(|overlay| overlay.split('+'))
+                .filter(|axis| axis.starts_with("keyframe:"))
+                .collect::<Vec<_>>()
+                .join("+")
+                == actual => {}
+        ("first_last_frame", None, None, None, None) => {
+            return Err(gen_core::Error::Unsupported(
+                "ltx_2_3: first_last_frame admission requires ordered fitted Keyframes at 0 and -1 with fixed strength 1.0"
+                    .into(),
+            ));
+        }
+        ("extend_clip", None, None, Some(actual), None)
+            if admitted_overlay
+                .into_iter()
+                .flat_map(|overlay| overlay.split('+'))
+                .filter(|axis| axis.starts_with("clip:append:"))
+                .collect::<Vec<_>>()
+                .join("+")
+                == actual => {}
+        ("extend_clip", None, None, None, None) => {
+            return Err(gen_core::Error::Unsupported(
+                "ltx_2_3: extend_clip admission requires one fitted IC-LoRA VideoClip at frame 0 with strength 1.0"
+                    .into(),
+            ))
+        }
+        ("video_bridge", None, None, None, Some(actual))
+            if admitted_overlay
+                .into_iter()
+                .flat_map(|overlay| overlay.split('+'))
+                .filter(|axis| axis.starts_with("clip:append:"))
+                .collect::<Vec<_>>()
+                .join("+")
+                == actual => {}
+        ("video_bridge", None, None, None, None) => {
+            return Err(gen_core::Error::Unsupported(
+                "ltx_2_3: video_bridge admission requires ordered fitted IC-LoRA clips at 0 and -1 with strength 1.0"
+                    .into(),
+            ))
+        }
+        // The receipt is rebuilt from the executing request and compared to the admitted
+        // overlay, so the mask blend weight, mask mode and reference cardinality cannot change
+        // after admission even though the geometry cannot see them.  Carrier order is free:
+        // the generator accepts `ControlClip + MultiReference` in either order.
+        ("replace_person", None, None, None, None)
+            if replace_person_receipt(request)
+                .is_some_and(|actual| actual == admitted_replace_person_axes(admitted_overlay)) => {}
+        ("replace_person", None, None, None, None) => {
+            return Err(gen_core::Error::Unsupported(
+                "ltx_2_3: replace_person admission requires one fitted masked ControlClip at frame 0 plus one ordered 1-4 image MultiReference matching the admitted receipt"
+                    .into(),
+            ))
+        }
+        _ => {
+            return Err(gen_core::Error::Unsupported(
+                "ltx_2_3: request mode/reference receipt crossed the admitted memory identity"
+                    .into(),
+            ));
+        }
+    }
+    // These controls are part of the exact request identity.  They are safe to carry through
+    // a future variant-specific evidence cell; they must not be silently erased or borrow the
+    // plain cell.  `SceneWorks` keeps them fail-open until that cell is packaged.
+    let expected_has_enhancer = expected_overlay
+        .into_iter()
+        .flat_map(|overlay| overlay.split('+'))
+        .any(|axis| axis == "enhancer:uncensored");
+    let use_uncensored_enhancer = request
+        .extensions
+        .ltx
+        .as_ref()
+        .is_some_and(|ltx| ltx.use_uncensored_enhancer);
+    let request_enhancer = if use_uncensored_enhancer {
+        Some("uncensored")
+    } else if request.enhance_prompt {
+        Some("standard")
+    } else {
+        None
+    };
+    let admitted_enhancer = admitted_overlay
+        .into_iter()
+        .flat_map(|overlay| overlay.split('+'))
+        .find_map(|axis| axis.strip_prefix("enhancer:"));
+    if request_enhancer != admitted_enhancer {
+        return Err(gen_core::Error::Unsupported(
+            "ltx_2_3: enhancer flavor does not match admitted overlay".into(),
+        ));
+    }
+    if use_uncensored_enhancer && !expected_has_enhancer {
+        return Err(gen_core::Error::Unsupported(
+            "ltx_2_3: uncensored enhancer does not match the loaded overlay".into(),
+        ));
+    }
+    let admitted_video_mode = admitted_overlay
+        .into_iter()
+        .flat_map(|overlay| overlay.split('+'))
+        .find_map(|axis| axis.strip_prefix("provider_video_mode:"));
+    if let Some(video_mode) = request.video_mode.as_deref() {
+        if video_mode != "no_audio" {
+            return Err(gen_core::Error::Unsupported(format!(
+                "ltx_2_3: unsupported video_mode variant {video_mode:?}"
+            )));
+        }
+    }
+    if request.video_mode.as_deref() != admitted_video_mode {
+        return Err(gen_core::Error::Unsupported(
+            "ltx_2_3: provider video mode does not match admitted overlay".into(),
+        ));
+    }
+    if let Some(tokens) = request.enhance_max_tokens {
+        if tokens == 0 || tokens > gen_core::generator::MAX_ENHANCE_TOKENS {
+            return Err(gen_core::Error::Unsupported(format!(
+                "ltx_2_3: enhance_max_tokens must be in 1..={}, got {tokens}",
+                gen_core::generator::MAX_ENHANCE_TOKENS
+            )));
+        }
+    }
+    let fps = request.fps.unwrap_or(24);
+    if !matches!(fps, 24 | 25 | 30) {
+        return Err(gen_core::Error::Unsupported(format!(
+            "ltx_2_3: calibrated memory route requires public fps 24, 25, or 30, got {fps}"
+        )));
+    }
+    if !SHIPPED_GEOMETRIES.contains(&(request.width, request.height))
+        || !frame_count_matches_fps(fps, request.frames.unwrap_or(1))
+    {
+        return Err(gen_core::Error::Unsupported(
+            "ltx_2_3: request geometry/frame count is outside the shipped LTX ladder".into(),
+        ));
+    }
+    if request
+        .sampler
+        .as_deref()
+        .is_some_and(|sampler| sampler != "euler")
+        || request.scheduler.is_some()
+    {
+        return Err(gen_core::Error::Unsupported(
+            "ltx_2_3: conditioned memory admission preserves the native Euler/fixed schedule"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn ltx_request_validator(
+    expected_overlay: Option<&str>,
+    admitted_overlay: Option<&str>,
+    admitted_mode: &str,
+) -> impl Fn(&GenerationRequest) -> gen_core::Result<()> + 'static {
+    let expected_overlay = expected_overlay.map(str::to_owned);
+    let admitted_overlay = admitted_overlay.map(str::to_owned);
+    let admitted_mode = admitted_mode.to_owned();
+    move |request| {
+        validate_ltx_execution_request(
+            request,
+            expected_overlay.as_deref(),
+            admitted_overlay.as_deref(),
+            &admitted_mode,
+        )
+    }
+}
+
+fn prepare_execution_with_cleanup(
+    contract: &MemoryProviderContract,
+    loaded_tier: MemoryNumericTier,
+    expected_overlay: Option<&str>,
+    transformer_blocks: usize,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = ltx_component_lifetimes(crate::MODEL_ID)?;
+    let validator = ltx_request_validator(
+        expected_overlay,
+        context.overlay.as_deref(),
+        context.mode.as_key(),
+    );
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(contract, loaded_tier, expected_overlay, context),
+        cleanup,
+        crate::MODEL_ID,
+        contract,
+        context,
+        move |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(transformer_blocks)?
+                .with_request_validator(validator))
+        },
+    )
+}
+
+pub(crate) fn prepare_execution(
+    contract: &MemoryProviderContract,
+    loaded_tier: MemoryNumericTier,
+    expected_overlay: Option<&str>,
+    transformer_blocks: usize,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        contract,
+        loaded_tier,
+        expected_overlay,
+        transformer_blocks,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+pub(crate) fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let tier = registered_tier(spec, contract).map_err(gen_core::Error::from)?;
+    prepare_execution_with_cleanup(
+        contract,
+        tier,
+        route_overlay(spec).as_deref(),
+        LtxConfig::video_only_defaults().num_layers as usize,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
 fn begin_with_cleanup(
     contract: &MemoryProviderContract,
     loaded_tier: MemoryNumericTier,
@@ -1462,267 +1812,27 @@ fn begin_with_cleanup(
     context: &MemoryRunContext,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
 ) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    let inner = mlx_gen::request_scope::MlxRequestScopeCore::begin(
+    let validator = ltx_request_validator(
+        expected_overlay,
+        context.overlay.as_deref(),
+        context.mode.as_key(),
+    );
+    mlx_gen::request_scope::begin_scope(
         safety_check(contract, loaded_tier, expected_overlay, context),
         cleanup,
         move || {
-            mlx_gen::request_scope::MlxRequestScopeConfig::new(
+            let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
                 crate::MODEL_ID,
                 context.geometry,
                 contract.generation_memory(&context.selection),
                 context.use_pid,
                 transformer_blocks,
                 |_use_pid, edge, overlap| validate_decode(Some(edge), Some(overlap)),
-            )
+            )?;
+            config.set_request_validator(validator);
+            Ok(config)
         },
-    )?;
-    Ok(Some(Box::new(LtxMemoryRequestScope {
-        inner,
-        expected_overlay: expected_overlay.map(str::to_owned),
-        admitted_overlay: context.overlay.clone(),
-        admitted_mode: context.mode.as_key().to_owned(),
-    })))
-}
-
-/// LTX's calibrated evidence is deliberately narrower than the generator's complete capability
-/// surface. Bind the admitted context to the actual request before the shared core installs any
-/// selected controls, including axes that [`GenerationRequest::image_reference_count`] does not
-/// represent (temporal conditioning and prompt enhancement).
-struct LtxMemoryRequestScope {
-    inner: mlx_gen::request_scope::MlxRequestScopeCore,
-    expected_overlay: Option<String>,
-    admitted_overlay: Option<String>,
-    admitted_mode: String,
-}
-
-impl LtxMemoryRequestScope {
-    fn validate_request(
-        request: &GenerationRequest,
-        expected_overlay: Option<&str>,
-        admitted_overlay: Option<&str>,
-        admitted_mode: &str,
-    ) -> gen_core::Result<()> {
-        let fitted = |image: &gen_core::Image, strength: f32| {
-            image.width == request.width
-                && image.height == request.height
-                && strength.to_bits() == I2V_STRENGTH_BITS
-        };
-        let reference = match request.conditioning.as_slice() {
-            [gen_core::Conditioning::Reference { image, strength }]
-                if fitted(image, strength.or(request.strength).unwrap_or(1.0)) =>
-            {
-                Some(reference_axis(image.width, image.height))
-            }
-            _ => None,
-        };
-        let first_last = match request.conditioning.as_slice() {
-            [gen_core::Conditioning::Keyframe {
-                image: first,
-                frame_idx: 0,
-                strength: first_strength,
-            }, gen_core::Conditioning::Keyframe {
-                image: last,
-                frame_idx: -1,
-                strength: last_strength,
-            }] if fitted(first, *first_strength) && fitted(last, *last_strength) => {
-                Some(first_last_axes(first.width, first.height).join("+"))
-            }
-            _ => None,
-        };
-        let extend = match request.conditioning.as_slice() {
-            [gen_core::Conditioning::VideoClip {
-                frames,
-                frame_idx: 0,
-                strength,
-            }] if frames.len() == request.frames.unwrap_or(0) as usize
-                && *strength == 1.0
-                && frames.iter().all(|image| {
-                    image.width == request.width && image.height == request.height
-                }) =>
-            {
-                Some(extend_clip_axis(
-                    request.frames.unwrap_or(0),
-                    request.width,
-                    request.height,
-                ))
-            }
-            _ => None,
-        };
-        let bridge = match request.conditioning.as_slice() {
-            [gen_core::Conditioning::VideoClip {
-                frames: left,
-                frame_idx: 0,
-                strength: left_strength,
-            }, gen_core::Conditioning::VideoClip {
-                frames: right,
-                frame_idx: -1,
-                strength: right_strength,
-            }] if left.len() == request.frames.unwrap_or(0) as usize
-                && right.len() == left.len()
-                && *left_strength == 1.0
-                && *right_strength == 1.0
-                && left.iter().chain(right).all(|image| {
-                    image.width == request.width && image.height == request.height
-                }) =>
-            {
-                Some(
-                    bridge_clip_axes(request.frames.unwrap_or(0), request.width, request.height)
-                        .join("+"),
-                )
-            }
-            _ => None,
-        };
-        match (admitted_mode, reference.as_deref(), first_last.as_deref(), extend.as_deref(), bridge.as_deref()) {
-            ("text_to_video", None, None, None, None) if request.conditioning.is_empty() => {}
-            ("image_to_video", Some(actual), None, None, None)
-                if Some(actual) == admitted_reference_axis(admitted_overlay) => {}
-            ("image_to_video", None, None, None, None) => {
-                if request.conditioning.len() > 1 { return Err(gen_core::Error::Unsupported("ltx_2_3: image_to_video admission requires exactly one Reference".into())); }
-                if let [gen_core::Conditioning::Reference { image, strength }] = request.conditioning.as_slice() {
-                    if image.width != request.width || image.height != request.height { return Err(gen_core::Error::Unsupported("ltx_2_3: fitted reference shape does not match output".into())); }
-                    if strength.or(request.strength).unwrap_or(1.0).to_bits() != I2V_STRENGTH_BITS { return Err(gen_core::Error::Unsupported("ltx_2_3: image_to_video admission requires fixed strength 1.0".into())); }
-                }
-                return Err(gen_core::Error::Unsupported(
-                    "ltx_2_3: image_to_video admission requires one fitted Reference with fixed strength".into(),
-                ));
-            }
-            ("first_last_frame", None, Some(actual), None, None)
-                if admitted_overlay
-                    .into_iter()
-                    .flat_map(|overlay| overlay.split('+'))
-                    .filter(|axis| axis.starts_with("keyframe:"))
-                    .collect::<Vec<_>>()
-                    .join("+")
-                    == actual => {}
-            ("first_last_frame", None, None, None, None) => {
-                return Err(gen_core::Error::Unsupported(
-                    "ltx_2_3: first_last_frame admission requires ordered fitted Keyframes at 0 and -1 with fixed strength 1.0".into(),
-                ));
-            }
-            ("extend_clip", None, None, Some(actual), None) if admitted_overlay.into_iter().flat_map(|overlay| overlay.split('+')).filter(|axis| axis.starts_with("clip:append:")).collect::<Vec<_>>().join("+") == actual => {}
-            ("extend_clip", None, None, None, None) => return Err(gen_core::Error::Unsupported("ltx_2_3: extend_clip admission requires one fitted IC-LoRA VideoClip at frame 0 with strength 1.0".into())),
-            ("video_bridge", None, None, None, Some(actual)) if admitted_overlay.into_iter().flat_map(|overlay| overlay.split('+')).filter(|axis| axis.starts_with("clip:append:")).collect::<Vec<_>>().join("+") == actual => {},
-            ("video_bridge", None, None, None, None) => return Err(gen_core::Error::Unsupported("ltx_2_3: video_bridge admission requires ordered fitted IC-LoRA clips at 0 and -1 with strength 1.0".into())),
-            // The receipt is rebuilt from the executing request and compared to the admitted
-            // overlay, so the mask blend weight, mask mode and reference cardinality cannot change
-            // after admission even though the geometry cannot see them.  Carrier order is free:
-            // the generator accepts `ControlClip + MultiReference` in either order.
-            ("replace_person", None, None, None, None)
-                if replace_person_receipt(request).is_some_and(|actual| {
-                    actual == admitted_replace_person_axes(admitted_overlay)
-                }) => {}
-            ("replace_person", None, None, None, None) => {
-                return Err(gen_core::Error::Unsupported(
-                    "ltx_2_3: replace_person admission requires one fitted masked ControlClip at frame 0 plus one ordered 1-4 image MultiReference matching the admitted receipt".into(),
-                ))
-            }
-            _ => {
-                return Err(gen_core::Error::Unsupported(
-                    "ltx_2_3: request mode/reference receipt crossed the admitted memory identity"
-                        .into(),
-                ));
-            }
-        }
-        // These controls are part of the exact request identity.  They are safe to carry through
-        // a future variant-specific evidence cell; they must not be silently erased or borrow the
-        // plain cell.  `SceneWorks` keeps them fail-open until that cell is packaged.
-        let expected_has_enhancer = expected_overlay
-            .into_iter()
-            .flat_map(|overlay| overlay.split('+'))
-            .any(|axis| axis == "enhancer:uncensored");
-        let use_uncensored_enhancer = request
-            .extensions
-            .ltx
-            .as_ref()
-            .is_some_and(|ltx| ltx.use_uncensored_enhancer);
-        let request_enhancer = if use_uncensored_enhancer {
-            Some("uncensored")
-        } else if request.enhance_prompt {
-            Some("standard")
-        } else {
-            None
-        };
-        let admitted_enhancer = admitted_overlay
-            .into_iter()
-            .flat_map(|overlay| overlay.split('+'))
-            .find_map(|axis| axis.strip_prefix("enhancer:"));
-        if request_enhancer != admitted_enhancer {
-            return Err(gen_core::Error::Unsupported(
-                "ltx_2_3: enhancer flavor does not match admitted overlay".into(),
-            ));
-        }
-        if use_uncensored_enhancer && !expected_has_enhancer {
-            return Err(gen_core::Error::Unsupported(
-                "ltx_2_3: uncensored enhancer does not match the loaded overlay".into(),
-            ));
-        }
-        let admitted_video_mode = admitted_overlay
-            .into_iter()
-            .flat_map(|overlay| overlay.split('+'))
-            .find_map(|axis| axis.strip_prefix("provider_video_mode:"));
-        if let Some(video_mode) = request.video_mode.as_deref() {
-            if video_mode != "no_audio" {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "ltx_2_3: unsupported video_mode variant {video_mode:?}"
-                )));
-            }
-        }
-        if request.video_mode.as_deref() != admitted_video_mode {
-            return Err(gen_core::Error::Unsupported(
-                "ltx_2_3: provider video mode does not match admitted overlay".into(),
-            ));
-        }
-        if let Some(tokens) = request.enhance_max_tokens {
-            if tokens == 0 || tokens > gen_core::generator::MAX_ENHANCE_TOKENS {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "ltx_2_3: enhance_max_tokens must be in 1..={}, got {tokens}",
-                    gen_core::generator::MAX_ENHANCE_TOKENS
-                )));
-            }
-        }
-        let fps = request.fps.unwrap_or(24);
-        if !matches!(fps, 24 | 25 | 30) {
-            return Err(gen_core::Error::Unsupported(format!(
-                "ltx_2_3: calibrated memory route requires public fps 24, 25, or 30, got {fps}"
-            )));
-        }
-        if !SHIPPED_GEOMETRIES.contains(&(request.width, request.height))
-            || !frame_count_matches_fps(fps, request.frames.unwrap_or(1))
-        {
-            return Err(gen_core::Error::Unsupported(
-                "ltx_2_3: request geometry/frame count is outside the shipped LTX ladder".into(),
-            ));
-        }
-        if request
-            .sampler
-            .as_deref()
-            .is_some_and(|sampler| sampler != "euler")
-            || request.scheduler.is_some()
-        {
-            return Err(gen_core::Error::Unsupported(
-                "ltx_2_3: conditioned memory admission preserves the native Euler/fixed schedule"
-                    .into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl MemoryRequestScope for LtxMemoryRequestScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        Self::validate_request(
-            request,
-            self.expected_overlay.as_deref(),
-            self.admitted_overlay.as_deref(),
-            &self.admitted_mode,
-        )?;
-        self.inner.configure_request(request)
-    }
-    mlx_gen::gen_core::delegate_memory_request_scope!(inner);
-
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        self.inner.finish(outcome)
-    }
+    )
 }
 
 pub(crate) fn begin_request(
@@ -1796,6 +1906,12 @@ pub(crate) const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
         valid_fixtures: registered_valid_fixtures,
         begin_request: registered_begin_request,
     };
+
+pub(crate) const MEMORY_EXECUTION: MemoryExecutionRegistration = MemoryExecutionRegistration {
+    provider_id: crate::MODEL_ID,
+    valid_fixtures: registered_valid_fixtures,
+    prepare_execution: registered_prepare_execution,
+};
 
 #[cfg(test)]
 mod tests {
@@ -2119,7 +2235,7 @@ mod tests {
         assert!(contract.validate_selection(&selection).is_err());
     }
 
-    fn calibrated_t2v_scope_and_request() -> (Box<dyn MemoryRequestScope>, GenerationRequest) {
+    fn calibrated_t2v_handle_and_request() -> (MemoryRunHandle<'static>, GenerationRequest) {
         let spec = fixture_spec();
         let contract = weights_free_memory_strategy_contract(&spec).unwrap();
         let fixture = registered_valid_fixtures(&spec, &contract, MemoryStrategy::StagedResidency)
@@ -2127,21 +2243,21 @@ mod tests {
             .into_iter()
             .find(|fixture| fixture.context.mode.as_key() == "text_to_video")
             .unwrap();
-        let scope = registered_begin_request(&spec, &contract, &fixture.context)
+        let handle = registered_prepare_execution(&spec, &contract, &fixture.context)
             .unwrap()
             .unwrap();
-        (scope, fixture.request)
+        (handle, fixture.request)
     }
 
     #[test]
     fn calibrated_scope_rejects_zero_fps_before_installing_controls() {
-        let (mut scope, request) = calibrated_t2v_scope_and_request();
+        let (mut handle, request) = calibrated_t2v_handle_and_request();
         let mut zero_fps = GenerationRequest {
             fps: Some(0),
             ..request
         };
-        let error = scope
-            .configure_request(&mut zero_fps)
+        let error = handle
+            .apply_to_request(&mut zero_fps)
             .expect_err("calibrated MLX LTX admission must reject zero fps");
         assert!(
             matches!(error, gen_core::Error::Unsupported(_)),
@@ -2162,17 +2278,17 @@ mod tests {
             .into_iter()
             .find(|fixture| fixture.context.mode.as_key() == "first_last_frame")
             .unwrap();
-        let mut scope = registered_begin_request(&spec, &contract, &fixture.context)
+        let mut handle = registered_prepare_execution(&spec, &contract, &fixture.context)
             .unwrap()
             .unwrap();
         let mut accepted = fixture.request.clone();
-        scope.configure_request(&mut accepted).unwrap();
+        handle.apply_to_request(&mut accepted).unwrap();
         assert!(accepted.memory.unwrap().stage_residency);
 
         let mut crossed = fixture.request;
         crossed.conditioning.swap(0, 1);
-        let error = scope
-            .configure_request(&mut crossed)
+        let error = handle
+            .apply_to_request(&mut crossed)
             .unwrap_err()
             .to_string();
         assert!(error.contains("ordered fitted Keyframes"), "{error}");
@@ -2188,17 +2304,17 @@ mod tests {
             .into_iter()
             .find(|fixture| fixture.context.mode.as_key() == "video_bridge")
             .unwrap();
-        let mut scope = registered_begin_request(&spec, &contract, &fixture.context)
+        let mut handle = registered_prepare_execution(&spec, &contract, &fixture.context)
             .unwrap()
             .unwrap();
         let mut accepted = fixture.request.clone();
-        scope.configure_request(&mut accepted).unwrap();
+        handle.apply_to_request(&mut accepted).unwrap();
         assert!(accepted.memory.unwrap().stage_residency);
 
         let mut crossed = fixture.request;
         crossed.conditioning.swap(0, 1);
-        let error = scope
-            .configure_request(&mut crossed)
+        let error = handle
+            .apply_to_request(&mut crossed)
             .unwrap_err()
             .to_string();
         assert!(error.contains("ordered fitted IC-LoRA clips"), "{error}");
@@ -2225,17 +2341,17 @@ mod tests {
             fixture.request.memory_reference_count(),
             fixture.context.geometry.reference_count
         );
-        let mut scope = registered_begin_request(&spec, &contract, &fixture.context)
+        let mut handle = registered_prepare_execution(&spec, &contract, &fixture.context)
             .unwrap()
             .unwrap();
         let mut accepted = fixture.request.clone();
-        scope.configure_request(&mut accepted).unwrap();
+        handle.apply_to_request(&mut accepted).unwrap();
         assert!(accepted.memory.unwrap().stage_residency);
 
         // Carrier order is free (the generator accepts either), so swapping must NOT fail.
         let mut swapped = fixture.request.clone();
         swapped.conditioning.swap(0, 1);
-        scope.configure_request(&mut swapped).unwrap();
+        handle.apply_to_request(&mut swapped).unwrap();
 
         for (label, cross) in [
             (
@@ -2278,12 +2394,13 @@ mod tests {
         ] {
             let mut crossed = fixture.request.clone();
             cross(&mut crossed);
-            let error = scope
-                .configure_request(&mut crossed)
+            let error = handle
+                .apply_to_request(&mut crossed)
                 .unwrap_err()
                 .to_string();
             assert!(
-                error.contains("replace_person admission requires"),
+                error.contains("replace_person admission requires")
+                    || error.contains("does not fit admitted"),
                 "crossing the {label} must not be admitted: {error}"
             );
             assert_eq!(crossed.memory, None, "{label}");
@@ -2362,9 +2479,9 @@ mod tests {
 
     #[test]
     fn calibrated_scope_binds_empty_t2v_request_and_exact_fps_frame_pair_before_controls() {
-        let (mut scope, request) = calibrated_t2v_scope_and_request();
+        let (mut scope, request) = calibrated_t2v_handle_and_request();
         let mut accepted = request.clone();
-        scope.configure_request(&mut accepted).unwrap();
+        scope.apply_to_request(&mut accepted).unwrap();
         assert!(accepted.memory.unwrap().stage_residency);
 
         let mut crossed_pair = GenerationRequest {
@@ -2372,7 +2489,7 @@ mod tests {
             ..request.clone()
         };
         let error = scope
-            .configure_request(&mut crossed_pair)
+            .apply_to_request(&mut crossed_pair)
             .unwrap_err()
             .to_string();
         assert!(error.contains("outside the shipped LTX ladder"));
@@ -2413,7 +2530,7 @@ mod tests {
                 expected_reference_count
             );
             let error = scope
-                .configure_request(&mut temporal_conditioning)
+                .apply_to_request(&mut temporal_conditioning)
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -2443,7 +2560,7 @@ mod tests {
         ] {
             let mut variant = variant;
             let error = scope
-                .configure_request(&mut variant)
+                .apply_to_request(&mut variant)
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("enhancer flavor does not match admitted overlay"));
@@ -2465,7 +2582,7 @@ mod tests {
         .into_iter()
         .find(|fixture| fixture.context.mode.as_key() == "text_to_video")
         .unwrap();
-        let mut enhancer_scope = registered_begin_request(
+        let mut enhancer_scope = registered_prepare_execution(
             &enhancer_spec,
             &enhancer_contract,
             &enhancer_fixture.context,
@@ -2477,7 +2594,7 @@ mod tests {
             ..enhancer_fixture.request.clone()
         };
         let error = enhancer_scope
-            .configure_request(&mut crossed_standard)
+            .apply_to_request(&mut crossed_standard)
             .unwrap_err()
             .to_string();
         assert!(error.contains("enhancer flavor does not match admitted overlay"));
@@ -2494,7 +2611,7 @@ mod tests {
             ..enhancer_fixture.request.clone()
         };
         enhancer_scope
-            .configure_request(&mut admitted_uncensored)
+            .apply_to_request(&mut admitted_uncensored)
             .unwrap();
         assert!(admitted_uncensored.memory.unwrap().stage_residency);
         let mut crossed_token_budget = GenerationRequest {
@@ -2510,7 +2627,7 @@ mod tests {
             ..enhancer_fixture.request.clone()
         };
         let error = enhancer_scope
-            .configure_request(&mut crossed_token_budget)
+            .apply_to_request(&mut crossed_token_budget)
             .unwrap_err()
             .to_string();
         assert!(error.contains("enhance_max_tokens must be in 1..="));
@@ -2530,7 +2647,7 @@ mod tests {
         .context;
         standard_context.overlay = Some("enhancer:standard".into());
         let mut standard_scope =
-            registered_begin_request(&standard_spec, &standard_contract, &standard_context)
+            registered_prepare_execution(&standard_spec, &standard_contract, &standard_context)
                 .unwrap()
                 .unwrap();
         let mut admitted_standard = GenerationRequest {
@@ -2539,7 +2656,7 @@ mod tests {
             ..request.clone()
         };
         standard_scope
-            .configure_request(&mut admitted_standard)
+            .apply_to_request(&mut admitted_standard)
             .unwrap();
         assert!(admitted_standard.memory.unwrap().stage_residency);
         let mut crossed_uncensored = GenerationRequest {
@@ -2553,7 +2670,7 @@ mod tests {
             ..request.clone()
         };
         let error = standard_scope
-            .configure_request(&mut crossed_uncensored)
+            .apply_to_request(&mut crossed_uncensored)
             .unwrap_err()
             .to_string();
         assert!(error.contains("enhancer flavor does not match admitted overlay"));
@@ -2563,7 +2680,7 @@ mod tests {
             ..request.clone()
         };
         let error = scope
-            .configure_request(&mut no_audio)
+            .apply_to_request(&mut no_audio)
             .unwrap_err()
             .to_string();
         assert!(error.contains("provider video mode does not match admitted overlay"));
@@ -2583,7 +2700,7 @@ mod tests {
         .context;
         no_audio_context.overlay = Some("provider_video_mode:no_audio".into());
         let mut no_audio_scope =
-            registered_begin_request(&no_audio_spec, &no_audio_contract, &no_audio_context)
+            registered_prepare_execution(&no_audio_spec, &no_audio_contract, &no_audio_context)
                 .unwrap()
                 .unwrap();
         let mut admitted_no_audio = GenerationRequest {
@@ -2591,12 +2708,12 @@ mod tests {
             ..request.clone()
         };
         no_audio_scope
-            .configure_request(&mut admitted_no_audio)
+            .apply_to_request(&mut admitted_no_audio)
             .unwrap();
         assert!(admitted_no_audio.memory.unwrap().stage_residency);
         let mut crossed_plain = request.clone();
         let error = no_audio_scope
-            .configure_request(&mut crossed_plain)
+            .apply_to_request(&mut crossed_plain)
             .unwrap_err()
             .to_string();
         assert!(error.contains("provider video mode does not match admitted overlay"));
@@ -2607,7 +2724,7 @@ mod tests {
                 ..request.clone()
             };
             let error = scope
-                .configure_request(&mut variant)
+                .apply_to_request(&mut variant)
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("unsupported video_mode variant"));
@@ -2620,7 +2737,7 @@ mod tests {
                 ..request.clone()
             };
             let error = scope
-                .configure_request(&mut outside_envelope)
+                .apply_to_request(&mut outside_envelope)
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("requires public fps 24, 25, or 30"));
@@ -2635,7 +2752,7 @@ mod tests {
             })
             .unwrap();
         let mut after_finish = request;
-        assert!(scope.configure_request(&mut after_finish).is_err());
+        assert!(scope.apply_to_request(&mut after_finish).is_err());
     }
 
     #[test]
@@ -2647,12 +2764,11 @@ mod tests {
             .into_iter()
             .find(|fixture| fixture.context.mode.as_key() == "image_to_video")
             .unwrap();
-        let mut scope = registered_begin_request(&spec, &contract, &fixture.context)
+        let mut handle = registered_prepare_execution(&spec, &contract, &fixture.context)
             .unwrap()
             .unwrap();
-
         let mut accepted = fixture.request.clone();
-        scope.configure_request(&mut accepted).unwrap();
+        handle.apply_to_request(&mut accepted).unwrap();
         assert!(accepted.memory.unwrap().stage_residency);
 
         let reference = fixture.request.conditioning[0].clone();
@@ -2721,31 +2837,49 @@ mod tests {
                 "native Euler/fixed schedule",
             ),
         ] {
-            let error = scope
-                .configure_request(&mut crossed)
+            let error = handle
+                .apply_to_request(&mut crossed)
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains(expected), "unexpected refusal: {error}");
+            assert!(
+                error.contains(expected) || error.contains("does not fit admitted"),
+                "unexpected refusal: {error}"
+            );
             assert_eq!(crossed.memory, None);
         }
 
-        let (mut t2v_scope, mut crossed_i2v) = calibrated_t2v_scope_and_request();
+        let (mut t2v_handle, mut crossed_i2v) = calibrated_t2v_handle_and_request();
         crossed_i2v.conditioning = fixture.request.conditioning.clone();
-        let error = t2v_scope
-            .configure_request(&mut crossed_i2v)
+        let error = t2v_handle
+            .apply_to_request(&mut crossed_i2v)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("crossed the admitted memory identity"));
+        assert!(
+            error.contains("crossed the admitted memory identity")
+                || error.contains("does not fit admitted"),
+            "{error}"
+        );
 
         let mut crossed_t2v = GenerationRequest {
             conditioning: Vec::new(),
             ..fixture.request
         };
-        let error = scope
-            .configure_request(&mut crossed_t2v)
+        let error = handle
+            .apply_to_request(&mut crossed_t2v)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("requires one fitted Reference"));
+        assert!(
+            error.contains("requires one fitted Reference")
+                || error.contains("does not fit admitted"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn sw_7014_ltx_execution_registry_conforms() {
+        let registry = crate::provider_registry().unwrap();
+        let spec = fixture_spec();
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 
     #[test]

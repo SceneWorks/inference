@@ -381,17 +381,17 @@ mod explicit_registry_tests {
                     "{provider_id}: {strategy:?} is declared Implemented and must be admitted"
                 );
 
-                let mut scope = model
-                    .begin_memory_strategy_request(&context)
+                let mut request = fixture.request.clone();
+                let mut handle = model
+                    .prepare_memory_execution(&request, &context, None)
                     .unwrap_or_else(|error| panic!("{provider_id} {strategy:?}: {error}"))
                     .unwrap_or_else(|| {
-                        panic!("{provider_id}: {strategy:?} must open a request scope")
+                        panic!("{provider_id}: {strategy:?} must open an execution handle")
                     });
-                let mut request = fixture.request.clone();
-                scope.configure_request(&mut request).unwrap();
+                handle.apply_to_request(&mut request).unwrap();
                 let memory = request
                     .memory
-                    .expect("the scope must configure request memory");
+                    .expect("the execution handle must configure request memory");
 
                 // The declared lever reached the request-side resolver `generate_impl` consumes,
                 // carrying the SELECTED parameter rather than the provider's default — a resolver
@@ -429,7 +429,7 @@ mod explicit_registry_tests {
                 model.validate(&request).unwrap_or_else(|error| {
                     panic!("{provider_id} {strategy:?}: configured request must validate: {error}")
                 });
-                scope.finish(MemoryRunOutcome::Complete).unwrap();
+                handle.finish(MemoryRunOutcome::Complete).unwrap();
             }
         }
     }
@@ -474,7 +474,9 @@ mod explicit_registry_tests {
                 ),
             };
             assert!(reason.contains("30"), "{reason}");
-            assert!(model.begin_memory_strategy_request(&windowed).is_err());
+            assert!(model
+                .prepare_memory_execution(&Default::default(), &windowed, None)
+                .is_err());
 
             for unaffected in [
                 MemoryStrategy::BoundedDecode,

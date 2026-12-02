@@ -13,7 +13,7 @@ use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::{
     render::video::{run_video_steps, VideoDenoisePhase},
-    MemoryRequestScope,
+    PhaseObserver,
 };
 use mlx_gen::{CancelFlag, EdmModelSampling, Error, Progress, Result};
 
@@ -123,7 +123,7 @@ impl SvdPipeline {
         cancel: &CancelFlag,
         on_step: &mut dyn FnMut(usize),
     ) -> Result<Array> {
-        self.denoise_scoped(
+        self.denoise_observed(
             EdmSchedule::karras(steps, &self.scheduler),
             None,
             0,
@@ -169,7 +169,7 @@ impl SvdPipeline {
         cancel: &CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Array> {
-        self.denoise_scoped(
+        self.denoise_observed(
             EdmSchedule::karras(steps, &self.scheduler),
             Some(sampler_name),
             seed,
@@ -187,7 +187,7 @@ impl SvdPipeline {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn denoise_scoped(
+    pub(crate) fn denoise_observed(
         &self,
         schedule: EdmSchedule,
         sampler: Option<&str>,
@@ -200,7 +200,7 @@ impl SvdPipeline {
         min_g: f32,
         max_g: f32,
         cancel: &CancelFlag,
-        scope: Option<&mut dyn MemoryRequestScope>,
+        observer: Option<&mut dyn PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Array> {
         let &[batch, frames, height, width, _] = latents.shape() else {
@@ -212,7 +212,8 @@ impl SvdPipeline {
             schedule.sigmas,
             seed,
         )?;
-        let active = phase.enter(cancel, scope)?;
+        let active =
+            mlx_gen::video_execution::enter_video_phase_with_observer(&phase, cancel, observer)?;
         let guide = serde_json::json!({
             "min_guidance_bits": min_g.to_bits(),
             "max_guidance_bits": max_g.to_bits(),
