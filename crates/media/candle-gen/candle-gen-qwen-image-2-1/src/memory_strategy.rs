@@ -812,6 +812,8 @@ pub(crate) fn memory_contract_spec(variant: Variant) -> RouteMemoryContractSpec 
             clean_base_only: false,
             requires_staged_residency: false,
             decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
         pid_decode: None,
         attention: RouteAttentionMemorySpec::StructurallyNotApplicable(
@@ -831,10 +833,13 @@ pub(crate) fn memory_contract_spec(variant: Variant) -> RouteMemoryContractSpec 
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: true,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
             weights_free: RouteCalibrationSource::Fixed(fingerprint),
             production_default: RouteCalibrationSource::Fixed(fingerprint),
+            route_aliases: &[],
         },
         architecture: RouteMemoryArchitectureSpec::SnapshotGated,
         phase_facts: None,
@@ -853,6 +858,8 @@ pub(crate) fn memory_contract_spec(variant: Variant) -> RouteMemoryContractSpec 
             allow_named_components: true,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 

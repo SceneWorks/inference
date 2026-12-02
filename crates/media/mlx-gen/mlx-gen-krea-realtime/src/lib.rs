@@ -289,12 +289,6 @@ mod explicit_registry_tests {
     #[test]
     fn resident_only_memory_surface_is_explicit_and_weights_free() {
         let registry = super::provider_registry().unwrap();
-        assert_eq!(
-            registry
-                .resident_only_memory_contract_registrations()
-                .count(),
-            0
-        );
         assert!(registry.memory_contract_surfaces().unwrap().is_empty());
         let route = registry
             .route_record(super::MODEL_ID)

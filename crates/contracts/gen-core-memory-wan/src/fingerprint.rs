@@ -129,8 +129,8 @@ pub fn weights_free_calibration_fingerprint(
 /// Identical in shape to the sealed contract — same strategy support, same lifecycle, same formula,
 /// same load shape — with [`MemoryAssetFacts::default`] in place of the header-derived facts and the
 /// isolated [`weights_free_calibration_fingerprint`] in place of the production identity. It touches
-/// no filesystem at all, which is the whole point: a [`gen_core::MemoryContractFixtureRegistration`] is
-/// consulted exactly when the weights are unavailable.
+/// no filesystem at all, which is the whole point: weights-free contract derivation runs when weights
+/// are unavailable.
 ///
 /// Only the two A14B routes are served. Ti2V-5B's weights-free fixture belongs to the per-crate
 /// `memory_strategy` modules that own its production identity, and the VACE routes register no

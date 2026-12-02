@@ -18,8 +18,7 @@ use crate::memory_strategy::{
 };
 use crate::pag::{PagCapability, DEFAULT_PAG_MAX_SCALE};
 use crate::registry::{
-    mlx_memory_contract_surface_specs, MemoryBehaviorFixture, MemoryContractSurfaceSpec,
-    MemoryRegistration, PerComponentBytes, ProviderRegistryBuilder,
+    MemoryBehaviorFixture, MemoryRegistration, PerComponentBytes, ProviderRegistryBuilder,
 };
 use crate::render::{PackedImagePass, RenderPlan};
 use crate::runtime::{LoadSpec, Quant, WeightsSource};
@@ -73,20 +72,6 @@ fn stub_footprint(_spec: &LoadSpec) -> Result<PerComponentBytes> {
 }
 
 fn stub_memory_contract(_spec: &LoadSpec) -> Result<MemoryProviderContract> {
-    Ok(MemoryProviderContract::compatibility_default(
-        "pilot_flux_dev",
-        crate::MemoryBackendRealization::MlxMetal {
-            bounded_wired_residency: true,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
-    ))
-}
-
-fn stub_memory_surface_contract(
-    _surface: &MemoryContractSurfaceSpec,
-) -> Result<MemoryProviderContract> {
     Ok(MemoryProviderContract::compatibility_default(
         "pilot_flux_dev",
         crate::MemoryBackendRealization::MlxMetal {
@@ -223,8 +208,6 @@ fn sample_flux_route() -> RouteRecord {
             .with_footprint(stub_footprint)
             .with_render_plan(stub_compile_plan)
             .with_memory(stub_memory_contract, stub_safety_check)
-            .with_memory_fixture(mlx_memory_contract_surface_specs, stub_memory_contract)
-            .with_memory_surface_resolver(stub_memory_surface_contract)
             .with_memory_behavior(stub_valid_fixtures, stub_begin_request)
             .with_activation_memory(ActivationMemoryAnchor {
                 bytes_1024: 15_096_810_046,
@@ -338,13 +321,6 @@ fn register_route_one_call_registers_all_tables_and_computes_capabilities() {
         .render_plan_registration("pilot_flux_dev")
         .is_some());
     assert_eq!(registry.memory_strategy_registrations().len(), 1);
-    assert_eq!(registry.memory_contract_fixture_registrations().len(), 1);
-    assert_eq!(
-        registry
-            .memory_contract_surface_resolver_registrations()
-            .len(),
-        1
-    );
     assert_eq!(registry.memory_behavior_registrations().len(), 1);
     assert_eq!(
         registry
@@ -957,6 +933,8 @@ fn route_memory_derivation_flips_all_rungs_from_primary_route_declarations() {
             clean_base_only: true,
             requires_staged_residency: false,
             decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
         pid_decode: None,
         attention: RouteAttentionMemorySpec::Chunked {
@@ -968,10 +946,11 @@ fn route_memory_derivation_flips_all_rungs_from_primary_route_declarations() {
             window_sizes: WINDOWS,
             components: WINDOW_COMPS,
             requires_deferred_materialization: true,
-            requires_sequential_offload: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::StagedSequential,
             require_streamable_weight_plan: true,
             overlay_policy: RouteWindowOverlayPolicy::DisallowAllOverlays,
             withheld_reason: None,
+            dense_only: false,
         },
         additional_prerequisites: PREREQS,
         resident_request_memory: crate::ResidentRequestMemory::PreserveLoadDefaults,
@@ -982,6 +961,8 @@ fn route_memory_derivation_flips_all_rungs_from_primary_route_declarations() {
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
             weights_free: RouteCalibrationSource::Template {
@@ -990,6 +971,7 @@ fn route_memory_derivation_flips_all_rungs_from_primary_route_declarations() {
                 pins: &[],
             },
             production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
         },
         architecture: RouteMemoryArchitectureSpec::Static(RouteStaticArchitectureFacts {
             attention_heads: Some(24),
@@ -1021,6 +1003,8 @@ fn route_memory_derivation_flips_all_rungs_from_primary_route_declarations() {
             allow_named_components: false,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     });
 
     let seq_def = LoadSpec::new(WeightsSource::Dir("/__sentinel__".into()))
@@ -1131,9 +1115,7 @@ fn route_memory_derivation_flips_all_rungs_from_primary_route_declarations() {
         MemoryStrategySupport::Missing
     );
 
-    // 6. Registry surface derivation works without register_memory_contract_fixture.
-    route.bindings.memory.fixture = None;
-    route.bindings.memory.surface_resolver = None;
+    // 6. Registry surface derivation works purely from RouteStructure::memory_contract.
     route.bindings.memory.contract = Some((None, stub_memory_contract, stub_safety_check));
     let reg = ProviderRegistryBuilder::new()
         .register_route(route)
@@ -1141,8 +1123,421 @@ fn route_memory_derivation_flips_all_rungs_from_primary_route_declarations() {
         .unwrap();
     let surfaces = reg.memory_contract_surfaces().unwrap();
     assert_eq!(surfaces.len(), 12);
-    assert!(reg
-        .memory_contract_fixture_registrations()
-        .collect::<Vec<_>>()
-        .is_empty());
+}
+
+#[test]
+fn route_memory_derivation_covers_slice_d_extensions() {
+    use crate::memory_strategy::{
+        MemoryArchitectureFacts, MemoryBackend, MemoryBackendRealization,
+        MemoryCalibrationIdentity, MemoryDecodeArtifactIdentity, MemoryDecodeGeometryPolicy,
+        MemoryDecodeQualityDisposition, MemoryDecodeQualityFixture,
+        MemoryDecodeQualityRuntimeIdentity, MemoryFormulaKind, MemoryFormulaVariable,
+        MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryPhase, MemoryStrategySupport,
+        TransformerComponent, MEMORY_DECODE_QUALITY_ABI,
+    };
+    use crate::runtime::{IdentityWeights, LoadShape, OffloadPolicy, Precision};
+
+    const VARS: &[MemoryFormulaVariable] = &[
+        MemoryFormulaVariable::PixelCount,
+        MemoryFormulaVariable::BatchCount,
+    ];
+    const FORMULA_PHASES: &[MemoryPhase] = &[MemoryPhase::Conditioning, MemoryPhase::Denoise];
+    const EMPTY_PHASES: &[MemoryPhase] = &[];
+    const PINS: &[(&str, &str)] = &[
+        ("q4:sequential", "pinned-{route}-q4-seq-v1"),
+        ("q4", "pinned-{route}-q4-v1"),
+        ("fp32", "pinned-{route}-fp32-{policy}-v1"),
+    ];
+    const ALIASES: &[(&str, &str)] = &[("pilot_alias", "aliased")];
+    const EXCLUSIONS: &[RouteDefaultEngagementExclusionSpec] =
+        &[RouteDefaultEngagementExclusionSpec {
+            selection: MemoryStrategy::BoundedAttention,
+            excluded_rung: MemoryStrategy::BoundedDecode,
+            evidence: "skip decode below q4",
+            condition: RouteDefaultEngagementExclusionCondition::WhenEffectiveQuantIsNot(Quant::Q4),
+        }];
+    const TILES: &[u32] = &[512];
+    const OVERLAPS: &[u32] = &[64];
+    const WINDOWS: &[u32] = &[1];
+    const COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+
+    let mut route = sample_flux_route();
+    route.route_id = "pilot_slice_d";
+
+    // 1. Affine formula + decoupled lifecycle_phases vs formula_phases_override + MlxMetalDeferredMmap
+    // + StaticDynamicWidth + template calibration {route}/{tier}/{policy} + exclusions + pinned_load_shape.
+    route.structure.memory_contract = Some(RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MlxMetalDeferredMmap {
+            bounded_wired_residency: true,
+            explicit_evaluation_and_synchronization: true,
+            cache_eviction: true,
+        },
+        staged_residency: RouteStagedResidencyMode::WhenSpecLoadShape(
+            LoadShape::DeferredMaterialization,
+        ),
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::WhenSequentialOffload,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: TILES,
+            overlaps: OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: true,
+            decode_geometry_policy_family: Some("pilot_slice_d"),
+            absent_when_component: Some("diffusion_video_vae"),
+        },
+        pid_decode: Some(RoutePidDecodeSpec {
+            native_tile_edges: TILES,
+            native_overlap: 64,
+            pid_tile_edges: &[1024],
+            pid_overlap: 128,
+        }),
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: WINDOWS,
+            components: COMPONENTS,
+            requires_deferred_materialization: false,
+            requires_sequential_offload: RouteWindowSequentialOffload::PolicyOnly,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::ControlOnly,
+            withheld_reason: None,
+            dense_only: true,
+        },
+        additional_prerequisites: &[],
+        default_engagement_exclusions: EXCLUSIONS,
+        resident_request_memory:
+            crate::memory_strategy::ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::Affine,
+            base_variables: VARS,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: Some(FORMULA_PHASES),
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Template {
+                template: "{route}-{tier}-{policy}-v1",
+                route_label: "base",
+                pins: PINS,
+            },
+            production_default: RouteCalibrationSource::Template {
+                template: "prod-{route}-{tier}-{policy}-v1",
+                route_label: "base",
+                pins: PINS,
+            },
+            route_aliases: ALIASES,
+        },
+        architecture: RouteMemoryArchitectureSpec::StaticDynamicWidth {
+            facts: RouteStaticArchitectureFacts {
+                transformer_blocks: Some(24),
+                vae_spatial_scale: Some(8),
+                activation_dtype_width: Some(2),
+                ..Default::default()
+            },
+            width: RouteStaticActivationWidth::FromSpecPrecision { bf16: 2, fp32: 4 },
+        },
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_named_components: true,
+            ..Default::default()
+        },
+        pinned_load_shape: Some(LoadShape::EagerMaterialization),
+        lifecycle_phases_override: Some(EMPTY_PHASES),
+    });
+
+    // Check pinned_load_shape overrides spec.load_shape while WhenSpecLoadShape reads incoming spec.load_shape.
+    let mut seq_def = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()))
+        .with_offload_policy(OffloadPolicy::Sequential)
+        .with_load_shape(LoadShape::DeferredMaterialization);
+    seq_def.resolved_route = Some("pilot_alias".to_owned());
+    seq_def.control = Some(WeightsSource::Dir("/nonexistent/control".into()));
+
+    let c1 = route.weights_free_memory_contract(&seq_def).unwrap();
+    assert_eq!(c1.load_shape, LoadShape::EagerMaterialization);
+    assert_eq!(
+        c1.backend,
+        MemoryBackendRealization::MlxMetal {
+            bounded_wired_residency: true,
+            lazy_or_mmap_materialization: false,
+            explicit_evaluation_and_synchronization: true,
+            cache_eviction: true,
+        }
+    );
+    assert_eq!(
+        c1.capability(MemoryStrategy::StagedResidency)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::Implemented
+    );
+    assert_eq!(
+        c1.capability(MemoryStrategy::BoundedTransformerResidency)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::Implemented
+    );
+    assert_eq!(c1.lifecycle.phases, Vec::<MemoryPhase>::new());
+    assert!(c1.lifecycle.synchronized_phase_release);
+    assert_eq!(
+        c1.formula,
+        MemoryFormulaKind::Affine {
+            variables: VARS.to_vec()
+        }
+    );
+    assert_eq!(
+        c1.calibration,
+        Some(MemoryCalibrationIdentity::new(
+            "aliased-bf16-sequential-v1",
+            LoadShape::EagerMaterialization
+        ))
+    );
+    assert_eq!(c1.default_engagement_exclusions.len(), 1);
+    assert_eq!(c1.architecture_facts.activation_dtype_width, Some(2));
+
+    // Check composite `{tier}:{policy}` pin vs `{tier}` pin and dense_only gating Rung 4 off on Q4.
+    let mut q4_seq = seq_def.clone();
+    q4_seq.quantize = Some(Quant::Q4);
+    let c_q4_seq = route.weights_free_memory_contract(&q4_seq).unwrap();
+    assert_eq!(
+        c_q4_seq.calibration.as_ref().unwrap().fingerprint,
+        "pinned-aliased-q4-seq-v1"
+    );
+    assert!(c_q4_seq.default_engagement_exclusions.is_empty());
+    assert_eq!(
+        c_q4_seq
+            .capability(MemoryStrategy::BoundedTransformerResidency)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::Missing
+    );
+
+    let mut q4_res = q4_seq.clone();
+    q4_res.offload_policy = OffloadPolicy::Resident;
+    let c_q4_res = route.weights_free_memory_contract(&q4_res).unwrap();
+    assert_eq!(
+        c_q4_res.calibration.as_ref().unwrap().fingerprint,
+        "pinned-aliased-q4-v1"
+    );
+
+    // Check fp32 pin + Fp32 activation width.
+    let mut fp32_res = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
+    fp32_res.precision = Precision::Fp32;
+    let c_fp32 = route.weights_free_memory_contract(&fp32_res).unwrap();
+    assert_eq!(
+        c_fp32.calibration.as_ref().unwrap().fingerprint,
+        "pinned-base-fp32-resident-v1"
+    );
+    assert_eq!(c_fp32.architecture_facts.activation_dtype_width, Some(4));
+
+    // Check absent_when_component disables BoundedDecode.
+    let mut with_diff_vae = seq_def.clone();
+    with_diff_vae.components.insert(
+        "diffusion_video_vae".to_owned(),
+        WeightsSource::File("/nonexistent/vae.safetensors".into()),
+    );
+    let c_diff_vae = route.weights_free_memory_contract(&with_diff_vae).unwrap();
+    assert_eq!(
+        c_diff_vae
+            .capability(MemoryStrategy::BoundedDecode)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::Missing
+    );
+    assert!(c_diff_vae.pid_decode_routes.is_none());
+
+    // Check decode_geometry_policies suppresses pid_decode_routes and sets decode_geometry_policy_authoritative.
+    let mut with_policy = seq_def
+        .clone()
+        .with_load_shape(LoadShape::EagerMaterialization);
+    let policy_row = MemoryDecodeGeometryPolicy {
+        quality_abi: MEMORY_DECODE_QUALITY_ABI,
+        family: "pilot_slice_d".to_owned(),
+        resolved_route: "pilot_alias".to_owned(),
+        backend: MemoryBackend::Mlx,
+        tier: MemoryNumericTier {
+            precision: Precision::Bf16,
+            quant: None,
+            component_precision_floors: &[],
+        },
+        load_shape: LoadShape::EagerMaterialization,
+        artifact: MemoryDecodeArtifactIdentity {
+            repository: "SceneWorks/pilot-slice-d".to_owned(),
+            revision: "a".repeat(40),
+            variant: "bf16".to_owned(),
+            fingerprint: format!("SceneWorks/pilot-slice-d@{}:bf16", "a".repeat(40)),
+        },
+        implementation_fingerprint: "b".repeat(64),
+        mode: MemoryMode::TextToImage,
+        overlay: Some("control".to_owned()),
+        geometry: MemoryGeometry {
+            width: 512,
+            height: 512,
+            batch: 1,
+            frames: 1,
+            reference_count: 0,
+        },
+        use_pid: false,
+        tile_edge: 512,
+        overlap: 64,
+        metric: "max_abs_rgb_u8".to_owned(),
+        maximum_error: 48,
+        fixtures: [(7, 'a', 'b', 'c', 31), (99, 'd', 'e', 'f', 42)]
+            .into_iter()
+            .map(
+                |(seed, latent, dense, tiled, observed_error)| MemoryDecodeQualityFixture {
+                    seed,
+                    production_latent_provenance: format!("pilot-slice-d@rev seed={seed}"),
+                    production_latent_sha256: latent.to_string().repeat(64),
+                    dense_output_sha256: dense.to_string().repeat(64),
+                    tiled_output_sha256: tiled.to_string().repeat(64),
+                    observed_error,
+                },
+            )
+            .collect(),
+        production_evidence_sha256: String::new(),
+        disposition: MemoryDecodeQualityDisposition::Admitted,
+    }
+    .seal();
+    let policy_identity = MemoryDecodeQualityRuntimeIdentity {
+        artifact: policy_row.artifact.clone(),
+    };
+    with_policy = with_policy
+        .with_decode_quality_runtime_identity(policy_identity)
+        .with_decode_geometry_policies(vec![policy_row]);
+    let c_policy = route.weights_free_memory_contract(&with_policy).unwrap();
+    assert!(c_policy.decode_geometry_policy_authoritative);
+    assert!(c_policy.pid_decode_routes.is_none());
+
+    // Check decoupled PhaseWhenEmptyComponentWhenNonEmpty using formula_phases_override.
+    if let Some(ref mut mem) = route.structure.memory_contract {
+        mem.formula.mode = RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty;
+        mem.pinned_load_shape = None;
+        mem.backend = RouteMemoryBackendSpec::MLX_STANDARD;
+        mem.staged_residency =
+            RouteStagedResidencyMode::UnconditionalUnlessAdapters("no staged adapters");
+        mem.codec = RouteCodecMemorySpec::DecodeGeometryPolicyOnly {
+            family: "pilot_slice_d",
+            clean_base_only: true,
+        };
+    }
+    let c_decoupled = route.weights_free_memory_contract(&fp32_res).unwrap();
+    assert_eq!(c_decoupled.lifecycle.phases, Vec::<MemoryPhase>::new());
+    assert!(matches!(
+        c_decoupled.formula,
+        MemoryFormulaKind::PhaseEnvelope { ref phases, .. } if phases == FORMULA_PHASES
+    ));
+    let mut with_adapter = fp32_res.clone();
+    with_adapter.adapters.push(crate::AdapterSpec::new(
+        "/nonexistent/lora.safetensors".into(),
+        1.0,
+        crate::AdapterKind::Lora,
+    ));
+    let c_adapted = route.weights_free_memory_contract(&with_adapter).unwrap();
+    assert!(matches!(
+        c_adapted
+            .capability(MemoryStrategy::StagedResidency)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::StructurallyNotApplicable { .. }
+    ));
+
+    // Check Production architecture_facts_override works on Static and StreamableWhenMarkerFile / EagerOnly.
+    let marker_dir = tempfile::tempdir().unwrap();
+    std::fs::write(marker_dir.path().join("marker.json"), b"{}").unwrap();
+    if let Some(ref mut mem) = route.structure.memory_contract {
+        mem.architecture = RouteMemoryArchitectureSpec::Static(RouteStaticArchitectureFacts {
+            transformer_blocks: Some(10),
+            ..Default::default()
+        });
+        mem.block_stack = RouteBlockStackMemorySpec::StreamableWhenMarkerFile {
+            marker: "marker.json",
+            window_sizes: WINDOWS,
+            components: COMPONENTS,
+            requires_deferred_materialization: false,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::AllowAny,
+            dense_only: true,
+        };
+        mem.staged_residency = RouteStagedResidencyMode::WhenSequentialAndEagerWithControl;
+        mem.codec = RouteCodecMemorySpec::Missing;
+    }
+    let marker_spec = LoadSpec::new(WeightsSource::Dir(marker_dir.path().to_path_buf()))
+        .with_offload_policy(OffloadPolicy::Sequential)
+        .with_load_shape(LoadShape::EagerMaterialization);
+    let mut marker_ctrl = marker_spec.clone();
+    marker_ctrl.control = Some(WeightsSource::Dir("/nonexistent/control".into()));
+    let c_prod = route
+        .derive_memory_contract_with_overrides(
+            &marker_ctrl,
+            RouteMemoryDerivationMode::Production,
+            RouteMemoryRuntimeFacts {
+                architecture_facts_override: Some(MemoryArchitectureFacts {
+                    transformer_blocks: Some(42),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(c_prod.architecture_facts.transformer_blocks, Some(42));
+    assert_eq!(
+        c_prod
+            .capability(MemoryStrategy::StagedResidency)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::Implemented
+    );
+    assert_eq!(
+        c_prod
+            .capability(MemoryStrategy::BoundedTransformerResidency)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::Implemented
+    );
+
+    // Without the marker file, R4 drops to Missing.
+    let no_marker_dir = tempfile::tempdir().unwrap();
+    let no_marker_spec = LoadSpec::new(WeightsSource::Dir(no_marker_dir.path().to_path_buf()));
+    let c_no_marker = route.weights_free_memory_contract(&no_marker_spec).unwrap();
+    assert_eq!(
+        c_no_marker
+            .capability(MemoryStrategy::BoundedTransformerResidency)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::Missing
+    );
+
+    // EagerOnly rejects DeferredMaterialization at load validation.
+    if let Some(ref mut mem) = route.structure.memory_contract {
+        mem.block_stack = RouteBlockStackMemorySpec::EagerOnly;
+    }
+    assert!(route.weights_free_memory_contract(&seq_def).is_err());
+
+    // Overlay surface universes attach sentinel control/identity LoadSpec overlays cleanly.
+    let ctrl_specs = RouteMemorySurfaceUniverse::StandardCandleWithControlDir("/c").surface_specs();
+    assert_eq!(ctrl_specs.len(), 12);
+    assert!(ctrl_specs
+        .iter()
+        .all(|s| s.spec.control == Some(WeightsSource::Dir("/c".into()))));
+    let id_specs = RouteMemorySurfaceUniverse::StandardCandleWithIdentity {
+        encoder_file: "/e",
+        eva_file: "/v",
+        face_dir: "/f",
+    }
+    .surface_specs();
+    assert_eq!(id_specs.len(), 12);
+    assert!(id_specs.iter().all(|s| {
+        s.spec.identity
+            == Some(IdentityWeights {
+                encoder: Some(WeightsSource::File("/e".into())),
+                eva: Some(WeightsSource::File("/v".into())),
+                face_dir: Some(WeightsSource::Dir("/f".into())),
+            })
+    }));
 }

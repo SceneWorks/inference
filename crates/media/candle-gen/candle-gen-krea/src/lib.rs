@@ -1557,15 +1557,14 @@ pub fn raw_pag_capability() -> gen_core::PagCapability {
 pub(crate) fn route_turbo() -> gen_core::RouteRecord {
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut bindings = gen_core::RouteBindings::generator(descriptor, load)
-        .with_render_plan(compile_turbo_render_plan);
+        .with_render_plan(compile_turbo_render_plan)
+        .with_snapshot_architecture(krea_request_scoped_snapshot_architecture)
+        .with_memory_load_validation(krea_turbo_validate_load)
+        .with_memory_runtime_facts(krea_turbo_runtime_facts);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
             .with_memory_registration(TURBO_MEMORY_REGISTRATION)
-            .with_memory_fixture(
-                gen_core::candle_nvfp4_memory_contract_surface_specs,
-                weights_free_krea_turbo_memory_strategy_contract,
-            )
             .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR);
     }
 
@@ -1666,6 +1665,7 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(krea_turbo_memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -3120,133 +3120,122 @@ fn loaded_asset_facts(
     })
 }
 
-/// Krea Turbo's provider-owned half of the shared memory-strategy handshake. The measured phase
-/// coefficients and exact fit boundaries stay in SceneWorks generated evidence; this declaration
-/// pins the executable structure that makes those measurements valid.
-fn build_krea_turbo_memory_strategy_contract(spec: &LoadSpec) -> gen_core::MemoryProviderContract {
-    use gen_core::{
-        LoadShape, MemoryBackendRealization, MemoryFormulaKind, MemoryFormulaVariable,
-        MemoryLifecycleCapabilities, MemoryParameterRanges, MemoryPhase, MemoryPrerequisiteScope,
-        MemoryProviderContract, MemoryRuntimeSemantics, MemoryStrategy, MemoryStrategyCapability,
-        MemoryStrategyPrerequisite, MemoryStrategySupport, MemoryWindowMaterialization,
-    };
+const KREA_TURBO_FORMULA_VARIABLES: &[gen_core::MemoryFormulaVariable] = &[
+    gen_core::MemoryFormulaVariable::PixelCount,
+    gen_core::MemoryFormulaVariable::BatchCount,
+    gen_core::MemoryFormulaVariable::OverlayBytes,
+];
+const KREA_TURBO_DECODE_OVERLAPS: &[u32] = &SUPPORTED_DECODE_OVERLAPS;
+const KREA_TURBO_PREREQUISITES: &[gen_core::RoutePrerequisiteEdge] = &[
+    gen_core::RoutePrerequisiteEdge {
+        strategy: gen_core::MemoryStrategy::BoundedDecode,
+        prerequisite: gen_core::MemoryStrategy::StagedResidency,
+        scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: gen_core::RoutePrerequisiteEmission::Always,
+    },
+    gen_core::RoutePrerequisiteEdge {
+        strategy: gen_core::MemoryStrategy::BoundedAttention,
+        prerequisite: gen_core::MemoryStrategy::StagedResidency,
+        scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: gen_core::RoutePrerequisiteEmission::Always,
+    },
+    gen_core::RoutePrerequisiteEdge {
+        strategy: gen_core::MemoryStrategy::BoundedTransformerResidency,
+        prerequisite: gen_core::MemoryStrategy::StagedResidency,
+        scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: gen_core::RoutePrerequisiteEmission::Always,
+    },
+];
+const KREA_TURBO_WEIGHTS_FREE_PINS: &[(&str, &str)] =
+    &[("nvfp4", "krea-2-turbo-candle-registry-behavior-v1-nvfp4")];
 
-    // File and Dir execute through one provider identity, so the already-qualified resident/staged
-    // cells remain applicable. The promoted evidence matrix has no load-source axis, however: its
-    // rung-4 measurements were captured from snapshot directories. Keep File rung 4 Missing until a
-    // real imported-file run is measured rather than silently relabeling Dir evidence.
-    let streamable = spec.adapters.is_empty() && matches!(spec.weights, WeightsSource::Dir(_));
-    MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: architecture_facts(spec),
-        provider_id: KREA_2_TURBO_ID.to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: true,
-            // SC-16096: component open content-addresses each MLX affine source triple and prepares a
-            // GGML q4/q8 sidecar once. Each streamed window maps that artifact and transfers its bytes
-            // directly to CUDA; there is no per-window conversion or device-to-host round trip.
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
+fn krea_turbo_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::CandleNvfp4,
+        backend: gen_core::RouteMemoryBackendSpec::CANDLE_STAGED,
+        staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: &SUPPORTED_DECODE_TILE_EDGES,
+            overlaps: KREA_TURBO_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
-        strategies: MemoryStrategy::ALL
-            .into_iter()
-            .map(|strategy| MemoryStrategyCapability {
-                strategy,
-                support: if strategy == MemoryStrategy::BoundedTransformerResidency && !streamable {
-                    MemoryStrategySupport::Missing
-                } else {
-                    MemoryStrategySupport::Implemented
-                },
-                parameters: match strategy {
-                    MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                        decode_tile_edges: SUPPORTED_DECODE_TILE_EDGES.to_vec(),
-                        decode_overlaps: SUPPORTED_DECODE_OVERLAPS.to_vec(),
-                        ..Default::default()
-                    },
-                    MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                        attention_chunk_sizes: SUPPORTED_ATTENTION_CHUNK_SIZES.to_vec(),
-                        ..Default::default()
-                    },
-                    MemoryStrategy::BoundedTransformerResidency if streamable => {
-                        MemoryParameterRanges {
-                            // One source for what this provider publishes, what its request scope
-                            // accepts, and what `generate` re-validates — three sites that were three
-                            // independent literals before SC-15792 and would have drifted silently.
-                            transformer_window_sizes: SUPPORTED_TRANSFORMER_WINDOWS.to_vec(),
-                            ..Default::default()
-                        }
-                    }
-                    MemoryStrategy::Resident
-                    | MemoryStrategy::StagedResidency
-                    | MemoryStrategy::BoundedTransformerResidency => {
-                        MemoryParameterRanges::default()
-                    }
-                },
-            })
-            .collect(),
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: LoadShape::DeferredMaterialization,
-        // Every higher-rung Krea control is executed by `render_three_stage`: the provider reloads
-        // text, DiT, and VAE in disjoint phases whenever decode tiling, attention chunking, or
-        // transformer streaming is selected. Record that backend coupling on every affected rung so
-        // selection/evidence identity cannot omit a mechanism that physically executes. This remains
-        // provider-specific; MLX and other Candle providers keep the shared non-staged default.
-        additional_prerequisites: [
-            MemoryStrategy::BoundedDecode,
-            MemoryStrategy::BoundedAttention,
-            MemoryStrategy::BoundedTransformerResidency,
-        ]
-        .into_iter()
-        .map(|strategy| {
-            (
-                strategy,
-                MemoryStrategyPrerequisite::Rung {
-                    rung: MemoryStrategy::StagedResidency,
-                    scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-                },
-            )
-        })
-        .collect(),
-        default_engagement_exclusions: Vec::new(),
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &SUPPORTED_ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: &SUPPORTED_TRANSFORMER_WINDOWS,
+            components: &[],
+            requires_deferred_materialization: false,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: KREA_TURBO_PREREQUISITES,
+        default_engagement_exclusions: &[],
         resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: vec![
-                MemoryPhase::Conditioning,
-                MemoryPhase::Denoise,
-                MemoryPhase::Decode,
-            ],
-            synchronized_phase_release: true,
-            decode_tiling: true,
-            attention_chunking: true,
-            transformer_window_materialization: streamable,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: KREA_TURBO_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: None,
+            static_resident_components: &[],
         },
-        formula: MemoryFormulaKind::PhaseEnvelope {
-            phases: vec![
-                MemoryPhase::Conditioning,
-                MemoryPhase::Denoise,
-                MemoryPhase::Decode,
-            ],
-            variables: vec![
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::BatchCount,
-                MemoryFormulaVariable::OverlayBytes,
-            ],
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Template {
+                template: "krea-2-turbo-candle-registry-behavior-v1-{tier}",
+                route_label: "",
+                pins: KREA_TURBO_WEIGHTS_FREE_PINS,
+            },
+            production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
         },
-        // sc-22735: no identity here. This builder serves BOTH the validated load and the
-        // weights-free surface, and the two must not publish the same key — the tier a production
-        // identity names has to be proven from the artifact, which only the validated path can do.
-        // `validated_krea_turbo_memory_strategy_contract` stamps the production (route, tier) cell;
-        // `weights_free_krea_turbo_memory_strategy_contract` stamps the registry-behavior key.
-        calibration: None,
-        // Zero here, and only here: this builder also serves the weights-free surface, which
-        // resolves no snapshot. A **validated** load stamps the load-exact decomposition over these
-        // through `loaded_asset_facts` (SC-22667, E1); see
-        // `validated_krea_turbo_memory_strategy_contract`.
-        asset_facts: gen_core::MemoryAssetFacts::default(),
-        runtime: MemoryRuntimeSemantics::default(),
+        architecture: gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: gen_core::RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        pinned_load_shape: Some(gen_core::LoadShape::DeferredMaterialization),
+        lifecycle_phases_override: None,
     }
+}
+
+#[cfg(test)]
+fn build_krea_turbo_memory_strategy_contract(spec: &LoadSpec) -> gen_core::MemoryProviderContract {
+    route_turbo()
+        .derive_memory_contract_with_overrides(
+            spec,
+            gen_core::RouteMemoryDerivationMode::Production,
+            gen_core::RouteMemoryRuntimeFacts {
+                calibration_override: Some(None),
+                ..Default::default()
+            },
+        )
+        .expect("krea_2_turbo test contract derivation succeeds")
 }
 
 /// Production calibration identity of `krea_2_turbo`, keyed on the **artifact-proven tier**.
@@ -3269,40 +3258,17 @@ pub fn krea_turbo_production_calibration_fingerprint(tier: Option<Quant>) -> Opt
     }
 }
 
-/// Weights-free registry-behavior identity of `krea_2_turbo` at one declared surface tier.
-///
-/// Disjoint from every production string by construction, so a catalog surface — which resolves no
-/// snapshot and therefore measures nothing — can never read as evidence of the cell it describes.
-///
-/// Covers **every tier the turbo surface is declared at**, NVFP4 included — which is why this does
-/// not reuse [`request_scoped_tier_token`]. The two axes are different questions and must not share
-/// a token: a PRODUCTION identity answers "which measured cell is this", so NVFP4 correctly has
-/// none ([`krea_turbo_production_calibration_fingerprint`] returns `None`); a registry-behavior
-/// identity answers "which declared surface is this", and `krea_2_turbo` declares an NVFP4 import
-/// surface (`supported_quants` lists `Quant::Nvfp4`). Withholding a key there does not withhold
-/// evidence — there is none either way — it makes the surface builder fail and takes the whole
-/// declaration walk down with it, which is exactly what `raw_and_edit_catalog_surfaces_are_exact…`
-/// caught. Before sc-22735 every one of these surfaces published the MEASURED q4 string instead.
-fn krea_turbo_static_behavior_fingerprint(tier: Option<Quant>) -> Option<String> {
-    // `Quant::tier_label` is exhaustive over `Quant`: the declared surface covers every tier, so a
-    // new variant must fail to compile there rather than silently fall into a "no declaration"
-    // refusal.
-    let tier = Quant::tier_label(tier);
-    Some(format!("krea-2-turbo-candle-registry-behavior-v1-{tier}"))
+fn krea_turbo_validate_load(_provider_id: &'static str, spec: &LoadSpec) -> gen_core::Result<()> {
+    validate_load_spec(spec, KREA_2_TURBO_ID).map(|_| ())
 }
 
-fn validated_krea_turbo_memory_strategy_contract(
+fn krea_turbo_runtime_facts(
+    _provider_id: &'static str,
     spec: &LoadSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
+) -> gen_core::Result<gen_core::RouteMemoryRuntimeFacts> {
     let (root, native_dit, convrot_dit, _, encoder_source) =
         validate_load_spec(spec, KREA_2_TURBO_ID)?;
-    let mut contract = build_krea_turbo_memory_strategy_contract(spec);
-    // sc-22735: the tier comes from the ARTIFACT, never from `spec.quantize` — the SceneWorks
-    // worker forwards a default quant for the packed turnkeys at every tier, so keying on the
-    // request knob would collapse all three cells back onto one string. Unprovable (an unreadable
-    // packed marker, or the INT8-ConvRot rotated DiT, which is not one of the three measured
-    // tiers) publishes NO identity, which forces admission to name an explicit estimate authority.
-    contract.calibration = krea_provable_artifact_tier(spec, KREA_2_TURBO_ID)
+    let calibration = krea_provable_artifact_tier(spec, KREA_2_TURBO_ID)
         .and_then(krea_turbo_production_calibration_fingerprint)
         .map(|fingerprint| {
             gen_core::MemoryCalibrationIdentity::new(
@@ -3310,8 +3276,7 @@ fn validated_krea_turbo_memory_strategy_contract(
                 gen_core::LoadShape::DeferredMaterialization,
             )
         });
-    // The pin is the sealed identity this load validated; price its path, not `spec.weights`.
-    contract.asset_facts = loaded_asset_facts(
+    let asset_facts = loaded_asset_facts(
         KREA_2_TURBO_ID,
         &root,
         native_dit
@@ -3320,7 +3285,17 @@ fn validated_krea_turbo_memory_strategy_contract(
         convrot_dit.as_deref(),
         &encoder_source,
     )?;
-    Ok(contract)
+    Ok(gen_core::RouteMemoryRuntimeFacts {
+        asset_facts,
+        calibration_override: Some(calibration),
+        ..Default::default()
+    })
+}
+
+fn validated_krea_turbo_memory_strategy_contract(
+    spec: &LoadSpec,
+) -> gen_core::Result<gen_core::MemoryProviderContract> {
+    route_turbo().memory_contract_for_route(spec)
 }
 
 fn registered_krea_turbo_memory_strategy_contract(
@@ -3329,21 +3304,11 @@ fn registered_krea_turbo_memory_strategy_contract(
     validated_krea_turbo_memory_strategy_contract(spec)
 }
 
+#[cfg(test)]
 fn weights_free_krea_turbo_memory_strategy_contract(
     spec: &LoadSpec,
 ) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    let fingerprint = krea_turbo_static_behavior_fingerprint(spec.quantize).ok_or_else(|| {
-        gen_core::Error::Unsupported(format!(
-            "{KREA_2_TURBO_ID}: no weights-free Krea turbo declaration is registered for tier {:?}",
-            spec.quantize
-        ))
-    })?;
-    let mut contract = build_krea_turbo_memory_strategy_contract(spec);
-    contract.calibration = Some(gen_core::MemoryCalibrationIdentity::new(
-        fingerprint,
-        gen_core::LoadShape::DeferredMaterialization,
-    ));
-    Ok(contract)
+    route_turbo().weights_free_memory_contract(spec)
 }
 
 /// Trailing stem of every request-scoped **production** calibration identity: the backend and the
@@ -3508,6 +3473,8 @@ fn krea_request_scoped_memory_contract_spec(
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: gen_core::RouteCalibrationSpec {
             weights_free: gen_core::RouteCalibrationSource::Template {
@@ -3516,6 +3483,7 @@ fn krea_request_scoped_memory_contract_spec(
                 pins: &[],
             },
             production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
         },
         architecture: gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
         phase_facts: None,
@@ -3534,6 +3502,8 @@ fn krea_request_scoped_memory_contract_spec(
             allow_named_components: true,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
@@ -3591,6 +3561,7 @@ fn krea_request_scoped_runtime_facts(
         streamable_override: None,
         phase_facts_override: None,
         architecture_facts_override: None,
+        resolved_quant_override: None,
     })
 }
 
@@ -4234,22 +4205,141 @@ request_scoped_memory_registration!(
     KREA_2_TURBO_EDIT_ID
 );
 
+const KREA_CONTROL_DECODE_EDGES: &[u32] = &[512];
+const KREA_CONTROL_DECODE_OVERLAPS: &[u32] = &[128];
+const KREA_CONTROL_ATTENTION_CHUNKS: &[u32] = &[128 * 1024 * 1024];
+const KREA_CONTROL_PREREQUISITES: &[gen_core::RoutePrerequisiteEdge] = &[
+    gen_core::RoutePrerequisiteEdge {
+        strategy: gen_core::MemoryStrategy::BoundedDecode,
+        prerequisite: gen_core::MemoryStrategy::StagedResidency,
+        scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: gen_core::RoutePrerequisiteEmission::Always,
+    },
+    gen_core::RoutePrerequisiteEdge {
+        strategy: gen_core::MemoryStrategy::BoundedAttention,
+        prerequisite: gen_core::MemoryStrategy::StagedResidency,
+        scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: gen_core::RoutePrerequisiteEmission::Always,
+    },
+];
+const KREA_CONTROL_EXCLUSIONS: &[gen_core::RouteDefaultEngagementExclusionSpec] =
+    &[gen_core::RouteDefaultEngagementExclusionSpec {
+        selection: gen_core::MemoryStrategy::BoundedAttention,
+        excluded_rung: gen_core::MemoryStrategy::BoundedDecode,
+        evidence:
+            "sc-16013-krea-control-direct-1024-v1: non-q4 decode tail is not the measured peak",
+        condition: gen_core::RouteDefaultEngagementExclusionCondition::WhenEffectiveQuantIsNot(
+            Quant::Q4,
+        ),
+    }];
+
+pub(crate) fn krea_control_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::CandleNvfp4,
+        backend: gen_core::RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: gen_core::RouteCudaCapabilityMode::Always,
+            host_to_device_block_materialization: gen_core::RouteCudaCapabilityMode::Disabled,
+            window_conformance: gen_core::RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: KREA_CONTROL_DECODE_EDGES,
+            overlaps: KREA_CONTROL_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: KREA_CONTROL_ATTENTION_CHUNKS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: gen_core::RouteBlockStackMemorySpec::StructurallyNotApplicable(
+            "the Krea control provider has no transformer-window execution path",
+        ),
+        additional_prerequisites: KREA_CONTROL_PREREQUISITES,
+        default_engagement_exclusions: KREA_CONTROL_EXCLUSIONS,
+        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: KREA_TURBO_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Fixed(
+                CONTROL_MEMORY_CALIBRATION_FINGERPRINT,
+            ),
+            production_default: gen_core::RouteCalibrationSource::Fixed(
+                CONTROL_MEMORY_CALIBRATION_FINGERPRINT,
+            ),
+            route_aliases: &[],
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: gen_core::RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        pinned_load_shape: Some(gen_core::LoadShape::EagerMaterialization),
+        lifecycle_phases_override: None,
+    }
+}
+
+pub(crate) fn krea_control_validate_load(
+    _provider_id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::Result<()> {
+    let _ = actual_quant_tier(spec, KREA_2_TURBO_CONTROL_ID)?;
+    Ok(())
+}
+
+pub(crate) fn krea_control_runtime_facts(
+    _provider_id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::Result<gen_core::RouteMemoryRuntimeFacts> {
+    let quant = actual_quant_tier(spec, KREA_2_TURBO_CONTROL_ID)?;
+    let asset_facts = control_asset_facts(spec)?;
+    let calibration_override = if matches!(spec.weights, WeightsSource::File(_)) {
+        Some(None)
+    } else {
+        None
+    };
+    Ok(gen_core::RouteMemoryRuntimeFacts {
+        asset_facts,
+        calibration_override,
+        resolved_quant_override: Some(quant),
+        ..Default::default()
+    })
+}
+
 /// Provider-owned executable capabilities for SceneWorks' composed Krea Turbo + pose-ControlNet
 /// route. The worker owns measured evidence and live-budget selection; this declaration owns which
 /// controls the provider can actually execute.
 fn build_krea_control_memory_strategy_contract(
     spec: &LoadSpec,
 ) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    let quant = actual_quant_tier(spec, KREA_2_TURBO_CONTROL_ID)?;
-    let mut contract = build_krea_control_memory_strategy_contract_for_tier(quant, spec);
-    // SC-22667 (E1, review round): this builder serves the registered contract and the real-load
-    // probe alike, and both used to publish `MemoryAssetFacts::default()` on a fully materialized
-    // control load. The weights-free surface keeps the zero facts by calling `_for_tier` directly.
-    contract.asset_facts = control_asset_facts(spec)?;
-    if matches!(spec.weights, WeightsSource::File(_)) {
-        contract.calibration = None;
-    }
-    Ok(contract)
+    control_registry::route_control().memory_contract_for_route(spec)
 }
 
 /// Load-exact per-component asset facts for a materialized **control** load (SC-22667 review).
@@ -4285,115 +4375,21 @@ fn control_asset_facts(spec: &LoadSpec) -> gen_core::Result<gen_core::MemoryAsse
     )
 }
 
-/// The control route runs the same Krea 2 DiT and Qwen-Image VAE as Turbo, so it reads the same
-/// snapshot axes. `spec` is threaded in alongside the already-resolved tier purely so those axes
-/// come from the snapshot actually being loaded; the weights-free surface passes the registry's
-/// sentinel spec and therefore still publishes no facts.
+#[cfg(test)]
 fn build_krea_control_memory_strategy_contract_for_tier(
     quant: Option<Quant>,
     spec: &LoadSpec,
 ) -> gen_core::MemoryProviderContract {
-    use gen_core::{
-        LoadShape, MemoryBackendRealization, MemoryCalibrationIdentity, MemoryFormulaKind,
-        MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryParameterRanges, MemoryPhase,
-        MemoryPrerequisiteScope, MemoryProviderContract, MemoryStrategy,
-        MemoryStrategyEngagementExclusion, MemoryStrategyPrerequisite, MemoryStrategySupport,
-        MemoryWindowMaterialization,
-    };
-
-    let mut contract = MemoryProviderContract::compatibility_default(
-        "krea_2_turbo_control",
-        MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: false,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-    );
-    contract.architecture_facts = architecture_facts(spec);
-    contract.load_shape = LoadShape::EagerMaterialization;
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        decode_tiling: true,
-        attention_chunking: true,
-        transformer_window_materialization: false,
-    };
-    contract.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: contract.lifecycle.phases.clone(),
-        variables: vec![
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-            MemoryFormulaVariable::OverlayBytes,
-        ],
-    };
-    contract.calibration = Some(MemoryCalibrationIdentity::new(
-        CONTROL_MEMORY_CALIBRATION_FINGERPRINT,
-        LoadShape::EagerMaterialization,
-    ));
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident | MemoryStrategy::StagedResidency => {
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedDecode => {
-                capability.parameters = MemoryParameterRanges {
-                    decode_tile_edges: vec![512],
-                    decode_overlaps: vec![128],
-                    ..Default::default()
-                };
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedAttention => {
-                capability.parameters = MemoryParameterRanges {
-                    attention_chunk_sizes: vec![128 * 1024 * 1024],
-                    ..Default::default()
-                };
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedTransformerResidency => {
-                MemoryStrategySupport::StructurallyNotApplicable {
-                    reason: "the Krea control provider has no transformer-window execution path"
-                        .to_owned(),
-                }
-            }
-        };
-    }
-    contract.additional_prerequisites = [
-        MemoryStrategy::BoundedDecode,
-        MemoryStrategy::BoundedAttention,
-    ]
-    .into_iter()
-    .map(|strategy| {
-        (
-            strategy,
-            MemoryStrategyPrerequisite::Rung {
-                rung: MemoryStrategy::StagedResidency,
-                scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+    control_registry::route_control()
+        .derive_memory_contract_with_overrides(
+            spec,
+            gen_core::RouteMemoryDerivationMode::Production,
+            gen_core::RouteMemoryRuntimeFacts {
+                resolved_quant_override: Some(quant),
+                ..Default::default()
             },
         )
-    })
-    .collect();
-    if quant != Some(Quant::Q4) {
-        // SC-16013's direct 1024² calibration found no decode-tail peak on q8, bf16, or
-        // INT8-ConvRot. Attention chunking is independently executable there, so forcing tiled decode
-        // underneath it adds a speed cost with no measured memory saving. Q4 retains the cumulative
-        // composition because its staged 29.6 → 22.4 GiB decode saving is directly measured.
-        contract
-            .default_engagement_exclusions
-            .push(MemoryStrategyEngagementExclusion {
-            selection: MemoryStrategy::BoundedAttention,
-            excluded_rung: MemoryStrategy::BoundedDecode,
-            evidence:
-                "sc-16013-krea-control-direct-1024-v1: non-q4 decode tail is not the measured peak"
-                    .to_owned(),
-        });
-    }
-    contract
+        .expect("krea_2_turbo_control test contract derivation succeeds")
 }
 
 fn registered_krea_control_memory_strategy_contract(
@@ -4402,13 +4398,11 @@ fn registered_krea_control_memory_strategy_contract(
     build_krea_control_memory_strategy_contract(spec)
 }
 
+#[cfg(test)]
 fn weights_free_krea_control_memory_strategy_contract(
     spec: &LoadSpec,
 ) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    Ok(build_krea_control_memory_strategy_contract_for_tier(
-        spec.quantize,
-        spec,
-    ))
+    control_registry::route_control().weights_free_memory_contract(spec)
 }
 
 const CONTROL_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
@@ -4509,11 +4503,6 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(TURBO_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_nvfp4_memory_contract_surface_specs,
-            provider_id: KREA_2_TURBO_ID,
-            contract: weights_free_krea_turbo_memory_strategy_contract,
-        })
         .register_memory_behavior(TURBO_MEMORY_BEHAVIOR)
         .register_memory_strategy(RAW_MEMORY_REGISTRATION)
         .register_memory_behavior(RAW_MEMORY_BEHAVIOR)
@@ -4524,11 +4513,6 @@ pub fn register_memory_contract_surfaces(
         // The direct CUDA control runtime composes the registered Krea base with a native control
         // overlay in SceneWorks; it is a real route, but not a standalone gen-core Generator.
         .register_memory_strategy(CONTROL_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_nvfp4_memory_contract_surface_specs,
-            provider_id: "krea_2_turbo_control",
-            contract: weights_free_krea_control_memory_strategy_contract,
-        })
         .register_memory_behavior(CONTROL_MEMORY_BEHAVIOR)
 }
 

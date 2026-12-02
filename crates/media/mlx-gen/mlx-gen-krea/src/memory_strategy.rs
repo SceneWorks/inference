@@ -123,6 +123,8 @@ pub(crate) fn krea_control_memory_contract_spec() -> gen_core::RouteMemoryContra
             clean_base_only: false,
             requires_staged_residency: false,
             decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
         pid_decode: None,
         attention: gen_core::RouteAttentionMemorySpec::Chunked {
@@ -134,10 +136,11 @@ pub(crate) fn krea_control_memory_contract_spec() -> gen_core::RouteMemoryContra
             window_sizes: &[TRANSFORMER_WINDOW_SIZE],
             components: &[gen_core::TransformerComponent::Dit],
             requires_deferred_materialization: true,
-            requires_sequential_offload: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::StagedSequential,
             require_streamable_weight_plan: false,
             overlay_policy: gen_core::RouteWindowOverlayPolicy::AllowAny,
             withheld_reason: None,
+            dense_only: false,
         },
         additional_prerequisites: &[gen_core::RoutePrerequisiteEdge {
             strategy: MemoryStrategy::BoundedTransformerResidency,
@@ -162,6 +165,8 @@ pub(crate) fn krea_control_memory_contract_spec() -> gen_core::RouteMemoryContra
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: gen_core::RouteCalibrationSpec {
             weights_free: gen_core::RouteCalibrationSource::Template {
@@ -170,6 +175,7 @@ pub(crate) fn krea_control_memory_contract_spec() -> gen_core::RouteMemoryContra
                 pins: &[],
             },
             production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
         },
         architecture: gen_core::RouteMemoryArchitectureSpec::Static(
             crate::block_memory_strategy::STATIC_ARCHITECTURE_FACTS,
@@ -194,6 +200,8 @@ pub(crate) fn krea_control_memory_contract_spec() -> gen_core::RouteMemoryContra
             allow_named_components: true,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 

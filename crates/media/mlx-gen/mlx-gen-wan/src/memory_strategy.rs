@@ -826,6 +826,8 @@ pub(crate) fn ti2v_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
             clean_base_only: false,
             requires_staged_residency: false,
             decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
         pid_decode: None,
         attention: gen_core::RouteAttentionMemorySpec::Missing,
@@ -839,6 +841,8 @@ pub(crate) fn ti2v_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: gen_core::RouteCalibrationSpec {
             weights_free: gen_core::RouteCalibrationSource::Template {
@@ -847,6 +851,7 @@ pub(crate) fn ti2v_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
                 pins: &[("bf16", "sc-19236-wan2-2-ti2v-5b-mlx-registry-dense-v1")],
             },
             production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
         },
         architecture: gen_core::RouteMemoryArchitectureSpec::Static(
             gen_core::RouteStaticArchitectureFacts {
@@ -878,6 +883,8 @@ pub(crate) fn ti2v_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
             allow_named_components: false,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 

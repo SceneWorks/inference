@@ -45,8 +45,8 @@ use mlx_gen::gen_core::{
     RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
     RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RoutePrerequisiteEdge,
     RoutePrerequisiteEmission, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
-    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, StagedWeightSchedule,
-    TransformerComponent,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    StagedWeightSchedule, TransformerComponent,
 };
 use mlx_gen::{LoadSpec, WeightsSource};
 
@@ -275,6 +275,8 @@ pub(crate) fn pulid_memory_contract_spec() -> RouteMemoryContractSpec {
             clean_base_only: false,
             requires_staged_residency: false,
             decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
         pid_decode: None,
         attention: RouteAttentionMemorySpec::Chunked {
@@ -286,10 +288,11 @@ pub(crate) fn pulid_memory_contract_spec() -> RouteMemoryContractSpec {
             window_sizes: PULID_WINDOW_SIZES,
             components: PULID_WINDOW_COMPONENTS,
             requires_deferred_materialization: true,
-            requires_sequential_offload: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::StagedSequential,
             require_streamable_weight_plan: true,
             overlay_policy: RouteWindowOverlayPolicy::AllowAny,
             withheld_reason: None,
+            dense_only: false,
         },
         additional_prerequisites: PULID_PREREQUISITES,
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
@@ -300,10 +303,13 @@ pub(crate) fn pulid_memory_contract_spec() -> RouteMemoryContractSpec {
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
             weights_free: RouteCalibrationSource::Fixed(STATIC_CALIBRATION),
             production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
         },
         architecture: RouteMemoryArchitectureSpec::Static(static_architecture_facts()),
         phase_facts: Some(RoutePhaseFactsSpec {
@@ -326,6 +332,8 @@ pub(crate) fn pulid_memory_contract_spec() -> RouteMemoryContractSpec {
             allow_named_components: false,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
@@ -379,6 +387,7 @@ fn runtime_facts_with_identity(
         ),
         phase_facts_override: None,
         architecture_facts_override: None,
+        resolved_quant_override: None,
     })
 }
 

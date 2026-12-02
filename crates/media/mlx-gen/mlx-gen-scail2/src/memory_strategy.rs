@@ -539,6 +539,7 @@ impl PreparedMemory {
             streamable_override: None,
             phase_facts_override: None,
             architecture_facts_override: None,
+            resolved_quant_override: None,
         };
         let mut contract = crate::pipeline::route_scail2().derive_memory_contract_with_overrides(
             spec,
@@ -949,10 +950,13 @@ pub(crate) fn scail2_memory_contract_spec() -> RouteMemoryContractSpec {
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
             weights_free: RouteCalibrationSource::Fixed(WEIGHTS_FREE_CONFORMANCE_FINGERPRINT),
             production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
         },
         architecture: RouteMemoryArchitectureSpec::Static(static_preset_architecture_facts()),
         phase_facts: None,
@@ -975,6 +979,8 @@ pub(crate) fn scail2_memory_contract_spec() -> RouteMemoryContractSpec {
             MemoryPhase::Denoise,
             MemoryPhase::Decode,
         ]),
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 

@@ -12,13 +12,17 @@ use std::path::Path;
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::weightsmeta::Dtype;
 use candle_gen::gen_core::{
-    self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBackendRealization,
-    MemoryCalibrationIdentity, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryLifecycleCapabilities, MemoryNumericTier, MemoryParameterRanges, MemoryPhase,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability, MemoryStrategySupport,
-    MemoryWindowMaterialization, OffloadPolicy, Precision, Quant, ResidentRequestMemory,
-    WeightsSource,
+    self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryCalibrationIdentity,
+    MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
+    MemoryNumericTier, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
+    MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy,
+    Precision, Quant, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
 };
 use candle_gen::gen_core::{MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryMode};
 use candle_gen::{CandleError, Result as CandleResult};
@@ -722,6 +726,7 @@ const MEMORY_PROFILE: gen_core::ProviderMemoryProfile = gen_core::ProviderMemory
 /// [`CALIBRATED_TIER`] cell byte-identical, and the packed tiers get distinct siblings so the
 /// weights-free surface is per-tier too — otherwise a fixture handshake minted for one tier would
 /// satisfy a contract built for another.
+#[cfg(test)]
 fn weights_free_calibration_fingerprint(tier: Option<Quant>, policy: OffloadPolicy) -> String {
     if tier == CALIBRATED_TIER {
         return match policy {
@@ -767,54 +772,118 @@ fn production_calibration_identity(
         .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
 }
 
-fn strategies() -> Vec<MemoryStrategyCapability> {
-    MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| MemoryStrategyCapability {
-            strategy,
-            support: match strategy {
-                MemoryStrategy::Resident
-                | MemoryStrategy::StagedResidency
-                | MemoryStrategy::BoundedDecode => MemoryStrategySupport::Implemented,
-                MemoryStrategy::BoundedAttention | MemoryStrategy::BoundedTransformerResidency => {
-                    MemoryStrategySupport::Missing
-                }
-            },
-            parameters: match strategy {
-                MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                    decode_tile_edges: DECODE_TILE_EDGES.to_vec(),
-                    decode_overlaps: vec![DECODE_OVERLAP],
-                    ..Default::default()
-                },
-                _ => MemoryParameterRanges::default(),
-            },
-        })
-        .collect()
-}
+const WAN_TI2V_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const WAN_TI2V_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::FrameCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::DecodeTileArea,
+];
+const WAN_TI2V_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q8,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q8,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+];
+const WAN_TI2V_WEIGHTS_FREE_PINS: &[(&str, &str)] = &[
+    ("bf16:resident", STATIC_CALIBRATION_FINGERPRINT_RESIDENT),
+    ("bf16:sequential", STATIC_CALIBRATION_FINGERPRINT_SEQUENTIAL),
+];
 
-/// Snapshot-gated architecture facts for the TI2V-5B route (epic SC-22657, E2).
-///
-/// This module's contract covers exactly one provider — `config::MODEL_ID`
-/// (`wan2_2_ti2v_5b`) — so the geometry is read from the same Rust presets the loader instantiates
-/// for it, not from a `config.json` the loader never opens. Wan's Candle loader does not parse the
-/// diffusers `transformer/config.json` at all: it builds [`TransformerConfig::ti2v_5b`] and
-/// [`crate::config::VaeConfig::ti2v_5b`] directly, and the A14B presets ([`TransformerConfig::t2v_14b`] /
-/// [`TransformerConfig::i2v_14b`], `Vae16Config`) belong to the `wan14b` / `vace` generators, which
-/// publish the **sealed I2V contract** from [`gen_core_memory_wan`] instead — prepared through
-/// [`crate::i2v_memory_strategy::prepare`] and returned from their own
-/// `memory_strategy_contract`, with their own architecture facts. Declaring the A14B geometry here
-/// would be a fact about a route *this* contract never describes, and one the route that does
-/// describe it already publishes for itself.
-///
-/// The VAE scales come from the route's own load-bearing geometry constant,
-/// [`crate::Ti2vProviderVae::VAE_TILING`] (`VaeTiling::WAN22`, x16 spatial / x4 causal temporal) —
-/// the same value the decoder plans its tiling from — rather than from a restated literal.
-///
-/// A weights-free contract (the registry's sentinel surface, which is not on disk) publishes
-/// `MemoryArchitectureFacts::default()`: nothing about the pipeline that *would* load has been
-/// resolved, so no axis is knowable.
-fn architecture_facts(spec: &LoadSpec) -> gen_core::MemoryArchitectureFacts {
-    gen_core::standard_architecture_facts(&MEMORY_PROFILE, MODEL_ID, spec)
+/// Declarative [`RouteMemoryContractSpec`] for Candle `wan2_2_ti2v_5b` (`SW-7013`).
+pub(crate) fn ti2v_memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::Custom(WAN_TI2V_SURFACE_SELECTORS),
+        backend: RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: RouteCudaCapabilityMode::Disabled,
+            host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
+            window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: WAN_TI2V_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::EagerOnly,
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: WAN_TI2V_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Template {
+                template: "sc-19223-wan2-2-ti2v-5b-candle-registry-{tier}-{policy}-v1",
+                route_label: "",
+                pins: WAN_TI2V_WEIGHTS_FREE_PINS,
+            },
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: true,
+            required_precision: Some(Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: false,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        pinned_load_shape: None,
+        lifecycle_phases_override: None,
+    }
 }
 
 fn architecture_facts_from_snapshot(
@@ -850,60 +919,11 @@ fn architecture_facts_from_snapshot(
     }
 }
 
-fn build_contract(
+pub(crate) fn snapshot_architecture_facts(
+    provider_id: &str,
     spec: &LoadSpec,
-    facts: MemoryAssetFacts,
-    calibration: Option<MemoryCalibrationIdentity>,
-) -> gen_core::Result<MemoryProviderContract> {
-    validate_contract_route(spec)?;
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    Ok(MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: architecture_facts(spec),
-        provider_id: MODEL_ID.to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: false,
-            host_to_device_block_materialization: false,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-        strategies: strategies(),
-        // Wan declares no decode-quality geometry policy table, so this route carries no semantic
-        // decode authority — the fail-closed default every other candle provider contract uses.
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: Vec::new(),
-        default_engagement_exclusions: Vec::new(),
-        // Resident means "install no new request controls". This preserves a caller's stored
-        // Resident/Sequential load policy; an explicit staged selection still requests Sequential.
-        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            decode_tiling: true,
-            attention_chunking: false,
-            transformer_window_materialization: false,
-        },
-        formula: MemoryFormulaKind::PhaseEnvelope {
-            phases,
-            variables: vec![
-                MemoryFormulaVariable::AssetBytes,
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::FrameCount,
-                MemoryFormulaVariable::BatchCount,
-                MemoryFormulaVariable::ConditioningTokenCount,
-                MemoryFormulaVariable::DecodeTileArea,
-            ],
-        },
-        calibration,
-        asset_facts: facts,
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
-    })
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::standard_architecture_facts(&MEMORY_PROFILE, provider_id, spec)
 }
 
 fn production_contract_and_tier(
@@ -912,8 +932,29 @@ fn production_contract_and_tier(
 ) -> gen_core::Result<(MemoryProviderContract, MemoryNumericTier)> {
     let assets = production_assets(spec, dit_source)?;
     let calibration = production_calibration_identity(spec, &assets);
-    let contract = build_contract(spec, assets.facts, calibration)?;
+    let contract = crate::route_ti2v().derive_memory_contract_with_overrides(
+        spec,
+        RouteMemoryDerivationMode::Production,
+        RouteMemoryRuntimeFacts {
+            asset_facts: assets.facts,
+            calibration_override: Some(calibration),
+            ..Default::default()
+        },
+    )?;
     Ok((contract, assets.tier))
+}
+
+pub(crate) fn ti2v_runtime_facts(
+    _provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let assets = production_assets(spec, &crate::DitSource::from_environment())?;
+    let calibration = production_calibration_identity(spec, &assets);
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: assets.facts,
+        calibration_override: Some(calibration),
+        ..Default::default()
+    })
 }
 
 pub fn memory_strategy_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
@@ -931,17 +972,11 @@ pub(crate) fn contract_for_loaded(
     Ok(production_contract_and_tier(spec, dit_source).ok())
 }
 
+#[cfg(test)]
 pub(crate) fn weights_free_memory_strategy_contract(
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
-    build_contract(
-        spec,
-        MemoryAssetFacts::default(),
-        Some(MemoryCalibrationIdentity::new(
-            weights_free_calibration_fingerprint(spec.quantize, spec.offload_policy),
-            spec.load_shape,
-        )),
-    )
+    crate::route_ti2v().weights_free_memory_contract(spec)
 }
 
 /// Whether `contract` came from the weights-free registry surface.
@@ -1229,27 +1264,6 @@ pub(crate) const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::M
     contract: memory_strategy_contract,
     safety_check: registered_safety_check,
 };
-
-/// TI2V-5B advertises `supported_quants: [Q4, Q8]` plus the dense bf16 tier under both offload
-/// policies, so it witnesses the common Candle registry tiers — but only the eager half of the
-/// materialization axis. The provider has no deferred block loader: `validate_contract_route`
-/// rejects `DeferredMaterialization` on the production route and on the weights-free route alike,
-/// so publishing the deferred selectors would advertise a load surface no contract can be built
-/// for. The witness set is deliberately the provider's own finite inventory, not the shared
-/// default.
-fn memory_contract_surface_specs() -> Vec<gen_core::MemoryContractSurfaceSpec> {
-    gen_core::candle_memory_contract_surface_specs()
-        .into_iter()
-        .filter(|surface| surface.selector.load_shape == LoadShape::EagerMaterialization)
-        .collect()
-}
-
-pub(crate) const MEMORY_FIXTURE: gen_core::MemoryContractFixtureRegistration =
-    gen_core::MemoryContractFixtureRegistration {
-        provider_id: MODEL_ID,
-        contract: weights_free_memory_strategy_contract,
-        surface_specs: memory_contract_surface_specs,
-    };
 
 pub(crate) const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
     gen_core::MemoryBehaviorRegistration {
@@ -2101,9 +2115,7 @@ mod tests {
     /// shared Candle default would add is genuinely absent rather than silently dropped.
     #[test]
     fn every_published_contract_surface_builds_and_no_deferred_surface_is_published() {
-        // Walk the registration itself, not the local helper: the registry reads this field, and a
-        // registration pointed back at the shared Candle default is exactly the regression.
-        let surfaces = (MEMORY_FIXTURE.surface_specs)();
+        let surfaces = crate::route_ti2v().memory_contract_surface_specs().unwrap();
         assert_eq!(
             surfaces.len(),
             gen_core::candle_memory_contract_surface_specs().len() / 2,
@@ -2116,7 +2128,7 @@ mod tests {
                 "{} has no deferred block loader",
                 surface.selector.id()
             );
-            (MEMORY_FIXTURE.contract)(&surface.spec).unwrap_or_else(|error| {
+            weights_free_memory_strategy_contract(&surface.spec).unwrap_or_else(|error| {
                 panic!("surface {} must build: {error}", surface.selector.id())
             });
         }

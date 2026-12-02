@@ -19,7 +19,8 @@ use candle_gen::gen_core::{
     RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
     RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
     RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
-    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, TransformerComponent, WeightsSource,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    TransformerComponent, WeightsSource,
 };
 #[cfg(test)]
 use candle_gen::gen_core::{MemoryCalibrationIdentity, MemoryStrategySupport};
@@ -248,6 +249,8 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             clean_base_only: false,
             requires_staged_residency: false,
             decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
         pid_decode: None,
         attention: RouteAttentionMemorySpec::Chunked {
@@ -259,10 +262,11 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             window_sizes: TRANSFORMER_WINDOW_SIZES,
             components: QWEN_WINDOW_COMPONENTS,
             requires_deferred_materialization: true,
-            requires_sequential_offload: false,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
             require_streamable_weight_plan: false,
             overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
             withheld_reason: None,
+            dense_only: false,
         },
         additional_prerequisites: QWEN_PREREQUISITES,
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
@@ -273,10 +277,13 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
             weights_free: RouteCalibrationSource::Fixed(CALIBRATION_FINGERPRINT),
             production_default: RouteCalibrationSource::Fixed(CALIBRATION_FINGERPRINT),
+            route_aliases: &[],
         },
         architecture: RouteMemoryArchitectureSpec::SnapshotGated,
         phase_facts: None,
@@ -295,6 +302,8 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             allow_named_components: true,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
@@ -409,6 +418,7 @@ pub(crate) fn runtime_facts(
         streamable_override: Some(streamable),
         phase_facts_override: None,
         architecture_facts_override: None,
+        resolved_quant_override: None,
     })
 }
 

@@ -7,18 +7,24 @@
 
 use std::path::Path;
 
+#[cfg(test)]
+use candle_gen::gen_core::MemoryStrategySupport;
 use candle_gen::gen_core::{
-    self, LoadSpec, MemoryAssetFacts, MemoryBackendRealization, MemoryCalibrationIdentity,
-    MemoryFormulaKind, MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryMode,
-    MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, MemoryWindowMaterialization,
-    Precision, Quant,
+    self, LoadSpec, MemoryAssetFacts, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
+    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, Precision, Quant, ResidentRequestMemory, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteCudaCapabilityMode, RouteCudaWindowMaterialization,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease,
 };
 
 use crate::config::Variant;
 
+#[cfg(test)]
 const IDS: &[&str] = &["anima_base", "anima_aesthetic", "anima_turbo"];
-const FINGERPRINT: &str = "anima-candle-request-scoped-conditioning-v1";
 
 /// The Qwen3 conditioner and the Cosmos DiT are materialized at the native bf16 compute dtype
 /// ([`resolved_numeric_tier`] refuses anything else), so each of their float elements costs two
@@ -168,14 +174,105 @@ fn profile_tier(
     resolved_numeric_tier(spec, spec.quantize)
 }
 
+const ANIMA_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+];
+
+const ANIMA_STAGED_ADAPTER_REASON: &str = "Anima adapter overlays span the conditioner and DiT load boundary; staged residency refuses them rather than applying a partial overlay";
+
+/// Declarative [`RouteMemoryContractSpec`] for one Candle Anima route (`SW-7013`).
+pub(crate) fn memory_contract_spec(route_label: &'static str) -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        backend: RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: RouteCudaCapabilityMode::Always,
+            host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
+            window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: RouteStagedResidencyMode::UnconditionalUnlessAdapters(
+            ANIMA_STAGED_ADAPTER_REASON,
+        ),
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: ANIMA_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Template {
+                template: "anima-candle-request-scoped-conditioning-v1-{route}",
+                route_label,
+                pins: &[],
+            },
+            production_default: RouteCalibrationSource::Template {
+                template: "anima-candle-request-scoped-conditioning-v1-{route}",
+                route_label,
+                pins: &[],
+            },
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        pinned_load_shape: None,
+        lifecycle_phases_override: None,
+    }
+}
+
+pub(crate) fn snapshot_architecture_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::standard_architecture_facts(&MEMORY_PROFILE, provider_id, spec)
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let variant = variant_for(provider_id)?;
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: asset_facts(spec, variant)?,
+        ..Default::default()
+    })
+}
+
 /// The executable contract for a real Anima load: identical to [`weights_free_contract`] except
 /// that its [`MemoryFormulaVariable::AssetBytes`] input is the exact on-disk component inventory
 /// rather than a zero placeholder.
 pub fn contract(provider_id: &str, spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
     let variant = variant_for(provider_id)?;
-    let mut contract = weights_free_contract(provider_id, spec)?;
-    contract.asset_facts = asset_facts(spec, variant)?;
-    Ok(contract)
+    crate::route_for(variant).memory_contract_for_route(spec)
 }
 
 /// Registry-surface contract for a catalog build that has no resolvable weights root. It carries
@@ -185,65 +282,8 @@ pub fn weights_free_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
-    if !IDS.contains(&provider_id) {
-        return Err(gen_core::Error::Unsupported(format!(
-            "{provider_id}: not an Anima Candle memory provider"
-        )));
-    }
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id,
-        MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: false,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-    );
-    contract.architecture_facts =
-        gen_core::standard_architecture_facts(&MEMORY_PROFILE, provider_id, spec);
-    contract.load_shape = spec.load_shape;
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        decode_tiling: false,
-        attention_chunking: false,
-        transformer_window_materialization: false,
-    };
-    contract.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: contract.lifecycle.phases.clone(),
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-        ],
-    };
-    // The three routes share an implementation but not calibration evidence.  A base calibration
-    // must never admit aesthetic/turbo merely because their component layout happens to match.
-    contract.calibration = Some(MemoryCalibrationIdentity::new(
-        format!("{FINGERPRINT}-{}", provider_id.replace('_', "-")),
-        spec.load_shape,
-    ));
-    let staged = contract
-        .strategies
-        .iter_mut()
-        .find(|capability| capability.strategy == MemoryStrategy::StagedResidency)
-        .expect("compatibility contract contains every strategy");
-    // Staging cannot reproduce a loaded LoRA/LoKr because its conditioner and DiT mutations span
-    // the phase boundary. This classification applies only to the staged rung; Resident remains
-    // available for the same adapter-bearing load surface.
-    staged.support = if spec.adapters.is_empty() {
-        MemoryStrategySupport::Implemented
-    } else {
-        MemoryStrategySupport::StructurallyNotApplicable {
-            reason: "Anima adapter overlays span the conditioner and DiT load boundary; staged residency refuses them rather than applying a partial overlay".to_owned(),
-        }
-    };
-    Ok(contract)
+    let variant = variant_for(provider_id)?;
+    crate::route_for(variant).weights_free_memory_contract(spec)
 }
 
 /// Anima's CUDA path is native bf16. A `Precision::Fp32` request is not an alternate loaded tier;

@@ -451,6 +451,7 @@ pub(crate) fn runtime_facts(
         streamable_override: None,
         phase_facts_override: None,
         architecture_facts_override: None,
+        resolved_quant_override: None,
     })
 }
 
@@ -543,6 +544,8 @@ pub(crate) fn krea_realtime_memory_contract_spec() -> RouteMemoryContractSpec {
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
             weights_free: RouteCalibrationSource::Template {
@@ -551,6 +554,7 @@ pub(crate) fn krea_realtime_memory_contract_spec() -> RouteMemoryContractSpec {
                 pins: &[],
             },
             production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
         },
         architecture: RouteMemoryArchitectureSpec::Static(static_preset_architecture_facts()),
         phase_facts: None,
@@ -569,6 +573,8 @@ pub(crate) fn krea_realtime_memory_contract_spec() -> RouteMemoryContractSpec {
             allow_named_components: false,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 

@@ -380,6 +380,8 @@ fn a14b_memory_contract_spec(
             clean_base_only: false,
             requires_staged_residency: false,
             decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
         pid_decode: None,
         attention: gen_core::RouteAttentionMemorySpec::Missing,
@@ -393,6 +395,8 @@ fn a14b_memory_contract_spec(
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: gen_core::RouteCalibrationSpec {
             weights_free: gen_core::RouteCalibrationSource::Template {
@@ -401,6 +405,7 @@ fn a14b_memory_contract_spec(
                 pins: dense_weights_free_pin,
             },
             production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
         },
         architecture: gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
         phase_facts: None,
@@ -419,6 +424,8 @@ fn a14b_memory_contract_spec(
             allow_named_components: false,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
@@ -474,6 +481,7 @@ pub(crate) fn a14b_runtime_facts(
         streamable_override: None,
         phase_facts_override: None,
         architecture_facts_override: Some(prepared.contract.architecture_facts),
+        resolved_quant_override: None,
     })
 }
 

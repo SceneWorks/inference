@@ -472,17 +472,21 @@ pub(crate) fn chroma_memory_contract_spec(
         },
         staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
-        codec: gen_core::RouteCodecMemorySpec::Missing,
+        codec: gen_core::RouteCodecMemorySpec::DecodeGeometryPolicyOnly {
+            family: "chroma",
+            clean_base_only: true,
+        },
         pid_decode: None,
         attention: gen_core::RouteAttentionMemorySpec::Missing,
         block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
             window_sizes: TRANSFORMER_WINDOW_SIZES,
             components: TRANSFORMER_WINDOW_COMPONENTS,
             requires_deferred_materialization: true,
-            requires_sequential_offload: false,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
             require_streamable_weight_plan: false,
             overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowAllOverlays,
             withheld_reason: (!WINDOW_SUPPORT).then_some("withheld"),
+            dense_only: false,
         },
         additional_prerequisites: &[gen_core::RoutePrerequisiteEdge {
             strategy: MemoryStrategy::BoundedTransformerResidency,
@@ -498,6 +502,8 @@ pub(crate) fn chroma_memory_contract_spec(
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: gen_core::RouteCalibrationSpec {
             weights_free: gen_core::RouteCalibrationSource::Template {
@@ -506,6 +512,7 @@ pub(crate) fn chroma_memory_contract_spec(
                 pins: &[],
             },
             production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
         },
         architecture: gen_core::RouteMemoryArchitectureSpec::Static(
             gen_core::RouteStaticArchitectureFacts {
@@ -541,6 +548,8 @@ pub(crate) fn chroma_memory_contract_spec(
             allow_named_components: true,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
@@ -550,40 +559,6 @@ fn route_for_provider(provider_id: &str) -> mlx_gen::gen_core::Result<gen_core::
         ChromaVariant::Base => Ok(crate::model::route_base()),
         ChromaVariant::Flash => Ok(crate::model::route_flash()),
     }
-}
-
-fn apply_decode_geometry_policies(
-    contract: &mut MemoryProviderContract,
-    provider_id: &str,
-    spec: &LoadSpec,
-) -> mlx_gen::gen_core::Result<()> {
-    let decode_policies = spec.decode_geometry_policies_for_loaded_contract(
-        mlx_gen::gen_core::MemoryBackend::Mlx,
-        loaded_tier(spec),
-    )?;
-    let geometry_decode = clean(spec)
-        && decode_policies.iter().any(|policy| {
-            matches!(
-                policy.disposition,
-                mlx_gen::gen_core::MemoryDecodeQualityDisposition::Admitted
-            )
-        });
-    if geometry_decode {
-        let routes = decode_routes(provider_id)?;
-        contract.lifecycle.decode_tiling = true;
-        if let Some(bounded_decode) = contract
-            .strategies
-            .iter_mut()
-            .find(|cap| cap.strategy == MemoryStrategy::BoundedDecode)
-        {
-            bounded_decode.support = MemoryStrategySupport::Implemented;
-            bounded_decode.parameters.decode_tile_edges = routes.native_edges().to_vec();
-            bounded_decode.parameters.decode_overlaps = vec![DECODE_OVERLAP];
-        }
-    }
-    contract.decode_geometry_policy_authoritative = spec.decode_geometry_policy_authoritative;
-    contract.adopt_decode_geometry_policies("chroma", decode_policies)?;
-    Ok(())
 }
 
 pub(crate) fn runtime_facts(
@@ -615,6 +590,7 @@ pub(crate) fn runtime_facts(
         replace_resident_components: true,
         calibration_override: Some(calibration),
         streamable_override: Some(structurally_streamable(spec)),
+        resolved_quant_override: Some(loaded_tier(spec).quant),
         ..Default::default()
     })
 }
@@ -783,9 +759,7 @@ pub fn contract_for(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
-    let mut contract = route_for_provider(provider_id)?.memory_contract_for_route(spec)?;
-    apply_decode_geometry_policies(&mut contract, provider_id, spec)?;
-    Ok(contract)
+    route_for_provider(provider_id)?.memory_contract_for_route(spec)
 }
 
 /// Architecture axes shared by all three registered Chroma routes (epic SC-22657, E2).
@@ -813,9 +787,7 @@ pub fn weights_free_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
-    let mut contract = route_for_provider(provider_id)?.weights_free_memory_contract(spec)?;
-    apply_decode_geometry_policies(&mut contract, provider_id, spec)?;
-    Ok(contract)
+    route_for_provider(provider_id)?.weights_free_memory_contract(spec)
 }
 
 /// Numeric tier the loaded Chroma artifact actually carries. Turnkey Chroma tiers deliberately keep

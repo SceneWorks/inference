@@ -100,6 +100,7 @@ pub(crate) fn route_instantid() -> gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::instantid_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {

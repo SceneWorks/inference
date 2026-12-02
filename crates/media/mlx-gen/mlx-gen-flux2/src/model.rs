@@ -2537,10 +2537,7 @@ pub fn route_dev() -> mlx_gen::gen_core::RouteRecord {
     .with_footprint(dev_component_footprint)
     .with_render_plan(|spec, req| compile_base(Flux2Variant::Dev, spec, req))
     .with_memory_registration(DEV_MEMORY_REGISTRATION)
-    .with_memory_fixture(
-        mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-        crate::memory_strategy::registered_dev_t2i_contract,
-    )
+    .with_memory_runtime_facts(crate::memory_strategy::dev_runtime_facts)
     .with_memory_behavior_registration(DEV_MEMORY_BEHAVIOR);
     route
 }
@@ -2553,10 +2550,7 @@ pub fn route_dev_edit() -> mlx_gen::gen_core::RouteRecord {
     .with_footprint(dev_edit_component_footprint)
     .with_render_plan(|spec, req| compile_base(Flux2Variant::DevEdit, spec, req))
     .with_memory_registration(DEV_EDIT_MEMORY_REGISTRATION)
-    .with_memory_fixture(
-        mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-        crate::memory_strategy::registered_dev_contract,
-    )
+    .with_memory_runtime_facts(crate::memory_strategy::dev_runtime_facts)
     .with_memory_behavior_registration(DEV_EDIT_MEMORY_BEHAVIOR);
     route
 }

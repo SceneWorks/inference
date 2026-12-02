@@ -532,10 +532,13 @@ pub(crate) fn memory_contract_spec(provider_id: &str) -> RouteMemoryContractSpec
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: true,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
             weights_free: calibration,
             production_default: calibration,
+            route_aliases: &[],
         },
         architecture: RouteMemoryArchitectureSpec::SnapshotGated,
         phase_facts: Some(RoutePhaseFactsSpec {
@@ -558,6 +561,8 @@ pub(crate) fn memory_contract_spec(provider_id: &str) -> RouteMemoryContractSpec
             allow_named_components: true,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
@@ -1598,7 +1603,7 @@ mod tests {
         let package = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../mlx-gen/mlx-gen-flux3/tests/fixtures/tiny-snapshot");
         let spec = LoadSpec::new(WeightsSource::Dir(package.clone()));
-        let weights_free = weights_free_memory_strategy_contract(MODEL_ID, &spec).unwrap();
+        let weights_free = weights_free_memory_strategy_contract(MODEL_ID, &sentinel()).unwrap();
         assert_eq!(
             weights_free.architecture_facts,
             MemoryArchitectureFacts::default()

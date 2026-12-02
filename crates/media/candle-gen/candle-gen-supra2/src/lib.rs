@@ -65,12 +65,10 @@ mod tests {
         assert_eq!(ids, ["supra2_img"]);
         assert!(registry.descriptor_conformance_errors().is_empty());
         assert_eq!(registry.memory_strategy_registrations().len(), 1);
-        assert_eq!(
-            registry
-                .resident_only_memory_contract_registrations()
-                .map(|r| r.provider_id)
-                .collect::<Vec<_>>(),
-            ["supra2_img"]
-        );
+        assert!(registry
+            .route_record("supra2_img")
+            .and_then(|r| r.structure.memory_contract.as_ref())
+            .is_some_and(|spec| spec.resident_only));
+        assert!(registry.memory_contract_surfaces().unwrap().is_empty());
     }
 }

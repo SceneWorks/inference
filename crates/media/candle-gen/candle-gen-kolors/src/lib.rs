@@ -926,7 +926,14 @@ mod explicit_registry_tests {
                 .collect::<BTreeSet<_>>(),
             expected
         );
-        assert_eq!(registry.memory_contract_fixture_registrations().count(), 0);
+        for id in &expected {
+            assert!(
+                registry
+                    .route_record(id)
+                    .is_some_and(|route| route.structure.memory_contract.is_some()),
+                "expected route '{id}' to derive memory contract"
+            );
+        }
         assert_eq!(
             registry
                 .memory_contract_surfaces()

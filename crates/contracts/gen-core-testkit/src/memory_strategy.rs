@@ -1,11 +1,10 @@
 //! Weights-free conformance checks for the shared memory-strategy provider contract.
 
 use gen_core::{
-    LoadSpec, MemoryBehaviorRegistration, MemoryBudget, MemoryCleanupSemantics,
-    MemoryContractFixtureRegistration, MemoryPhase, MemoryProviderContract, MemoryRegistration,
-    MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategyParameters, MemoryStrategySupport, Precision, ProviderRegistry,
-    ResidentOnlyMemoryContractRegistration,
+    LoadSpec, MemoryBehaviorRegistration, MemoryBudget, MemoryCleanupSemantics, MemoryPhase,
+    MemoryProviderContract, MemoryRegistration, MemoryRunContext, MemoryRunOutcome,
+    MemorySafetyDecision, MemoryStrategy, MemoryStrategyParameters, MemoryStrategySupport,
+    Precision, ProviderRegistry,
 };
 
 mod contract;

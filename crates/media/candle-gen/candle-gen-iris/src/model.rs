@@ -133,6 +133,7 @@ pub(crate) fn route_generation() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(crate::memory_strategy::generation_memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -160,8 +161,10 @@ pub(crate) fn route_generation() -> gen_core::RouteRecord {
             ..Default::default()
         },
         bindings: gen_core::RouteBindings::generator(descriptor, load)
+            .with_snapshot_architecture(crate::memory_strategy::snapshot_architecture_facts)
+            .with_memory_load_validation(|_, spec| Ok(refuse_unsupported_spec(spec)?))
+            .with_memory_runtime_facts(crate::memory_strategy::generation_runtime_facts)
             .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(crate::memory_strategy::MEMORY_CONTRACT_FIXTURE)
             .with_memory_behavior_registration(
                 crate::memory_strategy::MEMORY_BEHAVIOR_REGISTRATION,
             ),

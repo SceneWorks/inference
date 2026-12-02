@@ -43,11 +43,11 @@
 //! cannot do at all and stays fail-closed on every authority.
 
 use mlx_gen::gen_core::{
-    ArtifactSeal, Error as CoreError, MemoryBackendRealization, MemoryCalibrationIdentity,
-    MemoryFormulaKind, MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryMode,
-    MemoryNumericTier, MemoryOptimizationAuthority, MemoryPhase, MemoryProviderContract,
-    MemoryRequestScope, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategySupport, Result as CoreResult, TransformerComponent,
+    self, ArtifactSeal, Error as CoreError, MemoryCalibrationIdentity, MemoryFormulaVariable,
+    MemoryMode, MemoryNumericTier, MemoryOptimizationAuthority, MemoryPhase,
+    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, ResidentRequestMemory, Result as CoreResult, RouteMemoryRuntimeFacts,
+    TransformerComponent,
 };
 use mlx_gen::{LoadShape, LoadSpec, Quant, WeightsSource};
 use sha2::{Digest, Sha256};
@@ -82,6 +82,7 @@ pub const FAST_Q8_ARTIFACT: &str =
 /// Source-owned weights-free behavior identity. Route/fixture semantics are versioned here so a
 /// correction never restamps the measured calibration fingerprints above. v2 makes the registry
 /// fixtures single-phase and fails phase-bearing contexts closed.
+#[cfg(test)]
 const STATIC_BEHAVIOR_CALIBRATION: &str = "sensenova-static-registry-behavior-v2";
 
 /// Component key read by the fast loader. Shared with `model::load_inner` so the loader's
@@ -882,10 +883,159 @@ pub(crate) fn can_stream_gen_with_artifact(
     true
 }
 
-pub fn memory_strategy_contract(
+const SENSENOVA_STAGED_REASON: &str =
+    "SenseNova is one flat fused dual-path checkpoint; no independently releasable conditioning component exists";
+const SENSENOVA_DECODE_REASON: &str =
+    "SenseNova has no VAE/decoder phase; the FM head emits RGB patches and unpatchify only reshapes them";
+const SENSENOVA_ATTENTION_CHUNK_SIZES: &[u32] = &[ATTENTION_CHUNK_SIZE];
+const SENSENOVA_WINDOW_SIZES: &[u32] = &[TRANSFORMER_WINDOW_SIZE];
+const SENSENOVA_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+const SENSENOVA_FORMULA_PHASES: &[MemoryPhase] = &[
+    MemoryPhase::Conditioning,
+    MemoryPhase::Denoise,
+    MemoryPhase::Decode,
+];
+const SENSENOVA_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::AttentionChunkSize,
+    MemoryFormulaVariable::TransformerWindowSize,
+];
+
+fn static_architecture_facts() -> gen_core::RouteStaticArchitectureFacts {
+    let llm = crate::config::NeoLlmConfig::default();
+    gen_core::RouteStaticArchitectureFacts {
+        attention_heads: mlx_gen::architecture_facts::axis(llm.num_attention_heads),
+        head_dim: mlx_gen::architecture_facts::axis(llm.head_dim()),
+        transformer_blocks: mlx_gen::architecture_facts::axis(llm.num_hidden_layers),
+        patch_size: mlx_gen::architecture_facts::axis(crate::config::DEFAULT_PATCH_SIZE),
+        latent_channels: None,
+        vae_spatial_scale: None,
+        vae_temporal_scale: None,
+        activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
+    }
+}
+
+/// Declarative [`gen_core::RouteMemoryContractSpec`] for `sensenova_u1_8b` and
+/// `sensenova_u1_8b_fast`.
+pub(crate) fn memory_contract_spec(provider_id: &str) -> gen_core::RouteMemoryContractSpec {
+    let route_label = if provider_id == crate::MODEL_ID_FAST {
+        "fast"
+    } else {
+        "quality"
+    };
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::StandardMlx,
+        backend: gen_core::RouteMemoryBackendSpec::MlxMetal {
+            bounded_wired_residency: false,
+            lazy_or_mmap_materialization: true,
+            explicit_evaluation_and_synchronization: true,
+            cache_eviction: true,
+        },
+        staged_residency: gen_core::RouteStagedResidencyMode::StructurallyNotApplicable(
+            SENSENOVA_STAGED_REASON,
+        ),
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Never,
+        codec: gen_core::RouteCodecMemorySpec::StructurallyNotApplicable(SENSENOVA_DECODE_REASON),
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: SENSENOVA_ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: SENSENOVA_WINDOW_SIZES,
+            components: SENSENOVA_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowAllOverlays,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: SENSENOVA_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: Some(SENSENOVA_FORMULA_PHASES),
+            static_resident_components: &[],
+        },
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Template {
+                template: "sensenova-static-registry-behavior-v2-{route}",
+                route_label,
+                pins: &[],
+            },
+            production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::Static(static_architecture_facts()),
+        phase_facts: None,
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: true,
+            required_precision: Some(mlx_gen::Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: false,
+            allow_control: gen_core::RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: true,
+        },
+        pinned_load_shape: None,
+        lifecycle_phases_override: Some(&[]),
+    }
+}
+
+fn route_for(provider_id: &str) -> CoreResult<gen_core::RouteRecord> {
+    match provider_id {
+        crate::MODEL_ID => Ok(crate::model::route_quality()),
+        crate::MODEL_ID_FAST => Ok(crate::model::route_fast()),
+        _ => Err(CoreError::Unsupported(format!(
+            "unknown SenseNova provider {provider_id}"
+        ))),
+    }
+}
+
+pub(crate) fn runtime_facts_with_artifact(
     provider_id: &str,
     spec: &LoadSpec,
-) -> CoreResult<MemoryProviderContract> {
+    artifact: Option<&PinnedArtifact>,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    validate_load_contract(provider_id, spec)?;
+    validate_resolved_artifact_binding(spec)?;
+    let footprint = crate::model::component_footprint(spec)?;
+    let streamable = can_stream_gen_with_artifact(provider_id, spec, artifact);
+    let calibration = production_calibration_identity(provider_id, spec, artifact);
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: gen_core::MemoryAssetFacts {
+            base_bytes: footprint.dit,
+            transformer_bytes: footprint.dit,
+            ..Default::default()
+        },
+        calibration_override: Some(calibration),
+        streamable_override: Some(streamable),
+        architecture_facts_override: Some(architecture_facts(spec)),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
     validate_load_contract(provider_id, spec)?;
     validate_resolved_artifact_binding(spec)?;
     let companion = match &spec.weights {
@@ -899,7 +1049,14 @@ pub fn memory_strategy_contract(
         _ => None,
     };
     let artifact = verified_artifact_with_companion(spec, companion.as_deref());
-    memory_strategy_contract_with_artifact(provider_id, spec, artifact.as_ref())
+    runtime_facts_with_artifact(provider_id, spec, artifact.as_ref())
+}
+
+pub fn memory_strategy_contract(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<MemoryProviderContract> {
+    route_for(provider_id)?.memory_contract_for_route(spec)
 }
 
 /// Production admission with the artifact the loader already pinned.
@@ -913,32 +1070,33 @@ pub(crate) fn validated_memory_strategy_contract_with_artifact(
     spec: &LoadSpec,
     artifact: Option<&PinnedArtifact>,
 ) -> CoreResult<MemoryProviderContract> {
-    validate_load_contract(provider_id, spec)?;
-    validate_resolved_artifact_binding(spec)?;
-    memory_strategy_contract_with_artifact(provider_id, spec, artifact)
+    let runtime = runtime_facts_with_artifact(provider_id, spec, artifact)?;
+    route_for(provider_id)?.derive_memory_contract_with_overrides(
+        spec,
+        gen_core::RouteMemoryDerivationMode::Production,
+        runtime,
+    )
 }
 
 /// Weights-free contract used only by registry conformance. Production resolution never calls this
 /// seam and therefore never receives its synthetic calibration identity.
+#[cfg(test)]
 pub(crate) fn weights_free_memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
     validate_load_contract(provider_id, spec)?;
-    let route = if provider_id == crate::MODEL_ID_FAST {
-        "fast"
-    } else {
-        "quality"
-    };
-    build_memory_strategy_contract(
-        provider_id,
+    let route = route_for(provider_id)?;
+    let streamable = structurally_can_stream_gen(provider_id, spec);
+    route.derive_memory_contract_with_overrides(
         spec,
-        mlx_gen::gen_core::PerComponentBytes::default(),
-        structurally_can_stream_gen(provider_id, spec),
-        Some(MemoryCalibrationIdentity::new(
-            format!("{STATIC_BEHAVIOR_CALIBRATION}-{route}"),
-            spec.load_shape,
-        )),
+        gen_core::RouteMemoryDerivationMode::WeightsFree {
+            resolved_tier: gen_core::MemoryContractSurfaceSelector::from_spec(spec).map(|s| s.tier),
+        },
+        RouteMemoryRuntimeFacts {
+            streamable_override: Some(streamable),
+            ..Default::default()
+        },
     )
 }
 
@@ -947,10 +1105,7 @@ pub(crate) fn memory_strategy_contract_with_artifact(
     spec: &LoadSpec,
     artifact: Option<&PinnedArtifact>,
 ) -> CoreResult<MemoryProviderContract> {
-    let footprint = crate::model::component_footprint(spec)?;
-    let streamable = can_stream_gen_with_artifact(provider_id, spec, artifact);
-    let calibration = production_calibration_identity(provider_id, spec, artifact);
-    build_memory_strategy_contract(provider_id, spec, footprint, streamable, calibration)
+    validated_memory_strategy_contract_with_artifact(provider_id, spec, artifact)
 }
 
 /// Architecture axes shared by both registered SenseNova-U1 routes (epic SC-22657, E2).
@@ -1010,90 +1165,6 @@ fn store_dtype_width(spec: &LoadSpec) -> Option<u32> {
         mlx_gen::Precision::Bf16 => Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
         mlx_gen::Precision::Fp32 => None,
     }
-}
-
-fn build_memory_strategy_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-    footprint: mlx_gen::gen_core::PerComponentBytes,
-    streamable: bool,
-    calibration: Option<MemoryCalibrationIdentity>,
-) -> CoreResult<MemoryProviderContract> {
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id,
-        MemoryBackendRealization::MlxMetal {
-            bounded_wired_residency: false,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
-    );
-    contract.load_shape = spec.load_shape;
-    contract.architecture_facts = architecture_facts(spec);
-    contract.calibration = calibration;
-    // The three phases the engine now bounds with progress events (sc-22738): conditioning up to
-    // `Loading(Renderer)`, denoise up to `Decoding`, and the decode tail (unpatchify + host copy)
-    // after it. There is still no VAE — the decode phase is the FM head's RGB patches becoming an
-    // image — but it is an observable window the measurement adapter records, so it is declared.
-    contract.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-            MemoryFormulaVariable::AttentionChunkSize,
-            MemoryFormulaVariable::TransformerWindowSize,
-        ],
-    };
-    contract.asset_facts.base_bytes = footprint.dit;
-    contract.asset_facts.transformer_bytes = footprint.dit;
-    // `lifecycle.phases` is deliberately NOT the formula's phase list. In gen-core it is the
-    // staged-residency hook declaration — "this scope implements `enter_phase`/`leave_phase` as a
-    // component-release seam" — and `conformance_errors` rejects a non-empty list while
-    // `StagedResidency` is `StructurallyNotApplicable`, which it structurally is here (one fused
-    // dual-path checkpoint, nothing to release between phases). The Candle sibling keeps it empty
-    // for the same reason. The phase BOUNDARIES are emitted as progress events instead (sc-22738).
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: Vec::new(),
-        synchronized_phase_release: false,
-        decode_tiling: false,
-        attention_chunking: true,
-        transformer_window_materialization: streamable,
-    };
-
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident => MemoryStrategySupport::Implemented,
-            MemoryStrategy::StagedResidency => {
-                MemoryStrategySupport::StructurallyNotApplicable {
-                    reason: "SenseNova is one flat fused dual-path checkpoint; no independently releasable conditioning component exists".to_owned(),
-                }
-            }
-            MemoryStrategy::BoundedDecode => {
-                MemoryStrategySupport::StructurallyNotApplicable {
-                    reason: "SenseNova has no VAE/decoder phase; the FM head emits RGB patches and unpatchify only reshapes them".to_owned(),
-                }
-            }
-            MemoryStrategy::BoundedAttention => {
-                capability.parameters.attention_chunk_sizes = vec![ATTENTION_CHUNK_SIZE];
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedTransformerResidency if streamable => {
-                capability.parameters.transformer_window_sizes =
-                    vec![TRANSFORMER_WINDOW_SIZE];
-                capability.parameters.transformer_window_components =
-                    vec![TransformerComponent::Dit];
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedTransformerResidency => MemoryStrategySupport::Missing,
-        };
-    }
-    Ok(contract)
 }
 
 fn expected_runner_identity(provider_id: &str) -> Option<(&'static str, &'static str)> {

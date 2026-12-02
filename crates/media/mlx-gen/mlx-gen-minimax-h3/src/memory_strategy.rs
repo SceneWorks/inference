@@ -207,7 +207,8 @@ use mlx_gen::gen_core::{
     RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
     RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
     RouteStaticArchitectureFacts, RouteStaticComponentResidency, RouteStaticResidentComponent,
-    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, TransformerComponent, WeightsSource,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    TransformerComponent, WeightsSource,
 };
 
 // sc-27342: the measured constants, component byte accounting, contract assembly and route

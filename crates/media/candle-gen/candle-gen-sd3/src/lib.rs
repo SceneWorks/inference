@@ -838,10 +838,6 @@ mod explicit_registry_tests {
             .memory_strategy_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        let fixtures: Vec<&str> = registry
-            .memory_contract_fixture_registrations()
-            .map(|registration| registration.provider_id)
-            .collect();
         let behaviors: Vec<&str> = registry
             .memory_behavior_registrations()
             .map(|registration| registration.provider_id)
@@ -851,10 +847,14 @@ mod explicit_registry_tests {
             strategies,
             ["sd3_5_large", "sd3_5_large_turbo", "sd3_5_medium"]
         );
-        assert_eq!(
-            fixtures,
-            ["sd3_5_large", "sd3_5_large_turbo", "sd3_5_medium"]
-        );
+        for id in &strategies {
+            assert!(
+                registry
+                    .route_record(id)
+                    .is_some_and(|route| route.structure.memory_contract.is_some()),
+                "expected route '{id}' to derive memory contract"
+            );
+        }
         assert_eq!(
             behaviors,
             ["sd3_5_large", "sd3_5_large_turbo", "sd3_5_medium"]

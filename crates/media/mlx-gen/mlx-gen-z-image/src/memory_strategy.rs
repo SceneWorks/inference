@@ -161,8 +161,8 @@ use mlx_gen::gen_core::{
     RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
     RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
     RoutePidDecodeSpec, RouteRecord, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
-    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, StagedWeightSchedule,
-    TransformerComponent,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    StagedWeightSchedule, TransformerComponent,
 };
 #[cfg(test)]
 use mlx_gen::gen_core::{
@@ -513,6 +513,8 @@ pub(crate) fn z_image_memory_contract_spec() -> RouteMemoryContractSpec {
             clean_base_only: false,
             requires_staged_residency: false,
             decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
         pid_decode: Some(RoutePidDecodeSpec {
             native_tile_edges: DECODE_TILE_EDGES,
@@ -529,10 +531,11 @@ pub(crate) fn z_image_memory_contract_spec() -> RouteMemoryContractSpec {
             window_sizes: TRANSFORMER_WINDOW_SIZES,
             components: TRANSFORMER_WINDOW_COMPONENTS,
             requires_deferred_materialization: true,
-            requires_sequential_offload: false,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
             require_streamable_weight_plan: false,
             overlay_policy: RouteWindowOverlayPolicy::AllowAny,
             withheld_reason: None,
+            dense_only: false,
         },
         additional_prerequisites: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
@@ -543,10 +546,13 @@ pub(crate) fn z_image_memory_contract_spec() -> RouteMemoryContractSpec {
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
             weights_free: RouteCalibrationSource::Fixed(MEMORY_CALIBRATION_FINGERPRINT),
             production_default: RouteCalibrationSource::Fixed(MEMORY_CALIBRATION_FINGERPRINT),
+            route_aliases: &[],
         },
         architecture: RouteMemoryArchitectureSpec::Static(RouteStaticArchitectureFacts {
             attention_heads: arch_facts.attention_heads,
@@ -578,6 +584,8 @@ pub(crate) fn z_image_memory_contract_spec() -> RouteMemoryContractSpec {
             allow_named_components: true,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
@@ -599,6 +607,7 @@ pub(crate) fn runtime_facts(
         streamable_override: Some(streamable),
         phase_facts_override: Some(Some(phase_facts)),
         architecture_facts_override: None,
+        resolved_quant_override: None,
     })
 }
 
@@ -647,6 +656,7 @@ fn memory_strategy_contract_with_asset_facts(
             streamable_override: Some(streamable),
             phase_facts_override: Some(Some(phase_facts)),
             architecture_facts_override: None,
+            resolved_quant_override: None,
         },
     )
 }

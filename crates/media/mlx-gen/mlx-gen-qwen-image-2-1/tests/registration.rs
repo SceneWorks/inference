@@ -63,11 +63,11 @@ fn qwen_image_2_1_turbo_is_registered_next_to_the_base_id_without_a_trainer() {
         .map(|r| r.provider_id)
         .collect();
     assert_eq!(strategies, ["qwen_image_2_1", "qwen_image_2_1_turbo"]);
-    let fixtures: Vec<_> = registry
-        .memory_contract_fixture_registrations()
-        .map(|r| r.provider_id)
-        .collect();
-    assert_eq!(fixtures, ["qwen_image_2_1", "qwen_image_2_1_turbo"]);
+    for id in ["qwen_image_2_1", "qwen_image_2_1_turbo"] {
+        assert!(registry
+            .route_record(id)
+            .is_some_and(|r| r.structure.memory_contract.is_some()));
+    }
     let behaviors: Vec<_> = registry
         .memory_behavior_registrations()
         .map(|r| r.provider_id)

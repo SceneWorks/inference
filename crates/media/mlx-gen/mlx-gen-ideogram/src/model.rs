@@ -136,6 +136,7 @@ pub fn route_quality() -> RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec("ideogram-4")),
             ..Default::default()
         },
         limits: ProductLimits {
@@ -163,12 +164,7 @@ pub fn route_quality() -> RouteRecord {
         bindings: RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
             .with_footprint(component_footprint)
             .with_memory_registration(QUALITY_MEMORY_REGISTRATION)
-            .with_memory_fixture(
-                mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-                |spec| {
-                    crate::memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec)
-                },
-            )
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_behavior_registration(QUALITY_MEMORY_BEHAVIOR),
     }
 }
@@ -186,6 +182,9 @@ pub fn route_turbo() -> RouteRecord {
         MODEL_ID_TURBO,
         true,
     ));
+    route.structure.memory_contract = Some(crate::memory_strategy::memory_contract_spec(
+        "ideogram-4-turbo",
+    ));
     route.defaults.steps = Some(DEFAULT_TURBO_STEPS);
     route.defaults.guidance = None;
     route.bindings = RouteBindings::generator(descriptor_turbo, |spec| {
@@ -193,10 +192,7 @@ pub fn route_turbo() -> RouteRecord {
     })
     .with_footprint(component_footprint)
     .with_memory_registration(TURBO_MEMORY_REGISTRATION)
-    .with_memory_fixture(
-        mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-        |spec| crate::memory_strategy::weights_free_memory_strategy_contract(MODEL_ID_TURBO, spec),
-    )
+    .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
     .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR);
     route
 }

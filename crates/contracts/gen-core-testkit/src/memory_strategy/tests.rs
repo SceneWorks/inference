@@ -285,21 +285,99 @@ fn mlx_dtype_only(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
     surface_contract("mlx_route", backend(), dtype_only_axes())
 }
 
-fn registry_of(
+fn static_declared_axes() -> gen_core::RouteStaticArchitectureFacts {
+    gen_core::RouteStaticArchitectureFacts {
+        transformer_blocks: Some(30),
+        activation_dtype_width: Some(2),
+        ..Default::default()
+    }
+}
+
+fn static_dtype_only_axes() -> gen_core::RouteStaticArchitectureFacts {
+    gen_core::RouteStaticArchitectureFacts {
+        activation_dtype_width: Some(2),
+        ..Default::default()
+    }
+}
+
+fn candle_honest_snapshot_arch(
+    _id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::MemoryArchitectureFacts {
+    if matches!(&spec.weights, WeightsSource::Dir(root) if root.is_dir()) {
+        declared_axes()
+    } else {
+        Default::default()
+    }
+}
+
+fn candle_dtype_only_snapshot_arch(
+    _id: &'static str,
+    _spec: &LoadSpec,
+) -> gen_core::MemoryArchitectureFacts {
+    dtype_only_axes()
+}
+
+fn registry_of_route(
     provider_id: &'static str,
-    contract: fn(&LoadSpec) -> gen_core::Result<MemoryProviderContract>,
+    backend_is_candle: bool,
+    architecture: gen_core::RouteMemoryArchitectureSpec,
+    snapshot_arch: Option<gen_core::MemorySnapshotArchitectureFn>,
+    production_contract: fn(&LoadSpec) -> gen_core::Result<MemoryProviderContract>,
 ) -> ProviderRegistry {
+    let mem_spec = gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: if backend_is_candle {
+            gen_core::RouteMemorySurfaceUniverse::StandardCandle
+        } else {
+            gen_core::RouteMemorySurfaceUniverse::StandardMlx
+        },
+        backend: if backend_is_candle {
+            gen_core::RouteMemoryBackendSpec::CANDLE_STAGED
+        } else {
+            gen_core::RouteMemoryBackendSpec::MLX_STANDARD
+        },
+        staged_residency: gen_core::RouteStagedResidencyMode::FromResidencySurface,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Never,
+        codec: gen_core::RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Missing,
+        block_stack: gen_core::RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
+        formula: gen_core::RouteMemoryFormulaSpec::default(),
+        calibration: gen_core::RouteCalibrationSpec::default(),
+        architecture,
+        phase_facts: None,
+        load_rules: gen_core::RouteMemoryLoadRules::default(),
+        pinned_load_shape: None,
+        lifecycle_phases_override: None,
+    };
+    let mut bindings = gen_core::RouteBindings::default().with_composed_memory(
+        production_contract,
+        gen_core::default_registered_memory_strategy_safety_check,
+    );
+    if let Some(hook) = snapshot_arch {
+        bindings = bindings.with_snapshot_architecture(hook);
+    }
+    let route = gen_core::RouteRecord {
+        route_id: provider_id,
+        family: "test",
+        backend: if backend_is_candle { "candle" } else { "mlx" },
+        modality: gen_core::Modality::Image,
+        mac_only: !backend_is_candle,
+        structure: gen_core::RouteStructure {
+            memory_contract: Some(mem_spec),
+            ..Default::default()
+        },
+        limits: gen_core::ProductLimits::default(),
+        seed_and_batch: gen_core::SeedAndBatchSemantics::default(),
+        defaults: gen_core::RouteDefaults::default(),
+        bindings,
+    };
     gen_core::ProviderRegistryBuilder::new()
-        .register_composed_memory_strategy(MemoryRegistration {
-            provider_id,
-            contract,
-            safety_check: gen_core::default_registered_memory_strategy_safety_check,
-        })
-        .register_memory_contract_fixture(MemoryContractFixtureRegistration {
-            provider_id,
-            contract,
-            surface_specs: gen_core::mlx_memory_contract_surface_specs,
-        })
+        .register_route(route)
         .build()
         .expect("a single paired memory route builds")
 }
@@ -309,7 +387,13 @@ fn registry_of(
 /// registry deliberately does not create, so an axis here was inferred from the provider id.
 #[test]
 fn a_candle_weights_free_surface_may_not_declare_an_architecture_axis() {
-    let honest = registry_of("candle_route", candle_honest);
+    let honest = registry_of_route(
+        "candle_route",
+        true,
+        gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
+        Some(candle_honest_snapshot_arch),
+        candle_honest,
+    );
     let coverage = memory_contract_surface_registry_facts_conformance(&honest, None);
     assert!(
         coverage.surfaces_checked > 0,
@@ -317,11 +401,14 @@ fn a_candle_weights_free_surface_may_not_declare_an_architecture_axis() {
     );
     assert_eq!(coverage.materialized_providers_checked, 0);
 
-    let errors = check_memory_contract_surface_registry_facts(
-        &registry_of("candle_route", candle_fabricating),
+    let fabricating = registry_of_route(
+        "candle_route",
+        true,
+        gen_core::RouteMemoryArchitectureSpec::Static(static_declared_axes()),
         None,
-    )
-    .unwrap_err();
+        candle_fabricating,
+    );
+    let errors = check_memory_contract_surface_registry_facts(&fabricating, None).unwrap_err();
     assert!(
         errors
             .iter()
@@ -329,11 +416,14 @@ fn a_candle_weights_free_surface_may_not_declare_an_architecture_axis() {
         "{errors:?}"
     );
     // The crate-wide dtype constant is not an axis, so publishing only it is still honest here.
-    check_memory_contract_surface_registry_facts(
-        &registry_of("candle_route", candle_dtype_only),
-        None,
-    )
-    .unwrap();
+    let dtype_only = registry_of_route(
+        "candle_route",
+        true,
+        gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
+        Some(candle_dtype_only_snapshot_arch),
+        candle_dtype_only,
+    );
+    check_memory_contract_surface_registry_facts(&dtype_only, None).unwrap();
 }
 
 /// AC (SC-22661 reconciliation, arm 2): an **MLX** weights-free surface must declare at least
@@ -341,15 +431,32 @@ fn a_candle_weights_free_surface_may_not_declare_an_architecture_axis() {
 /// does, so declaring nothing withholds facts the crate already holds.
 #[test]
 fn an_mlx_weights_free_surface_must_declare_an_architecture_axis() {
-    memory_contract_surface_registry_facts_conformance(&registry_of("mlx_route", mlx_preset), None);
+    let preset = registry_of_route(
+        "mlx_route",
+        false,
+        gen_core::RouteMemoryArchitectureSpec::Static(static_declared_axes()),
+        None,
+        mlx_preset,
+    );
+    memory_contract_surface_registry_facts_conformance(&preset, None);
 
-    for (label, contract) in [
-        ("nothing at all", mlx_silent as fn(&LoadSpec) -> _),
-        ("only the dtype constant", mlx_dtype_only),
+    for (label, arch, contract) in [
+        (
+            "nothing at all",
+            gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
+            mlx_silent as fn(&LoadSpec) -> _,
+        ),
+        (
+            "only the dtype constant",
+            gen_core::RouteMemoryArchitectureSpec::Static(static_dtype_only_axes()),
+            mlx_dtype_only,
+        ),
     ] {
-        let errors =
-            check_memory_contract_surface_registry_facts(&registry_of("mlx_route", contract), None)
-                .unwrap_err();
+        let errors = check_memory_contract_surface_registry_facts(
+            &registry_of_route("mlx_route", false, arch, None, contract),
+            None,
+        )
+        .unwrap_err();
         assert!(
             errors.iter().any(|error| error
                 .contains("MLX weights-free contract surface must declare at least one")),
@@ -369,13 +476,25 @@ fn a_provider_that_never_derives_an_axis_fails_only_the_materialized_arm() {
 
     // Honest: the same root yields geometry, and the walk records that it checked it.
     let coverage = memory_contract_surface_registry_facts_conformance(
-        &registry_of("candle_route", candle_honest),
+        &registry_of_route(
+            "candle_route",
+            true,
+            gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
+            Some(candle_honest_snapshot_arch),
+            candle_honest,
+        ),
         Some(&lookup),
     );
     assert_eq!(coverage.materialized_providers_checked, 1);
 
     // The `::default()` mutation: invisible weights-free, rejected here.
-    let never = registry_of("candle_route", candle_never_derives);
+    let never = registry_of_route(
+        "candle_route",
+        true,
+        gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
+        None,
+        candle_never_derives,
+    );
     check_memory_contract_surface_registry_facts(&never, None)
         .expect("the weights-free walk cannot see this defect");
     let errors = check_memory_contract_surface_registry_facts(&never, Some(&lookup)).unwrap_err();
@@ -510,7 +629,7 @@ fn mixed_catalog_conformance_uses_each_providers_valid_load_shape() {
         .with_load_shape(gen_core::LoadShape::DeferredMaterialization);
     let mut errors = Vec::new();
 
-    check_memory_registration(&registration, None, None, None, &spec, &mut errors);
+    check_memory_registration(&registration, None, None, &spec, &mut errors);
 
     assert_eq!(errors, Vec::<String>::new());
 }
@@ -567,32 +686,33 @@ fn route_aware_safety(
             reason: "fixture provider's absent-calibration handshake".into(),
         };
     }
-    let routes = contract.pid_decode_routes.as_ref().unwrap();
-    let edge = context.selection.parameters.decode_tile_edge;
-    let overlap = context.selection.parameters.decode_overlap;
-    let domain = if context.use_pid {
-        &routes.pid
-    } else {
-        &routes.native
-    };
-    if edge.is_some_and(|edge| domain.tile_edges.contains(&edge))
-        && overlap == Some(domain.tile_overlap)
-    {
-        standard_memory_strategy_safety_check(
-            contract,
-            context,
-            Some(MemoryNumericTier {
-                precision: Precision::Bf16,
-                quant: None,
-                component_precision_floors: &[],
-            }),
-            None,
-        )
-    } else {
-        MemorySafetyDecision::Reject {
-            reason: "cross-route geometry".to_owned(),
+    if contract.engages(context.selection.strategy, MemoryStrategy::BoundedDecode) {
+        let routes = contract.pid_decode_routes.as_ref().unwrap();
+        let edge = context.selection.parameters.decode_tile_edge;
+        let overlap = context.selection.parameters.decode_overlap;
+        let domain = if context.use_pid {
+            &routes.pid
+        } else {
+            &routes.native
+        };
+        if !(edge.is_some_and(|edge| domain.tile_edges.contains(&edge))
+            && overlap == Some(domain.tile_overlap))
+        {
+            return MemorySafetyDecision::Reject {
+                reason: "cross-route geometry".to_owned(),
+            };
         }
     }
+    standard_memory_strategy_safety_check(
+        contract,
+        context,
+        Some(MemoryNumericTier {
+            precision: Precision::Bf16,
+            quant: None,
+            component_precision_floors: &[],
+        }),
+        None,
+    )
 }
 
 struct FixtureScope {
@@ -703,7 +823,6 @@ fn route_aware_registration_accepts_matching_routes_and_rejects_cross_routes() {
     check_memory_registration(
         &registration,
         None,
-        None,
         Some(&PID_BEHAVIOR),
         &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
         &mut errors,
@@ -761,7 +880,6 @@ fn estimated_errors_for(
     let mut errors = Vec::new();
     check_memory_registration(
         &registration,
-        None,
         None,
         Some(&behavior),
         &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
@@ -879,63 +997,169 @@ fn estimated_conformance_catches_handshake_and_materialization_blind_admission()
     );
 }
 
+fn build_pid_route_record(
+    provider_id: &'static str,
+    production_contract: fn(&LoadSpec) -> gen_core::Result<MemoryProviderContract>,
+) -> gen_core::RouteRecord {
+    const NATIVE_EDGES: &[u32] = &[512];
+    const COMBINED_OVERLAPS: &[u32] = &[64];
+    const PID_EDGES: &[u32] = &[2048];
+    const WINDOW_SIZES: &[u32] = &[1];
+    const WINDOW_COMPONENTS: &[gen_core::TransformerComponent] =
+        &[gen_core::TransformerComponent::Dit];
+
+    let mem_spec = gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::StandardMlx,
+        backend: gen_core::RouteMemoryBackendSpec::MLX_STANDARD,
+        staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: NATIVE_EDGES,
+            overlaps: COMBINED_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: Some(gen_core::RoutePidDecodeSpec {
+            native_tile_edges: NATIVE_EDGES,
+            native_overlap: 64,
+            pid_tile_edges: PID_EDGES,
+            pid_overlap: 256,
+        }),
+        attention: gen_core::RouteAttentionMemorySpec::Missing,
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: WINDOW_SIZES,
+            components: WINDOW_COMPONENTS,
+            requires_deferred_materialization: false,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
+        formula: gen_core::RouteMemoryFormulaSpec::default(),
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Fixed("pid-provider-v1"),
+            production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::Static(static_declared_axes()),
+        phase_facts: None,
+        load_rules: gen_core::RouteMemoryLoadRules::default(),
+        pinned_load_shape: None,
+        lifecycle_phases_override: None,
+    };
+    gen_core::RouteRecord {
+        route_id: provider_id,
+        family: "pid",
+        backend: "mlx",
+        modality: gen_core::Modality::Image,
+        mac_only: true,
+        structure: gen_core::RouteStructure {
+            latent_codec: gen_core::LatentCodecDeclaration {
+                codec_id: Some("pid_vae"),
+                ..Default::default()
+            }
+            .with_tiling_law(&gen_core::latent_codec::KL2D_SDXL_TILING_LAW),
+            residency: gen_core::ResidencySurface {
+                lifetime_graph: vec![
+                    gen_core::ResidencyPhaseNode::new(
+                        gen_core::ResidencyPhaseKind::PromptEncode,
+                        ["enc"],
+                        true,
+                    ),
+                    gen_core::ResidencyPhaseNode::new(
+                        gen_core::ResidencyPhaseKind::Denoise,
+                        ["dit"],
+                        false,
+                    ),
+                    gen_core::ResidencyPhaseNode::new(
+                        gen_core::ResidencyPhaseKind::Decode,
+                        ["pid_vae"],
+                        false,
+                    ),
+                ],
+                supports_sequential_offload: true,
+                unconditionally_engages_staged_residency: true,
+                ..Default::default()
+            },
+            memory_contract: Some(mem_spec),
+            ..Default::default()
+        },
+        limits: gen_core::ProductLimits::default(),
+        seed_and_batch: gen_core::SeedAndBatchSemantics::default(),
+        defaults: gen_core::RouteDefaults::default(),
+        bindings: gen_core::RouteBindings::default()
+            .with_composed_memory(production_contract, route_aware_safety),
+    }
+}
+
+fn r4_and_pid_fixtures(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    strategy: MemoryStrategy,
+) -> gen_core::Result<Vec<gen_core::MemoryBehaviorFixture>> {
+    let calibration = contract.calibration.as_ref().unwrap();
+    let numeric = MemoryNumericTier {
+        precision: Precision::Bf16,
+        quant: None,
+        component_precision_floors: &[],
+    };
+    let build_fixture = |use_pid: bool| -> gen_core::Result<gen_core::MemoryBehaviorFixture> {
+        let mut context = route_context(
+            calibration.abi,
+            &calibration.fingerprint,
+            calibration.load_shape,
+            if use_pid { 2048 } else { 512 },
+            if use_pid { 256 } else { 64 },
+            use_pid,
+        );
+        context.selection = contract.representative_selection(strategy, numeric, use_pid)?;
+        Ok(gen_core::MemoryBehaviorFixture::new(context))
+    };
+    match strategy {
+        MemoryStrategy::StagedResidency => Ok(vec![build_fixture(false)?]),
+        MemoryStrategy::BoundedTransformerResidency => {
+            Ok(vec![build_fixture(false)?, build_fixture(true)?])
+        }
+        MemoryStrategy::BoundedDecode => pid_fixture(spec, contract, strategy),
+        _ => Ok(Vec::new()),
+    }
+}
+
 #[test]
-fn conformance_uses_the_explicit_weights_free_factory() {
+fn conformance_uses_route_derived_weights_free_factory_and_promotes_r4_deferred_shape() {
     fn production_requires_assets(_spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
         Err(gen_core::Error::Msg(
             "production contract touched required assets".to_owned(),
         ))
     }
 
+    let route = build_pid_route_record("pid-provider", production_requires_assets);
     let registration = MemoryRegistration {
         provider_id: "pid-provider",
         contract: production_requires_assets,
         safety_check: route_aware_safety,
     };
-    let contract_fixture = MemoryContractFixtureRegistration {
+    let behavior = MemoryBehaviorRegistration {
         provider_id: "pid-provider",
-        contract: pid_contract,
-        surface_specs: gen_core::mlx_memory_contract_surface_specs,
+        valid_fixtures: r4_and_pid_fixtures,
+        begin_request: pid_begin,
     };
     let mut errors = Vec::new();
+    // Probe starts at EagerMaterialization while the route exposes unconditional R4;
+    // conformance must promote to DeferredMaterialization so R4 behavior & calibration match.
     check_memory_registration(
         &registration,
-        Some(&contract_fixture),
-        None,
-        Some(&PID_BEHAVIOR),
+        Some(&route),
+        Some(&behavior),
         &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
-        &mut errors,
-    );
-    assert_eq!(errors, Vec::<String>::new());
-}
-
-#[test]
-fn conformance_uses_the_explicit_resident_only_witness_factory() {
-    fn production_requires_assets(_spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-        Err(gen_core::Error::Msg(
-            "production contract touched required assets".to_owned(),
-        ))
-    }
-
-    let registration = MemoryRegistration {
-        provider_id: "eager-only",
-        contract: production_requires_assets,
-        safety_check: always_reject_safety,
-    };
-    let witness = ResidentOnlyMemoryContractRegistration {
-        provider_id: "eager-only",
-        contract: eager_only_contract,
-        surface_specs: gen_core::mlx_memory_contract_surface_specs,
-    };
-    let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()))
-        .with_load_shape(gen_core::LoadShape::DeferredMaterialization);
-    let mut errors = Vec::new();
-    check_memory_registration(
-        &registration,
-        None,
-        Some(&witness),
-        None,
-        &spec,
         &mut errors,
     );
     assert_eq!(errors, Vec::<String>::new());
@@ -962,7 +1186,6 @@ fn route_blind_safety_fails_both_cross_route_probes() {
     let mut errors = Vec::new();
     check_memory_registration(
         &registration,
-        None,
         None,
         Some(&PID_BEHAVIOR),
         &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
@@ -1208,7 +1431,6 @@ fn errors_for(
     let mut errors = Vec::new();
     check_memory_registration(
         &registration,
-        None,
         None,
         Some(&behavior),
         &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),

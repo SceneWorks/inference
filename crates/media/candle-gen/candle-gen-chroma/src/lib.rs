@@ -761,17 +761,20 @@ mod explicit_registry_tests {
             .memory_strategy_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        let fixtures: Vec<&str> = registry
-            .memory_contract_fixture_registrations()
-            .map(|registration| registration.provider_id)
-            .collect();
         let behaviors: Vec<&str> = registry
             .memory_behavior_registrations()
             .map(|registration| registration.provider_id)
             .collect();
 
         assert_eq!(strategies, ["chroma1_hd", "chroma1_base", "chroma1_flash"]);
-        assert_eq!(fixtures, ["chroma1_hd", "chroma1_base", "chroma1_flash"]);
+        for id in &strategies {
+            assert!(
+                registry
+                    .route_record(id)
+                    .is_some_and(|route| route.structure.memory_contract.is_some()),
+                "expected route '{id}' to derive memory contract"
+            );
+        }
         assert_eq!(behaviors, ["chroma1_hd", "chroma1_base", "chroma1_flash"]);
     }
 }

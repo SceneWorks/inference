@@ -57,13 +57,22 @@ use std::path::Path;
 use candle_gen::candle_core::DType;
 use candle_gen::gen_core::weightsmeta::{safetensors_path_tensor_headers, SafetensorsTensorHeader};
 use candle_gen::gen_core::{
-    self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBackendRealization,
-    MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity,
-    MemoryContractSurfaceSpec, MemoryContractSurfaceTier, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryGeometry, MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier,
-    MemoryParameterRanges, MemoryPhase, MemoryProviderContract, MemoryRequestScope,
-    MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategySupport, MemoryWindowMaterialization, ResidentRequestMemory,
+    self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture,
+    MemoryBehaviorRoute, MemoryContractSurfaceSelector, MemoryContractSurfaceTier,
+    MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryPhase,
+    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunOutcome,
+    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease,
+};
+#[cfg(test)]
+use candle_gen::gen_core::{
+    MemoryContractSurfaceSpec, MemoryLifecycleCapabilities, MemoryParameterRanges,
 };
 use gen_core_iris::depth::DepthInputPlan;
 use gen_core_iris::downstream::{TaskExport, EMPTY_PROMPT_FILE};
@@ -466,102 +475,236 @@ pub(crate) fn refuse_unloadable_quant(model_id: &str, spec: &LoadSpec) -> gen_co
     Ok(())
 }
 
-/// No Iris loader has a deferred (block-streaming) materialization shape, so a spec asking for one
-/// has no contract — and, because every loader prices its contract first, no load either.
-fn refuse_deferred_materialization(model_id: &str, spec: &LoadSpec) -> gen_core::Result<()> {
-    if spec.load_shape == LoadShape::DeferredMaterialization {
-        return Err(gen_core::Error::Unsupported(format!(
-            "{model_id}: LoadSpec::load_shape = DeferredMaterialization is not supported (the Iris \
-             backbone has no block-streaming loader; every block is materialized at load)"
-        )));
-    }
-    Ok(())
-}
+const IRIS_GEN_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q8,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q8,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+];
 
-fn base_contract(model_id: &str, task: IrisTask, spec: &LoadSpec) -> MemoryProviderContract {
-    let mut contract = MemoryProviderContract::compatibility_default(
-        model_id,
-        MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: false,
-            // Rung 4 is not implemented, so nothing materializes a window; the field has no default
-            // and must still state what one would do. The loader is an mmap read of dense tensors.
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
+const IRIS_DOWNSTREAM_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+];
+
+const IRIS_CANDLE_BACKEND: RouteMemoryBackendSpec = RouteMemoryBackendSpec::CandleCuda {
+    device_residency: true,
+    host_backed_weights: RouteCudaCapabilityMode::Always,
+    host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
+    window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
+};
+
+const IRIS_GEN_ATTENTION_CHUNKS: &[u32] = &[ATTENTION_CHUNK_SIZE];
+const IRIS_GEN_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::AttentionChunkSize,
+];
+const IRIS_DOWNSTREAM_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+];
+const IRIS_GEN_DECODE_REASON: &str = "iris_3b denoises in pixel space: there is no latent, no autoencoder and so no decoder scratch to tile (the decode phase is the [-1, 1] -> RGB8 conversion)";
+const IRIS_GEN_PINS: &[(&str, &str)] = &[
+    ("bf16", MEMORY_CALIBRATION_FINGERPRINT),
+    ("fp32", "iris-3b-fp32-candle-derived-2026-10-12-v1"),
+];
+const IRIS_DEPTH_PINS: &[(&str, &str)] = &[
+    ("bf16", DEPTH_MEMORY_CALIBRATION_FINGERPRINT),
+    ("fp32", "iris-3b-depth-fp32-candle-derived-2026-10-12-v1"),
+];
+const IRIS_RESTORE_PINS: &[(&str, &str)] = &[
+    ("bf16", RESTORE_MEMORY_CALIBRATION_FINGERPRINT),
+    ("fp32", "iris-3b-restore-fp32-candle-derived-2026-10-12-v1"),
+];
+
+pub(crate) fn generation_memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::Custom(IRIS_GEN_SURFACE_SELECTORS),
+        backend: IRIS_CANDLE_BACKEND,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::StructurallyNotApplicable(IRIS_GEN_DECODE_REASON),
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: IRIS_GEN_ATTENTION_CHUNKS,
+            clean_base_only: false,
+            requires_staged_residency: false,
         },
-    );
-    contract.load_shape = spec.load_shape;
-    contract.architecture_facts =
-        gen_core::standard_architecture_facts(&MEMORY_PROFILE, model_id, spec);
-    let fingerprint = calibration_fingerprint_for(task, spec.precision, spec.quantize);
-    contract.calibration = Some(MemoryCalibrationIdentity::new(fingerprint, spec.load_shape));
-    contract.resident_request_memory = ResidentRequestMemory::PreserveLoadDefaults;
-    contract
-}
-
-fn not_applicable(reason: &str) -> MemoryStrategySupport {
-    MemoryStrategySupport::StructurallyNotApplicable {
-        reason: reason.to_owned(),
-    }
-}
-
-/// The generation contract with no asset facts — the registry conformance surface.
-pub fn weights_free_memory_strategy_contract(
-    spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    crate::model::refuse_unsupported_spec(spec)?;
-    refuse_deferred_materialization(MODEL_ID, spec)?;
-    let mut contract = base_contract(MODEL_ID, IrisTask::Generation, spec);
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
+        block_stack: RouteBlockStackMemorySpec::EagerOnly,
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: IRIS_GEN_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: true,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Template {
+                template: "iris-3b-{tier}-candle-derived-2026-10-12-v1",
+                route_label: "",
+                pins: IRIS_GEN_PINS,
+            },
+            production_default: RouteCalibrationSource::Template {
+                template: "iris-3b-{tier}-candle-derived-2026-10-12-v1",
+                route_label: "",
+                pins: IRIS_GEN_PINS,
+            },
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: true,
+        },
+        pinned_load_shape: None,
+        lifecycle_phases_override: Some(&[
             MemoryPhase::Conditioning,
             MemoryPhase::Denoise,
             MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        decode_tiling: false,
-        attention_chunking: true,
-        transformer_window_materialization: false,
-    };
-    contract.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: contract.lifecycle.phases.clone(),
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-            // No conditioning-token variable: the text window is the checkpoint's fixed
-            // `text_len`, whatever the prompt.
-            MemoryFormulaVariable::AttentionChunkSize,
-        ],
-    };
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident
-            | MemoryStrategy::StagedResidency
-            | MemoryStrategy::BoundedAttention => MemoryStrategySupport::Implemented,
-            MemoryStrategy::BoundedDecode => not_applicable(
-                "iris_3b denoises in pixel space: there is no latent, no autoencoder and so no \
-                 decoder scratch to tile (the decode phase is the [-1, 1] -> RGB8 conversion)",
-            ),
-            // Applicable — the trunk is a block stack — but no loader re-materializes it.
-            MemoryStrategy::BoundedTransformerResidency => MemoryStrategySupport::Missing,
-        };
-        capability.parameters = match capability.strategy {
-            MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                attention_chunk_sizes: vec![ATTENTION_CHUNK_SIZE],
-                ..Default::default()
-            },
-            _ => MemoryParameterRanges::default(),
-        };
+        ]),
     }
-    Ok(contract)
 }
 
-/// The executable generation contract for a real load — [`weights_free_memory_strategy_contract`]
-/// plus the on-disk inventory: the backbone at the compute dtype, the language tower at the dtype
-/// the production device runs it in, and the adapter stack as a typed auxiliary component.
-pub fn generation_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    let mut contract = weights_free_memory_strategy_contract(spec)?;
+pub(crate) fn downstream_memory_contract_spec(task: IrisTask) -> RouteMemoryContractSpec {
+    let (staged_reason, decode_reason, route_label, pins, allow_external_text_encoder) = match task {
+        IrisTask::Depth => (
+            "iris_3b_depth loads no text encoder (it runs on the export's shipped empty-prompt states), so the backbone is the only component and there is nothing to shed",
+            "iris_3b_depth predicts in pixel space: there is no latent, no autoencoder and so no decoder scratch to tile",
+            "iris-3b-depth",
+            IRIS_DEPTH_PINS,
+            true,
+        ),
+        IrisTask::Restoration => (
+            "iris_3b_restore loads no text encoder (it runs on the export's shipped empty-prompt states), so the backbone is the only component and there is nothing to shed",
+            "iris_3b_restore predicts in pixel space: there is no latent, no autoencoder and so no decoder scratch to tile",
+            "iris-3b-restore",
+            IRIS_RESTORE_PINS,
+            false,
+        ),
+        IrisTask::Generation => unreachable!("generation uses generation_memory_contract_spec"),
+    };
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::Custom(IRIS_DOWNSTREAM_SURFACE_SELECTORS),
+        backend: IRIS_CANDLE_BACKEND,
+        staged_residency: RouteStagedResidencyMode::StructurallyNotApplicable(staged_reason),
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Never,
+        codec: RouteCodecMemorySpec::StructurallyNotApplicable(decode_reason),
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::EagerOnly,
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::Affine,
+            base_variables: IRIS_DOWNSTREAM_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Template {
+                template: "{route}-{tier}-candle-derived-2026-10-12-v1",
+                route_label,
+                pins,
+            },
+            production_default: RouteCalibrationSource::Template {
+                template: "{route}-{tier}-candle-derived-2026-10-12-v1",
+                route_label,
+                pins,
+            },
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: false,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder,
+            allow_named_components: true,
+        },
+        pinned_load_shape: None,
+        lifecycle_phases_override: Some(&[]),
+    }
+}
+
+pub(crate) fn snapshot_architecture_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::standard_architecture_facts(&MEMORY_PROFILE, provider_id, spec)
+}
+
+pub(crate) fn generation_runtime_facts(
+    _provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
     let resources = GenerationResources::from_spec(spec, MODEL_ID)?;
     let config = IrisConfig::from_dir(&resources.backbone_dir)?;
     let compute_width = compute_dtype(spec).size_in_bytes() as u64;
@@ -576,138 +719,112 @@ pub fn generation_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderCo
         production_tower_dtype(&config.text_encoder)?.size_in_bytes() as u64,
         spec.quantize,
     )?;
-    contract.asset_facts = MemoryAssetFacts {
-        base_bytes: conditioning.saturating_add(transformer),
-        conditioning_bytes: conditioning,
-        transformer_bytes: transformer,
-        decoder_bytes: 0,
-        overlay_bytes: 0,
+    let overlay = adapter_overlay(spec, &resources.backbone_dir)?;
+    let overlay_bytes = overlay.total();
+    let resident_components = if overlay_bytes > 0 {
+        [
+            (
+                ADAPTER_RESIDUALS_COMPONENT_ID,
+                overlay.forward_residual_bytes,
+            ),
+            (
+                ADAPTER_DELTAS_COMPONENT_ID,
+                overlay.materialized_delta_bytes,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, bytes)| *bytes > 0)
+        .map(|(id, resident_bytes)| gen_core::MemoryResidentComponent {
+            id: id.to_owned(),
+            kind: gen_core::MemoryComponentKind::AdapterStack,
+            resident_bytes,
+            bounded_by: None,
+            residency: gen_core::MemoryComponentResidency::WholeRender,
+        })
+        .collect()
+    } else {
+        Vec::new()
     };
-    price_adapter_stack(
-        &mut contract,
-        adapter_overlay(spec, &resources.backbone_dir)?,
-    );
-    Ok(contract)
-}
-
-/// Declare a non-zero adapter stack as typed auxiliary components beside the base components
-/// (never inside `base_bytes`), with `OverlayBytes` in the formula. Iris adapters are forward-time
-/// residuals — never folded into the base weight — so both classes are resident for the render. A
-/// class the stack does not contain declares nothing (a zero-byte component is not a component).
-fn price_adapter_stack(
-    contract: &mut MemoryProviderContract,
-    overlay: crate::adapters::AdapterFootprint,
-) {
-    if overlay.total() == 0 {
-        return;
-    }
-    contract.asset_facts.overlay_bytes = overlay.total();
-    let MemoryFormulaKind::PhaseEnvelope { phases, variables } = &contract.formula else {
-        return;
-    };
-    let mut variables = variables.clone();
-    variables.push(MemoryFormulaVariable::OverlayBytes);
-    let resident_components = [
-        (
-            ADAPTER_RESIDUALS_COMPONENT_ID,
-            overlay.forward_residual_bytes,
-        ),
-        (
-            ADAPTER_DELTAS_COMPONENT_ID,
-            overlay.materialized_delta_bytes,
-        ),
-    ]
-    .into_iter()
-    .filter(|(_, bytes)| *bytes > 0)
-    .map(|(id, resident_bytes)| gen_core::MemoryResidentComponent {
-        id: id.to_owned(),
-        kind: gen_core::MemoryComponentKind::AdapterStack,
-        resident_bytes,
-        bounded_by: None,
-        residency: gen_core::MemoryComponentResidency::WholeRender,
-    })
-    .collect();
-    contract.formula = MemoryFormulaKind::ComponentPhaseEnvelope {
-        phases: phases.clone(),
-        variables,
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
+            base_bytes: conditioning.saturating_add(transformer),
+            conditioning_bytes: conditioning,
+            transformer_bytes: transformer,
+            decoder_bytes: 0,
+            overlay_bytes,
+        },
         resident_components,
-    };
+        replace_resident_components: true,
+        ..Default::default()
+    })
 }
 
-/// The shape both downstream tasks share: one backbone forward on shipped conditioning, resident
-/// only.
-fn weights_free_downstream_contract(
-    model_id: &str,
-    task: IrisTask,
-    spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    refuse_deferred_materialization(model_id, spec)?;
-    let mut contract = base_contract(model_id, task, spec);
-    // No lifecycle phases and no hooks: one forward, nothing to stage, tile or chunk on request.
-    contract.lifecycle = MemoryLifecycleCapabilities::default();
-    contract.formula = MemoryFormulaKind::Affine {
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-        ],
-    };
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident => MemoryStrategySupport::Implemented,
-            MemoryStrategy::StagedResidency => not_applicable(&format!(
-                "{model_id} loads no text encoder (it runs on the export's shipped empty-prompt \
-                 states), so the backbone is the only component and there is nothing to shed"
-            )),
-            MemoryStrategy::BoundedDecode => not_applicable(&format!(
-                "{model_id} predicts in pixel space: there is no latent, no autoencoder and so no \
-                 decoder scratch to tile"
-            )),
-            // Applicable — the forward is the same backbone attention and block stack as
-            // generation — but the task's request type carries no `GenerationMemory`, so nothing
-            // can select a budget or a window.
-            MemoryStrategy::BoundedAttention | MemoryStrategy::BoundedTransformerResidency => {
-                MemoryStrategySupport::Missing
-            }
-        };
-    }
-    Ok(contract)
-}
-
-fn price_downstream_export(
-    contract: &mut MemoryProviderContract,
+fn downstream_asset_facts(
     export: &TaskExport,
     spec: &LoadSpec,
-) -> gen_core::Result<()> {
+) -> gen_core::Result<MemoryAssetFacts> {
     let transformer = backbone_bytes(
         &export.weights_path(),
         compute_dtype(spec).size_in_bytes() as u64,
         None,
     )?;
     let conditioning = empty_prompt_bytes(&export.dir.join(EMPTY_PROMPT_FILE))?;
-    contract.asset_facts = MemoryAssetFacts {
+    Ok(MemoryAssetFacts {
         base_bytes: conditioning.saturating_add(transformer),
-        // The task's whole conditioning residency: the shipped empty-prompt states on the device.
         conditioning_bytes: conditioning,
         transformer_bytes: transformer,
         decoder_bytes: 0,
         overlay_bytes: 0,
-    };
-    Ok(())
+    })
+}
+
+pub(crate) fn depth_runtime_facts(
+    _provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let export = TaskExport::from_spec(spec, IrisTask::Depth, DEPTH_MODEL_ID)?;
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: downstream_asset_facts(&export, spec)?,
+        ..Default::default()
+    })
+}
+
+pub(crate) fn restore_runtime_facts(
+    _provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let resources = RestorationResources::from_spec(spec, RESTORATION_MODEL_ID)?;
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: downstream_asset_facts(&resources.export, spec)?,
+        ..Default::default()
+    })
+}
+
+/// The generation contract with no asset facts — the registry conformance surface.
+pub fn weights_free_memory_strategy_contract(
+    spec: &LoadSpec,
+) -> gen_core::Result<MemoryProviderContract> {
+    crate::model::refuse_unsupported_spec(spec)?;
+    crate::model::route_generation().weights_free_memory_contract(spec)
+}
+
+/// The executable generation contract for a real load — [`weights_free_memory_strategy_contract`]
+/// plus the on-disk inventory: the backbone at the compute dtype, the language tower at the dtype
+/// the production device runs it in, and the adapter stack as a typed auxiliary component.
+pub fn generation_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
+    crate::model::route_generation().memory_contract_for_route(spec)
 }
 
 /// The depth contract with no asset facts — the registry conformance surface.
 pub fn weights_free_depth_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
     crate::depth::refuse_unsupported_spec(spec)?;
-    weights_free_downstream_contract(DEPTH_MODEL_ID, IrisTask::Depth, spec)
+    crate::route_depth_composed().weights_free_memory_contract(spec)
 }
 
 /// The executable depth contract for a real load: the widened backbone and its 1×1 reducer at the
 /// compute dtype, plus the empty-prompt states.
 pub fn depth_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    let mut contract = weights_free_depth_contract(spec)?;
-    let export = TaskExport::from_spec(spec, IrisTask::Depth, DEPTH_MODEL_ID)?;
-    price_downstream_export(&mut contract, &export, spec)?;
-    Ok(contract)
+    crate::route_depth_composed().memory_contract_for_route(spec)
 }
 
 /// The restoration contract with no asset facts — the registry conformance surface.
@@ -715,16 +832,13 @@ pub fn weights_free_restoration_contract(
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
     crate::restoration::refuse_unsupported_spec(spec)?;
-    weights_free_downstream_contract(RESTORATION_MODEL_ID, IrisTask::Restoration, spec)
+    crate::route_restore_composed().weights_free_memory_contract(spec)
 }
 
 /// The executable restoration contract for a real load: the fine-tuned backbone at the compute
 /// dtype, plus the empty-prompt states.
 pub fn restoration_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    let mut contract = weights_free_restoration_contract(spec)?;
-    let resources = RestorationResources::from_spec(spec, RESTORATION_MODEL_ID)?;
-    price_downstream_export(&mut contract, &resources.export, spec)?;
-    Ok(contract)
+    crate::route_restore_composed().memory_contract_for_route(spec)
 }
 
 // ================================================================================================
@@ -1010,10 +1124,7 @@ fn downstream_begin_request(
 // Registrations.
 // ================================================================================================
 
-/// The registry-load witnesses the two encoder-free routes publish: the dense bf16 tier (neither
-/// loader quantizes) under both offload policies, on the eager materialization shape only (no
-/// route has a deferred loader, so that shape has no contract). The downstream loaders have one
-/// component and treat the policy as advisory, so their two witnesses are the same contract.
+#[cfg(test)]
 pub fn memory_contract_surface_specs() -> Vec<MemoryContractSurfaceSpec> {
     gen_core::candle_memory_contract_surface_specs()
         .into_iter()
@@ -1024,9 +1135,7 @@ pub fn memory_contract_surface_specs() -> Vec<MemoryContractSurfaceSpec> {
         .collect()
 }
 
-/// The registry-load witnesses of generation (sc-26266): the dense tier and the q8 / q4 tiers the
-/// loader packs, eagerly materialized (there is no deferred loader), under both offload policies
-/// (`Sequential` is the staged load).
+#[cfg(test)]
 pub fn generation_memory_contract_surface_specs() -> Vec<MemoryContractSurfaceSpec> {
     gen_core::candle_memory_contract_surface_specs()
         .into_iter()
@@ -1040,14 +1149,6 @@ pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
     contract: generation_contract,
     safety_check: generation_safety_check,
 };
-
-/// The generation route's weights-free contract fixture.
-pub const MEMORY_CONTRACT_FIXTURE: gen_core::MemoryContractFixtureRegistration =
-    gen_core::MemoryContractFixtureRegistration {
-        provider_id: MODEL_ID,
-        contract: weights_free_memory_strategy_contract,
-        surface_specs: generation_memory_contract_surface_specs,
-    };
 
 /// The generation route's behavior registration: provider-owned valid fixtures and the executable
 /// admission seam.
@@ -1064,14 +1165,6 @@ pub const DEPTH_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Me
     contract: depth_contract,
     safety_check: depth_safety_check,
 };
-
-/// The depth route's weights-free contract fixture.
-pub const DEPTH_MEMORY_CONTRACT_FIXTURE: gen_core::MemoryContractFixtureRegistration =
-    gen_core::MemoryContractFixtureRegistration {
-        provider_id: DEPTH_MODEL_ID,
-        contract: weights_free_depth_contract,
-        surface_specs: memory_contract_surface_specs,
-    };
 
 /// The depth route's behavior registration: no optimized fixture, and admission through
 /// [`depth_safety_check`].
@@ -1090,14 +1183,6 @@ pub const RESTORE_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
         provider_id: RESTORATION_MODEL_ID,
         contract: restoration_contract,
         safety_check: restoration_safety_check,
-    };
-
-/// The restoration route's weights-free contract fixture.
-pub const RESTORE_MEMORY_CONTRACT_FIXTURE: gen_core::MemoryContractFixtureRegistration =
-    gen_core::MemoryContractFixtureRegistration {
-        provider_id: RESTORATION_MODEL_ID,
-        contract: weights_free_restoration_contract,
-        surface_specs: memory_contract_surface_specs,
     };
 
 /// The restoration route's behavior registration: no optimized fixture, and admission through
@@ -2464,13 +2549,14 @@ mod tests {
                 .collect::<BTreeSet<_>>(),
             expected
         );
-        assert_eq!(
-            registry
-                .memory_contract_fixture_registrations()
-                .map(|registration| registration.provider_id)
-                .collect::<BTreeSet<_>>(),
-            expected
-        );
+        for id in &expected {
+            assert!(
+                registry
+                    .route_record(id)
+                    .is_some_and(|route| route.structure.memory_contract.is_some()),
+                "expected route '{id}' to derive memory contract"
+            );
+        }
         assert_eq!(
             registry
                 .memory_behavior_registrations()

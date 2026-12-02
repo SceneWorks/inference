@@ -19,7 +19,8 @@ use candle_gen::gen_core::{
     RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
     RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
     RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
-    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, TransformerComponent, WeightsSource,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    TransformerComponent, WeightsSource,
 };
 #[cfg(test)]
 use candle_gen::gen_core::{MemoryFormulaKind, MemoryStrategyCapability, MemoryStrategySupport};
@@ -660,6 +661,8 @@ pub(crate) fn memory_contract_spec(variant: Flux2Variant) -> RouteMemoryContract
             clean_base_only: false,
             requires_staged_residency: false,
             decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
         pid_decode: None,
         attention: RouteAttentionMemorySpec::Chunked {
@@ -671,10 +674,11 @@ pub(crate) fn memory_contract_spec(variant: Flux2Variant) -> RouteMemoryContract
             window_sizes: TRANSFORMER_WINDOW_SIZES,
             components: FLUX2_WINDOW_COMPONENTS,
             requires_deferred_materialization: true,
-            requires_sequential_offload: false,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
             require_streamable_weight_plan: false,
             overlay_policy: RouteWindowOverlayPolicy::AllowSingleControlOrIpNoAdapters,
             withheld_reason: None,
+            dense_only: false,
         },
         additional_prerequisites: FLUX2_PREREQUISITES,
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
@@ -685,10 +689,13 @@ pub(crate) fn memory_contract_spec(variant: Flux2Variant) -> RouteMemoryContract
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
             weights_free: RouteCalibrationSource::Fixed(profile.calibration_fingerprint),
             production_default: RouteCalibrationSource::Fixed(profile.calibration_fingerprint),
+            route_aliases: &[],
         },
         architecture: RouteMemoryArchitectureSpec::SnapshotGated,
         phase_facts: None,
@@ -707,6 +714,8 @@ pub(crate) fn memory_contract_spec(variant: Flux2Variant) -> RouteMemoryContract
             allow_named_components: true,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
@@ -853,6 +862,7 @@ fn composed_runtime_facts(
         streamable_override: Some(streamable),
         phase_facts_override: None,
         architecture_facts_override: None,
+        resolved_quant_override: None,
     })
 }
 

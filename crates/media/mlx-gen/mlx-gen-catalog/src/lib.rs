@@ -1050,14 +1050,10 @@ mod tests {
         // 68/65.
         // SW-7090 adds `minimax_h3_image` (StagedResidency and BoundedDecode implemented, rungs 3
         // and 4 `Missing`), with a contract fixture — 68/65 -> 69/66.
-        // SW-7013 Slice A + Slice B migrate all directly expressible MLX routes onto declarative
-        // `RouteStructure::memory_contract` derivation (44 routes total: 41 non-resident-only +
-        // 3 `resident_only` routes), leaving 17 legacy fixtures across the 8 families requiring
-        // `gen-core` extensions (`flux2_dev*`, `ideogram_4*`, `iris_3b*`, `kolors`,
-        // `qwen_image_2_1*`, `sd3_5*`, `sdxl`, `sensenova_u1_8b*`) while preserving all 58
-        // non-resident-only surfaces identically.
+        // SW-7013 Slice D completes the migration across all 61 MLX memory routes (58 non-resident-only +
+        // 3 `resident_only` routes), eliminating all legacy fixtures while preserving all 592
+        // surfaces identically.
         assert_eq!(registry.memory_strategy_registrations().len(), 61);
-        assert_eq!(registry.memory_contract_fixture_registrations().len(), 17);
         let route_derived: Vec<_> = registry
             .memory_strategy_registrations()
             .filter(|registration| {
@@ -1067,60 +1063,21 @@ mod tests {
             })
             .map(|registration| registration.provider_id)
             .collect();
-        assert_eq!(
-            route_derived,
-            [
-                "anima_base",
-                "anima_aesthetic",
-                "anima_turbo",
-                "bernini_renderer",
-                "bernini",
-                "chroma1_hd",
-                "chroma1_base",
-                "chroma1_flash",
-                "flux1_schnell",
-                "flux1_dev",
-                "flux1_dev_control",
-                "flux2_klein_9b",
-                "flux2_klein_9b_edit",
-                "flux2_klein_9b_kv_edit",
-                "flux3_klein",
-                "flux3_klein_base",
-                "krea_2_turbo",
-                "krea_2_raw",
-                "krea_2_edit",
-                "krea_2_turbo_edit",
-                "krea_2_turbo_control",
-                "krea_realtime_14b",
-                "ltx_2_3",
-                "ltx_2_5",
-                "minimax_h3",
-                "minimax_h3_image",
-                "moss_image_base",
-                "moss_image_sft",
-                "pulid_flux",
-                "qwen_image",
-                "qwen_image_control",
-                "qwen_image_edit",
-                "sana_1600m",
-                "sana_sprint_1600m",
-                "scail2_14b",
-                "supra2_img",
-                "svd_xt",
-                "wan2_2_ti2v_5b",
-                "wan2_2_t2v_14b",
-                "wan2_2_i2v_14b",
-                "z_image_turbo",
-                "z_image",
-                "z_image_control",
-                "z_image_turbo_control",
-            ]
-        );
-        let resident_only: Vec<_> = registry
-            .resident_only_memory_contract_registrations()
+        let all_registered: Vec<_> = registry
+            .memory_strategy_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        assert_eq!(resident_only, Vec::<&str>::new());
+        assert_eq!(route_derived, all_registered);
+        let resident_only_count = all_registered
+            .iter()
+            .filter(|id| {
+                registry
+                    .route_record(id)
+                    .and_then(|route| route.structure.memory_contract.as_ref())
+                    .is_some_and(|spec| spec.resident_only)
+            })
+            .count();
+        assert_eq!(resident_only_count, 3);
         let surfaces = registry.memory_contract_surfaces().unwrap();
         // 51 providers witness the complete 3-tier x 2-policy x 2-shape MLX surface (MiniMax-H3
         // joined them in the sc-17137 sync, FLUX.2 Dev Control has its exact fixture, LTX-2.5

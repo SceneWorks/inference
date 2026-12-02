@@ -34,15 +34,15 @@ use gen_core::{AdapterKind, AdapterResidencyMode};
 use gen_core::{
     GenerationMemory, GenerationRequest, LoadSpec, MemoryBehaviorFixture, MemoryBehaviorRoute,
     MemoryComponentKind, MemoryComponentResidency, MemoryMode, MemoryNumericTier,
-    MemoryParameterRanges, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategySupport, ResidentRequestMemory, RouteAttentionMemorySpec,
-    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
-    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
-    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
-    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
-    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, TransformerComponent, WeightsSource,
+    MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePrerequisiteEdge,
+    RoutePrerequisiteEmission, RouteStagedResidencyMode, RouteSynchronizedPhaseRelease,
+    RouteWindowOverlayPolicy, RouteWindowSequentialOffload, TransformerComponent, WeightsSource,
 };
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 use mlx_gen::gen_core;
@@ -161,7 +161,7 @@ const LTX_2_5_PREREQUISITES: &[RoutePrerequisiteEdge] = &[
         strategy: MemoryStrategy::BoundedDecode,
         prerequisite: MemoryStrategy::StagedResidency,
         scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-        emission: RoutePrerequisiteEmission::Always,
+        emission: RoutePrerequisiteEmission::WhenStrategyImplemented,
     },
     RoutePrerequisiteEdge {
         strategy: MemoryStrategy::BoundedAttention,
@@ -190,6 +190,8 @@ pub(crate) fn ltx_2_5_memory_contract_spec() -> RouteMemoryContractSpec {
             clean_base_only: false,
             requires_staged_residency: false,
             decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: Some(LtxComponent::DiffusionVideoVae.id()),
         },
         pid_decode: None,
         attention: RouteAttentionMemorySpec::Chunked {
@@ -201,10 +203,11 @@ pub(crate) fn ltx_2_5_memory_contract_spec() -> RouteMemoryContractSpec {
             window_sizes: TRANSFORMER_WINDOW_SIZES,
             components: LTX_2_5_WINDOW_COMPONENTS,
             requires_deferred_materialization: true,
-            requires_sequential_offload: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::StagedSequential,
             require_streamable_weight_plan: false,
             overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
             withheld_reason: None,
+            dense_only: false,
         },
         additional_prerequisites: LTX_2_5_PREREQUISITES,
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
@@ -215,14 +218,18 @@ pub(crate) fn ltx_2_5_memory_contract_spec() -> RouteMemoryContractSpec {
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
             weights_free: RouteCalibrationSource::Fixed(STATIC_CALIBRATION_FINGERPRINT),
             production_default: RouteCalibrationSource::Fixed(CALIBRATION_FINGERPRINT),
+            route_aliases: &[],
         },
-        architecture: RouteMemoryArchitectureSpec::Static(
-            crate::memory_strategy::ltx_static_architecture_facts(),
-        ),
+        architecture: RouteMemoryArchitectureSpec::StaticDynamicWidth {
+            facts: crate::memory_strategy::ltx_static_architecture_facts(),
+            width: gen_core::RouteStaticActivationWidth::FromSpecPrecision { bf16: 2, fp32: 4 },
+        },
         phase_facts: None,
         load_rules: RouteMemoryLoadRules {
             require_dir_in_weights_free: false,
@@ -239,6 +246,8 @@ pub(crate) fn ltx_2_5_memory_contract_spec() -> RouteMemoryContractSpec {
             allow_named_components: true,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
@@ -251,41 +260,20 @@ pub(crate) fn runtime_facts(
         asset_facts: assets.facts,
         resident_components: assets.resident_components,
         replace_resident_components: true,
+        architecture_facts_override: Some(architecture_facts(spec)),
         ..Default::default()
     })
 }
 
-fn apply_ltx_2_5_spec_overrides(spec: &LoadSpec, contract: &mut MemoryProviderContract) {
-    contract.architecture_facts = architecture_facts(spec);
-    if uses_diffusion_decoder(spec) {
-        if let Some(cap) = contract
-            .strategies
-            .iter_mut()
-            .find(|cap| cap.strategy == MemoryStrategy::BoundedDecode)
-        {
-            cap.support = MemoryStrategySupport::Missing;
-            cap.parameters = MemoryParameterRanges::default();
-        }
-        contract
-            .additional_prerequisites
-            .retain(|(strategy, _)| *strategy != MemoryStrategy::BoundedDecode);
-        contract.lifecycle.decode_tiling = false;
-    }
-}
-
 /// Build the production LTX-2.5 memory contract from the exact files the loader resolves.
 pub fn memory_strategy_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    let mut contract = crate::model::route_25().memory_contract_for_route(spec)?;
-    apply_ltx_2_5_spec_overrides(spec, &mut contract);
-    Ok(contract)
+    crate::model::route_25().memory_contract_for_route(spec)
 }
 
 pub(crate) fn weights_free_memory_strategy_contract(
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
-    let mut contract = crate::model::route_25().weights_free_memory_contract(spec)?;
-    apply_ltx_2_5_spec_overrides(spec, &mut contract);
-    Ok(contract)
+    crate::model::route_25().weights_free_memory_contract(spec)
 }
 
 struct AssetDeclaration {

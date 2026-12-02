@@ -9,19 +9,19 @@ use candle_gen::gen_core::snapshot_inventory::hex_lower;
 #[cfg(test)]
 use candle_gen::gen_core::MemoryFormulaKind;
 use candle_gen::gen_core::{
-    self, GenerationMemory, GenerationRequest, LoadSpec, MemoryAssetFacts,
-    MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
-    MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryPhase,
-    MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategySupport, Precision, ResidentRequestMemory, RouteAttentionMemorySpec,
-    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
-    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
-    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
-    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
-    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePrerequisiteEdge,
-    RoutePrerequisiteEmission, RouteStagedResidencyMode, RouteSynchronizedPhaseRelease,
-    RouteWindowOverlayPolicy, TransformerComponent, WeightsSource,
+    self, GenerationMemory, GenerationRequest, LoadSpec, MemoryAssetFacts, MemoryComponentKind,
+    MemoryComponentResidency, MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier,
+    MemoryPhase, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, Precision, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    TransformerComponent, WeightsSource,
 };
 use sha2::{Digest, Sha256};
 
@@ -192,10 +192,7 @@ impl SanaLoadSeal {
             resident_components,
             replace_resident_components: true,
             include_overlay_variable: None,
-            calibration_override: Some(Some(MemoryCalibrationIdentity::new(
-                production_calibration_fingerprint(variant),
-                spec.load_shape,
-            ))),
+            calibration_override: None,
             streamable_override: None,
             phase_facts_override: None,
             architecture_facts_override: Some(architecture_facts_from_snapshot(
@@ -203,6 +200,7 @@ impl SanaLoadSeal {
                 root,
                 spec,
             )),
+            resolved_quant_override: None,
         };
         Ok((std::path::absolute(root)?, paths, files, runtime))
     }
@@ -451,6 +449,8 @@ pub(crate) fn memory_contract_spec(variant: SanaVariant) -> RouteMemoryContractS
             clean_base_only: false,
             requires_staged_residency: false,
             decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
         pid_decode: None,
         attention: RouteAttentionMemorySpec::Chunked {
@@ -462,10 +462,11 @@ pub(crate) fn memory_contract_spec(variant: SanaVariant) -> RouteMemoryContractS
             window_sizes: TRANSFORMER_WINDOW_SIZES,
             components: SANA_WINDOW_COMPONENTS,
             requires_deferred_materialization: true,
-            requires_sequential_offload: false,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
             require_streamable_weight_plan: false,
             overlay_policy: RouteWindowOverlayPolicy::AllowAny,
             withheld_reason: None,
+            dense_only: false,
         },
         additional_prerequisites: SANA_PREREQUISITES,
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
@@ -476,6 +477,8 @@ pub(crate) fn memory_contract_spec(variant: SanaVariant) -> RouteMemoryContractS
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
             weights_free: RouteCalibrationSource::Template {
@@ -488,6 +491,7 @@ pub(crate) fn memory_contract_spec(variant: SanaVariant) -> RouteMemoryContractS
                 route_label: route_label(variant),
                 pins: &[],
             },
+            route_aliases: &[],
         },
         architecture: RouteMemoryArchitectureSpec::SnapshotGated,
         phase_facts: None,
@@ -506,6 +510,8 @@ pub(crate) fn memory_contract_spec(variant: SanaVariant) -> RouteMemoryContractS
             allow_named_components: false,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
@@ -546,6 +552,7 @@ const fn route_label(variant: SanaVariant) -> &'static str {
 /// `sana-candle-dense-{base|sprint}-full-ladder-v1`, the strings the SceneWorks manifest declares.
 /// The lane loads exactly one tier (`validate_load_spec` refuses `quantize = Some(_)`), so the
 /// tier is spelled `dense` rather than carried as an axis.
+#[cfg(test)]
 pub fn production_calibration_fingerprint(variant: SanaVariant) -> String {
     format!("sana-candle-dense-{}-full-ladder-v1", route_label(variant))
 }
@@ -553,6 +560,7 @@ pub fn production_calibration_fingerprint(variant: SanaVariant) -> String {
 /// The weights-free registry-conformance identity: the same route in a namespace that can never
 /// collide with [`production_calibration_fingerprint`], so a fixture contract can never be mistaken
 /// for measured evidence of the load it describes.
+#[cfg(test)]
 pub fn weights_free_calibration_fingerprint(variant: SanaVariant) -> String {
     format!(
         "sana-candle-dense-{}-weights-free-conformance-v1",

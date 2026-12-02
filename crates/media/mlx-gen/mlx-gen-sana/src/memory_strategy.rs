@@ -50,7 +50,7 @@ use mlx_gen::gen_core::{
     RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
     RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteRecord, RouteStagedResidencyMode,
     RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy,
-    StagedWeightSchedule, TransformerComponent,
+    RouteWindowSequentialOffload, StagedWeightSchedule, TransformerComponent,
 };
 #[cfg(test)]
 use mlx_gen::gen_core::{
@@ -467,6 +467,8 @@ pub(crate) fn sana_memory_contract_spec(
             clean_base_only: false,
             requires_staged_residency: false,
             decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
         pid_decode: None,
         attention: RouteAttentionMemorySpec::Chunked {
@@ -478,10 +480,11 @@ pub(crate) fn sana_memory_contract_spec(
             window_sizes: SANA_WINDOW_SIZES,
             components: SANA_WINDOW_COMPONENTS,
             requires_deferred_materialization: true,
-            requires_sequential_offload: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::StagedSequential,
             require_streamable_weight_plan: true,
             overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
             withheld_reason: TRANSFORMER_WINDOW_WITHHELD.then_some(SANA_WITHHELD_REASON),
+            dense_only: false,
         },
         additional_prerequisites: SANA_PREREQUISITES,
         resident_request_memory: ResidentRequestMemory::ExplicitResident,
@@ -492,6 +495,8 @@ pub(crate) fn sana_memory_contract_spec(
             include_transformer_window_when_implemented: true,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
             weights_free: RouteCalibrationSource::Template {
@@ -500,6 +505,7 @@ pub(crate) fn sana_memory_contract_spec(
                 pins: &[],
             },
             production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
         },
         architecture: RouteMemoryArchitectureSpec::Static(RouteStaticArchitectureFacts {
             attention_heads: arch.attention_heads,
@@ -539,6 +545,8 @@ pub(crate) fn sana_memory_contract_spec(
             allow_named_components: false,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
@@ -572,6 +580,7 @@ pub(crate) fn runtime_facts(
         streamable_override: None,
         phase_facts_override: None,
         architecture_facts_override: None,
+        resolved_quant_override: None,
     })
 }
 

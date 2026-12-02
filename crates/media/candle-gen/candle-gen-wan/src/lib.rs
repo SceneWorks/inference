@@ -1602,12 +1602,13 @@ impl Generator for WanGenerator {
 
 /// Primary typed route declaration for Candle Wan2.2 TI2V-5B (`REG-1`, `AP5`).
 pub(crate) fn route_ti2v() -> gen_core::RouteRecord {
-    let bindings = gen_core::RouteBindings::generator(descriptor, load).with_video_plan(
-        gen_core::VideoPlanRegistration {
+    let bindings = gen_core::RouteBindings::generator(descriptor, load)
+        .with_video_plan(gen_core::VideoPlanRegistration {
             provider_id: MODEL_ID,
             compile: dense_video_layout,
-        },
-    );
+        })
+        .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+        .with_memory_runtime_facts(memory_strategy::ti2v_runtime_facts);
 
     gen_core::RouteRecord {
         route_id: MODEL_ID,
@@ -1686,6 +1687,7 @@ pub(crate) fn route_ti2v() -> gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::wan_ti2v_5b_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(memory_strategy::ti2v_memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -1819,7 +1821,6 @@ pub fn register_providers(
         ti2v.bindings = ti2v
             .bindings
             .with_memory_registration(memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(memory_strategy::MEMORY_FIXTURE)
             .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR);
         t2v_14b.bindings = t2v_14b
             .bindings
@@ -1875,7 +1876,6 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(memory_strategy::MEMORY_FIXTURE)
         .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR)
         .register_memory_strategy(i2v_memory_strategy::t2v_14b::MEMORY_REGISTRATION)
         .register_memory_behavior(i2v_memory_strategy::t2v_14b::MEMORY_BEHAVIOR)
@@ -1974,10 +1974,9 @@ mod explicit_registry_tests {
         ] {
             assert!(
                 registry
-                    .memory_contract_fixture_registrations()
-                    .find(|fixture| fixture.provider_id == provider)
-                    .is_none(),
-                "{provider} should derive surfaces from its route instead of a legacy fixture"
+                    .route_record(provider)
+                    .is_some_and(|route| route.structure.memory_contract.is_some()),
+                "{provider} must derive surfaces from its RouteRecord"
             );
             let surfaces: Vec<_> = all_surfaces
                 .iter()

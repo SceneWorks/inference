@@ -19,7 +19,8 @@ use candle_gen::gen_core::{
     RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
     RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
     RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
-    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, TransformerComponent, WeightsSource,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    TransformerComponent, WeightsSource,
 };
 #[cfg(test)]
 use candle_gen::gen_core::{LoadShape, MemoryStrategySupport};
@@ -84,10 +85,15 @@ const FLUX_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
     MemoryFormulaVariable::TransformerWindowSize,
 ];
 
-pub(crate) fn flux_memory_contract_spec() -> RouteMemoryContractSpec {
+pub fn reference_backbone_contract_spec(
+    surface_universe: RouteMemorySurfaceUniverse,
+    calibration_fingerprint: &'static str,
+    overlay_policy: RouteWindowOverlayPolicy,
+    require_streamable_weight_plan: bool,
+) -> RouteMemoryContractSpec {
     RouteMemoryContractSpec {
         resident_only: false,
-        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        surface_universe,
         backend: RouteMemoryBackendSpec::CandleCuda {
             device_residency: true,
             host_backed_weights: RouteCudaCapabilityMode::Always,
@@ -102,6 +108,8 @@ pub(crate) fn flux_memory_contract_spec() -> RouteMemoryContractSpec {
             clean_base_only: false,
             requires_staged_residency: false,
             decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
         pid_decode: None,
         attention: RouteAttentionMemorySpec::Chunked {
@@ -113,10 +121,11 @@ pub(crate) fn flux_memory_contract_spec() -> RouteMemoryContractSpec {
             window_sizes: TRANSFORMER_WINDOW_SIZES,
             components: FLUX_WINDOW_COMPONENTS,
             requires_deferred_materialization: true,
-            requires_sequential_offload: false,
-            require_streamable_weight_plan: true,
-            overlay_policy: RouteWindowOverlayPolicy::AllowSingleControlOrIpNoAdapters,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan,
+            overlay_policy,
             withheld_reason: None,
+            dense_only: false,
         },
         additional_prerequisites: FLUX_PREREQUISITES,
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
@@ -127,10 +136,13 @@ pub(crate) fn flux_memory_contract_spec() -> RouteMemoryContractSpec {
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
-            weights_free: RouteCalibrationSource::Fixed(CALIBRATION_FINGERPRINT),
-            production_default: RouteCalibrationSource::Fixed(CALIBRATION_FINGERPRINT),
+            weights_free: RouteCalibrationSource::Fixed(calibration_fingerprint),
+            production_default: RouteCalibrationSource::Fixed(calibration_fingerprint),
+            route_aliases: &[],
         },
         architecture: RouteMemoryArchitectureSpec::SnapshotGated,
         phase_facts: None,
@@ -149,10 +161,21 @@ pub(crate) fn flux_memory_contract_spec() -> RouteMemoryContractSpec {
             allow_named_components: true,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
-pub(crate) fn snapshot_architecture_facts(
+pub(crate) fn flux_memory_contract_spec() -> RouteMemoryContractSpec {
+    reference_backbone_contract_spec(
+        RouteMemorySurfaceUniverse::StandardCandle,
+        CALIBRATION_FINGERPRINT,
+        RouteWindowOverlayPolicy::AllowSingleControlOrIpNoAdapters,
+        true,
+    )
+}
+
+pub fn snapshot_architecture_facts(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> gen_core::MemoryArchitectureFacts {
@@ -188,6 +211,7 @@ pub(crate) fn runtime_facts(
         streamable_override: None,
         phase_facts_override: None,
         architecture_facts_override: None,
+        resolved_quant_override: None,
     })
 }
 
@@ -560,19 +584,19 @@ fn architecture_facts_from_snapshot(
 /// conditioning stack. The caller supplies the exact resident components and a provider-specific
 /// calibration identity; this deliberately prevents a bespoke identity route from inheriting base
 /// FLUX evidence merely because both routes execute the same 57-block trunk.
-pub fn reference_backbone_contract(
+pub fn reference_backbone_runtime_facts(
     provider_id: &str,
     spec: &LoadSpec,
     resident_components: Vec<MemoryResidentComponent>,
     calibration_fingerprint: &str,
-) -> gen_core::Result<MemoryProviderContract> {
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
     let variant = crate::Variant::from_model_id(provider_id).unwrap_or(crate::Variant::Dev);
     let components = loaded_component_bytes(spec, variant)?;
     let overlay_bytes = resident_components
         .iter()
         .map(|component| component.resident_bytes)
         .sum();
-    let runtime = RouteMemoryRuntimeFacts {
+    Ok(RouteMemoryRuntimeFacts {
         asset_facts: MemoryAssetFacts {
             base_bytes: components
                 .text_encoder
@@ -593,7 +617,23 @@ pub fn reference_backbone_contract(
         streamable_override: None,
         phase_facts_override: None,
         architecture_facts_override: None,
-    };
+        resolved_quant_override: None,
+    })
+}
+
+pub fn reference_backbone_contract(
+    provider_id: &str,
+    spec: &LoadSpec,
+    resident_components: Vec<MemoryResidentComponent>,
+    calibration_fingerprint: &str,
+) -> gen_core::Result<MemoryProviderContract> {
+    let variant = crate::Variant::from_model_id(provider_id).unwrap_or(crate::Variant::Dev);
+    let runtime = reference_backbone_runtime_facts(
+        provider_id,
+        spec,
+        resident_components,
+        calibration_fingerprint,
+    )?;
     let mut contract = crate::route_base(variant).derive_memory_contract_with_overrides(
         spec,
         RouteMemoryDerivationMode::Production,

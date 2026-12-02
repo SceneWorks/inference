@@ -2216,18 +2216,19 @@ pub(crate) fn route_ltx_2_5_for_variant(
     }
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut bindings = gen_core::RouteBindings::generator(descriptor_25, load_25)
-        .with_footprint(memory_strategy_2_5::component_footprint);
+        .with_footprint(memory_strategy_2_5::component_footprint)
+        .with_snapshot_architecture(memory_strategy_2_5::snapshot_architecture_facts)
+        .with_memory_runtime_facts(memory_strategy_2_5::runtime_facts);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
             .with_memory_registration(memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_FIXTURE)
             .with_memory_behavior_registration(
                 memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_BEHAVIOR,
             );
     }
     route.bindings = bindings;
-    route.structure.memory_contract = None;
+    route.structure.memory_contract = Some(memory_strategy_2_5::memory_contract_spec());
     route
 }
 
@@ -2928,7 +2929,6 @@ pub fn register_memory_contract_surfaces(
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
         .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR)
         .register_memory_strategy(memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_FIXTURE)
         .register_memory_behavior(memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_BEHAVIOR)
 }
 
@@ -3007,22 +3007,25 @@ mod explicit_registry_tests {
             .memory_strategy_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        let fixture_ids: Vec<_> = registry
-            .memory_contract_fixture_registrations()
-            .map(|registration| registration.provider_id)
-            .collect();
         let behavior_ids: Vec<_> = registry
             .memory_behavior_registrations()
             .map(|registration| registration.provider_id)
             .collect();
         let surface_ids: std::collections::BTreeSet<_> = registry
             .memory_contract_surfaces()
-            .expect("route-derived and legacy LTX surfaces build")
+            .expect("route-derived LTX surfaces build")
             .into_iter()
             .map(|surface| surface.contract.provider_id)
             .collect();
         assert_eq!(memory_ids, [super::MODEL_ID, super::MODEL_25_ID]);
-        assert_eq!(fixture_ids, [super::MODEL_25_ID]);
+        for id in &memory_ids {
+            assert!(
+                registry
+                    .route_record(id)
+                    .is_some_and(|route| route.structure.memory_contract.is_some()),
+                "expected route '{id}' to derive memory contract"
+            );
+        }
         assert_eq!(behavior_ids, [super::MODEL_ID, super::MODEL_25_ID]);
         assert_eq!(
             surface_ids,

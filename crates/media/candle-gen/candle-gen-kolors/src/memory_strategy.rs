@@ -1027,10 +1027,13 @@ pub(crate) fn memory_contract_spec(provider_id: &str) -> RouteMemoryContractSpec
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
             weights_free: RouteCalibrationSource::Fixed(static_fp),
             production_default: RouteCalibrationSource::Fixed(static_fp),
+            route_aliases: &[],
         },
         architecture: RouteMemoryArchitectureSpec::SnapshotGated,
         phase_facts: None,
@@ -1049,6 +1052,8 @@ pub(crate) fn memory_contract_spec(provider_id: &str) -> RouteMemoryContractSpec
             allow_named_components: true,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 

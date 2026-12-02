@@ -15,10 +15,9 @@
 //! * **[`MemoryStrategy::StagedResidency`]** — executable exactly under
 //!   [`OffloadPolicy::Sequential`]. See [`stages_residency`] for the code path and why the load-time
 //!   policy, not the request, is the discriminator.
-//! * **[`MemoryStrategy::BoundedDecode`]** — [`DECODE_SUPPORT`], `Missing`.
-//! * **[`MemoryStrategy::BoundedAttention`]** — [`ATTENTION_SUPPORT`], `Missing`.
-//! * **[`MemoryStrategy::BoundedTransformerResidency`]** — [`TRANSFORMER_WINDOW_SUPPORT`],
-//!   `Missing`.
+//! * **[`MemoryStrategy::BoundedDecode`]** — `Missing` (route has no decode-tiling path).
+//! * **[`MemoryStrategy::BoundedAttention`]** — `Missing` (unbudgeted attention only).
+//! * **[`MemoryStrategy::BoundedTransformerResidency`]** — `Missing` (no block-streaming loader).
 //!
 //! # Production calibration identity
 //!
@@ -36,12 +35,17 @@
 //! namespace, which can never equal a production string.
 
 use mlx_gen::gen_core::{
-    standard_safety_check, Error as CoreError, MemoryBackendRealization, MemoryCalibrationIdentity,
-    MemoryFingerprintTable, MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaKind,
-    MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryNumericTier, MemoryPhase,
+    standard_safety_check, Error as CoreError, MemoryCalibrationIdentity, MemoryFingerprintTable,
+    MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaVariable, MemoryNumericTier,
     MemoryProfileFixtures, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, ProviderMemoryProfile,
-    Result as CoreResult,
+    MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile, Result as CoreResult,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
+    RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
+    StagedWeightSchedule,
 };
 use mlx_gen::{LoadSpec, OffloadPolicy, Precision, Quant, WeightsSource};
 
@@ -55,33 +59,6 @@ use crate::config::Ideogram4DitConfig;
 /// `mlx_gen_lens::memory_strategy::static_behavior_identity` expands its own, and it can never equal
 /// a [`production_calibration_fingerprint`] string.
 pub const STATIC_BEHAVIOR_FINGERPRINT: &str = "ideogram4-mlx-registry-behavior-v1";
-
-/// **Rung 2 is `Missing` on Ideogram/MLX: the mechanism does not exist in this crate.**
-///
-/// `crate::pipeline::Ideogram4Heavy::decode` calls the FLUX.2 `Flux2Vae` decoder in one shot, and
-/// nothing on the pipeline reads a tile edge, a tile overlap or a
-/// [`mlx_gen::tiling::TilingConfig`] from the request — `crate::pipeline` names no tiling type at
-/// all, and `crate::model::generate_impl` never inspects `req.memory`. A declared rung 2 would be a
-/// parameter domain no code consumes.
-pub const DECODE_SUPPORT: MemoryStrategySupport = MemoryStrategySupport::Missing;
-
-/// **Rung 3 is `Missing` on Ideogram/MLX: the mechanism does not exist in this crate.**
-///
-/// `crate::transformer::block` computes attention through the unbudgeted shared SDPA path; neither
-/// `crate::transformer` nor `crate::text_encoder::attention` constructs a
-/// [`mlx_gen::attention::AttentionPlan`] or an `AttentionBudget`, and no request field reaches
-/// either. There is no chunk size to declare a domain for.
-pub const ATTENTION_SUPPORT: MemoryStrategySupport = MemoryStrategySupport::Missing;
-
-/// **Rung 4 is `Missing` on Ideogram/MLX: the mechanism does not exist in this crate.**
-///
-/// The two DiTs are built whole by `crate::loader::load_transformer` /
-/// `crate::loader::load_unconditional_transformer` and held by
-/// `crate::pipeline::Ideogram4Heavy`; the crate names no `mlx_gen::block_residency::BlockPlan`, no
-/// block stream, and no window size, so no consecutive-block window can be materialized. A load
-/// shape of [`mlx_gen::LoadShape::DeferredMaterialization`] changes nothing here — it is not the
-/// missing half.
-pub const TRANSFORMER_WINDOW_SUPPORT: MemoryStrategySupport = MemoryStrategySupport::Missing;
 
 /// Fail closed on an id this crate does not register: the rungs below are claims about the Ideogram
 /// engine specifically, and nothing else is entitled to them.
@@ -318,38 +295,6 @@ pub fn production_calibration_fingerprint(
         .fingerprint(provider_id, calibration_tier_label(artifact_tier)?)
 }
 
-/// Per-surface static behavior identity for the weights-free declaration surface.
-///
-/// Keying it on the axes the declared contract shape depends on — provider, execution precision,
-/// requested quant and offload policy, plus the load shape [`MemoryCalibrationIdentity`] already
-/// carries — keeps the declaration walk fail-closed the same way a measured identity is: a context
-/// assembled for one declared surface cannot be replayed against another.
-///
-/// [`MemoryProviderContract::conformance_errors`] requires lowercase kebab tokens and the provider
-/// ids are snake_case, so `ideogram_4_turbo` is spelled `ideogram-4-turbo` here.
-fn static_behavior_identity(provider_id: &str, spec: &LoadSpec) -> MemoryCalibrationIdentity {
-    let precision = match spec.precision {
-        Precision::Bf16 => "bf16",
-        Precision::Fp32 => "fp32",
-    };
-    let quant = match spec.quantize {
-        None => "dense",
-        Some(Quant::Q4) => "q4",
-        Some(Quant::Q8) => "q8",
-        Some(Quant::Nvfp4) => "nvfp4",
-        Some(Quant::Fp8Rowwise) => "fp8r",
-    };
-    let policy = match spec.offload_policy {
-        OffloadPolicy::Resident => "resident",
-        OffloadPolicy::Sequential => "sequential",
-    };
-    let route = provider_id.replace('_', "-");
-    MemoryCalibrationIdentity::new(
-        format!("{STATIC_BEHAVIOR_FINGERPRINT}-{route}-{precision}-{quant}-{policy}"),
-        spec.load_shape,
-    )
-}
-
 /// The identity a loaded Ideogram generator publishes, bound to the artifact it opens.
 ///
 /// Five fail-closed gates, in order, with **no short-circuit ahead of the tier proof**:
@@ -417,81 +362,128 @@ fn architecture_facts() -> mlx_gen::gen_core::MemoryArchitectureFacts {
     }
 }
 
-fn contract_with_asset_facts(
-    provider_id: &str,
-    spec: &LoadSpec,
-    footprint: mlx_gen::gen_core::PerComponentBytes,
-    calibration: Option<MemoryCalibrationIdentity>,
-) -> CoreResult<MemoryProviderContract> {
-    validate_provider(provider_id)?;
-    let staged = stages_residency(spec);
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id,
-        MemoryBackendRealization::MlxMetal {
-            // Unified memory: the wired-residency budget is what the staged phases release, weights
-            // are mmap-backed and lazy per tensor, and MLX's lazy graph needs an explicit `eval`
-            // before a phase drop frees anything — which is exactly what the residency seam's
-            // `materialize_before_text_drop` closure does here.
+const IDEOGRAM_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+];
+
+const IDEOGRAM_CALIBRATION_PINS: &[(&str, &str)] = &[
+    (
+        "bf16",
+        "ideogram4-mlx-registry-behavior-v1-{route}-bf16-dense-{policy}",
+    ),
+    (
+        "fp32",
+        "ideogram4-mlx-registry-behavior-v1-{route}-fp32-dense-{policy}",
+    ),
+];
+
+/// Declarative [`RouteMemoryContractSpec`] for `ideogram_4` and `ideogram_4_turbo`.
+pub(crate) fn memory_contract_spec(route_label: &'static str) -> RouteMemoryContractSpec {
+    let arch = architecture_facts();
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MlxMetal {
             bounded_wired_residency: true,
             lazy_or_mmap_materialization: true,
             explicit_evaluation_and_synchronization: true,
             cache_eviction: true,
         },
-    );
-    contract.load_shape = spec.load_shape;
-    contract.phase_facts = Some(mlx_gen::gen_core::MemoryPhaseFacts::staged(
-        mlx_gen::gen_core::StagedWeightSchedule::TwoStage,
-    ));
-    contract.architecture_facts = architecture_facts();
-    // Decided by the CALLER, never here: production binds the artifact-proven
-    // `production_calibration_identity`, the weights-free surface binds `static_behavior_identity`,
-    // and the two must never be spelled the same.
-    contract.calibration = calibration;
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    contract.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: phases.clone(),
-        // Only what the PUBLISHED rungs consume. `DecodeTileArea`, `AttentionChunkSize` and
-        // `TransformerWindowSize` are absent because rungs 2-4 are `Missing` here: a formula that
-        // read a parameter no selectable strategy can set would invite calibration keyed on a value
-        // that never varies.
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-        ],
-    };
-    contract.asset_facts.conditioning_bytes = footprint.text_encoder;
-    contract.asset_facts.transformer_bytes = footprint.dit;
-    contract.asset_facts.decoder_bytes = footprint.vae;
-    contract.asset_facts.base_bytes = footprint
-        .text_encoder
-        .saturating_add(footprint.dit)
-        .saturating_add(footprint.vae);
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        // The three phases exist on both policies — `generate_impl` encodes, denoises and decodes in
-        // that order either way. What the `Resident` policy lacks is the RELEASE between them.
-        phases,
-        synchronized_phase_release: staged,
-        decode_tiling: false,
-        attention_chunking: false,
-        transformer_window_materialization: false,
-    };
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident => MemoryStrategySupport::Implemented,
-            MemoryStrategy::StagedResidency if staged => MemoryStrategySupport::Implemented,
-            MemoryStrategy::StagedResidency => MemoryStrategySupport::Missing,
-            MemoryStrategy::BoundedDecode => DECODE_SUPPORT,
-            MemoryStrategy::BoundedAttention => ATTENTION_SUPPORT,
-            MemoryStrategy::BoundedTransformerResidency => TRANSFORMER_WINDOW_SUPPORT,
-        };
+        staged_residency: RouteStagedResidencyMode::FromResidencySurface,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::WhenStagedImplemented,
+        codec: RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: mlx_gen::gen_core::ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: IDEOGRAM_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Template {
+                template: "ideogram4-mlx-registry-behavior-v1-{route}-bf16-{tier}-{policy}",
+                route_label,
+                pins: IDEOGRAM_CALIBRATION_PINS,
+            },
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::Static(RouteStaticArchitectureFacts {
+            attention_heads: arch.attention_heads,
+            head_dim: arch.head_dim,
+            transformer_blocks: arch.transformer_blocks,
+            patch_size: arch.patch_size,
+            latent_channels: arch.latent_channels,
+            vae_spatial_scale: arch.vae_spatial_scale,
+            vae_temporal_scale: arch.vae_temporal_scale,
+            activation_dtype_width: arch.activation_dtype_width,
+        }),
+        phase_facts: Some(RoutePhaseFactsSpec {
+            staged_weights: StagedWeightSchedule::TwoStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        pinned_load_shape: None,
+        lifecycle_phases_override: None,
     }
-    Ok(contract)
+}
+
+fn route_for_provider(provider_id: &str) -> CoreResult<mlx_gen::gen_core::RouteRecord> {
+    match provider_id {
+        crate::MODEL_ID => Ok(crate::model::route_quality()),
+        crate::MODEL_ID_TURBO => Ok(crate::model::route_turbo()),
+        _ => Err(CoreError::Unsupported(format!(
+            "unknown Ideogram provider {provider_id}"
+        ))),
+    }
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    validate_provider(provider_id)?;
+    let footprint = crate::model::component_footprint(spec)?;
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: mlx_gen::gen_core::MemoryAssetFacts {
+            base_bytes: footprint
+                .text_encoder
+                .saturating_add(footprint.dit)
+                .saturating_add(footprint.vae),
+            conditioning_bytes: footprint.text_encoder,
+            transformer_bytes: footprint.dit,
+            decoder_bytes: footprint.vae,
+            overlay_bytes: 0,
+        },
+        calibration_override: Some(production_calibration_identity(provider_id, spec)),
+        ..Default::default()
+    })
 }
 
 /// The production contract a LOADED Ideogram generator publishes.
@@ -499,13 +491,8 @@ pub fn memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    validate_provider(provider_id)?;
-    contract_with_asset_facts(
-        provider_id,
-        spec,
-        crate::model::component_footprint(spec)?,
-        production_calibration_identity(provider_id, spec),
-    )
+    route_for_provider(provider_id)?
+        .derive_memory_contract(spec, RouteMemoryDerivationMode::Production)
 }
 
 /// Declaration-equivalent contract for weights-free registry conformance: identical structure,
@@ -517,13 +504,7 @@ pub fn weights_free_memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    validate_provider(provider_id)?;
-    contract_with_asset_facts(
-        provider_id,
-        spec,
-        mlx_gen::gen_core::PerComponentBytes::default(),
-        Some(static_behavior_identity(provider_id, spec)),
-    )
+    route_for_provider(provider_id)?.weights_free_memory_contract(spec)
 }
 
 pub(crate) fn safety_check(
@@ -661,6 +642,7 @@ pub(crate) fn begin_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlx_gen::gen_core::MemoryStrategySupport;
     use mlx_gen::{AdapterKind, AdapterSpec, LoadShape};
 
     const PROVIDERS: [&str; 2] = [crate::MODEL_ID, crate::MODEL_ID_TURBO];

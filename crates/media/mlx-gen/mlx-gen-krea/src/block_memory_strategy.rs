@@ -219,6 +219,8 @@ pub(crate) fn krea_base_memory_contract_spec(
             clean_base_only: false,
             requires_staged_residency: false,
             decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
         pid_decode: Some(gen_core::RoutePidDecodeSpec {
             native_tile_edges: &[DECODE_TILE_EDGE],
@@ -235,10 +237,11 @@ pub(crate) fn krea_base_memory_contract_spec(
             window_sizes: &[TRANSFORMER_WINDOW_SIZE],
             components: &[gen_core::TransformerComponent::Dit],
             requires_deferred_materialization: true,
-            requires_sequential_offload: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::StagedSequential,
             require_streamable_weight_plan: false,
             overlay_policy: gen_core::RouteWindowOverlayPolicy::AllowAny,
             withheld_reason: None,
+            dense_only: false,
         },
         additional_prerequisites: &[gen_core::RoutePrerequisiteEdge {
             strategy: gen_core::MemoryStrategy::BoundedTransformerResidency,
@@ -262,6 +265,8 @@ pub(crate) fn krea_base_memory_contract_spec(
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: gen_core::RouteCalibrationSpec {
             weights_free: gen_core::RouteCalibrationSource::Template {
@@ -270,6 +275,7 @@ pub(crate) fn krea_base_memory_contract_spec(
                 pins: &[],
             },
             production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
         },
         architecture: gen_core::RouteMemoryArchitectureSpec::Static(STATIC_ARCHITECTURE_FACTS),
         phase_facts: Some(gen_core::RoutePhaseFactsSpec {
@@ -292,6 +298,8 @@ pub(crate) fn krea_base_memory_contract_spec(
             allow_named_components: true,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 

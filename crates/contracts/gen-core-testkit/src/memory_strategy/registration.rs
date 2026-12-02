@@ -5,38 +5,23 @@ use super::*;
 #[cfg(test)]
 pub(super) fn check_memory_registration(
     registration: &MemoryRegistration,
-    contract_fixture: Option<&MemoryContractFixtureRegistration>,
-    resident_only_witness: Option<&ResidentOnlyMemoryContractRegistration>,
+    route_record: Option<&gen_core::RouteRecord>,
     behavior: Option<&MemoryBehaviorRegistration>,
     spec: &LoadSpec,
     errors: &mut Vec<String>,
 ) {
-    check_memory_registration_with_route(
-        registration,
-        contract_fixture,
-        resident_only_witness,
-        None,
-        behavior,
-        spec,
-        errors,
-    );
+    check_memory_registration_with_route(registration, route_record, behavior, spec, errors);
 }
 
 pub(super) fn check_memory_registration_with_route(
     registration: &MemoryRegistration,
-    contract_fixture: Option<&MemoryContractFixtureRegistration>,
-    resident_only_witness: Option<&ResidentOnlyMemoryContractRegistration>,
     route_record: Option<&gen_core::RouteRecord>,
     behavior: Option<&MemoryBehaviorRegistration>,
     spec: &LoadSpec,
     errors: &mut Vec<String>,
 ) {
     let build_contract = |probe: &LoadSpec| -> gen_core::Result<MemoryProviderContract> {
-        if let Some(fixture) = contract_fixture {
-            (fixture.contract)(probe)
-        } else if let Some(witness) = resident_only_witness {
-            (witness.contract)(probe)
-        } else if let Some(route) = route_record.filter(|r| r.structure.memory_contract.is_some()) {
+        if let Some(route) = route_record.filter(|r| r.structure.memory_contract.is_some()) {
             route.weights_free_memory_contract(probe)
         } else {
             (registration.contract)(probe)
@@ -44,12 +29,36 @@ pub(super) fn check_memory_registration_with_route(
     };
     // A catalog can legitimately compose providers with opposite materialization requirements.
     // The caller-supplied spec carries all common fixture axes, but one global load shape cannot be
-    // valid for both a block-window image provider and an eager-only video provider. Resolve that
-    // single axis per registration and keep the successful spec for every subsequent behavior and
-    // safety probe; otherwise the conformance walk would either reject a valid mixed catalog or test
-    // a contract against a different load identity than the one used to construct it.
+    // valid for both a block-window image provider and an eager-only video provider, and Rung 4
+    // always requires DeferredMaterialization at selection time. Resolve that single axis per
+    // registration and keep the successful spec for every subsequent behavior and safety probe;
+    // otherwise the conformance walk would either reject a valid mixed catalog or test a contract
+    // against a different load identity than the one used to construct it.
     let mut alternate_spec = None;
     let contract = match build_contract(spec) {
+        Ok(contract)
+            if spec.load_shape == gen_core::LoadShape::EagerMaterialization
+                && contract.load_shape != gen_core::LoadShape::DeferredMaterialization
+                && matches!(
+                    contract
+                        .capability(MemoryStrategy::BoundedTransformerResidency)
+                        .map(|capability| &capability.support),
+                    Some(MemoryStrategySupport::Implemented)
+                ) =>
+        {
+            let mut deferred = spec.clone();
+            deferred.load_shape = gen_core::LoadShape::DeferredMaterialization;
+            match build_contract(&deferred) {
+                Ok(deferred_contract)
+                    if deferred_contract.load_shape
+                        == gen_core::LoadShape::DeferredMaterialization =>
+                {
+                    alternate_spec = Some(deferred);
+                    deferred_contract
+                }
+                _ => contract,
+            }
+        }
         Ok(contract) => contract,
         Err(primary_error) => {
             let mut alternate = spec.clone();

@@ -179,12 +179,13 @@ use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 use mlx_gen::gen_core::MemoryBehaviorRoute;
 use mlx_gen::gen_core::{
     self, adapter_stack_resident_bytes, AdapterResidencyMode, Error as CoreError, MemoryAssetFacts,
-    MemoryBackendRealization, MemoryBehaviorFixture, MemoryCalibrationIdentity,
-    MemoryComponentKind, MemoryFormulaKind, MemoryFormulaVariable, MemoryLifecycleCapabilities,
-    MemoryMode, MemoryParameterRanges, MemoryPhase, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategySupport, PrefixKvCacheMode, ResidentRequestMemory, Result as CoreResult,
+    MemoryBehaviorFixture, MemoryComponentKind, MemoryFormulaVariable, MemoryMode,
+    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
+    MemorySafetyDecision, MemoryStrategy, PrefixKvCacheMode, ResidentRequestMemory,
+    Result as CoreResult, RouteMemoryRuntimeFacts,
 };
+#[cfg(test)]
+use mlx_gen::gen_core::{MemoryCalibrationIdentity, MemoryStrategySupport};
 use mlx_gen::{LoadSpec, WeightsSource};
 
 use crate::config::{MAX_REFERENCE_IMAGES, PRESETS};
@@ -1761,22 +1762,135 @@ fn resolved_tier(spec: &LoadSpec, root: &Path) -> CoreResult<Tier> {
     }
 }
 
-/// The executable contract for a real load — [`weights_free_memory_strategy_contract`] plus the
-/// exact on-disk component inventory.
-pub fn memory_strategy_contract(
+const DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+
+const QWEN_IMAGE_2_1_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::DecodeTileArea,
+];
+
+/// Declarative [`gen_core::RouteMemoryContractSpec`] for `qwen_image_2_1` and
+/// `qwen_image_2_1_turbo`.
+pub(crate) fn memory_contract_spec(provider_id: &str) -> gen_core::RouteMemoryContractSpec {
+    let variant =
+        crate::model::Variant::from_id(provider_id).unwrap_or(crate::model::Variant::Base);
+    let fingerprint = calibration_fingerprint(variant);
+    let arch = architecture_facts(Tier::Bf16);
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::StandardMlx,
+        backend: gen_core::RouteMemoryBackendSpec::MlxMetal {
+            bounded_wired_residency: true,
+            lazy_or_mmap_materialization: true,
+            explicit_evaluation_and_synchronization: true,
+            cache_eviction: true,
+        },
+        staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::StructurallyNotApplicable(
+            "qwen_image_2_1's joint attention is block-causal over per-segment spans; the chunked-score kernel has no block-causal variant on this route",
+        ),
+        block_stack: gen_core::RouteBlockStackMemorySpec::StructurallyNotApplicable(
+            "qwen_image_2_1 has no block-streaming loader; every DiT block is materialized by `load_transformer`",
+        ),
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: QWEN_IMAGE_2_1_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: true,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Fixed(fingerprint),
+            production_default: gen_core::RouteCalibrationSource::Fixed(fingerprint),
+            route_aliases: &[],
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::StaticDynamicWidth {
+            facts: gen_core::RouteStaticArchitectureFacts {
+                attention_heads: arch.attention_heads,
+                head_dim: arch.head_dim,
+                transformer_blocks: arch.transformer_blocks,
+                patch_size: arch.patch_size,
+                latent_channels: arch.latent_channels,
+                vae_spatial_scale: arch.vae_spatial_scale,
+                vae_temporal_scale: arch.vae_temporal_scale,
+                activation_dtype_width: None,
+            },
+            width: gen_core::RouteStaticActivationWidth::FromEffectiveQuant {
+                bf16: mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH,
+                quantized: mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH,
+            },
+        },
+        phase_facts: Some(gen_core::RoutePhaseFactsSpec {
+            staged_weights: gen_core::StagedWeightSchedule::TwoStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: gen_core::RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        pinned_load_shape: None,
+        lifecycle_phases_override: None,
+    }
+}
+
+fn route_for(provider_id: &str) -> CoreResult<gen_core::RouteRecord> {
+    match crate::model::Variant::from_id(provider_id) {
+        Some(crate::model::Variant::Base) => Ok(crate::model::route_base()),
+        Some(crate::model::Variant::Turbo) => Ok(crate::model::route_turbo()),
+        None => Err(CoreError::Unsupported(format!(
+            "{provider_id}: not a Qwen-Image 2.1 MLX memory provider"
+        ))),
+    }
+}
+
+pub(crate) fn runtime_facts(
     provider_id: &str,
     spec: &LoadSpec,
-) -> CoreResult<MemoryProviderContract> {
-    // E3 (sc-25909): every refusal priced here names the id it was asked for.
-    memory_strategy_contract_unlabelled(provider_id, spec)
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    runtime_facts_unlabelled(provider_id, spec)
         .map_err(|error| crate::model::labelled_core(provider_id, error))
 }
 
-fn memory_strategy_contract_unlabelled(
+fn runtime_facts_unlabelled(
     provider_id: &str,
     spec: &LoadSpec,
-) -> CoreResult<MemoryProviderContract> {
-    let mut contract = weights_free_memory_strategy_contract(provider_id, spec)?;
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    let Some(variant) = crate::model::Variant::from_id(provider_id) else {
+        return Err(CoreError::Unsupported(format!(
+            "{provider_id}: not a Qwen-Image 2.1 MLX memory provider"
+        )));
+    };
     let WeightsSource::Dir(root) = &spec.weights else {
         return Err(CoreError::Msg(format!(
             "{provider_id}: memory facts require a snapshot directory"
@@ -1785,34 +1899,30 @@ fn memory_strategy_contract_unlabelled(
     // A contract is never priced for a snapshot the id would refuse to load (sc-25906): the same
     // base/Turbo refusal `load` raises — for a dense snapshot or a converted tier of one, which
     // carries the same signals — reached through the memory registration too.
-    if let Some(variant) = crate::model::Variant::from_id(provider_id) {
-        crate::model::Schedule::load(variant, root)?;
-    }
+    crate::model::Schedule::load(variant, root)?;
+    let tier = resolved_tier(spec, root)?;
     let (facts, overlays) = asset_declaration(spec, root)?;
-    contract.asset_facts = facts;
-    // An adapter load (sc-24156) declares its overlay on the typed component axis: the shared
-    // arithmetic adds `overlay_bytes` to the resident total and to every predicted peak ONLY for a
-    // contract that carries auxiliary components and consumes `OverlayBytes`. A clean load keeps
-    // the plain `PhaseEnvelope` — an empty component vector would claim an axis it does not use.
-    if !overlays.is_empty() {
-        let (phases, mut variables) = match &contract.formula {
-            MemoryFormulaKind::PhaseEnvelope { phases, variables } => {
-                (phases.clone(), variables.clone())
-            }
-            _ => {
-                return Err(CoreError::Msg(format!(
-                    "{provider_id}: the weights-free contract no longer declares a PhaseEnvelope"
-                )))
-            }
-        };
-        variables.push(MemoryFormulaVariable::OverlayBytes);
-        contract.formula = MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases,
-            variables,
-            resident_components: overlays,
-        };
-    }
-    Ok(contract)
+    let include_overlay_variable = (!overlays.is_empty()).then_some(true);
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: facts,
+        resident_components: overlays,
+        replace_resident_components: true,
+        include_overlay_variable,
+        resolved_quant_override: Some(tier.selected_quant()),
+        ..Default::default()
+    })
+}
+
+/// The executable contract for a real load — [`weights_free_memory_strategy_contract`] plus the
+/// exact on-disk component inventory.
+pub fn memory_strategy_contract(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<MemoryProviderContract> {
+    // E3 (sc-25909): every refusal priced here names the id it was asked for.
+    route_for(provider_id)?
+        .memory_contract_for_route(spec)
+        .map_err(|error| crate::model::labelled_core(provider_id, error))
 }
 
 /// Declaration-equivalent contract with no asset facts — the registry conformance surface. It
@@ -1822,91 +1932,7 @@ pub fn weights_free_memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    // Both engine ids — the base checkpoint and the distilled Turbo one (sc-25900) — share this
-    // contract's shape: same components, same tiers, same staged phases. Each carries its own
-    // calibration identity (sc-25906), because the two checkpoints are priced differently.
-    let Some(variant) = crate::model::Variant::from_id(provider_id) else {
-        return Err(CoreError::Unsupported(format!(
-            "{provider_id}: not a Qwen-Image 2.1 MLX memory provider"
-        )));
-    };
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id,
-        MemoryBackendRealization::MlxMetal {
-            // Unified memory: the staged phases release into the wired-residency budget, weights are
-            // mmap-backed and lazy per tensor, and MLX's lazy graph needs an explicit `eval` before a
-            // phase drop frees anything — which `QwenImage21::generate_impl` does before the
-            // Sequential text-encoder drop.
-            bounded_wired_residency: true,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
-    );
-    contract.load_shape = spec.load_shape;
-    contract.architecture_facts =
-        architecture_facts(Tier::from_selected(spec.quantize).unwrap_or(Tier::Bf16));
-    contract.calibration = Some(MemoryCalibrationIdentity::new(
-        calibration_fingerprint(variant),
-        spec.load_shape,
-    ));
-    contract.phase_facts = Some(mlx_gen::gen_core::MemoryPhaseFacts::staged(
-        mlx_gen::gen_core::StagedWeightSchedule::TwoStage,
-    ));
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        decode_tiling: true,
-        attention_chunking: false,
-        transformer_window_materialization: false,
-    };
-    contract.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: contract.lifecycle.phases.clone(),
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-            MemoryFormulaVariable::DecodeTileArea,
-        ],
-    };
-    // The load-time default is the provider's own decode threshold (`default_decode_is_bounded`:
-    // bounded 512/64 wherever that saves memory, i.e. above 512²; the single pass below) plus the
-    // request-scoped allocator bounds; a `Resident` selection keeps exactly that, so there is no
-    // load-time staging or windowing for an explicit selection to override.
-    contract.resident_request_memory = ResidentRequestMemory::PreserveLoadDefaults;
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident
-            | MemoryStrategy::StagedResidency
-            | MemoryStrategy::BoundedDecode => MemoryStrategySupport::Implemented,
-            MemoryStrategy::BoundedAttention => MemoryStrategySupport::StructurallyNotApplicable {
-                reason: "qwen_image_2_1's joint attention is block-causal over per-segment spans; \
-                         the chunked-score kernel has no block-causal variant on this route"
-                    .to_owned(),
-            },
-            MemoryStrategy::BoundedTransformerResidency => {
-                MemoryStrategySupport::StructurallyNotApplicable {
-                    reason: "qwen_image_2_1 has no block-streaming loader; every DiT block is \
-                             materialized by `load_transformer`"
-                        .to_owned(),
-                }
-            }
-        };
-        capability.parameters = match capability.strategy {
-            MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                decode_tile_edges: DECODE_TILE_EDGES.to_vec(),
-                decode_overlaps: vec![DECODE_OVERLAP],
-                ..Default::default()
-            },
-            _ => MemoryParameterRanges::default(),
-        };
-    }
-    Ok(contract)
+    route_for(provider_id)?.weights_free_memory_contract(spec)
 }
 
 fn validate_decode(id: &str, edge: Option<u32>, overlap: Option<u32>) -> CoreResult<()> {

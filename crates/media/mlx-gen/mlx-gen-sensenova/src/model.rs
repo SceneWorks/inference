@@ -77,17 +77,15 @@ fn route_for(id: &'static str) -> gen_core::RouteRecord {
         })
         .with_footprint(component_footprint)
         .with_memory_registration(FAST_MEMORY_REGISTRATION)
-        .with_memory_fixture(gen_core::mlx_memory_contract_surface_specs, |spec| {
-            crate::memory_strategy::weights_free_memory_strategy_contract(MODEL_ID_FAST, spec)
-        })
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
+        .with_memory_load_validation(crate::memory_strategy::validate_load_contract)
         .with_memory_behavior_registration(FAST_MEMORY_BEHAVIOR)
     } else {
         gen_core::RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
             .with_footprint(component_footprint)
             .with_memory_registration(QUALITY_MEMORY_REGISTRATION)
-            .with_memory_fixture(gen_core::mlx_memory_contract_surface_specs, |spec| {
-                crate::memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec)
-            })
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
+            .with_memory_load_validation(crate::memory_strategy::validate_load_contract)
             .with_memory_behavior_registration(QUALITY_MEMORY_BEHAVIOR)
             .with_activation_memory(crate::QUALITY_ACTIVATION_MEMORY_REGISTRATION.anchor)
     };
@@ -160,6 +158,7 @@ fn route_for(id: &'static str) -> gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::sensenova_weight_plan(id)),
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec(id)),
             output: gen_core::OutputSurface {
                 preview: gen_core::PreviewSupport::Unsupported,
                 supports_hdr: false,

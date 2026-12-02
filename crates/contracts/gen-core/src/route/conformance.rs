@@ -463,38 +463,12 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
             ));
         }
     }
-    if let Some((Some(pid), _, _)) = record.bindings.memory.fixture {
-        if pid != record.route_id {
-            errs.push(format!(
-                "{ctx}: memory fixture provider_id '{pid}' does not match route_id"
-            ));
-        }
-    }
-    if let Some((Some(pid), _)) = record.bindings.memory.surface_resolver {
-        if pid != record.route_id {
-            errs.push(format!(
-                "{ctx}: memory surface resolver provider_id '{pid}' does not match route_id"
-            ));
-        }
-    }
-    if let Some((Some(pid), _, _)) = record.bindings.memory.resident_only {
-        if pid != record.route_id {
-            errs.push(format!(
-                "{ctx}: resident-only memory witness provider_id '{pid}' does not match route_id"
-            ));
-        }
-    }
     if let Some((Some(pid), _, _)) = record.bindings.memory.behavior {
         if pid != record.route_id {
             errs.push(format!(
                 "{ctx}: memory behavior provider_id '{pid}' does not match route_id"
             ));
         }
-    }
-    if record.bindings.memory.fixture.is_some() && record.bindings.memory.resident_only.is_some() {
-        errs.push(format!(
-            "{ctx}: route bindings declare both a memory fixture and a resident-only witness"
-        ));
     }
     if let Some(anchor) = record.bindings.activation_memory {
         if anchor.bytes_1024 == 0 {
@@ -521,7 +495,8 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
     // 12. Declarative memory-contract surface conformance (`SW-7013` / `ENG-13`).
     if let Some(mem) = &s.memory_contract {
         match mem.backend {
-            super::memory_derive::RouteMemoryBackendSpec::MlxMetal { .. } => {
+            super::memory_derive::RouteMemoryBackendSpec::MlxMetal { .. }
+            | super::memory_derive::RouteMemoryBackendSpec::MlxMetalDeferredMmap { .. } => {
                 if record.backend != "mlx" {
                     errs.push(format!(
                         "{ctx}: structure.memory_contract backend MlxMetal disagrees with route backend {:?}",
@@ -529,7 +504,11 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
                     ));
                 }
                 match mem.architecture {
-                    super::memory_derive::RouteMemoryArchitectureSpec::Static(arch) => {
+                    super::memory_derive::RouteMemoryArchitectureSpec::Static(arch)
+                    | super::memory_derive::RouteMemoryArchitectureSpec::StaticDynamicWidth {
+                        facts: arch,
+                        ..
+                    } => {
                         let facts = arch.to_facts();
                         for axis in facts.zero_valued_axes() {
                             errs.push(format!(

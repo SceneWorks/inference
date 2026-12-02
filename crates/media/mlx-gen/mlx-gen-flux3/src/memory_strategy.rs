@@ -230,6 +230,8 @@ pub(crate) fn flux3_memory_contract_spec(distilled: bool) -> RouteMemoryContract
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: true,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
             weights_free: if distilled {
@@ -246,6 +248,7 @@ pub(crate) fn flux3_memory_contract_spec(distilled: bool) -> RouteMemoryContract
                 }
             },
             production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
         },
         architecture: RouteMemoryArchitectureSpec::Static(RouteStaticArchitectureFacts {
             attention_heads: None,
@@ -277,6 +280,8 @@ pub(crate) fn flux3_memory_contract_spec(distilled: bool) -> RouteMemoryContract
             allow_named_components: true,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
@@ -450,6 +455,7 @@ fn runtime_facts_from(
             streamable_override: None,
             phase_facts_override: None,
             architecture_facts_override: None,
+            resolved_quant_override: None,
         },
     ))
 }

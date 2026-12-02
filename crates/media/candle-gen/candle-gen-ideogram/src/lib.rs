@@ -392,6 +392,7 @@ pub(crate) fn route_quality() -> gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::ideogram_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec()),
             output: gen_core::OutputSurface {
                 preview: gen_core::PreviewSupport::LatentProjection,
                 supports_hdr: false,
@@ -422,12 +423,12 @@ pub(crate) fn route_quality() -> gen_core::RouteRecord {
             ..Default::default()
         },
         bindings: gen_core::RouteBindings::generator(descriptor, load)
+            .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+            .with_memory_runtime_facts(|provider_id, spec| {
+                let receipt = memory_strategy::IdeogramLoadReceipt::capture(provider_id, spec)?;
+                Ok(memory_strategy::receipt_runtime_facts(spec, &receipt))
+            })
             .with_memory_registration(QUALITY_MEMORY_REGISTRATION)
-            .with_memory_fixture(
-                gen_core::candle_memory_contract_surface_specs,
-                quality_weights_free_contract,
-            )
-            .with_memory_surface_resolver(quality_surface_contract)
             .with_memory_behavior_registration(QUALITY_MEMORY_BEHAVIOR),
     }
 }
@@ -443,12 +444,12 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
     route.defaults.steps = Some(config::DEFAULT_TURBO_STEPS);
     route.defaults.guidance = None;
     route.bindings = gen_core::RouteBindings::generator(descriptor_turbo, load_turbo)
+        .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+        .with_memory_runtime_facts(|provider_id, spec| {
+            let receipt = memory_strategy::IdeogramLoadReceipt::capture(provider_id, spec)?;
+            Ok(memory_strategy::receipt_runtime_facts(spec, &receipt))
+        })
         .with_memory_registration(TURBO_MEMORY_REGISTRATION)
-        .with_memory_fixture(
-            gen_core::candle_memory_contract_surface_specs,
-            turbo_weights_free_contract,
-        )
-        .with_memory_surface_resolver(turbo_surface_contract)
         .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR);
     route
 }
@@ -564,30 +565,6 @@ fn turbo_memory_contract(spec: &LoadSpec) -> gen_core::Result<gen_core::MemoryPr
     memory_strategy::provider_contract(MODEL_ID_TURBO, spec)
 }
 
-fn quality_weights_free_contract(
-    spec: &LoadSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    memory_strategy::weights_free_contract(MODEL_ID, spec)
-}
-
-fn turbo_weights_free_contract(
-    spec: &LoadSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    memory_strategy::weights_free_contract(MODEL_ID_TURBO, spec)
-}
-
-fn quality_surface_contract(
-    surface: &gen_core::MemoryContractSurfaceSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    memory_strategy::weights_free_surface_contract(MODEL_ID, surface)
-}
-
-fn turbo_surface_contract(
-    surface: &gen_core::MemoryContractSurfaceSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    memory_strategy::weights_free_surface_contract(MODEL_ID_TURBO, surface)
-}
-
 const QUALITY_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
     provider_id: MODEL_ID,
     contract: quality_memory_contract,
@@ -623,29 +600,9 @@ pub fn register_memory_contract_surfaces(
 ) -> gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(QUALITY_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            provider_id: MODEL_ID,
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            contract: quality_weights_free_contract,
-        })
-        .register_memory_contract_surface_resolver(
-            gen_core::MemoryContractSurfaceResolverRegistration {
-                provider_id: MODEL_ID,
-                contract: quality_surface_contract,
-            },
-        )
+        .register_memory_behavior(QUALITY_MEMORY_BEHAVIOR)
         .register_memory_strategy(TURBO_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            provider_id: MODEL_ID_TURBO,
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            contract: turbo_weights_free_contract,
-        })
-        .register_memory_contract_surface_resolver(
-            gen_core::MemoryContractSurfaceResolverRegistration {
-                provider_id: MODEL_ID_TURBO,
-                contract: turbo_surface_contract,
-            },
-        )
+        .register_memory_behavior(TURBO_MEMORY_BEHAVIOR)
 }
 
 /// Build the complete explicit Candle Ideogram provider catalog.
@@ -698,17 +655,17 @@ mod explicit_registry_tests {
             .memory_strategy_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        let fixtures: Vec<&str> = registry
-            .memory_contract_fixture_registrations()
-            .map(|registration| registration.provider_id)
-            .collect();
         let behaviors: Vec<&str> = registry
             .memory_behavior_registrations()
             .map(|registration| registration.provider_id)
             .collect();
 
         assert_eq!(strategies, ["ideogram_4", "ideogram_4_turbo"]);
-        assert_eq!(fixtures, ["ideogram_4", "ideogram_4_turbo"]);
+        for id in ["ideogram_4", "ideogram_4_turbo"] {
+            assert!(registry
+                .route_record(id)
+                .is_some_and(|route| route.structure.memory_contract.is_some()));
+        }
         assert_eq!(behaviors, ["ideogram_4", "ideogram_4_turbo"]);
     }
 }

@@ -723,11 +723,7 @@ fn every_registered_memory_strategy_rejects_cross_route_decode_geometry() {
         .memory_strategy_registrations()
         .map(|registration| registration.provider_id)
         .collect::<BTreeSet<_>>();
-    let legacy_resident_only_ids = contract_registry
-        .resident_only_memory_contract_registrations()
-        .map(|registration| registration.provider_id)
-        .collect::<BTreeSet<_>>();
-    let route_resident_only_ids = strategy_ids
+    let resident_only_ids = strategy_ids
         .iter()
         .copied()
         .filter(|id| {
@@ -736,10 +732,6 @@ fn every_registered_memory_strategy_rejects_cross_route_decode_geometry() {
                 .and_then(|route| route.structure.memory_contract.as_ref())
                 .is_some_and(|spec| spec.resident_only)
         })
-        .collect::<BTreeSet<_>>();
-    let resident_only_ids = legacy_resident_only_ids
-        .union(&route_resident_only_ids)
-        .copied()
         .collect::<BTreeSet<_>>();
     assert!(
         resident_only_ids.is_subset(&strategy_ids),
@@ -2501,10 +2493,6 @@ fn sw6994_candle_catalog_adapter_routing_conformance_and_policy_enforcement() {
 #[test]
 fn slice_a_exemplar_routes_derive_memory_contracts_without_legacy_fixtures() {
     let registry = super::memory_contract_surface_registry().unwrap();
-    let legacy_fixtures: std::collections::BTreeSet<&str> = registry
-        .memory_contract_fixture_registrations()
-        .map(|registration| registration.provider_id)
-        .collect();
     for id in [
         "flux1_schnell",
         "flux1_dev",
@@ -2516,10 +2504,6 @@ fn slice_a_exemplar_routes_derive_memory_contracts_without_legacy_fixtures() {
                 .route_record(id)
                 .is_some_and(|route| route.structure.memory_contract.is_some()),
             "expected Candle exemplar route '{id}' to declare structure.memory_contract"
-        );
-        assert!(
-            !legacy_fixtures.contains(id),
-            "expected Candle exemplar route '{id}' not to register a legacy memory fixture"
         );
     }
 }
@@ -2541,7 +2525,10 @@ fn slice_c_migrated_routes_derive_memory_contracts_without_legacy_fixtures() {
         "sana_1600m",
         "sana_sprint_1600m",
         "supra2_img",
-        // Optimized routes migrated in Slices A and C
+        // Optimized & custom routes migrated in Slices A, C, and D
+        "anima_base",
+        "anima_aesthetic",
+        "anima_turbo",
         "bernini_renderer",
         "bernini",
         "flux1_schnell",
@@ -2550,24 +2537,38 @@ fn slice_c_migrated_routes_derive_memory_contracts_without_legacy_fixtures() {
         "flux2_dev",
         "flux3_klein",
         "flux3_klein_base",
+        "ideogram_4",
+        "ideogram_4_turbo",
+        "iris_3b",
+        "iris_3b_depth",
+        "iris_3b_restore",
         "krea_2_raw",
         "krea_2_edit",
+        "krea_2_turbo",
         "krea_2_turbo_edit",
+        "krea_2_turbo_control",
         "ltx_2_3_distilled",
+        "ltx_2_5_distilled",
         "minimax_h3",
         "minimax_h3_image",
         "moss_image_base",
         "moss_image_sft",
+        "pulid_flux",
         "qwen_image",
         "qwen_image_edit",
         "qwen_image_2_1",
         "qwen_image_2_1_turbo",
         "scail2_14b",
+        "sensenova_u1_8b",
+        "sensenova_u1_8b_fast",
         "svd_xt",
         "wan2_2_t2v_14b",
         "wan2_2_i2v_14b",
+        "wan2_2_ti2v_5b",
         "z_image",
         "z_image_turbo",
+        "z_image_control",
+        "z_image_turbo_control",
     ];
     let non_standalone_sub_routes = [
         "flux2_dev_edit",
@@ -2584,62 +2585,17 @@ fn slice_c_migrated_routes_derive_memory_contracts_without_legacy_fixtures() {
         "sdxl_control",
         "sdxl_ip_adapter",
     ];
-    let shared_gap_legacy_routes = [
-        "anima_base",
-        "anima_aesthetic",
-        "anima_turbo",
-        "ideogram_4",
-        "ideogram_4_turbo",
-        "iris_3b",
-        "iris_3b_depth",
-        "iris_3b_restore",
-        "krea_2_turbo",
-        "krea_2_turbo_control",
-        "ltx_2_5_distilled",
-        "pulid_flux",
-        "sensenova_u1_8b",
-        "sensenova_u1_8b_fast",
-        "z_image_control",
-        "z_image_turbo_control",
-    ];
 
-    for (label, registry, expected_legacy) in [
+    for (label, registry) in [
         (
             "memory_contract_surface_registry",
             super::memory_contract_surface_registry().unwrap(),
-            shared_gap_legacy_routes
-                .iter()
-                .copied()
-                .collect::<BTreeSet<_>>(),
         ),
         (
             "cuda_descriptor_provider_registry",
             super::cuda_descriptor_provider_registry().unwrap(),
-            shared_gap_legacy_routes
-                .iter()
-                .copied()
-                .chain(["wan2_2_ti2v_5b"])
-                .collect::<BTreeSet<_>>(),
         ),
     ] {
-        let legacy_resident_only: BTreeSet<&str> = registry
-            .resident_only_memory_contract_registrations()
-            .map(|registration| registration.provider_id)
-            .collect();
-        assert!(
-            legacy_resident_only.is_empty(),
-            "{label}: expected zero legacy resident-only registrations, found {legacy_resident_only:?}"
-        );
-
-        let legacy_fixtures: BTreeSet<&str> = registry
-            .memory_contract_fixture_registrations()
-            .map(|registration| registration.provider_id)
-            .collect();
-        assert_eq!(
-            legacy_fixtures, expected_legacy,
-            "{label}: legacy fixture inventory drifted from documented gen-core gap set"
-        );
-
         for id in migrated_routes {
             assert!(
                 registry
@@ -2647,9 +2603,17 @@ fn slice_c_migrated_routes_derive_memory_contracts_without_legacy_fixtures() {
                     .is_some_and(|route| route.structure.memory_contract.is_some()),
                 "{label}: expected migrated route '{id}' to declare structure.memory_contract"
             );
+        }
+        let all_registered: BTreeSet<&str> = registry
+            .memory_strategy_registrations()
+            .map(|registration| registration.provider_id)
+            .collect();
+        for id in all_registered {
             assert!(
-                !legacy_fixtures.contains(id),
-                "{label}: expected migrated route '{id}' not to register a legacy memory fixture"
+                registry
+                    .route_record(id)
+                    .is_some_and(|route| route.structure.memory_contract.is_some()),
+                "{label}: every registered memory strategy '{id}' must declare structure.memory_contract"
             );
         }
 

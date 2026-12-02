@@ -941,6 +941,8 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec::default(),
         architecture: RouteMemoryArchitectureSpec::SnapshotGated,
@@ -960,6 +962,8 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             allow_named_components: false,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
@@ -1025,6 +1029,7 @@ fn runtime_facts_from_receipt(
             &receipt.root,
             spec,
         )),
+        resolved_quant_override: None,
     }
 }
 

@@ -20,9 +20,7 @@ use crate::memory_strategy::{
 use crate::pag::PagCapability;
 use crate::registry::{
     MemoryBehaviorBeginRequest, MemoryBehaviorFixture, MemoryBehaviorRegistration,
-    MemoryContractFixtureRegistration, MemoryContractSurfaceResolverRegistration,
-    MemoryContractSurfaceSpec, MemoryRegistration, PerComponentBytes,
-    ResidentOnlyMemoryContractRegistration,
+    MemoryRegistration, PerComponentBytes,
 };
 use crate::render::video_plan::VideoPlanRegistration;
 use crate::render::RenderPlan;
@@ -917,10 +915,6 @@ pub type MemoryContractFn = fn(&LoadSpec) -> Result<MemoryProviderContract>;
 /// Memory safety-check function pointer.
 pub type MemorySafetyCheckFn =
     fn(&LoadSpec, &MemoryProviderContract, &MemoryRunContext) -> MemorySafetyDecision;
-/// Memory surface-specs enumerator function pointer.
-pub type MemorySurfaceSpecsFn = fn() -> Vec<MemoryContractSurfaceSpec>;
-/// Selector-aware memory surface resolver function pointer.
-pub type MemorySurfaceResolverFn = fn(&MemoryContractSurfaceSpec) -> Result<MemoryProviderContract>;
 /// Memory behavior valid-fixture generator function pointer.
 pub type MemoryValidFixturesFn =
     fn(&LoadSpec, &MemoryProviderContract, MemoryStrategy) -> Result<Vec<MemoryBehaviorFixture>>;
@@ -935,10 +929,6 @@ pub type MemoryLoadValidationFn = fn(&'static str, &LoadSpec) -> Result<()>;
 
 /// Bound memory contract entry `(optional_explicit_provider_id, contract, safety_check)`.
 pub type RouteMemoryContractEntry = (Option<&'static str>, MemoryContractFn, MemorySafetyCheckFn);
-/// Bound memory fixture / resident-only entry `(optional_explicit_provider_id, surface_specs, contract)`.
-pub type RouteMemoryFixtureEntry = (Option<&'static str>, MemorySurfaceSpecsFn, MemoryContractFn);
-/// Bound selector-aware memory surface resolver entry `(optional_explicit_provider_id, resolver)`.
-pub type RouteMemoryResolverEntry = (Option<&'static str>, MemorySurfaceResolverFn);
 /// Bound memory behavior entry `(optional_explicit_provider_id, valid_fixtures, begin_request)`.
 pub type RouteMemoryBehaviorEntry = (
     Option<&'static str>,
@@ -946,8 +936,8 @@ pub type RouteMemoryBehaviorEntry = (
     MemoryBehaviorBeginRequest,
 );
 
-/// Memory contract, weights-free fixture, surface resolver, resident-only witness, and behavior
-/// bindings attached to a [`RouteRecord`].
+/// Memory contract, behavior, and production-derivation hook bindings attached to a
+/// [`RouteRecord`].
 ///
 /// Any `provider_id` field left `None` automatically binds to `RouteRecord::route_id` on
 /// registration (`AP5`). Explicit registrations (`with_*_registration`) are verified to match
@@ -956,9 +946,6 @@ pub type RouteMemoryBehaviorEntry = (
 pub struct RouteMemoryBindings {
     pub contract: Option<RouteMemoryContractEntry>,
     pub composed: bool,
-    pub fixture: Option<RouteMemoryFixtureEntry>,
-    pub surface_resolver: Option<RouteMemoryResolverEntry>,
-    pub resident_only: Option<RouteMemoryFixtureEntry>,
     pub behavior: Option<RouteMemoryBehaviorEntry>,
     pub snapshot_architecture: Option<MemorySnapshotArchitectureFn>,
     pub runtime_facts: Option<MemoryRuntimeFactsFn>,
@@ -968,9 +955,6 @@ pub struct RouteMemoryBindings {
 impl RouteMemoryBindings {
     pub fn is_empty(&self) -> bool {
         self.contract.is_none()
-            && self.fixture.is_none()
-            && self.surface_resolver.is_none()
-            && self.resident_only.is_none()
             && self.behavior.is_none()
             && self.snapshot_architecture.is_none()
             && self.runtime_facts.is_none()
@@ -983,9 +967,6 @@ impl std::fmt::Debug for RouteMemoryBindings {
         f.debug_struct("RouteMemoryBindings")
             .field("has_contract", &self.contract.is_some())
             .field("composed", &self.composed)
-            .field("has_fixture", &self.fixture.is_some())
-            .field("has_surface_resolver", &self.surface_resolver.is_some())
-            .field("has_resident_only", &self.resident_only.is_some())
             .field("has_behavior", &self.behavior.is_some())
             .field(
                 "has_snapshot_architecture",
@@ -1165,70 +1146,6 @@ impl RouteBindings {
             registration.safety_check,
         ));
         self.memory.composed = true;
-        self
-    }
-
-    /// Attach a weights-free memory-contract fixture (auto-bound to `route_id`).
-    pub fn with_memory_fixture(
-        mut self,
-        surface_specs: fn() -> Vec<MemoryContractSurfaceSpec>,
-        contract: fn(&LoadSpec) -> Result<MemoryProviderContract>,
-    ) -> Self {
-        self.memory.fixture = Some((None, surface_specs, contract));
-        self
-    }
-
-    /// Attach an existing [`MemoryContractFixtureRegistration`] (verified against `route_id`).
-    pub fn with_memory_fixture_registration(
-        mut self,
-        fixture: MemoryContractFixtureRegistration,
-    ) -> Self {
-        self.memory.fixture = Some((
-            Some(fixture.provider_id),
-            fixture.surface_specs,
-            fixture.contract,
-        ));
-        self
-    }
-
-    /// Attach a selector-aware memory-contract surface resolver (auto-bound to `route_id`).
-    pub fn with_memory_surface_resolver(
-        mut self,
-        contract: fn(&MemoryContractSurfaceSpec) -> Result<MemoryProviderContract>,
-    ) -> Self {
-        self.memory.surface_resolver = Some((None, contract));
-        self
-    }
-
-    /// Attach an existing [`MemoryContractSurfaceResolverRegistration`] (verified against `route_id`).
-    pub fn with_memory_surface_resolver_registration(
-        mut self,
-        resolver: MemoryContractSurfaceResolverRegistration,
-    ) -> Self {
-        self.memory.surface_resolver = Some((Some(resolver.provider_id), resolver.contract));
-        self
-    }
-
-    /// Attach a resident-only memory-contract witness (auto-bound to `route_id`).
-    pub fn with_resident_only_memory(
-        mut self,
-        surface_specs: fn() -> Vec<MemoryContractSurfaceSpec>,
-        contract: fn(&LoadSpec) -> Result<MemoryProviderContract>,
-    ) -> Self {
-        self.memory.resident_only = Some((None, surface_specs, contract));
-        self
-    }
-
-    /// Attach an existing [`ResidentOnlyMemoryContractRegistration`] (verified against `route_id`).
-    pub fn with_resident_only_memory_registration(
-        mut self,
-        witness: ResidentOnlyMemoryContractRegistration,
-    ) -> Self {
-        self.memory.resident_only = Some((
-            Some(witness.provider_id),
-            witness.surface_specs,
-            witness.contract,
-        ));
         self
     }
 

@@ -10,14 +10,13 @@
 
 use mlx_gen::gen_core::{
     self, standard_memory_strategy_safety_check, AdapterResidencyMode, Error as CoreError,
-    LoadShape, LoadSpec, MemoryAssetFacts, MemoryBackendRealization, MemoryBehaviorFixture,
-    MemoryBehaviorRoute, MemoryBudget, MemoryCacheState, MemoryCalibrationIdentity,
-    MemoryComponentKind, MemoryComponentResidency, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier, MemoryOptimizationAuthority,
-    MemoryPhase, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategySupport, Quant, RouteMemoryDerivationMode, RouteMemoryRuntimeFacts,
-    TransformerComponent,
+    LoadShape, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture, MemoryBehaviorRoute,
+    MemoryBudget, MemoryCacheState, MemoryCalibrationIdentity, MemoryComponentKind,
+    MemoryComponentResidency, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
+    MemoryOptimizationAuthority, MemoryPrerequisiteScope, MemoryProviderContract,
+    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, Quant, RouteMemoryDerivationMode,
+    RouteMemoryRuntimeFacts, TransformerComponent,
 };
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::{GenerationRequest, OffloadPolicy, WeightsSource};
@@ -182,67 +181,179 @@ fn dev_asset_facts_with(
     }
 }
 
-fn build_contract_for_spec(spec: &LoadSpec) -> MemoryProviderContract {
-    let mut contract = MemoryProviderContract::compatibility_default(
-        FLUX2_DEV_EDIT_ID,
-        MemoryBackendRealization::MlxMetal {
+fn dev_arch_facts() -> mlx_gen::gen_core::RouteStaticArchitectureFacts {
+    let arch = architecture_facts(&crate::config::Flux2Config::dev());
+    mlx_gen::gen_core::RouteStaticArchitectureFacts {
+        attention_heads: arch.attention_heads,
+        head_dim: arch.head_dim,
+        transformer_blocks: arch.transformer_blocks,
+        patch_size: arch.patch_size,
+        latent_channels: arch.latent_channels,
+        vae_spatial_scale: arch.vae_spatial_scale,
+        vae_temporal_scale: arch.vae_temporal_scale,
+        activation_dtype_width: arch.activation_dtype_width,
+    }
+}
+
+const DEV_PERMISSIVE_LOAD_RULES: mlx_gen::gen_core::RouteMemoryLoadRules =
+    mlx_gen::gen_core::RouteMemoryLoadRules {
+        require_dir_in_weights_free: false,
+        require_dir_in_production: false,
+        required_precision: None,
+        validate_supported_quants_from_weight_plan: false,
+        allow_adapters: true,
+        allow_control: mlx_gen::gen_core::RouteControlOverlayRule::AllowOptional,
+        allow_extra_controls: true,
+        allow_ip_adapter: mlx_gen::gen_core::RouteOverlayDirRule::AllowAny,
+        allow_pid_when_clean_base: true,
+        allow_identity: true,
+        allow_external_text_encoder: true,
+        allow_named_components: true,
+    };
+
+const DEV_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+];
+
+/// Declarative [`mlx_gen::gen_core::RouteMemoryContractSpec`] for `flux2_dev` and `flux2_dev_edit`.
+pub(crate) fn dev_memory_contract_spec(
+    variant: Flux2Variant,
+) -> mlx_gen::gen_core::RouteMemoryContractSpec {
+    let fingerprint = match variant {
+        Flux2Variant::Dev => DEV_T2I_CALIBRATION_FINGERPRINT,
+        Flux2Variant::DevEdit => CALIBRATION_FINGERPRINT,
+        _ => unreachable!("dev_memory_contract_spec called for non-Dev variant"),
+    };
+    mlx_gen::gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: mlx_gen::gen_core::RouteMemorySurfaceUniverse::StandardMlx,
+        backend: mlx_gen::gen_core::RouteMemoryBackendSpec::MlxMetal {
             bounded_wired_residency: false,
             lazy_or_mmap_materialization: true,
             explicit_evaluation_and_synchronization: true,
             cache_eviction: true,
         },
-    );
-    contract.phase_facts = Some(mlx_gen::gen_core::MemoryPhaseFacts::staged(
-        mlx_gen::gen_core::StagedWeightSchedule::TwoStage,
-    ));
-    contract.architecture_facts = architecture_facts(&crate::config::Flux2Config::dev());
-    // The only base/edit calibration receipts are eager-load captures.  A sequential lifecycle
-    // releases phases after that eager assembly; it is not deferred-materialization evidence.
-    contract.load_shape = LoadShape::EagerMaterialization;
-    contract.formula = MemoryFormulaKind::Affine {
-        variables: vec![
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-        ],
+        staged_residency: mlx_gen::gen_core::RouteStagedResidencyMode::WhenSpecLoadShape(
+            LoadShape::EagerMaterialization,
+        ),
+        synchronized_phase_release: mlx_gen::gen_core::RouteSynchronizedPhaseRelease::Always,
+        codec: mlx_gen::gen_core::RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: mlx_gen::gen_core::RouteAttentionMemorySpec::Missing,
+        block_stack: mlx_gen::gen_core::RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: mlx_gen::gen_core::ResidentRequestMemory::PreserveLoadDefaults,
+        formula: mlx_gen::gen_core::RouteMemoryFormulaSpec {
+            mode: mlx_gen::gen_core::RouteFormulaEnvelopeMode::Affine,
+            base_variables: DEV_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: mlx_gen::gen_core::RouteCalibrationSpec {
+            weights_free: mlx_gen::gen_core::RouteCalibrationSource::Fixed(fingerprint),
+            production_default: mlx_gen::gen_core::RouteCalibrationSource::Fixed(fingerprint),
+            route_aliases: &[],
+        },
+        architecture: mlx_gen::gen_core::RouteMemoryArchitectureSpec::Static(dev_arch_facts()),
+        phase_facts: Some(mlx_gen::gen_core::RoutePhaseFactsSpec {
+            staged_weights: mlx_gen::gen_core::StagedWeightSchedule::TwoStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: DEV_PERMISSIVE_LOAD_RULES,
+        pinned_load_shape: Some(LoadShape::EagerMaterialization),
+        lifecycle_phases_override: None,
+    }
+}
+
+/// Declarative [`mlx_gen::gen_core::RouteMemoryContractSpec`] for `flux2_dev_control`.
+pub(crate) fn dev_control_memory_contract_spec() -> mlx_gen::gen_core::RouteMemoryContractSpec {
+    mlx_gen::gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: mlx_gen::gen_core::RouteMemorySurfaceUniverse::StandardMlx,
+        backend: mlx_gen::gen_core::RouteMemoryBackendSpec::MlxMetal {
+            bounded_wired_residency: false,
+            lazy_or_mmap_materialization: true,
+            explicit_evaluation_and_synchronization: true,
+            cache_eviction: true,
+        },
+        staged_residency:
+            mlx_gen::gen_core::RouteStagedResidencyMode::WhenSequentialAndEagerWithControl,
+        synchronized_phase_release:
+            mlx_gen::gen_core::RouteSynchronizedPhaseRelease::WhenSequentialOffload,
+        codec: mlx_gen::gen_core::RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: mlx_gen::gen_core::RouteAttentionMemorySpec::Missing,
+        block_stack: mlx_gen::gen_core::RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: mlx_gen::gen_core::ResidentRequestMemory::PreserveLoadDefaults,
+        formula: mlx_gen::gen_core::RouteMemoryFormulaSpec {
+            mode: mlx_gen::gen_core::RouteFormulaEnvelopeMode::AssetBytesPlusHeadroom,
+            base_variables: &[],
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: mlx_gen::gen_core::RouteCalibrationSpec {
+            weights_free: mlx_gen::gen_core::RouteCalibrationSource::None,
+            production_default: mlx_gen::gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: mlx_gen::gen_core::RouteMemoryArchitectureSpec::Static(dev_arch_facts()),
+        phase_facts: Some(mlx_gen::gen_core::RoutePhaseFactsSpec {
+            staged_weights: mlx_gen::gen_core::StagedWeightSchedule::TwoStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: DEV_PERMISSIVE_LOAD_RULES,
+        pinned_load_shape: None,
+        lifecycle_phases_override: None,
+    }
+}
+
+pub(crate) fn dev_runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> mlx_gen::gen_core::Result<RouteMemoryRuntimeFacts> {
+    let asset_facts = match provider_id {
+        FLUX2_DEV_ID | FLUX2_DEV_EDIT_ID => dev_asset_facts(provider_id, spec),
+        FLUX2_DEV_CONTROL_ID => dev_asset_facts_with(
+            |_, s| crate::model::dev_control_component_footprint(s),
+            FLUX2_DEV_CONTROL_ID,
+            spec,
+        ),
+        _ => {
+            return Err(CoreError::Unsupported(format!(
+                "unknown FLUX.2 Dev memory provider {provider_id}"
+            )));
+        }
     };
-    contract.calibration = Some(MemoryCalibrationIdentity::new(
-        CALIBRATION_FINGERPRINT,
-        LoadShape::EagerMaterialization,
-    ));
-    contract.asset_facts = dev_asset_facts(FLUX2_DEV_EDIT_ID, spec);
-    configure_dev_staged_residency(&mut contract, spec, true);
-    contract
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts,
+        ..Default::default()
+    })
+}
+
+fn build_contract_for_spec(spec: &LoadSpec) -> MemoryProviderContract {
+    crate::model::route_dev_edit()
+        .derive_memory_contract(spec, RouteMemoryDerivationMode::Production)
+        .expect("flux2_dev_edit route contract derivation should succeed")
 }
 
 fn build_dev_t2i_contract_for_spec(spec: &LoadSpec) -> MemoryProviderContract {
-    let mut contract = MemoryProviderContract::compatibility_default(
-        FLUX2_DEV_ID,
-        MemoryBackendRealization::MlxMetal {
-            bounded_wired_residency: false,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
-    );
-    contract.phase_facts = Some(mlx_gen::gen_core::MemoryPhaseFacts::staged(
-        mlx_gen::gen_core::StagedWeightSchedule::TwoStage,
-    ));
-    contract.architecture_facts = architecture_facts(&crate::config::Flux2Config::dev());
-    // See the edit contract above: this fingerprint remains bound to the measured eager load.
-    contract.load_shape = LoadShape::EagerMaterialization;
-    contract.formula = MemoryFormulaKind::Affine {
-        variables: vec![
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-        ],
-    };
-    contract.calibration = Some(MemoryCalibrationIdentity::new(
-        DEV_T2I_CALIBRATION_FINGERPRINT,
-        LoadShape::EagerMaterialization,
-    ));
-    contract.asset_facts = dev_asset_facts(FLUX2_DEV_ID, spec);
-    configure_dev_staged_residency(&mut contract, spec, true);
-    contract
+    crate::model::route_dev()
+        .derive_memory_contract(spec, RouteMemoryDerivationMode::Production)
+        .expect("flux2_dev route contract derivation should succeed")
 }
 
 #[cfg(test)]
@@ -255,91 +366,10 @@ fn build_dev_t2i_contract() -> MemoryProviderContract {
     build_dev_t2i_contract_for_spec(&LoadSpec::new(WeightsSource::Dir(Default::default())))
 }
 
-/// Publish only the request-selectable lifecycle the Dev providers actually execute.  The
-/// sequential residency seam materializes conditioning and releases it before the heavy phase;
-/// activation/decode/transformer rungs remain Missing until route-specific evidence exists.
-fn configure_dev_staged_residency(
-    contract: &mut MemoryProviderContract,
-    spec: &LoadSpec,
-    route_is_configured: bool,
-) {
-    // Base/edit retain rebuildable loaders under both policies, so a tighter request budget
-    // can select staging after a resident cold load. Control still has a fixed-policy driver.
-    let request_scoped = matches!(
-        contract.provider_id.as_str(),
-        FLUX2_DEV_ID | FLUX2_DEV_EDIT_ID
-    );
-    let stages = request_scoped || spec.offload_policy == OffloadPolicy::Sequential;
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: stages,
-        ..Default::default()
-    };
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident => MemoryStrategySupport::Implemented,
-            MemoryStrategy::StagedResidency
-                if route_is_configured
-                    && stages
-                    && spec.load_shape == LoadShape::EagerMaterialization =>
-            {
-                MemoryStrategySupport::Implemented
-            }
-            _ => MemoryStrategySupport::Missing,
-        };
-    }
-}
-
-/// Honest pre-calibration contract for the standalone MLX Fun-Controlnet route.
-///
-/// The provider has a real resident execution path, a request-selectable sequential lifecycle, and
-/// a registered component-footprint fallback. It has no control-specific calibration evidence, so
-/// its staged strategy remains estimate-authorized only; the route/tier safety gate below remains
-/// fully load-exact.
-///
-/// SC-22667 review: the asset facts no longer sit on the all-zero registry fallback. The base
-/// split — the selected language tower, the transformer and the VAE — is the same load-exact
-/// derivation the T2I and Edit routes publish, one call away through
-/// [`crate::model::dev_control_component_footprint`], which is the very callback this route's
-/// registration already declares. Publishing it means the fit gate credits the bytes that are
-/// genuinely resident instead of crediting nothing.
-///
-/// What is deliberately **omitted** is the control BRANCH itself. It has no typed home under this
-/// contract's `Affine` formula (no `MemoryResidentComponent` list, and `overlay_bytes` names an
-/// adapter stack, which a Fun-Controlnet checkpoint is not), and its resident width depends on a
-/// runtime distinction — an effective packed base against a dense control branch — that the
-/// pre-calibration evidence cannot settle. So `overlay_bytes` stays 0 and the branch remains the
-/// consumer's addition on top of these base facts, exactly as before. That errs SMALL against the
-/// branch alone, which is why the route's staged rung stays estimate-authorized and its load-exact
-/// route/tier gate is unchanged.
 fn build_dev_control_contract(spec: &LoadSpec) -> MemoryProviderContract {
-    let mut contract = MemoryProviderContract::compatibility_default(
-        FLUX2_DEV_CONTROL_ID,
-        MemoryBackendRealization::MlxMetal {
-            bounded_wired_residency: false,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
-    );
-    contract.phase_facts = Some(mlx_gen::gen_core::MemoryPhaseFacts::staged(
-        mlx_gen::gen_core::StagedWeightSchedule::TwoStage,
-    ));
-    contract.architecture_facts = architecture_facts(&crate::config::Flux2Config::dev());
-    contract.load_shape = spec.load_shape;
-    contract.asset_facts = dev_asset_facts_with(
-        |_, spec| crate::model::dev_control_component_footprint(spec),
-        FLUX2_DEV_CONTROL_ID,
-        spec,
-    );
-    // Unlike base/edit, this route is not complete without its separately-addressed control
-    // artifact.  Do not publish a selectable staged rung for a bare base `LoadSpec`.
-    configure_dev_staged_residency(&mut contract, spec, spec.control.is_some());
-    contract
+    crate::model_control::route_dev_control()
+        .derive_memory_contract(spec, RouteMemoryDerivationMode::Production)
+        .expect("flux2_dev_control route contract derivation should succeed")
 }
 
 pub fn dev_t2i_safety_check(
@@ -983,6 +1013,8 @@ pub(crate) fn klein_memory_contract_spec(
             clean_base_only: true,
             requires_staged_residency: false,
             decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
         pid_decode: None,
         attention: gen_core::RouteAttentionMemorySpec::Chunked {
@@ -994,10 +1026,11 @@ pub(crate) fn klein_memory_contract_spec(
             window_sizes: &[TRANSFORMER_WINDOW_SIZE],
             components: &[TransformerComponent::Dit],
             requires_deferred_materialization: true,
-            requires_sequential_offload: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::StagedSequential,
             require_streamable_weight_plan: false,
             overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowAllOverlays,
             withheld_reason: None,
+            dense_only: false,
         },
         additional_prerequisites: &[gen_core::RoutePrerequisiteEdge {
             strategy: MemoryStrategy::BoundedTransformerResidency,
@@ -1013,6 +1046,8 @@ pub(crate) fn klein_memory_contract_spec(
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: gen_core::RouteCalibrationSpec {
             weights_free: gen_core::RouteCalibrationSource::Template {
@@ -1021,6 +1056,7 @@ pub(crate) fn klein_memory_contract_spec(
                 pins: &[],
             },
             production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
         },
         architecture: gen_core::RouteMemoryArchitectureSpec::Static(
             gen_core::RouteStaticArchitectureFacts {
@@ -1054,6 +1090,8 @@ pub(crate) fn klein_memory_contract_spec(
             allow_named_components: false,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
@@ -1561,7 +1599,8 @@ pub(crate) fn decode_tiling(req: &GenerationRequest) -> mlx_gen::Result<Option<T
 mod tests {
     use super::*;
     use mlx_gen::gen_core::{
-        MemoryBudget, MemoryCacheState, MemoryGeometry, MemoryNumericTier, MemorySelection,
+        MemoryBudget, MemoryCacheState, MemoryFormulaKind, MemoryGeometry, MemoryNumericTier,
+        MemorySelection,
     };
     use mlx_gen::{Precision, Quant};
 

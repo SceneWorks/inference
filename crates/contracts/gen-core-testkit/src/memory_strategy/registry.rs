@@ -16,20 +16,12 @@ pub fn check_memory_strategy_registry(
 ) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     for registration in registry.memory_strategy_registrations() {
-        let contract_fixture = registry
-            .memory_contract_fixture_registrations()
-            .find(|fixture| fixture.provider_id == registration.provider_id);
-        let resident_only_witness = registry
-            .resident_only_memory_contract_registrations()
-            .find(|witness| witness.provider_id == registration.provider_id);
         let behavior = registry
             .memory_behavior_registrations()
             .find(|behavior| behavior.provider_id == registration.provider_id);
         let route_record = registry.route_record(registration.provider_id);
         check_memory_registration_with_route(
             registration,
-            contract_fixture,
-            resident_only_witness,
             route_record,
             behavior,
             spec,

@@ -107,6 +107,7 @@ pub(crate) fn route_pulid_flux() -> RouteRecord {
                 plan: Some(crate::weight_plan::pulid_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -132,15 +133,15 @@ pub(crate) fn route_pulid_flux() -> RouteRecord {
         bindings: {
             #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
             let mut bindings = gen_core::RouteBindings::generator(descriptor, load_pulid_flux)
-                .with_render_plan(compile_pulid_render_plan);
+                .with_render_plan(compile_pulid_render_plan)
+                .with_snapshot_architecture(
+                    candle_gen_flux::memory_strategy::snapshot_architecture_facts,
+                )
+                .with_memory_runtime_facts(crate::memory_strategy::runtime_facts);
             #[cfg(feature = "cuda")]
             {
                 bindings = bindings
                     .with_memory_registration(crate::memory_strategy::PULID_MEMORY_REGISTRATION)
-                    .with_memory_fixture(
-                        crate::memory_strategy::memory_contract_surface_specs,
-                        crate::memory_strategy::registered_provider_contract,
-                    )
                     .with_memory_behavior_registration(
                         crate::memory_strategy::PULID_MEMORY_BEHAVIOR,
                     );

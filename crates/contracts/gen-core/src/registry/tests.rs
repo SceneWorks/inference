@@ -715,110 +715,152 @@ fn production_contract_requires_assets(_spec: &LoadSpec) -> Result<MemoryProvide
     Err(Error::Msg("production factory requires assets".to_owned()))
 }
 
-fn weights_free_fixture_contract(_spec: &LoadSpec) -> Result<MemoryProviderContract> {
-    Ok(MemoryProviderContract::compatibility_default(
-        "dummy_weights_free_route",
-        crate::memory_strategy::MemoryBackendRealization::MlxMetal {
-            bounded_wired_residency: false,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
-    ))
-}
-
-const DUMMY_WEIGHTS_FREE_MEMORY_REGISTRATION: MemoryRegistration = MemoryRegistration {
-    provider_id: "dummy_weights_free_route",
-    contract: production_contract_requires_assets,
-    safety_check: crate::memory_strategy::default_registered_memory_strategy_safety_check,
-};
-
-const DUMMY_WEIGHTS_FREE_CONTRACT_FIXTURE: MemoryContractFixtureRegistration =
-    MemoryContractFixtureRegistration {
-        provider_id: "dummy_weights_free_route",
-        contract: weights_free_fixture_contract,
-        surface_specs: mlx_memory_contract_surface_specs,
+fn route_contract_spec(
+    resident_only: bool,
+    surface_universe: crate::RouteMemorySurfaceUniverse,
+    streamable_on_q4_deferred: bool,
+) -> crate::RouteMemoryContractSpec {
+    use crate::{
+        RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+        RouteCalibrationSpec, RouteCodecMemorySpec, RouteMemoryArchitectureSpec,
+        RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec,
+        RouteMemoryLoadRules, RouteStagedResidencyMode, RouteSynchronizedPhaseRelease,
+        RouteWindowOverlayPolicy, RouteWindowSequentialOffload, TransformerComponent,
     };
 
-fn selector_aware_fixture_contract(
-    surface: &MemoryContractSurfaceSpec,
-) -> Result<MemoryProviderContract> {
-    let mut contract = weights_free_fixture_contract(&surface.spec)?;
-    contract.load_shape = surface.spec.load_shape;
-    if surface.selector.tier == MemoryContractSurfaceTier::Q4
-        && surface.selector.load_shape == crate::LoadShape::DeferredMaterialization
-    {
-        let capability = contract
-            .strategies
-            .iter_mut()
-            .find(|capability| capability.strategy == MemoryStrategy::BoundedTransformerResidency)
-            .unwrap();
-        capability.support = MemoryStrategySupport::Implemented;
-        capability.parameters.transformer_window_sizes = vec![1];
-        capability.parameters.transformer_window_components =
-            vec![crate::memory_strategy::TransformerComponent::Dit];
-        contract.lifecycle.transformer_window_materialization = true;
+    const WINDOWS: &[u32] = &[1];
+    const COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+
+    RouteMemoryContractSpec {
+        resident_only,
+        surface_universe,
+        backend: RouteMemoryBackendSpec::MLX_STANDARD,
+        staged_residency: RouteStagedResidencyMode::FromResidencySurface,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Never,
+        codec: RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: if streamable_on_q4_deferred {
+            RouteBlockStackMemorySpec::Streamable {
+                window_sizes: WINDOWS,
+                components: COMPONENTS,
+                requires_deferred_materialization: true,
+                requires_sequential_offload: RouteWindowSequentialOffload::None,
+                require_streamable_weight_plan: false,
+                overlay_policy: RouteWindowOverlayPolicy::AllowAny,
+                withheld_reason: None,
+                dense_only: false,
+            }
+        } else {
+            RouteBlockStackMemorySpec::Unsupported
+        },
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: crate::ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec::default(),
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::None,
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::Static(crate::RouteStaticArchitectureFacts {
+            transformer_blocks: Some(10),
+            ..Default::default()
+        }),
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            allow_adapters: true,
+            allow_control: crate::RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: crate::RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+            ..Default::default()
+        },
+        pinned_load_shape: None,
+        lifecycle_phases_override: None,
     }
-    Ok(contract)
 }
 
-const DUMMY_SURFACE_RESOLVER: MemoryContractSurfaceResolverRegistration =
-    MemoryContractSurfaceResolverRegistration {
-        provider_id: "dummy_weights_free_route",
-        contract: selector_aware_fixture_contract,
-    };
-
-const DUMMY_RESIDENT_ONLY_WITNESS: ResidentOnlyMemoryContractRegistration =
-    ResidentOnlyMemoryContractRegistration {
-        provider_id: "dummy_weights_free_route",
-        contract: weights_free_fixture_contract,
-        surface_specs: mlx_memory_contract_surface_specs,
-    };
-
-fn false_resident_only_contract(spec: &LoadSpec) -> Result<MemoryProviderContract> {
-    let mut contract = weights_free_fixture_contract(spec)?;
-    contract
-        .strategies
-        .iter_mut()
-        .find(|capability| capability.strategy == MemoryStrategy::BoundedDecode)
-        .unwrap()
-        .support = MemoryStrategySupport::Implemented;
-    Ok(contract)
-}
-
-fn empty_surface_specs() -> Vec<MemoryContractSurfaceSpec> {
-    Vec::new()
-}
-
-fn duplicate_surface_specs() -> Vec<MemoryContractSurfaceSpec> {
-    let first = mlx_memory_contract_surface_specs().remove(0);
-    let duplicate = mlx_memory_contract_surface_specs().remove(0);
-    vec![first, duplicate]
-}
-
-fn mismatched_surface_spec() -> Vec<MemoryContractSurfaceSpec> {
-    let mut surface = mlx_memory_contract_surface_specs().remove(0);
-    surface.selector.tier = MemoryContractSurfaceTier::Q4;
-    vec![surface]
-}
-
-fn wrong_provider_fixture_contract(_spec: &LoadSpec) -> Result<MemoryProviderContract> {
-    Ok(MemoryProviderContract::compatibility_default(
-        "wrong_provider",
-        crate::memory_strategy::MemoryBackendRealization::MlxMetal {
-            bounded_wired_residency: false,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
+fn dummy_route_with_memory_spec(
+    route_id: &'static str,
+    spec: crate::RouteMemoryContractSpec,
+) -> crate::RouteRecord {
+    fn dummy_descriptor() -> ModelDescriptor {
+        dummy_route_with_memory_spec(
+            "dummy_weights_free_route",
+            route_contract_spec(false, crate::RouteMemorySurfaceUniverse::StandardMlx, false),
+        )
+        .compute_descriptor()
+    }
+    fn dummy_load(_spec: &LoadSpec) -> Result<Box<dyn Generator>> {
+        Err(Error::Msg("dummy load".to_owned()))
+    }
+    crate::RouteRecord {
+        route_id,
+        family: "dummy",
+        backend: "mlx",
+        modality: crate::Modality::Image,
+        mac_only: true,
+        structure: crate::RouteStructure {
+            denoiser: crate::ModelBinding::family_model(crate::FamilyModelSpec::new("dummy_dit")),
+            weight_plan: crate::WeightPlanDeclaration {
+                supported_quants: &[crate::Quant::Q4, crate::Quant::Q8],
+                ..Default::default()
+            },
+            memory_contract: Some(spec),
+            ..Default::default()
         },
-    ))
+        limits: crate::ProductLimits {
+            min_size: 256,
+            max_size: 1024,
+            ..Default::default()
+        },
+        seed_and_batch: crate::SeedAndBatchSemantics::default(),
+        defaults: crate::RouteDefaults::default(),
+        bindings: crate::RouteBindings::generator(dummy_descriptor, dummy_load)
+            .with_memory_registration(MemoryRegistration {
+                provider_id: route_id,
+                contract: production_contract_requires_assets,
+                safety_check:
+                    crate::memory_strategy::default_registered_memory_strategy_safety_check,
+            }),
+    }
+}
+
+fn false_resident_only_route(route_id: &'static str) -> crate::RouteRecord {
+    let mut spec = route_contract_spec(true, crate::RouteMemorySurfaceUniverse::StandardMlx, false);
+    // Deliberately declare an implemented Rung 2 codec alongside resident_only: true.
+    const EDGES: &[u32] = &[512];
+    const OVERLAPS: &[u32] = &[64];
+    spec.codec = crate::RouteCodecMemorySpec::TilingSupported {
+        tile_edges: EDGES,
+        overlaps: OVERLAPS,
+        clean_base_only: false,
+        requires_staged_residency: false,
+        decode_geometry_policy_authoritative: false,
+        decode_geometry_policy_family: None,
+        absent_when_component: None,
+    };
+    let mut route = dummy_route_with_memory_spec(route_id, spec);
+    route.structure.latent_codec = crate::LatentCodecDeclaration {
+        codec_id: Some("dummy_vae"),
+        ..Default::default()
+    }
+    .with_tiling_law(&crate::latent_codec::KL2D_SDXL_TILING_LAW);
+    route
 }
 
 #[test]
-fn production_registry_resolution_never_uses_the_weights_free_factory() {
+fn production_registry_resolution_never_uses_the_weights_free_derivation() {
+    let route = dummy_route_with_memory_spec(
+        "dummy_weights_free_route",
+        route_contract_spec(false, crate::RouteMemorySurfaceUniverse::StandardMlx, false),
+    );
     let registry = ProviderRegistryBuilder::new()
-        .register_composed_memory_strategy(DUMMY_WEIGHTS_FREE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(DUMMY_WEIGHTS_FREE_CONTRACT_FIXTURE)
+        .register_route(route)
         .build()
         .unwrap();
     let error = registry
@@ -832,61 +874,17 @@ fn production_registry_resolution_never_uses_the_weights_free_factory() {
         error.contains("production factory requires assets"),
         "{error}"
     );
+    assert_eq!(registry.memory_contract_surfaces().unwrap().len(), 12);
 }
 
 #[test]
-fn weights_free_contract_fixtures_are_unique_and_paired() {
-    let orphan = ProviderRegistryBuilder::new()
-        .register_memory_contract_fixture(DUMMY_WEIGHTS_FREE_CONTRACT_FIXTURE)
-        .build()
-        .err()
-        .expect("an orphan fixture must fail")
-        .to_string();
-    assert!(
-        orphan.contains("has no matching memory strategy"),
-        "{orphan}"
+fn route_derived_surfaces_reflect_resolved_tier_and_load_shape() {
+    let route = dummy_route_with_memory_spec(
+        "dummy_weights_free_route",
+        route_contract_spec(false, crate::RouteMemorySurfaceUniverse::StandardMlx, true),
     );
-
-    let duplicate = ProviderRegistryBuilder::new()
-        .register_composed_memory_strategy(DUMMY_WEIGHTS_FREE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(DUMMY_WEIGHTS_FREE_CONTRACT_FIXTURE)
-        .register_memory_contract_fixture(DUMMY_WEIGHTS_FREE_CONTRACT_FIXTURE)
-        .build()
-        .err()
-        .expect("duplicate fixtures must fail")
-        .to_string();
-    assert!(
-        duplicate.contains("duplicate memory-contract fixture provider id"),
-        "{duplicate}"
-    );
-
-    let orphan_resolver = ProviderRegistryBuilder::new()
-        .register_composed_memory_strategy(DUMMY_WEIGHTS_FREE_MEMORY_REGISTRATION)
-        .register_memory_contract_surface_resolver(DUMMY_SURFACE_RESOLVER)
-        .build()
-        .err()
-        .expect("a selector-aware resolver without a finite fixture must fail")
-        .to_string();
-    assert!(orphan_resolver.contains("has no matching contract-surface fixture"));
-
-    let duplicate_resolver = ProviderRegistryBuilder::new()
-        .register_composed_memory_strategy(DUMMY_WEIGHTS_FREE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(DUMMY_WEIGHTS_FREE_CONTRACT_FIXTURE)
-        .register_memory_contract_surface_resolver(DUMMY_SURFACE_RESOLVER)
-        .register_memory_contract_surface_resolver(DUMMY_SURFACE_RESOLVER)
-        .build()
-        .err()
-        .expect("duplicate selector-aware resolvers must fail")
-        .to_string();
-    assert!(duplicate_resolver.contains("duplicate memory-contract surface resolver"));
-}
-
-#[test]
-fn selector_aware_resolver_receives_the_explicit_resolved_artifact_tier() {
     let registry = ProviderRegistryBuilder::new()
-        .register_composed_memory_strategy(DUMMY_WEIGHTS_FREE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(DUMMY_WEIGHTS_FREE_CONTRACT_FIXTURE)
-        .register_memory_contract_surface_resolver(DUMMY_SURFACE_RESOLVER)
+        .register_route(route)
         .build()
         .unwrap();
     let surfaces = registry.memory_contract_surfaces().unwrap();
@@ -902,51 +900,59 @@ fn selector_aware_resolver_receives_the_explicit_resolved_artifact_tier() {
         })
         .map(|surface| surface.selector)
         .collect();
-    assert_eq!(implemented.len(), 2);
-    assert!(implemented.iter().all(|selector| {
-        selector.tier == MemoryContractSurfaceTier::Q4
-            && selector.load_shape == crate::LoadShape::DeferredMaterialization
-    }));
-    assert_eq!(
-        registry
-            .memory_contract_surface_resolver_registrations()
-            .len(),
-        1
-    );
+    // Streamable on DeferredMaterialization across Bf16/Q4/Q8 and Resident/Sequential policies.
+    assert_eq!(implemented.len(), 6);
+    assert!(implemented
+        .iter()
+        .all(|selector| { selector.load_shape == crate::LoadShape::DeferredMaterialization }));
 }
 
 #[test]
-fn contract_surface_inventory_fails_closed_on_missing_empty_duplicate_and_wrong_provider() {
+fn contract_surface_inventory_fails_closed_on_missing_empty_and_duplicate_selectors() {
     let missing = ProviderRegistryBuilder::new()
-        .register_composed_memory_strategy(DUMMY_WEIGHTS_FREE_MEMORY_REGISTRATION)
+        .register_composed_memory_strategy(MemoryRegistration {
+            provider_id: "dummy_uncontracted_route",
+            contract: production_contract_requires_assets,
+            safety_check: crate::memory_strategy::default_registered_memory_strategy_safety_check,
+        })
         .build()
         .unwrap()
         .memory_contract_surfaces()
         .err()
-        .expect("a missing fixture must fail")
+        .expect("a missing RouteRecord memory_contract must fail")
         .to_string();
     assert!(
-        missing.contains(
-            "neither a weights-free contract-surface fixture nor a resident-only witness"
-        ),
+        missing.contains("has no RouteRecord declaring structure.memory_contract"),
         "{missing}"
     );
 
-    for (surface_specs, expected) in [
-        (
-            empty_surface_specs as fn() -> Vec<MemoryContractSurfaceSpec>,
-            "publishes no surface selectors",
-        ),
-        (duplicate_surface_specs, "repeats surface selector"),
-        (mismatched_surface_spec, "does not match its LoadSpec"),
+    const EMPTY_SELECTORS: &[MemoryContractSurfaceSelector] = &[];
+    const DUPLICATE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
+        MemoryContractSurfaceSelector {
+            tier: MemoryContractSurfaceTier::Bf16,
+            offload_policy: crate::OffloadPolicy::Resident,
+            load_shape: crate::LoadShape::EagerMaterialization,
+        },
+        MemoryContractSurfaceSelector {
+            tier: MemoryContractSurfaceTier::Bf16,
+            offload_policy: crate::OffloadPolicy::Resident,
+            load_shape: crate::LoadShape::EagerMaterialization,
+        },
+    ];
+    for (selectors, expected) in [
+        (EMPTY_SELECTORS, "publishes no surface selectors"),
+        (DUPLICATE_SELECTORS, "repeats surface selector"),
     ] {
+        let route = dummy_route_with_memory_spec(
+            "dummy_weights_free_route",
+            route_contract_spec(
+                false,
+                crate::RouteMemorySurfaceUniverse::Custom(selectors),
+                false,
+            ),
+        );
         let error = ProviderRegistryBuilder::new()
-            .register_composed_memory_strategy(DUMMY_WEIGHTS_FREE_MEMORY_REGISTRATION)
-            .register_memory_contract_fixture(MemoryContractFixtureRegistration {
-                provider_id: "dummy_weights_free_route",
-                contract: weights_free_fixture_contract,
-                surface_specs,
-            })
+            .register_route(route)
             .build()
             .unwrap()
             .memory_contract_surfaces()
@@ -955,88 +961,56 @@ fn contract_surface_inventory_fails_closed_on_missing_empty_duplicate_and_wrong_
             .to_string();
         assert!(error.contains(expected), "{error}");
     }
-
-    let wrong_provider = ProviderRegistryBuilder::new()
-        .register_composed_memory_strategy(DUMMY_WEIGHTS_FREE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(MemoryContractFixtureRegistration {
-            provider_id: "dummy_weights_free_route",
-            contract: wrong_provider_fixture_contract,
-            surface_specs: mlx_memory_contract_surface_specs,
-        })
-        .build()
-        .unwrap()
-        .memory_contract_surfaces()
-        .err()
-        .expect("a wrong-provider fixture must fail")
-        .to_string();
-    assert!(
-        wrong_provider.contains("returned contract for 'wrong_provider'"),
-        "{wrong_provider}"
-    );
 }
 
 #[test]
-fn resident_only_witnesses_are_explicit_excluded_and_mutation_checked() {
-    let orphan = ProviderRegistryBuilder::new()
-        .register_resident_only_memory_contract(DUMMY_RESIDENT_ONLY_WITNESS)
-        .build()
-        .err()
-        .expect("a resident-only witness must pair with a memory strategy")
-        .to_string();
-    assert!(
-        orphan.contains("has no matching memory strategy"),
-        "{orphan}"
+fn resident_only_routes_are_excluded_and_structurally_pinned() {
+    let route = dummy_route_with_memory_spec(
+        "dummy_weights_free_route",
+        route_contract_spec(true, crate::RouteMemorySurfaceUniverse::StandardMlx, false),
     );
-
     let registry = ProviderRegistryBuilder::new()
-        .register_composed_memory_strategy(DUMMY_WEIGHTS_FREE_MEMORY_REGISTRATION)
-        .register_resident_only_memory_contract(DUMMY_RESIDENT_ONLY_WITNESS)
+        .register_route(route)
         .build()
         .unwrap();
-    assert_eq!(
-        registry.resident_only_memory_contract_registrations().len(),
-        1
-    );
     assert!(registry.memory_contract_surfaces().unwrap().is_empty());
 
-    let overlap = ProviderRegistryBuilder::new()
-        .register_composed_memory_strategy(DUMMY_WEIGHTS_FREE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(DUMMY_WEIGHTS_FREE_CONTRACT_FIXTURE)
-        .register_resident_only_memory_contract(DUMMY_RESIDENT_ONLY_WITNESS)
-        .build()
-        .err()
-        .expect("a route cannot be both enumerated and resident-only")
-        .to_string();
-    assert!(overlap.contains("has both a contract-surface fixture and a resident-only witness"));
-
-    let duplicate = ProviderRegistryBuilder::new()
-        .register_composed_memory_strategy(DUMMY_WEIGHTS_FREE_MEMORY_REGISTRATION)
-        .register_resident_only_memory_contract(DUMMY_RESIDENT_ONLY_WITNESS)
-        .register_resident_only_memory_contract(DUMMY_RESIDENT_ONLY_WITNESS)
-        .build()
-        .err()
-        .expect("resident-only witnesses must be unique")
-        .to_string();
-    assert!(
-        duplicate.contains("duplicate resident-only memory-contract witness provider id"),
-        "{duplicate}"
-    );
-
-    let mutated = ProviderRegistryBuilder::new()
-        .register_composed_memory_strategy(DUMMY_WEIGHTS_FREE_MEMORY_REGISTRATION)
-        .register_resident_only_memory_contract(ResidentOnlyMemoryContractRegistration {
-            contract: false_resident_only_contract,
-            ..DUMMY_RESIDENT_ONLY_WITNESS
-        })
+    // Even when a resident-only route carries codec/window metadata on its spec, route
+    // derivation structurally forces Rungs 1–4 to Missing so no optimized rung can leak.
+    let shadowed = false_resident_only_route("dummy_weights_free_route");
+    let shadowed_surfaces = ProviderRegistryBuilder::new()
+        .register_route(shadowed.clone())
         .build()
         .unwrap()
         .memory_contract_surfaces()
-        .err()
-        .expect("an optimized rung cannot hide behind a resident-only witness")
-        .to_string();
+        .unwrap();
+    assert!(shadowed_surfaces.is_empty());
+    let derived = shadowed
+        .weights_free_memory_contract(&LoadSpec::new(WeightsSource::Dir("/nonexistent".into())))
+        .unwrap();
+    for strategy in [
+        MemoryStrategy::StagedResidency,
+        MemoryStrategy::BoundedDecode,
+        MemoryStrategy::BoundedAttention,
+        MemoryStrategy::BoundedTransformerResidency,
+    ] {
+        assert_eq!(
+            derived.capability(strategy).unwrap().support,
+            MemoryStrategySupport::Missing
+        );
+    }
+
+    // Contradictory resident_only + FromResidencySurface with sequential offload fails Tier 0 conformance.
+    let mut conflicting = dummy_route_with_memory_spec(
+        "dummy_weights_free_route",
+        route_contract_spec(true, crate::RouteMemorySurfaceUniverse::StandardMlx, false),
+    );
+    conflicting.structure.residency.supports_sequential_offload = true;
+    let errs = crate::route_record_conformance_errors(&conflicting);
     assert!(
-        mutated.contains("exposes BoundedDecode as Implemented"),
-        "{mutated}"
+        errs.iter()
+            .any(|e| e.contains("resident-only memory_contract cannot use FromResidencySurface")),
+        "{errs:?}"
     );
 }
 

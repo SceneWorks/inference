@@ -885,6 +885,8 @@ pub(crate) fn video_memory_contract_spec() -> gen_core::RouteMemoryContractSpec 
             clean_base_only: false,
             requires_staged_residency: false,
             decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
         pid_decode: None,
         attention: gen_core::RouteAttentionMemorySpec::Chunked {
@@ -896,10 +898,11 @@ pub(crate) fn video_memory_contract_spec() -> gen_core::RouteMemoryContractSpec 
             window_sizes: &[1],
             components: &[TransformerComponent::Both],
             requires_deferred_materialization: true,
-            requires_sequential_offload: false,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
             require_streamable_weight_plan: true,
             overlay_policy: gen_core::RouteWindowOverlayPolicy::AllowAny,
             withheld_reason: None,
+            dense_only: false,
         },
         additional_prerequisites: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
@@ -910,10 +913,13 @@ pub(crate) fn video_memory_contract_spec() -> gen_core::RouteMemoryContractSpec 
             include_transformer_window_when_implemented: false,
             include_overlay_when_resident_overlay_present: true,
             static_resident_components: &[H3_ADALN_STATIC_COMPONENT],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
         calibration: gen_core::RouteCalibrationSpec {
             weights_free: gen_core::RouteCalibrationSource::None,
             production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
         },
         architecture: gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
         phase_facts: None,
@@ -932,6 +938,8 @@ pub(crate) fn video_memory_contract_spec() -> gen_core::RouteMemoryContractSpec 
             allow_named_components: true,
         },
         lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
@@ -1191,6 +1199,7 @@ pub(crate) fn runtime_facts(
         streamable_override: Some(streamable),
         phase_facts_override: Some(phase_facts_override),
         architecture_facts_override: Some(architecture_facts(&components)),
+        resolved_quant_override: None,
     })
 }
 
