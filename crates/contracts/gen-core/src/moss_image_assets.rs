@@ -304,6 +304,41 @@ pub const MOSS_IMAGE_ASSETS: &[MossImageAssetIdentity] = &[
         bytes: 40297,
         sha256: "a8f42088bfeb12511db9354ca4d5cc21c1c4600c3df955f18df87f85d1f910bb",
     },
+    MossImageAssetIdentity {
+        repository: "akhaliq/MOSS-Image-SFT-4-steps",
+        revision: "2ded95c37a029360245926fe72e475e30039bbfb",
+        relative_path: "transformer/config.json",
+        bytes: 291,
+        sha256: "459cb46bdc49fd380303a5ad7da5e76835d87687ea5d55ed171e2058b40b73dc",
+    },
+    MossImageAssetIdentity {
+        repository: "akhaliq/MOSS-Image-SFT-4-steps",
+        revision: "2ded95c37a029360245926fe72e475e30039bbfb",
+        relative_path: "transformer/diffusion_pytorch_model-00001-of-00003.safetensors",
+        bytes: 9983931768,
+        sha256: "7211d89bb77cf92442f943d98095f3608bbe9b2fff3626ff346b17d75381b3a7",
+    },
+    MossImageAssetIdentity {
+        repository: "akhaliq/MOSS-Image-SFT-4-steps",
+        revision: "2ded95c37a029360245926fe72e475e30039bbfb",
+        relative_path: "transformer/diffusion_pytorch_model-00002-of-00003.safetensors",
+        bytes: 9966251592,
+        sha256: "38bfe30ba447486739113a3939a9aa309fcf2e0623d568aaba9674a0daf41ce3",
+    },
+    MossImageAssetIdentity {
+        repository: "akhaliq/MOSS-Image-SFT-4-steps",
+        revision: "2ded95c37a029360245926fe72e475e30039bbfb",
+        relative_path: "transformer/diffusion_pytorch_model-00003-of-00003.safetensors",
+        bytes: 379097728,
+        sha256: "f1bae2c22fa65031ffeded537711276da7b036b6b287831d9803f9c32541c6e5",
+    },
+    MossImageAssetIdentity {
+        repository: "akhaliq/MOSS-Image-SFT-4-steps",
+        revision: "2ded95c37a029360245926fe72e475e30039bbfb",
+        relative_path: "transformer/diffusion_pytorch_model.safetensors.index.json",
+        bytes: 40298,
+        sha256: "ee2779dfc7a76590598ac4a04a17c9e87a836443854d0b5fcbee8e3a7b01cf0d",
+    },
 ];
 
 /// Look up an exact identity; unknown repositories, revisions and paths never fall back.
@@ -348,13 +383,14 @@ pub fn verify_moss_image_asset(
 mod tests {
     use super::*;
     use crate::moss_image::{
-        BASE_REPO, BASE_REVISION, DMD_REPO, DMD_REVISION, SFT_REPO, SFT_REVISION,
+        BASE_REPO, BASE_REVISION, DMD_REPO, DMD_REVISION, SFT_REPO, SFT_REVISION, TURBO4_REPO,
+        TURBO4_REVISION,
     };
     use std::collections::BTreeSet;
 
     #[test]
     fn complete_unique_manifest_has_only_exact_frozen_sources() {
-        assert_eq!(MOSS_IMAGE_ASSETS.len(), 41);
+        assert_eq!(MOSS_IMAGE_ASSETS.len(), 46);
         let mut unique = BTreeSet::new();
         for a in MOSS_IMAGE_ASSETS {
             assert!(unique.insert((a.repository, a.revision, a.relative_path)));
@@ -366,7 +402,8 @@ mod tests {
             assert!([
                 (BASE_REPO, BASE_REVISION),
                 (SFT_REPO, SFT_REVISION),
-                (DMD_REPO, DMD_REVISION)
+                (DMD_REPO, DMD_REVISION),
+                (TURBO4_REPO, TURBO4_REVISION)
             ]
             .contains(&(a.repository, a.revision)));
         }

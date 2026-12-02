@@ -407,7 +407,7 @@ impl MossImageGenerator {
                 )?
             };
             let negative =
-                if matches!(r.acceleration, MossImageAcceleration::Off) && r.guidance != 1.0 {
+                if !matches!(r.acceleration, MossImageAcceleration::Dmd(_)) && r.guidance != 1.0 {
                     Some(if let Some(e) = inputs.negative {
                         text_encoder::supplied(e, &self.device)?
                     } else {
@@ -560,7 +560,10 @@ impl MossImageGenerator {
         )?;
         transformer::check_cancel(&req.cancel)?;
         let actual_steps = match &sampled.sampling {
-            MossImageSamplingReceipt::Euler { sigmas } => sigmas.len().saturating_sub(1) as u32,
+            MossImageSamplingReceipt::Euler { sigmas }
+            | MossImageSamplingReceipt::Curated { sigmas, .. } => {
+                sigmas.len().saturating_sub(1) as u32
+            }
             MossImageSamplingReceipt::Dmd { step_codes, .. } => step_codes.len() as u32,
         };
         let pag_report = r.pag.as_ref().map(|pag| pag.execution_report(actual_steps));
@@ -834,6 +837,16 @@ fn component_dtypes(mode: MossImageAcceleration, cpu: bool) -> BTreeMap<String, 
             d.insert("lora_residual".into(), MossImageDtype::F32);
         }
     }
+    if mode == MossImageAcceleration::Turbo4Fp32 {
+        for key in [
+            "transformer",
+            "time_embedding",
+            "shared_block_modulation",
+            "video_head_modulation",
+        ] {
+            d.insert(key.into(), MossImageDtype::F32);
+        }
+    }
     d
 }
 pub(crate) fn route(v: MossImageVariant) -> gen_core::RouteRecord {
@@ -863,8 +876,16 @@ pub(crate) fn route(v: MossImageVariant) -> gen_core::RouteRecord {
                 ..Default::default()
             },
             sampling: gen_core::SamplingSurface {
-                samplers: vec!["euler"],
-                schedulers: vec!["moss_training_grid"],
+                samplers: if v == MossImageVariant::Sft {
+                    MOSS_SFT_SAMPLERS.to_vec()
+                } else {
+                    vec!["euler"]
+                },
+                schedulers: if v == MossImageVariant::Sft {
+                    MOSS_SFT_SCHEDULERS.to_vec()
+                } else {
+                    vec!["moss_training_grid"]
+                },
                 guidance_methods: vec!["cfg"],
                 supports_guidance: true,
                 ..Default::default()

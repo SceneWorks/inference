@@ -159,8 +159,16 @@ fn route_for(variant: MossImageVariant) -> gen_core::RouteRecord {
                 ..Default::default()
             },
             sampling: gen_core::SamplingSurface {
-                samplers: vec!["euler"],
-                schedulers: vec!["moss_training_grid"],
+                samplers: if variant == MossImageVariant::Sft {
+                    MOSS_SFT_SAMPLERS.to_vec()
+                } else {
+                    vec!["euler"]
+                },
+                schedulers: if variant == MossImageVariant::Sft {
+                    MOSS_SFT_SCHEDULERS.to_vec()
+                } else {
+                    vec!["moss_training_grid"]
+                },
                 guidance_methods: vec!["cfg"],
                 supports_guidance: true,
                 supports_true_cfg: false,
@@ -721,7 +729,12 @@ impl MossImage {
                     .as_ref()
                     .map(|(q, codes, _)| (q, codes.as_slice())),
             }
-            .run(&noise, &request.cancel, progress)?
+            .run_with_seed(
+                &noise,
+                samples.first().and_then(|s| s.seed).unwrap_or(0),
+                &request.cancel,
+                progress,
+            )?
         };
         check(&request.cancel)?;
         mlx_gen::exec_policy::materialize(&latents)?;
@@ -737,7 +750,10 @@ impl MossImage {
             adapter_reports,
         } = receipts;
         let actual_steps = match &sampling {
-            MossImageSamplingReceipt::Euler { sigmas } => sigmas.len().saturating_sub(1) as u32,
+            MossImageSamplingReceipt::Euler { sigmas }
+            | MossImageSamplingReceipt::Curated { sigmas, .. } => {
+                sigmas.len().saturating_sub(1) as u32
+            }
             MossImageSamplingReceipt::Dmd { step_codes, .. } => step_codes.len() as u32,
         };
         let pag_report = resolved
@@ -1037,7 +1053,7 @@ fn load_dataspace(
     resolved: &MossImageResolved,
     cancel: &CancelFlag,
 ) -> Result<Option<(Array, Vec<f32>, String)>> {
-    if resolved.acceleration == MossImageAcceleration::Off {
+    if !matches!(resolved.acceleration, MossImageAcceleration::Dmd(_)) {
         return Ok(None);
     }
     let weights = read_weights(
@@ -1086,9 +1102,7 @@ fn execution_receipts(
             mix_matrix_sha256: digest.clone(),
         }
     } else {
-        MossImageSamplingReceipt::Euler {
-            sigmas: moss_image_schedule(resolved.steps, resolved.shift, resolved.training_shift)?,
-        }
+        resolved.ordinary_sampling_receipt()?
     };
     let mut dtypes: BTreeMap<String, MossImageDtype> = [
         ("transformer", MossImageDtype::Bf16),
@@ -1113,7 +1127,7 @@ fn execution_receipts(
         ] {
             dtypes.insert(key.into(), MossImageDtype::F32);
         }
-        if resolved.acceleration == MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32) {
+        if resolved.acceleration.is_full_fp32() {
             dtypes.insert("transformer".into(), MossImageDtype::F32);
         } else {
             dtypes.insert("lora_residual".into(), MossImageDtype::F32);

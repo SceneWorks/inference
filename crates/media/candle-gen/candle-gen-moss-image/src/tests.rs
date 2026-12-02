@@ -1499,3 +1499,95 @@ fn training_dmd_overlay_matches_generation_without_changing_parent() {
     #[cfg(feature = "model-inference-proof")]
     println!("MODEL_INFERENCE_BODY_COMPLETED tests::training_dmd_overlay_matches_generation_without_changing_parent");
 }
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn sft_sampling_choices_execute_the_native_graph_and_turbo4_is_euler() {
+    let d = fixture("fixture.json");
+    let g = geometry(&d);
+    let model = Transformer::load(&weights(&d["weights"], DType::F32), g, None).unwrap();
+    let context = tensor(&d["inputs"]["encoder_hidden_states"], DType::F32)
+        .narrow(0, 0, 1)
+        .unwrap();
+    let positive = crate::text_encoder::Conditioning {
+        rows: vec![context],
+        receipts: vec![],
+    };
+    let request = GenerationRequest {
+        width: 32,
+        height: 32,
+        steps: Some(4),
+        guidance: Some(1.0),
+        seed: Some(42),
+        ..Default::default()
+    };
+    let mut reference = None;
+    for sampler in ["euler", "er_sde"] {
+        for scheduler in [
+            "moss_training_grid",
+            "simple",
+            "beta",
+            "normal",
+            "sgm_uniform",
+        ] {
+            let req = GenerationRequest {
+                sampler: Some(sampler.into()),
+                scheduler: Some(scheduler.into()),
+                ..request.clone()
+            };
+            let resolved = MossImageResolved::resolve(MossImageVariant::Sft, &req).unwrap();
+            let run = || {
+                crate::pipeline::sample_graph(
+                    &model,
+                    None,
+                    &req,
+                    &resolved,
+                    MossImageAdvancedInputs::default(),
+                    &positive,
+                    None,
+                    &mut |_| {},
+                )
+                .unwrap()
+            };
+            let first = run();
+            let second = run();
+            let observed = __model_proof_output!(first.latents.contiguous()).unwrap();
+            let values = loader::tensor_f32(&observed).unwrap();
+            assert!(values.iter().all(|v| v.is_finite()));
+            assert_eq!(
+                values,
+                loader::tensor_f32(&second.latents).unwrap(),
+                "seeded {sampler}/{scheduler}"
+            );
+            assert_eq!(
+                first.sampling,
+                resolved.ordinary_sampling_receipt().unwrap()
+            );
+            if sampler == "euler" && scheduler == "moss_training_grid" {
+                reference = Some(values);
+            }
+        }
+    }
+    let mut turbo = request.clone();
+    turbo.extensions.moss_image = Some(gen_core::MossImageExtension::from_options(
+        MossImageOptions {
+            acceleration: MossImageAcceleration::Turbo4Fp32,
+            ..Default::default()
+        },
+    ));
+    let resolved = MossImageResolved::resolve(MossImageVariant::Sft, &turbo).unwrap();
+    let out = crate::pipeline::sample_graph(
+        &model,
+        None,
+        &turbo,
+        &resolved,
+        MossImageAdvancedInputs::default(),
+        &positive,
+        None,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(Some(loader::tensor_f32(&out.latents).unwrap()), reference);
+    #[cfg(feature = "model-inference-proof")]
+    println!("MODEL_INFERENCE_BODY_COMPLETED tests::sft_sampling_choices_execute_the_native_graph_and_turbo4_is_euler");
+}

@@ -13,7 +13,10 @@ pub use crate::moss_image_assets::{
     moss_image_asset, verify_moss_image_asset, MossImageAssetIdentity, MOSS_IMAGE_ASSETS,
 };
 use crate::{Error, GenerationRequest, Image, Result};
-pub use policy::{moss_image_pag_capability, MOSS_IMAGE_DEFAULT_PAG_LAYERS, MOSS_IMAGE_NUM_BLOCKS};
+pub use policy::{
+    moss_image_pag_capability, MOSS_IMAGE_DEFAULT_PAG_LAYERS, MOSS_IMAGE_NUM_BLOCKS,
+    MOSS_SFT_SAMPLERS, MOSS_SFT_SCHEDULERS,
+};
 
 pub const BASE_REPO: &str = "OpenMOSS-Team/MOSS-Image-Base";
 pub const BASE_REVISION: &str = "1ceede80badddd6a7812069619edaa5633587192";
@@ -27,6 +30,9 @@ pub const LICENSE: &str = "Apache-2.0";
 /// Optional immutable components. Include their exact pins and acceleration policy in cache keys.
 /// Exact SFT snapshot supplying shared encoder/tokenizer/VAE/scheduler for either DiT variant.
 pub const MOSS_SHARED_SNAPSHOT_COMPONENT: &str = "moss-shared-snapshot";
+pub const TURBO4_REPO: &str = "akhaliq/MOSS-Image-SFT-4-steps";
+pub const TURBO4_REVISION: &str = "2ded95c37a029360245926fe72e475e30039bbfb";
+pub const TURBO4_TRANSFORMER_COMPONENT: &str = "moss-turbo4-transformer";
 pub const DMD_LORA_COMPONENT: &str = "moss-dmd-lora";
 pub const DMD_TIME_COMPONENT: &str = "moss-dmd-time";
 pub const DMD_DATASPACE_COMPONENT: &str = "moss-dmd-dataspace";
@@ -86,7 +92,31 @@ pub enum MossImageAcceleration {
     #[default]
     Off,
     Dmd(MossDmdPrecision),
+    Turbo4Fp32,
 }
+impl MossImageAcceleration {
+    pub fn is_full_fp32(self) -> bool {
+        matches!(
+            self,
+            Self::Dmd(MossDmdPrecision::FullFp32) | Self::Turbo4Fp32
+        )
+    }
+    pub fn transformer_component(self) -> &'static str {
+        if self == Self::Turbo4Fp32 {
+            TURBO4_TRANSFORMER_COMPONENT
+        } else {
+            DMD_TRANSFORMER_COMPONENT
+        }
+    }
+    pub fn transformer_source(self) -> (&'static str, &'static str) {
+        if self == Self::Turbo4Fp32 {
+            (TURBO4_REPO, TURBO4_REVISION)
+        } else {
+            (DMD_REPO, DMD_REVISION)
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MossSkipLayerGuidance {
     pub layers: Vec<u32>,
@@ -124,6 +154,8 @@ pub struct MossImageResolved {
     pub guidance: f32,
     pub shift: f32,
     pub training_shift: f32,
+    pub sampler: Option<String>,
+    pub scheduler: Option<String>,
     pub max_sequence_length: u32,
     pub uncond_skip_layers: Vec<u32>,
     pub slg: Option<MossSkipLayerGuidance>,
@@ -149,6 +181,7 @@ impl From<MossImageAcceleration> for policy::MossImageAcceleration {
     fn from(value: MossImageAcceleration) -> Self {
         match value {
             MossImageAcceleration::Off => Self::Off,
+            MossImageAcceleration::Turbo4Fp32 => Self::Turbo4Fp32,
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) => {
                 Self::Dmd(policy::MossDmdPrecision::UnmergedBf16)
             }
@@ -162,6 +195,7 @@ impl From<policy::MossImageAcceleration> for MossImageAcceleration {
     fn from(value: policy::MossImageAcceleration) -> Self {
         match value {
             policy::MossImageAcceleration::Off => Self::Off,
+            policy::MossImageAcceleration::Turbo4Fp32 => Self::Turbo4Fp32,
             policy::MossImageAcceleration::Dmd(policy::MossDmdPrecision::UnmergedBf16) => {
                 Self::Dmd(MossDmdPrecision::UnmergedBf16)
             }
@@ -224,6 +258,8 @@ impl From<MossImageResolved> for policy::MossImageResolved {
             guidance: value.guidance,
             shift: value.shift,
             training_shift: value.training_shift,
+            sampler: value.sampler,
+            scheduler: value.scheduler,
             max_sequence_length: value.max_sequence_length,
             uncond_skip_layers: value.uncond_skip_layers,
             slg: value.slg.map(Into::into),
@@ -240,6 +276,8 @@ impl From<policy::MossImageResolved> for MossImageResolved {
             guidance: value.guidance,
             shift: value.shift,
             training_shift: value.training_shift,
+            sampler: value.sampler,
+            scheduler: value.scheduler,
             max_sequence_length: value.max_sequence_length,
             uncond_skip_layers: value.uncond_skip_layers,
             slg: value.slg.map(Into::into),
@@ -302,6 +340,37 @@ impl MossImageResolved {
         policy::MossImageResolved::resolve(variant.into(), &moss_policy_request(request))
             .map(Into::into)
             .map_err(|error| Error::Unsupported(error.to_string()))
+    }
+    /// Resolve ordinary generation schedules through the shared flow scheduler implementations.
+    pub fn sigmas(&self) -> Result<Vec<f32>> {
+        if self
+            .scheduler
+            .as_deref()
+            .is_some_and(|name| !policy::MOSS_SFT_SCHEDULERS.contains(&name))
+        {
+            return Err(Error::Unsupported("unsupported MOSS scheduler".into()));
+        }
+        // The author grid already includes both shifts. Preserve its snapping exactly, and
+        // let the shared resolver apply the effective generation shift to curated schedules.
+        let native = moss_image_schedule(self.steps, self.shift, self.training_shift)?;
+        crate::sampling::flow_schedule_with_shift(
+            self.scheduler.as_deref(),
+            self.shift.ln(),
+            None,
+            self.steps as usize,
+            &native,
+        )
+    }
+
+    pub fn ordinary_sampling_receipt(&self) -> Result<MossImageSamplingReceipt> {
+        let sigmas = self.sigmas()?;
+        Ok(match &self.sampler {
+            None => MossImageSamplingReceipt::Euler { sigmas },
+            Some(sampler) => MossImageSamplingReceipt::Curated {
+                sampler: sampler.clone(),
+                sigmas,
+            },
+        })
     }
     pub fn skipping_active(&self, step: usize, actual_steps: usize) -> bool {
         policy::MossImageResolved::from(self.clone()).skipping_active(step, actual_steps)
@@ -590,6 +659,10 @@ pub enum MossImageSamplingReceipt {
     Euler {
         sigmas: Vec<f32>,
     },
+    Curated {
+        sampler: String,
+        sigmas: Vec<f32>,
+    },
     Dmd {
         step_codes: Vec<f32>,
         mix_matrix_sha256: String,
@@ -759,7 +832,7 @@ fn receipt_asset_paths(mode: MossImageAcceleration) -> BTreeMap<(MossImageAssetR
         }
     }
     match mode {
-        MossImageAcceleration::Off => (),
+        MossImageAcceleration::Off | MossImageAcceleration::Turbo4Fp32 => (),
         MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) => {
             result.insert((MossImageAssetRole::DmdLora, "lora.safetensors".into()), ());
             result.insert(
@@ -844,6 +917,11 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
             {
                 (DMD_REPO, DMD_REVISION)
             }
+            MossImageAssetRole::Transformer
+                if r.acceleration == MossImageAcceleration::Turbo4Fp32 =>
+            {
+                (TURBO4_REPO, TURBO4_REVISION)
+            }
             MossImageAssetRole::Transformer => (r.variant.repository(), r.variant.revision()),
             MossImageAssetRole::DmdLora
             | MossImageAssetRole::DmdTime
@@ -860,10 +938,20 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
         "receipt omits consumed config/shard/tokenizer/auxiliary assets",
     )?;
     let actual_steps = match (&data.sampling, r.acceleration) {
-        (MossImageSamplingReceipt::Euler { sigmas }, MossImageAcceleration::Off) => {
+        (
+            MossImageSamplingReceipt::Euler { sigmas },
+            MossImageAcceleration::Off | MossImageAcceleration::Turbo4Fp32,
+        ) => {
             require(
-                *sigmas == moss_image_schedule(r.steps, r.shift, r.training_shift)?,
+                r.sampler.is_none() && *sigmas == r.sigmas()?,
                 "receipt sigma schedule differs from effective controls",
+            )?;
+            (sigmas.len() - 1) as u32
+        }
+        (MossImageSamplingReceipt::Curated { sampler, sigmas }, MossImageAcceleration::Off) => {
+            require(
+                r.sampler.as_ref() == Some(sampler) && *sigmas == r.sigmas()?,
+                "receipt sampler/schedule differs from effective controls",
             )?;
             (sigmas.len() - 1) as u32
         }
@@ -968,6 +1056,16 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
             expected_types.insert("transformer".into(), MossImageDtype::F32);
         } else {
             expected_types.insert("lora_residual".into(), MossImageDtype::F32);
+        }
+    }
+    if r.acceleration == MossImageAcceleration::Turbo4Fp32 {
+        for key in [
+            "transformer",
+            "time_embedding",
+            "shared_block_modulation",
+            "video_head_modulation",
+        ] {
+            expected_types.insert(key.into(), MossImageDtype::F32);
         }
     }
     if data.execution_device == MossImageExecutionDevice::Cpu {
@@ -1107,6 +1205,34 @@ mod execution_receipt_tests {
     use super::*;
     use crate::Progress;
     const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    #[test]
+    fn sampling_menus_use_shared_flow_schedules_and_preserve_the_shifted_author_grid() {
+        let mut resolved =
+            MossImageResolved::resolve(MossImageVariant::Sft, &GenerationRequest::default())
+                .unwrap();
+        resolved.shift = 7.0;
+        resolved.training_shift = 1.4;
+        let native =
+            moss_image_schedule(resolved.steps, resolved.shift, resolved.training_shift).unwrap();
+        assert_eq!(resolved.sigmas().unwrap(), native);
+        for name in policy::MOSS_SFT_SCHEDULERS {
+            resolved.scheduler = Some((*name).into());
+            let expected = crate::sampling::flow_schedule_with_shift(
+                Some(name),
+                resolved.shift.ln(),
+                None,
+                resolved.steps as usize,
+                &native,
+            )
+            .unwrap();
+            assert_eq!(resolved.sigmas().unwrap(), expected, "{name}");
+            if *name == "moss_training_grid" {
+                assert_eq!(expected, native);
+            }
+        }
+        resolved.scheduler = Some("karras".into());
+        assert!(resolved.sigmas().is_err());
+    }
     fn example(mode: MossImageAcceleration) -> MossImageExecutionData {
         let resolved = MossImageResolved::resolve(
             MossImageVariant::Sft,

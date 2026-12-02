@@ -221,30 +221,34 @@ fn transformer_config_with_check(
     check: &mut dyn FnMut() -> gen_core::Result<()>,
 ) -> gen_core::Result<MossImageConfig> {
     check()?;
-    Ok(if selection.is_none() {
-        // No DiT is allocated at construction. Every explicit request authenticates its
-        // selected published config before renderer construction (sc-26325 / F-279).
-        MossImageConfig::default()
-    } else if selection == Some(MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32)) {
-        let source = spec.components.get(DMD_TRANSFORMER_COMPONENT).ok_or_else(||gen_core::Error::Unsupported("MOSS full_fp32 needs prepared published moss-dmd-transformer/dataspace; provision frozen full FP32 DMD assets".into()))?;
+    let Some(mode) = selection else {
+        // Construction authenticates shared inputs; each request selects its transformer.
+        return Ok(MossImageConfig::default());
+    };
+    if mode.is_full_fp32() {
+        let component = mode.transformer_component();
+        let source = spec.components.get(component).ok_or_else(|| {
+            gen_core::Error::Unsupported(format!("MOSS selected FP32 mode requires {component}"))
+        })?;
         let dir = root(source)?;
         let path = if dir.file_name().is_some_and(|n| n == "transformer") {
             dir.join("config.json")
         } else {
             dir.join("transformer/config.json")
         };
+        let (repository, revision) = mode.transformer_source();
         MossImageConfig::from_json(
             &Asset::new_with_check(
                 spec,
                 path,
                 MossImageAssetRole::Transformer,
-                DMD_REPO,
-                DMD_REVISION,
+                repository,
+                revision,
                 "transformer/config.json",
                 check,
             )?
             .json()?,
-        )?
+        )
     } else {
         MossImageConfig::from_json(
             &ordinary
@@ -252,15 +256,15 @@ fn transformer_config_with_check(
                 .find(|a| a.relative == "transformer/config.json")
                 .expect("static path")
                 .json()?,
-        )?
-    })
+        )
+    }
 }
+
 fn snapshot_files(selection: Option<MossImageAcceleration>) -> impl Iterator<Item = &'static str> {
     SNAPSHOT_FILES.iter().copied().filter(move |relative| {
         *relative != "LICENSE"
             && (!relative.starts_with("transformer/")
-                || selection
-                    .is_some_and(|m| m != MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32)))
+                || selection.is_some_and(|m| !m.is_full_fp32()))
     })
 }
 impl Sources {
@@ -365,10 +369,11 @@ impl Sources {
         }
         let shared_only = selection.is_none();
         let mode = selection.unwrap_or(MossImageAcceleration::Off);
-        let full_fp32 = mode == MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32);
+        let full_fp32 = mode.is_full_fp32();
         let unmerged = mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16);
         let required: &[&str] = match mode {
             MossImageAcceleration::Off => &[],
+            MossImageAcceleration::Turbo4Fp32 => &[TURBO4_TRANSFORMER_COMPONENT],
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) => &[
                 DMD_LORA_COMPONENT,
                 DMD_TIME_COMPONENT,
@@ -406,6 +411,7 @@ impl Sources {
             DMD_TIME_COMPONENT,
             DMD_DATASPACE_COMPONENT,
             DMD_TRANSFORMER_COMPONENT,
+            TURBO4_TRANSFORMER_COMPONENT,
         ];
         if spec
             .components
@@ -560,7 +566,7 @@ impl Sources {
         } else {
             None
         };
-        let data = if mode != MossImageAcceleration::Off {
+        let data = if matches!(mode, MossImageAcceleration::Dmd(_)) {
             optional_file(
                 spec,
                 DMD_DATASPACE_COMPONENT,
@@ -590,7 +596,7 @@ impl Sources {
         };
         let full = if let Some(source) = spec
             .components
-            .get(DMD_TRANSFORMER_COMPONENT)
+            .get(mode.transformer_component())
             .filter(|_| full_fp32)
         {
             let p = root(source)?;
@@ -600,21 +606,21 @@ impl Sources {
                 p.join("transformer")
             };
             let mut assets = Vec::new();
-            for name in [
-                "config.json",
-                "diffusion_pytorch_model.safetensors.index.json",
-                "diffusion_pytorch_model-00001-of-00004.safetensors",
-                "diffusion_pytorch_model-00002-of-00004.safetensors",
-                "diffusion_pytorch_model-00003-of-00004.safetensors",
-                "diffusion_pytorch_model-00004-of-00004.safetensors",
-            ] {
+            let (repository, revision) = mode.transformer_source();
+            for asset in MOSS_IMAGE_ASSETS.iter().filter(|a| {
+                a.repository == repository && a.relative_path.starts_with("transformer/")
+            }) {
+                let name = asset
+                    .relative_path
+                    .strip_prefix("transformer/")
+                    .expect("prefix");
                 assets.push(Asset::new_with_check(
                     spec,
                     p.join(name),
                     MossImageAssetRole::Transformer,
-                    DMD_REPO,
-                    DMD_REVISION,
-                    &format!("transformer/{name}"),
+                    repository,
+                    revision,
+                    asset.relative_path,
                     check,
                 )?);
             }
@@ -625,9 +631,11 @@ impl Sources {
                 &assets,
                 MossImageAssetRole::Transformer,
             )?;
-            assets.push(data.ok_or_else(|| {
-                gen_core::Error::Unsupported("MOSS full FP32 DMD requires dataspace".into())
-            })?);
+            if mode != MossImageAcceleration::Turbo4Fp32 {
+                assets.push(data.ok_or_else(|| {
+                    gen_core::Error::Unsupported("MOSS full FP32 DMD requires dataspace".into())
+                })?);
+            }
             headers.extend(validate_source_dtypes(&assets, check)?);
             Some(assets)
         } else {
@@ -728,7 +736,7 @@ impl Sources {
         match mode {
             MossImageAcceleration::Off=>(),
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16)=>a.extend(self.mixed.clone().ok_or_else(||gen_core::Error::Unsupported("MOSS unmerged_bf16 needs prepared moss-dmd-lora/time/dataspace; provision frozen DMD assets".into()))?),
-            MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32)=>{a.retain(|a|a.role!=MossImageAssetRole::Transformer);a.extend(self.full.clone().ok_or_else(||gen_core::Error::Unsupported("MOSS full_fp32 needs prepared published moss-dmd-transformer/dataspace; provision frozen full FP32 DMD assets".into()))?);}
+            MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32) | MossImageAcceleration::Turbo4Fp32 =>{a.retain(|a|a.role!=MossImageAssetRole::Transformer);a.extend(self.full.clone().ok_or_else(||gen_core::Error::Unsupported("MOSS full_fp32 needs prepared published moss-dmd-transformer/dataspace; provision frozen full FP32 DMD assets".into()))?);}
         }
         for asset in &a {
             asset.pin.verify_unchanged()?;
@@ -1019,11 +1027,12 @@ fn validate_source_dtypes(
         .filter(|a| a.relative.ends_with(".safetensors"))
     {
         check()?;
-        let expected = if a.repo == DMD_REPO || a.role == MossImageAssetRole::Vae {
-            weightsmeta::Dtype::F32
-        } else {
-            weightsmeta::Dtype::BF16
-        };
+        let expected =
+            if a.repo == DMD_REPO || a.repo == TURBO4_REPO || a.role == MossImageAssetRole::Vae {
+                weightsmeta::Dtype::F32
+            } else {
+                weightsmeta::Dtype::BF16
+            };
         let headers = asset_headers(a, check)?;
         if a.repo != IMPORTED_TRANSFORMER_REPOSITORY
             && headers.iter().any(|h| {

@@ -315,8 +315,7 @@ fn snapshot_files(selection: Option<MossImageAcceleration>) -> impl Iterator<Ite
     SNAPSHOT_FILES.iter().copied().filter(move |relative| {
         *relative != "LICENSE"
             && (!relative.starts_with("transformer/")
-                || selection
-                    .is_some_and(|m| m != MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32)))
+                || selection.is_some_and(|m| !m.is_full_fp32()))
     })
 }
 fn transformer_config(
@@ -327,7 +326,7 @@ fn transformer_config(
     if selection.is_none() {
         return Ok(MossImageConfig::default());
     }
-    let assets = if selection == Some(MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32)) {
+    let assets = if selection.is_some_and(MossImageAcceleration::is_full_fp32) {
         optional
     } else {
         ordinary
@@ -381,10 +380,11 @@ impl Sources {
                 )?,
             );
         }
-        if self
-            .ordinary
-            .iter()
-            .any(|asset| asset.repo == IMPORTED_TRANSFORMER_REPOSITORY)
+        if self.selection == Some(MossImageAcceleration::Turbo4Fp32)
+            || self
+                .ordinary
+                .iter()
+                .any(|asset| asset.repo == IMPORTED_TRANSFORMER_REPOSITORY)
         {
             return Ok(
                 crate::memory_strategy::request_workspace_bytes_with_staging(
@@ -519,7 +519,7 @@ impl Sources {
             ));
         }
         let mode = selection.unwrap_or(MossImageAcceleration::Off);
-        let full = mode == MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32);
+        let full = mode.is_full_fp32();
         if variant == MossImageVariant::Base && mode != MossImageAcceleration::Off {
             return Err(Error::Unsupported("MOSS DMD requires SFT".into()));
         }
@@ -562,6 +562,7 @@ impl Sources {
                 DMD_TIME_COMPONENT,
                 DMD_DATASPACE_COMPONENT,
                 DMD_TRANSFORMER_COMPONENT,
+                TURBO4_TRANSFORMER_COMPONENT,
             ]
             .contains(&key.as_str())
             {
@@ -688,7 +689,7 @@ impl Sources {
         }
         if let Some(source) = spec
             .components
-            .get(DMD_TRANSFORMER_COMPONENT)
+            .get(mode.transformer_component())
             .filter(|_| full)
         {
             let path = dir(source)?;
@@ -698,15 +699,15 @@ impl Sources {
             } else {
                 path
             };
-            for asset in MOSS_IMAGE_ASSETS
-                .iter()
-                .filter(|a| a.repository == DMD_REPO && a.relative_path.starts_with("transformer/"))
-            {
+            for asset in MOSS_IMAGE_ASSETS.iter().filter(|a| {
+                a.repository == mode.transformer_source().0
+                    && a.relative_path.starts_with("transformer/")
+            }) {
                 optional.push(Asset::capture_with_check(
                     spec,
                     root.join(asset.relative_path),
-                    DMD_REPO,
-                    DMD_REVISION,
+                    mode.transformer_source().0,
+                    mode.transformer_source().1,
                     asset.relative_path,
                     MossImageAssetRole::Transformer,
                     check,
@@ -819,7 +820,7 @@ impl Sources {
                 "MOSS prepared source mode mismatch".into(),
             ));
         }
-        let full = mode == MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32);
+        let full = mode.is_full_fp32();
         let mut assets: Vec<_> = self
             .ordinary
             .iter()
@@ -834,7 +835,9 @@ impl Sources {
                     DMD_LORA_COMPONENT => a.role == MossImageAssetRole::DmdLora,
                     DMD_TIME_COMPONENT => a.role == MossImageAssetRole::DmdTime,
                     DMD_DATASPACE_COMPONENT => a.role == MossImageAssetRole::DmdDataspace,
-                    DMD_TRANSFORMER_COMPONENT => a.role == MossImageAssetRole::Transformer,
+                    DMD_TRANSFORMER_COMPONENT | TURBO4_TRANSFORMER_COMPONENT => {
+                        a.role == MossImageAssetRole::Transformer
+                    }
                     _ => false,
                 })
                 .collect();
@@ -899,7 +902,7 @@ impl Sources {
         for key in native_keys.iter().filter(|key| !key.ends_with(".weight")) {
             let _ = weights.get(key);
         }
-        let dtype = if mode == MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32) {
+        let dtype = if mode.is_full_fp32() {
             Dtype::Float32
         } else {
             Dtype::Bfloat16
