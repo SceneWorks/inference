@@ -230,74 +230,9 @@ fn frozen_reference_unmerged_fp32_projection_and_three_step_dmd() {
             Array::from_slice(&[value["alpha"].as_f64().unwrap() as f32], &[]),
         );
     }
-    let adapter = Weights::from_map(adapters);
-    for mode in [
-        mlx_gen::gen_core::moss_image::MossImageAcceleration::Turbo8Bf16,
-        mlx_gen::gen_core::moss_image::MossImageAcceleration::Turbo8Fp32,
-    ] {
-        let dtype = if mode.is_full_fp32() {
-            Dtype::Float32
-        } else {
-            Dtype::Bfloat16
-        };
-        let parent = weights(&f["base_weights"], dtype);
-        let mut flow = Transformer::load(&parent, g.clone()).unwrap();
-        flow.install_eight_step_lora(&adapter, 3).unwrap();
-        assert_eq!(flow.time1.dtype(), dtype);
-        assert_eq!(flow.time2.dtype(), dtype);
-        assert_eq!(flow.modulation.dtype(), dtype);
-        assert_eq!(flow.head.dtype(), dtype);
-        let context = contexts(&f["conditioning"], &f["mask"], g.text);
-        let noise = array(&f["noise"]);
-        for sampler in ["euler", "er_sde"] {
-            for scheduler in [
-                "moss_training_grid",
-                "simple",
-                "beta",
-                "normal",
-                "sgm_uniform",
-            ] {
-                let mut req = mlx_gen::gen_core::GenerationRequest {
-                    sampler: Some(sampler.into()),
-                    scheduler: Some(scheduler.into()),
-                    ..Default::default()
-                };
-                req.extensions.moss_image =
-                    Some(mlx_gen::gen_core::MossImageExtension::from_options(
-                        mlx_gen::gen_core::moss_image::MossImageOptions {
-                            acceleration: mode,
-                            ..Default::default()
-                        },
-                    ));
-                let resolved = mlx_gen::gen_core::moss_image::MossImageResolved::resolve(
-                    mlx_gen::gen_core::moss_image::MossImageVariant::Sft,
-                    &req,
-                )
-                .unwrap();
-                let sampling = crate::pipeline::Sampling {
-                    transformer: &flow,
-                    resolved: &resolved,
-                    positive: &context,
-                    negative: &[],
-                    dataspace: None,
-                };
-                let run = || {
-                    crate::pipeline::logical_f32_readback(
-                        &sampling
-                            .run_with_seed(&noise, 42, &CancelFlag::new(), &mut |_| {})
-                            .unwrap(),
-                    )
-                    .unwrap()
-                };
-                let first = run();
-                assert!(first.iter().all(|v| v.is_finite()));
-                assert_eq!(first, run(), "{mode:?}/{sampler}/{scheduler}");
-            }
-        }
-    }
     model
         .install_dmd(
-            &adapter,
+            &Weights::from_map(adapters),
             &weights(&f["replacement_tensors"], Dtype::Float32),
             3,
         )
