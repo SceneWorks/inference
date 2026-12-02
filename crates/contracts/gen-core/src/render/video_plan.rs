@@ -251,24 +251,6 @@ impl VideoInputs {
     }
 }
 
-/// The worker can reapply independently declared execution domains after mutable scope
-/// configuration. Their generation-time checks remain with the provider.
-fn same_ladder(actual: Option<GenerationMemory>, selected: Option<GenerationMemory>) -> bool {
-    if actual == selected {
-        return true;
-    }
-    let Some(mut actual) = actual else {
-        return false;
-    };
-    let domains = (
-        actual.graph_eval_cadence.take(),
-        actual.ffn_chunk.take(),
-        actual.cfg_batching.take(),
-        actual.prefix_kv_cache.take(),
-    );
-    domains != (None, None, None, None) && actual == selected.unwrap_or_default()
-}
-
 #[derive(Clone, Debug)]
 pub struct VideoRenderPlan {
     registration: VideoPlanRegistration,
@@ -375,7 +357,8 @@ impl VideoRenderPlan {
         let mut load = self.load.clone();
         load.sequential_offload = spec.offload_policy == crate::OffloadPolicy::Sequential;
         if self.bound
-            || (context.is_none() && !same_ladder(req.memory, self.memory))
+            || (context.is_none()
+                && !GenerationMemory::ladder_eq(req.memory.as_ref(), self.memory.as_ref()))
             || load != RenderLoadBinding::from_video_spec(spec)
             || self.inputs != VideoInputs::from_request(req)?
             || context.is_some_and(|c| {
@@ -609,7 +592,7 @@ impl VideoRenderPlan {
         has_admission_handle: bool,
     ) -> Result<()> {
         if !self.bound
-            || !same_ladder(req.memory, self.memory)
+            || !GenerationMemory::ladder_eq(req.memory.as_ref(), self.memory.as_ref())
             || self.inputs != VideoInputs::from_request(req)?
             || self.context.as_ref().is_some_and(|c| {
                 let optimized = c.selection.strategy.is_optimized();
@@ -617,10 +600,13 @@ impl VideoRenderPlan {
                     optimized || contract.is_some_and(crate::generator::requires_memory_execution);
                 (needs_admission && !has_admission_handle)
                     || match contract {
-                        Some(contract) => {
-                            !same_ladder(req.memory, contract.generation_memory(&c.selection))
+                        Some(contract) => !GenerationMemory::ladder_eq(
+                            req.memory.as_ref(),
+                            contract.generation_memory(&c.selection).as_ref(),
+                        ),
+                        None => {
+                            optimized || !GenerationMemory::ladder_eq(req.memory.as_ref(), None)
                         }
-                        None => optimized || !same_ladder(req.memory, None),
                     }
             })
         {

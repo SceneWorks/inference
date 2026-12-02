@@ -1892,21 +1892,6 @@ pub(crate) struct AdmissionRegistry {
     inner: Arc<Mutex<AdmissionState>>,
 }
 
-fn same_ladder(lhs: Option<GenerationMemory>, rhs: Option<GenerationMemory>) -> bool {
-    let normalize = |m: GenerationMemory| GenerationMemory {
-        stage_residency: m.stage_residency,
-        tile_vae_decode: m.tile_vae_decode,
-        decode_tile_edge: m.decode_tile_edge,
-        decode_overlap: m.decode_overlap,
-        chunk_attention: m.chunk_attention,
-        attention_chunk_size: m.attention_chunk_size,
-        stream_transformer_blocks: m.stream_transformer_blocks,
-        transformer_window_size: m.transformer_window_size,
-        ..GenerationMemory::default()
-    };
-    lhs.map(normalize) == rhs.map(normalize)
-}
-
 impl AdmissionRegistry {
     pub(crate) fn new() -> Self {
         Self {
@@ -1975,7 +1960,10 @@ impl AdmissionRegistry {
         if active.token != token
             || active.consumed
             || binding.geometry != active.context.geometry
-            || !same_ladder(effective_memory, active.expected_memory)
+            || !GenerationMemory::ladder_eq(
+                effective_memory.as_ref(),
+                active.expected_memory.as_ref(),
+            )
             || binding.use_pid != active.context.use_pid
         {
             return Err(gen_core::Error::Unsupported(
@@ -1988,9 +1976,7 @@ impl AdmissionRegistry {
 
     pub(crate) fn consume_for_generate(&self, request: &GenerationRequest) -> gen_core::Result<()> {
         let mut state = candle_gen::lock_recover(&self.inner);
-        let constrained = request
-            .memory
-            .is_some_and(|memory| memory != GenerationMemory::default());
+        let constrained = !GenerationMemory::ladder_eq(request.memory.as_ref(), None);
         let Some(active) = state.active.as_mut() else {
             return if constrained {
                 Err(gen_core::Error::Unsupported(
@@ -2029,33 +2015,31 @@ pub(crate) fn prepare_bound_execution(
     context: &MemoryRunContext,
     admission: AdmissionRegistry,
 ) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
-    let token = admission.begin_execution(contract, context)?;
     let lifetimes = kolors_component_lifetimes();
-    let admission_for_apply = admission.clone();
-    let admission_for_cleanup = admission;
-    let sync_device = device.clone();
-    candle_gen::request_scope::prepare_candle_execution_with_cleanup(
-        MemorySafetyDecision::Accept,
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
         crate::MODEL_ID,
-        device,
+        device.clone(),
         contract,
         context,
-        move |_| {
+    )?
+    .with_component_lifetimes(Some(lifetimes));
+    let token = admission.begin_execution(contract, context)?;
+    let admission_for_apply = admission.clone();
+    let admission_for_cleanup = admission;
+    let sync_device = device;
+    Ok(Some(
+        plan.with_on_apply(move |execution, request| {
+            admission_for_apply.configure_execution(token, execution, request)
+        })
+        .into_handle_with_action(move |_| {
             let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
                 &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
             )
             .map_err(candle_gen::gen_core::Error::from);
             admission_for_cleanup.abandon(token);
             sync
-        },
-        move |plan| {
-            Ok(plan
-                .with_component_lifetimes(Some(lifetimes))
-                .with_on_apply(move |execution, request| {
-                    admission_for_apply.configure_execution(token, execution, request)
-                }))
-        },
-    )
+        }),
+    ))
 }
 
 #[cfg(test)]

@@ -1261,7 +1261,10 @@ impl Flux2AdmissionRegistry {
             || binding.geometry != active.context.geometry
             || binding.use_pid != active.context.use_pid
             || binding.has_phases != active.context.has_phases
-            || !same_ladder(effective_memory, active.expected_memory)
+            || !GenerationMemory::ladder_eq(
+                effective_memory.as_ref(),
+                active.expected_memory.as_ref(),
+            )
         {
             return Err(gen_core::Error::Unsupported(format!(
                 "{}: stale or changed memory execution request",
@@ -1282,9 +1285,7 @@ impl Flux2AdmissionRegistry {
 
     pub(crate) fn consume_for_generate(&self, request: &GenerationRequest) -> gen_core::Result<()> {
         let mut state = candle_gen::lock_recover(&self.inner);
-        let constrained = request
-            .memory
-            .is_some_and(|memory| memory != GenerationMemory::default());
+        let constrained = !GenerationMemory::ladder_eq(request.memory.as_ref(), None);
         let Some(active) = state.active.as_mut() else {
             return if constrained {
                 Err(gen_core::Error::Unsupported(format!(
@@ -1343,23 +1344,6 @@ impl Flux2AdmissionRegistry {
         {
             state.active = None;
         }
-    }
-}
-
-fn same_ladder(actual: Option<GenerationMemory>, expected: Option<GenerationMemory>) -> bool {
-    match (actual, expected) {
-        (None, None) => true,
-        (Some(lhs), Some(rhs)) => {
-            lhs.stage_residency == rhs.stage_residency
-                && lhs.tile_vae_decode == rhs.tile_vae_decode
-                && lhs.decode_tile_edge == rhs.decode_tile_edge
-                && lhs.decode_overlap == rhs.decode_overlap
-                && lhs.chunk_attention == rhs.chunk_attention
-                && lhs.attention_chunk_size == rhs.attention_chunk_size
-                && lhs.stream_transformer_blocks == rhs.stream_transformer_blocks
-                && lhs.transformer_window_size == rhs.transformer_window_size
-        }
-        _ => false,
     }
 }
 

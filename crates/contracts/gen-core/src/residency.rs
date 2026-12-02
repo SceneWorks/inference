@@ -693,8 +693,8 @@ impl<'a, Text, Heavy, R: ResidencyRuntime> ResidencyStageDriver<'a, Text, Heavy,
     ) -> RuntimeResult<R, Self> {
         let (lifetimes, stage_residency, streamable) = match execution {
             Some(exec) => {
-                let stage = exec.stage_residency();
-                let streamable = exec.transformer_window.is_some();
+                let stage = fallback_stage || exec.stage_residency();
+                let streamable = fallback_streamable || exec.transformer_window.is_some();
                 let base_lifetimes = exec
                     .component_lifetimes
                     .clone()
@@ -3267,5 +3267,218 @@ mod tests {
             false,
         );
         assert!(matches!(refused, Err(Error::Unsupported(msg)) if msg.contains("resident-only")));
+    }
+
+    #[test]
+    fn residency_stage_driver_from_execution_preserves_monotonic_fallback_stage_and_streamable() {
+        use crate::{
+            MemoryBackendRealization, MemoryBudget, MemoryCalibrationIdentity, MemoryGeometry,
+            MemoryMode, MemoryNumericTier, MemoryOptimizationAuthority, MemoryPhaseFacts,
+            MemoryProviderContract, MemoryRunContext, MemorySelection, MemoryStrategy,
+            MemoryStrategySupport, Precision, ResidencyPhaseKind, ResidencyPhaseNode,
+            ResidencySurface, StagedWeightSchedule,
+        };
+
+        let mut contract = MemoryProviderContract::compatibility_default(
+            "fallback-driver-test",
+            MemoryBackendRealization::MlxMetal {
+                bounded_wired_residency: true,
+                lazy_or_mmap_materialization: true,
+                explicit_evaluation_and_synchronization: true,
+                cache_eviction: true,
+            },
+        );
+        contract
+            .strategies
+            .iter_mut()
+            .find(|c| c.strategy == MemoryStrategy::StagedResidency)
+            .unwrap()
+            .support = MemoryStrategySupport::Implemented;
+        contract.phase_facts = Some(MemoryPhaseFacts::staged(StagedWeightSchedule::ThreeStage));
+        contract.load_shape = crate::LoadShape::DeferredMaterialization;
+        let tier = MemoryNumericTier {
+            precision: Precision::Bf16,
+            quant: None,
+            component_precision_floors: &[],
+        };
+        contract.calibration = Some(MemoryCalibrationIdentity {
+            abi: crate::MEMORY_CALIBRATION_ABI,
+            fingerprint: "fallback-driver-test".to_owned(),
+            load_shape: contract.load_shape,
+        });
+
+        // Resident admission: `stage_residency() == false`, `transformer_window == None`.
+        let context = MemoryRunContext {
+            selection: MemorySelection {
+                strategy: MemoryStrategy::Resident,
+                tier,
+                parameters: Default::default(),
+            },
+            optimization_authority: MemoryOptimizationAuthority::Calibrated,
+            calibration_abi: crate::MEMORY_CALIBRATION_ABI,
+            calibration_fingerprint: "fallback-driver-test".to_owned(),
+            load_shape: contract.load_shape,
+            mode: MemoryMode::TextToImage,
+            has_reference: false,
+            use_pid: false,
+            has_phases: false,
+            geometry: MemoryGeometry {
+                width: 512,
+                height: 512,
+                batch: 1,
+                frames: 1,
+                reference_count: 0,
+            },
+            reference_resources: None,
+            overlay: None,
+            budget: MemoryBudget {
+                total_bytes: 16 * 1024 * 1024 * 1024,
+                committed_bytes: 0,
+                reclaimable_bytes: 0,
+                reserved_headroom_bytes: 0,
+            },
+            predicted_peak_bytes: 4 * 1024 * 1024 * 1024,
+            cache_state: crate::MemoryCacheState::Cold,
+            evidence_revision: "rev-1".to_owned(),
+            low_res_start: None,
+        };
+        let surface = ResidencySurface {
+            lifetime_graph: vec![
+                ResidencyPhaseNode::new(ResidencyPhaseKind::PromptEncode, ["text"], true),
+                ResidencyPhaseNode::new(ResidencyPhaseKind::Denoise, ["dit"], true),
+                ResidencyPhaseNode::new(ResidencyPhaseKind::Decode, ["vae"], false),
+            ],
+            supports_sequential_offload: true,
+            unconditionally_engages_staged_residency: false,
+            ..Default::default()
+        };
+        let resident_exec = crate::PreparedMemoryExecution::from_contract(&contract, &context)
+            .unwrap()
+            .with_component_lifetimes(Some(ComponentLifetimes::from_residency_surface(&surface)));
+        assert!(!resident_exec.stage_residency());
+        assert!(resident_exec.transformer_window.is_none());
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let text_log = Arc::clone(&log);
+        let heavy_log = Arc::clone(&log);
+        let residency = Residency::<Witness, ThreeWitness, Runtime>::request_scoped(
+            move |streamable| {
+                text_log.lock().unwrap().push(if streamable {
+                    "load-text-stream"
+                } else {
+                    "load-text"
+                });
+                Ok(Witness {
+                    name: "drop-text",
+                    log: Arc::clone(&text_log),
+                })
+            },
+            move |_, streamable| {
+                heavy_log.lock().unwrap().push(if streamable {
+                    "load-heavy-stream"
+                } else {
+                    "load-heavy"
+                });
+                Ok(ThreeWitness {
+                    dit: Witness {
+                        name: "drop-dit",
+                        log: Arc::clone(&heavy_log),
+                    },
+                    ae: Witness {
+                        name: "drop-ae",
+                        log: Arc::clone(&heavy_log),
+                    },
+                })
+            },
+        );
+
+        // Case A: `fallback_stage = true` (e.g. `OffloadPolicy::Sequential`) with a `Resident`
+        // execution (`stage_residency() == false`) must remain staged and run text -> drop -> heavy.
+        let staged_driver = residency
+            .stage_driver(
+                Some(&resident_exec),
+                ComponentLifetimes::from_residency_surface(&surface),
+                true,
+                false,
+            )
+            .unwrap();
+        assert!(
+            staged_driver.stage_residency(),
+            "fallback_stage=true must not be un-staged by a Resident execution"
+        );
+        assert!(!staged_driver.streamable());
+        staged_driver
+            .run_three_phase_with_prepare(
+                &CancelFlag::new(),
+                false,
+                &mut |_| {},
+                None::<fn() -> std::result::Result<(), Error>>,
+                |_| Ok(()),
+                |_, ()| {
+                    log.lock().unwrap().push("encode");
+                    Ok(())
+                },
+                |_| Ok(()),
+                |_, (), _| {
+                    log.lock().unwrap().push("denoise");
+                    Ok(())
+                },
+                |_| Ok(()),
+                |_, (), _| {
+                    log.lock().unwrap().push("decode");
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "load-text",
+                "encode",
+                "drop-text",
+                "load-heavy",
+                "denoise",
+                "drop-dit",
+                "decode",
+                "drop-ae",
+            ]
+        );
+
+        // Case B: `fallback_streamable = true` (e.g. DeferredMaterialization load-required stream)
+        // with a non-R4 execution (`transformer_window == None`) must preserve `streamable == true`.
+        log.lock().unwrap().clear();
+        let stream_driver = residency
+            .stage_driver(
+                Some(&resident_exec),
+                ComponentLifetimes::from_residency_surface(&surface),
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(!stream_driver.stage_residency());
+        assert!(
+            stream_driver.streamable(),
+            "fallback_streamable=true must not be cleared by a non-R4 execution"
+        );
+        stream_driver
+            .run_two_phase(
+                &CancelFlag::new(),
+                false,
+                &mut |_| {},
+                |_| {
+                    log.lock().unwrap().push("encode");
+                    Ok(())
+                },
+                |_| Ok(()),
+                |_, (), _| {
+                    log.lock().unwrap().push("render");
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["load-text-stream", "load-heavy-stream", "encode", "render"]
+        );
     }
 }

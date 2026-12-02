@@ -993,10 +993,8 @@ impl QwenImage21 {
         // What the denoise loops did, written as they run (one report per image; they agree).
         let mut ran: Option<gen_core::PrefixKvCacheReport> = None;
         let mut warnings = Vec::new();
-        let effective_execution =
-            execution.filter(|exec| exec.stage_residency() || !stage_residency);
         let driver = self.residency.stage_driver(
-            effective_execution,
+            execution,
             memory_strategy::qwen21_component_lifetimes(),
             stage_residency,
             false,

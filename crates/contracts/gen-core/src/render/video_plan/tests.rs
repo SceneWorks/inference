@@ -761,3 +761,126 @@ fn sw_7014_video_plan_run_with_execution_chains_multi_phase_identities_and_outer
     // Ensure `plain_req` stays unchanged (no ladder controls leaked).
     assert!(plain_req.memory.is_none());
 }
+
+#[test]
+fn video_plan_run_with_execution_admits_calibration_fault_controls_under_resident_and_staged() {
+    let spec = LoadSpec::new(WeightsSource::Dir("fixtures".into()));
+    let mut req = request();
+    let mut memory = GenerationMemory::default();
+    memory.authorize_calibration_fault(MemoryPhase::Denoise);
+    req.memory = Some(memory);
+
+    let plan = registry()
+        .compile_video_plan(descriptor().id, &spec, &req)
+        .unwrap()
+        .unwrap();
+    let mock = Mock::new(&spec);
+
+    // 1. PreserveLoadDefaults Resident contract (`execution.memory == None`) with calibration fault
+    //    controls must be admitted without triggering `"video execution differs from its admitted request"`.
+    let mut contract = crate::MemoryProviderContract::compatibility_default(
+        descriptor().id,
+        crate::MemoryBackendRealization::MlxMetal {
+            bounded_wired_residency: true,
+            lazy_or_mmap_materialization: true,
+            explicit_evaluation_and_synchronization: true,
+            cache_eviction: true,
+        },
+    );
+    contract
+        .strategies
+        .iter_mut()
+        .find(|r| r.strategy == crate::MemoryStrategy::StagedResidency)
+        .unwrap()
+        .support = crate::MemoryStrategySupport::Implemented;
+
+    let mut context = crate::MemoryRunContext {
+        selection: crate::MemorySelection {
+            strategy: crate::MemoryStrategy::Resident,
+            parameters: Default::default(),
+            tier: crate::MemoryNumericTier {
+                precision: crate::Precision::Bf16,
+                quant: None,
+                component_precision_floors: &[],
+            },
+        },
+        optimization_authority: crate::MemoryOptimizationAuthority::Calibrated,
+        calibration_abi: 1,
+        calibration_fingerprint: "video-calibration-test".into(),
+        load_shape: crate::LoadShape::EagerMaterialization,
+        mode: crate::MemoryMode::Other("image_to_video".into()),
+        has_reference: true,
+        use_pid: false,
+        has_phases: false,
+        geometry: plan.geometry(),
+        reference_resources: None,
+        overlay: None,
+        budget: crate::MemoryBudget {
+            total_bytes: 10000,
+            committed_bytes: 100,
+            reclaimable_bytes: 0,
+            reserved_headroom_bytes: 0,
+        },
+        predicted_peak_bytes: 2000,
+        cache_state: crate::MemoryCacheState::Cold,
+        evidence_revision: "test".into(),
+        low_res_start: None,
+    };
+
+    let resident_exec = crate::PreparedMemoryExecution::from_contract(&contract, &context)
+        .unwrap()
+        .with_default_frames(5);
+    assert!(resident_exec.memory.is_none());
+    let mut resident_req = request();
+    resident_req.memory = Some(memory);
+    resident_exec.apply_to_request(&mut resident_req);
+    let resident_bound = plan
+        .bind_admission(&spec, Some(&context), &resident_req)
+        .unwrap();
+    resident_bound
+        .run_with_execution(
+            &resident_req,
+            Some(&contract),
+            Some(&resident_exec),
+            None,
+            |obs| {
+                obs.on_enter_video_phase(&plan.layout.phases[0].identity, 2)?;
+                obs.on_leave_phase(MemoryPhase::Denoise)?;
+                mock.generate_with_execution_report(&resident_req, &mut |_| {})
+            },
+        )
+        .expect("PreserveLoadDefaults Resident video request with calibration controls must pass");
+
+    // 2. StagedResidency (`execution.memory == Some(...)`) carrying calibration fault controls must
+    //    likewise pass both `bind_admission` and `run_with_execution`.
+    context.selection.strategy = crate::MemoryStrategy::StagedResidency;
+    let staged_exec = crate::PreparedMemoryExecution::from_contract(&contract, &context)
+        .unwrap()
+        .with_default_frames(5);
+    let mut staged_req = request();
+    staged_req.memory = Some(memory);
+    staged_exec.apply_to_request(&mut staged_req);
+    assert!(staged_req.memory.unwrap().stage_residency);
+    assert!(
+        staged_req
+            .memory
+            .unwrap()
+            .calibration_fault_harness_authorized
+    );
+    let staged_bound = plan
+        .bind_admission(&spec, Some(&context), &staged_req)
+        .unwrap();
+    staged_bound
+        .run_with_execution(
+            &staged_req,
+            Some(&contract),
+            Some(&staged_exec),
+            None,
+            |obs| {
+                obs.on_enter_video_phase(&plan.layout.phases[0].identity, 2)?;
+                obs.on_leave_phase(MemoryPhase::Denoise)?;
+                mock.generate_with_execution_report(&staged_req, &mut |_| {})
+            },
+        )
+        .expect("StagedResidency video request with calibration controls must pass");
+}

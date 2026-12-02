@@ -561,20 +561,13 @@ impl PreparedMemoryExecution {
         self.validate_request(request)?;
         match self.memory {
             Some(selected) => {
-                let mut ladder = request.memory.ok_or_else(|| {
+                let actual = request.memory.ok_or_else(|| {
                     Error::Unsupported(format!(
                         "{}: immutable admitted execution requires explicit memory, not None",
                         self.provider_id
                     ))
                 })?;
-                ladder.graph_eval_cadence = selected.graph_eval_cadence;
-                ladder.ffn_chunk = selected.ffn_chunk;
-                ladder.cfg_batching = selected.cfg_batching;
-                ladder.prefix_kv_cache = selected.prefix_kv_cache;
-                ladder.calibration_error_phase = selected.calibration_error_phase;
-                ladder.calibration_fault_harness_authorized =
-                    selected.calibration_fault_harness_authorized;
-                if ladder != selected {
+                if !GenerationMemory::ladder_eq(Some(&actual), Some(&selected)) {
                     return Err(Error::Unsupported(format!(
                         "{}: immutable request ladder differs from admitted canonical configuration",
                         self.provider_id
@@ -582,19 +575,11 @@ impl PreparedMemoryExecution {
                 }
             }
             None => {
-                if let Some(mut actual) = request.memory {
-                    actual.graph_eval_cadence = None;
-                    actual.ffn_chunk = None;
-                    actual.cfg_batching = None;
-                    actual.prefix_kv_cache = None;
-                    actual.calibration_error_phase = None;
-                    actual.calibration_fault_harness_authorized = false;
-                    if actual != GenerationMemory::default() {
-                        return Err(Error::Unsupported(format!(
-                            "{}: immutable request selected ladder controls under PreserveLoadDefaults",
-                            self.provider_id
-                        )));
-                    }
+                if !GenerationMemory::ladder_eq(request.memory.as_ref(), None) {
+                    return Err(Error::Unsupported(format!(
+                        "{}: immutable request selected ladder controls under PreserveLoadDefaults",
+                        self.provider_id
+                    )));
                 }
             }
         }

@@ -757,21 +757,6 @@ pub struct AdmissionRegistry {
     provider_id: &'static str,
     state: Arc<Mutex<AdmissionState>>,
 }
-fn same_ladder(lhs: Option<GenerationMemory>, rhs: Option<GenerationMemory>) -> bool {
-    let normalize = |m: GenerationMemory| GenerationMemory {
-        stage_residency: m.stage_residency,
-        tile_vae_decode: m.tile_vae_decode,
-        decode_tile_edge: m.decode_tile_edge,
-        decode_overlap: m.decode_overlap,
-        chunk_attention: m.chunk_attention,
-        attention_chunk_size: m.attention_chunk_size,
-        stream_transformer_blocks: m.stream_transformer_blocks,
-        transformer_window_size: m.transformer_window_size,
-        ..GenerationMemory::default()
-    };
-    lhs.map(normalize) == rhs.map(normalize)
-}
-
 impl AdmissionRegistry {
     pub fn new(provider_id: &'static str) -> Self {
         Self {
@@ -846,7 +831,7 @@ impl AdmissionRegistry {
         if active.token != token
             || active.consumed
             || binding.geometry != active.context.geometry
-            || !same_ladder(effective_memory, active.expected)
+            || !GenerationMemory::ladder_eq(effective_memory.as_ref(), active.expected.as_ref())
         {
             return Err(gen_core::Error::Unsupported(format!(
                 "{}: stale or changed request",
@@ -858,9 +843,7 @@ impl AdmissionRegistry {
     }
     pub fn consume(&self, request: &GenerationRequest) -> gen_core::Result<()> {
         let mut state = candle_gen::lock_recover(&self.state);
-        let constrained = request
-            .memory
-            .is_some_and(|memory| memory != GenerationMemory::default());
+        let constrained = !GenerationMemory::ladder_eq(request.memory.as_ref(), None);
         let Some(active) = state.active.as_mut() else {
             return if constrained {
                 Err(gen_core::Error::Unsupported(format!(
@@ -927,16 +910,8 @@ pub fn prepare_execution(
     context: &MemoryRunContext,
 ) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     validate_context(seal, context)?;
-    let token = admission.begin_execution(seal.contract(), context)?;
     let provider_id = leak_provider_id(&seal.contract().provider_id);
-    prepare_bound_execution(
-        provider_id,
-        device,
-        seal.contract(),
-        context,
-        admission,
-        token,
-    )
+    prepare_bound_execution(provider_id, device, seal.contract(), context, admission)
 }
 
 fn prepare_bound_execution(
@@ -945,37 +920,35 @@ fn prepare_bound_execution(
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     admission: AdmissionRegistry,
-    token: u64,
 ) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     let lifetimes = gen_core::ComponentLifetimes::from_residency_surface(
         &crate::model::route_for_id(provider_id)?.structure.residency,
     );
-    let sync_device = device.clone();
-    let admission_for_apply = admission.clone();
-    let admission_for_cleanup = admission;
-    candle_gen::request_scope::prepare_candle_execution_with_cleanup(
-        MemorySafetyDecision::Accept,
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
         provider_id,
-        device,
+        device.clone(),
         contract,
         context,
-        move |_| {
+    )?
+    .with_component_lifetimes(Some(lifetimes))
+    .with_transformer_blocks(TRANSFORMER_BLOCKS as usize)?;
+    let token = admission.begin_execution(contract, context)?;
+    let sync_device = device;
+    let admission_for_apply = admission.clone();
+    let admission_for_cleanup = admission;
+    Ok(Some(
+        plan.with_on_apply(move |execution, request| {
+            admission_for_apply.configure_execution(token, execution, request)
+        })
+        .into_handle_with_action(move |_| {
             let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
                 &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
             )
             .map_err(gen_core::Error::from);
             admission_for_cleanup.abandon(token);
             sync
-        },
-        move |plan| {
-            Ok(plan
-                .with_component_lifetimes(Some(lifetimes))
-                .with_transformer_blocks(TRANSFORMER_BLOCKS as usize)?
-                .with_on_apply(move |execution, request| {
-                    admission_for_apply.configure_execution(token, execution, request)
-                }))
-        },
-    )
+        }),
+    ))
 }
 
 pub fn safety_check(
@@ -1095,14 +1068,12 @@ pub fn registered_prepare_execution(
     if contract.asset_facts == MemoryAssetFacts::default() {
         validate_context_axes(contract, context)?;
         admission.approve(context)?;
-        let token = admission.begin_execution(contract, context)?;
         return prepare_bound_execution(
             variant.provider_id(),
             Device::Cpu,
             contract,
             context,
             admission,
-            token,
         );
     }
     let seal = SanaLoadSeal::capture(variant, spec)?;
@@ -1694,6 +1665,98 @@ mod tests {
             safety_check(&seal, &admission, &context),
             MemorySafetyDecision::Accept
         );
+    }
+
+    #[test]
+    fn resident_preserve_load_defaults_accepts_domains_and_calibration_and_failed_plan_never_leaks_token(
+    ) {
+        let (_temp, seal) = sealed(SanaVariant::Base);
+        let admission = AdmissionRegistry::new(crate::MODEL_ID);
+        let resident_ctx = context(&seal, MemoryStrategy::Resident, MemoryMode::TextToImage, 0);
+        assert!(seal
+            .contract()
+            .generation_memory(&resident_ctx.selection)
+            .is_none());
+
+        let mut domains_and_fault = GenerationMemory {
+            graph_eval_cadence: Some(gen_core::GraphEvalCadence::new(2).unwrap()),
+            ffn_chunk: Some(gen_core::FfnChunk::new(4).unwrap()),
+            cfg_batching: Some(gen_core::CfgBatching::Sequential),
+            prefix_kv_cache: Some(gen_core::PrefixKvCacheMode::Cached),
+            ..Default::default()
+        };
+        domains_and_fault.authorize_calibration_fault(MemoryPhase::Denoise);
+
+        // Standalone request (state.active == None) with only execution_domains + calibration
+        // controls must pass `consume`, while any ladder field (e.g. transformer_window_component)
+        // must still be rejected as unconstrained-lacking-admission.
+        let standalone_req = GenerationRequest {
+            prompt: "resident calibration".into(),
+            width: 1024,
+            height: 1024,
+            count: 1,
+            memory: Some(domains_and_fault),
+            ..Default::default()
+        };
+        admission
+            .consume(&standalone_req)
+            .expect("execution_domains/calibration-only request has no ladder constraint");
+
+        let ladder_bypass = GenerationRequest {
+            memory: Some(GenerationMemory {
+                transformer_window_component: Some(gen_core::TransformerComponent::Dit),
+                ..Default::default()
+            }),
+            ..standalone_req.clone()
+        };
+        assert!(
+            admission.consume(&ladder_bypass).is_err(),
+            "a request setting transformer_window_component without active admission must fail"
+        );
+
+        // Active Resident PreserveLoadDefaults handle must admit execution_domains + calibration.
+        assert_eq!(
+            safety_check(&seal, &admission, &resident_ctx),
+            MemorySafetyDecision::Accept
+        );
+        let mut handle = prepare_execution(&seal, admission.clone(), Device::Cpu, &resident_ctx)
+            .unwrap()
+            .unwrap();
+        let mut admitted_req = standalone_req;
+        handle.apply_to_request(&mut admitted_req).unwrap();
+        assert_eq!(admitted_req.memory, Some(domains_and_fault));
+        admission.consume(&admitted_req).unwrap();
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+
+        // Failed plan construction in `prepare_bound_execution` (e.g. invalid decode tile
+        // parameters rejecting inside `CandleExecutionPlan::from_contract`) must not lock
+        // `state.active`; a subsequent valid `prepare_execution` must succeed.
+        let mut invalid_ctx = context(
+            &seal,
+            MemoryStrategy::BoundedDecode,
+            MemoryMode::TextToImage,
+            0,
+        );
+        invalid_ctx.selection.parameters.decode_tile_edge = Some(999);
+        assert!(prepare_bound_execution(
+            crate::MODEL_ID,
+            Device::Cpu,
+            seal.contract(),
+            &invalid_ctx,
+            admission.clone(),
+        )
+        .is_err());
+
+        assert_eq!(
+            safety_check(&seal, &admission, &resident_ctx),
+            MemorySafetyDecision::Accept
+        );
+        let mut recovered = prepare_execution(&seal, admission, Device::Cpu, &resident_ctx)
+            .unwrap()
+            .expect("subsequent valid prepare_execution must succeed after plan failure");
+        recovered
+            .finish(gen_core::MemoryRunOutcome::Complete)
+            .unwrap();
     }
 
     /// sc-27307: every production calibration fingerprint, byte for byte, pinned before the table

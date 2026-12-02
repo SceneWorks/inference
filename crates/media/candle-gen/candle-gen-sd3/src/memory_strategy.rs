@@ -1365,21 +1365,6 @@ pub struct AdmissionRegistry {
     state: Arc<Mutex<AdmissionState>>,
 }
 
-fn same_ladder(lhs: Option<GenerationMemory>, rhs: Option<GenerationMemory>) -> bool {
-    let normalize = |m: GenerationMemory| GenerationMemory {
-        stage_residency: m.stage_residency,
-        tile_vae_decode: m.tile_vae_decode,
-        decode_tile_edge: m.decode_tile_edge,
-        decode_overlap: m.decode_overlap,
-        chunk_attention: m.chunk_attention,
-        attention_chunk_size: m.attention_chunk_size,
-        stream_transformer_blocks: m.stream_transformer_blocks,
-        transformer_window_size: m.transformer_window_size,
-        ..GenerationMemory::default()
-    };
-    lhs.map(normalize) == rhs.map(normalize)
-}
-
 fn is_source_image_only_img2img(context: &MemoryRunContext, request: &GenerationRequest) -> bool {
     context.mode == MemoryMode::ImageToImage
         && context.geometry.reference_count == 1
@@ -1476,7 +1461,10 @@ impl AdmissionRegistry {
             || active.consumed
             || binding.geometry != active.context.geometry
             || execution.geometry != expected_execution_geometry
-            || !same_ladder(effective_memory, active.expected_memory)
+            || !GenerationMemory::ladder_eq(
+                effective_memory.as_ref(),
+                active.expected_memory.as_ref(),
+            )
         {
             return Err(gen_core::Error::Unsupported(format!(
                 "{}: stale or changed request",
@@ -1489,9 +1477,7 @@ impl AdmissionRegistry {
 
     pub fn consume(&self, request: &GenerationRequest) -> gen_core::Result<()> {
         let mut state = candle_gen::lock_recover(&self.state);
-        let constrained = request
-            .memory
-            .is_some_and(|memory| memory != GenerationMemory::default());
+        let constrained = !GenerationMemory::ladder_eq(request.memory.as_ref(), None);
         let Some(active) = state.active.as_mut() else {
             return if constrained {
                 Err(gen_core::Error::Unsupported(format!(
@@ -1563,50 +1549,49 @@ fn prepare_bound_execution(
     request: Option<&GenerationRequest>,
     admission: AdmissionRegistry,
 ) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
-    let token = admission.begin_execution(contract, context)?;
     let source_img2img = request.is_some_and(|req| is_source_image_only_img2img(context, req));
     let lifetimes = gen_core::ComponentLifetimes::from_residency_surface(
         &crate::route_for(route_variant(route)).structure.residency,
     );
     let blocks = route_transformer_blocks(route);
-    let admission_for_apply = admission.clone();
-    let admission_for_cleanup = admission;
-    let sync_device = device.clone();
-    candle_gen::request_scope::prepare_candle_execution_with_cleanup(
-        MemorySafetyDecision::Accept,
+    let mut plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
         route.provider_id(),
-        device,
+        device.clone(),
         contract,
         context,
-        move |_| {
+    )?;
+    if source_img2img {
+        plan.execution.geometry.reference_count = 0;
+        plan = plan.with_request_validator(|req| {
+            if req.source_image.is_some() && req.conditioning.is_empty() {
+                Ok(())
+            } else {
+                Err(gen_core::Error::Unsupported(
+                    "sd3.5: source_image img2img admission cannot be reused for a non-source_image request".into(),
+                ))
+            }
+        });
+    }
+    let plan = plan
+        .with_component_lifetimes(Some(lifetimes))
+        .with_transformer_blocks(blocks)?;
+    let token = admission.begin_execution(contract, context)?;
+    let admission_for_apply = admission.clone();
+    let admission_for_cleanup = admission;
+    let sync_device = device;
+    Ok(Some(
+        plan.with_on_apply(move |execution, request| {
+            admission_for_apply.configure_execution(token, execution, request)
+        })
+        .into_handle_with_action(move |_| {
             let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
                 &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
             )
             .map_err(gen_core::Error::from);
             admission_for_cleanup.abandon(token);
             sync
-        },
-        move |mut plan| {
-            if source_img2img {
-                plan.execution.geometry.reference_count = 0;
-                plan = plan.with_request_validator(|req| {
-                    if req.source_image.is_some() && req.conditioning.is_empty() {
-                        Ok(())
-                    } else {
-                        Err(gen_core::Error::Unsupported(
-                            "sd3.5: source_image img2img admission cannot be reused for a non-source_image request".into(),
-                        ))
-                    }
-                });
-            }
-            Ok(plan
-                .with_component_lifetimes(Some(lifetimes))
-                .with_transformer_blocks(blocks)?
-                .with_on_apply(move |execution, request| {
-                    admission_for_apply.configure_execution(token, execution, request)
-                }))
-        },
-    )
+        }),
+    ))
 }
 
 pub fn prepare_execution<'a>(
