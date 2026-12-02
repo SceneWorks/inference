@@ -23,8 +23,8 @@ use candle_gen::gen_core::runtime::CancelFlag;
 use candle_gen::gen_core::sampling::TimestepConvention;
 use candle_gen::gen_core::{
     AdapterSpec, Conditioning, ConditioningKind, GenerationMemory, GenerationRequest, Image,
-    LoadSpec, MemoryGeometry, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemoryRunOutcome, ModelDescriptor, PreviewSink, Progress, RenderLoadBinding, RenderPlan,
+    LoadSpec, MemoryGeometry, MemoryProviderContract, MemoryRunContext, MemoryRunOutcome,
+    ModelDescriptor, PhaseObserver, PreviewSink, Progress, RenderLoadBinding, RenderPlan,
     RenderRun, WeightsSource,
 };
 use candle_gen::preview::PreviewHook;
@@ -850,14 +850,20 @@ impl IpAdapterFlux {
         contract
             .validate_selection(&context.selection)
             .map_err(|error| CandleError::Msg(error.to_string()))?;
-        let mut scope = crate::memory_strategy::FluxMemoryScope::new(
+        let mut handle = crate::memory_strategy::prepare_admitted_execution(
             self.variant.model_id(),
             self.device.clone(),
             contract,
             context,
-        );
-        let result =
-            self.generate_planned_scoped(req, reference, plan, Some(&mut scope), on_progress);
+        )
+        .map_err(|error| CandleError::Msg(error.to_string()))?
+        .ok_or_else(|| CandleError::Msg("FLUX.1 IP admitted execution handle missing".into()))?;
+        let result = {
+            let mut observer = handle.execution.observer().with_decode_validator(
+                crate::memory_strategy::decode_validator(self.variant.model_id()),
+            );
+            self.generate_planned_scoped(req, reference, plan, Some(&mut observer), on_progress)
+        };
         let outcome = match &result {
             Ok(_) => MemoryRunOutcome::Complete,
             Err(CandleError::Canceled) => MemoryRunOutcome::Canceled,
@@ -865,7 +871,7 @@ impl IpAdapterFlux {
                 message: error.to_string(),
             },
         };
-        let cleanup = scope
+        let cleanup = handle
             .finish(outcome)
             .map_err(|error| CandleError::Msg(error.to_string()));
         match (result, cleanup) {
@@ -880,13 +886,13 @@ impl IpAdapterFlux {
         req: &IpAdapterFluxRequest,
         reference: &Image,
         plan: &RenderPlan,
-        scope: Option<&mut dyn MemoryRequestScope>,
+        observer: Option<&mut dyn PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Image> {
         let typed = typed_ip_request(req, reference, self.variant)?;
         plan.check_request(&ip_descriptor(self.variant), &typed)?;
         plan.check_load(&RenderLoadBinding::from_spec(&self.loaded_spec))?;
-        let run = RenderRun::new(plan, &req.cancel, scope);
+        let run = RenderRun::with_phase_observer(plan, &req.cancel, observer);
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
