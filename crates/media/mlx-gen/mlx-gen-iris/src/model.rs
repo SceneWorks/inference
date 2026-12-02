@@ -124,6 +124,7 @@ pub fn route() -> RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(crate::memory_strategy::generation_memory_contract_spec()),
             ..Default::default()
         },
         limits: ProductLimits {
@@ -152,7 +153,8 @@ pub fn route() -> RouteRecord {
         },
         bindings: RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
             .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(crate::memory_strategy::MEMORY_CONTRACT_FIXTURE)
+            .with_memory_load_validation(crate::memory_strategy::validate_load)
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_behavior_registration(
                 crate::memory_strategy::MEMORY_BEHAVIOR_REGISTRATION,
             ),
@@ -189,6 +191,7 @@ pub fn route_depth() -> RouteRecord {
                 plan: Some(crate::weight_plan::iris_depth_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::depth_memory_contract_spec()),
             ..Default::default()
         },
         limits: ProductLimits {
@@ -208,7 +211,8 @@ pub fn route_depth() -> RouteRecord {
         defaults: RouteDefaults::default(),
         bindings: RouteBindings::default()
             .with_composed_memory_registration(crate::memory_strategy::DEPTH_MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(crate::memory_strategy::DEPTH_MEMORY_CONTRACT_FIXTURE)
+            .with_memory_load_validation(crate::memory_strategy::validate_load)
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_behavior_registration(
                 crate::memory_strategy::DEPTH_MEMORY_BEHAVIOR_REGISTRATION,
             ),
@@ -245,6 +249,7 @@ pub fn route_restore() -> RouteRecord {
                 plan: Some(crate::weight_plan::iris_restore_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::restore_memory_contract_spec()),
             ..Default::default()
         },
         limits: ProductLimits {
@@ -264,9 +269,8 @@ pub fn route_restore() -> RouteRecord {
         defaults: RouteDefaults::default(),
         bindings: RouteBindings::default()
             .with_composed_memory_registration(crate::memory_strategy::RESTORE_MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(
-                crate::memory_strategy::RESTORE_MEMORY_CONTRACT_FIXTURE,
-            )
+            .with_memory_load_validation(crate::memory_strategy::validate_load)
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_behavior_registration(
                 crate::memory_strategy::RESTORE_MEMORY_BEHAVIOR_REGISTRATION,
             ),

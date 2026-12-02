@@ -3328,7 +3328,40 @@ fn mem3_evidence_peak_basis_prevents_double_counting_whole_request_high_water_an
         CANDLE_FLUX1_DEV_Q4_1024_ORDINARY_PEAK_BYTES
     );
 
-    // An ambiguous evidence basis fails closed instead of being silently reinterpreted.
+    // Plan-level domain pricing (`RequestLiveSetPlan::price_domain`) also respects `TotalPeak`
+    // without double-counting weights/streams/joint workspace, while still charging explicitly
+    // unincluded retained state if added separately and still pricing distinct phase operations.
+    let steady_op = PhaseOperationLiveSet {
+        operation_id: "steady_decode".into(),
+        phase: MemoryPhase::Decode,
+        pass_index: 0,
+        phase_index: 1,
+        stream_geometries: vec![StreamPhaseGeometry::image("image", 1024, 1024, 1)],
+        resident_weights: vec![PricedAllocation::new(
+            "vae_dec",
+            MemoryBudgetDomain::DeviceVram,
+            320_000_000,
+        )],
+        resident_overlays: Vec::new(),
+        concurrent_stream_activations: Vec::new(),
+        joint_workspaces: Vec::new(),
+        retained_state: Vec::new(),
+        evidence_peak: None,
+    };
+    let plan = RequestLiveSetPlan {
+        operations: vec![op.clone(), steady_op],
+        transitions: Vec::new(),
+    };
+    let priced = plan
+        .price_domain(MemoryBudgetDomain::DeviceVram)
+        .expect("whole-request TotalPeak plan must price cleanly");
+    assert_eq!(
+        priced.request_peak_bytes,
+        CANDLE_FLUX1_DEV_Q4_1024_ORDINARY_PEAK_BYTES
+    );
+
+    // An ambiguous evidence basis fails closed at both operation and plan level instead of being
+    // silently reinterpreted.
     let mut ambiguous_op = op;
     ambiguous_op.evidence_peak = Some((
         MemoryBudgetDomain::DeviceVram,
@@ -3338,6 +3371,14 @@ fn mem3_evidence_peak_basis_prevents_double_counting_whole_request_high_water_an
     assert!(ambiguous_op
         .operation_peak_bytes(MemoryBudgetDomain::DeviceVram)
         .is_err());
+    let ambiguous_plan = RequestLiveSetPlan {
+        operations: vec![ambiguous_op],
+        transitions: Vec::new(),
+    };
+    assert!(ambiguous_plan
+        .price_domain(MemoryBudgetDomain::DeviceVram)
+        .is_err());
+    assert!(ambiguous_plan.price_all_domains().is_err());
 }
 
 #[test]
@@ -4034,4 +4075,119 @@ fn r3_and_r4_equivalent_admission_enforces_mem4_and_prices_windows_and_workspace
         err_r4,
         R4AdmissionRefusal::NonStreamableBlockStack { .. }
     ));
+}
+
+#[test]
+fn mem3_concurrent_streams_exceed_budget_together_even_when_each_fits_alone_across_plans() {
+    // Low-res start, multi-phase, video, and audio-video plans are priced by one mechanism
+    // (`RequestLiveSetPlan::price_all_domains`), and two streams that each fit alone fail admission
+    // when active simultaneously because their live sets are SUMMED, never maxed.
+    let stream_a = PricedAllocation::new("video_stream", MemoryBudgetDomain::DeviceVram, 700_000);
+    let stream_b = PricedAllocation::new("audio_stream", MemoryBudgetDomain::DeviceVram, 600_000);
+    let single_budget = MemoryBudget {
+        total_bytes: 1_000_000,
+        committed_bytes: 0,
+        reclaimable_bytes: 0,
+        reserved_headroom_bytes: 0,
+    };
+    assert!(single_budget.fits(stream_a.bytes));
+    assert!(single_budget.fits(stream_b.bytes));
+
+    let av_op = PhaseOperationLiveSet {
+        operation_id: "joint_av_denoise".into(),
+        phase: MemoryPhase::Denoise,
+        pass_index: 0,
+        phase_index: 0,
+        stream_geometries: vec![
+            StreamPhaseGeometry {
+                stream_id: "video".into(),
+                width: 1024,
+                height: 576,
+                latent_frames: 21,
+                audio_tokens: 0,
+                audio_duration_millis: 0,
+                batch: 1,
+                reference_count: 1,
+                reference_canvases: vec![(512, 512)],
+                output_mode: StreamOutputMode::Buffered,
+            },
+            StreamPhaseGeometry {
+                stream_id: "audio".into(),
+                width: 16,
+                height: 16,
+                latent_frames: 1,
+                audio_tokens: 1280,
+                audio_duration_millis: 5167,
+                batch: 1,
+                reference_count: 0,
+                reference_canvases: Vec::new(),
+                output_mode: StreamOutputMode::Streamed { chunk_bytes: 65536 },
+            },
+        ],
+        resident_weights: Vec::new(),
+        resident_overlays: Vec::new(),
+        concurrent_stream_activations: vec![stream_a, stream_b],
+        joint_workspaces: Vec::new(),
+        retained_state: Vec::new(),
+        evidence_peak: None,
+    };
+    let low_res_start_op = PhaseOperationLiveSet {
+        operation_id: "low_res_pass".into(),
+        phase: MemoryPhase::Denoise,
+        pass_index: 0,
+        phase_index: 0,
+        stream_geometries: vec![StreamPhaseGeometry::image("low_res", 512, 512, 2)],
+        resident_weights: Vec::new(),
+        resident_overlays: Vec::new(),
+        concurrent_stream_activations: vec![PricedAllocation::new(
+            "low_res_act",
+            MemoryBudgetDomain::UnifiedMemory,
+            250_000,
+        )],
+        joint_workspaces: Vec::new(),
+        retained_state: Vec::new(),
+        evidence_peak: None,
+    };
+    let plan = RequestLiveSetPlan {
+        operations: vec![low_res_start_op, av_op],
+        transitions: vec![TransitionOperationLiveSet {
+            transition_id: "low_to_full".into(),
+            from_operation_id: "low_res_pass".into(),
+            to_operation_id: "joint_av_denoise".into(),
+            mechanism: TransitionMechanismKind::LatentSpatialTransition,
+            resident_weights: vec![PricedAllocation::new(
+                "host_offload",
+                MemoryBudgetDomain::HostRam,
+                900_000,
+            )],
+            resident_overlays: Vec::new(),
+            transition_workspaces: Vec::new(),
+            live_handoff_buffers: vec![PricedAllocation::new(
+                "handoff",
+                MemoryBudgetDomain::DeviceVram,
+                128_000,
+            )],
+        }],
+    };
+    let domains = plan.price_all_domains().unwrap();
+    let vram_peak = domains[&MemoryBudgetDomain::DeviceVram].request_peak_bytes;
+    assert_eq!(vram_peak, 1_300_000);
+    assert!(
+        !single_budget.fits(vram_peak),
+        "concurrent streams (700k + 600k = 1.3M) must exceed 1M budget"
+    );
+    // Budget domains remain strictly separated (UnifiedMemory & HostRam not merged into VRAM).
+    assert_eq!(
+        domains[&MemoryBudgetDomain::UnifiedMemory].request_peak_bytes,
+        250_000
+    );
+    assert_eq!(
+        domains[&MemoryBudgetDomain::HostRam].request_peak_bytes,
+        900_000
+    );
+
+    // Ambiguous peak basis (`classify_phase_peaks(..., 0)`) fails closed instead of double-counting
+    // or guessing.
+    let ambiguous = EvidencePeakBasis::classify_phase_peaks(Some(100), Some(100), Some(100), 0);
+    assert_eq!(ambiguous, EvidencePeakBasis::Ambiguous);
 }

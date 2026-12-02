@@ -50,12 +50,13 @@
 //! registry conformance keeps its own [`STATIC_BEHAVIOR_FINGERPRINT`] family, which never equals a
 //! production string.
 
+#[cfg(test)]
+use mlx_gen::gen_core::MemoryStrategySupport;
 use mlx_gen::gen_core::{
-    Error as CoreError, LoadShape, LoadSpec, MemoryBackendRealization, MemoryCalibrationIdentity,
-    MemoryFormulaKind, MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryMode, MemoryPhase,
-    MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategyPrerequisite, MemoryStrategySupport,
-    TransformerComponent,
+    self, Error as CoreError, LoadShape, LoadSpec, MemoryAssetFacts, MemoryCalibrationIdentity,
+    MemoryFormulaVariable, MemoryMode, MemoryPrerequisiteScope, MemoryProviderContract,
+    MemoryRequestScope, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
+    ResidentRequestMemory, RouteMemoryRuntimeFacts, TransformerComponent,
 };
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::{GenerationRequest, OffloadPolicy};
@@ -137,102 +138,167 @@ pub(crate) fn structurally_streamable(spec: &LoadSpec) -> bool {
         && matches!(spec.weights, mlx_gen::WeightsSource::Dir(_))
 }
 
-/// Build one variant's contract from the *structural* rung predicates.
-///
-/// `streamable` is the only artifact-dependent input; every other rung is decided by the load
-/// selector alone, because the engine implements them identically for all three variants (see the
-/// module audit). Calibration is passed in separately so evidence never gates implementation.
-fn build_contract(
+const SD3_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const SD3_ATTENTION_CHUNK_SIZES: &[u32] = &[ATTENTION_CHUNK_SIZE];
+const SD3_TRANSFORMER_WINDOW_SIZES: &[u32] = &[TRANSFORMER_WINDOW_SIZE];
+const SD3_TRANSFORMER_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+const SD3_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::AttentionChunkSize,
+    MemoryFormulaVariable::TransformerWindowSize,
+];
+const SD3_ADDITIONAL_PREREQUISITES: &[gen_core::RoutePrerequisiteEdge] =
+    &[gen_core::RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedTransformerResidency,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: gen_core::RoutePrerequisiteEmission::WhenStrategyImplemented,
+    }];
+
+/// Declarative [`gen_core::RouteMemoryContractSpec`] for an SD3.5 variant.
+pub(crate) fn memory_contract_spec(variant: Sd3Variant) -> gen_core::RouteMemoryContractSpec {
+    let arch = architecture_facts(variant);
+    let route_label = match variant {
+        Sd3Variant::Large => "sd3-5-large",
+        Sd3Variant::LargeTurbo => "sd3-5-large-turbo",
+        Sd3Variant::Medium => "sd3-5-medium",
+    };
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::StandardMlx,
+        backend: gen_core::RouteMemoryBackendSpec::MLX_STANDARD,
+        staged_residency: gen_core::RouteStagedResidencyMode::FromResidencySurface,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::WhenStagedImplemented,
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: SD3_DECODE_OVERLAPS,
+            clean_base_only: true,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: SD3_ATTENTION_CHUNK_SIZES,
+            clean_base_only: true,
+            requires_staged_residency: false,
+        },
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: SD3_TRANSFORMER_WINDOW_SIZES,
+            components: SD3_TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::StagedSequential,
+            require_streamable_weight_plan: false,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowAllOverlays,
+            withheld_reason: None,
+            dense_only: true,
+        },
+        additional_prerequisites: SD3_ADDITIONAL_PREREQUISITES,
+        default_engagement_exclusions: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: SD3_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Template {
+                template: "sd3-5-mlx-registry-behavior-v2-{route}",
+                route_label,
+                pins: &[],
+            },
+            production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::Static(
+            gen_core::RouteStaticArchitectureFacts {
+                attention_heads: arch.attention_heads,
+                head_dim: arch.head_dim,
+                transformer_blocks: arch.transformer_blocks,
+                patch_size: arch.patch_size,
+                latent_channels: arch.latent_channels,
+                vae_spatial_scale: arch.vae_spatial_scale,
+                vae_temporal_scale: arch.vae_temporal_scale,
+                activation_dtype_width: arch.activation_dtype_width,
+            },
+        ),
+        phase_facts: Some(gen_core::RoutePhaseFactsSpec {
+            staged_weights: gen_core::StagedWeightSchedule::TwoStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: gen_core::RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        pinned_load_shape: None,
+        lifecycle_phases_override: None,
+    }
+}
+
+fn route_for(provider_id: &str) -> mlx_gen::gen_core::Result<gen_core::RouteRecord> {
+    match variant_for(provider_id)? {
+        Sd3Variant::Large => Ok(crate::model::route_large()),
+        Sd3Variant::LargeTurbo => Ok(crate::model::route_turbo()),
+        Sd3Variant::Medium => Ok(crate::model::route_medium()),
+    }
+}
+
+pub(crate) fn runtime_facts(
     provider_id: &str,
     spec: &LoadSpec,
-    streamable: bool,
-    calibration: Option<MemoryCalibrationIdentity>,
-    footprint: mlx_gen::PerComponentBytes,
-) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
-    let variant = variant_for(provider_id)?;
-    let staged = spec.offload_policy == OffloadPolicy::Sequential;
-    let clean = clean(spec);
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id,
-        MemoryBackendRealization::MlxMetal {
-            bounded_wired_residency: true,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
+) -> mlx_gen::gen_core::Result<RouteMemoryRuntimeFacts> {
+    variant_for(provider_id)?;
+    let stream = crate::artifact_inventory::stream_inventory(provider_id, spec)
+        .map_err(mlx_gen::gen_core::Error::from)?;
+    // Read the admitting inventory's OWN predicate rather than "some lookup returned something":
+    // binding the measured fingerprint to anything but a content-pinned artifact is the failure
+    // this guards. A Resident or Eager load cannot stream, but the exact Large artifact still
+    // carries the measured identity for the rungs it does reach, so fall back to the direct query.
+    let calibrated = match &stream {
+        Some(inventory) => inventory.is_calibrated(),
+        None => crate::artifact_inventory::calibrated_inventory(provider_id, spec)
+            .map_err(mlx_gen::gen_core::Error::from)?
+            .is_some_and(|inventory| inventory.is_calibrated()),
+    };
+    let streamable = stream.is_some();
+    let calibration = production_calibration_identity(provider_id, spec, calibrated);
+    let footprint = crate::model::component_footprint(spec)?;
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
+            base_bytes: footprint
+                .text_encoder
+                .saturating_add(footprint.dit)
+                .saturating_add(footprint.vae),
+            conditioning_bytes: footprint.text_encoder,
+            transformer_bytes: footprint.dit,
+            decoder_bytes: footprint.vae,
+            overlay_bytes: 0,
         },
-    );
-    contract.load_shape = spec.load_shape;
-    contract.phase_facts = Some(mlx_gen::gen_core::MemoryPhaseFacts::staged(
-        mlx_gen::gen_core::StagedWeightSchedule::TwoStage,
-    ));
-    contract.architecture_facts = architecture_facts(variant);
-    contract.calibration = calibration;
-    contract.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-            MemoryFormulaVariable::DecodeTileArea,
-            MemoryFormulaVariable::AttentionChunkSize,
-            MemoryFormulaVariable::TransformerWindowSize,
-        ],
-    };
-    contract.asset_facts.base_bytes = footprint
-        .text_encoder
-        .saturating_add(footprint.dit)
-        .saturating_add(footprint.vae);
-    contract.asset_facts.conditioning_bytes = footprint.text_encoder;
-    contract.asset_facts.transformer_bytes = footprint.dit;
-    contract.asset_facts.decoder_bytes = footprint.vae;
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: staged,
-        decode_tiling: clean,
-        attention_chunking: clean,
-        transformer_window_materialization: streamable,
-    };
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident => MemoryStrategySupport::Implemented,
-            MemoryStrategy::StagedResidency if staged => MemoryStrategySupport::Implemented,
-            MemoryStrategy::BoundedDecode if clean => {
-                capability.parameters.decode_tile_edges = DECODE_TILE_EDGES.to_vec();
-                capability.parameters.decode_overlaps = vec![DECODE_OVERLAP];
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedAttention if clean => {
-                capability.parameters.attention_chunk_sizes = vec![ATTENTION_CHUNK_SIZE];
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedTransformerResidency if streamable => {
-                capability.parameters.transformer_window_sizes = vec![TRANSFORMER_WINDOW_SIZE];
-                capability.parameters.transformer_window_components =
-                    vec![TransformerComponent::Dit];
-                MemoryStrategySupport::Implemented
-            }
-            _ => MemoryStrategySupport::Missing,
-        };
-    }
-    if streamable {
-        contract.additional_prerequisites.push((
-            MemoryStrategy::BoundedTransformerResidency,
-            MemoryStrategyPrerequisite::Rung {
-                rung: MemoryStrategy::StagedResidency,
-                scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-            },
-        ));
-    }
-    Ok(contract)
+        calibration_override: Some(calibration),
+        streamable_override: Some(streamable),
+        ..Default::default()
+    })
 }
 
 /// The label a PROVEN artifact tier carries inside a production calibration string.
@@ -346,28 +412,7 @@ pub(crate) fn contract_for(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
-    variant_for(provider_id)?;
-    let stream = crate::artifact_inventory::stream_inventory(provider_id, spec)
-        .map_err(mlx_gen::gen_core::Error::from)?;
-    // Read the admitting inventory's OWN predicate rather than "some lookup returned something":
-    // binding the measured fingerprint to anything but a content-pinned artifact is the failure
-    // this guards. A Resident or Eager load cannot stream, but the exact Large artifact still
-    // carries the measured identity for the rungs it does reach, so fall back to the direct query.
-    let calibrated = match &stream {
-        Some(inventory) => inventory.is_calibrated(),
-        None => crate::artifact_inventory::calibrated_inventory(provider_id, spec)
-            .map_err(mlx_gen::gen_core::Error::from)?
-            .is_some_and(|inventory| inventory.is_calibrated()),
-    };
-    let streamable = stream.is_some();
-    let calibration = production_calibration_identity(provider_id, spec, calibrated);
-    build_contract(
-        provider_id,
-        spec,
-        streamable,
-        calibration,
-        crate::model::component_footprint(spec)?,
-    )
+    route_for(provider_id)?.memory_contract_for_route(spec)
 }
 
 /// Weights-free registry-surface contract: the declaration downstream capability facts read.
@@ -376,24 +421,12 @@ pub(crate) fn contract_for(
 /// alone — identical for all three variants, since the block-stream mechanism is arch-parametric.
 /// The calibration identity here is the source-owned [`STATIC_BEHAVIOR_FINGERPRINT`], made distinct
 /// per provider so one variant's handshake can never be replayed against another's.
+#[cfg(test)]
 pub(crate) fn weights_free_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
-    variant_for(provider_id)?;
-    build_contract(
-        provider_id,
-        spec,
-        structurally_streamable(spec),
-        Some(MemoryCalibrationIdentity::new(
-            format!(
-                "{STATIC_BEHAVIOR_FINGERPRINT}-{}",
-                provider_id.replace('_', "-")
-            ),
-            spec.load_shape,
-        )),
-        Default::default(),
-    )
+    route_for(provider_id)?.weights_free_memory_contract(spec)
 }
 
 /// The SD3.5 MLX memory profile (sc-27307): requested tier, the route gate inside the shared

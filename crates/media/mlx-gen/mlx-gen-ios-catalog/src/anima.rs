@@ -381,11 +381,10 @@ mod tests {
     /// The provider's weights-free contract for this load — the declaration the real contract
     /// shares, with no asset facts. Resolving it needs no weights.
     fn contract(registry: &ProviderRegistry, spec: &LoadSpec) -> MemoryProviderContract {
-        let fixture = registry
-            .memory_contract_fixture_registrations()
-            .find(|fixture| fixture.provider_id == ANIMA_TURBO_ID)
-            .expect("anima_turbo registers a weights-free contract fixture");
-        (fixture.contract)(spec).expect("anima_turbo contract resolves weights-free")
+        registry
+            .weights_free_memory_contract(ANIMA_TURBO_ID, spec)
+            .expect("anima_turbo contract resolves weights-free")
+            .expect("anima_turbo declares a route memory contract")
     }
 
     fn engages(

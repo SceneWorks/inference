@@ -614,7 +614,7 @@ pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
         // an admitted request: physical-tier and receipt validation both require the real source.
         // sc-22732: the declaration surface carries the SPEC's load shape, so this arm and
         // `memory_strategy::registered_contract` cannot disagree about it.
-        (None, memory_strategy::weights_free_contract(spec)?)
+        (None, route_base().weights_free_memory_contract(spec)?)
     };
     Ok(Box::new(KolorsGenerator {
         descriptor: descriptor(),
@@ -732,6 +732,7 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::kolors_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec(MODEL_ID)),
             output: gen_core::OutputSurface {
                 preview: gen_core::PreviewSupport::LatentProjection,
                 supports_hdr: false,
@@ -772,16 +773,13 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
         },
         bindings: gen_core::RouteBindings::generator(descriptor, load)
             .with_render_plan(compile_kolors)
+            .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
             .with_memory_registration(memory_strategy::memory_registration())
-            .with_memory_fixture(
-                memory_strategy::surface_specs,
-                memory_strategy::weights_free_contract,
-            )
             .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR),
     }
 }
 
-fn route_ip_composed() -> gen_core::RouteRecord {
+pub(crate) fn route_ip_composed() -> gen_core::RouteRecord {
     let mut route = route_base();
     route.route_id = memory_strategy::IP_PROVIDER_ID;
     route.structure.conditioning.pass0_requirement =
@@ -790,18 +788,18 @@ fn route_ip_composed() -> gen_core::RouteRecord {
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
     route.structure.denoiser =
         gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("kolors_sdxl_unet"));
+    route.structure.memory_contract = Some(memory_strategy::memory_contract_spec(
+        memory_strategy::IP_PROVIDER_ID,
+    ));
     route.defaults.strength = Some(DEFAULT_IP_ADAPTER_SCALE);
     route.bindings = gen_core::RouteBindings::default()
+        .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
         .with_composed_memory_registration(memory_strategy::IP_MEMORY_REGISTRATION)
-        .with_memory_fixture(
-            memory_strategy::surface_specs,
-            memory_strategy::ip_composed_contract,
-        )
         .with_memory_behavior_registration(memory_strategy::IP_MEMORY_BEHAVIOR);
     route
 }
 
-fn route_control_composed() -> gen_core::RouteRecord {
+pub(crate) fn route_control_composed() -> gen_core::RouteRecord {
     let mut route = route_base();
     route.route_id = memory_strategy::CONTROL_PROVIDER_ID;
     route.structure.conditioning.kinds = vec![gen_core::ConditioningKind::Control];
@@ -814,13 +812,13 @@ fn route_control_composed() -> gen_core::RouteRecord {
     route.structure.weight_plan.requires_control_overlay = true;
     route.structure.denoiser =
         gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("kolors_sdxl_unet"));
+    route.structure.memory_contract = Some(memory_strategy::memory_contract_spec(
+        memory_strategy::CONTROL_PROVIDER_ID,
+    ));
     route.defaults.strength = Some(DEFAULT_CONTROL_SCALE);
     route.bindings = gen_core::RouteBindings::default()
+        .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
         .with_composed_memory_registration(memory_strategy::CONTROL_MEMORY_REGISTRATION)
-        .with_memory_fixture(
-            memory_strategy::surface_specs,
-            memory_strategy::control_composed_contract,
-        )
         .with_memory_behavior_registration(memory_strategy::CONTROL_MEMORY_BEHAVIOR);
     route
 }
@@ -857,25 +855,10 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::memory_registration())
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: memory_strategy::surface_specs,
-            provider_id: MODEL_ID,
-            contract: memory_strategy::weights_free_contract,
-        })
         .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR)
         .register_composed_memory_strategy(memory_strategy::IP_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: memory_strategy::surface_specs,
-            provider_id: memory_strategy::IP_PROVIDER_ID,
-            contract: memory_strategy::ip_composed_contract,
-        })
         .register_memory_behavior(memory_strategy::IP_MEMORY_BEHAVIOR)
         .register_composed_memory_strategy(memory_strategy::CONTROL_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: memory_strategy::surface_specs,
-            provider_id: memory_strategy::CONTROL_PROVIDER_ID,
-            contract: memory_strategy::control_composed_contract,
-        })
         .register_memory_behavior(memory_strategy::CONTROL_MEMORY_BEHAVIOR)
 }
 
@@ -943,12 +926,25 @@ mod explicit_registry_tests {
                 .collect::<BTreeSet<_>>(),
             expected
         );
+        for id in &expected {
+            assert!(
+                registry
+                    .route_record(id)
+                    .is_some_and(|route| route.structure.memory_contract.is_some()),
+                "expected route '{id}' to derive memory contract"
+            );
+        }
         assert_eq!(
             registry
-                .memory_contract_fixture_registrations()
-                .map(|registration| registration.provider_id)
-                .collect::<BTreeSet<_>>(),
+                .memory_contract_surfaces()
+                .unwrap()
+                .into_iter()
+                .map(|surface| surface.contract.provider_id)
+                .collect::<BTreeSet<String>>(),
             expected
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect::<BTreeSet<_>>()
         );
         assert_eq!(
             registry

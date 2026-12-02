@@ -16,9 +16,11 @@
 
 mod compute;
 mod conformance;
+mod memory_derive;
 mod types;
 
 pub use conformance::{route_record_conformance_errors, verify_route_conformance};
+pub use memory_derive::*;
 pub use types::*;
 
 #[cfg(test)]

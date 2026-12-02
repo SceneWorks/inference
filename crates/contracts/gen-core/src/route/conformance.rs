@@ -463,38 +463,12 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
             ));
         }
     }
-    if let Some((Some(pid), _, _)) = record.bindings.memory.fixture {
-        if pid != record.route_id {
-            errs.push(format!(
-                "{ctx}: memory fixture provider_id '{pid}' does not match route_id"
-            ));
-        }
-    }
-    if let Some((Some(pid), _)) = record.bindings.memory.surface_resolver {
-        if pid != record.route_id {
-            errs.push(format!(
-                "{ctx}: memory surface resolver provider_id '{pid}' does not match route_id"
-            ));
-        }
-    }
-    if let Some((Some(pid), _, _)) = record.bindings.memory.resident_only {
-        if pid != record.route_id {
-            errs.push(format!(
-                "{ctx}: resident-only memory witness provider_id '{pid}' does not match route_id"
-            ));
-        }
-    }
     if let Some((Some(pid), _, _)) = record.bindings.memory.behavior {
         if pid != record.route_id {
             errs.push(format!(
                 "{ctx}: memory behavior provider_id '{pid}' does not match route_id"
             ));
         }
-    }
-    if record.bindings.memory.fixture.is_some() && record.bindings.memory.resident_only.is_some() {
-        errs.push(format!(
-            "{ctx}: route bindings declare both a memory fixture and a resident-only witness"
-        ));
     }
     if let Some(anchor) = record.bindings.activation_memory {
         if anchor.bytes_1024 == 0 {
@@ -515,6 +489,110 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
     if let Some(plan) = &s.weight_plan.plan {
         if let Err(err) = plan.validate_definition() {
             errs.push(format!("{ctx}: weight_plan.plan invalid: {err}"));
+        }
+    }
+
+    // 12. Declarative memory-contract surface conformance (`SW-7013` / `ENG-13`).
+    if let Some(mem) = &s.memory_contract {
+        match mem.backend {
+            super::memory_derive::RouteMemoryBackendSpec::MlxMetal { .. }
+            | super::memory_derive::RouteMemoryBackendSpec::MlxMetalDeferredMmap { .. } => {
+                if record.backend != "mlx" {
+                    errs.push(format!(
+                        "{ctx}: structure.memory_contract backend MlxMetal disagrees with route backend {:?}",
+                        record.backend
+                    ));
+                }
+                match mem.architecture {
+                    super::memory_derive::RouteMemoryArchitectureSpec::Static(arch)
+                    | super::memory_derive::RouteMemoryArchitectureSpec::StaticDynamicWidth {
+                        facts: arch,
+                        ..
+                    } => {
+                        let facts = arch.to_facts();
+                        for axis in facts.zero_valued_axes() {
+                            errs.push(format!(
+                                "{ctx}: static architecture axis {axis} must not be Some(0)"
+                            ));
+                        }
+                        if !mem.resident_only && !facts.has_declared_architecture_axis() {
+                            errs.push(format!(
+                                "{ctx}: MLX memory_contract must declare at least one architecture axis"
+                            ));
+                        }
+                    }
+                    super::memory_derive::RouteMemoryArchitectureSpec::SnapshotGated => {
+                        if !mem.resident_only {
+                            errs.push(format!(
+                                "{ctx}: MLX memory_contract must use RouteMemoryArchitectureSpec::Static preset axes"
+                            ));
+                        }
+                    }
+                }
+            }
+            super::memory_derive::RouteMemoryBackendSpec::CandleCuda { .. } => {
+                if record.backend != "candle" {
+                    errs.push(format!(
+                        "{ctx}: structure.memory_contract backend CandleCuda disagrees with route backend {:?}",
+                        record.backend
+                    ));
+                }
+                if !matches!(
+                    mem.architecture,
+                    super::memory_derive::RouteMemoryArchitectureSpec::SnapshotGated
+                ) {
+                    errs.push(format!(
+                        "{ctx}: Candle memory_contract must use SnapshotGated architecture facts (never static id inference)"
+                    ));
+                }
+            }
+        }
+
+        if let super::memory_derive::RouteCodecMemorySpec::TilingSupported {
+            tile_edges,
+            overlaps,
+            ..
+        } = mem.codec
+        {
+            if s.latent_codec.tiling_law.is_some() && (tile_edges.is_empty() || overlaps.is_empty())
+            {
+                errs.push(format!(
+                    "{ctx}: RouteCodecMemorySpec::TilingSupported must declare non-empty tile_edges and overlaps"
+                ));
+            }
+        }
+        if matches!(
+            mem.staged_residency,
+            super::memory_derive::RouteStagedResidencyMode::FromResidencySurface
+        ) && mem.resident_only
+            && (s.residency.supports_sequential_offload
+                || s.residency.unconditionally_engages_staged_residency)
+        {
+            errs.push(format!(
+                "{ctx}: resident-only memory_contract cannot use FromResidencySurface with sequential/unconditional staging enabled"
+            ));
+        }
+        match record.derive_memory_contract_surfaces() {
+            Ok(surfaces) => {
+                if !mem.resident_only && surfaces.is_empty() {
+                    errs.push(format!(
+                        "{ctx}: non-resident-only memory_contract derives zero contract surfaces"
+                    ));
+                }
+                for surface in surfaces {
+                    for err in surface.contract.conformance_errors() {
+                        errs.push(format!(
+                            "{ctx}: derived weights-free contract [{}] is malformed: {err}",
+                            surface.selector.id()
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                errs.push(format!(
+                    "{ctx}: derive_memory_contract_surfaces() failed: {err}"
+                ));
+            }
         }
     }
 

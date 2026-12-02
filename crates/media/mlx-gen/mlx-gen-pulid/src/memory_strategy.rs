@@ -30,13 +30,23 @@
 
 use std::path::{Path, PathBuf};
 
+#[allow(unused_imports)]
 use mlx_gen::gen_core::{
     standard_registered_safety_check, ArtifactSeal, Error as CoreError, MemoryBehaviorFixture,
     MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
-    MemoryFingerprintPin, MemoryFingerprintTable, MemoryFormulaKind, MemoryMode, MemoryNumericTier,
-    MemoryOptimizationAuthority, MemoryProfileGates, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    ProviderMemoryProfile, Result as CoreResult,
+    MemoryFingerprintPin, MemoryFingerprintTable, MemoryFormulaKind, MemoryFormulaVariable,
+    MemoryMode, MemoryNumericTier, MemoryOptimizationAuthority, MemoryPrerequisiteScope,
+    MemoryProfileGates, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile,
+    ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RoutePrerequisiteEdge,
+    RoutePrerequisiteEmission, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    StagedWeightSchedule, TransformerComponent,
 };
 use mlx_gen::{LoadSpec, WeightsSource};
 
@@ -219,111 +229,200 @@ pub(crate) fn backbone_spec(spec: &LoadSpec) -> LoadSpec {
 /// models). Stable across loads: the route holds exactly one such stack.
 pub(crate) const IDENTITY_COMPONENT_ID: &str = "pulid_identity_stack";
 
-fn adapt(
-    mut contract: MemoryProviderContract,
+const PULID_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const PULID_ATTENTION_CHUNKS: &[u32] = &[ATTENTION_CHUNK_SIZE];
+const PULID_WINDOW_SIZES: &[u32] = &[mlx_gen_flux::memory_strategy::TRANSFORMER_WINDOW_SIZE];
+const PULID_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+const PULID_PREREQUISITES: &[RoutePrerequisiteEdge] = &[RoutePrerequisiteEdge {
+    strategy: MemoryStrategy::BoundedTransformerResidency,
+    prerequisite: MemoryStrategy::StagedResidency,
+    scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+    emission: RoutePrerequisiteEmission::Always,
+}];
+const PULID_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::OverlayBytes,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::TransformerWindowSize,
+];
+
+fn static_architecture_facts() -> RouteStaticArchitectureFacts {
+    RouteStaticArchitectureFacts {
+        attention_heads: Some(24),
+        head_dim: Some(128),
+        transformer_blocks: Some(57),
+        patch_size: Some(2),
+        latent_channels: Some(16),
+        vae_spatial_scale: mlx_gen_flux::memory_strategy::vae_spatial_scale(),
+        vae_temporal_scale: None,
+        activation_dtype_width: Some(mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH),
+    }
+}
+
+pub(crate) fn pulid_memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MLX_STANDARD,
+        staged_residency: RouteStagedResidencyMode::FromResidencySurface,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::WhenStagedImplemented,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: PULID_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: PULID_ATTENTION_CHUNKS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: PULID_WINDOW_SIZES,
+            components: PULID_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::StagedSequential,
+            require_streamable_weight_plan: true,
+            overlay_policy: RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: PULID_PREREQUISITES,
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: PULID_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(STATIC_CALIBRATION),
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::Static(static_architecture_facts()),
+        phase_facts: Some(RoutePhaseFactsSpec {
+            staged_weights: StagedWeightSchedule::TwoStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: true,
+            required_precision: Some(mlx_gen::Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::FromWeightPlan,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::DirOnlyWhenCleanBase,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+pub(crate) fn validate_load(provider_id: &str, spec: &LoadSpec) -> CoreResult<()> {
+    if provider_id != crate::pulid_flux::MODEL_ID {
+        return Err(CoreError::Unsupported(format!(
+            "unknown PuLID-FLUX provider {provider_id}"
+        )));
+    }
+    let _ = identity_paths(spec)?;
+    Ok(())
+}
+
+fn runtime_facts_with_identity(
     spec: &LoadSpec,
     identity_bytes: u64,
     exact_calibration: bool,
-    weights_free: bool,
-) -> MemoryProviderContract {
-    contract.provider_id = crate::pulid_flux::MODEL_ID.into();
-    // The identity stack is an auxiliary resident network beside the FLUX.1 base, not part of it
-    // (epic SC-22657, E1): it is declared once in `overlay_bytes` and as a typed resident component,
-    // and `base_bytes` stays exactly the sum of the three base-model component fields. Folding it
-    // into `base_bytes` — the shape under review — published a base that was not its own
-    // decomposition.
-    //
-    // SC-22667: the pricing is **unconditional**, keyed only on what the loader materializes. It
-    // used to be gated on `IdentityArtifactInventory::is_exact_calibration`, so any pinned-SHA
-    // drift — a re-download, a re-quantized EVA tower, a newer `pulid_flux_v0.9.1.safetensors` —
-    // published `overlay_bytes == 0` and no component while `load_pulid_flux` still materialized
-    // the whole identity stack. Nothing on that path refuses the load (`admitted_identity_inventory`
-    // only records the flag), so the fit gate was handed a contract that omitted several gigabytes
-    // of resident weights. Hash exactness is evidence about *measurement*, so it now gates exactly
-    // one thing: the `calibration` field below.
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    let base = backbone_spec(spec);
+    let backbone_contract =
+        mlx_gen_flux::memory_strategy::memory_strategy_contract(mlx_gen_flux::FLUX1_DEV_ID, &base)?;
+    let mut asset_facts = backbone_contract.asset_facts;
+    let mut resident_components = backbone_contract.resident_components().to_vec();
     if identity_bytes > 0 {
-        contract.asset_facts.overlay_bytes = contract
-            .asset_facts
-            .overlay_bytes
-            .saturating_add(identity_bytes);
-        let component = MemoryResidentComponent {
+        asset_facts.overlay_bytes = asset_facts.overlay_bytes.saturating_add(identity_bytes);
+        resident_components.push(MemoryResidentComponent {
             id: IDENTITY_COMPONENT_ID.to_owned(),
             kind: MemoryComponentKind::IdentityEncoder,
             resident_bytes: identity_bytes,
             bounded_by: None,
             residency: MemoryComponentResidency::WholeRender,
-        };
-        // APPEND, never replace (SC-22667). The borrowed FLUX.1 contract now declares its own
-        // auxiliary components — an IP-adapter, an adapter stack, a resident PiD pair — and
-        // `overlay_bytes` above already carries their bytes. Overwriting the vector with just the
-        // identity stack would leave `overlay_bytes` and the declared component bytes disagreeing,
-        // which the shared validator reports as a conformance error.
-        contract.formula = match contract.formula {
-            MemoryFormulaKind::PhaseEnvelope { phases, variables } => {
-                MemoryFormulaKind::ComponentPhaseEnvelope {
-                    phases,
-                    variables,
-                    resident_components: vec![component],
-                }
-            }
-            MemoryFormulaKind::ComponentPhaseEnvelope {
-                phases,
-                variables,
-                mut resident_components,
-            } => {
-                resident_components.push(component);
-                MemoryFormulaKind::ComponentPhaseEnvelope {
-                    phases,
-                    variables,
-                    resident_components,
-                }
-            }
-            other => other,
-        };
+        });
     }
-    contract.calibration = if weights_free {
-        Some(MemoryCalibrationIdentity::new(
-            STATIC_CALIBRATION,
-            spec.load_shape,
-        ))
-    } else if exact_calibration && contract.calibration.is_some() {
+    let calibration = if exact_calibration && backbone_contract.calibration.is_some() {
         // sc-22726: per-tier and shape-independent, like the backbone identity it replaces.
         production_calibration_fingerprint(spec)
             .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
     } else {
         None
     };
-    contract
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts,
+        resident_components,
+        replace_resident_components: true,
+        include_overlay_variable: None,
+        calibration_override: Some(calibration),
+        streamable_override: Some(
+            backbone_contract
+                .lifecycle
+                .transformer_window_materialization,
+        ),
+        phase_facts_override: None,
+        architecture_facts_override: None,
+        resolved_quant_override: None,
+    })
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    if provider_id != crate::pulid_flux::MODEL_ID {
+        return Err(CoreError::Unsupported(format!(
+            "unknown PuLID-FLUX provider {provider_id}"
+        )));
+    }
+    let inventory = admitted_identity_inventory(spec)?;
+    runtime_facts_with_identity(spec, inventory.bytes(), inventory.is_exact_calibration())
 }
 
 pub fn contract_for(spec: &LoadSpec) -> CoreResult<MemoryProviderContract> {
-    let inventory = admitted_identity_inventory(spec)?;
-    contract_with_inventory(spec, &inventory)
+    crate::pulid_flux::route_pulid_flux().memory_contract_for_route(spec)
 }
 
 pub(crate) fn contract_with_inventory(
     spec: &LoadSpec,
     inventory: &IdentityArtifactInventory,
 ) -> CoreResult<MemoryProviderContract> {
-    let base = backbone_spec(spec);
-    let contract =
-        mlx_gen_flux::memory_strategy::memory_strategy_contract(mlx_gen_flux::FLUX1_DEV_ID, &base)?;
-    Ok(adapt(
-        contract,
+    let runtime =
+        runtime_facts_with_identity(spec, inventory.bytes(), inventory.is_exact_calibration())?;
+    crate::pulid_flux::route_pulid_flux().derive_memory_contract_with_overrides(
         spec,
-        inventory.bytes(),
-        inventory.is_exact_calibration(),
-        false,
-    ))
+        RouteMemoryDerivationMode::Production,
+        runtime,
+    )
 }
 
 pub fn weights_free_contract(spec: &LoadSpec) -> CoreResult<MemoryProviderContract> {
-    let base = backbone_spec(spec);
-    let contract = mlx_gen_flux::memory_strategy::weights_free_memory_strategy_contract(
-        mlx_gen_flux::FLUX1_DEV_ID,
-        &base,
-    )?;
-    Ok(adapt(contract, spec, 0, false, true))
+    crate::pulid_flux::route_pulid_flux().weights_free_memory_contract(spec)
 }
 
 pub fn safety_check(

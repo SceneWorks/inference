@@ -72,13 +72,18 @@
 //! * **`TransformerComponent::TextEncoder` / `Both`.** See [`TRANSFORMER_WINDOW_COMPONENTS`].
 
 use mlx_gen::gen_core::{
-    Error as CoreError, MemoryBackendRealization, MemoryBehaviorFixture, MemoryBehaviorRoute,
-    MemoryCalibrationIdentity, MemoryFingerprintTable, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryGeometry, MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier, MemoryPhase,
-    MemoryProfileGates, MemoryProfileTier, MemoryProviderContract, MemoryRequestScope,
-    MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategySupport, ProviderMemoryProfile, ResidentRequestMemory, Result as CoreResult,
-    TransformerComponent,
+    Error as CoreError, MemoryAssetFacts, MemoryBehaviorFixture, MemoryBehaviorRoute,
+    MemoryCalibrationIdentity, MemoryFingerprintTable, MemoryFormulaVariable, MemoryGeometry,
+    MemoryMode, MemoryNumericTier, MemoryPhase, MemoryProfileGates, MemoryProfileTier,
+    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunOutcome,
+    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, ProviderMemoryProfile,
+    ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
+    RouteWindowOverlayPolicy, RouteWindowSequentialOffload, TransformerComponent,
 };
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::{GenerationRequest, LoadShape, LoadSpec};
@@ -1015,21 +1020,151 @@ pub fn production_calibration_fingerprint(provider_id: &str, spec: &LoadSpec) ->
     Some(table.render(route, tier))
 }
 
+const BERNINI_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::AttentionChunkSize,
+    MemoryFormulaVariable::TransformerWindowSize,
+];
+
+fn static_architecture_facts() -> RouteStaticArchitectureFacts {
+    let wan = WanModelConfig::wan22_t2v_14b();
+    let (_, patch_h, patch_w) = wan.patch_size;
+    RouteStaticArchitectureFacts {
+        attention_heads: mlx_gen::architecture_facts::axis(wan.num_heads),
+        head_dim: mlx_gen::architecture_facts::head_dim(wan.dim, wan.num_heads),
+        transformer_blocks: mlx_gen::architecture_facts::axis(wan.num_layers),
+        patch_size: (patch_h == patch_w)
+            .then(|| mlx_gen::architecture_facts::axis(patch_h))
+            .flatten(),
+        latent_channels: mlx_gen::architecture_facts::axis(wan.vae_z_dim),
+        vae_spatial_scale: mlx_gen::architecture_facts::axis(crate::VAE_TILING.spatial_scale),
+        vae_temporal_scale: mlx_gen::architecture_facts::axis(crate::VAE_TILING.temporal_scale),
+        activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
+    }
+}
+
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MlxMetal {
+            bounded_wired_residency: true,
+            lazy_or_mmap_materialization: true,
+            explicit_evaluation_and_synchronization: true,
+            cache_eviction: true,
+        },
+        staged_residency: RouteStagedResidencyMode::Unsupported,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: &[DECODE_OVERLAP],
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &[ATTENTION_CHUNK_SIZE],
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: BERNINI_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(STATIC_CALIBRATION),
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::Static(static_architecture_facts()),
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+fn route_for_provider(provider_id: &str) -> CoreResult<mlx_gen::gen_core::RouteRecord> {
+    match provider_id {
+        RENDERER_ID => Ok(crate::pipeline::route_renderer()),
+        FULL_ID => Ok(crate::bernini::route_full()),
+        _ => {
+            known_provider(provider_id)?;
+            unreachable!("known_provider returned Ok for unknown provider {provider_id}")
+        }
+    }
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    known_provider(provider_id)?;
+    let facts = crate::pipeline::component_footprint(spec)?;
+    let conditioning = conditioning_bytes(provider_id, spec, facts.text_encoder);
+    let calibration = production_calibration_fingerprint(provider_id, spec)
+        .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape));
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
+            base_bytes: conditioning
+                .saturating_add(facts.dit)
+                .saturating_add(facts.vae),
+            conditioning_bytes: conditioning,
+            transformer_bytes: facts.dit,
+            decoder_bytes: facts.vae,
+            overlay_bytes: 0,
+        },
+        calibration_override: Some(calibration),
+        architecture_facts_override: Some(architecture_facts(spec)),
+        ..Default::default()
+    })
+}
+
 /// The public contract for a loaded provider.
 pub fn memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    let facts = crate::pipeline::component_footprint(spec)?;
-    build_contract(
-        provider_id,
-        spec,
-        conditioning_bytes(provider_id, spec, facts.text_encoder),
-        facts.dit,
-        facts.vae,
-        production_calibration_fingerprint(provider_id, spec)
-            .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape)),
-    )
+    route_for_provider(provider_id)?.memory_contract_for_route(spec)
 }
 
 /// Declaration-equivalent contract used by weights-free registry conformance. Structure, parameter
@@ -1044,17 +1179,7 @@ pub fn weights_free_memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    build_contract(
-        provider_id,
-        spec,
-        0,
-        0,
-        0,
-        Some(MemoryCalibrationIdentity::new(
-            STATIC_CALIBRATION,
-            spec.load_shape,
-        )),
-    )
+    route_for_provider(provider_id)?.weights_free_memory_contract(spec)
 }
 
 /// The conditioning bytes this provider actually loads.
@@ -1083,109 +1208,6 @@ fn conditioning_bytes(provider_id: &str, spec: &LoadSpec, text_encoder_bytes: u6
         &[],
     );
     text_encoder_bytes.saturating_add(planner.text_encoder)
-}
-
-fn build_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-    conditioning_bytes: u64,
-    transformer_bytes: u64,
-    decoder_bytes: u64,
-    calibration: Option<MemoryCalibrationIdentity>,
-) -> CoreResult<MemoryProviderContract> {
-    known_provider(provider_id)?;
-    let streamable = structurally_streamable(spec);
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id,
-        MemoryBackendRealization::MlxMetal {
-            // Unified memory: the wired-residency budget is what the staged phases release, weights
-            // are mmap-backed and lazy per tensor, and MLX's lazy graph needs an explicit `eval`
-            // before a phase drop (or a window drop) frees anything.
-            bounded_wired_residency: true,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
-    );
-    contract.load_shape = spec.load_shape;
-    contract.architecture_facts = architecture_facts(spec);
-    contract.calibration = calibration;
-    // Bernini's shipped default is BOTH experts co-resident, which is exactly what rung 0 means here,
-    // so the resident selection preserves the load defaults rather than writing an all-disabled
-    // block. The cross-phase staging that runs unconditionally is not a lever and is not claimed as
-    // one: rung 1's lever is the expert sequencing.
-    contract.resident_request_memory = ResidentRequestMemory::PreserveLoadDefaults;
-
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let variables = vec![
-        MemoryFormulaVariable::AssetBytes,
-        MemoryFormulaVariable::PixelCount,
-        MemoryFormulaVariable::BatchCount,
-        MemoryFormulaVariable::ConditioningTokenCount,
-        MemoryFormulaVariable::DecodeTileArea,
-        MemoryFormulaVariable::AttentionChunkSize,
-        MemoryFormulaVariable::TransformerWindowSize,
-    ];
-    contract.formula = MemoryFormulaKind::PhaseEnvelope { phases, variables };
-
-    // No auxiliary resident network: no control branch, no IP-adapter, no identity encoder, and
-    // `supports_lora: false`. `overlay_bytes` is therefore 0 as a positive statement, not an omission.
-    contract.asset_facts.overlay_bytes = 0;
-    contract.asset_facts.conditioning_bytes = conditioning_bytes;
-    contract.asset_facts.transformer_bytes = transformer_bytes;
-    contract.asset_facts.decoder_bytes = decoder_bytes;
-    contract.asset_facts.base_bytes = conditioning_bytes
-        .saturating_add(transformer_bytes)
-        .saturating_add(decoder_bytes);
-
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        decode_tiling: true,
-        attention_chunking: true,
-        transformer_window_materialization: streamable,
-    };
-
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident => MemoryStrategySupport::Implemented,
-            MemoryStrategy::StagedResidency => MemoryStrategySupport::Missing,
-            MemoryStrategy::BoundedDecode => {
-                capability.parameters.decode_tile_edges = DECODE_TILE_EDGES.to_vec();
-                capability.parameters.decode_overlaps = vec![DECODE_OVERLAP];
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedAttention => {
-                capability.parameters.attention_chunk_sizes = vec![ATTENTION_CHUNK_SIZE];
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedTransformerResidency if streamable => {
-                capability.parameters.transformer_window_sizes = TRANSFORMER_WINDOW_SIZES.to_vec();
-                capability.parameters.transformer_window_components =
-                    TRANSFORMER_WINDOW_COMPONENTS.to_vec();
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedTransformerResidency => MemoryStrategySupport::Missing,
-        };
-    }
-
-    // Deliberately NO rung-4 -> rung-1 `additional_prerequisites` edge. Chroma and Anima declare one
-    // because their window bounds the DiT's *denoise-phase* residency only, so without the phase
-    // release the conditioner and VAE sit alongside it and the request peak does not move. Bernini's
-    // conditioning phase is already released unconditionally before either expert loads, so the
-    // denoise phase IS the peak with or without rung 1 — and rung 4's deferred load holds zero blocks
-    // of BOTH experts, which is strictly more than rung 1's sequencing achieves. Adding the edge here
-    // would force a caller to pay rung 1's warm-cache eviction for a saving rung 4 already has, and
-    // `MemoryStrategy::engages` is explicit that rung 4 does not universally engage rung 1.
-    Ok(contract)
 }
 
 /// Reject a decode geometry outside the published domain.

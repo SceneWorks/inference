@@ -477,11 +477,6 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "and declare different rungs (bounded attention is Candle's only) — so the initializer "
         "expressions cannot be spelled alike."
     ),
-    ("iris", "MEMORY_CONTRACT_FIXTURE"): (
-        "the weights-free fixture registration of the generation contract (sc-25690): the same "
-        "aggregate as this family's MEMORY_REGISTRATION, wired to each backend's own "
-        "weights-free contract function. Not geometry."
-    ),
     ("iris", "MEMORY_BEHAVIOR_REGISTRATION"): (
         "the behavior registration of the generation contract (sc-25690): wired to each backend's "
         "own fixture and begin-request functions, as this family's MEMORY_REGISTRATION is "
@@ -499,11 +494,6 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "and declare different rungs (bounded attention is Candle's only) — so the initializer "
         "expressions cannot be spelled alike."
     ),
-    ("iris", "DEPTH_MEMORY_CONTRACT_FIXTURE"): (
-        "the weights-free fixture registration of the depth contract (sc-25690): the same "
-        "aggregate as this family's DEPTH_MEMORY_REGISTRATION, wired to each backend's own "
-        "weights-free contract function. Not geometry."
-    ),
     ("iris", "DEPTH_MEMORY_BEHAVIOR_REGISTRATION"): (
         "the behavior registration of the depth contract (sc-25690): wired to each backend's "
         "own fixture and begin-request functions, as this family's DEPTH_MEMORY_REGISTRATION is "
@@ -520,11 +510,6 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "contract and safety-check functions — the two memory contracts were written per backend "
         "and declare different rungs (bounded attention is Candle's only) — so the initializer "
         "expressions cannot be spelled alike."
-    ),
-    ("iris", "RESTORE_MEMORY_CONTRACT_FIXTURE"): (
-        "the weights-free fixture registration of the restoration contract (sc-25690): the same "
-        "aggregate as this family's RESTORE_MEMORY_REGISTRATION, wired to each backend's own "
-        "weights-free contract function. Not geometry."
     ),
     ("iris", "RESTORE_MEMORY_BEHAVIOR_REGISTRATION"): (
         "the behavior registration of the restoration contract (sc-25690): wired to each backend's "
@@ -3216,7 +3201,6 @@ BESPOKE_MEMORY_SKELETONS: dict[tuple[str, str], str] = {
     ("mlx-gen-bernini", "registered_valid_fixture"): (
         "multi-request v2v/r2v/rv2v/mv2v/ads2v fixture assembly with provider requests and reference receipts"
     ),
-    ("mlx-gen-chroma", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
     ("mlx-gen-chroma", "registered_begin_request"): (
         "route gate reads the loaded LoadSpec (route mode, references, overlay, PiD overlay)"
     ),
@@ -4305,6 +4289,13 @@ def main() -> int:
                 "BlockStack, conditioning & R3/R4 guard violation (ENG-12 / COMP-3 / DEC-6):\n  "
                 + "\n  ".join(block_stack_violations)
             )
+        from check_memory_contracts import check as check_memory_contract_violations
+        memory_contract_violations = check_memory_contract_violations(ROOT)
+        if memory_contract_violations:
+            fail(
+                "memory contracts structural guard violation (SW-7013 / ENG-13 / DEC-6):\n  "
+                + "\n  ".join(memory_contract_violations)
+            )
         check_memory_profile_ratchet(ROOT)
         check_cross_backend_geometry(metadata, ROOT)
     except (AssertionError, json.JSONDecodeError) as error:
@@ -4328,6 +4319,7 @@ def main() -> int:
         "single-owner LLM/L2 text encoders and vision towers with TapPolicy contracts, "
         "all active providers declare WeightPlan with no unmigrated remap files, "
         "single-owner BlockStack and conditioning modules with zero family block_stream.rs and FeatureClass::Equivalent R3/R4 admission, "
+        "route-derived single-owner memory contracts with zero legacy fixtures or hand-authored provider contracts, "
         "no new bespoke provider memory-strategy skeletons, "
         "no cross-backend geometry drift)"
     )

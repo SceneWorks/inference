@@ -49,13 +49,22 @@
 //! `unsupported: unsupported: …` — the same secondary defect SC-20569 fixed in mlx-gen-sensenova.
 
 use mlx_gen::gen_core::{
-    adapter_stack_resident_bytes, AdapterResidencyMode, Error as CoreError,
-    MemoryBackendRealization, MemoryCalibrationIdentity, MemoryComponentKind, MemoryFormulaKind,
-    MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryMode, MemoryOptimizationAuthority,
-    MemoryPhase, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategyPrerequisite, MemoryStrategySupport, Result as CoreResult, TransformerComponent,
+    adapter_stack_resident_bytes, AdapterResidencyMode, Error as CoreError, MemoryAssetFacts,
+    MemoryCalibrationIdentity, MemoryComponentKind, MemoryFormulaVariable, MemoryMode,
+    MemoryOptimizationAuthority, MemoryPhase, MemoryPrerequisiteScope, MemoryProviderContract,
+    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RoutePrerequisiteEdge,
+    RoutePrerequisiteEmission, RouteRecord, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    StagedWeightSchedule, TransformerComponent,
 };
+#[cfg(test)]
+use mlx_gen::gen_core::{MemoryFormulaKind, MemoryStrategySupport};
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::{GenerationRequest, LoadSpec, OffloadPolicy};
 
@@ -145,50 +154,133 @@ fn architecture_facts() -> mlx_gen::gen_core::MemoryArchitectureFacts {
     }
 }
 
-pub(crate) fn validate_load_contract(provider_id: &str, spec: &LoadSpec) -> CoreResult<()> {
-    if !is_known_provider(provider_id) {
-        return Err(CoreError::Unsupported(format!(
+fn static_architecture_facts() -> RouteStaticArchitectureFacts {
+    let facts = architecture_facts();
+    RouteStaticArchitectureFacts {
+        attention_heads: facts.attention_heads,
+        head_dim: facts.head_dim,
+        transformer_blocks: facts.transformer_blocks,
+        patch_size: facts.patch_size,
+        latent_channels: facts.latent_channels,
+        vae_spatial_scale: facts.vae_spatial_scale,
+        vae_temporal_scale: facts.vae_temporal_scale,
+        activation_dtype_width: facts.activation_dtype_width,
+    }
+}
+
+const FLUX_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const FLUX_CHUNK_SIZES: &[u32] = &[ATTENTION_CHUNK_SIZE];
+const FLUX_WINDOW_SIZES: &[u32] = &[TRANSFORMER_WINDOW_SIZE];
+const FLUX_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+const FLUX_PREREQUISITES: &[RoutePrerequisiteEdge] = &[RoutePrerequisiteEdge {
+    strategy: MemoryStrategy::BoundedTransformerResidency,
+    prerequisite: MemoryStrategy::StagedResidency,
+    scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+    emission: RoutePrerequisiteEmission::Always,
+}];
+const FLUX_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::OverlayBytes,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::TransformerWindowSize,
+];
+
+pub(crate) fn flux_memory_contract_spec(route_label: &'static str) -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MLX_STANDARD,
+        staged_residency: RouteStagedResidencyMode::FromResidencySurface,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::WhenStagedImplemented,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: FLUX_OVERLAPS,
+            clean_base_only: true,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: FLUX_CHUNK_SIZES,
+            clean_base_only: true,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: FLUX_WINDOW_SIZES,
+            components: FLUX_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::StagedSequential,
+            require_streamable_weight_plan: true,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowAllOverlays,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: FLUX_PREREQUISITES,
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: FLUX_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Template {
+                template: "flux-one-static-registry-behavior-v2-{route}",
+                route_label,
+                pins: &[],
+            },
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::Static(static_architecture_facts()),
+        phase_facts: Some(RoutePhaseFactsSpec {
+            staged_weights: StagedWeightSchedule::TwoStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: true,
+            required_precision: Some(mlx_gen::Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::FromWeightPlan,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::DirOnlyWhenCleanBase,
+            allow_pid_when_clean_base: true,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+fn route_for_provider(provider_id: &str) -> CoreResult<RouteRecord> {
+    match provider_id {
+        crate::FLUX1_SCHNELL_ID => Ok(crate::model::route_schnell()),
+        crate::FLUX1_DEV_ID => Ok(crate::model::route_dev()),
+        crate::FLUX1_DEV_CONTROL_ID => Ok(crate::model_control::route_dev_control()),
+        _ => Err(CoreError::Unsupported(format!(
             "unknown FLUX.1 provider {provider_id}"
-        )));
+        ))),
     }
-    if !matches!(spec.weights, mlx_gen::WeightsSource::Dir(_))
-        || spec.precision != mlx_gen::Precision::Bf16
-        || !matches!(
-            spec.quantize,
-            None | Some(mlx_gen::Quant::Q4 | mlx_gen::Quant::Q8)
-        )
-    {
-        return Err(CoreError::Unsupported(format!(
-            "{provider_id}: FLUX.1 memory routes require a bf16/Q4/Q8 snapshot directory"
-        )));
-    }
-    if matches!(spec.ip_adapter, Some(mlx_gen::WeightsSource::File(_))) {
-        return Err(CoreError::Unsupported(format!(
-            "{provider_id}: ip_adapter expects a directory (ip_adapter.safetensors + image_encoder/), not a single file"
-        )));
-    }
-    let unsupported_common = !spec.extra_controls.is_empty()
-        || spec.identity.is_some()
-        || spec.text_encoder.is_some()
-        || !spec.components.is_empty();
-    let valid = match provider_id {
-        crate::FLUX1_SCHNELL_ID | crate::FLUX1_DEV_ID => {
-            !unsupported_common && spec.control.is_none()
-        }
-        crate::FLUX1_DEV_CONTROL_ID => {
-            !unsupported_common
-                && spec.control.is_some()
-                && spec.ip_adapter.is_none()
-                && spec.pid.is_none()
-        }
-        _ => false,
-    };
-    if !valid {
-        return Err(CoreError::Unsupported(format!(
-            "{provider_id}: FLUX.1 memory route does not support the loaded component composition"
-        )));
-    }
-    Ok(())
+}
+
+pub(crate) fn validate_load_contract(provider_id: &str, spec: &LoadSpec) -> CoreResult<()> {
+    route_for_provider(provider_id)?
+        .validate_memory_load(spec, RouteMemoryDerivationMode::Production)
 }
 
 fn route_overlay(provider_id: &str, spec: &LoadSpec) -> Option<String> {
@@ -384,121 +476,69 @@ fn resident_overlay_components(
     Ok(components)
 }
 
-fn build_contract(
+pub(crate) fn runtime_facts(
     provider_id: &str,
     spec: &LoadSpec,
-    footprint: mlx_gen::PerComponentBytes,
-    streamable: bool,
-    calibration: Option<MemoryCalibrationIdentity>,
-    overlays: Vec<MemoryResidentComponent>,
-) -> CoreResult<MemoryProviderContract> {
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    let inventory = crate::artifact_inventory::verified_stream_inventory(provider_id, spec);
+    runtime_facts_with_inventory(provider_id, spec, inventory.as_ref())
+}
+
+fn runtime_facts_with_inventory(
+    provider_id: &str,
+    spec: &LoadSpec,
+    inventory: Option<&crate::artifact_inventory::PackedArtifactInventory>,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
     if !is_known_provider(provider_id) {
         return Err(CoreError::Unsupported(format!(
             "unknown FLUX.1 provider {provider_id}"
         )));
     }
-    let staged = matches!(spec.offload_policy, OffloadPolicy::Sequential);
-    let clean_base =
-        provider_id != crate::FLUX1_DEV_CONTROL_ID && route_overlay(provider_id, spec).is_none();
-    let routes = decode_routes(provider_id)?;
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id,
-        MemoryBackendRealization::MlxMetal {
-            bounded_wired_residency: true,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
-    );
-    contract.load_shape = spec.load_shape;
-    contract.phase_facts = Some(mlx_gen::gen_core::MemoryPhaseFacts::staged(
-        mlx_gen::gen_core::StagedWeightSchedule::TwoStage,
-    ));
-    contract.architecture_facts = architecture_facts();
-    contract.calibration = calibration;
-    // SC-22667 (E1): the contract has always declared `OverlayBytes` as a formula variable and never
-    // populated it, while `load_flux1` materializes up to three auxiliary networks beside the base
-    // three. Those bytes are now declared once in `overlay_bytes` and once as typed components.
-    contract.asset_facts.overlay_bytes = overlays
+    if let Some(inventory) = inventory {
+        inventory.ensure_unchanged()?;
+        if inventory.composite_sha256().len() != 64
+            || !inventory
+                .transformer_source()
+                .canonical_path()
+                .is_absolute()
+        {
+            return Err(CoreError::Unsupported(
+                "flux1: verified packed inventory has an invalid composite or transformer pin"
+                    .to_owned(),
+            ));
+        }
+    }
+    let footprint = crate::model::component_footprint(spec)?;
+    let overlays = resident_overlay_components(provider_id, spec)?;
+    // SC-22667 (E1): the contract declares `OverlayBytes` as a formula variable beside the typed
+    // auxiliary component list so overlay bytes are never duplicated or dropped.
+    let overlay_bytes = overlays
         .iter()
         .try_fold(0_u64, |total, component| {
             total.checked_add(component.resident_bytes)
         })
         .ok_or_else(|| CoreError::Msg("flux1: overlay byte sum overflow".to_owned()))?;
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let variables = vec![
-        MemoryFormulaVariable::AssetBytes,
-        MemoryFormulaVariable::PixelCount,
-        MemoryFormulaVariable::BatchCount,
-        MemoryFormulaVariable::ConditioningTokenCount,
-        MemoryFormulaVariable::OverlayBytes,
-        MemoryFormulaVariable::DecodeTileArea,
-        MemoryFormulaVariable::TransformerWindowSize,
-    ];
-    // The component axis only where there IS a resident overlay: the shared validator refuses a
-    // declared component with zero bytes, and `ComponentPhaseEnvelope` with an empty vector would
-    // claim an axis a clean base load does not use.
-    contract.formula = if overlays.is_empty() {
-        MemoryFormulaKind::PhaseEnvelope { phases, variables }
-    } else {
-        MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases,
-            variables,
-            resident_components: overlays,
-        }
-    };
-    contract.asset_facts.base_bytes = footprint
-        .text_encoder
-        .saturating_add(footprint.dit)
-        .saturating_add(footprint.vae);
-    contract.asset_facts.conditioning_bytes = footprint.text_encoder;
-    contract.asset_facts.transformer_bytes = footprint.dit;
-    contract.asset_facts.decoder_bytes = footprint.vae;
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: staged,
-        decode_tiling: clean_base,
-        attention_chunking: clean_base,
-        transformer_window_materialization: streamable,
-    };
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident => MemoryStrategySupport::Implemented,
-            MemoryStrategy::StagedResidency if staged => MemoryStrategySupport::Implemented,
-            MemoryStrategy::BoundedDecode if clean_base => {
-                capability.parameters.decode_tile_edges = routes.native_edges().to_vec();
-                capability.parameters.decode_overlaps = vec![DECODE_OVERLAP];
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedAttention if clean_base => {
-                capability.parameters.attention_chunk_sizes = vec![ATTENTION_CHUNK_SIZE];
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedTransformerResidency if streamable => {
-                capability.parameters.transformer_window_sizes = vec![TRANSFORMER_WINDOW_SIZE];
-                capability.parameters.transformer_window_components =
-                    vec![TransformerComponent::Dit];
-                MemoryStrategySupport::Implemented
-            }
-            _ => MemoryStrategySupport::Missing,
-        };
-    }
-    contract.additional_prerequisites.push((
-        MemoryStrategy::BoundedTransformerResidency,
-        MemoryStrategyPrerequisite::Rung {
-            rung: MemoryStrategy::StagedResidency,
-            scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+    let calibration = production_calibration_identity(provider_id, spec, inventory);
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
+            base_bytes: footprint
+                .text_encoder
+                .saturating_add(footprint.dit)
+                .saturating_add(footprint.vae),
+            conditioning_bytes: footprint.text_encoder,
+            transformer_bytes: footprint.dit,
+            decoder_bytes: footprint.vae,
+            overlay_bytes,
         },
-    ));
-    Ok(contract)
+        resident_components: overlays,
+        replace_resident_components: true,
+        include_overlay_variable: None,
+        calibration_override: Some(calibration),
+        streamable_override: Some(inventory.is_some()),
+        phase_facts_override: None,
+        architecture_facts_override: None,
+        resolved_quant_override: None,
+    })
 }
 
 /// Production contract. Filesystem-backed asset facts are real; rung 4 is declared loadable only
@@ -508,9 +548,7 @@ pub fn memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    validate_load_contract(provider_id, spec)?;
-    let inventory = crate::artifact_inventory::verified_stream_inventory(provider_id, spec);
-    memory_strategy_contract_with_inventory(provider_id, spec, inventory.as_ref())
+    route_for_provider(provider_id)?.memory_contract_for_route(spec)
 }
 
 /// Production admission with an inventory already resolved by the loader. Keeping validation in
@@ -678,28 +716,12 @@ pub(crate) fn memory_strategy_contract_with_inventory(
     spec: &LoadSpec,
     inventory: Option<&crate::artifact_inventory::PackedArtifactInventory>,
 ) -> CoreResult<MemoryProviderContract> {
-    if let Some(inventory) = inventory {
-        inventory.ensure_unchanged()?;
-        if inventory.composite_sha256().len() != 64
-            || !inventory
-                .transformer_source()
-                .canonical_path()
-                .is_absolute()
-        {
-            return Err(CoreError::Unsupported(
-                "flux1: verified packed inventory has an invalid composite or transformer pin"
-                    .to_owned(),
-            ));
-        }
-    }
-    let calibration = production_calibration_identity(provider_id, spec, inventory);
-    build_contract(
-        provider_id,
+    let route = route_for_provider(provider_id)?;
+    let runtime = runtime_facts_with_inventory(provider_id, spec, inventory)?;
+    route.derive_memory_contract_with_overrides(
         spec,
-        crate::model::component_footprint(spec)?,
-        inventory.is_some(),
-        calibration,
-        resident_overlay_components(provider_id, spec)?,
+        RouteMemoryDerivationMode::Production,
+        runtime,
     )
 }
 
@@ -709,38 +731,10 @@ pub fn weights_free_memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    // The legacy registry-conformance probe supplies one caller-owned LoadSpec to every provider.
-    // Authenticate all of its axes, but supply the control route's intrinsic source only for this
-    // zero-filesystem fixture. The selector-aware resolver below remains the authoritative finite
-    // surface, while production `memory_strategy_contract` always requires the real control source.
-    let mut validation_spec = spec.clone();
-    if provider_id == crate::FLUX1_DEV_CONTROL_ID && validation_spec.control.is_none() {
-        validation_spec.control = Some(mlx_gen::WeightsSource::File(
-            "/weights-free-flux1-control.safetensors".into(),
-        ));
-    }
-    validate_load_contract(provider_id, &validation_spec)?;
-    let route = match provider_id {
-        crate::FLUX1_SCHNELL_ID => "schnell",
-        crate::FLUX1_DEV_ID => "dev",
-        crate::FLUX1_DEV_CONTROL_ID => "dev-control",
-        _ => "unknown",
-    };
-    build_contract(
-        provider_id,
-        spec,
-        mlx_gen::PerComponentBytes::default(),
-        crate::artifact_inventory::structurally_streamable(provider_id, spec),
-        Some(MemoryCalibrationIdentity::new(
-            format!("{STATIC_BEHAVIOR_FINGERPRINT}-{route}"),
-            spec.load_shape,
-        )),
-        // No overlays either: sizing one means opening its checkpoint, and this path exists exactly
-        // to produce the declaration without touching a weight file.
-        Vec::new(),
-    )
+    route_for_provider(provider_id)?.weights_free_memory_contract(spec)
 }
 
+#[cfg(test)]
 fn surface_selector_matches_spec(
     surface: &mlx_gen::gen_core::MemoryContractSurfaceSpec,
 ) -> CoreResult<()> {
@@ -778,50 +772,17 @@ fn surface_selector_matches_spec(
 }
 
 /// Resolve the finite registry surface from the selector's explicit artifact tier.
-///
-/// FLUX.1 keeps its historical matching `LoadSpec::quantize` value for a prepacked Q4/Q8 turnkey:
-/// the loader treats it as a checked no-op when the component marker matches. The selector remains
-/// authoritative so facts never infer the resolved tier from a future load-time conversion shape.
+#[cfg(test)]
 pub(crate) fn weights_free_memory_surface_contract(
     provider_id: &str,
     surface: &mlx_gen::gen_core::MemoryContractSurfaceSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    use mlx_gen::gen_core::MemoryContractSurfaceTier;
-
     surface_selector_matches_spec(surface)?;
-    let supported_tier = matches!(
-        surface.resolved_artifact_tier(),
-        MemoryContractSurfaceTier::Bf16
-            | MemoryContractSurfaceTier::Q4
-            | MemoryContractSurfaceTier::Q8
-    );
-    let mut spec = surface.spec.clone();
-    if provider_id == crate::FLUX1_DEV_CONTROL_ID {
-        spec.control = Some(mlx_gen::WeightsSource::File(
-            "/weights-free-flux1-control.safetensors".into(),
-        ));
-    }
-    validate_load_contract(provider_id, &spec)?;
-    let streamable = supported_tier
-        && matches!(provider_id, crate::FLUX1_SCHNELL_ID | crate::FLUX1_DEV_ID)
-        && spec.offload_policy == OffloadPolicy::Sequential
-        && spec.load_shape == mlx_gen::LoadShape::DeferredMaterialization;
-    let route = match provider_id {
-        crate::FLUX1_SCHNELL_ID => "schnell",
-        crate::FLUX1_DEV_ID => "dev",
-        crate::FLUX1_DEV_CONTROL_ID => "dev-control",
-        _ => "unknown",
-    };
-    build_contract(
-        provider_id,
-        &spec,
-        Default::default(),
-        streamable,
-        Some(MemoryCalibrationIdentity::new(
-            format!("{STATIC_BEHAVIOR_FINGERPRINT}-{route}"),
-            spec.load_shape,
-        )),
-        Vec::new(),
+    route_for_provider(provider_id)?.derive_memory_contract(
+        &surface.spec,
+        RouteMemoryDerivationMode::WeightsFree {
+            resolved_tier: Some(surface.selector.tier),
+        },
     )
 }
 

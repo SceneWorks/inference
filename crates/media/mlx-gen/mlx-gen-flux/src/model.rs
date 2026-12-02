@@ -1639,15 +1639,7 @@ pub(crate) fn route_schnell() -> gen_core::RouteRecord {
     .with_footprint(component_footprint)
     .with_render_plan(|spec, req| compile_base(FluxVariant::Schnell, spec, req))
     .with_memory_registration(SCHNELL_MEMORY_REGISTRATION)
-    .with_memory_fixture(gen_core::mlx_memory_contract_surface_specs, |spec| {
-        crate::memory_strategy::weights_free_memory_strategy_contract(crate::FLUX1_SCHNELL_ID, spec)
-    })
-    .with_memory_surface_resolver(|surface| {
-        crate::memory_strategy::weights_free_memory_surface_contract(
-            crate::FLUX1_SCHNELL_ID,
-            surface,
-        )
-    })
+    .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
     .with_memory_behavior_registration(SCHNELL_MEMORY_BEHAVIOR);
     route
 }
@@ -1660,12 +1652,7 @@ pub(crate) fn route_dev() -> gen_core::RouteRecord {
     .with_footprint(component_footprint)
     .with_render_plan(|spec, req| compile_base(FluxVariant::Dev, spec, req))
     .with_memory_registration(DEV_MEMORY_REGISTRATION)
-    .with_memory_fixture(gen_core::mlx_memory_contract_surface_specs, |spec| {
-        crate::memory_strategy::weights_free_memory_strategy_contract(crate::FLUX1_DEV_ID, spec)
-    })
-    .with_memory_surface_resolver(|surface| {
-        crate::memory_strategy::weights_free_memory_surface_contract(crate::FLUX1_DEV_ID, surface)
-    })
+    .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
     .with_memory_behavior_registration(DEV_MEMORY_BEHAVIOR)
     .with_activation_memory(crate::DEV_ACTIVATION_MEMORY_REGISTRATION.anchor);
     route
@@ -1674,6 +1661,7 @@ pub(crate) fn route_dev() -> gen_core::RouteRecord {
 pub(crate) fn route_schnell_ip_adapter() -> gen_core::RouteRecord {
     let mut route = FluxVariant::Schnell.route_record();
     route.route_id = "flux1_schnell_ip_adapter";
+    route.structure.memory_contract = None;
     route.structure.conditioning.pass0_requirement =
         gen_core::Pass0ConditioningRequirement::RequiresReference;
     route.structure.conditioning.modules = vec!["xlabs_ip_adapter"];
@@ -1700,6 +1688,7 @@ pub(crate) fn route_schnell_ip_adapter() -> gen_core::RouteRecord {
 pub(crate) fn route_dev_ip_adapter() -> gen_core::RouteRecord {
     let mut route = FluxVariant::Dev.route_record();
     route.route_id = "flux1_dev_ip_adapter";
+    route.structure.memory_contract = None;
     route.structure.conditioning.pass0_requirement =
         gen_core::Pass0ConditioningRequirement::RequiresReference;
     route.structure.conditioning.modules = vec!["xlabs_ip_adapter"];

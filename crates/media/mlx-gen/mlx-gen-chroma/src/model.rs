@@ -1510,13 +1510,7 @@ pub fn route_hd() -> mlx_gen::gen_core::RouteRecord {
     .with_footprint(component_footprint)
     .with_render_plan(|spec, req| compile_base(ChromaVariant::Hd, spec, req))
     .with_memory_registration(HD_MEMORY_REGISTRATION)
-    .with_memory_fixture(
-        mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-        |spec| crate::memory_strategy::weights_free_contract(crate::CHROMA1_HD_ID, spec),
-    )
-    .with_memory_surface_resolver(|surface| {
-        crate::memory_strategy::weights_free_surface_contract(crate::CHROMA1_HD_ID, surface)
-    })
+    .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
     .with_memory_behavior_registration(HD_MEMORY_BEHAVIOR);
     route
 }
@@ -1529,13 +1523,7 @@ pub fn route_base() -> mlx_gen::gen_core::RouteRecord {
     .with_footprint(component_footprint)
     .with_render_plan(|spec, req| compile_base(ChromaVariant::Base, spec, req))
     .with_memory_registration(BASE_MEMORY_REGISTRATION)
-    .with_memory_fixture(
-        mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-        |spec| crate::memory_strategy::weights_free_contract(crate::CHROMA1_BASE_ID, spec),
-    )
-    .with_memory_surface_resolver(|surface| {
-        crate::memory_strategy::weights_free_surface_contract(crate::CHROMA1_BASE_ID, surface)
-    })
+    .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
     .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR);
     route
 }
@@ -1548,13 +1536,7 @@ pub fn route_flash() -> mlx_gen::gen_core::RouteRecord {
     .with_footprint(component_footprint)
     .with_render_plan(|spec, req| compile_base(ChromaVariant::Flash, spec, req))
     .with_memory_registration(FLASH_MEMORY_REGISTRATION)
-    .with_memory_fixture(
-        mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-        |spec| crate::memory_strategy::weights_free_contract(crate::CHROMA1_FLASH_ID, spec),
-    )
-    .with_memory_surface_resolver(|surface| {
-        crate::memory_strategy::weights_free_surface_contract(crate::CHROMA1_FLASH_ID, surface)
-    })
+    .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
     .with_memory_behavior_registration(FLASH_MEMORY_BEHAVIOR);
     route
 }

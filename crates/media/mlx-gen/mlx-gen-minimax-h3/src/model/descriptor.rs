@@ -115,6 +115,7 @@ pub fn route() -> RouteRecord {
                 mlx_gen::gen_core::FamilyExtensionKind::H3Reference,
                 mlx_gen::gen_core::FamilyExtensionKind::H3RefMods,
             ],
+            memory_contract: Some(crate::memory_strategy::video_memory_contract_spec()),
             ..Default::default()
         },
         limits: ProductLimits {
@@ -144,7 +145,7 @@ pub fn route() -> RouteRecord {
         },
         bindings: RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
             .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(crate::memory_strategy::MEMORY_CONTRACT_FIXTURE)
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR),
     }
 }

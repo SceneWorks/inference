@@ -2058,23 +2058,18 @@ pub(crate) fn route_base(variant: Flux2Variant) -> gen_core::RouteRecord {
             .with_render_plan(compile_klein_plan),
         Flux2Variant::Dev => gen_core::RouteBindings::generator(descriptor_dev, load_dev)
             .with_render_plan(compile_dev_plan),
-    };
+    }
+    .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+    .with_memory_runtime_facts(memory_strategy::runtime_facts)
+    .with_memory_load_validation(memory_strategy::validate_load);
     #[cfg(feature = "cuda")]
     {
         bindings = match variant {
             Flux2Variant::Klein9b => bindings
                 .with_memory_registration(KLEIN_MEMORY_REGISTRATION)
-                .with_memory_fixture(
-                    gen_core::candle_memory_contract_surface_specs,
-                    memory_strategy::klein_provider_contract,
-                )
                 .with_memory_behavior_registration(KLEIN_MEMORY_BEHAVIOR),
             Flux2Variant::Dev => bindings
                 .with_memory_registration(DEV_MEMORY_REGISTRATION)
-                .with_memory_fixture(
-                    gen_core::candle_memory_contract_surface_specs,
-                    memory_strategy::provider_contract,
-                )
                 .with_memory_behavior_registration(DEV_MEMORY_BEHAVIOR),
         };
     }
@@ -2194,6 +2189,7 @@ pub(crate) fn route_base(variant: Flux2Variant) -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec(variant)),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -2219,6 +2215,16 @@ pub(crate) fn route_base(variant: Flux2Variant) -> gen_core::RouteRecord {
             ..Default::default()
         },
         bindings,
+    }
+}
+
+pub(crate) fn route_for_id(provider_id: &str) -> gen_core::Result<gen_core::RouteRecord> {
+    match provider_id {
+        config::FLUX2_DEV_ID => Ok(route_base(Flux2Variant::Dev)),
+        config::FLUX2_KLEIN_9B_ID => Ok(route_base(Flux2Variant::Klein9b)),
+        _ => Err(gen_core::Error::Unsupported(format!(
+            "unknown FLUX.2 memory provider {provider_id}"
+        ))),
     }
 }
 
@@ -2531,24 +2537,14 @@ pub fn register_providers(
         })
 }
 
-/// Register only weights-free memory-contract surfaces; safe on every build platform.
+/// Register memory-strategy and lifecycle-behavior callbacks on non-CUDA builds.
 pub fn register_memory_contract_surfaces(
     registry: candle_gen::gen_core::ProviderRegistryBuilder,
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(KLEIN_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            provider_id: config::FLUX2_KLEIN_9B_ID,
-            contract: memory_strategy::klein_provider_contract,
-        })
         .register_memory_behavior(KLEIN_MEMORY_BEHAVIOR)
         .register_memory_strategy(DEV_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            provider_id: config::FLUX2_DEV_ID,
-            contract: memory_strategy::provider_contract,
-        })
         .register_memory_behavior(DEV_MEMORY_BEHAVIOR)
 }
 

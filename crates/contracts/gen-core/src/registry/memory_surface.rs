@@ -41,6 +41,39 @@ pub struct MemoryContractSurfaceSelector {
 }
 
 impl MemoryContractSurfaceSelector {
+    /// Construct the plain, weights-free [`MemoryContractSurfaceSpec`] matching this selector.
+    pub fn to_surface_spec(self) -> MemoryContractSurfaceSpec {
+        let spec = self
+            .tier
+            .load_spec()
+            .with_offload_policy(self.offload_policy)
+            .with_load_shape(self.load_shape);
+        MemoryContractSurfaceSpec {
+            selector: self,
+            spec,
+        }
+    }
+
+    /// Infer the [`MemoryContractSurfaceSelector`] represented by a plain `LoadSpec`, if it maps
+    /// cleanly onto one catalog surface tier.
+    pub fn from_spec(spec: &LoadSpec) -> Option<Self> {
+        if spec.precision != crate::Precision::Bf16 {
+            return None;
+        }
+        let tier = match spec.quantize {
+            None => MemoryContractSurfaceTier::Bf16,
+            Some(crate::Quant::Q4) => MemoryContractSurfaceTier::Q4,
+            Some(crate::Quant::Q8) => MemoryContractSurfaceTier::Q8,
+            Some(crate::Quant::Nvfp4) => MemoryContractSurfaceTier::Nvfp4,
+            Some(crate::Quant::Fp8Rowwise) => MemoryContractSurfaceTier::Fp8Rowwise,
+        };
+        Some(Self {
+            tier,
+            offload_policy: spec.offload_policy,
+            load_shape: spec.load_shape,
+        })
+    }
+
     pub(super) fn matches_spec(self, spec: &LoadSpec) -> bool {
         let tier_matches = match self.tier {
             MemoryContractSurfaceTier::Bf16 => {
@@ -205,16 +238,14 @@ pub(super) fn registry_memory_contract_surface_specs(
                 crate::LoadShape::EagerMaterialization,
                 crate::LoadShape::DeferredMaterialization,
             ] {
-                let selector = MemoryContractSurfaceSelector {
-                    tier,
-                    offload_policy,
-                    load_shape,
-                };
-                let spec = tier
-                    .load_spec()
-                    .with_offload_policy(offload_policy)
-                    .with_load_shape(load_shape);
-                surfaces.push(MemoryContractSurfaceSpec { selector, spec });
+                surfaces.push(
+                    MemoryContractSurfaceSelector {
+                        tier,
+                        offload_policy,
+                        load_shape,
+                    }
+                    .to_surface_spec(),
+                );
             }
         }
     }

@@ -421,7 +421,9 @@ fn synthetic_generator() -> MossImageGenerator {
         sources: synthetic_sources(),
         device: Device::Cpu,
         state: Mutex::new(State::default()),
-        contract: witness_sft(&LoadSpec::new(WeightsSource::Dir("unused".into()))).unwrap(),
+        contract: route(MossImageVariant::Sft)
+            .weights_free_memory_contract(&LoadSpec::new(WeightsSource::Dir("unused".into())))
+            .unwrap(),
         admission: Mutex::new(None),
     }
 }

@@ -292,6 +292,7 @@ pub(crate) fn route_sdxl() -> mlx_gen::gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::sdxl_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec()),
             output: mlx_gen::gen_core::OutputSurface {
                 preview: mlx_gen::gen_core::PreviewSupport::LatentProjection,
                 supports_hdr: false,
@@ -334,13 +335,7 @@ pub(crate) fn route_sdxl() -> mlx_gen::gen_core::RouteRecord {
         .with_render_plan(compile_sdxl)
         .with_activation_memory(ACTIVATION_MEMORY_REGISTRATION.anchor)
         .with_memory_registration(MEMORY_REGISTRATION)
-        .with_memory_fixture(
-            mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-            |spec| crate::memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec),
-        )
-        .with_memory_surface_resolver(|surface| {
-            crate::memory_strategy::weights_free_memory_surface_contract(MODEL_ID, surface)
-        })
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
         .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION),
     }
 }

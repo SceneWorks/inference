@@ -26,6 +26,9 @@ pub(super) fn resolved_load_shape(spec: &LoadSpec) -> LoadShape {
 /// `conformance_errors` refuses an empty one — but nothing stops a non-empty one from going stale
 /// against the measurement it claims to report. Deriving it from the same constant the tests assert
 /// against means a re-measurement that moves a number moves the declaration with it.
+pub(super) const RUNG3_INAPPLICABILITY_REASON: &str = "MLX's fused SDPA streams the scores at this family's shape, so there is no materialized [B,H,S,S] tensor for rung 3 to bound: measured peak tracks the 4·B·H·S·D q/k/v/out prediction exactly (5.966 GB against 5.965 GB predicted at S=104030, where materializing the scores would add ~1212 GB). The remaining MLX mechanism — eval_per_chunk cutting the lazy graph, worth -1.7% on Z-Image's denoise phase — was measured in-forward on the real 50-block q4 DiT on both chunk axes and COSTS denoise peak at every arm (q4 124f/seq 7586: +0.53% heads, +0.55% query rows, +0.57% one-head; q4 345f/seq 20022: +1.27% heads, +1.32% query rows, +1.36% one-head; q8 124f/seq 7586: +0.31% heads, +0.32% query rows, +0.33% one-head; q8 345f/seq 20022: +0.79% heads, +0.82% query rows, +0.85% one-head). MLX-scoped: candle-gen-minimax-h3 materializes its scores and must measure its own verdict.";
+
+#[cfg(test)]
 pub(super) fn rung3_inapplicability_reason() -> String {
     let cells = RUNG3_MEASURED_PEAK_DELTAS
         .iter()
@@ -50,61 +53,118 @@ pub(super) fn rung3_inapplicability_reason() -> String {
     )
 }
 
-pub(super) fn strategies(streamable: bool) -> Vec<MemoryStrategyCapability> {
-    MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| MemoryStrategyCapability {
-            strategy,
-            support: match strategy {
-                MemoryStrategy::Resident
-                | MemoryStrategy::StagedResidency
-                // sc-18660. The mechanism is `crate::spatial_tiling::BoundedStitch` behind
-                // `MiniMaxH3VideoVae::decode_clip`; the domain is one geometry, because the tile
-                // edge is an output-correctness input rather than a lever (module docs).
-                | MemoryStrategy::BoundedDecode => MemoryStrategySupport::Implemented,
-                // sc-18661. Measured, not argued — see the module docs and
-                // `RUNG3_MEASURED_PEAK_DELTAS`. MLX-scoped: candle materializes its scores.
-                MemoryStrategy::BoundedAttention => {
-                    MemoryStrategySupport::StructurallyNotApplicable {
-                        reason: rung3_inapplicability_reason(),
-                    }
-                }
-                // sc-18662. Implemented on a `LoadShape::DeferredMaterialization` load and
-                // `Missing` on a resident one — the rung's own shared prerequisite is that shape, so
-                // a resident load genuinely does not have it. Not `StructurallyNotApplicable`: a
-                // 50-block DiT and a 50-layer transformer encoder are exactly the components this
-                // rung optimizes, and both are measured to bound ~9x.
-                //
-                // SW-7096: a configured adapter no longer turns the rung off — the block stream
-                // re-applies its residuals to every rebuilt block. See [`streamable`].
-                MemoryStrategy::BoundedTransformerResidency if streamable => {
-                    MemoryStrategySupport::Implemented
-                }
-                MemoryStrategy::BoundedTransformerResidency => MemoryStrategySupport::Missing,
-            },
-            parameters: match strategy {
-                MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                    decode_tile_edges: vec![DECODE_TILE_EDGE],
-                    decode_overlaps: vec![DECODE_OVERLAP],
-                    ..Default::default()
-                },
-                // sc-18662. `Both`, and the second half is the point: declaring `Dit` alone would
-                // leave the conditioning phase — the taller of the two stages at every tier — with
-                // no lever at all, which is what AC3 refuses. Both arms are measured separately in
-                // `tests/block_window_real.rs`.
-                MemoryStrategy::BoundedTransformerResidency if streamable => {
-                    MemoryParameterRanges {
-                        transformer_window_sizes: vec![TRANSFORMER_WINDOW_SIZE],
-                        transformer_window_components: vec![TransformerComponent::Both],
-                        ..Default::default()
-                    }
-                }
-                // `validate_owned_parameter_domain` enforces this in BOTH directions: an
-                // implemented rung that does not own the decode parameters must publish none.
-                _ => MemoryParameterRanges::default(),
-            },
-        })
-        .collect()
+const H3_ADALN_EVIDENCE: &str = "tests/adaln_evict_real_weights.rs and tests/adaln_evict_memory.rs drive AdaLnCache::precompute_and_evict and pin the phase pair through common::assert_adaln_phase_envelope (sc-19449); the bf16 26020915200 B is asserted against the sum over the 50 real adaln_proj tensors in crate::dit::adaln, and resident_bytes above is that stack on the resolved tier";
+
+const H3_STATIC_ADALN_COMPONENT: RouteStaticResidentComponent = RouteStaticResidentComponent {
+    id: ADALN_COMPONENT_ID,
+    kind: MemoryComponentKind::TransformerSubStack(TransformerComponent::Dit),
+    resident_bytes: ADALN_EVICTED_BYTES,
+    bounded_by: None,
+    residency: RouteStaticComponentResidency::PrecomputedThenEvicted {
+        precomputed_in: MemoryPhase::Denoise,
+        retained_bytes: ADALN_MODULATION_TABLE_MAX_BYTES,
+        evidence: H3_ADALN_EVIDENCE,
+    },
+};
+
+const H3_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::FrameCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::DecodeTileArea,
+];
+
+const H3_WINDOW_SIZES: &[u32] = &[TRANSFORMER_WINDOW_SIZE];
+const H3_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Both];
+const H3_DECODE_TILE_EDGES: &[u32] = &[DECODE_TILE_EDGE];
+const H3_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+
+fn static_preset_architecture_facts() -> RouteStaticArchitectureFacts {
+    let dit = crate::dit::config::MiniMaxH3DitConfig::default();
+    let vae = crate::config::MiniMaxH3VaeConfig::default();
+    let [_, patch_h, patch_w] = dit.patch_size;
+    RouteStaticArchitectureFacts {
+        attention_heads: mlx_gen::architecture_facts::axis(dit.num_attention_heads),
+        head_dim: mlx_gen::architecture_facts::axis(dit.attention_head_dim),
+        transformer_blocks: mlx_gen::architecture_facts::axis(dit.num_layers),
+        patch_size: (patch_h == patch_w)
+            .then(|| mlx_gen::architecture_facts::axis(patch_h))
+            .flatten(),
+        latent_channels: mlx_gen::architecture_facts::axis(vae.latent_channels),
+        vae_spatial_scale: mlx_gen::architecture_facts::axis(vae.patch_size),
+        vae_temporal_scale: mlx_gen::architecture_facts::axis(vae.patch_size_t),
+        activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
+    }
+}
+
+pub(crate) fn video_memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MLX_STANDARD,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: H3_DECODE_TILE_EDGES,
+            overlaps: H3_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::StructurallyNotApplicable(
+            RUNG3_INAPPLICABILITY_REASON,
+        ),
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: H3_WINDOW_SIZES,
+            components: H3_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::AlwaysComponentPhaseEnvelope,
+            base_variables: H3_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: true,
+            static_resident_components: &[H3_STATIC_ADALN_COMPONENT],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(STATIC_CALIBRATION_FINGERPRINT),
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::Static(static_preset_architecture_facts()),
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
 }
 
 /// The AdaLN projection stack as a typed, evictable intra-transformer component (sc-18665).
@@ -152,13 +212,7 @@ pub(super) fn adaln_component(resident_bytes: u64, pruned: bool) -> MemoryReside
             // first denoise step. There is no earlier phase they survive into and no later one.
             precomputed_in: MemoryPhase::Denoise,
             retained_bytes: ADALN_MODULATION_TABLE_MAX_BYTES,
-            evidence: format!(
-                "tests/adaln_evict_real_weights.rs and tests/adaln_evict_memory.rs drive \
-                 AdaLnCache::precompute_and_evict and pin the phase pair through \
-                 common::assert_adaln_phase_envelope (sc-19449); the bf16 {ADALN_EVICTED_BYTES} B \
-                 is asserted against the sum over the 50 real adaln_proj tensors in \
-                 crate::dit::adaln, and resident_bytes above is that stack on the resolved tier"
-            ),
+            evidence: H3_ADALN_EVIDENCE.to_owned(),
         },
     }
 }
@@ -347,219 +401,83 @@ root.join("vae").join("config.json"),
     crate::config::MiniMaxH3VaeConfig::from_diffusers_json(&text).ok()
 }
 
-pub(super) fn build_contract(
+pub(crate) fn runtime_facts(
+    _route_id: &str,
     spec: &LoadSpec,
-    components: &ComponentBytes,
-    load_shape: LoadShape,
-    streamable: bool,
-    // sc-22737: passed in rather than hard-coded, so the weights-free surface cannot publish the
-    // production identity and the production one is keyed on the artifact's own tier.
-    calibration: Option<MemoryCalibrationIdentity>,
-) -> MemoryProviderContract {
-    MemoryProviderContract {
-        phase_facts: components.native_quant.as_ref().map(|native| {
-            let mut facts = mlx_gen::gen_core::MemoryPhaseFacts::staged(
-                mlx_gen::gen_core::StagedWeightSchedule::ThreeStage,
-            );
-            facts.native_quant = Some(native.clone());
-            facts
-        }),
-        architecture_facts: architecture_facts(spec),
-        provider_id: MODEL_ID.to_owned(),
-        backend: MemoryBackendRealization::MlxMetal {
-            // This flag rests on the AdaLN evict and nothing else. That evict drains the allocator
-            // cache rather than migrating active → cache, because
-            // `crate::dit::adaln::drain_allocator_cache` repeats `clear_cache()` while active is
-            // still falling — and it is the one site sc-18665's exclusion is declared against, so
-            // the declaration stands on a drain that is real where the bytes are claimed.
-            //
-            // It is deliberately NOT the claim it used to carry — that "the AdaLN evict AND EVERY
-            // PHASE RELEASE" drain — and the retracted half is deleted rather than restated. The
-            // phase releases are a separate question, owned by sc-17151. This comment therefore
-            // states no `clear_cache()` call count for them: such a count is a fact about another
-            // story's code, and it would go stale the moment sc-17151 lands — that story moves the
-            // release path onto a shared retrying drain, which can only strengthen this flag.
-            bounded_wired_residency: true,
-            // MLX mmaps and materializes per tensor: a bare 66 GB `MiniMaxH3Dit::load` leaves peak
-            // memory at 33 KB. This is the *intra-tensor* fact, and it is independent of
-            // `LOAD_SHAPE`, which is about a block schedule.
-            lazy_or_mmap_materialization: true,
-            // `mlx_rs::transforms::eval` is forced before every release; under lazy evaluation a
-            // drop without it frees nothing.
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
-        strategies: strategies(streamable),
-        // No decode-quality geometry table is declared for this route, and that is a statement of
-        // fact rather than a declared-but-refused authority — identical to every other MLX video
-        // provider after the sc-18325 sweep.
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape,
-        // The shared graph is sufficient: rung 1 is selected explicitly and depends on nothing, and
-        // no rung this provider implements adds a realization-specific edge. sc-18662 adds rung 4's.
-        additional_prerequisites: Vec::new(),
-        // Nothing to exclude: the cost-order default never drags in an unimplemented rung, because
-        // `MemoryProviderContract::engages` already intersects with declared support.
-        //
-        // sc-18665 asked whether the AdaLN evict belongs here. It does not, and the two are not
-        // alternatives: a `MemoryStrategyEngagementExclusion` removes a *rung* from a selection's
-        // engaged composition, and the evict is not a rung — it removes *bytes* from a formula.
-        // Conformance would refuse the attempt anyway, since both ends of an exclusion must be
-        // implemented strategies. The evict is declared on the formula's resident component instead
-        // (`adaln_component`), which is also where its unconditionality is recorded.
-        default_engagement_exclusions: Vec::new(),
-        // The staged phase order is hardcoded in `generate_impl`, not a load-time default a
-        // `GenerationMemory` block could switch off, so an explicit all-disabled block would
-        // misrepresent what a `Resident` selection gets. Leaving the block absent preserves exactly
-        // the behavior the loader has.
-        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases(),
-            synchronized_phase_release: true,
-            // sc-18660. `conformance_errors` requires this hook whenever rung 2 is `Implemented`,
-            // and its converse forbids declaring rung 2 `StructurallyNotApplicable` while it is
-            // set — so the pair cannot drift apart.
-            decode_tiling: true,
-            attention_chunking: false,
-            // sc-18662. `conformance_errors` requires this hook whenever rung 4 is `Implemented`
-            // and forbids it while the rung is `StructurallyNotApplicable`, so the pair cannot
-            // drift; here it tracks the resolved load shape for the same reason the rung does.
-            transformer_window_materialization: streamable,
-        },
-        // A phase envelope is *max over phases*, which is the whole point for this family: the
-        // floor is `max(TE, DiT, VAE)`, never the sum, because the three are never co-resident.
-        //
-        // `FrameCount` is the axis no image family needed. It is declared even though the peak
-        // sc-18659 observed was flat across duration, because that flatness belonged to the
-        // conditioning stage: the denoise and decode phase expressions are genuinely
-        // frame-dependent. sc-19120's packed text-encoder tiers landed and removed the TE's mark
-        // (see `CONDITIONING_STAGE_PEAK_Q4_BYTES`), so the later stages are legible and the
-        // variable is load-bearing rather than anticipatory. `ConditioningTokenCount` is the
-        // conditioning phase's only real input.
-        //
-        // sc-18665 makes this the *component* variant. The AdaLN projections are the one part of
-        // the DiT that does not survive into the denoise steady state, and a plain `PhaseEnvelope`
-        // has nowhere to say so — `asset_facts.transformer_bytes` is a single load-exact scalar, so
-        // an estimate built from it charges 26 GB the runtime does not hold.
-        formula: MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases: phases(),
-            variables: {
-                let mut variables = vec![
-                    MemoryFormulaVariable::AssetBytes,
-                    MemoryFormulaVariable::PixelCount,
-                    MemoryFormulaVariable::FrameCount,
-                    MemoryFormulaVariable::ConditioningTokenCount,
-                    // sc-18660. The decode phase's scratch is a function of the tile area, not the
-                    // canvas area — one 256 px tile is decoded at a time regardless of canvas. The
-                    // variable is declared because the phase expression needs it; its coefficient is
-                    // calibration evidence and is NOT measured yet (see the sc-18660 notes).
-                    MemoryFormulaVariable::DecodeTileArea,
-                ];
-                // Declared **only when an adapter is configured** (sc-18650), so an ordinary load's
-                // formula is byte-for-byte the one this provider has always published and no
-                // existing calibration record is disturbed. `conformance_errors` requires this
-                // variable exactly when a typed auxiliary component is present, and the two are
-                // built from the same condition here so they cannot drift.
-                if components.overlay > 0 {
-                    variables.push(MemoryFormulaVariable::OverlayBytes);
+) -> mlx_gen::gen_core::Result<RouteMemoryRuntimeFacts> {
+    let components = ComponentBytes::resolve(spec)?;
+    let load_shape = resolved_load_shape(spec);
+    let calibration = production_calibration_fingerprint(spec)
+        .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, load_shape));
+    let phase_facts = components.native_quant.as_ref().map(|native| {
+        let mut facts = mlx_gen::gen_core::MemoryPhaseFacts::staged(
+            mlx_gen::gen_core::StagedWeightSchedule::ThreeStage,
+        );
+        facts.native_quant = Some(native.clone());
+        facts
+    });
+    let mut resident_components = Vec::new();
+    if components.adaln > 0 {
+        let mut component = adaln_component(components.adaln, components.pruning.is_some());
+        if components.pruning.is_none() {
+            if let Some(native) = &components.native_quant {
+                if let MemoryComponentResidency::PrecomputedThenEvicted { retained_bytes, .. } =
+                    &mut component.residency
+                {
+                    let rows = SourcePruneSizing::conditioned_timestep_bound(
+                        crate::model::MAX_STEPS as usize,
+                    )
+                    .expect("nonempty native schedule");
+                    *retained_bytes = native
+                        .tasks
+                        .iter()
+                        .map(|t| t.table_bytes_per_timestep.saturating_mul(rows as u64))
+                        .max()
+                        .unwrap_or(0);
                 }
-                variables
-            },
-            resident_components: {
-                let mut resident = Vec::new();
-                if components.adaln > 0 {
-                    let mut component =
-                        adaln_component(components.adaln, components.pruning.is_some());
-                    if components.pruning.is_none() {
-                        if let Some(native) = &components.native_quant {
-                            if let MemoryComponentResidency::PrecomputedThenEvicted {
-                                retained_bytes,
-                                ..
-                            } = &mut component.residency
-                            {
-                                let rows = SourcePruneSizing::conditioned_timestep_bound(
-                                    crate::model::MAX_STEPS as usize,
-                                )
-                                .expect("nonempty native schedule");
-                                *retained_bytes = native
-                                    .tasks
-                                    .iter()
-                                    .map(|t| t.table_bytes_per_timestep.saturating_mul(rows as u64))
-                                    .max()
-                                    .unwrap_or(0);
-                            }
-                        }
-                    }
-                    // A supplied small projection stack can retain more cache than it frees.
-                    // Native phases still charge that cache; no generic net eviction is claimed.
-                    let no_saving = components.native_quant.is_some()
-                        && matches!(component.residency,
-                        MemoryComponentResidency::PrecomputedThenEvicted { retained_bytes, .. }
-                        if retained_bytes >= component.resident_bytes);
-                    if !no_saving {
-                        resident.push(component);
-                    }
-                }
-                // The LoRA stack as a typed auxiliary component. `MemoryComponentKind::AdapterStack`
-                // is the ltx spelling for the same forward-time-residual install, and
-                // `WholeRender` is literal here: `crate::model::load_task_dit` installs the factors
-                // onto the task's DiT before the first step and nothing releases them until the DiT
-                // itself goes at the end of denoise.
-                if components.overlay > 0 {
-                    resident.push(MemoryResidentComponent {
-                        id: "adapter_stack".to_owned(),
-                        kind: MemoryComponentKind::AdapterStack,
-                        resident_bytes: components.overlay,
-                        bounded_by: None,
-                        residency: MemoryComponentResidency::WholeRender,
-                    });
-                }
-                resident
-            },
-        },
-        // The calibration identity carries the RESOLVED shape, not the resident default: a
-        // deferred load's peaks are a different curve from a resident load's, and an evidence
-        // record that named the wrong one would be matched against measurements of the other.
-        calibration,
+            }
+        }
+        // A supplied small projection stack can retain more cache than it frees.
+        // Native phases still charge that cache; no generic net eviction is claimed.
+        let no_saving = components.native_quant.is_some()
+            && matches!(component.residency,
+            MemoryComponentResidency::PrecomputedThenEvicted { retained_bytes, .. }
+            if retained_bytes >= component.resident_bytes);
+        if !no_saving {
+            resident_components.push(component);
+        }
+    }
+    if components.overlay > 0 {
+        resident_components.push(MemoryResidentComponent {
+            id: "adapter_stack".to_owned(),
+            kind: MemoryComponentKind::AdapterStack,
+            resident_bytes: components.overlay,
+            bounded_by: None,
+            residency: MemoryComponentResidency::WholeRender,
+        });
+    }
+    Ok(RouteMemoryRuntimeFacts {
         asset_facts: MemoryAssetFacts {
             base_bytes: components.base(),
             conditioning_bytes: components.text_encoder,
             transformer_bytes: components.dit,
             decoder_bytes: components.decoder(),
-            // **The configured LoRA stack, and nothing else** (sc-18650).
-            //
-            // This said "MiniMax-H3 accepts no adapters … `reject_unknown_components` allows only
-            // `transformer`" until this story. Both halves were false and had been since sc-18724
-            // landed adapter support on 2026-08-13: the descriptor declares `supports_lora: true`,
-            // `crate::model::load_task_dit` installs the published `lightx2v/Minimax-h3-Turbo`
-            // exports through `crate::adapters::apply_minimax_h3_adapters`, and
-            // `reject_unknown_components` is called with **two** components (`transformer` and
-            // `text_encoder`). The comment simply predated the feature, and while the contract went
-            // unpublished nothing read it.
-            //
-            // The rest of the sentence is still true and is what this field means: there is no
-            // ControlNet, no IP-adapter and no identity encoder on this family, so the LoRA stack is
-            // the only auxiliary residency there is.
             overlay_bytes: components.overlay,
         },
-        runtime: Default::default(),
-    }
+        resident_components,
+        replace_resident_components: true,
+        include_overlay_variable: Some(components.overlay > 0),
+        calibration_override: Some(calibration),
+        streamable_override: Some(streamable(spec)),
+        phase_facts_override: Some(phase_facts),
+        architecture_facts_override: Some(architecture_facts(spec)),
+        resolved_quant_override: None,
+    })
 }
 
 /// The production contract: asset facts read off the resolved snapshot.
 pub fn contract_for(spec: &LoadSpec) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
-    let load_shape = resolved_load_shape(spec);
-    Ok(build_contract(
-        spec,
-        &ComponentBytes::resolve(spec)?,
-        load_shape,
-        streamable(spec),
-        // The identity carries the RESOLVED shape, not the resident default: a deferred load's
-        // peaks are a different curve from a resident load's.
-        production_calibration_fingerprint(spec)
-            .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, load_shape)),
-    ))
+    crate::model::route().memory_contract_for_route(spec)
 }
 
 /// The weights-free fixture contract: the identical route declaration with zero asset facts.
@@ -571,15 +489,5 @@ pub fn contract_for(spec: &LoadSpec) -> mlx_gen::gen_core::Result<MemoryProvider
 /// byte count, and on the registry's never-created sentinel path it reads nothing and publishes
 /// the preset.
 pub fn weights_free_contract(spec: &LoadSpec) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
-    let load_shape = resolved_load_shape(spec);
-    Ok(build_contract(
-        spec,
-        &ComponentBytes::weights_free(),
-        load_shape,
-        streamable(spec),
-        Some(MemoryCalibrationIdentity::new(
-            STATIC_CALIBRATION_FINGERPRINT,
-            load_shape,
-        )),
-    ))
+    crate::model::route().weights_free_memory_contract(spec)
 }

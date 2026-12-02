@@ -7,7 +7,8 @@
 use candle_gen::gen_core::{
     self, LoadShape, LoadSpec, MemoryComponentKind, MemoryComponentResidency, MemoryMode,
     MemoryProviderContract, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
-    OffloadPolicy, WeightsSource,
+    OffloadPolicy, RouteMemoryContractSpec, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse,
+    RouteWindowOverlayPolicy, WeightsSource,
 };
 
 use crate::PulidFluxPaths;
@@ -122,33 +123,24 @@ fn profile_tier(
     )
 }
 
-/// Weights-free contract surface specs carrying the mandatory PuLID identity slots.
-pub fn memory_contract_surface_specs() -> Vec<gen_core::MemoryContractSurfaceSpec> {
-    gen_core::candle_memory_contract_surface_specs()
-        .into_iter()
-        .map(|mut surface| {
-            surface.spec.identity = Some(gen_core::IdentityWeights {
-                encoder: Some(WeightsSource::File(
-                    "/__sceneworks_memory_contract_pulid_weights__".into(),
-                )),
-                eva: Some(WeightsSource::File(
-                    "/__sceneworks_memory_contract_pulid_eva__".into(),
-                )),
-                face_dir: Some(WeightsSource::Dir(
-                    "/__sceneworks_memory_contract_pulid_face__".into(),
-                )),
-            });
-            surface
-        })
-        .collect()
+/// Declarative [`RouteMemoryContractSpec`] for Candle `pulid_flux` (`SW-7013`).
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    candle_gen_flux::memory_strategy::reference_backbone_contract_spec(
+        RouteMemorySurfaceUniverse::StandardCandleWithIdentity {
+            encoder_file: "/__sceneworks_memory_contract_pulid_weights__",
+            eva_file: "/__sceneworks_memory_contract_pulid_eva__",
+            face_dir: "/__sceneworks_memory_contract_pulid_face__",
+        },
+        CALIBRATION_FINGERPRINT,
+        RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+        false,
+    )
 }
 
-/// Registered [`LoadSpec`]-driven contract factory for `pulid_flux`.
-///
-/// Prices all 5 resident PuLID identity networks when materialized on disk; on weights-free
-/// sentinel surfaces where none of the overlay paths exist, produces the exact structural contract
-/// without reading weights.
-pub fn registered_provider_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
+pub(crate) fn runtime_facts(
+    _provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
     let base = base_spec_from_load_spec(spec);
     let components = match crate::registry::paths_from_spec(spec) {
         Ok(paths)
@@ -160,12 +152,21 @@ pub fn registered_provider_contract(spec: &LoadSpec) -> gen_core::Result<MemoryP
         }
         _ => Vec::new(),
     };
-    candle_gen_flux::memory_strategy::reference_backbone_contract(
+    candle_gen_flux::memory_strategy::reference_backbone_runtime_facts(
         PROVIDER_ID,
         &base,
         components,
         CALIBRATION_FINGERPRINT,
     )
+}
+
+/// Registered [`LoadSpec`]-driven contract factory for `pulid_flux`.
+///
+/// Prices all 5 resident PuLID identity networks when materialized on disk; on weights-free
+/// sentinel surfaces where none of the overlay paths exist, produces the exact structural contract
+/// without reading weights.
+pub fn registered_provider_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
+    crate::registry::route_pulid_flux().memory_contract_for_route(spec)
 }
 
 pub(crate) fn registered_safety_check(

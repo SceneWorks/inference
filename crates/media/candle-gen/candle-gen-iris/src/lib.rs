@@ -128,6 +128,9 @@ fn route_depth_composed() -> candle_gen::gen_core::RouteRecord {
                 )),
                 ..Default::default()
             },
+            memory_contract: Some(memory_strategy::downstream_memory_contract_spec(
+                gen_core_iris::IrisTask::Depth,
+            )),
             ..Default::default()
         },
         limits: candle_gen::gen_core::ProductLimits {
@@ -142,13 +145,15 @@ fn route_depth_composed() -> candle_gen::gen_core::RouteRecord {
         seed_and_batch: candle_gen::gen_core::SeedAndBatchSemantics::default(),
         defaults: candle_gen::gen_core::RouteDefaults::default(),
         bindings: candle_gen::gen_core::RouteBindings::default()
+            .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+            .with_memory_load_validation(|_, spec| Ok(depth::refuse_unsupported_spec(spec)?))
+            .with_memory_runtime_facts(memory_strategy::depth_runtime_facts)
             .with_composed_memory_registration(memory_strategy::DEPTH_MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(memory_strategy::DEPTH_MEMORY_CONTRACT_FIXTURE)
             .with_memory_behavior_registration(memory_strategy::DEPTH_MEMORY_BEHAVIOR_REGISTRATION),
     }
 }
 
-fn route_restore_composed() -> candle_gen::gen_core::RouteRecord {
+pub(crate) fn route_restore_composed() -> candle_gen::gen_core::RouteRecord {
     candle_gen::gen_core::RouteRecord {
         route_id: memory_strategy::RESTORE_MEMORY_REGISTRATION.provider_id,
         family: gen_core_iris::FAMILY,
@@ -173,6 +178,9 @@ fn route_restore_composed() -> candle_gen::gen_core::RouteRecord {
                 )),
                 ..Default::default()
             },
+            memory_contract: Some(memory_strategy::downstream_memory_contract_spec(
+                gen_core_iris::IrisTask::Restoration,
+            )),
             ..Default::default()
         },
         limits: candle_gen::gen_core::ProductLimits {
@@ -187,8 +195,10 @@ fn route_restore_composed() -> candle_gen::gen_core::RouteRecord {
         seed_and_batch: candle_gen::gen_core::SeedAndBatchSemantics::default(),
         defaults: candle_gen::gen_core::RouteDefaults::default(),
         bindings: candle_gen::gen_core::RouteBindings::default()
+            .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+            .with_memory_load_validation(|_, spec| Ok(restoration::refuse_unsupported_spec(spec)?))
+            .with_memory_runtime_facts(memory_strategy::restore_runtime_facts)
             .with_composed_memory_registration(memory_strategy::RESTORE_MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(memory_strategy::RESTORE_MEMORY_CONTRACT_FIXTURE)
             .with_memory_behavior_registration(
                 memory_strategy::RESTORE_MEMORY_BEHAVIOR_REGISTRATION,
             ),
@@ -222,13 +232,10 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(memory_strategy::MEMORY_CONTRACT_FIXTURE)
         .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR_REGISTRATION)
         .register_composed_memory_strategy(memory_strategy::DEPTH_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(memory_strategy::DEPTH_MEMORY_CONTRACT_FIXTURE)
         .register_memory_behavior(memory_strategy::DEPTH_MEMORY_BEHAVIOR_REGISTRATION)
         .register_composed_memory_strategy(memory_strategy::RESTORE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(memory_strategy::RESTORE_MEMORY_CONTRACT_FIXTURE)
         .register_memory_behavior(memory_strategy::RESTORE_MEMORY_BEHAVIOR_REGISTRATION)
 }
 

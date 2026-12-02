@@ -394,20 +394,22 @@ mod tests {
     /// only once a snapshot is on disk, and this registry composes no such provider.
     ///
     /// The coverage floors keep the walk from passing vacuously. `mlx_gen_catalog` pins the exact
-    /// shape — 54 memory-strategy registrations and `49 * 12 + 6 + 3` surfaces — so those numbers
-    /// are asserted here as floors: a provider or a selector silently dropping out of the macOS
-    /// composition reds here instead of quietly shrinking what this gate covers.
+    /// shape — 61 memory-strategy registrations and
+    /// `45 * 12 + 6 + 3 + 2 * 3 + 12 + 4 + 4 + 6 + 6 + 2 + 1 + 2` (592) surfaces — so those
+    /// numbers are asserted here as floors: a provider or a selector silently dropping out of the
+    /// macOS composition reds here instead of quietly shrinking what this gate covers.
     #[cfg(feature = "media")]
     #[test]
     fn every_registered_memory_contract_surface_publishes_honest_facts() {
+        const EXPECTED_SURFACES: usize = 45 * 12 + 6 + 3 + 2 * 3 + 12 + 4 + 4 + 6 + 6 + 2 + 1 + 2;
         let registry = super::memory_contract_surface_registry().unwrap();
         let coverage =
             gen_core_testkit::memory_contract_surface_registry_facts_conformance(&registry, None);
         assert!(
-            coverage.surfaces_checked >= 49 * 12 + 6 + 3,
+            coverage.surfaces_checked >= EXPECTED_SURFACES,
             "the macOS registry walked only {} contract surfaces; mlx-gen-catalog pins {}",
             coverage.surfaces_checked,
-            49 * 12 + 6 + 3
+            EXPECTED_SURFACES
         );
 
         let providers: std::collections::BTreeSet<&str> = registry
@@ -415,8 +417,8 @@ mod tests {
             .map(|registration| registration.provider_id)
             .collect();
         assert!(
-            providers.len() >= 54,
-            "the macOS registry composes only {} memory-strategy providers; mlx-gen-catalog pins 54",
+            providers.len() >= 61,
+            "the macOS registry composes only {} memory-strategy providers; mlx-gen-catalog pins 61",
             providers.len()
         );
     }

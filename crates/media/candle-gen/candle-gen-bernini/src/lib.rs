@@ -164,13 +164,27 @@ pub fn register_providers(
         .register_route(bernini::route_full())
 }
 
-/// Register Bernini's weights-free memory-contract declarations in the catalog-only registry.
+/// Resolve the primary typed `RouteRecord` for a Candle Bernini provider id.
+pub(crate) fn route_for_id(
+    provider_id: &str,
+) -> candle_gen::gen_core::Result<candle_gen::gen_core::RouteRecord> {
+    if provider_id == pipeline::MODEL_ID {
+        Ok(pipeline::route_renderer())
+    } else if provider_id == bernini::MODEL_ID {
+        Ok(bernini::route_full())
+    } else {
+        Err(candle_gen::gen_core::Error::Unsupported(format!(
+            "unknown Bernini provider {provider_id}"
+        )))
+    }
+}
+
+/// Register Bernini's memory-strategy and lifecycle-behavior callbacks on an explicit catalog.
 pub fn register_memory_contract_surfaces(
     registry: candle_gen::gen_core::ProviderRegistryBuilder,
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
-    // The non-CUDA catalog still needs the provider-owned registration callbacks, the weights-free
-    // fixtures, and the lifecycle behaviors; the callbacks fail closed until terminal CUDA evidence
-    // exists.
+    // The non-CUDA catalog still needs the provider-owned registration and lifecycle-behavior
+    // callbacks; the callbacks fail closed until terminal CUDA evidence exists.
     memory_strategy::register_memory_strategy(registry)
 }
 

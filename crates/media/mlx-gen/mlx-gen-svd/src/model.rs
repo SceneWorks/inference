@@ -133,6 +133,7 @@ pub(crate) fn route_svd() -> gen_core::RouteRecord {
                 supports_sequential_offload: false,
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::svd_memory_contract_spec()),
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[],
@@ -183,8 +184,7 @@ pub(crate) fn route_svd() -> gen_core::RouteRecord {
             provider_id: MODEL_ID,
             compile: compile_video_plan,
         })
-        .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-        .with_resident_only_memory_registration(crate::memory_strategy::RESIDENT_ONLY_WITNESS),
+        .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION),
     }
 }
 

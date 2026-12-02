@@ -723,9 +723,15 @@ fn every_registered_memory_strategy_rejects_cross_route_decode_geometry() {
         .memory_strategy_registrations()
         .map(|registration| registration.provider_id)
         .collect::<BTreeSet<_>>();
-    let resident_only_ids = contract_registry
-        .resident_only_memory_contract_registrations()
-        .map(|registration| registration.provider_id)
+    let resident_only_ids = strategy_ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            contract_registry
+                .route_record(id)
+                .and_then(|route| route.structure.memory_contract.as_ref())
+                .is_some_and(|spec| spec.resident_only)
+        })
         .collect::<BTreeSet<_>>();
     assert!(
         resident_only_ids.is_subset(&strategy_ids),
@@ -2481,5 +2487,143 @@ fn sw6994_candle_catalog_adapter_routing_conformance_and_policy_enforcement() {
             residual_switch_checked >= 3,
             "{label}: expected residual-switchable FusedMerge routes to be verified, got {residual_switch_checked}"
         );
+    }
+}
+
+#[test]
+fn slice_a_exemplar_routes_derive_memory_contracts_without_legacy_fixtures() {
+    let registry = super::memory_contract_surface_registry().unwrap();
+    for id in [
+        "flux1_schnell",
+        "flux1_dev",
+        "minimax_h3",
+        "minimax_h3_image",
+    ] {
+        assert!(
+            registry
+                .route_record(id)
+                .is_some_and(|route| route.structure.memory_contract.is_some()),
+            "expected Candle exemplar route '{id}' to declare structure.memory_contract"
+        );
+    }
+}
+
+#[test]
+fn slice_c_migrated_routes_derive_memory_contracts_without_legacy_fixtures() {
+    use std::collections::BTreeSet;
+
+    let migrated_routes = [
+        // Resident-only routes
+        "chroma1_hd",
+        "chroma1_base",
+        "chroma1_flash",
+        "kolors",
+        "sdxl",
+        "sd3_5_large",
+        "sd3_5_large_turbo",
+        "sd3_5_medium",
+        "sana_1600m",
+        "sana_sprint_1600m",
+        "supra2_img",
+        // Optimized & custom routes migrated in Slices A, C, and D
+        "anima_base",
+        "anima_aesthetic",
+        "anima_turbo",
+        "bernini_renderer",
+        "bernini",
+        "flux1_schnell",
+        "flux1_dev",
+        "flux2_klein_9b",
+        "flux2_dev",
+        "flux3_klein",
+        "flux3_klein_base",
+        "ideogram_4",
+        "ideogram_4_turbo",
+        "iris_3b",
+        "iris_3b_depth",
+        "iris_3b_restore",
+        "krea_2_raw",
+        "krea_2_edit",
+        "krea_2_turbo",
+        "krea_2_turbo_edit",
+        "krea_2_turbo_control",
+        "ltx_2_3_distilled",
+        "ltx_2_5_distilled",
+        "minimax_h3",
+        "minimax_h3_image",
+        "moss_image_base",
+        "moss_image_sft",
+        "pulid_flux",
+        "qwen_image",
+        "qwen_image_edit",
+        "qwen_image_2_1",
+        "qwen_image_2_1_turbo",
+        "scail2_14b",
+        "sensenova_u1_8b",
+        "sensenova_u1_8b_fast",
+        "svd_xt",
+        "wan2_2_t2v_14b",
+        "wan2_2_i2v_14b",
+        "wan2_2_ti2v_5b",
+        "z_image",
+        "z_image_turbo",
+        "z_image_control",
+        "z_image_turbo_control",
+    ];
+    let non_standalone_sub_routes = [
+        "flux2_dev_edit",
+        "flux2_klein_9b_edit",
+        "flux2_dev_control",
+        "kolors_ip_adapter",
+        "kolors_control",
+        "qwen_image_edit_2509",
+        "qwen_image_edit_2511",
+        "qwen_image_edit_2511_lightning",
+        "qwen_image_control",
+        "sdxl_edit",
+        "sdxl_detail",
+        "sdxl_control",
+        "sdxl_ip_adapter",
+    ];
+
+    for (label, registry) in [
+        (
+            "memory_contract_surface_registry",
+            super::memory_contract_surface_registry().unwrap(),
+        ),
+        (
+            "cuda_descriptor_provider_registry",
+            super::cuda_descriptor_provider_registry().unwrap(),
+        ),
+    ] {
+        for id in migrated_routes {
+            assert!(
+                registry
+                    .route_record(id)
+                    .is_some_and(|route| route.structure.memory_contract.is_some()),
+                "{label}: expected migrated route '{id}' to declare structure.memory_contract"
+            );
+        }
+        let all_registered: BTreeSet<&str> = registry
+            .memory_strategy_registrations()
+            .map(|registration| registration.provider_id)
+            .collect();
+        for id in all_registered {
+            assert!(
+                registry
+                    .route_record(id)
+                    .is_some_and(|route| route.structure.memory_contract.is_some()),
+                "{label}: every registered memory strategy '{id}' must declare structure.memory_contract"
+            );
+        }
+
+        for id in non_standalone_sub_routes {
+            assert!(
+                registry
+                    .route_record(id)
+                    .is_some_and(|route| route.structure.memory_contract.is_none()),
+                "{label}: expected alias/sub-route '{id}' to clear structure.memory_contract"
+            );
+        }
     }
 }

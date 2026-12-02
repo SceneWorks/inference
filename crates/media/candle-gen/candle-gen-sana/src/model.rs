@@ -248,6 +248,9 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec(
+                crate::memory_strategy::SanaVariant::Base,
+            )),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -272,13 +275,9 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
         },
         bindings: gen_core::RouteBindings::generator(descriptor, load)
             .with_render_plan(BASE_RENDER_PLAN_REGISTRATION.compile)
+            .with_snapshot_architecture(crate::memory_strategy::snapshot_architecture_facts)
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_registration(crate::memory_strategy::CANDLE_BASE_MEMORY_REGISTRATION)
-            .with_memory_fixture(crate::memory_strategy::surface_specs, |spec| {
-                crate::memory_strategy::weights_free_contract(
-                    crate::memory_strategy::SanaVariant::Base,
-                    spec,
-                )
-            })
             .with_memory_behavior_registration(crate::memory_strategy::BASE_MEMORY_BEHAVIOR),
     }
 }
@@ -356,6 +355,9 @@ pub(crate) fn route_sprint() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec(
+                crate::memory_strategy::SanaVariant::Sprint,
+            )),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -379,14 +381,20 @@ pub(crate) fn route_sprint() -> gen_core::RouteRecord {
             ..Default::default()
         },
         bindings: gen_core::RouteBindings::generator(sprint_descriptor, load_sprint)
+            .with_snapshot_architecture(crate::memory_strategy::snapshot_architecture_facts)
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_registration(crate::memory_strategy::CANDLE_SPRINT_MEMORY_REGISTRATION)
-            .with_memory_fixture(crate::memory_strategy::surface_specs, |spec| {
-                crate::memory_strategy::weights_free_contract(
-                    crate::memory_strategy::SanaVariant::Sprint,
-                    spec,
-                )
-            })
             .with_memory_behavior_registration(crate::memory_strategy::SPRINT_MEMORY_BEHAVIOR),
+    }
+}
+
+pub(crate) fn route_for_id(provider_id: &str) -> gen_core::Result<gen_core::RouteRecord> {
+    match provider_id {
+        MODEL_ID => Ok(route_base()),
+        SPRINT_MODEL_ID => Ok(route_sprint()),
+        _ => Err(gen_core::Error::Unsupported(format!(
+            "unknown SANA provider '{provider_id}'"
+        ))),
     }
 }
 

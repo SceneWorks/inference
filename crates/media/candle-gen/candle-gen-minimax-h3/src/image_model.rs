@@ -113,14 +113,14 @@ pub const MAX_EDGE: u32 = 16_384;
 /// Primary typed route declaration for Candle MiniMax-H3-Image (`SW-6979`, `REG-1`).
 pub(crate) fn route_image() -> gen_core::RouteRecord {
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
-    let mut bindings = gen_core::RouteBindings::generator(image_descriptor, load_image);
+    let mut bindings = gen_core::RouteBindings::generator(image_descriptor, load_image)
+        .with_snapshot_architecture(crate::image_memory_strategy::snapshot_architecture_facts)
+        .with_memory_runtime_facts(crate::image_memory_strategy::runtime_facts)
+        .with_memory_load_validation(crate::image_memory_strategy::validate_load);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
             .with_memory_registration(crate::image_memory_strategy::IMAGE_MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(
-                crate::image_memory_strategy::IMAGE_MEMORY_CONTRACT_FIXTURE,
-            )
             .with_memory_behavior_registration(crate::image_memory_strategy::IMAGE_MEMORY_BEHAVIOR);
     }
 
@@ -221,6 +221,7 @@ pub(crate) fn route_image() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(crate::image_memory_strategy::image_memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {

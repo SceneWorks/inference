@@ -1573,9 +1573,9 @@ mod tests {
             ));
             spec.prepare_file_sources().unwrap();
         }
-        let contract =
-            crate::memory_strategy::weights_free_memory_strategy_contract("qwen_image_edit", &spec)
-                .unwrap();
+        let contract = crate::route_edit()
+            .weights_free_memory_contract(&spec)
+            .unwrap();
         let context = candle_gen::gen_core::standard_memory_behavior_context(
             &contract,
             candle_gen::gen_core::MemoryStrategy::BoundedAttention,
@@ -1999,11 +1999,9 @@ mod tests {
             validate_memory_artifact_recipe(&user_on_lightning).unwrap(),
             QwenEditArtifactRecipe::LightningWithUserAdapters
         );
-        let composite_contract = crate::memory_strategy::weights_free_memory_strategy_contract(
-            "qwen_image_edit",
-            &user_on_lightning,
-        )
-        .unwrap();
+        let composite_contract = crate::route_edit()
+            .weights_free_memory_contract(&user_on_lightning)
+            .unwrap();
         for strategy in [
             candle_gen::gen_core::MemoryStrategy::Resident,
             candle_gen::gen_core::MemoryStrategy::StagedResidency,

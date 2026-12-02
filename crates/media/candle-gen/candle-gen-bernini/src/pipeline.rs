@@ -68,12 +68,14 @@ pub const MODEL_ID: &str = "bernini_renderer";
 /// Primary typed route declaration for the Bernini renderer (`SW-6979`, `REG-1`).
 pub(crate) fn route_renderer() -> gen_core::RouteRecord {
     #[cfg_attr(not(any(feature = "cuda", test)), allow(unused_mut))]
-    let mut bindings = gen_core::RouteBindings::generator(descriptor, load);
+    let mut bindings = gen_core::RouteBindings::generator(descriptor, load)
+        .with_snapshot_architecture(crate::memory_strategy::snapshot_architecture_facts)
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
+        .with_memory_load_validation(crate::memory_strategy::validate_load);
     #[cfg(any(feature = "cuda", test))]
     {
         bindings = bindings
             .with_memory_registration(crate::memory_strategy::RENDERER_MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(crate::memory_strategy::RENDERER_MEMORY_FIXTURE)
             .with_memory_behavior_registration(crate::memory_strategy::RENDERER_MEMORY_BEHAVIOR);
     }
 
@@ -172,6 +174,7 @@ pub(crate) fn route_renderer() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {

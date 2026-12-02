@@ -876,10 +876,7 @@ pub(crate) fn route_large() -> mlx_gen::gen_core::RouteRecord {
     .with_footprint(component_footprint)
     .with_render_plan(|spec, req| compile_base(Sd3Variant::Large, spec, req))
     .with_memory_registration(LARGE_MEMORY_REGISTRATION)
-    .with_memory_fixture(
-        mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-        |spec| crate::memory_strategy::weights_free_contract(MODEL_ID, spec),
-    )
+    .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
     .with_memory_behavior_registration(LARGE_MEMORY_BEHAVIOR);
     route
 }
@@ -892,10 +889,7 @@ pub(crate) fn route_turbo() -> mlx_gen::gen_core::RouteRecord {
     .with_footprint(component_footprint)
     .with_render_plan(|spec, req| compile_base(Sd3Variant::LargeTurbo, spec, req))
     .with_memory_registration(TURBO_MEMORY_REGISTRATION)
-    .with_memory_fixture(
-        mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-        |spec| crate::memory_strategy::weights_free_contract(TURBO_MODEL_ID, spec),
-    )
+    .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
     .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR);
     route
 }
@@ -908,10 +902,7 @@ pub(crate) fn route_medium() -> mlx_gen::gen_core::RouteRecord {
     .with_footprint(component_footprint)
     .with_render_plan(|spec, req| compile_base(Sd3Variant::Medium, spec, req))
     .with_memory_registration(MEDIUM_MEMORY_REGISTRATION)
-    .with_memory_fixture(
-        mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-        |spec| crate::memory_strategy::weights_free_contract(MEDIUM_MODEL_ID, spec),
-    )
+    .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
     .with_memory_behavior_registration(MEDIUM_MEMORY_BEHAVIOR);
     route
 }

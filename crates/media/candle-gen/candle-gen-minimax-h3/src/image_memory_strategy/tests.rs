@@ -81,7 +81,10 @@ fn a_deferred_load_declares_all_four_optimized_rungs() {
         q.quantize = Some(tier);
         assert!(weights_free_contract(&q).is_ok(), "{tier:?}");
     }
-    assert!(!memory_contract_surface_specs().is_empty());
+    assert!(!crate::image_model::route_image()
+        .memory_contract_surface_specs()
+        .unwrap()
+        .is_empty());
     assert!(validate_decode(Some(256), Some(64)).is_ok());
     assert!(validate_decode(Some(512), Some(64)).is_err());
 }

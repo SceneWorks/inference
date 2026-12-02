@@ -6,16 +6,24 @@
 
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::{
-    self, GenerationMemory, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
-    MemoryBackendRealization, MemoryCalibrationIdentity, MemoryComponentKind,
-    MemoryComponentResidency, MemoryFormulaKind, MemoryFormulaVariable, MemoryGeometry,
-    MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier, MemoryParameterRanges, MemoryPhase,
+    self, GenerationMemory, GenerationRequest, LoadSpec, MemoryAssetFacts,
+    MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
+    MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryPhase,
     MemoryPrerequisiteScope, MemoryProfileGates, MemoryProfileTier, MemoryProviderContract,
     MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability, MemoryStrategyPrerequisite,
-    MemoryStrategySupport, MemoryWindowMaterialization, PerComponentBytes, Precision,
-    ProviderMemoryProfile, Quant, TransformerComponent, WeightsSource,
+    MemorySafetyDecision, MemoryStrategy, PerComponentBytes, Precision, ProviderMemoryProfile,
+    Quant, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    TransformerComponent, WeightsSource,
 };
+#[cfg(test)]
+use candle_gen::gen_core::{LoadShape, MemoryStrategySupport};
 
 pub const DECODE_TILE_EDGE: u32 = 512;
 // The tuple bounds row-wise latent transfer into a whole-frame CPU decode. It is deliberately not a
@@ -43,16 +51,168 @@ pub(crate) fn accepts_control_public_mode(mode: &MemoryMode) -> bool {
         || matches!(mode, MemoryMode::Other(name) if name == "style_variations")
 }
 
-fn streamable(spec: &LoadSpec) -> bool {
-    matches!(spec.load_shape, LoadShape::DeferredMaterialization)
-        && matches!(spec.weights, WeightsSource::Dir(_))
-        && spec.adapters.is_empty()
-        && spec.extra_controls.is_empty()
-        && spec.pid.is_none()
-        && spec.identity.is_none()
-        // The strict-control and XLabs providers each execute one resident overlay over the shared
-        // streamed base. Their combined route is not wired by SC-15823 and therefore fails closed.
-        && !(spec.control.is_some() && spec.ip_adapter.is_some())
+const FLUX_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const FLUX_CHUNK_SIZES: &[u32] = &[ATTENTION_CHUNK_SIZE];
+const FLUX_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+const FLUX_PREREQUISITES: &[RoutePrerequisiteEdge] = &[
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedDecode,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedAttention,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedTransformerResidency,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+];
+const FLUX_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::OverlayBytes,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::AttentionChunkSize,
+    MemoryFormulaVariable::TransformerWindowSize,
+];
+
+pub fn reference_backbone_contract_spec(
+    surface_universe: RouteMemorySurfaceUniverse,
+    calibration_fingerprint: &'static str,
+    overlay_policy: RouteWindowOverlayPolicy,
+    require_streamable_weight_plan: bool,
+) -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe,
+        backend: RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: RouteCudaCapabilityMode::Always,
+            host_to_device_block_materialization: RouteCudaCapabilityMode::Always,
+            window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: FLUX_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: FLUX_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: FLUX_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan,
+            overlay_policy,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: FLUX_PREREQUISITES,
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::AlwaysComponentPhaseEnvelope,
+            base_variables: FLUX_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(calibration_fingerprint),
+            production_default: RouteCalibrationSource::Fixed(calibration_fingerprint),
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+pub(crate) fn flux_memory_contract_spec() -> RouteMemoryContractSpec {
+    reference_backbone_contract_spec(
+        RouteMemorySurfaceUniverse::StandardCandle,
+        CALIBRATION_FINGERPRINT,
+        RouteWindowOverlayPolicy::AllowSingleControlOrIpNoAdapters,
+        true,
+    )
+}
+
+pub fn snapshot_architecture_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::standard_architecture_facts(&MEMORY_PROFILE, provider_id, spec)
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let variant = crate::Variant::from_model_id(provider_id).unwrap_or(crate::Variant::Dev);
+    let components = loaded_component_bytes(spec, variant)?;
+    let overlays = overlay_components(spec);
+    let overlay_bytes = overlays
+        .iter()
+        .map(|component| component.resident_bytes)
+        .sum();
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
+            base_bytes: components
+                .text_encoder
+                .saturating_add(components.dit)
+                .saturating_add(components.vae),
+            conditioning_bytes: components.text_encoder,
+            transformer_bytes: components.dit,
+            decoder_bytes: components.vae,
+            overlay_bytes,
+        },
+        resident_components: overlays,
+        replace_resident_components: true,
+        include_overlay_variable: None,
+        calibration_override: None,
+        streamable_override: None,
+        phase_facts_override: None,
+        architecture_facts_override: None,
+        resolved_quant_override: None,
+    })
 }
 
 fn overlay_components(spec: &LoadSpec) -> Vec<MemoryResidentComponent> {
@@ -106,12 +266,13 @@ pub(crate) fn provider_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
-    reference_backbone_contract(
-        provider_id,
-        spec,
-        overlay_components(spec),
-        CALIBRATION_FINGERPRINT,
-    )
+    let variant = crate::Variant::from_model_id(provider_id).unwrap_or(crate::Variant::Dev);
+    let mut contract = crate::route_base(variant).memory_contract_for_route(spec)?;
+    if provider_id != variant.model_id() {
+        contract.provider_id = provider_id.to_owned();
+        contract.architecture_facts = snapshot_architecture_facts(provider_id, spec);
+    }
+    Ok(contract)
 }
 
 /// Whether the snapshot at `root` loads through the **diffusers component layout**
@@ -423,120 +584,19 @@ fn architecture_facts_from_snapshot(
 /// conditioning stack. The caller supplies the exact resident components and a provider-specific
 /// calibration identity; this deliberately prevents a bespoke identity route from inheriting base
 /// FLUX evidence merely because both routes execute the same 57-block trunk.
-pub fn reference_backbone_contract(
+pub fn reference_backbone_runtime_facts(
     provider_id: &str,
     spec: &LoadSpec,
     resident_components: Vec<MemoryResidentComponent>,
     calibration_fingerprint: &str,
-) -> gen_core::Result<MemoryProviderContract> {
-    let streamable = streamable(spec);
-    // The variant this provider id names — the same selection `architecture_facts` makes, and the
-    // one that decides which root BFL checkpoint filename the stock layout carries.
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
     let variant = crate::Variant::from_model_id(provider_id).unwrap_or(crate::Variant::Dev);
     let components = loaded_component_bytes(spec, variant)?;
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
     let overlay_bytes = resident_components
         .iter()
         .map(|component| component.resident_bytes)
         .sum();
-    let strategies = MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| MemoryStrategyCapability {
-            strategy,
-            support: if strategy == MemoryStrategy::BoundedTransformerResidency && !streamable {
-                MemoryStrategySupport::Missing
-            } else {
-                MemoryStrategySupport::Implemented
-            },
-            parameters: match strategy {
-                MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                    decode_tile_edges: DECODE_TILE_EDGES.to_vec(),
-                    decode_overlaps: vec![DECODE_OVERLAP],
-                    ..Default::default()
-                },
-                MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                    attention_chunk_sizes: vec![ATTENTION_CHUNK_SIZE],
-                    ..Default::default()
-                },
-                MemoryStrategy::BoundedTransformerResidency if streamable => {
-                    MemoryParameterRanges {
-                        transformer_window_sizes: TRANSFORMER_WINDOW_SIZES.to_vec(),
-                        transformer_window_components: vec![TransformerComponent::Dit],
-                        ..Default::default()
-                    }
-                }
-                _ => MemoryParameterRanges::default(),
-            },
-        })
-        .collect();
-
-    Ok(MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: gen_core::standard_architecture_facts(
-            &MEMORY_PROFILE,
-            provider_id,
-            spec,
-        ),
-        provider_id: provider_id.to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: true,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-        strategies,
-        decode_geometry_policy_authoritative: false,
-        // PiD has its own decoder and candidate domain. It must fail closed until that route adopts
-        // an explicit ladder rather than silently consuming the native FLUX VAE plan.
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: [
-            MemoryStrategy::BoundedDecode,
-            MemoryStrategy::BoundedAttention,
-            MemoryStrategy::BoundedTransformerResidency,
-        ]
-        .into_iter()
-        .map(|strategy| {
-            (
-                strategy,
-                MemoryStrategyPrerequisite::Rung {
-                    rung: MemoryStrategy::StagedResidency,
-                    scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-                },
-            )
-        })
-        .collect(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            decode_tiling: true,
-            attention_chunking: true,
-            transformer_window_materialization: streamable,
-        },
-        formula: MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases,
-            variables: vec![
-                MemoryFormulaVariable::AssetBytes,
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::BatchCount,
-                MemoryFormulaVariable::ConditioningTokenCount,
-                MemoryFormulaVariable::OverlayBytes,
-                MemoryFormulaVariable::DecodeTileArea,
-                MemoryFormulaVariable::AttentionChunkSize,
-                MemoryFormulaVariable::TransformerWindowSize,
-            ],
-            resident_components,
-        },
-        calibration: Some(MemoryCalibrationIdentity::new(
-            calibration_fingerprint,
-            spec.load_shape,
-        )),
+    Ok(RouteMemoryRuntimeFacts {
         asset_facts: MemoryAssetFacts {
             base_bytes: components
                 .text_encoder
@@ -547,8 +607,40 @@ pub fn reference_backbone_contract(
             decoder_bytes: components.vae,
             overlay_bytes,
         },
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
+        resident_components,
+        replace_resident_components: true,
+        include_overlay_variable: Some(true),
+        calibration_override: Some(Some(MemoryCalibrationIdentity::new(
+            calibration_fingerprint,
+            spec.load_shape,
+        ))),
+        streamable_override: None,
+        phase_facts_override: None,
+        architecture_facts_override: Some(snapshot_architecture_facts(provider_id, spec)),
+        resolved_quant_override: None,
     })
+}
+
+pub fn reference_backbone_contract(
+    provider_id: &str,
+    spec: &LoadSpec,
+    resident_components: Vec<MemoryResidentComponent>,
+    calibration_fingerprint: &str,
+) -> gen_core::Result<MemoryProviderContract> {
+    let variant = crate::Variant::from_model_id(provider_id).unwrap_or(crate::Variant::Dev);
+    let runtime = reference_backbone_runtime_facts(
+        provider_id,
+        spec,
+        resident_components,
+        calibration_fingerprint,
+    )?;
+    let mut contract = crate::route_base(variant).derive_memory_contract_with_overrides(
+        spec,
+        RouteMemoryDerivationMode::Production,
+        runtime,
+    )?;
+    contract.provider_id = provider_id.to_owned();
+    Ok(contract)
 }
 
 pub(crate) fn snapshot_quant_tier(

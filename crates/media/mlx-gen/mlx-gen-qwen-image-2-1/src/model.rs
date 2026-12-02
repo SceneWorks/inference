@@ -332,6 +332,7 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::qwen_image_2_1_weight_plan(MODEL_ID)),
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec(MODEL_ID)),
             output: gen_core::OutputSurface {
                 preview: gen_core::PreviewSupport::Unsupported,
                 supports_hdr: false,
@@ -375,9 +376,7 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
         .with_footprint(component_footprint)
         .with_render_plan(compile_render_plan)
         .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-        .with_memory_fixture(gen_core::mlx_memory_contract_surface_specs, |spec| {
-            crate::memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec)
-        })
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
         .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR_REGISTRATION),
     }
 }
@@ -394,6 +393,8 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
             .with_low_res_start()
             .with_pag(qwen_image_2_1_turbo_pag_capability()),
     );
+    route.structure.memory_contract =
+        Some(crate::memory_strategy::memory_contract_spec(TURBO_MODEL_ID));
     route.defaults.steps = Some(8);
     route.bindings = gen_core::RouteBindings::generator(descriptor_turbo, |spec| {
         load_turbo(spec).map_err(Into::into)
@@ -401,9 +402,7 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
     .with_footprint(component_footprint)
     .with_render_plan(compile_render_plan_turbo)
     .with_memory_registration(crate::memory_strategy::TURBO_MEMORY_REGISTRATION)
-    .with_memory_fixture(gen_core::mlx_memory_contract_surface_specs, |spec| {
-        crate::memory_strategy::weights_free_memory_strategy_contract(TURBO_MODEL_ID, spec)
-    })
+    .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
     .with_memory_behavior_registration(crate::memory_strategy::TURBO_MEMORY_BEHAVIOR_REGISTRATION);
     route
 }

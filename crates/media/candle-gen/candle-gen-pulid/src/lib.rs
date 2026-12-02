@@ -58,11 +58,6 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::PULID_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(candle_gen::gen_core::MemoryContractFixtureRegistration {
-            surface_specs: memory_strategy::memory_contract_surface_specs,
-            provider_id: memory_strategy::PROVIDER_ID,
-            contract: memory_strategy::registered_provider_contract,
-        })
         .register_memory_behavior(memory_strategy::PULID_MEMORY_BEHAVIOR)
 }
 

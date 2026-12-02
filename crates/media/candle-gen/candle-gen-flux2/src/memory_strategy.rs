@@ -9,15 +9,21 @@ use crate::config::{Flux2Variant, FLUX2_DEV_ID, FLUX2_KLEIN_9B_ID};
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::{
     self, GenerationMemory, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
-    MemoryBackendRealization, MemoryCalibrationIdentity, MemoryComponentKind,
-    MemoryComponentResidency, MemoryFormulaKind, MemoryFormulaVariable, MemoryGeometry,
-    MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier, MemoryParameterRanges, MemoryPhase,
-    MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategyCapability, MemoryStrategyPrerequisite, MemoryStrategySupport,
-    MemoryWindowMaterialization, PerComponentBytes, Precision, Quant, TransformerComponent,
-    WeightsSource,
+    MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryGeometry,
+    MemoryMode, MemoryNumericTier, MemoryPhase, MemoryPrerequisiteScope, MemoryProviderContract,
+    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome,
+    MemorySafetyDecision, MemoryStrategy, PerComponentBytes, Precision, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    TransformerComponent, WeightsSource,
 };
+#[cfg(test)]
+use candle_gen::gen_core::{MemoryFormulaKind, MemoryStrategyCapability, MemoryStrategySupport};
 use std::sync::{Arc, Mutex};
 
 fn selected_encoder_discovery_roots(
@@ -77,7 +83,6 @@ pub const KLEIN_CALIBRATION_FINGERPRINT: &str = "flux2-klein-cuda-shared-ladder-
 
 #[derive(Clone, Copy)]
 struct ProviderProfile {
-    provider_id: &'static str,
     decode_tile_edges: &'static [u32],
     decode_overlaps: &'static [u32],
     base_transformer_blocks: u32,
@@ -87,14 +92,12 @@ struct ProviderProfile {
 fn profile(provider_id: &str) -> gen_core::Result<ProviderProfile> {
     match provider_id {
         FLUX2_DEV_ID => Ok(ProviderProfile {
-            provider_id: FLUX2_DEV_ID,
             decode_tile_edges: DECODE_TILE_EDGES,
             decode_overlaps: DECODE_OVERLAPS,
             base_transformer_blocks: BASE_TRANSFORMER_BLOCKS,
             calibration_fingerprint: CALIBRATION_FINGERPRINT,
         }),
         FLUX2_KLEIN_9B_ID => Ok(ProviderProfile {
-            provider_id: FLUX2_KLEIN_9B_ID,
             decode_tile_edges: KLEIN_DECODE_TILE_EDGES,
             decode_overlaps: KLEIN_DECODE_OVERLAPS,
             base_transformer_blocks: KLEIN_BASE_TRANSFORMER_BLOCKS,
@@ -611,26 +614,141 @@ fn selected_vision_tower_bytes(
     )
 }
 
-pub(crate) fn composed_provider_contract_for(
+const FLUX2_ATTENTION_CHUNKS: &[u32] = &[ATTENTION_CHUNK_SIZE];
+const FLUX2_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+const FLUX2_PREREQUISITES: &[RoutePrerequisiteEdge] = &[
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedDecode,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedAttention,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedTransformerResidency,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+];
+const FLUX2_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::OverlayBytes,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::AttentionChunkSize,
+    MemoryFormulaVariable::TransformerWindowSize,
+];
+
+pub(crate) fn memory_contract_spec(variant: Flux2Variant) -> RouteMemoryContractSpec {
+    let profile = profile(variant.id()).expect("valid FLUX.2 variant profile");
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        backend: RouteMemoryBackendSpec::CANDLE_STAGED,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: profile.decode_tile_edges,
+            overlaps: profile.decode_overlaps,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: FLUX2_ATTENTION_CHUNKS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: FLUX2_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::AllowSingleControlOrIpNoAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: FLUX2_PREREQUISITES,
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::AlwaysComponentPhaseEnvelope,
+            base_variables: FLUX2_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(profile.calibration_fingerprint),
+            production_default: RouteCalibrationSource::Fixed(profile.calibration_fingerprint),
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+pub(crate) fn snapshot_architecture_facts(
+    variant_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::resolved_snapshot_root(spec)
+        .map(|root| architecture_facts_from_snapshot(variant_id, root, spec))
+        .unwrap_or_default()
+}
+
+pub(crate) fn validate_load(provider_id: &'static str, spec: &LoadSpec) -> gen_core::Result<()> {
+    let variant = match provider_id {
+        FLUX2_DEV_ID => Flux2Variant::Dev,
+        FLUX2_KLEIN_9B_ID => Flux2Variant::Klein9b,
+        _ => {
+            return Err(gen_core::Error::Unsupported(format!(
+                "unknown FLUX.2 memory provider {provider_id}"
+            )))
+        }
+    };
+    crate::validate_load_spec(variant, spec).map(|_| ())
+}
+
+fn composed_runtime_facts(
     provider_id: &str,
     spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    let profile = profile(provider_id)?;
-    // Klein accepts imported single-file weights since sc-21485 (the universal BFL/NVFP4 single
-    // file); the File pricing arm below covers both variants. The remaining klein File refusal —
-    // a load-time Q4/Q8 fold over the pre-quantized source — lives in `validate_load_spec`, which
-    // `provider_contract_for` already routes through, so the loader and this contract refuse the
-    // same specs with the same message.
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let _profile = profile(provider_id)?;
     let streamable = streamable(spec);
     let mut components = match &spec.weights {
         WeightsSource::Dir(root) => {
-            // Every snapshot component is priced the way the File arm below already prices its
-            // own: at the width this pipeline MATERIALIZES it, not at its on-disk encoding.
-            // `lib.rs` pins `dtype: DType::F32` for every FLUX.2 component
-            // ([`COMPUTE_DTYPE_BYTES`]), so a bf16 snapshot DiT and VAE cost twice their on-disk
-            // bytes once resident; the raw `PerComponentBytes::from_spec_subdirs` sum this
-            // replaced under-priced both by exactly 2x while the text encoder beside them was
-            // already f32/quant-priced — one contract, two different bases (epic SC-22657, E1).
             let quant = resolved_quant(spec)?;
             let text_encoder_quant = (provider_id == FLUX2_DEV_ID).then_some(quant).flatten();
             PerComponentBytes {
@@ -646,14 +764,6 @@ pub(crate) fn composed_provider_contract_for(
                     "snapshot transformer",
                     false,
                 )?,
-                // The WHOLE `vae/` component, encoder half included, on both ids. `Flux2Vae::new`
-                // (t2i, `load_heavy_seq` / the resident load) is decode-only, but the edit and
-                // control providers that compose this very same contract — `edit_provider.rs` for
-                // dev AND klein, `control_provider.rs` for dev — build `Flux2Vae::new_with_encoder`
-                // (`encoder.*` + `quant_conv`) from the same source, and a `MemoryProviderContract`
-                // carries no route discriminator. Same policy as `selected_vision_tower_bytes`: of
-                // the two available errors, over-declaring the encoder half on t2i is a
-                // conservative fit while omitting it on edit / control is a false admit (E3).
                 vae: snapshot_component_bytes(&root.join("vae"), None, "snapshot VAE", false)?,
             }
         }
@@ -670,11 +780,6 @@ pub(crate) fn composed_provider_contract_for(
                 )?,
                 dit: spec.read_file_unchanged_if_prepared(dit, |p| {
                     if provider_id == FLUX2_KLEIN_9B_ID {
-                        // The klein universal single file is consumed through the shared
-                        // logical-weight plan, so it is PRICED from that plan — see
-                        // `klein_planned_dit_bytes` for why the header sum cannot express NVFP4.
-                        // `quant` is always `None` here: `validate_load_spec` refuses a Q4/Q8 fold
-                        // over a pre-quantized klein source before this contract is composed.
                         klein_planned_dit_bytes(
                             p,
                             &Flux2Variant::Klein9b.config(),
@@ -686,7 +791,6 @@ pub(crate) fn composed_provider_contract_for(
                         price_planned_dit(p, &cfg, &klein_pricing_residency(), &mapping)
                     }
                 })?,
-                // Whole component, encoder half included — see the Dir arm above.
                 vae: f32_or_packed_component_bytes(
                     &base.join("vae"),
                     None,
@@ -697,13 +801,7 @@ pub(crate) fn composed_provider_contract_for(
             }
         }
     };
-    // An explicit encoder is a load-bearing authored selection, so price the same route-specific,
-    // contract-validated tensor surface the concrete loader materializes. Raw direct-shard sums can
-    // include a complete alternate snapshot's unused visual tower, unloaded decoder tail, or other
-    // unrelated tensors and would make the fit gate disagree with the admitted runtime.
     let base = gen_core::require_base_snapshot(spec, provider_id)?;
-    // The same variant selection the loader makes: it picks the `Flux2Config` the transformer is
-    // built from, so it also picks the geometry this contract is allowed to publish.
     let variant = match provider_id {
         FLUX2_DEV_ID => Flux2Variant::Dev,
         FLUX2_KLEIN_9B_ID => Flux2Variant::Klein9b,
@@ -746,107 +844,7 @@ pub(crate) fn composed_provider_contract_for(
         .iter()
         .map(|component| component.resident_bytes)
         .sum();
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let strategies = MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| MemoryStrategyCapability {
-            strategy,
-            support: if strategy == MemoryStrategy::BoundedTransformerResidency && !streamable {
-                MemoryStrategySupport::Missing
-            } else {
-                MemoryStrategySupport::Implemented
-            },
-            parameters: match strategy {
-                MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                    decode_tile_edges: profile.decode_tile_edges.to_vec(),
-                    decode_overlaps: profile.decode_overlaps.to_vec(),
-                    ..Default::default()
-                },
-                MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                    attention_chunk_sizes: vec![ATTENTION_CHUNK_SIZE],
-                    ..Default::default()
-                },
-                MemoryStrategy::BoundedTransformerResidency if streamable => {
-                    MemoryParameterRanges {
-                        transformer_window_sizes: TRANSFORMER_WINDOW_SIZES.to_vec(),
-                        transformer_window_components: vec![TransformerComponent::Dit],
-                        ..Default::default()
-                    }
-                }
-                _ => MemoryParameterRanges::default(),
-            },
-        })
-        .collect();
-
-    Ok(MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: gen_core::standard_architecture_facts(
-            &MEMORY_PROFILE,
-            variant.id(),
-            spec,
-        ),
-        provider_id: profile.provider_id.to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: true,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-        strategies,
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        // This provider's constrained implementations load request-scoped phases. The explicit
-        // edge is realization-owned, not an assumption made by the shared ladder.
-        additional_prerequisites: [
-            MemoryStrategy::BoundedDecode,
-            MemoryStrategy::BoundedAttention,
-            MemoryStrategy::BoundedTransformerResidency,
-        ]
-        .into_iter()
-        .map(|strategy| {
-            (
-                strategy,
-                MemoryStrategyPrerequisite::Rung {
-                    rung: MemoryStrategy::StagedResidency,
-                    scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-                },
-            )
-        })
-        .collect(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            // The hook is implemented, but each provider's sole 1024px production candidate is
-            // full-edge and therefore does not spatially partition the representative cell.
-            decode_tiling: true,
-            attention_chunking: true,
-            transformer_window_materialization: streamable,
-        },
-        formula: MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases,
-            variables: vec![
-                MemoryFormulaVariable::AssetBytes,
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::BatchCount,
-                MemoryFormulaVariable::ConditioningTokenCount,
-                MemoryFormulaVariable::OverlayBytes,
-                MemoryFormulaVariable::DecodeTileArea,
-                MemoryFormulaVariable::AttentionChunkSize,
-                MemoryFormulaVariable::TransformerWindowSize,
-            ],
-            resident_components,
-        },
-        calibration: Some(MemoryCalibrationIdentity::new(
-            profile.calibration_fingerprint,
-            spec.load_shape,
-        )),
+    Ok(RouteMemoryRuntimeFacts {
         asset_facts: MemoryAssetFacts {
             base_bytes: components
                 .text_encoder
@@ -857,25 +855,41 @@ pub(crate) fn composed_provider_contract_for(
             decoder_bytes: components.vae,
             overlay_bytes,
         },
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
+        resident_components,
+        replace_resident_components: true,
+        include_overlay_variable: None,
+        calibration_override: None,
+        streamable_override: Some(streamable),
+        phase_facts_override: None,
+        architecture_facts_override: None,
+        resolved_quant_override: None,
     })
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    composed_runtime_facts(provider_id, spec)
+}
+
+pub(crate) fn composed_provider_contract_for(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<MemoryProviderContract> {
+    let facts = composed_runtime_facts(provider_id, spec)?;
+    crate::route_for_id(provider_id)?.derive_memory_contract_with_overrides(
+        spec,
+        RouteMemoryDerivationMode::Production,
+        facts,
+    )
 }
 
 pub fn provider_contract_for(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
-    let variant = match provider_id {
-        FLUX2_DEV_ID => Flux2Variant::Dev,
-        FLUX2_KLEIN_9B_ID => Flux2Variant::Klein9b,
-        _ => {
-            return Err(gen_core::Error::Unsupported(format!(
-                "unknown FLUX.2 memory provider {provider_id}"
-            )))
-        }
-    };
-    crate::validate_load_spec(variant, spec)?;
-    composed_provider_contract_for(provider_id, spec)
+    crate::route_for_id(provider_id)?.memory_contract_for_route(spec)
 }
 
 pub fn provider_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {

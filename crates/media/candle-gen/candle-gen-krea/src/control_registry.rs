@@ -8,6 +8,7 @@ use candle_gen::gen_core::{
 pub(crate) fn route_control() -> gen_core::RouteRecord {
     let mut route = crate::route_turbo();
     route.route_id = "krea_2_turbo_control";
+    route.structure.memory_contract = Some(crate::krea_control_memory_contract_spec());
     route.structure.conditioning.kinds = vec![ConditioningKind::Control];
     route.structure.conditioning.control_kinds =
         Some(gen_core::control::AcceptedControlKinds::Only(vec![
@@ -21,15 +22,14 @@ pub(crate) fn route_control() -> gen_core::RouteRecord {
     route.structure.denoiser =
         gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("krea2_dit"));
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
-    let mut bindings = gen_core::RouteBindings::generator(descriptor, load);
+    let mut bindings = gen_core::RouteBindings::generator(descriptor, load)
+        .with_snapshot_architecture(crate::krea_request_scoped_snapshot_architecture)
+        .with_memory_load_validation(crate::krea_control_validate_load)
+        .with_memory_runtime_facts(crate::krea_control_runtime_facts);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
             .with_memory_registration(crate::CONTROL_MEMORY_REGISTRATION)
-            .with_memory_fixture(
-                gen_core::candle_nvfp4_memory_contract_surface_specs,
-                crate::weights_free_krea_control_memory_strategy_contract,
-            )
             .with_memory_behavior_registration(crate::CONTROL_MEMORY_BEHAVIOR);
     }
     route.bindings = bindings;

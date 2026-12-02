@@ -131,17 +131,17 @@ pub(crate) fn route_for(id: &'static str) -> gen_core::RouteRecord {
     let is_fast = id == MODEL_ID_FAST;
     let bindings = if is_fast {
         gen_core::RouteBindings::generator(descriptor_fast, load_fast)
+            .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+            .with_memory_load_validation(memory_strategy::validate_route_load)
+            .with_memory_runtime_facts(memory_strategy::runtime_facts)
             .with_memory_registration(FAST_MEMORY_REGISTRATION)
-            .with_memory_fixture(gen_core::candle_memory_contract_surface_specs, |spec| {
-                memory_strategy::weights_free_contract(MODEL_ID_FAST, spec)
-            })
             .with_memory_behavior_registration(FAST_MEMORY_BEHAVIOR)
     } else {
         gen_core::RouteBindings::generator(descriptor, load)
+            .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+            .with_memory_load_validation(memory_strategy::validate_route_load)
+            .with_memory_runtime_facts(memory_strategy::runtime_facts)
             .with_memory_registration(QUALITY_MEMORY_REGISTRATION)
-            .with_memory_fixture(gen_core::candle_memory_contract_surface_specs, |spec| {
-                memory_strategy::weights_free_contract(MODEL_ID, spec)
-            })
             .with_memory_behavior_registration(QUALITY_MEMORY_BEHAVIOR)
     };
     gen_core::RouteRecord {
@@ -200,6 +200,7 @@ pub(crate) fn route_for(id: &'static str) -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec(id)),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -1321,17 +1322,7 @@ pub fn register_memory_contract_surfaces(
 ) -> gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(QUALITY_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            provider_id: MODEL_ID,
-            contract: |spec| memory_strategy::weights_free_contract(MODEL_ID, spec),
-        })
         .register_memory_strategy(FAST_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            provider_id: MODEL_ID_FAST,
-            contract: |spec| memory_strategy::weights_free_contract(MODEL_ID_FAST, spec),
-        })
 }
 
 const QUALITY_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {

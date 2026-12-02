@@ -94,6 +94,9 @@ pub fn route_dev_control() -> gen_core::RouteRecord {
     route.structure.adapters.install_policy = gen_core::AdapterInstallPolicy::BaseDenoiserOnly;
     route.structure.weight_plan.requires_control_overlay = true;
     route.structure.weight_plan.plan = Some(crate::weight_plan::flux_control_weight_plan());
+    route.structure.memory_contract = Some(crate::memory_strategy::flux_memory_contract_spec(
+        "dev-control",
+    ));
     route.defaults.strength = Some(DEFAULT_CONTROL_SCALE);
     route.bindings = gen_core::RouteBindings::generator(descriptor_dev_control, |spec| {
         load_dev_control(spec).map_err(Into::into)
@@ -102,12 +105,7 @@ pub fn route_dev_control() -> gen_core::RouteRecord {
     .with_render_plan(compile_control)
     .with_feature_route(Some(crate::FLUX1_DEV_ID), descriptor_dev_control)
     .with_memory_registration(DEV_CONTROL_MEMORY_REGISTRATION)
-    .with_memory_fixture(gen_core::mlx_memory_contract_surface_specs, |spec| {
-        crate::memory_strategy::weights_free_memory_strategy_contract(FLUX1_DEV_CONTROL_ID, spec)
-    })
-    .with_memory_surface_resolver(|surface| {
-        crate::memory_strategy::weights_free_memory_surface_contract(FLUX1_DEV_CONTROL_ID, surface)
-    })
+    .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
     .with_memory_behavior_registration(DEV_CONTROL_MEMORY_BEHAVIOR);
     route
 }

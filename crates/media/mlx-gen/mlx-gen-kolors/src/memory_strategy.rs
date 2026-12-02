@@ -59,13 +59,19 @@
 
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 use mlx_gen::gen_core::{
-    Error as CoreError, MemoryBackendRealization, MemoryBehaviorFixture, MemoryCalibrationIdentity,
-    MemoryComponentKind, MemoryFingerprintPin, MemoryFingerprintTable, MemoryFixturePhases,
-    MemoryFixtureRoute, MemoryFormulaKind, MemoryFormulaVariable, MemoryLifecycleCapabilities,
-    MemoryParameterRanges, MemoryPhase, MemoryPrerequisiteScope, MemoryProfileFixtures,
-    MemoryProfileGates, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategyPrerequisite,
-    MemoryStrategySupport, ProviderMemoryProfile, ResidentRequestMemory, Result as CoreResult,
+    Error as CoreError, MemoryBehaviorFixture, MemoryCalibrationIdentity, MemoryComponentKind,
+    MemoryFingerprintPin, MemoryFingerprintTable, MemoryFixturePhases, MemoryFixtureRoute,
+    MemoryFormulaVariable, MemoryPrerequisiteScope, MemoryProfileFixtures, MemoryProfileGates,
+    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
+    MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile, ResidentRequestMemory,
+    Result as CoreResult, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RoutePhaseFactsSpec, RoutePrerequisiteEdge, RoutePrerequisiteEmission,
+    RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
+    RouteWindowOverlayPolicy, RouteWindowSequentialOffload, StagedWeightSchedule,
     TransformerComponent,
 };
 use mlx_gen::request_scope::loaded_tier;
@@ -197,8 +203,6 @@ pub const DECODE_DRIFT_BAR: u32 = 48;
 ///
 /// SC-19753 supplies the previously missing full-extent normalization and exact geometry policy. The
 /// constant remains `Missing` only because a route-blind value cannot express that sealed identity.
-pub const DECODE_SUPPORT: MemoryStrategySupport = MemoryStrategySupport::Missing;
-
 /// The attention chunk size the rung-3 sweep exercised.
 pub const ATTENTION_CHUNK_SIZE: u32 = mlx_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET as u32;
 
@@ -272,8 +276,6 @@ pub const ATTENTION_CHUNK_SIZE: u32 = mlx_gen::attention::CONSTRAINED_ATTN_SCORE
 /// The one-step control is what separates both claims from a wiring bug. It is also why the verdict
 /// is stated per family per backend: Z-Image measures −1.7% on its denoise phase with a
 /// bit-identical image on the same primitive.
-pub const ATTENTION_SUPPORT: MemoryStrategySupport = MemoryStrategySupport::Missing;
-
 /// The production transformer-window domain for rung 4: how many consecutive blocks of **each**
 /// windowed stack are held materialized at once.
 ///
@@ -531,6 +533,7 @@ pub const STATIC_BEHAVIOR_FINGERPRINT: &str = "kolors-mlx-registry-behavior-v1";
 ///
 /// `MemoryProviderContract::conformance_errors` requires lowercase kebab tokens, which every token
 /// below already is (this provider id has no `_` to spell as `-`).
+#[cfg(test)]
 fn static_behavior_identity(spec: &LoadSpec) -> MemoryCalibrationIdentity {
     let precision = match spec.precision {
         mlx_gen::Precision::Bf16 => "bf16",
@@ -766,26 +769,46 @@ pub fn adapters_are_replayable(spec: &LoadSpec) -> bool {
     mlx_gen_sdxl::memory_strategy::adapters_are_replayable(spec)
 }
 
-/// Build the Kolors MLX provider contract at this [`LoadSpec`].
-pub fn memory_strategy_contract(
+pub(crate) fn runtime_facts(
     provider_id: &str,
     spec: &LoadSpec,
-) -> CoreResult<MemoryProviderContract> {
+) -> CoreResult<RouteMemoryRuntimeFacts> {
     let (components, encoded) = crate::registry::footprint_with_source_qualification(spec)?;
-    contract_with_asset_facts(
-        provider_id,
-        spec,
-        streamable(spec),
-        components.text_encoder,
-        components.dit,
-        components.vae,
-        resident_overlay_components(spec)?,
-        if encoded {
-            None
-        } else {
-            production_calibration_identity(provider_id, spec)
+    let overlays = resident_overlay_components(spec)?;
+    let overlay_bytes = overlays.iter().fold(0_u64, |total, component| {
+        total.saturating_add(component.resident_bytes)
+    });
+    let calibration = if encoded {
+        None
+    } else {
+        production_calibration_identity(provider_id, spec)
+    };
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: mlx_gen::gen_core::MemoryAssetFacts {
+            base_bytes: components
+                .text_encoder
+                .saturating_add(components.dit)
+                .saturating_add(components.vae),
+            conditioning_bytes: components.text_encoder,
+            transformer_bytes: components.dit,
+            decoder_bytes: components.vae,
+            overlay_bytes,
         },
-    )
+        resident_components: overlays,
+        replace_resident_components: true,
+        calibration_override: Some(calibration),
+        streamable_override: Some(streamable(spec)),
+        resolved_quant_override: Some(loaded_tier(spec).quant),
+        ..Default::default()
+    })
+}
+
+/// Build the Kolors MLX provider contract at this [`LoadSpec`].
+pub fn memory_strategy_contract(
+    _provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<MemoryProviderContract> {
+    crate::registry::route().memory_contract_for_route(spec)
 }
 
 /// The **auxiliary networks this load keeps resident alongside the base three**, priced load-exact
@@ -897,26 +920,134 @@ const CONTROL_COMPONENT_ID: &str = "kolors.controlnet.pose";
 const IP_ADAPTER_COMPONENT_ID: &str = "kolors.ip_adapter.plus_general";
 const PID_COMPONENT_ID: &str = "kolors.pid.student_and_caption_encoder";
 
+const KOLORS_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+];
+
+const KOLORS_CALIBRATION_PINS: &[(&str, &str)] = &[
+    (
+        "bf16",
+        "kolors-mlx-registry-behavior-v1-bf16-dense-{policy}",
+    ),
+    (
+        "fp32",
+        "kolors-mlx-registry-behavior-v1-fp32-dense-{policy}",
+    ),
+];
+
+/// Declarative [`RouteMemoryContractSpec`] for `kolors`.
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    let arch = mlx_gen_sdxl::config::architecture_facts(
+        &mlx_gen_sdxl::UNetConfig::kolors(),
+        &mlx_gen_sdxl::VaeConfig::sdxl_base(),
+        mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH,
+    );
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MlxMetal {
+            bounded_wired_residency: true,
+            lazy_or_mmap_materialization: true,
+            explicit_evaluation_and_synchronization: true,
+            cache_eviction: true,
+        },
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::DecodeGeometryPolicyOnly {
+            family: "kolors",
+            clean_base_only: false,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: &[RoutePrerequisiteEdge {
+            strategy: MemoryStrategy::BoundedTransformerResidency,
+            prerequisite: MemoryStrategy::StagedResidency,
+            scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+            emission: RoutePrerequisiteEmission::WhenStrategyImplemented,
+        }],
+        default_engagement_exclusions: &[],
+        resident_request_memory: ResidentRequestMemory::ExplicitResident,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: KOLORS_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: true,
+            include_decode_tile_when_implemented: true,
+            include_overlay_when_resident_overlay_present: true,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Template {
+                template: "kolors-mlx-registry-behavior-v1-bf16-{tier}-{policy}",
+                route_label: "kolors",
+                pins: KOLORS_CALIBRATION_PINS,
+            },
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::Static(RouteStaticArchitectureFacts {
+            attention_heads: arch.attention_heads,
+            head_dim: arch.head_dim,
+            transformer_blocks: arch.transformer_blocks,
+            patch_size: arch.patch_size,
+            latent_channels: arch.latent_channels,
+            vae_spatial_scale: arch.vae_spatial_scale,
+            vae_temporal_scale: arch.vae_temporal_scale,
+            activation_dtype_width: arch.activation_dtype_width,
+        }),
+        phase_facts: Some(RoutePhaseFactsSpec {
+            staged_weights: StagedWeightSchedule::TwoStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        pinned_load_shape: None,
+        lifecycle_phases_override: None,
+    }
+}
+
 /// Declaration-equivalent contract used by weights-free registry conformance. Structure, parameter
 /// domains and prerequisites are identical; only the measured asset facts are absent.
 pub(crate) fn weights_free_memory_strategy_contract(
-    provider_id: &str,
+    _provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    // No overlays either: sizing one means opening its checkpoint, and this path exists precisely to
-    // produce the declaration without touching a weight file.
-    //
-    // For the same reason it cannot prove an artifact tier, so it publishes the source-owned
-    // [`STATIC_BEHAVIOR_FINGERPRINT`] surface identity rather than a production string (sc-22732).
-    contract_with_asset_facts(
-        provider_id,
+    let resolved_tier = mlx_gen::gen_core::MemoryContractSurfaceSelector::from_spec(spec)
+        .map(|selector| selector.tier);
+    crate::registry::route().derive_memory_contract_with_overrides(
         spec,
-        streamable(spec),
-        0,
-        0,
-        0,
-        Vec::new(),
-        Some(static_behavior_identity(spec)),
+        RouteMemoryDerivationMode::WeightsFree { resolved_tier },
+        RouteMemoryRuntimeFacts {
+            streamable_override: Some(streamable(spec)),
+            ..Default::default()
+        },
     )
 }
 
@@ -970,186 +1101,23 @@ fn weights_free_surface_streamable_with(
 /// production continues to call [`memory_strategy_contract`] and probes both real component markers.
 #[doc(hidden)]
 pub fn weights_free_surface_contract(
-    provider_id: &str,
+    _provider_id: &str,
     surface: &mlx_gen::gen_core::MemoryContractSurfaceSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    contract_with_asset_facts(
-        provider_id,
+    let streamable = weights_free_surface_streamable_with(
+        surface,
+        resolved_surface_materialization(surface.resolved_artifact_tier()),
+    );
+    crate::registry::route().derive_memory_contract_with_overrides(
         &surface.spec,
-        weights_free_surface_streamable_with(
-            surface,
-            resolved_surface_materialization(surface.resolved_artifact_tier()),
-        ),
-        0,
-        0,
-        0,
-        Vec::new(),
-        // Also weights-free: the selector NAMES a resolved tier, it does not prove one on disk.
-        Some(static_behavior_identity(&surface.spec)),
-    )
-}
-
-// The three base-component byte counts are one measured triple, and the calibration identity added
-// by sc-22732 pushed the arity one over clippy's default. Bundling them into a struct here would
-// only rename `PerComponentBytes`, which the weights-free callers deliberately do not have.
-#[allow(clippy::too_many_arguments)]
-fn contract_with_asset_facts(
-    provider_id: &str,
-    spec: &LoadSpec,
-    streamable: bool,
-    conditioning_bytes: u64,
-    transformer_bytes: u64,
-    decoder_bytes: u64,
-    overlays: Vec<MemoryResidentComponent>,
-    calibration: Option<MemoryCalibrationIdentity>,
-) -> CoreResult<MemoryProviderContract> {
-    let decode_policies = spec.decode_geometry_policies_for_loaded_contract(
-        mlx_gen::gen_core::MemoryBackend::Mlx,
-        loaded_tier(spec),
-    )?;
-    let geometry_decode = decode_policies.iter().any(|policy| {
-        matches!(
-            policy.disposition,
-            mlx_gen::gen_core::MemoryDecodeQualityDisposition::Admitted
-        )
-    });
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id,
-        MemoryBackendRealization::MlxMetal {
-            // Unified memory: the wired-residency budget is what the staged phases release, weights
-            // are mmap-backed and lazy per tensor, and MLX's lazy graph needs an explicit `eval`
-            // before a phase drop (or a window drop) frees anything.
-            bounded_wired_residency: true,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
+        RouteMemoryDerivationMode::WeightsFree {
+            resolved_tier: Some(surface.selector.tier),
         },
-    );
-    contract.load_shape = spec.load_shape;
-    // Epic SC-22657 (E2). Kolors runs the SDXL U-Net and the SDXL VAE unchanged — only the
-    // added-conditioning projection widens ([`mlx_gen_sdxl::UNetConfig::kolors`]) — so the axes come
-    // from the shared SDXL derivation rather than a second, driftable copy here. `registry.rs`
-    // builds the residency at `Dtype::Float16`, which is the denoiser's real activation width.
-    contract.phase_facts = Some(mlx_gen::gen_core::MemoryPhaseFacts::staged(
-        mlx_gen::gen_core::StagedWeightSchedule::TwoStage,
-    ));
-    contract.architecture_facts = mlx_gen_sdxl::config::architecture_facts(
-        &mlx_gen_sdxl::UNetConfig::kolors(),
-        &mlx_gen_sdxl::VaeConfig::sdxl_base(),
-        mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH,
-    );
-    // Decided by the CALLER, never here (sc-22732): production binds the artifact-proven
-    // `production_calibration_identity`, the two weights-free surfaces bind
-    // `static_behavior_identity`, and the two must never be spelled the same.
-    contract.calibration = calibration;
-    // Only what the PUBLISHED rungs consume. `DecodeTileArea` and `AttentionChunkSize` are absent
-    // because rungs 2 and 3 are declared `Missing` here — a formula that reads a parameter no
-    // selectable strategy can set would invite calibration keyed on a value that never varies.
-    let mut variables = vec![
-        MemoryFormulaVariable::AssetBytes,
-        MemoryFormulaVariable::PixelCount,
-        MemoryFormulaVariable::BatchCount,
-        MemoryFormulaVariable::ConditioningTokenCount,
-    ];
-    if streamable {
-        // Rung 4 makes transformer weight residency a VARIABLE of the peak rather than a constant
-        // folded into `AssetBytes`.
-        variables.push(MemoryFormulaVariable::TransformerWindowSize);
-    }
-    if geometry_decode {
-        variables.push(MemoryFormulaVariable::DecodeTileArea);
-    }
-    let overlay_bytes = overlays.iter().fold(0_u64, |total, component| {
-        total.saturating_add(component.resident_bytes)
-    });
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    contract.formula = if overlays.is_empty() {
-        MemoryFormulaKind::PhaseEnvelope { phases, variables }
-    } else {
-        // The overlay set is only a variable of the peak when there IS one, so a plain txt2img load
-        // keeps the exact envelope it declared before sc-15839 rather than gaining a variable that
-        // never varies.
-        variables.push(MemoryFormulaVariable::OverlayBytes);
-        MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases,
-            variables,
-            resident_components: overlays,
-        }
-    };
-    contract.asset_facts.conditioning_bytes = conditioning_bytes;
-    contract.asset_facts.transformer_bytes = transformer_bytes;
-    contract.asset_facts.decoder_bytes = decoder_bytes;
-    // `base_bytes` is the three BASE components and must exclude the overlay, which the shared
-    // validator checks; `total_resident_bytes()` is what adds the two together for an adopter.
-    contract.asset_facts.base_bytes = conditioning_bytes
-        .saturating_add(transformer_bytes)
-        .saturating_add(decoder_bytes);
-    contract.asset_facts.overlay_bytes = overlay_bytes;
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        // Request-scoped: the same cached generator serves warm → staged → warm without
-        // reconstruction, so the hook is available regardless of the load-time `OffloadPolicy`.
-        synchronized_phase_release: true,
-        decode_tiling: geometry_decode,
-        attention_chunking: false,
-        transformer_window_materialization: streamable,
-    };
-    // A Resident selection preserves the load-time defaults: Kolors' historical warm render tiles
-    // nothing and windows nothing, and there is no Sequential-only shipped tiling default to
-    // override. The load-time `OffloadPolicy` remains the *default* for a request that names no
-    // `stage_residency`, which `Resident` overrides explicitly through the contract.
-    contract.resident_request_memory = ResidentRequestMemory::ExplicitResident;
-
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::BoundedDecode => DECODE_SUPPORT,
-            MemoryStrategy::BoundedAttention => ATTENTION_SUPPORT,
-            MemoryStrategy::BoundedTransformerResidency if !streamable => {
-                MemoryStrategySupport::Missing
-            }
-            _ => MemoryStrategySupport::Implemented,
-        };
-        capability.parameters = match capability.strategy {
-            MemoryStrategy::BoundedTransformerResidency if streamable => MemoryParameterRanges {
-                transformer_window_sizes: TRANSFORMER_WINDOW_SIZES.to_vec(),
-                transformer_window_components: TRANSFORMER_WINDOW_COMPONENTS.to_vec(),
-                ..Default::default()
-            },
-            _ => MemoryParameterRanges::default(),
-        };
-    }
-    contract.decode_geometry_policy_authoritative = spec.decode_geometry_policy_authoritative;
-    contract.adopt_decode_geometry_policies("kolors", decode_policies)?;
-    // No `pid_decode_routes`: that declaration exists to split rung 2's candidate domain between the
-    // native VAE and the PiD student, and rung 2 is not selectable on this provider. The student
-    // keeps its own internal auto-planning exactly as it did before this story — unchanged
-    // behaviour, not a removal.
-    contract.pid_decode_routes = None;
-    if streamable {
-        // Rung 4 bounds the U-Net's denoise-phase weight residency. Without rung 1 engaged,
-        // ChatGLM3-6B stays resident alongside it and the REQUEST peak does not move — a phase win
-        // that is not a saving. On Kolors that encoder is the single largest component in the model,
-        // so the composition is not merely suboptimal, it is inverted: at q4 the `Dit` scope would
-        // bound 1.147 GiB of U-Net blocks while 3.984 GiB of encoder sat next to them, and at bf16
-        // 4.071 against 11.630. Declaring the edge lets the
-        // shared selector refuse it instead of every caller re-deriving it from the cost order.
-        contract.additional_prerequisites.push((
-            MemoryStrategy::BoundedTransformerResidency,
-            MemoryStrategyPrerequisite::Rung {
-                rung: MemoryStrategy::StagedResidency,
-                scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-            },
-        ));
-    }
-    Ok(contract)
+        RouteMemoryRuntimeFacts {
+            streamable_override: Some(streamable),
+            ..Default::default()
+        },
+    )
 }
 
 /// Refuse a bounded-decode geometry under the route-blind default. Rung 2 is `Missing` when no
@@ -1553,7 +1521,9 @@ pub fn declared_parameters() -> mlx_gen::gen_core::MemoryStrategyParameters {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mlx_gen::gen_core::GenerationMemory;
+    use mlx_gen::gen_core::{
+        GenerationMemory, MemoryFormulaKind, MemoryStrategyPrerequisite, MemoryStrategySupport,
+    };
     use mlx_gen::AdapterSpec;
 
     // ── Asset-fact projections on real safetensors headers (sc-15839) ────────────────────────────

@@ -199,6 +199,7 @@ pub(crate) fn route_distilled_for_target(cuda_target: bool) -> gen_core::RouteRe
                 supports_alpha_output: false,
             },
             supported_family_extensions: vec![gen_core::FamilyExtensionKind::Flux3],
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec(MODEL_ID)),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -229,8 +230,9 @@ pub(crate) fn route_distilled_for_target(cuda_target: bool) -> gen_core::RouteRe
             .with_reference_workspace(
                 crate::memory_strategy::REFERENCE_WORKSPACE_REGISTRATION.reference_workspace_bytes,
             )
+            .with_snapshot_architecture(crate::memory_strategy::snapshot_architecture_facts)
+            .with_memory_load_validation(crate::memory_strategy::validate_production_load)
             .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(crate::memory_strategy::MEMORY_CONTRACT_FIXTURE)
             .with_memory_behavior_registration(
                 crate::memory_strategy::MEMORY_BEHAVIOR_REGISTRATION,
             ),
@@ -259,14 +261,17 @@ pub(crate) fn route_base_for_target(cuda_target: bool) -> gen_core::RouteRecord 
         ))
         .with_pag(gen_core_flux3::flux3_pag_capability(false)),
     );
+    route.structure.memory_contract =
+        Some(crate::memory_strategy::memory_contract_spec(BASE_MODEL_ID));
     route.defaults.steps = Some(gen_core_flux3::BASE_DEFAULT_STEPS);
     route.defaults.guidance = Some(gen_core_flux3::BASE_DEFAULT_GUIDANCE);
     route.bindings = gen_core::RouteBindings::generator(descriptor_fn, load_base)
         .with_reference_workspace(
             crate::memory_strategy::BASE_REFERENCE_WORKSPACE_REGISTRATION.reference_workspace_bytes,
         )
+        .with_snapshot_architecture(crate::memory_strategy::snapshot_architecture_facts)
+        .with_memory_load_validation(crate::memory_strategy::validate_production_load)
         .with_memory_registration(crate::memory_strategy::BASE_MEMORY_REGISTRATION)
-        .with_memory_fixture_registration(crate::memory_strategy::BASE_MEMORY_CONTRACT_FIXTURE)
         .with_memory_behavior_registration(
             crate::memory_strategy::BASE_MEMORY_BEHAVIOR_REGISTRATION,
         );

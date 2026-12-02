@@ -9,14 +9,21 @@ use candle_gen::gen_core::snapshot_inventory::{
     collect_regular_files, hex_lower, sha256_file, update_framed, InventoryPolicy,
 };
 use candle_gen::gen_core::snapshot_source::{path_components, SceneWorksSnapshot, TierSources};
+#[cfg(test)]
+use candle_gen::gen_core::MemoryStrategySupport;
 use candle_gen::gen_core::{
     self, AdapterKind, GenerationMemory, GenerationRequest, LoadSpec, MemoryAssetFacts,
-    MemoryBackendRealization, MemoryCalibrationIdentity, MemoryComponentKind,
-    MemoryComponentResidency, MemoryFormulaKind, MemoryFormulaVariable, MemoryGeometry,
-    MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier, MemoryParameterRanges, MemoryPhase,
-    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
-    MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability,
-    MemoryStrategySupport, MemoryWindowMaterialization, Precision, Quant, WeightsSource,
+    MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
+    MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryProviderContract,
+    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome,
+    MemorySafetyDecision, MemoryStrategy, Precision, Quant, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSpec,
+    RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
+    RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, WeightsSource,
 };
 use candle_gen::gen_core::{
     MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryBudget, MemoryCacheState,
@@ -959,19 +966,93 @@ fn capture_pid(spec: &LoadSpec) -> gen_core::Result<Option<PidReceipt>> {
     }))
 }
 
-pub(crate) fn provider_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    let receipt = ChromaLoadReceipt::capture(provider_id, spec)?;
-    Ok(contract_from_receipt(provider_id, spec, &receipt))
+fn variant_for_provider(provider_id: &str) -> gen_core::Result<crate::ChromaVariant> {
+    match provider_id {
+        crate::CHROMA1_HD_ID => Ok(crate::ChromaVariant::Hd),
+        crate::CHROMA1_BASE_ID => Ok(crate::ChromaVariant::Base),
+        crate::CHROMA1_FLASH_ID => Ok(crate::ChromaVariant::Flash),
+        _ => Err(gen_core::Error::Unsupported(format!(
+            "unknown Chroma route '{provider_id}'"
+        ))),
+    }
 }
 
-pub(crate) fn contract_from_receipt(
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    const FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+        MemoryFormulaVariable::AssetBytes,
+        MemoryFormulaVariable::PixelCount,
+        MemoryFormulaVariable::BatchCount,
+        MemoryFormulaVariable::ConditioningTokenCount,
+        MemoryFormulaVariable::OverlayBytes,
+    ];
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        backend: RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: RouteCudaCapabilityMode::Always,
+            host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
+            window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec::default(),
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: Some(Precision::Bf16),
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: true,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+pub(crate) fn validate_load(provider_id: &'static str, spec: &LoadSpec) -> gen_core::Result<()> {
+    validate_load_shape(provider_id, spec)
+}
+
+pub(crate) fn snapshot_architecture_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::resolved_snapshot_root(spec)
+        .map(|root| architecture_facts_from_snapshot(provider_id, root, spec))
+        .unwrap_or_default()
+}
+
+fn runtime_facts_from_receipt(
     provider_id: &str,
     spec: &LoadSpec,
     receipt: &ChromaLoadReceipt,
-) -> MemoryProviderContract {
+) -> RouteMemoryRuntimeFacts {
     let mut overlays = Vec::new();
     let adapter_bytes = receipt.adapters.iter().fold(0_u64, |total, adapter| {
         total.saturating_add(adapter.additive_resident_bytes)
@@ -996,16 +1077,67 @@ pub(crate) fn contract_from_receipt(
             residency: MemoryComponentResidency::WholeRender,
         });
     }
+    let overlay_bytes = overlays.iter().fold(0_u64, |total, component| {
+        total.saturating_add(component.resident_bytes)
+    });
     let calibration = production_calibration_fingerprint(provider_id, receipt.tier)
         .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape));
-    build_contract(
-        provider_id,
-        spec,
-        receipt.tier,
-        calibration,
-        receipt.components,
-        overlays,
-    )
+    RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
+            base_bytes: receipt
+                .components
+                .text_encoder
+                .saturating_add(receipt.components.dit)
+                .saturating_add(receipt.components.vae),
+            conditioning_bytes: receipt.components.text_encoder,
+            transformer_bytes: receipt.components.dit,
+            decoder_bytes: receipt.components.vae,
+            overlay_bytes,
+        },
+        resident_components: overlays,
+        replace_resident_components: true,
+        include_overlay_variable: None,
+        calibration_override: Some(calibration),
+        streamable_override: None,
+        phase_facts_override: None,
+        architecture_facts_override: Some(architecture_facts_from_snapshot(
+            provider_id,
+            &receipt.canonical_root,
+            spec,
+        )),
+        resolved_quant_override: None,
+    }
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let receipt = ChromaLoadReceipt::capture(provider_id, spec)?;
+    Ok(runtime_facts_from_receipt(provider_id, spec, &receipt))
+}
+
+pub(crate) fn provider_contract(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<MemoryProviderContract> {
+    let variant = variant_for_provider(provider_id)?;
+    crate::route_for(variant).memory_contract_for_route(spec)
+}
+
+pub(crate) fn contract_from_receipt(
+    provider_id: &str,
+    spec: &LoadSpec,
+    receipt: &ChromaLoadReceipt,
+) -> MemoryProviderContract {
+    let variant = variant_for_provider(provider_id).expect("verified Chroma provider id");
+    crate::route_for(variant)
+        .derive_memory_contract_with_overrides(
+            spec,
+            RouteMemoryDerivationMode::Production,
+            runtime_facts_from_receipt(provider_id, spec, receipt),
+        )
+        .expect("sealed Chroma receipt matches route load rules")
 }
 
 /// Production calibration identity table of the Candle Chroma routes, keyed on
@@ -1040,109 +1172,6 @@ const FINGERPRINTS: gen_core::MemoryFingerprintTable = gen_core::MemoryFingerpri
     ],
     pins: &[],
 };
-
-#[cfg(test)]
-pub(crate) fn uncalibrated_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    validate_load_shape(provider_id, spec)?;
-    Ok(build_contract(
-        provider_id,
-        spec,
-        physical_tier_hint(spec),
-        None,
-        Default::default(),
-        Vec::new(),
-    ))
-}
-
-pub(crate) fn weights_free_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    route_identity(provider_id)?;
-    let tier = match spec.quantize {
-        None => None,
-        Some(Quant::Q4) => Some(Quant::Q4),
-        Some(Quant::Q8) => Some(Quant::Q8),
-        Some(Quant::Nvfp4) => {
-            return Err(gen_core::Error::Unsupported(
-                "Chroma has no NVFP4 turnkey".into(),
-            ))
-        }
-        Some(Quant::Fp8Rowwise) => {
-            return Err(gen_core::Error::Unsupported(
-                "Chroma has no FP8 rowwise turnkey".into(),
-            ))
-        }
-    };
-    let mut normalized = spec.clone();
-    normalized.quantize = None;
-    normalized.resolved_route = Some(provider_id.to_owned());
-    Ok(build_contract(
-        provider_id,
-        &normalized,
-        tier,
-        // No artifact, so no proven tier: a weights-free declaration stays unmeasured (sc-22731).
-        None,
-        Default::default(),
-        Vec::new(),
-    ))
-}
-
-fn physical_tier_hint(spec: &LoadSpec) -> Option<Quant> {
-    if spec.quantize.is_some() {
-        return spec.quantize;
-    }
-    match &spec.weights {
-        WeightsSource::Dir(root)
-            if root.file_name().and_then(|name| name.to_str()) == Some("q4") =>
-        {
-            Some(Quant::Q4)
-        }
-        WeightsSource::Dir(root)
-            if root.file_name().and_then(|name| name.to_str()) == Some("q8") =>
-        {
-            Some(Quant::Q8)
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn weights_free_surface_contract(
-    provider_id: &str,
-    surface: &gen_core::MemoryContractSurfaceSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    route_identity(provider_id)?;
-    let mut spec = surface.spec.clone();
-    let tier = match surface.resolved_artifact_tier() {
-        gen_core::MemoryContractSurfaceTier::Bf16 => None,
-        gen_core::MemoryContractSurfaceTier::Q4 => Some(Quant::Q4),
-        gen_core::MemoryContractSurfaceTier::Q8 => Some(Quant::Q8),
-        gen_core::MemoryContractSurfaceTier::Nvfp4 => {
-            return Err(gen_core::Error::Unsupported(
-                "Chroma has no NVFP4 turnkey".into(),
-            ))
-        }
-        gen_core::MemoryContractSurfaceTier::Fp8Rowwise => {
-            return Err(gen_core::Error::Unsupported(
-                "Chroma has no FP8 rowwise turnkey".into(),
-            ))
-        }
-    };
-    spec.resolved_route = Some(provider_id.to_owned());
-    spec.quantize = None;
-    Ok(build_contract(
-        provider_id,
-        &spec,
-        tier,
-        // Same: the finite surface describes a tier, it does not open one (sc-22731).
-        None,
-        Default::default(),
-        Vec::new(),
-    ))
-}
 
 /// Activation dtype the loaded Chroma DiT computes in. `pipeline.rs` builds the transformer's
 /// `VarBuilder` at `DType::F32` (`load_denoise_components`), so this is the provider's real
@@ -1200,112 +1229,22 @@ fn architecture_facts_from_snapshot(
     }
 }
 
-fn build_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-    _tier: Option<Quant>,
-    calibration: Option<MemoryCalibrationIdentity>,
-    components: gen_core::PerComponentBytes,
-    overlays: Vec<MemoryResidentComponent>,
-) -> MemoryProviderContract {
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let strategies = MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| MemoryStrategyCapability {
-            strategy,
-            support: match strategy {
-                MemoryStrategy::Resident | MemoryStrategy::StagedResidency => {
-                    MemoryStrategySupport::Implemented
-                }
-                _ => MemoryStrategySupport::Missing,
-            },
-            parameters: MemoryParameterRanges::default(),
-        })
-        .collect();
-    MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: gen_core::standard_architecture_facts(
-            &MEMORY_PROFILE,
-            provider_id,
-            spec,
-        ),
-        provider_id: provider_id.to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: false,
-            // No transformer-window rung is published. This value describes the base snapshot's
-            // already-device-format transfer and cannot authorize a missing capability.
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-        strategies,
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: Vec::new(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            decode_tiling: false,
-            attention_chunking: false,
-            transformer_window_materialization: false,
-        },
-        formula: if overlays.is_empty() {
-            MemoryFormulaKind::PhaseEnvelope {
-                phases,
-                variables: vec![
-                    MemoryFormulaVariable::AssetBytes,
-                    MemoryFormulaVariable::PixelCount,
-                    MemoryFormulaVariable::BatchCount,
-                    MemoryFormulaVariable::ConditioningTokenCount,
-                    MemoryFormulaVariable::OverlayBytes,
-                ],
-            }
-        } else {
-            MemoryFormulaKind::ComponentPhaseEnvelope {
-                phases,
-                variables: vec![
-                    MemoryFormulaVariable::AssetBytes,
-                    MemoryFormulaVariable::PixelCount,
-                    MemoryFormulaVariable::BatchCount,
-                    MemoryFormulaVariable::ConditioningTokenCount,
-                    MemoryFormulaVariable::OverlayBytes,
-                ],
-                resident_components: overlays.clone(),
-            }
-        },
-        // sc-22731 (epic sc-22723 E1/E4). This used to be an unconditional `None`, on the reasoning
-        // that "Chroma has no promoted measured curve, so an invented calibration identity must
-        // never upgrade selector authority to Calibrated". The reasoning conflated two things: an
-        // identity is the KEY evidence is filed under, not a claim that evidence exists. With `None`
-        // the anchor capture had nothing to record against and the lane could never BECOME measured
-        // — the false negative the epic exists to close.
-        //
-        // What keeps the original guarantee is the caller: only [`contract_from_receipt`], whose
-        // tier is the load receipt's — the path tier cross-checked against the transformer's own
-        // packed marker — passes an identity. The weights-free and finite-surface contracts still
-        // pass `None`, so the generated structural declarations remain exactly as unmeasured as they
-        // were, and `Calibrated` authority still requires a matching anchor to exist.
-        calibration,
-        asset_facts: MemoryAssetFacts {
-            base_bytes: components
-                .text_encoder
-                .saturating_add(components.dit)
-                .saturating_add(components.vae),
-            conditioning_bytes: components.text_encoder,
-            transformer_bytes: components.dit,
-            decoder_bytes: components.vae,
-            overlay_bytes: overlays.iter().fold(0_u64, |total, component| {
-                total.saturating_add(component.resident_bytes)
-            }),
-        },
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
+fn physical_tier_hint(spec: &LoadSpec) -> Option<Quant> {
+    if spec.quantize.is_some() {
+        return spec.quantize;
+    }
+    match &spec.weights {
+        WeightsSource::Dir(root)
+            if root.file_name().and_then(|name| name.to_str()) == Some("q4") =>
+        {
+            Some(Quant::Q4)
+        }
+        WeightsSource::Dir(root)
+            if root.file_name().and_then(|name| name.to_str()) == Some("q8") =>
+        {
+            Some(Quant::Q8)
+        }
+        _ => None,
     }
 }
 
@@ -1461,7 +1400,8 @@ fn registered_tier_and_contract(
     validate_snapshot_binding(root, route)?;
     let tier = physical_tier_hint(spec);
     if contract.asset_facts == MemoryAssetFacts::default() {
-        let expected = weights_free_contract(provider_id, spec)?;
+        let expected = crate::route_for(variant_for_provider(provider_id)?)
+            .weights_free_memory_contract(spec)?;
         if expected != *contract {
             return Err(gen_core::Error::Unsupported(format!(
                 "{provider_id}: caller contract differs from the exact registry witness"
@@ -2078,8 +2018,14 @@ mod tests {
         let root = tmp.path().join("bf16");
         std::fs::create_dir_all(&root).unwrap();
         for route in ROUTES {
-            let contract =
-                uncalibrated_contract(route.provider, &spec(root.clone(), route.provider)).unwrap();
+            let route_record = crate::route_for(variant_for_provider(route.provider).unwrap());
+            let contract = route_record
+                .derive_memory_contract_with_overrides(
+                    &spec(root.clone(), route.provider),
+                    RouteMemoryDerivationMode::Production,
+                    Default::default(),
+                )
+                .unwrap();
             assert_eq!(
                 contract.architecture_facts,
                 gen_core::MemoryArchitectureFacts {
@@ -2109,7 +2055,9 @@ mod tests {
             let weights_free = LoadSpec::new(WeightsSource::Dir(
                 "/__sceneworks_memory_contract_surface__".into(),
             ));
-            let contract = weights_free_contract(route.provider, &weights_free).unwrap();
+            let contract = route_record
+                .weights_free_memory_contract(&weights_free)
+                .unwrap();
             assert!(
                 contract.architecture_facts.is_empty(),
                 "{} weights-free facts must be empty",
@@ -2125,7 +2073,9 @@ mod tests {
     fn registry_behavior_fixtures_bind_each_exact_route_and_estimate_handshake() {
         let generic = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
         for route in ROUTES {
-            let contract = weights_free_contract(route.provider, &generic).unwrap();
+            let contract = crate::route_for(variant_for_provider(route.provider).unwrap())
+                .weights_free_memory_contract(&generic)
+                .unwrap();
             let fixture =
                 registered_valid_fixture(&generic, &contract, MemoryStrategy::StagedResidency)
                     .unwrap()
@@ -2216,7 +2166,8 @@ mod tests {
                 );
                 // The declarations the capability dumps are generated from stay unmeasured.
                 assert!(
-                    weights_free_contract(route.provider, &load)
+                    crate::route_for(variant_for_provider(route.provider).unwrap())
+                        .weights_free_memory_contract(&load)
                         .unwrap()
                         .calibration
                         .is_none(),
@@ -2567,7 +2518,9 @@ mod tests {
             })
             .unwrap();
         surface.spec.resolved_route = Some(provider.into());
-        let contract = weights_free_surface_contract(provider, &surface).unwrap();
+        let contract = crate::route_for(variant_for_provider(provider).unwrap())
+            .weights_free_memory_contract(&surface.spec)
+            .unwrap();
         let context = context(&contract, 1);
         let admission = AdmissionRegistry::new(provider);
 
@@ -2654,7 +2607,9 @@ mod tests {
             })
             .unwrap();
         surface.spec.resolved_route = Some(provider.into());
-        let contract = weights_free_surface_contract(provider, &surface).unwrap();
+        let contract = crate::route_for(variant_for_provider(provider).unwrap())
+            .weights_free_memory_contract(&surface.spec)
+            .unwrap();
         let run = context(&contract, 1);
         let admission = AdmissionRegistry::new(provider);
 
@@ -2788,7 +2743,9 @@ mod tests {
                 })
                 .unwrap();
             surface.spec.resolved_route = Some(provider.into());
-            let contract = weights_free_surface_contract(provider, &surface).unwrap();
+            let contract = crate::route_for(variant_for_provider(provider).unwrap())
+                .weights_free_memory_contract(&surface.spec)
+                .unwrap();
             assert!(contract.calibration.is_none());
             for strategy in MemoryStrategy::ALL {
                 let support = &contract.capability(strategy).unwrap().support;

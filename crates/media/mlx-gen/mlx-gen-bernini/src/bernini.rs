@@ -596,15 +596,7 @@ pub fn route_full() -> RouteRecord {
     route.bindings = RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
         .with_footprint(crate::pipeline::component_footprint)
         .with_memory_registration(crate::memory_strategy::FULL_MEMORY_REGISTRATION)
-        .with_memory_fixture(
-            mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-            |spec| {
-                crate::memory_strategy::weights_free_memory_strategy_contract(
-                    crate::memory_strategy::FULL_ID,
-                    spec,
-                )
-            },
-        )
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
         .with_memory_behavior_registration(crate::memory_strategy::FULL_MEMORY_BEHAVIOR);
     route
 }

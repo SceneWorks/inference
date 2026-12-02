@@ -69,10 +69,7 @@ pub(crate) fn route_base_control() -> mlx_gen::gen_core::RouteRecord {
     .with_render_plan(crate::model::compile_base_control)
     .with_feature_route(Some(crate::model_base::MODEL_ID), descriptor)
     .with_memory_registration(MEMORY_REGISTRATION)
-    .with_memory_fixture(
-        mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-        |spec| crate::memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec),
-    )
+    .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
     .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION);
     route
 }

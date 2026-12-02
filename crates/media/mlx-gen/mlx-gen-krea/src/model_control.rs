@@ -51,22 +51,14 @@ pub fn route_control() -> gen_core::RouteRecord {
     route.structure.adapters.install_policy = gen_core::AdapterInstallPolicy::BaseDenoiserOnly;
     route.structure.weight_plan.requires_control_overlay = true;
     route.structure.weight_plan.plan = Some(crate::weight_plan::krea_control_weight_plan());
+    route.structure.memory_contract =
+        Some(crate::memory_strategy::krea_control_memory_contract_spec());
     route.bindings =
         gen_core::RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
             .with_footprint(crate::model::control_component_footprint)
             .with_memory_registration(MEMORY_REGISTRATION)
-            .with_memory_fixture(gen_core::mlx_memory_contract_surface_specs, |spec| {
-                crate::memory_strategy::weights_free_memory_strategy_contract(
-                    KREA_2_TURBO_CONTROL_ID,
-                    spec,
-                )
-            })
-            .with_memory_surface_resolver(|surface| {
-                crate::memory_strategy::weights_free_memory_strategy_surface_contract(
-                    KREA_2_TURBO_CONTROL_ID,
-                    surface,
-                )
-            })
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
+            .with_memory_load_validation(crate::memory_strategy::validate_load)
             .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION);
     route
 }

@@ -68,6 +68,7 @@ pub(crate) fn route_sdxl_edit() -> gen_core::RouteRecord {
     route.defaults.sampler = Some("euler_ancestral");
     route.defaults.schedule = Some("discrete");
     route.defaults.strength = Some(DEFAULT_EDIT_STRENGTH);
+    route.structure.memory_contract = None;
     route.bindings = gen_core::RouteBindings::generator(edit_descriptor, load_edit)
         .with_feature_route(Some(MODEL_ID), edit_descriptor);
     route
@@ -252,6 +253,7 @@ pub(crate) fn route_sdxl_detail() -> gen_core::RouteRecord {
     route.defaults.sampler = Some("euler_ancestral");
     route.defaults.schedule = Some("discrete");
     route.defaults.strength = Some(0.55);
+    route.structure.memory_contract = None;
     route.bindings = gen_core::RouteBindings::generator(detail_descriptor, load_detail)
         .with_feature_route(Some(MODEL_ID), detail_descriptor);
     route
@@ -431,6 +433,7 @@ pub(crate) fn route_sdxl_control() -> gen_core::RouteRecord {
     route.structure.weight_plan.plan = Some(crate::weight_plan::sdxl_control_weight_plan());
     route.structure.denoiser =
         gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("sdxl_unet"));
+    route.structure.memory_contract = None;
     route.bindings = gen_core::RouteBindings::generator(control_route_descriptor, load_control)
         .with_feature_route(Some(MODEL_ID), control_route_descriptor);
     route
@@ -486,6 +489,7 @@ pub(crate) fn route_sdxl_ip_adapter() -> gen_core::RouteRecord {
     route.defaults.sampler = Some("euler_ancestral");
     route.defaults.schedule = Some("discrete");
     route.defaults.strength = Some(DEFAULT_IP_ADAPTER_SCALE);
+    route.structure.memory_contract = None;
     route.bindings = gen_core::RouteBindings::generator(ip_adapter_descriptor, load_ip_adapter)
         .with_feature_route(Some(MODEL_ID), ip_adapter_descriptor);
     route

@@ -13,15 +13,19 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use candle_gen::gen_core::weightsmeta::{Dtype, SafetensorsTensorHeader};
-use candle_gen::gen_core::LoadShape;
 use candle_gen::gen_core::{
-    self, Conditioning, GenerationRequest, LoadSpec, MemoryAssetFacts, MemoryBackendRealization,
-    MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency, MemoryFormulaKind,
-    MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryNumericTier, MemoryParameterRanges,
-    MemoryPhase, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategyCapability, MemoryStrategySupport, MemoryWindowMaterialization,
-    ResidentRequestMemory,
+    self, Conditioning, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
+    MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
+    MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
+    MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryRequestScope,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, OffloadPolicy, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
+    RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
 };
 use candle_gen::gen_core::{MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryMode};
 use candle_gen::{CandleError, Result as CandleResult};
@@ -1244,30 +1248,110 @@ fn adapter_identity(
     Ok((total, format!("adapters:[{}]", identities.join(","))))
 }
 
-fn strategies() -> Vec<MemoryStrategyCapability> {
-    MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| MemoryStrategyCapability {
-            strategy,
-            support: match strategy {
-                MemoryStrategy::Resident | MemoryStrategy::BoundedDecode => {
-                    MemoryStrategySupport::Implemented
-                }
-                MemoryStrategy::StagedResidency => MemoryStrategySupport::Missing,
-                MemoryStrategy::BoundedAttention | MemoryStrategy::BoundedTransformerResidency => {
-                    MemoryStrategySupport::Missing
-                }
-            },
-            parameters: match strategy {
-                MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                    decode_tile_edges: DECODE_TILE_EDGES.to_vec(),
-                    decode_overlaps: vec![DECODE_OVERLAP],
-                    ..Default::default()
-                },
-                _ => MemoryParameterRanges::default(),
-            },
-        })
-        .collect()
+const BERNINI_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q8,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q8,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+];
+const BERNINI_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const BERNINI_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::FrameCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::DecodeTileArea,
+];
+
+/// Route-level memory-contract specification shared by `bernini_renderer` and `bernini`.
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::Custom(BERNINI_SURFACE_SELECTORS),
+        backend: RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: RouteCudaCapabilityMode::Disabled,
+            host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
+            window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: RouteStagedResidencyMode::Unsupported,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: BERNINI_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: BERNINI_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: true,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(STATIC_CALIBRATION),
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: true,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
 }
 
 /// Activation dtype the Bernini denoiser computes in. `components.rs`'s `COMPONENT_PLAN` pins both
@@ -1318,108 +1402,59 @@ fn architecture_facts_from_snapshot(
     }
 }
 
-fn contract(
+pub(crate) fn snapshot_architecture_facts(
     provider_id: &str,
     spec: &LoadSpec,
-    calibration: Option<MemoryCalibrationIdentity>,
-    facts: MemoryAssetFacts,
-    adapter_identity: Option<String>,
-) -> MemoryProviderContract {
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let mut variables = vec![
-        MemoryFormulaVariable::AssetBytes,
-        MemoryFormulaVariable::PixelCount,
-        MemoryFormulaVariable::FrameCount,
-        MemoryFormulaVariable::BatchCount,
-        MemoryFormulaVariable::ConditioningTokenCount,
-        MemoryFormulaVariable::DecodeTileArea,
-    ];
-    let resident_components = if let Some(adapter_identity) = adapter_identity {
-        variables.push(MemoryFormulaVariable::OverlayBytes);
-        vec![MemoryResidentComponent {
-            id: adapter_identity,
-            kind: MemoryComponentKind::AdapterStack,
-            resident_bytes: facts.overlay_bytes,
-            bounded_by: None,
-            residency: MemoryComponentResidency::WholeRender,
-        }]
-    } else {
-        Vec::new()
-    };
-    let formula = if resident_components.is_empty() {
-        MemoryFormulaKind::PhaseEnvelope {
-            phases: phases.clone(),
-            variables,
-        }
-    } else {
-        MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases: phases.clone(),
-            variables,
-            resident_components,
-        }
-    };
-    MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: gen_core::standard_architecture_facts(
-            &MEMORY_PROFILE,
-            provider_id,
-            spec,
-        ),
-        provider_id: provider_id.to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: false,
-            host_to_device_block_materialization: false,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-        strategies: strategies(),
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: Vec::new(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            decode_tiling: true,
-            attention_chunking: false,
-            transformer_window_materialization: false,
-        },
-        formula,
-        calibration,
-        asset_facts: facts,
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
-    }
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::resolved_snapshot_root(spec)
+        .map(|root| architecture_facts_from_snapshot(provider_id, root, spec))
+        .unwrap_or_default()
 }
 
-/// Weights-free declaration used by registry conformance. This is not production evidence.
-pub fn weights_free_memory_strategy_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    if !matches!(
-        provider_id,
-        crate::pipeline::MODEL_ID | crate::bernini::MODEL_ID
-    ) {
-        return Err(gen_core::Error::Unsupported(format!(
-            "unknown Bernini provider {provider_id}"
-        )));
+pub(crate) fn validate_load(provider_id: &'static str, spec: &LoadSpec) -> gen_core::Result<()> {
+    known_provider(provider_id)?;
+    if !matches!(spec.weights, WeightsSource::Dir(_)) {
+        return Err(gen_core::Error::Unsupported(
+            "Bernini Candle memory contract requires a snapshot directory".into(),
+        ));
     }
-    Ok(contract(
-        provider_id,
-        spec,
-        Some(MemoryCalibrationIdentity::new(
-            STATIC_CALIBRATION,
-            spec.load_shape,
-        )),
-        MemoryAssetFacts::default(),
-        None,
-    ))
+    if spec.load_shape != LoadShape::EagerMaterialization {
+        return Err(gen_core::Error::Unsupported(
+            "Bernini Candle memory contract requires EagerMaterialization".into(),
+        ));
+    }
+    expected_packing(spec)?;
+    Ok(())
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let (facts, _tier, adapter_identity) = production_assets(provider_id, spec)?;
+    let calibration = production_calibration_identity(provider_id, spec)?;
+    let resident_components = adapter_identity
+        .map(|id| {
+            vec![MemoryResidentComponent {
+                id,
+                kind: MemoryComponentKind::AdapterStack,
+                resident_bytes: facts.overlay_bytes,
+                bounded_by: None,
+                residency: MemoryComponentResidency::WholeRender,
+            }]
+        })
+        .unwrap_or_default();
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: facts,
+        resident_components,
+        replace_resident_components: true,
+        include_overlay_variable: None,
+        calibration_override: Some(calibration),
+        streamable_override: None,
+        phase_facts_override: None,
+        architecture_facts_override: None,
+        resolved_quant_override: None,
+    })
 }
 
 fn production_assets(
@@ -1566,15 +1601,7 @@ pub fn memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
-    let (facts, _tier, adapter_identity) = production_assets(provider_id, spec)?;
-    let calibration = production_calibration_identity(provider_id, spec)?;
-    Ok(contract(
-        provider_id,
-        spec,
-        calibration,
-        facts,
-        adapter_identity,
-    ))
+    crate::route_for_id(provider_id)?.memory_contract_for_route(spec)
 }
 
 /// Recompute the load-exact contract immediately around the lazy component load. A caller may keep
@@ -1586,14 +1613,8 @@ pub fn validate_loaded_contract(
     expected_contract: &MemoryProviderContract,
     expected_tier: MemoryNumericTier,
 ) -> gen_core::Result<()> {
-    let (facts, actual_tier, adapter_identity) = production_assets(provider_id, spec)?;
-    let actual_contract = contract(
-        provider_id,
-        spec,
-        production_calibration_identity(provider_id, spec)?,
-        facts,
-        adapter_identity,
-    );
+    let actual_contract = memory_strategy_contract(provider_id, spec)?;
+    let actual_tier = tier(spec);
     if actual_tier != expected_tier || actual_contract != *expected_contract {
         return Err(gen_core::Error::Unsupported(format!(
             "Bernini {provider_id} lazy-load artifacts changed after the memory contract was sealed"
@@ -2121,14 +2142,8 @@ pub fn contract_for_loaded(
     spec: &LoadSpec,
     provider_id: &str,
 ) -> Result<(MemoryProviderContract, MemoryNumericTier), String> {
-    production_assets(provider_id, spec)
-        .and_then(|(facts, loaded_tier, adapter_identity)| {
-            let calibration = production_calibration_identity(provider_id, spec)?;
-            Ok((
-                contract(provider_id, spec, calibration, facts, adapter_identity),
-                loaded_tier,
-            ))
-        })
+    memory_strategy_contract(provider_id, spec)
+        .map(|contract| (contract, tier(spec)))
         .map_err(|error| {
             format!("{provider_id}: no sealed memory receipt for the loaded artifact ({error})")
         })
@@ -2451,27 +2466,6 @@ pub fn selected_decode_cap(request: &GenerationRequest) -> CandleResult<Option<u
     Ok(memory.decode_tile_edge)
 }
 
-fn memory_contract_surface_specs() -> Vec<gen_core::MemoryContractSurfaceSpec> {
-    gen_core::candle_memory_contract_surface_specs()
-        .into_iter()
-        .filter(|surface| surface.selector.load_shape == LoadShape::EagerMaterialization)
-        .collect()
-}
-
-pub const RENDERER_MEMORY_FIXTURE: gen_core::MemoryContractFixtureRegistration =
-    gen_core::MemoryContractFixtureRegistration {
-        provider_id: crate::pipeline::MODEL_ID,
-        contract: |spec| weights_free_memory_strategy_contract(crate::pipeline::MODEL_ID, spec),
-        surface_specs: memory_contract_surface_specs,
-    };
-
-pub const FULL_MEMORY_FIXTURE: gen_core::MemoryContractFixtureRegistration =
-    gen_core::MemoryContractFixtureRegistration {
-        provider_id: crate::bernini::MODEL_ID,
-        contract: |spec| weights_free_memory_strategy_contract(crate::bernini::MODEL_ID, spec),
-        surface_specs: memory_contract_surface_specs,
-    };
-
 pub const RENDERER_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
     gen_core::MemoryRegistration {
         provider_id: crate::pipeline::MODEL_ID,
@@ -2503,16 +2497,6 @@ pub const FULL_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
         },
     };
 
-/// Add the weights-free Bernini contract surfaces to an external catalog walk. Production loads
-/// still expose no contract until the Windows/CUDA evidence campaign mints one.
-pub fn register_memory_contract_surfaces(
-    registry: gen_core::ProviderRegistryBuilder,
-) -> gen_core::ProviderRegistryBuilder {
-    registry
-        .register_memory_contract_fixture(RENDERER_MEMORY_FIXTURE)
-        .register_memory_contract_fixture(FULL_MEMORY_FIXTURE)
-}
-
 /// Provider-owned registration hook used by the CUDA catalog and source-derived wiring checks.
 ///
 /// The lifecycle behaviors register unconditionally (as SenseNova and LTX already do): the
@@ -2525,8 +2509,6 @@ pub fn register_memory_strategy(
     registry
         .register_memory_strategy(RENDERER_MEMORY_REGISTRATION)
         .register_memory_strategy(FULL_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(RENDERER_MEMORY_FIXTURE)
-        .register_memory_contract_fixture(FULL_MEMORY_FIXTURE)
         .register_memory_behavior(RENDERER_MEMORY_BEHAVIOR)
         .register_memory_behavior(FULL_MEMORY_BEHAVIOR)
 }
@@ -2534,6 +2516,13 @@ pub fn register_memory_strategy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn weights_free_contract_for(
+        provider_id: &str,
+        spec: &LoadSpec,
+    ) -> gen_core::Result<MemoryProviderContract> {
+        crate::route_for_id(provider_id)?.weights_free_memory_contract(spec)
+    }
 
     #[test]
     fn architecture_facts_match_the_loader_config_and_pass_conformance() {
@@ -2557,7 +2546,14 @@ mod tests {
             activation_dtype_width: Some(2),
         };
         for provider_id in [crate::pipeline::MODEL_ID, crate::bernini::MODEL_ID] {
-            let contract = weights_free_memory_strategy_contract(provider_id, &spec).unwrap();
+            let contract = crate::route_for_id(provider_id)
+                .unwrap()
+                .derive_memory_contract_with_overrides(
+                    &spec,
+                    gen_core::RouteMemoryDerivationMode::Production,
+                    Default::default(),
+                )
+                .unwrap();
             assert_eq!(contract.architecture_facts, expected, "{provider_id}");
             gen_core_testkit::assert_memory_contract_facts_conform(&contract);
         }
@@ -2568,7 +2564,7 @@ mod tests {
             "/__sceneworks_memory_contract_surface__".into(),
         ));
         assert!(
-            weights_free_memory_strategy_contract(crate::pipeline::MODEL_ID, &surface)
+            weights_free_contract_for(crate::pipeline::MODEL_ID, &surface)
                 .unwrap()
                 .architecture_facts
                 .is_empty()
@@ -2718,8 +2714,7 @@ mod tests {
     #[test]
     fn candle_bernini_declares_missing_attention_and_transformer_rungs() {
         let spec = LoadSpec::new(gen_core::WeightsSource::Dir("/missing".into()));
-        let contract =
-            weights_free_memory_strategy_contract(crate::pipeline::MODEL_ID, &spec).unwrap();
+        let contract = weights_free_contract_for(crate::pipeline::MODEL_ID, &spec).unwrap();
         assert_eq!(
             contract
                 .capability(MemoryStrategy::StagedResidency)
@@ -3117,8 +3112,7 @@ mod tests {
                 assert!(receipt.contains(&format!(";tokens-{image_tokens}")));
                 let r2v_receipt = r2v_reference_receipt(provider_id, &r2v_request()).unwrap();
                 assert_ne!(receipt, r2v_receipt);
-                let contract =
-                    weights_free_memory_strategy_contract(provider_id, &tier_spec).unwrap();
+                let contract = weights_free_contract_for(provider_id, &tier_spec).unwrap();
                 let mut context =
                     registered_valid_fixtures(&tier_spec, &contract, MemoryStrategy::BoundedDecode)
                         .unwrap()
@@ -3182,8 +3176,7 @@ mod tests {
         }
 
         let spec = LoadSpec::new(gen_core::WeightsSource::Dir("/missing".into()));
-        let contract =
-            weights_free_memory_strategy_contract(crate::bernini::MODEL_ID, &spec).unwrap();
+        let contract = weights_free_contract_for(crate::bernini::MODEL_ID, &spec).unwrap();
         let mut context =
             registered_valid_fixtures(&spec, &contract, MemoryStrategy::BoundedDecode)
                 .unwrap()
@@ -3247,7 +3240,7 @@ mod tests {
             );
 
             // The exact context a sealed receipt admits.
-            let weights_free = weights_free_memory_strategy_contract(provider_id, &spec).unwrap();
+            let weights_free = weights_free_contract_for(provider_id, &spec).unwrap();
             let fixtures =
                 registered_valid_fixtures(&spec, &weights_free, MemoryStrategy::BoundedDecode)
                     .unwrap();
@@ -3295,7 +3288,7 @@ mod tests {
     fn candle_implemented_rungs_expose_every_admitted_video_route_lifecycle_fixture() {
         let spec = LoadSpec::new(gen_core::WeightsSource::Dir("/missing".into()));
         for provider_id in [crate::pipeline::MODEL_ID, crate::bernini::MODEL_ID] {
-            let contract = weights_free_memory_strategy_contract(provider_id, &spec).unwrap();
+            let contract = weights_free_contract_for(provider_id, &spec).unwrap();
             let fixtures =
                 registered_valid_fixtures(&spec, &contract, MemoryStrategy::BoundedDecode).unwrap();
             // Shape, not a pinned count: every mode `route_ok` admits owns exactly one positive
@@ -3375,7 +3368,7 @@ mod tests {
     fn candle_mv2v_safety_rejects_duplicate_crossed_and_malformed_source_axes_before_scope() {
         let spec = LoadSpec::new(gen_core::WeightsSource::Dir("/missing".into()));
         for provider_id in [crate::pipeline::MODEL_ID, crate::bernini::MODEL_ID] {
-            let contract = weights_free_memory_strategy_contract(provider_id, &spec).unwrap();
+            let contract = weights_free_contract_for(provider_id, &spec).unwrap();
             let fixtures =
                 registered_valid_fixtures(&spec, &contract, MemoryStrategy::BoundedDecode).unwrap();
             let exact = fixtures[3].context.clone();
@@ -3424,8 +3417,7 @@ mod tests {
     #[test]
     fn candle_r2v_scope_refuses_crossed_mode_and_post_admission_mutation() {
         let spec = LoadSpec::new(gen_core::WeightsSource::Dir("/missing".into()));
-        let contract =
-            weights_free_memory_strategy_contract(crate::bernini::MODEL_ID, &spec).unwrap();
+        let contract = weights_free_contract_for(crate::bernini::MODEL_ID, &spec).unwrap();
         let fixture = registered_valid_fixtures(&spec, &contract, MemoryStrategy::BoundedDecode)
             .unwrap()
             .remove(1);
@@ -3833,7 +3825,7 @@ mod tests {
         write_full_snapshot(root.path(), ComponentPacking::Q4);
         let spec = bernini_candle_tier_spec(root.path(), ComponentPacking::Q4);
         for provider in [crate::pipeline::MODEL_ID, crate::bernini::MODEL_ID] {
-            let declared = weights_free_memory_strategy_contract(provider, &spec)
+            let declared = weights_free_contract_for(provider, &spec)
                 .unwrap()
                 .calibration
                 .unwrap()

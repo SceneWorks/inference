@@ -101,6 +101,7 @@ pub(crate) fn route_supra2() -> gen_core::RouteRecord {
                 supports_sequential_offload: false,
                 ..Default::default()
             },
+            memory_contract: Some(memory_strategy::supra2_memory_contract_spec()),
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[],
@@ -144,7 +145,7 @@ pub(crate) fn route_supra2() -> gen_core::RouteRecord {
         bindings: gen_core::RouteBindings::generator(descriptor, load)
             .with_footprint(footprint)
             .with_memory_registration(MEMORY)
-            .with_memory_fixture(memory_strategy::surface_specs, memory_strategy::fixture),
+            .with_memory_runtime_facts(memory_strategy::runtime_facts),
     }
 }
 

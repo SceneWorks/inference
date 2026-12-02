@@ -107,10 +107,8 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::BASE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(memory_strategy::BASE_MEMORY_CONTRACT_FIXTURE)
         .register_memory_behavior(memory_strategy::BASE_MEMORY_BEHAVIOR_REGISTRATION)
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(memory_strategy::MEMORY_CONTRACT_FIXTURE)
         .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR_REGISTRATION)
 }
 
@@ -170,7 +168,15 @@ mod tests {
         assert_eq!(ids, ["flux3_klein", "flux3_klein_base"]);
         assert!(registry.descriptor_conformance_errors().is_empty());
         assert_eq!(registry.memory_strategy_registrations().len(), 2);
-        assert_eq!(registry.memory_contract_fixture_registrations().len(), 2);
+        for id in ids {
+            assert!(registry
+                .route_record(id)
+                .is_some_and(|route| route.structure.memory_contract.is_some()));
+        }
+        assert_eq!(
+            registry.memory_contract_surfaces().unwrap().len(),
+            if cfg!(feature = "cuda") { 20 } else { 12 }
+        );
     }
 }
 

@@ -12,12 +12,10 @@ use std::path::Path;
 use mlx_gen::gen_core::weightsmeta::{Dtype, SafetensorsTensorHeader};
 use mlx_gen::gen_core::{
     self, ComponentPrecisionFloor, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
-    MemoryBackendRealization, MemoryBehaviorFixture, MemoryBehaviorRoute,
-    MemoryCalibrationIdentity, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier, MemoryParameterRanges, MemoryPhase,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability, MemoryStrategySupport,
-    OffloadPolicy, Precision, PrecisionFloorComponent, Quant, ResidentRequestMemory, WeightsSource,
+    MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryFormulaVariable,
+    MemoryMode, MemoryNumericTier, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
+    MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy,
+    Precision, PrecisionFloorComponent, Quant, ResidentRequestMemory, WeightsSource,
 };
 
 use crate::config::{WanModelConfig, WanQuant, MAX_AREA_5B, MIN_SIZE, SIZE_MULTIPLE};
@@ -761,32 +759,133 @@ fn calibration_fingerprint(tier: MemoryNumericTier, fixture: bool) -> String {
     }
 }
 
-fn strategies() -> Vec<MemoryStrategyCapability> {
-    MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| MemoryStrategyCapability {
-            strategy,
-            support: match strategy {
-                MemoryStrategy::Resident | MemoryStrategy::BoundedDecode => {
-                    MemoryStrategySupport::Implemented
-                }
-                MemoryStrategy::StagedResidency
-                | MemoryStrategy::BoundedAttention
-                | MemoryStrategy::BoundedTransformerResidency => MemoryStrategySupport::Missing,
+pub(crate) const WAN22_DECODE_TILE_EDGES: [u32; 8] = {
+    let src = crate::pipeline::VAE22_SPATIAL_PX;
+    [
+        src[0] as u32,
+        src[1] as u32,
+        src[2] as u32,
+        src[3] as u32,
+        src[4] as u32,
+        src[5] as u32,
+        src[6] as u32,
+        src[7] as u32,
+    ]
+};
+pub(crate) const WAN22_DECODE_OVERLAPS: &[u32] = &[crate::pipeline::VAE22_SELECTED_OVERLAP];
+
+/// Witness selector universe for the three MLX Wan routes that admit Resident + Eager only.
+pub(crate) const WAN_RESIDENT_EAGER_SURFACE_SELECTORS:
+    &[gen_core::MemoryContractSurfaceSelector] = &[
+    gen_core::MemoryContractSurfaceSelector {
+        tier: gen_core::MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    gen_core::MemoryContractSurfaceSelector {
+        tier: gen_core::MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    gen_core::MemoryContractSurfaceSelector {
+        tier: gen_core::MemoryContractSurfaceTier::Q8,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+];
+
+const TI2V_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::FrameCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::DecodeTileArea,
+];
+
+pub(crate) fn ti2v_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
+    let preset = WanModelConfig::wan22_ti2v_5b();
+    let (_, patch_h, patch_w) = preset.patch_size;
+    let (temporal_stride, spatial_stride, _) = preset.vae_stride;
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::Custom(
+            WAN_RESIDENT_EAGER_SURFACE_SELECTORS,
+        ),
+        backend: gen_core::RouteMemoryBackendSpec::MlxMetal {
+            bounded_wired_residency: false,
+            lazy_or_mmap_materialization: true,
+            explicit_evaluation_and_synchronization: true,
+            cache_eviction: false,
+        },
+        staged_residency: gen_core::RouteStagedResidencyMode::Unsupported,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: &WAN22_DECODE_TILE_EDGES,
+            overlaps: WAN22_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Missing,
+        block_stack: gen_core::RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: TI2V_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Template {
+                template: "sc-19236-wan2-2-ti2v-5b-mlx-registry-{tier}-g64-teq8-v1",
+                route_label: "",
+                pins: &[("bf16", "sc-19236-wan2-2-ti2v-5b-mlx-registry-dense-v1")],
             },
-            parameters: match strategy {
-                MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                    decode_tile_edges: crate::pipeline::VAE22_SPATIAL_PX
-                        .iter()
-                        .map(|&edge| edge as u32)
-                        .collect(),
-                    decode_overlaps: vec![crate::pipeline::VAE22_SELECTED_OVERLAP],
-                    ..Default::default()
-                },
-                _ => MemoryParameterRanges::default(),
+            production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::Static(
+            gen_core::RouteStaticArchitectureFacts {
+                attention_heads: mlx_gen::architecture_facts::axis(preset.num_heads),
+                head_dim: mlx_gen::architecture_facts::head_dim(preset.dim, preset.num_heads),
+                transformer_blocks: mlx_gen::architecture_facts::axis(preset.num_layers),
+                patch_size: (patch_h == patch_w)
+                    .then(|| mlx_gen::architecture_facts::axis(patch_h))
+                    .flatten(),
+                latent_channels: mlx_gen::architecture_facts::axis(preset.vae_z_dim),
+                vae_spatial_scale: mlx_gen::architecture_facts::axis(spatial_stride),
+                vae_temporal_scale: mlx_gen::architecture_facts::axis(temporal_stride),
+                activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
             },
-        })
-        .collect()
+        ),
+        phase_facts: None,
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: true,
+            required_precision: Some(Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: false,
+            allow_control: gen_core::RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
 }
 
 /// Architecture axes for the Wan 2.2 TI2V-5B route this module contracts for (epic SC-22657, E2).
@@ -831,67 +930,13 @@ fn architecture_facts(spec: &LoadSpec) -> mlx_gen::gen_core::MemoryArchitectureF
     }
 }
 
-fn build_contract(
-    spec: &LoadSpec,
-    facts: MemoryAssetFacts,
-    tier: MemoryNumericTier,
-    fixture: bool,
-) -> gen_core::Result<MemoryProviderContract> {
-    validate_load_surface(spec)?;
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    Ok(MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: architecture_facts(spec),
-        provider_id: MODEL_ID.to_owned(),
-        backend: MemoryBackendRealization::MlxMetal {
-            bounded_wired_residency: false,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: false,
-        },
-        strategies: strategies(),
-        // Wan declares no decode-quality geometry policy table, so this route carries no semantic
-        // decode authority — the fail-closed default every non-declaring provider contract uses.
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: Vec::new(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            decode_tiling: true,
-            attention_chunking: false,
-            transformer_window_materialization: false,
-        },
-        formula: MemoryFormulaKind::PhaseEnvelope {
-            phases,
-            variables: vec![
-                MemoryFormulaVariable::AssetBytes,
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::FrameCount,
-                MemoryFormulaVariable::BatchCount,
-                MemoryFormulaVariable::ConditioningTokenCount,
-                MemoryFormulaVariable::DecodeTileArea,
-            ],
-        },
-        calibration: Some(MemoryCalibrationIdentity::new(
-            calibration_fingerprint(tier, fixture),
-            spec.load_shape,
-        )),
-        asset_facts: facts,
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
-    })
+pub(crate) fn validate_load(_provider_id: &str, spec: &LoadSpec) -> gen_core::Result<()> {
+    validate_load_surface(spec).map(|_| ())
 }
 
-fn production_contract_and_tier(
+fn resolve_production_tier_and_facts(
     spec: &LoadSpec,
-) -> gen_core::Result<(MemoryProviderContract, MemoryNumericTier)> {
+) -> gen_core::Result<(MemoryNumericTier, MemoryAssetFacts)> {
     let root = validate_load_surface(spec)?;
     let config = canonical_config(root)?;
     let tier = numeric_tier_from_config(spec, &config)?;
@@ -914,7 +959,46 @@ fn production_contract_and_tier(
         decoder_bytes,
         overlay_bytes: 0,
     };
-    Ok((build_contract(spec, facts, tier, false)?, tier))
+    Ok((tier, facts))
+}
+
+pub(crate) fn runtime_facts(
+    _provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<gen_core::RouteMemoryRuntimeFacts> {
+    let (tier, facts) = resolve_production_tier_and_facts(spec)?;
+    Ok(gen_core::RouteMemoryRuntimeFacts {
+        asset_facts: facts,
+        calibration_override: Some(Some(MemoryCalibrationIdentity::new(
+            calibration_fingerprint(tier, false),
+            spec.load_shape,
+        ))),
+        architecture_facts_override: Some(architecture_facts(spec)),
+        ..Default::default()
+    })
+}
+
+fn production_contract_and_tier(
+    spec: &LoadSpec,
+) -> gen_core::Result<(MemoryProviderContract, MemoryNumericTier)> {
+    let route = crate::model::route_ti2v();
+    route.validate_memory_load(spec, gen_core::RouteMemoryDerivationMode::Production)?;
+    let (tier, facts) = resolve_production_tier_and_facts(spec)?;
+    let runtime = gen_core::RouteMemoryRuntimeFacts {
+        asset_facts: facts,
+        calibration_override: Some(Some(MemoryCalibrationIdentity::new(
+            calibration_fingerprint(tier, false),
+            spec.load_shape,
+        ))),
+        architecture_facts_override: Some(architecture_facts(spec)),
+        ..Default::default()
+    };
+    let contract = route.derive_memory_contract_with_overrides(
+        spec,
+        gen_core::RouteMemoryDerivationMode::Production,
+        runtime,
+    )?;
+    Ok((contract, tier))
 }
 
 pub fn memory_strategy_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
@@ -958,11 +1042,13 @@ pub(crate) fn contract_for_loaded(
     production_contract_and_tier(spec).map(Some)
 }
 
+#[cfg(test)]
 pub(crate) fn weights_free_memory_strategy_contract(
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
-    let tier = fixture_tier(spec)?;
-    build_contract(spec, MemoryAssetFacts::default(), tier, true)
+    validate_load_surface(spec)?;
+    let _ = fixture_tier(spec)?;
+    crate::model::route_ti2v().weights_free_memory_contract(spec)
 }
 
 fn fixture_contract(contract: &MemoryProviderContract) -> bool {
@@ -1368,27 +1454,6 @@ pub(crate) const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::M
     safety_check: registered_safety_check,
 };
 
-/// TI2V-5B witnesses each shared MLX tier exactly once. `supported_load_surface` admits only a
-/// directory-backed BF16 **Resident/Eager** load, so the sequential and deferred selectors of the
-/// shared MLX default have no constructible contract; publishing them would fail the registry
-/// surface walk for the entire MLX catalog. The tier axis is the only one this provider varies.
-pub(crate) fn memory_contract_surface_specs() -> Vec<gen_core::MemoryContractSurfaceSpec> {
-    gen_core::mlx_memory_contract_surface_specs()
-        .into_iter()
-        .filter(|surface| {
-            surface.selector.offload_policy == OffloadPolicy::Resident
-                && surface.selector.load_shape == LoadShape::EagerMaterialization
-        })
-        .collect()
-}
-
-pub(crate) const MEMORY_FIXTURE: gen_core::MemoryContractFixtureRegistration =
-    gen_core::MemoryContractFixtureRegistration {
-        provider_id: MODEL_ID,
-        contract: weights_free_memory_strategy_contract,
-        surface_specs: memory_contract_surface_specs,
-    };
-
 pub(crate) const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
     gen_core::MemoryBehaviorRegistration {
         provider_id: MODEL_ID,
@@ -1401,7 +1466,8 @@ mod tests {
     use super::*;
     use mlx_gen::gen_core::{
         AdapterKind, AdapterSpec, AudioParams, Conditioning, GenerationMemory, GenerationPhase,
-        IdentityWeights, Image, MemoryGeometry, MemoryStrategyParameters, PidWeights,
+        IdentityWeights, Image, MemoryBackendRealization, MemoryGeometry, MemoryPhase,
+        MemoryStrategyParameters, PidWeights,
     };
     use std::io::Write;
     use std::path::PathBuf;
@@ -1410,8 +1476,11 @@ mod tests {
     /// crate's preset declares, and passes the shared facts conformance check.
     #[test]
     fn architecture_facts_follow_the_ti2v_5b_preset_and_its_z48_vae() {
-        for surface in (MEMORY_FIXTURE.surface_specs)() {
-            let contract = (MEMORY_FIXTURE.contract)(&surface.spec).unwrap();
+        for surface in crate::model::route_ti2v()
+            .derive_memory_contract_surfaces()
+            .unwrap()
+        {
+            let contract = surface.contract;
             assert_eq!(
                 contract.architecture_facts,
                 mlx_gen::gen_core::MemoryArchitectureFacts {
@@ -1491,12 +1560,14 @@ mod tests {
     }
 
     /// `ProviderRegistry::memory_contract_surfaces` constructs a contract for **every** selector the
-    /// fixture publishes and fails the entire MLX catalog when one errors, so the published witness
+    /// route publishes and fails the entire MLX catalog when one errors, so the published witness
     /// set must be exactly the set this provider can build. Asserting it here localizes the failure
     /// to this provider instead of surfacing it as eight red `mlx-gen-catalog` tests.
     #[test]
     fn every_published_contract_surface_builds_and_only_resident_eager_is_published() {
-        let surfaces = (MEMORY_FIXTURE.surface_specs)();
+        let surfaces = crate::model::route_ti2v()
+            .derive_memory_contract_surfaces()
+            .unwrap();
         assert_eq!(
             surfaces.len(),
             gen_core::mlx_memory_contract_surface_specs().len() / 4,
@@ -1505,7 +1576,7 @@ mod tests {
         for surface in &surfaces {
             assert_eq!(surface.selector.offload_policy, OffloadPolicy::Resident);
             assert_eq!(surface.selector.load_shape, LoadShape::EagerMaterialization);
-            (MEMORY_FIXTURE.contract)(&surface.spec).unwrap_or_else(|error| {
+            weights_free_memory_strategy_contract(&surface.spec).unwrap_or_else(|error| {
                 panic!("surface {} must build: {error}", surface.selector.id())
             });
         }

@@ -6,12 +6,18 @@
 
 use std::path::Path;
 
+#[cfg(test)]
+use candle_gen::gen_core::MemoryStrategySupport;
 use candle_gen::gen_core::{
-    self, AdapterResidencyMode, LoadShape, MemoryAssetFacts, MemoryBackendRealization,
-    MemoryCalibrationIdentity, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier, MemoryPhase,
-    MemoryProviderContract, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategySupport, MemoryWindowMaterialization, Precision, WeightsSource,
+    self, AdapterResidencyMode, LoadSpec, MemoryAssetFacts, MemoryFormulaVariable, MemoryMode,
+    MemoryNumericTier, MemoryProviderContract, MemoryRunContext, MemorySafetyDecision, Precision,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
 };
 
 use crate::model::InstantIdPaths;
@@ -119,10 +125,16 @@ pub fn asset_facts(paths: &InstantIdPaths) -> gen_core::Result<MemoryAssetFacts>
 pub fn provider_contract_for_paths(
     paths: &InstantIdPaths,
 ) -> gen_core::Result<MemoryProviderContract> {
-    let mut contract = provider_contract();
-    contract.asset_facts = asset_facts(paths)?;
-    contract.architecture_facts = architecture_facts(paths);
-    Ok(contract)
+    let spec = LoadSpec::new(WeightsSource::Dir(paths.sdxl_base.clone()));
+    crate::registry::route_instantid().derive_memory_contract_with_overrides(
+        &spec,
+        RouteMemoryDerivationMode::Production,
+        RouteMemoryRuntimeFacts {
+            asset_facts: asset_facts(paths)?,
+            architecture_facts_override: Some(architecture_facts(paths)),
+            ..Default::default()
+        },
+    )
 }
 
 /// Architecture axes for a resolved InstantID composition (epic SC-22657, E2).
@@ -189,52 +201,76 @@ impl InstantIdMemoryIdentity {
     }
 }
 
-pub fn provider_contract() -> MemoryProviderContract {
-    let mut contract = MemoryProviderContract::compatibility_default(
-        PROVIDER_ID,
-        MemoryBackendRealization::CandleCuda {
+const INSTANTID_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::OverlayBytes,
+];
+
+/// Declarative [`RouteMemoryContractSpec`] for Candle `instantid` (`SW-7013`).
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::Bf16Only,
+        backend: RouteMemoryBackendSpec::CandleCuda {
             device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: false,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
+            host_backed_weights: RouteCudaCapabilityMode::Always,
+            host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
+            window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
         },
-    );
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        decode_tiling: false,
-        attention_chunking: false,
-        transformer_window_materialization: false,
-    };
-    contract.calibration = Some(MemoryCalibrationIdentity::new(
-        CALIBRATION_FINGERPRINT,
-        LoadShape::EagerMaterialization,
-    ));
-    contract.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: contract.lifecycle.phases.clone(),
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-            MemoryFormulaVariable::OverlayBytes,
-        ],
-    };
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident | MemoryStrategy::StagedResidency => {
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedDecode
-            | MemoryStrategy::BoundedAttention
-            | MemoryStrategy::BoundedTransformerResidency => MemoryStrategySupport::Missing,
-        };
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: INSTANTID_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(CALIBRATION_FINGERPRINT),
+            production_default: RouteCalibrationSource::Fixed(CALIBRATION_FINGERPRINT),
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        pinned_load_shape: None,
+        lifecycle_phases_override: None,
     }
-    contract
+}
+
+pub fn provider_contract() -> MemoryProviderContract {
+    crate::registry::route_instantid()
+        .weights_free_memory_contract(&LoadSpec::new(WeightsSource::Dir(
+            "/__sceneworks_memory_contract_surface__".into(),
+        )))
+        .expect("instantid weights-free route contract derivation is infallible")
 }
 
 pub const fn resolved_numeric_tier() -> MemoryNumericTier {

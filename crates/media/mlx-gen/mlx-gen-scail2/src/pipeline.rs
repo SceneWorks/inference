@@ -133,6 +133,7 @@ pub(crate) fn route_scail2() -> gen_core::RouteRecord {
                 supports_kv_cache: true,
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::scail2_memory_contract_spec()),
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[Quant::Q4, Quant::Q8],
@@ -186,7 +187,7 @@ pub(crate) fn route_scail2() -> gen_core::RouteRecord {
             compile: compile_video_plan,
         })
         .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-        .with_resident_only_memory_registration(crate::memory_strategy::RESIDENT_ONLY_WITNESS),
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts),
     }
 }
 

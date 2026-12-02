@@ -95,6 +95,7 @@ pub(crate) fn route_ti2v() -> gen_core::RouteRecord {
                 supports_alpha_output: false,
             },
             approximation: approximation_surface(),
+            memory_contract: Some(crate::memory_strategy::ti2v_memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -127,7 +128,8 @@ pub(crate) fn route_ti2v() -> gen_core::RouteRecord {
             compile: |s, r| video_plan::compile_for(descriptor(), s, r),
         })
         .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-        .with_memory_fixture_registration(crate::memory_strategy::MEMORY_FIXTURE)
+        .with_memory_load_validation(crate::memory_strategy::validate_load)
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
         .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR),
     }
 }
@@ -179,6 +181,9 @@ pub(crate) fn route_t2v_14b() -> gen_core::RouteRecord {
                 .with_expert_order(gen_core::runtime::ExpertAdapterOrder::SharedFirst),
             );
     route.structure.approximation = Default::default();
+    route.structure.memory_contract = Some(crate::i2v_memory_strategy::a14b_memory_contract_spec(
+        gen_core_memory_wan::WanI2vRoute::T2v14b,
+    ));
     route.limits.min_size = 16;
     route.defaults = gen_core::RouteDefaults {
         steps: Some(40),
@@ -198,7 +203,7 @@ pub(crate) fn route_t2v_14b() -> gen_core::RouteRecord {
         compile: |s, r| video_plan::compile_for(descriptor_t2v_14b(), s, r),
     })
     .with_memory_registration(crate::i2v_memory_strategy::t2v_14b::MEMORY_REGISTRATION)
-    .with_memory_fixture_registration(crate::i2v_memory_strategy::t2v_14b::MEMORY_FIXTURE)
+    .with_memory_runtime_facts(crate::i2v_memory_strategy::a14b_runtime_facts)
     .with_memory_behavior_registration(crate::i2v_memory_strategy::t2v_14b::MEMORY_BEHAVIOR);
     route
 }
@@ -210,6 +215,9 @@ pub(crate) fn route_i2v_14b() -> gen_core::RouteRecord {
     route.structure.conditioning.kinds = vec![ConditioningKind::Reference];
     route.structure.conditioning.pass0_requirement =
         gen_core::Pass0ConditioningRequirement::RequiresReference;
+    route.structure.memory_contract = Some(crate::i2v_memory_strategy::a14b_memory_contract_spec(
+        gen_core_memory_wan::WanI2vRoute::I2v14b,
+    ));
     route.defaults.guidance = Some(3.5);
     route.defaults.shift = Some(5.0);
     route.bindings = gen_core::RouteBindings::generator(descriptor_i2v_14b, |spec| {
@@ -220,7 +228,7 @@ pub(crate) fn route_i2v_14b() -> gen_core::RouteRecord {
         compile: |s, r| video_plan::compile_for(descriptor_i2v_14b(), s, r),
     })
     .with_memory_registration(crate::i2v_memory_strategy::i2v_14b::MEMORY_REGISTRATION)
-    .with_memory_fixture_registration(crate::i2v_memory_strategy::i2v_14b::MEMORY_FIXTURE)
+    .with_memory_runtime_facts(crate::i2v_memory_strategy::a14b_runtime_facts)
     .with_memory_behavior_registration(crate::i2v_memory_strategy::i2v_14b::MEMORY_BEHAVIOR);
     route
 }

@@ -67,16 +67,15 @@ pub fn route_dev_control() -> gen_core::RouteRecord {
     route.structure.adapters.install_policy = gen_core::AdapterInstallPolicy::BaseDenoiserOnly;
     route.structure.weight_plan.requires_control_overlay = true;
     route.structure.weight_plan.plan = Some(crate::weight_plan::flux2_dev_control_weight_plan());
+    route.structure.memory_contract =
+        Some(crate::memory_strategy::dev_control_memory_contract_spec());
     route.bindings = gen_core::RouteBindings::generator(descriptor_dev_control, |spec| {
         load_dev_control(spec).map_err(Into::into)
     })
     .with_footprint(crate::model::dev_control_component_footprint)
     .with_render_plan(compile_dev_control)
     .with_memory_registration(DEV_CONTROL_MEMORY_REGISTRATION)
-    .with_memory_fixture(
-        gen_core::mlx_memory_contract_surface_specs,
-        crate::memory_strategy::registered_dev_control_contract,
-    )
+    .with_memory_runtime_facts(crate::memory_strategy::dev_runtime_facts)
     .with_memory_behavior_registration(DEV_CONTROL_MEMORY_BEHAVIOR);
     route
 }

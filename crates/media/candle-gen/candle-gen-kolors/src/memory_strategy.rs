@@ -11,14 +11,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use candle_gen::gen_core::snapshot_inventory::{hex_lower, update_framed};
+#[cfg(test)]
+use candle_gen::gen_core::MemoryPhase;
 use candle_gen::gen_core::{
     self, AdapterKind, AdapterSpec, GenerationMemory, GenerationRequest, LoadSpec,
-    MemoryAssetFacts, MemoryBackendRealization, MemoryCalibrationIdentity, MemoryComponentKind,
-    MemoryComponentResidency, MemoryFormulaKind, MemoryFormulaVariable, MemoryGeometry,
-    MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier, MemoryPhase,
-    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
-    MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
-    MemoryWindowMaterialization, PidWeights, Precision, Quant, TransformerComponent, WeightsSource,
+    MemoryAssetFacts, MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
+    MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryProviderContract,
+    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome,
+    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, PidWeights, Precision, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, TransformerComponent, WeightsSource,
 };
 use sha2::{Digest, Sha256};
 
@@ -608,40 +614,35 @@ fn sealed_contract(
             residency: MemoryComponentResidency::WholeRender,
         });
     }
-    let mut contract = provider_contract_for(
-        provider_id,
-        load_shape,
-        // The published cells belong to the rehost, not an uncalibrated upstream snapshot.
-        if matches!(source, BaseSource::Rehost(_)) && !encoded {
-            production_calibration_identity(provider_id, tier.quant, adapters, pid, load_shape)
-        } else {
-            None
+    let calibration_override = if matches!(source, BaseSource::Rehost(_)) && !encoded {
+        production_calibration_identity(provider_id, tier.quant, adapters, pid, load_shape)
+    } else {
+        None
+    };
+    let spec = LoadSpec::new(WeightsSource::Dir(root.to_path_buf())).with_load_shape(load_shape);
+    route_for_id(provider_id)?.derive_memory_contract_with_overrides(
+        &spec,
+        RouteMemoryDerivationMode::Production,
+        RouteMemoryRuntimeFacts {
+            asset_facts: MemoryAssetFacts {
+                conditioning_bytes,
+                transformer_bytes: transformer.runtime_bytes,
+                decoder_bytes: decoder.runtime_bytes,
+                base_bytes: conditioning_bytes
+                    .saturating_add(transformer.runtime_bytes)
+                    .saturating_add(decoder.runtime_bytes),
+                overlay_bytes,
+            },
+            resident_components: components,
+            replace_resident_components: true,
+            calibration_override: Some(calibration_override),
+            // The seal is the only path that has proven a materialized snapshot, so it is the
+            // only one that may publish architecture axes; `provider_contract_for` stays the empty
+            // weights-free surface.
+            architecture_facts_override: Some(architecture_facts(root)),
+            ..Default::default()
         },
-    );
-    // The seal is the only path that has proven a materialized snapshot, so it is the only one that
-    // may publish architecture axes; `provider_contract_for` stays the empty weights-free surface.
-    contract.architecture_facts = architecture_facts(root);
-    contract.formula = MemoryFormulaKind::ComponentPhaseEnvelope {
-        phases: contract.lifecycle.phases.clone(),
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-            MemoryFormulaVariable::OverlayBytes,
-        ],
-        resident_components: components,
-    };
-    contract.asset_facts = MemoryAssetFacts {
-        conditioning_bytes,
-        transformer_bytes: transformer.runtime_bytes,
-        decoder_bytes: decoder.runtime_bytes,
-        base_bytes: conditioning_bytes
-            .saturating_add(transformer.runtime_bytes)
-            .saturating_add(decoder.runtime_bytes),
-        overlay_bytes,
-    };
-    Ok(contract)
+    )
 }
 
 fn path_has_suffix(path: &Path, suffix: &[&str]) -> bool {
@@ -878,6 +879,7 @@ pub const STATIC_BEHAVIOR_FINGERPRINT: &str = "kolors-candle-registry-behavior-v
 ///
 /// `MemoryProviderContract::conformance_errors` requires lowercase kebab tokens and the composed ids
 /// are snake_case, so `candle_kolors_ipadapter` is spelled `ipadapter` here.
+#[cfg(test)]
 fn route_token(provider_id: &str) -> Option<&'static str> {
     match provider_id {
         crate::MODEL_ID => Some("kolors"),
@@ -892,6 +894,7 @@ fn route_token(provider_id: &str) -> Option<&'static str> {
 /// Keyed on the route so one selector's handshake cannot be replayed against another's, exactly as
 /// the production table is. It carries no tier token because a surface with no snapshot on disk has
 /// proven no tier — that is the whole distinction between this namespace and the production one.
+#[cfg(test)]
 fn static_behavior_identity(
     provider_id: &str,
     load_shape: gen_core::LoadShape,
@@ -966,9 +969,98 @@ fn production_calibration_identity(
         .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, load_shape))
 }
 
+const KOLORS_STATIC_FINGERPRINT: &str = "kolors-candle-registry-behavior-v1-kolors";
+const KOLORS_IP_STATIC_FINGERPRINT: &str = "kolors-candle-registry-behavior-v1-ipadapter";
+const KOLORS_CONTROL_STATIC_FINGERPRINT: &str = "kolors-candle-registry-behavior-v1-control";
+
+const KOLORS_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::OverlayBytes,
+];
+
+pub(crate) fn snapshot_architecture_facts(
+    _provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::MemoryArchitectureFacts {
+    candle_gen::architecture_facts::snapshot_root(spec)
+        .map(architecture_facts)
+        .unwrap_or_default()
+}
+
+pub(crate) fn route_for_id(provider_id: &str) -> gen_core::Result<gen_core::RouteRecord> {
+    match provider_id {
+        crate::MODEL_ID => Ok(crate::route_base()),
+        IP_PROVIDER_ID => Ok(crate::route_ip_composed()),
+        CONTROL_PROVIDER_ID => Ok(crate::route_control_composed()),
+        other => Err(gen_core::Error::Unsupported(format!(
+            "kolors: {other} is not a Kolors memory route"
+        ))),
+    }
+}
+
+pub(crate) fn memory_contract_spec(provider_id: &str) -> RouteMemoryContractSpec {
+    let static_fp = match provider_id {
+        crate::MODEL_ID => KOLORS_STATIC_FINGERPRINT,
+        IP_PROVIDER_ID => KOLORS_IP_STATIC_FINGERPRINT,
+        CONTROL_PROVIDER_ID => KOLORS_CONTROL_STATIC_FINGERPRINT,
+        _ => KOLORS_STATIC_FINGERPRINT,
+    };
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        backend: RouteMemoryBackendSpec::CANDLE_STREAMABLE,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: KOLORS_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(static_fp),
+            production_default: RouteCalibrationSource::Fixed(static_fp),
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
 /// The declaration-only base contract, at the eager shape a caller holding no [`LoadSpec`] must
-/// assume. Callers that DO hold one ([`weights_free_contract`], `composed_contract_for`) pass the
-/// spec's own shape instead.
+/// assume. Callers that DO hold one ([`ip_composed_contract`], [`control_composed_contract`])
+/// pass the spec's own shape instead.
+#[cfg(test)]
 pub fn provider_contract() -> MemoryProviderContract {
     let load_shape = gen_core::LoadShape::EagerMaterialization;
     provider_contract_for(
@@ -980,62 +1072,26 @@ pub fn provider_contract() -> MemoryProviderContract {
 
 /// Bespoke IP-Adapter and ControlNet routes deliberately mint independent contracts; they may share
 /// a physical Kolors base but never a provider/evidence identity.
-///
-/// `load_shape` is a separate parameter rather than being read off `calibration` because
-/// `MemoryProviderContract::conformance_errors` requires `contract.load_shape` to equal
-/// `calibration.load_shape`, and a withheld (`None`) identity still has to leave the contract
-/// declaring the shape the load really has. Before sc-22732 this function hard-stamped
-/// `EagerMaterialization` on both, so every deferred load published an eager identity.
+#[cfg(test)]
 pub fn provider_contract_for(
     provider_id: &str,
     load_shape: gen_core::LoadShape,
     calibration: Option<MemoryCalibrationIdentity>,
 ) -> MemoryProviderContract {
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id,
-        MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: false,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-    );
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        // Edit has a VAE-init phase, but it is deliberately represented by the decoder/VAE phase:
-        // no additional advertised optimization rung is claimed for it.
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        decode_tiling: false,
-        attention_chunking: false,
-        transformer_window_materialization: false,
-    };
-    contract.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: contract.lifecycle.phases.clone(),
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-            MemoryFormulaVariable::OverlayBytes,
-        ],
-    };
-    contract.load_shape = load_shape;
-    contract.calibration = calibration;
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident | MemoryStrategy::StagedResidency => {
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedDecode
-            | MemoryStrategy::BoundedAttention
-            | MemoryStrategy::BoundedTransformerResidency => MemoryStrategySupport::Missing,
-        };
-    }
-    contract
+    let spec =
+        LoadSpec::new(WeightsSource::Dir("/__weights_free__".into())).with_load_shape(load_shape);
+    route_for_id(provider_id)
+        .expect("kolors provider_contract_for requires a registered Kolors route id")
+        .derive_memory_contract_with_overrides(
+            &spec,
+            RouteMemoryDerivationMode::Production,
+            RouteMemoryRuntimeFacts {
+                calibration_override: Some(calibration),
+                architecture_facts_override: Some(gen_core::MemoryArchitectureFacts::default()),
+                ..Default::default()
+            },
+        )
+        .expect("kolors route contract derivation must succeed")
 }
 
 fn component_quantization(root: &Path, component: &str) -> gen_core::Result<Option<(u8, usize)>> {
@@ -1506,10 +1562,10 @@ fn registered_seal(spec: &LoadSpec) -> gen_core::Result<Option<KolorsLoadSeal>> 
 
 /// Reproduce the loaded generator's contract from a [`LoadSpec`] alone.
 pub fn registered_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    Ok(match registered_seal(spec)? {
-        Some(seal) => seal.contract().clone(),
-        None => weights_free_contract(spec)?,
-    })
+    match registered_seal(spec)? {
+        Some(seal) => Ok(seal.contract().clone()),
+        None => crate::route_base().weights_free_memory_contract(spec),
+    }
 }
 
 /// The exact admission `KolorsGenerator::memory_strategy_safety_check` runs, callable pre-load.
@@ -1614,22 +1670,11 @@ pub(crate) const fn memory_registration() -> gen_core::MemoryRegistration {
     }
 }
 
-pub(crate) fn surface_specs() -> Vec<gen_core::MemoryContractSurfaceSpec> {
-    gen_core::candle_memory_contract_surface_specs()
-}
-
 /// The declaration-only contract catalog conformance uses when no snapshot is on disk. It carries
 /// the same route/strategy declaration as the sealed contract and injects zero asset facts.
-///
-/// sc-22732: it publishes the source-owned [`STATIC_BEHAVIOR_FINGERPRINT`] namespace rather than a
-/// production string — it has proven no artifact tier — and it carries the SPEC's load shape, which
-/// it does have.
+#[cfg(test)]
 pub fn weights_free_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    Ok(provider_contract_for(
-        crate::MODEL_ID,
-        spec.load_shape,
-        Some(static_behavior_identity(crate::MODEL_ID, spec.load_shape)),
-    ))
+    crate::route_base().weights_free_memory_contract(spec)
 }
 
 // -------------------------------------------------------------------------------------------
@@ -1673,24 +1718,11 @@ fn composed_route_id(contract: &MemoryProviderContract) -> gen_core::Result<&'st
 /// Withholding them because the *asset* facts need typed paths would leave two registered routes
 /// publishing a lifecycle-phase formula with no geometry behind it (epic SC-22657, E2).
 pub fn ip_composed_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    Ok(composed_contract_for(IP_PROVIDER_ID, spec))
+    crate::route_ip_composed().memory_contract_for_route(spec)
 }
 
 pub fn control_composed_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    Ok(composed_contract_for(CONTROL_PROVIDER_ID, spec))
-}
-
-fn composed_contract_for(provider_id: &str, spec: &LoadSpec) -> MemoryProviderContract {
-    // Declaration-only: no typed overlay paths, so no proven tier and no production string.
-    let mut contract = provider_contract_for(
-        provider_id,
-        spec.load_shape,
-        Some(static_behavior_identity(provider_id, spec.load_shape)),
-    );
-    if let Some(root) = candle_gen::architecture_facts::snapshot_root(spec) {
-        contract.architecture_facts = architecture_facts(root);
-    }
-    contract
+    crate::route_control_composed().memory_contract_for_route(spec)
 }
 
 /// The bespoke admission, callable before any weight file exists. Both routes consume exactly one

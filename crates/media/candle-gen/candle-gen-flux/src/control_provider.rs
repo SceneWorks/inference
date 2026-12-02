@@ -356,6 +356,7 @@ fn validate_control_spec(
 pub(crate) fn route_control() -> candle_gen::gen_core::RouteRecord {
     let mut route = crate::route_base(Variant::Dev);
     route.route_id = "flux1_dev_control";
+    route.structure.memory_contract = None;
     route.structure.sampling.samplers = candle_gen::menu_with_aliases(
         std::mem::take(&mut route.structure.sampling.samplers),
         &["flow_match", "flow_match_euler"],

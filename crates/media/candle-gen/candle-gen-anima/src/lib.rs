@@ -88,30 +88,34 @@ pub(crate) const RES_MAX: u32 = 1536;
 
 /// Primary typed route declaration for a Candle Anima variant (`SW-6979`, `REG-1`).
 pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
-    let bindings = match variant {
-        Variant::Base => gen_core::RouteBindings::generator(descriptor_base, load_base)
-            .with_render_plan(|spec, req| compile_variant_plan(Variant::Base, spec, req))
-            .with_memory_registration(memory_strategy::BASE_MEMORY_REGISTRATION)
-            .with_memory_fixture(gen_core::candle_memory_contract_surface_specs, |spec| {
-                memory_strategy::weights_free_contract("anima_base", spec)
-            })
-            .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR),
-        Variant::Aesthetic => {
+    let (route_label, bindings) = match variant {
+        Variant::Base => (
+            "anima-base",
+            gen_core::RouteBindings::generator(descriptor_base, load_base)
+                .with_render_plan(|spec, req| compile_variant_plan(Variant::Base, spec, req))
+                .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+                .with_memory_runtime_facts(memory_strategy::runtime_facts)
+                .with_memory_registration(memory_strategy::BASE_MEMORY_REGISTRATION)
+                .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR),
+        ),
+        Variant::Aesthetic => (
+            "anima-aesthetic",
             gen_core::RouteBindings::generator(descriptor_aesthetic, load_aesthetic)
                 .with_render_plan(|spec, req| compile_variant_plan(Variant::Aesthetic, spec, req))
+                .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+                .with_memory_runtime_facts(memory_strategy::runtime_facts)
                 .with_memory_registration(memory_strategy::AESTHETIC_MEMORY_REGISTRATION)
-                .with_memory_fixture(gen_core::candle_memory_contract_surface_specs, |spec| {
-                    memory_strategy::weights_free_contract("anima_aesthetic", spec)
-                })
-                .with_memory_behavior_registration(AESTHETIC_MEMORY_BEHAVIOR)
-        }
-        Variant::Turbo => gen_core::RouteBindings::generator(descriptor_turbo, load_turbo)
-            .with_render_plan(|spec, req| compile_variant_plan(Variant::Turbo, spec, req))
-            .with_memory_registration(memory_strategy::TURBO_MEMORY_REGISTRATION)
-            .with_memory_fixture(gen_core::candle_memory_contract_surface_specs, |spec| {
-                memory_strategy::weights_free_contract("anima_turbo", spec)
-            })
-            .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR),
+                .with_memory_behavior_registration(AESTHETIC_MEMORY_BEHAVIOR),
+        ),
+        Variant::Turbo => (
+            "anima-turbo",
+            gen_core::RouteBindings::generator(descriptor_turbo, load_turbo)
+                .with_render_plan(|spec, req| compile_variant_plan(Variant::Turbo, spec, req))
+                .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+                .with_memory_runtime_facts(memory_strategy::runtime_facts)
+                .with_memory_registration(memory_strategy::TURBO_MEMORY_REGISTRATION)
+                .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR),
+        ),
     };
 
     gen_core::RouteRecord {
@@ -212,6 +216,7 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 ))),
                 ..Default::default()
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec(route_label)),
             output: gen_core::OutputSurface {
                 // Per-step latent previews: wired by sc-16953 for all three variants at once — they
                 // share one render lane and differ only in the DiT weights file — and advertised
@@ -867,28 +872,10 @@ pub fn register_providers(
 pub fn register_memory_contract_surfaces(
     registry: candle_gen::gen_core::ProviderRegistryBuilder,
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
-    let registry = registry
-        .register_memory_strategy(memory_strategy::BASE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(candle_gen::gen_core::MemoryContractFixtureRegistration {
-            surface_specs: candle_gen::gen_core::candle_memory_contract_surface_specs,
-            provider_id: "anima_base",
-            contract: |spec| memory_strategy::weights_free_contract("anima_base", spec),
-        })
-        .register_memory_strategy(memory_strategy::AESTHETIC_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(candle_gen::gen_core::MemoryContractFixtureRegistration {
-            surface_specs: candle_gen::gen_core::candle_memory_contract_surface_specs,
-            provider_id: "anima_aesthetic",
-            contract: |spec| memory_strategy::weights_free_contract("anima_aesthetic", spec),
-        })
-        .register_memory_strategy(memory_strategy::TURBO_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(
-            candle_gen::gen_core::MemoryContractFixtureRegistration {
-                surface_specs: candle_gen::gen_core::candle_memory_contract_surface_specs,
-                provider_id: "anima_turbo",
-                contract: |spec| memory_strategy::weights_free_contract("anima_turbo", spec),
-            },
-        );
     registry
+        .register_memory_strategy(memory_strategy::BASE_MEMORY_REGISTRATION)
+        .register_memory_strategy(memory_strategy::AESTHETIC_MEMORY_REGISTRATION)
+        .register_memory_strategy(memory_strategy::TURBO_MEMORY_REGISTRATION)
         .register_memory_behavior(BASE_MEMORY_BEHAVIOR)
         .register_memory_behavior(AESTHETIC_MEMORY_BEHAVIOR)
         .register_memory_behavior(TURBO_MEMORY_BEHAVIOR)

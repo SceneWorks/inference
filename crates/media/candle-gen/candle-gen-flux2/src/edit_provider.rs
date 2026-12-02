@@ -168,6 +168,7 @@ pub(crate) fn route_edit(variant: Flux2Variant) -> candle_gen::gen_core::RouteRe
         candle_gen::gen_core::FamilyModelSpec::new("flux2_mmdit")
             .with_pag(variant.pag_capability()),
     );
+    route.structure.memory_contract = None;
     route.bindings = match variant {
         Flux2Variant::Klein9b => candle_gen::gen_core::RouteBindings::generator(
             edit_report_descriptor_klein,

@@ -48,14 +48,14 @@
 use mlx_gen::asset_facts::{
     projected_safetensors_bytes, projected_tensor_headers_bytes, ResidentProjection,
 };
-#[cfg(test)]
-use mlx_gen::gen_core::MemoryGeometry;
 use mlx_gen::gen_core::{
-    Error as CoreError, MemoryBackendRealization, MemoryCalibrationIdentity, MemoryFormulaKind,
-    MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryNumericTier, MemoryPhase,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategySupport, Result as CoreResult, TransformerComponent,
+    self, Error as CoreError, MemoryCalibrationIdentity, MemoryNumericTier, MemoryProviderContract,
+    MemoryRequestScope, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
+    MemoryStrategySupport, Result as CoreResult, RouteMemoryDerivationMode,
+    RouteMemoryRuntimeFacts,
 };
+#[cfg(test)]
+use mlx_gen::gen_core::{MemoryGeometry, TransformerComponent};
 use mlx_gen::{LoadShape, LoadSpec, OffloadPolicy, Precision, WeightsSource};
 
 use crate::native_remap::DeclaredLogicalShapes;
@@ -182,30 +182,157 @@ fn production_calibration_identity(
         .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
 }
 
-/// Per-(route, tier, policy) static behavior identity for the two weights-free declaration seams.
-///
-/// `MemoryProviderContract::conformance_errors` requires lowercase kebab tokens with exactly one
-/// `vN`, so every component spelled into the identity is already one and the route is the provider
-/// id with `_` replaced by `-`.
-fn static_behavior_identity(
-    provider_id: &str,
-    tier: &str,
-    offload_policy: OffloadPolicy,
-    load_shape: LoadShape,
-) -> MemoryCalibrationIdentity {
-    let policy = match offload_policy {
-        OffloadPolicy::Resident => "resident",
-        OffloadPolicy::Sequential => "sequential",
+/// Static, weights-free architecture facts for the Krea 2 base family routes.
+pub(crate) const STATIC_ARCHITECTURE_FACTS: gen_core::RouteStaticArchitectureFacts =
+    gen_core::RouteStaticArchitectureFacts {
+        attention_heads: Some(48),
+        head_dim: Some(128),
+        transformer_blocks: Some(28),
+        patch_size: Some(2),
+        latent_channels: Some(crate::vae::VAE_CHANNELS),
+        vae_spatial_scale: Some(crate::vae::VAE_COMPRESSION),
+        vae_temporal_scale: None,
+        activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
     };
-    let route = provider_id.replace('_', "-");
-    MemoryCalibrationIdentity::new(
-        format!("{STATIC_BEHAVIOR_FINGERPRINT}-{route}-{tier}-{policy}"),
-        load_shape,
-    )
+
+const COMBINED_DECODE_TILE_EDGES: &[u32] = &[2048, DECODE_TILE_EDGE];
+const COMBINED_DECODE_OVERLAPS: &[u32] = &[256, DECODE_OVERLAP];
+
+/// Declarative [`gen_core::RouteMemoryContractSpec`] shared by the four base Krea 2 routes.
+pub(crate) fn krea_base_memory_contract_spec(
+    route_label: &'static str,
+) -> gen_core::RouteMemoryContractSpec {
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::StandardMlx,
+        backend: gen_core::RouteMemoryBackendSpec::MlxMetal {
+            bounded_wired_residency: true,
+            lazy_or_mmap_materialization: true,
+            explicit_evaluation_and_synchronization: true,
+            cache_eviction: true,
+        },
+        staged_residency: gen_core::RouteStagedResidencyMode::FromResidencySurface,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::WhenSequentialOffload,
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: COMBINED_DECODE_TILE_EDGES,
+            overlaps: COMBINED_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: Some(gen_core::RoutePidDecodeSpec {
+            native_tile_edges: &[DECODE_TILE_EDGE],
+            native_overlap: DECODE_OVERLAP,
+            pid_tile_edges: &[2048],
+            pid_overlap: 256,
+        }),
+        attention: gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &[ATTENTION_CHUNK_SIZE],
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: &[TRANSFORMER_WINDOW_SIZE],
+            components: &[gen_core::TransformerComponent::Dit],
+            requires_deferred_materialization: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::StagedSequential,
+            require_streamable_weight_plan: false,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: &[gen_core::RoutePrerequisiteEdge {
+            strategy: gen_core::MemoryStrategy::BoundedTransformerResidency,
+            prerequisite: gen_core::MemoryStrategy::StagedResidency,
+            scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
+            emission: gen_core::RoutePrerequisiteEmission::WhenStrategyImplemented,
+        }],
+        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: &[
+                gen_core::MemoryFormulaVariable::AssetBytes,
+                gen_core::MemoryFormulaVariable::PixelCount,
+                gen_core::MemoryFormulaVariable::BatchCount,
+                gen_core::MemoryFormulaVariable::ConditioningTokenCount,
+                gen_core::MemoryFormulaVariable::DecodeTileArea,
+                gen_core::MemoryFormulaVariable::AttentionChunkSize,
+                gen_core::MemoryFormulaVariable::TransformerWindowSize,
+            ],
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Template {
+                template: "krea-2-mlx-registry-behavior-v1-{route}-{tier}-{policy}",
+                route_label,
+                pins: &[],
+            },
+            production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::Static(STATIC_ARCHITECTURE_FACTS),
+        phase_facts: Some(gen_core::RoutePhaseFactsSpec {
+            staged_weights: gen_core::StagedWeightSchedule::TwoStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: false,
+            required_precision: Some(Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: true,
+            allow_control: gen_core::RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
 }
 
-/// The already-resolved artifact tier named by a registry surface selector — the resolver seam's
-/// tier source, which touches no filesystem.
+fn route_for_provider(provider_id: &str) -> CoreResult<gen_core::RouteRecord> {
+    match provider_id {
+        crate::model::KREA_2_TURBO_ID => Ok(crate::model::route_turbo()),
+        crate::model::KREA_2_RAW_ID => Ok(crate::model::route_raw()),
+        crate::model::KREA_2_EDIT_ID => Ok(crate::model::route_edit()),
+        crate::model::KREA_2_TURBO_EDIT_ID => Ok(crate::model::route_turbo_edit()),
+        _ => Err(CoreError::Unsupported(format!(
+            "unknown Krea base memory provider {provider_id}"
+        ))),
+    }
+}
+
+pub(crate) fn validate_load(provider_id: &str, spec: &LoadSpec) -> CoreResult<()> {
+    if matches!(spec.weights, WeightsSource::File(_)) {
+        crate::model::validate_native_krea_spec(spec, provider_id)
+            .map_err(|error| CoreError::Msg(error.to_string()))
+    } else {
+        crate::model::validate_base_krea_load_axes(spec, provider_id)
+            .map_err(|error| CoreError::Msg(error.to_string()))?;
+        mlx_gen_wan::validate_selected_single_frame_decoder(
+            spec,
+            &route_for_provider(provider_id)?.compute_descriptor(),
+        )
+        .map(|_| ())
+        .map_err(|error| CoreError::Msg(error.to_string()))
+    }
+}
+
+/// The already-resolved artifact tier named by a registry surface selector.
+#[cfg(test)]
 fn selector_tier_token(tier: mlx_gen::gen_core::MemoryContractSurfaceTier) -> &'static str {
     match tier {
         mlx_gen::gen_core::MemoryContractSurfaceTier::Bf16 => "bf16",
@@ -213,23 +340,6 @@ fn selector_tier_token(tier: mlx_gen::gen_core::MemoryContractSurfaceTier) -> &'
         mlx_gen::gen_core::MemoryContractSurfaceTier::Q8 => "q8",
         mlx_gen::gen_core::MemoryContractSurfaceTier::Nvfp4 => "nvfp4",
         mlx_gen::gen_core::MemoryContractSurfaceTier::Fp8Rowwise => "fp8r",
-    }
-}
-
-/// The tier a bare weights-free `LoadSpec` names, for the fixture seam that has no selector.
-///
-/// Deliberately the same vocabulary [`selector_tier_token`] produces, so a dense bf16 witness gets
-/// one identity whichever seam built it, and — like its sibling in [`crate::memory_strategy`] — it
-/// touches no filesystem. A non-bf16 activation precision must not collapse onto the dense bf16
-/// token, so it is spelled out.
-fn spec_tier_token(spec: &LoadSpec) -> &'static str {
-    match (spec.precision, spec.quantize) {
-        (Precision::Fp32, _) => "fp32",
-        (_, None) => "bf16",
-        (_, Some(mlx_gen::Quant::Q4)) => "q4",
-        (_, Some(mlx_gen::Quant::Q8)) => "q8",
-        (_, Some(mlx_gen::Quant::Nvfp4)) => "nvfp4",
-        (_, Some(mlx_gen::Quant::Fp8Rowwise)) => "fp8r",
     }
 }
 
@@ -267,25 +377,10 @@ fn resolved_load_plan(
     Ok(plan)
 }
 
-pub fn memory_strategy_contract(
+fn dir_runtime_facts_and_plan(
     provider_id: &str,
     spec: &LoadSpec,
-) -> CoreResult<MemoryProviderContract> {
-    if matches!(spec.weights, WeightsSource::File(_)) {
-        crate::model::validate_native_krea_spec(spec, provider_id)
-            .map_err(|error| CoreError::Msg(error.to_string()))?;
-        let base = mlx_gen::require_base_snapshot(spec, provider_id)?;
-        // The native loader is retained and smoke-tested as reopenable, but File has no promoted
-        // rung-4 measurement. Keep authorization Missing until source-specific evidence exists.
-        return native_memory_strategy_contract_from_spec(provider_id, spec, base, false);
-    }
-    Ok(memory_strategy_contract_with_plan(provider_id, spec)?.0)
-}
-
-pub(crate) fn memory_strategy_contract_with_plan(
-    provider_id: &str,
-    spec: &LoadSpec,
-) -> CoreResult<(MemoryProviderContract, crate::model::ResolvedLoadPlan)> {
+) -> CoreResult<(RouteMemoryRuntimeFacts, crate::model::ResolvedLoadPlan)> {
     let _ = crate::model::component_footprint_for(provider_id, spec)?;
     let WeightsSource::Dir(root) = &spec.weights else {
         return Err(CoreError::Msg(
@@ -336,129 +431,178 @@ pub(crate) fn memory_strategy_contract_with_plan(
         vision_bytes =
             projected_tensor_headers_bytes(&vision_headers, |_| ResidentProjection::Stored)?;
     }
-    let selected_text_encoder_bytes =
-        language_bytes.checked_add(vision_bytes).ok_or_else(|| {
-            CoreError::Msg(format!(
-                "{provider_id}: selected language plus builtin vision resident byte overflow"
-            ))
-        })?;
-    let components = mlx_gen::PerComponentBytes {
-        text_encoder: selected_text_encoder_bytes,
-        dit: project(&root.join("transformer"), &|name| {
-            crate::convert::is_transformer_quant_target(name)
-        })?,
-        // The native Qwen VAE remains resident for reference/edit encoding; Wan is an additive
-        // terminal decoder, so the contract prices both rather than reusing native measurements.
-        vae: project(&root.join("vae"), &|_| false)?.saturating_add(alternate_decoder_bytes),
+    let conditioning_bytes = language_bytes.checked_add(vision_bytes).ok_or_else(|| {
+        CoreError::Msg(format!(
+            "{provider_id}: selected language plus builtin vision resident byte overflow"
+        ))
+    })?;
+    let transformer_bytes = project(&root.join("transformer"), &|name| {
+        crate::convert::is_transformer_quant_target(name)
+    })?;
+    // The native Qwen VAE remains resident for reference/edit encoding; Wan is an additive
+    // terminal decoder, so the contract prices both rather than reusing native measurements.
+    let decoder_bytes =
+        project(&root.join("vae"), &|_| false)?.saturating_add(alternate_decoder_bytes);
+    let runtime = RouteMemoryRuntimeFacts {
+        asset_facts: gen_core::MemoryAssetFacts {
+            base_bytes: conditioning_bytes
+                .saturating_add(transformer_bytes)
+                .saturating_add(decoder_bytes),
+            conditioning_bytes,
+            transformer_bytes,
+            decoder_bytes,
+            overlay_bytes: 0,
+        },
+        calibration_override: Some(production_calibration_identity(provider_id, spec)),
+        streamable_override: Some(plan.streamable_transformer),
+        architecture_facts_override: Some(architecture_facts(spec)),
+        ..Default::default()
     };
-    Ok((
-        memory_strategy_contract_with_components(
-            provider_id,
-            spec,
-            components,
-            plan.streamable_transformer,
-            production_calibration_identity(provider_id, spec),
-        )?,
-        plan,
-    ))
+    Ok((runtime, plan))
 }
 
-/// Declaration-equivalent contract used only by weights-free registry conformance.
-///
-/// Publishes the source-owned [`static_behavior_identity`], never a production key: this seam
-/// describes a *declaration*, not a measurement. Its tier comes from `spec.quantize` — the seam
-/// carries no selector and must touch no filesystem.
+fn native_runtime_facts_from_spec(
+    provider_id: &str,
+    spec: &LoadSpec,
+    base_snapshot_dir: &std::path::Path,
+    streamable: bool,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    let stored = |path: &std::path::Path, what: &str| -> CoreResult<u64> {
+        projected_safetensors_bytes(path, |_| ResidentProjection::Stored).map_err(|error| {
+            CoreError::Msg(format!(
+                "{provider_id}: native {what} asset facts for '{}': {error}",
+                path.display()
+            ))
+        })
+    };
+    let dit_file = match &spec.weights {
+        WeightsSource::File(path) => path,
+        WeightsSource::Dir(path) => {
+            return Err(CoreError::Msg(format!(
+                "{provider_id}: native memory facts require a single-file DiT, not directory {}",
+                path.display()
+            )))
+        }
+    };
+    let alternate_decoder_bytes = match spec.components.get(mlx_gen::VAE_COMPONENT) {
+        Some(WeightsSource::Dir(path)) => stored(path, "alternate Wan decoder")?,
+        Some(WeightsSource::File(path)) => {
+            spec.read_file_unchanged_if_prepared(path, |p| stored(p, "alternate Wan decoder"))?
+        }
+        None => 0,
+    };
+    // The base tier owns the architecture config the imported file is loaded against, so admission
+    // prices the DiT at the SAME declared logical shapes the load will use (sc-20644): otherwise an
+    // MXFP8 layer would be priced at its 32-padded storage while the load unpads it, and this
+    // projection is the one both native contracts read.
+    let base_cfg = base_architecture_config(provider_id, base_snapshot_dir)?;
+    let selected_text_encoder =
+        crate::model::runtime_encoder_contract().source_for_load(spec, base_snapshot_dir)?;
+    let expected_language_bits =
+        crate::model::native_text_encoder_expected_quant_bits(base_snapshot_dir)?;
+    let language_bytes = crate::model::selected_language_resident_bytes(
+        &selected_text_encoder,
+        expected_language_bits,
+        provider_id,
+    )?;
+    let mut vision_bytes = 0;
+    if matches!(
+        provider_id,
+        crate::model::KREA_2_EDIT_ID | crate::model::KREA_2_TURBO_EDIT_ID
+    ) {
+        let language_contract = crate::model::runtime_encoder_contract();
+        let builtin = language_contract.validate_source_against_base(
+            &WeightsSource::Dir(base_snapshot_dir.join("text_encoder")),
+            base_snapshot_dir,
+        )?;
+        let headers = builtin.materialized_vision_tensor_headers(
+            &crate::model::runtime_vision_encoder_contract(),
+            &language_contract,
+        )?;
+        vision_bytes = projected_tensor_headers_bytes(&headers, |_| ResidentProjection::Stored)?;
+    }
+    let conditioning_bytes = language_bytes.checked_add(vision_bytes).ok_or_else(|| {
+        CoreError::Msg(format!(
+            "{provider_id}: selected language plus builtin vision resident byte overflow"
+        ))
+    })?;
+    let transformer_bytes = spec.read_file_unchanged_if_prepared(dit_file, |p| {
+        native_dit_transformer_bytes(
+            provider_id,
+            p,
+            spec.quantize,
+            DeclaredLogicalShapes::from_base(base_cfg.as_ref()),
+        )
+    })?;
+    let decoder_bytes =
+        stored(&base_snapshot_dir.join("vae"), "base VAE")?.saturating_add(alternate_decoder_bytes);
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: gen_core::MemoryAssetFacts {
+            base_bytes: conditioning_bytes
+                .saturating_add(transformer_bytes)
+                .saturating_add(decoder_bytes),
+            conditioning_bytes,
+            transformer_bytes,
+            decoder_bytes,
+            overlay_bytes: 0,
+        },
+        calibration_override: Some(production_calibration_identity(provider_id, spec)),
+        streamable_override: Some(streamable),
+        architecture_facts_override: Some(architecture_facts(spec)),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    if matches!(spec.weights, WeightsSource::File(_)) {
+        let base = mlx_gen::require_base_snapshot(spec, provider_id)?;
+        native_runtime_facts_from_spec(provider_id, spec, base, false)
+    } else {
+        Ok(dir_runtime_facts_and_plan(provider_id, spec)?.0)
+    }
+}
+
+pub fn memory_strategy_contract(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<MemoryProviderContract> {
+    let route = route_for_provider(provider_id)?;
+    route.validate_memory_load(spec, RouteMemoryDerivationMode::Production)?;
+    if matches!(spec.weights, WeightsSource::File(_)) {
+        let base = mlx_gen::require_base_snapshot(spec, provider_id)?;
+        // The native loader is retained and smoke-tested as reopenable, but File has no promoted
+        // rung-4 measurement. Keep authorization Missing until source-specific evidence exists.
+        return native_memory_strategy_contract_from_spec(provider_id, spec, base, false);
+    }
+    Ok(memory_strategy_contract_with_plan(provider_id, spec)?.0)
+}
+
+pub(crate) fn memory_strategy_contract_with_plan(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<(MemoryProviderContract, crate::model::ResolvedLoadPlan)> {
+    let route = route_for_provider(provider_id)?;
+    route.validate_memory_load(spec, RouteMemoryDerivationMode::Production)?;
+    let (runtime, plan) = dir_runtime_facts_and_plan(provider_id, spec)?;
+    let contract = route.derive_memory_contract_with_overrides(
+        spec,
+        RouteMemoryDerivationMode::Production,
+        runtime,
+    )?;
+    Ok((contract, plan))
+}
+
+/// Declaration-equivalent contract derived directly from the declarative route for weights-free
+/// conformance without touching the filesystem.
+#[cfg(test)]
 pub(crate) fn weights_free_memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    let plan = resolved_load_plan(provider_id, spec)?;
-    memory_strategy_contract_with_components(
-        provider_id,
-        spec,
-        Default::default(),
-        plan.streamable_transformer,
-        Some(static_behavior_identity(
-            provider_id,
-            spec_tier_token(spec),
-            spec.offload_policy,
-            spec.load_shape,
-        )),
-    )
-}
-
-/// The witness self-check every Krea surface resolver runs first: the explicit resolved artifact tier
-/// must agree with the witness `LoadSpec`, the source must be a provisioned snapshot directory, and
-/// the selector's residency/materialization axes must be the ones the spec carries.
-///
-/// Shared with the pose-control resolver in [`crate::memory_strategy`] (sc-18451) so the two families
-/// cannot drift into different notions of a well-formed witness.
-pub(crate) fn surface_selector_matches_spec(
-    surface: &mlx_gen::gen_core::MemoryContractSurfaceSpec,
-) -> CoreResult<()> {
-    let tier_matches = match surface.resolved_artifact_tier() {
-        mlx_gen::gen_core::MemoryContractSurfaceTier::Bf16 => {
-            surface.spec.precision == Precision::Bf16 && surface.spec.quantize.is_none()
-        }
-        mlx_gen::gen_core::MemoryContractSurfaceTier::Q4 => {
-            surface.spec.quantize == Some(mlx_gen::Quant::Q4)
-        }
-        mlx_gen::gen_core::MemoryContractSurfaceTier::Q8 => {
-            surface.spec.quantize == Some(mlx_gen::Quant::Q8)
-        }
-        mlx_gen::gen_core::MemoryContractSurfaceTier::Nvfp4
-        | mlx_gen::gen_core::MemoryContractSurfaceTier::Fp8Rowwise => false,
-    };
-    if tier_matches
-        && matches!(surface.spec.weights, WeightsSource::Dir(_))
-        && surface.selector.offload_policy == surface.spec.offload_policy
-        && surface.selector.load_shape == surface.spec.load_shape
-    {
-        Ok(())
-    } else {
-        Err(CoreError::Msg(format!(
-            "Krea memory surface selector '{}' does not match its weights-free LoadSpec",
-            surface.selector.id()
-        )))
-    }
-}
-
-/// Resolve the finite catalog surface from its explicit already-packed artifact tier.
-///
-/// The generic Q4/Q8 witness carries `LoadSpec::quantize` only so its selector is self-checking. A
-/// real Krea turnkey has a matching packed marker and therefore reaches production with
-/// `load_time_quant_bits == None`; interpreting the synthetic witness as a dense source would falsely
-/// withdraw both packed tiers. This resolver publishes only the source-derived load eligibility and
-/// deliberately retains zero asset facts. Production contract construction remains responsible for
-/// proving the selected snapshot marker and tensor inventory.
-pub(crate) fn weights_free_memory_strategy_surface_contract(
-    provider_id: &str,
-    surface: &mlx_gen::gen_core::MemoryContractSurfaceSpec,
-) -> CoreResult<MemoryProviderContract> {
-    surface_selector_matches_spec(surface)?;
-    crate::model::validate_base_krea_load_axes(&surface.spec, provider_id)
-        .map_err(|error| CoreError::Msg(error.to_string()))?;
-    let streamable = matches!(
-        surface.resolved_artifact_tier(),
-        mlx_gen::gen_core::MemoryContractSurfaceTier::Bf16
-            | mlx_gen::gen_core::MemoryContractSurfaceTier::Q4
-            | mlx_gen::gen_core::MemoryContractSurfaceTier::Q8
-    ) && surface.spec.precision == Precision::Bf16
-        && matches!(surface.spec.offload_policy, OffloadPolicy::Sequential)
-        && matches!(surface.spec.load_shape, LoadShape::DeferredMaterialization)
-        && !crate::model::adapters_have_diff_patch_for_spec(&surface.spec)?;
-    memory_strategy_contract_with_components(
-        provider_id,
-        &surface.spec,
-        Default::default(),
-        streamable,
-        Some(static_behavior_identity(
-            provider_id,
-            selector_tier_token(surface.resolved_artifact_tier()),
-            surface.spec.offload_policy,
-            surface.spec.load_shape,
-        )),
-    )
+    route_for_provider(provider_id)?.weights_free_memory_contract(spec)
 }
 
 /// Architecture axes shared by every registered Krea 2 route (epic SC-22657, E2).
@@ -518,226 +662,23 @@ pub(crate) fn architecture_facts(spec: &LoadSpec) -> mlx_gen::gen_core::MemoryAr
     }
 }
 
-/// `calibration` is supplied by the caller rather than derived here, because the seams differ in
-/// kind: the two production callers pass [`production_calibration_identity`] (a measured or
-/// per-(route, tier) key, or `None` when no cell can be proven), while the two weights-free seams
-/// pass a [`static_behavior_identity`] that is never a measurement. Deriving one identity inside
-/// this shared builder is exactly the sc-22735 defect — it republished the turbo measured key on
-/// every route, every tier, and both declaration surfaces.
-fn memory_strategy_contract_with_components(
-    provider_id: &str,
-    spec: &LoadSpec,
-    components: mlx_gen::PerComponentBytes,
-    streamable: bool,
-    calibration: Option<MemoryCalibrationIdentity>,
-) -> CoreResult<MemoryProviderContract> {
-    let routes = decode_routes(provider_id)?;
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id,
-        MemoryBackendRealization::MlxMetal {
-            bounded_wired_residency: true,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
-    );
-    contract.phase_facts = Some(mlx_gen::gen_core::MemoryPhaseFacts::staged(
-        mlx_gen::gen_core::StagedWeightSchedule::TwoStage,
-    ));
-    contract.load_shape = spec.load_shape;
-    contract.architecture_facts = architecture_facts(spec);
-    contract.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-            MemoryFormulaVariable::DecodeTileArea,
-            MemoryFormulaVariable::AttentionChunkSize,
-            MemoryFormulaVariable::TransformerWindowSize,
-        ],
-    };
-    contract.calibration = calibration;
-    contract.asset_facts.base_bytes = components
-        .text_encoder
-        .saturating_add(components.dit)
-        .saturating_add(components.vae);
-    contract.asset_facts.conditioning_bytes = components.text_encoder;
-    contract.asset_facts.transformer_bytes = components.dit;
-    contract.asset_facts.decoder_bytes = components.vae;
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: matches!(spec.offload_policy, OffloadPolicy::Sequential),
-        transformer_window_materialization: streamable,
-        ..Default::default()
-    };
-    if matches!(spec.offload_policy, OffloadPolicy::Sequential) {
-        contract
-            .strategies
-            .iter_mut()
-            .find(|capability| capability.strategy == MemoryStrategy::StagedResidency)
-            .expect("compatibility contract contains every strategy")
-            .support = MemoryStrategySupport::Implemented;
-    }
-    let bounded_decode = contract
-        .strategies
-        .iter_mut()
-        .find(|capability| capability.strategy == MemoryStrategy::BoundedDecode)
-        .expect("compatibility contract contains every strategy");
-    bounded_decode.support = MemoryStrategySupport::Implemented;
-    bounded_decode.parameters.decode_tile_edges = routes.published_edges();
-    bounded_decode.parameters.decode_overlaps = routes.published_overlaps();
-
-    let bounded_attention = contract
-        .strategies
-        .iter_mut()
-        .find(|capability| capability.strategy == MemoryStrategy::BoundedAttention)
-        .expect("compatibility contract contains every strategy");
-    bounded_attention.support = MemoryStrategySupport::Implemented;
-    bounded_attention.parameters.attention_chunk_sizes = vec![ATTENTION_CHUNK_SIZE];
-    contract.lifecycle.decode_tiling = true;
-    contract.lifecycle.attention_chunking = true;
-    contract.pid_decode_routes = Some(mlx_gen::gen_core::MemoryPidDecodeRoutes {
-        native: mlx_gen::gen_core::MemoryDecodeRouteDomain {
-            tile_edges: routes.native_edges().to_vec(),
-            tile_overlap: DECODE_OVERLAP,
-        },
-        pid: mlx_gen::gen_core::MemoryDecodeRouteDomain {
-            tile_edges: mlx_gen_pid::DecodeRoutes::pid_edges(),
-            tile_overlap: mlx_gen_pid::DecodeRoutes::pid_overlap(),
-        },
-    });
-    if streamable {
-        contract.additional_prerequisites.push((
-            MemoryStrategy::BoundedTransformerResidency,
-            mlx_gen::gen_core::MemoryStrategyPrerequisite::Rung {
-                rung: MemoryStrategy::StagedResidency,
-                scope: mlx_gen::gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
-            },
-        ));
-        let capability = contract
-            .strategies
-            .iter_mut()
-            .find(|capability| capability.strategy == MemoryStrategy::BoundedTransformerResidency)
-            .expect("compatibility contract contains every strategy");
-        capability.support = MemoryStrategySupport::Implemented;
-        capability.parameters.transformer_window_sizes = vec![TRANSFORMER_WINDOW_SIZE];
-        capability.parameters.transformer_window_components = vec![TransformerComponent::Dit];
-    }
-    Ok(contract)
-}
-
-/// Exact contract for the supported community single-file DiT composition. The native I8 format is
-/// dequantized projection-by-projection to bf16, while its scale/descriptor tensors are consumed and
-/// dropped; the text encoder and VAE remain sourced from the resident base snapshot.
-///
-/// Keeping the snapshot and imported forms on the same provider id is intentional: the
-/// implementation, phase model, and non-transformer components are the same. The promoted-memory
-/// evidence matrix does not currently have a load-source axis, however. Consequently a published
-/// snapshot (`Dir`) rung-4 cell must not be described as an imported-file measurement merely because
-/// this contract can re-open a pinned `File`; the `File` route needs its own real-path measurement
-/// before release evidence may claim that cell. The lower-level loader may still be reopened for its
-/// story smoke; the public contract must pass `streamable = false` until that evidence exists.
-///
-/// sc-22735 makes that separation visible in the *calibration* too:
-/// [`production_calibration_identity`] publishes no identity for a `File` import, so admission has
-/// to name an explicit estimate authority instead of inheriting a snapshot key. An additive Wan
-/// terminal decoder still publishes [`WAN_DECODER_CALIBRATION_FINGERPRINT`] on either source.
 pub(crate) fn native_memory_strategy_contract_from_spec(
     provider_id: &str,
     spec: &LoadSpec,
     base_snapshot_dir: &std::path::Path,
     streamable: bool,
 ) -> CoreResult<MemoryProviderContract> {
-    let stored = |path: &std::path::Path, what: &str| -> CoreResult<u64> {
-        projected_safetensors_bytes(path, |_| ResidentProjection::Stored).map_err(|error| {
-            CoreError::Msg(format!(
-                "{provider_id}: native {what} asset facts for '{}': {error}",
-                path.display()
-            ))
-        })
-    };
-    let dit_file = match &spec.weights {
-        WeightsSource::File(path) => path,
-        WeightsSource::Dir(path) => {
-            return Err(CoreError::Msg(format!(
-                "{provider_id}: native memory facts require a single-file DiT, not directory {}",
-                path.display()
-            )))
-        }
-    };
-    let alternate_decoder_bytes = match spec.components.get(mlx_gen::VAE_COMPONENT) {
-        Some(WeightsSource::Dir(path)) => stored(path, "alternate Wan decoder")?,
-        Some(WeightsSource::File(path)) => {
-            spec.read_file_unchanged_if_prepared(path, |p| stored(p, "alternate Wan decoder"))?
-        }
-        None => 0,
-    };
-    // The base tier owns the architecture config the imported file is loaded against, so admission
-    // prices the DiT at the SAME declared logical shapes the load will use (sc-20644): otherwise an
-    // MXFP8 layer would be priced at its 32-padded storage while the load unpads it, and this
-    // projection is the one both native contracts read.
-    let base_cfg = base_architecture_config(provider_id, base_snapshot_dir)?;
-    let selected_text_encoder =
-        crate::model::runtime_encoder_contract().source_for_load(spec, base_snapshot_dir)?;
-    let expected_language_bits =
-        crate::model::native_text_encoder_expected_quant_bits(base_snapshot_dir)?;
-    let language_bytes = crate::model::selected_language_resident_bytes(
-        &selected_text_encoder,
-        expected_language_bits,
-        provider_id,
-    )?;
-    let mut vision_bytes = 0;
-    if matches!(
-        provider_id,
-        crate::model::KREA_2_EDIT_ID | crate::model::KREA_2_TURBO_EDIT_ID
-    ) {
-        let language_contract = crate::model::runtime_encoder_contract();
-        let builtin = language_contract.validate_source_against_base(
-            &WeightsSource::Dir(base_snapshot_dir.join("text_encoder")),
-            base_snapshot_dir,
-        )?;
-        let headers = builtin.materialized_vision_tensor_headers(
-            &crate::model::runtime_vision_encoder_contract(),
-            &language_contract,
-        )?;
-        vision_bytes = projected_tensor_headers_bytes(&headers, |_| ResidentProjection::Stored)?;
+    let runtime = native_runtime_facts_from_spec(provider_id, spec, base_snapshot_dir, streamable)?;
+    let mut derive_spec = spec.clone();
+    if streamable && matches!(derive_spec.weights, WeightsSource::File(_)) {
+        derive_spec.weights = WeightsSource::Dir(base_snapshot_dir.to_path_buf());
     }
-    let selected_text_encoder_bytes =
-        language_bytes.checked_add(vision_bytes).ok_or_else(|| {
-            CoreError::Msg(format!(
-                "{provider_id}: selected language plus builtin vision resident byte overflow"
-            ))
-        })?;
-    let components = mlx_gen::PerComponentBytes {
-        text_encoder: selected_text_encoder_bytes,
-        dit: spec.read_file_unchanged_if_prepared(dit_file, |p| {
-            native_dit_transformer_bytes(
-                provider_id,
-                p,
-                spec.quantize,
-                DeclaredLogicalShapes::from_base(base_cfg.as_ref()),
-            )
-        })?,
-        vae: stored(&base_snapshot_dir.join("vae"), "base VAE")?
-            .saturating_add(alternate_decoder_bytes),
-    };
-    memory_strategy_contract_with_components(
-        provider_id,
-        spec,
-        components,
-        streamable,
-        production_calibration_identity(provider_id, spec),
-    )
+    let contract = route_for_provider(provider_id)?.derive_memory_contract_with_overrides(
+        &derive_spec,
+        RouteMemoryDerivationMode::Production,
+        runtime,
+    )?;
+    Ok(contract)
 }
 
 /// Compatibility shim for the pre-registry native loader. New call sites carry the base snapshot in
@@ -1351,10 +1292,10 @@ mod tests {
             crate::model::KREA_2_TURBO_EDIT_ID,
         ];
         for provider_id in providers {
+            let route = route_for_provider(provider_id).unwrap();
             let mut implemented = 0;
-            for surface in mlx_gen::gen_core::mlx_memory_contract_surface_specs() {
-                let contract =
-                    weights_free_memory_strategy_surface_contract(provider_id, &surface).unwrap();
+            for surface in route.derive_memory_contract_surfaces().unwrap() {
+                let contract = surface.contract;
                 let expected = surface.selector.offload_policy == OffloadPolicy::Sequential
                     && surface.selector.load_shape == LoadShape::DeferredMaterialization;
                 assert_eq!(
@@ -1389,59 +1330,52 @@ mod tests {
             })
             .expect("q4 sequential deferred surface");
 
-        let mut tier_mismatch = mlx_gen::gen_core::MemoryContractSurfaceSpec {
-            selector: q4.selector,
-            spec: q4.spec.clone(),
-        };
-        tier_mismatch.spec.quantize = Some(Quant::Q8);
+        let mut tier_mismatch = q4.spec.clone();
+        tier_mismatch.quantize = Some(Quant::Q8);
+        assert_ne!(
+            mlx_gen::gen_core::MemoryContractSurfaceSelector::from_spec(&tier_mismatch)
+                .map(|selector| selector.tier),
+            Some(q4.selector.tier)
+        );
+
+        let mut file_source = q4.spec.clone();
+        file_source.weights = WeightsSource::File("/krea.safetensors".into());
         for provider_id in providers {
-            assert!(
-                weights_free_memory_strategy_surface_contract(provider_id, &tier_mismatch).is_err()
-            );
+            assert!(weights_free_memory_strategy_contract(provider_id, &file_source).is_err());
         }
 
-        let mut file_source = mlx_gen::gen_core::MemoryContractSurfaceSpec {
-            selector: q4.selector,
-            spec: q4.spec.clone(),
-        };
-        file_source.spec.weights = WeightsSource::File("/krea.safetensors".into());
+        let mut control = q4.spec.clone();
+        control.control = Some(WeightsSource::File("/control.safetensors".into()));
         for provider_id in providers {
-            assert!(
-                weights_free_memory_strategy_surface_contract(provider_id, &file_source).is_err()
-            );
+            assert!(weights_free_memory_strategy_contract(provider_id, &control).is_err());
         }
 
-        let mut control = mlx_gen::gen_core::MemoryContractSurfaceSpec {
-            selector: q4.selector,
-            spec: q4.spec.clone(),
-        };
-        control.spec.control = Some(WeightsSource::File("/control.safetensors".into()));
-        for provider_id in providers {
-            assert!(weights_free_memory_strategy_surface_contract(provider_id, &control).is_err());
-        }
-
-        let mut unknown_component = mlx_gen::gen_core::MemoryContractSurfaceSpec {
-            selector: q4.selector,
-            spec: q4.spec.clone(),
-        };
-        unknown_component.spec.components.insert(
+        let mut unknown_component = q4.spec.clone();
+        unknown_component.components.insert(
             "unknown".into(),
             WeightsSource::File("/unknown.safetensors".into()),
         );
         for provider_id in providers {
-            assert!(
-                weights_free_memory_strategy_surface_contract(provider_id, &unknown_component)
-                    .is_err()
-            );
+            let route = route_for_provider(provider_id).unwrap();
+            assert!(route
+                .validate_memory_load(&unknown_component, RouteMemoryDerivationMode::Production)
+                .is_err());
         }
 
-        let mut wan_vae = q4;
-        wan_vae.spec.components.insert(
+        let mut wan_vae = q4.spec.clone();
+        wan_vae.components.insert(
             mlx_gen::VAE_COMPONENT.into(),
             WeightsSource::File("/wan-vae.safetensors".into()),
         );
         for provider_id in providers {
-            let wan_contract = weights_free_memory_strategy_surface_contract(provider_id, &wan_vae)
+            let wan_contract = route_for_provider(provider_id)
+                .unwrap()
+                .derive_memory_contract(
+                    &wan_vae,
+                    RouteMemoryDerivationMode::WeightsFree {
+                        resolved_tier: Some(q4.selector.tier),
+                    },
+                )
                 .expect("supported Wan VAE component must remain selector-admissible");
             assert_eq!(
                 wan_contract
@@ -1457,6 +1391,7 @@ mod tests {
     #[test]
     fn base_selector_preserves_supported_compositions_and_refuses_dense_diff_btr() {
         let tmp = tempfile::tempdir().unwrap();
+        let (root, q4_snapshot_spec) = fixture(&tmp);
         let low_rank = tmp.path().join("low-rank.safetensors");
         let dense_diff = tmp.path().join("dense-diff.safetensors");
         write_minimal_safetensors(&low_rank);
@@ -1476,28 +1411,31 @@ mod tests {
             crate::model::KREA_2_EDIT_ID,
             crate::model::KREA_2_TURBO_EDIT_ID,
         ] {
+            let route = route_for_provider(provider_id).unwrap();
             for kind in [AdapterKind::Lora, AdapterKind::Lokr] {
-                let mut composed = mlx_gen::gen_core::MemoryContractSurfaceSpec {
-                    selector: q4.selector,
-                    spec: q4
-                        .spec
-                        .clone()
-                        .with_adapters(vec![AdapterSpec::new(low_rank.clone(), 1.0, kind)])
-                        .with_pid(
-                            WeightsSource::File(tmp.path().join("pid.safetensors")),
-                            WeightsSource::Dir(tmp.path().join("gemma")),
-                        )
-                        .with_text_encoder(WeightsSource::Dir(
-                            tmp.path().join("external-text-encoder"),
-                        )),
-                };
-                composed.spec.components.insert(
+                let mut composed = q4
+                    .spec
+                    .clone()
+                    .with_adapters(vec![AdapterSpec::new(low_rank.clone(), 1.0, kind)])
+                    .with_pid(
+                        WeightsSource::File(tmp.path().join("pid.safetensors")),
+                        WeightsSource::Dir(tmp.path().join("gemma")),
+                    )
+                    .with_text_encoder(WeightsSource::Dir(
+                        tmp.path().join("external-text-encoder"),
+                    ));
+                composed.components.insert(
                     mlx_gen::VAE_COMPONENT.into(),
                     WeightsSource::File(tmp.path().join("wan-vae.safetensors")),
                 );
-                let contract =
-                    weights_free_memory_strategy_surface_contract(provider_id, &composed)
-                        .expect("low-rank + PiD + external TE + Wan VAE remains admissible");
+                let contract = route
+                    .derive_memory_contract(
+                        &composed,
+                        RouteMemoryDerivationMode::WeightsFree {
+                            resolved_tier: Some(q4.selector.tier),
+                        },
+                    )
+                    .expect("low-rank + PiD + external TE + Wan VAE remains admissible");
                 assert_eq!(
                     contract
                         .capability(MemoryStrategy::BoundedTransformerResidency)
@@ -1508,15 +1446,14 @@ mod tests {
                 );
             }
 
-            let dense = mlx_gen::gen_core::MemoryContractSurfaceSpec {
-                selector: q4.selector,
-                spec: q4.spec.clone().with_adapters(vec![AdapterSpec::new(
+            let dense = q4_snapshot_spec
+                .clone()
+                .with_adapters(vec![AdapterSpec::new(
                     dense_diff.clone(),
                     1.0,
                     AdapterKind::Lora,
-                )]),
-            };
-            let contract = weights_free_memory_strategy_surface_contract(provider_id, &dense)
+                )]);
+            let contract = memory_strategy_contract(provider_id, &dense)
                 .expect("dense diff is a truthful non-streamable contract, not a resolver error");
             assert_eq!(
                 contract
@@ -1527,6 +1464,7 @@ mod tests {
                 "{provider_id}"
             );
         }
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
@@ -1546,7 +1484,15 @@ mod tests {
             crate::model::KREA_2_EDIT_ID,
             crate::model::KREA_2_TURBO_EDIT_ID,
         ] {
-            let contract = weights_free_memory_strategy_surface_contract(provider_id, &q4).unwrap();
+            let contract = route_for_provider(provider_id)
+                .unwrap()
+                .derive_memory_contract(
+                    &q4.spec,
+                    RouteMemoryDerivationMode::WeightsFree {
+                        resolved_tier: Some(q4.selector.tier),
+                    },
+                )
+                .unwrap();
             let fixtures = registered_valid_fixture(
                 &q4.spec,
                 &contract,
@@ -1877,11 +1823,14 @@ mod tests {
             assert_eq!(identity.load_shape, contract.load_shape);
             assert!(contract.conformance_errors().is_empty(), "{provider_id}");
 
-            // Resolver seam: tier from the surface selector, no filesystem read.
+            // Derived surface walk: tier from the surface selector, no filesystem read.
             let mut seen = std::collections::BTreeSet::new();
-            for surface in &surfaces {
-                let contract =
-                    weights_free_memory_strategy_surface_contract(provider_id, surface).unwrap();
+            for surface in route_for_provider(provider_id)
+                .unwrap()
+                .derive_memory_contract_surfaces()
+                .unwrap()
+            {
+                let contract = surface.contract;
                 let identity = contract
                     .calibration
                     .as_ref()
@@ -1894,7 +1843,7 @@ mod tests {
                     identity.fingerprint,
                     format!(
                         "{STATIC_BEHAVIOR_FINGERPRINT}-{route}-{}-{policy}",
-                        selector_tier_token(surface.resolved_artifact_tier())
+                        selector_tier_token(surface.selector.tier)
                     ),
                     "{provider_id}: {}",
                     surface.selector.id()
