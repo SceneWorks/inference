@@ -811,7 +811,7 @@ pub(crate) fn flux_component_lifetimes() -> gen_core::ComponentLifetimes {
     )
 }
 
-pub(crate) fn decode_validator(
+pub fn decode_validator(
     provider_id: &'static str,
 ) -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
     move |use_pid, tile_edge, overlap| {
@@ -985,6 +985,20 @@ fn registered_execution(
     _loaded_tier: MemoryNumericTier,
 ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     prepare_admitted_execution(provider_id, Device::Cpu, contract, context)
+}
+
+/// Execution handle for bespoke FLUX-backed routes that retain an exact admitted context (`SW-7014`).
+pub fn reference_backbone_execution(
+    provider_id: &'static str,
+    device: Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<gen_core::MemoryRunHandle<'static>> {
+    prepare_admitted_execution(provider_id, device, contract, context)?.ok_or_else(|| {
+        gen_core::Error::Msg(format!(
+            "{provider_id}: missing FLUX reference-backbone execution handle"
+        ))
+    })
 }
 
 /// Request scope for bespoke FLUX-backed routes that retain an exact admitted context.

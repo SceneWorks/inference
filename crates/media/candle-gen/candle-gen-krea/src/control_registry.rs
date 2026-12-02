@@ -30,7 +30,8 @@ pub(crate) fn route_control() -> gen_core::RouteRecord {
     {
         bindings = bindings
             .with_memory_registration(crate::CONTROL_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(crate::CONTROL_MEMORY_BEHAVIOR);
+            .with_memory_behavior_registration(crate::CONTROL_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(crate::CONTROL_MEMORY_EXECUTION);
     }
     route.bindings = bindings;
     route
@@ -99,6 +100,30 @@ impl Generator for ControlGenerator {
         crate::krea_memory_strategy_safety_check(&self.memory_contract, self.loaded_quant, context)
     }
 
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        if let gen_core::MemorySafetyDecision::Reject { reason } =
+            self.memory_strategy_safety_check(context)
+        {
+            return Err(gen_core::Error::Unsupported(reason));
+        }
+        #[cfg(feature = "cuda")]
+        return crate::prepare_krea_execution(
+            self.descriptor.id,
+            self.device.clone(),
+            &self.memory_contract,
+            context,
+            None,
+        )
+        .map(Some);
+        #[cfg(not(feature = "cuda"))]
+        Ok(None)
+    }
+
     fn begin_memory_strategy_request(
         &self,
         context: &gen_core::MemoryRunContext,
@@ -109,17 +134,14 @@ impl Generator for ControlGenerator {
             return Err(gen_core::Error::Unsupported(reason));
         }
         #[cfg(feature = "cuda")]
-        return Ok(Some(Box::new(crate::KreaMemoryScope {
-            device: self.device.clone(),
-            memory: self.memory_contract.generation_memory(&context.selection),
-            provider_id: self.descriptor.id.to_owned(),
-            mode: context.mode.clone(),
-            reference_count: context.geometry.reference_count,
-            use_pid: context.use_pid,
-            has_phases: context.has_phases,
-            produced_reference: None,
-            finished: false,
-        })));
+        return crate::begin_krea_legacy_scope(
+            self.descriptor.id,
+            self.device.clone(),
+            &self.memory_contract,
+            context,
+            None,
+        )
+        .map(Some);
         #[cfg(not(feature = "cuda"))]
         Ok(None)
     }

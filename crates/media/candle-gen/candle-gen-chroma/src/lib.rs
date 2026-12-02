@@ -212,15 +212,49 @@ impl Generator for ChromaGenerator {
             context,
             self.load_receipt.as_ref().and_then(|receipt| receipt.tier),
         )?;
-        Ok(Some(Box::new(
-            memory_strategy::ChromaMemoryScope::new_bound(
-                self.descriptor.id,
-                self.device.clone(),
-                &self.memory_contract,
-                context,
-                self.memory_admission.clone(),
-            )?,
-        )))
+        memory_strategy::begin_bound_legacy_request(
+            self.descriptor.id,
+            self.device.clone(),
+            &self.memory_contract,
+            context,
+            self.memory_admission.clone(),
+        )
+        .map(Some)
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        if let Some(receipt) = &self.load_receipt {
+            receipt.ensure_unchanged()?;
+        }
+        if context.use_pid
+            && self
+                .load_receipt
+                .as_ref()
+                .is_none_or(|receipt| receipt.pid.is_none())
+        {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{}: PiD was requested without the loaded PiD artifact receipt",
+                self.descriptor.id
+            )));
+        }
+        memory_strategy::validate_context(
+            self.descriptor.id,
+            &self.memory_contract,
+            context,
+            self.load_receipt.as_ref().and_then(|receipt| receipt.tier),
+        )?;
+        memory_strategy::prepare_bound_execution(
+            self.descriptor.id,
+            self.device.clone(),
+            &self.memory_contract,
+            context,
+            self.memory_admission.clone(),
+        )
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
@@ -248,7 +282,7 @@ impl Generator for ChromaGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-        self.generate_planned(req, &plan, None, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 
     fn generate_planned(
@@ -256,6 +290,61 @@ impl Generator for ChromaGenerator {
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
         scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
+        let observer = scope_observer
+            .as_mut()
+            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
+        self.generate_planned_inner(req, plan, None, observer, on_progress)
+    }
+
+    fn generate_planned_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        self.generate_planned_inner(req, plan, execution, observer, on_progress)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || {
+                candle_gen::execution::unobserved_adapters(
+                    self.adapters.len(),
+                    "candle-gen-chroma/src/lib.rs",
+                );
+            },
+        )
+    }
+}
+
+impl ChromaGenerator {
+    fn generate_planned_inner(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         plan.check_request(&self.descriptor, req)?;
@@ -266,7 +355,10 @@ impl Generator for ChromaGenerator {
         if let Some(receipt) = &self.load_receipt {
             receipt.ensure_unchanged()?;
         }
-        let memory = req.memory.unwrap_or_default();
+        let memory = execution
+            .and_then(|exec| exec.effective_memory_for(req))
+            .or(req.memory)
+            .unwrap_or_default();
         candle_gen::execution::policy("chroma/lib/memory", format!("{memory:?}").into());
         if memory.tile_vae_decode || memory.chunk_attention || memory.stream_transformer_blocks {
             return Err(gen_core::Error::Unsupported(format!(
@@ -281,7 +373,20 @@ impl Generator for ChromaGenerator {
             self.pid_spec.clone(),
             self.adapters.clone(),
         );
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(
+                exec.observer()
+                    .with_decode_validator(memory_strategy::decode_validator(self.descriptor.id)),
+            ),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
         let images = if memory.stage_residency {
             if let Some(warm) = evict_warm_for_staged(&self.components) {
                 release_warm_after_synchronize(&self.device, warm)?;
@@ -488,15 +593,18 @@ pub(crate) fn route_for(variant: ChromaVariant) -> gen_core::RouteRecord {
         ChromaVariant::Hd => gen_core::RouteBindings::generator(descriptor_hd, load_hd)
             .with_render_plan(|spec, req| compile_variant_plan(ChromaVariant::Hd, spec, req))
             .with_memory_registration(HD_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(HD_MEMORY_BEHAVIOR),
+            .with_memory_behavior_registration(HD_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(HD_MEMORY_EXECUTION),
         ChromaVariant::Base => gen_core::RouteBindings::generator(descriptor_base, load_base)
             .with_render_plan(|spec, req| compile_variant_plan(ChromaVariant::Base, spec, req))
             .with_memory_registration(BASE_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR),
+            .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(BASE_MEMORY_EXECUTION),
         ChromaVariant::Flash => gen_core::RouteBindings::generator(descriptor_flash, load_flash)
             .with_render_plan(|spec, req| compile_variant_plan(ChromaVariant::Flash, spec, req))
             .with_memory_registration(FLASH_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(FLASH_MEMORY_BEHAVIOR),
+            .with_memory_behavior_registration(FLASH_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(FLASH_MEMORY_EXECUTION),
     }
     .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
     .with_memory_runtime_facts(memory_strategy::runtime_facts)
@@ -687,14 +795,37 @@ memory_behavior!(HD_MEMORY_BEHAVIOR, CHROMA1_HD_ID);
 memory_behavior!(BASE_MEMORY_BEHAVIOR, CHROMA1_BASE_ID);
 memory_behavior!(FLASH_MEMORY_BEHAVIOR, CHROMA1_FLASH_ID);
 
+macro_rules! memory_execution {
+    ($name:ident, $id:expr) => {
+        const $name: gen_core::MemoryExecutionRegistration =
+            gen_core::MemoryExecutionRegistration {
+                provider_id: $id,
+                valid_fixtures: memory_strategy::registered_valid_fixture,
+                prepare_execution: |spec, contract, context| {
+                    memory_strategy::registered_prepare_execution($id, spec, contract, context)
+                },
+            };
+    };
+}
+
+memory_execution!(HD_MEMORY_EXECUTION, CHROMA1_HD_ID);
+memory_execution!(BASE_MEMORY_EXECUTION, CHROMA1_BASE_ID);
+memory_execution!(FLASH_MEMORY_EXECUTION, CHROMA1_FLASH_ID);
+
 /// Register Chroma's exhaustive weights-free q4/q8/bf16 contract surfaces on every platform.
 pub fn register_memory_contract_surfaces(
     registry: gen_core::ProviderRegistryBuilder,
 ) -> gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(HD_MEMORY_REGISTRATION)
+        .register_memory_behavior(HD_MEMORY_BEHAVIOR)
+        .register_memory_execution(HD_MEMORY_EXECUTION)
         .register_memory_strategy(BASE_MEMORY_REGISTRATION)
+        .register_memory_behavior(BASE_MEMORY_BEHAVIOR)
+        .register_memory_execution(BASE_MEMORY_EXECUTION)
         .register_memory_strategy(FLASH_MEMORY_REGISTRATION)
+        .register_memory_behavior(FLASH_MEMORY_BEHAVIOR)
+        .register_memory_execution(FLASH_MEMORY_EXECUTION)
 }
 
 /// Build the complete explicit Candle Chroma provider catalog.

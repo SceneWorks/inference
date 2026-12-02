@@ -1901,6 +1901,28 @@ impl Generator for Flux2Generator {
         }
     }
 
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        let Some(contract) = self.memory_strategy.as_ref() else {
+            return Ok(None);
+        };
+        memory_strategy::validate_context(contract, context, self.loaded_quant)?;
+        memory_strategy::validate_registered_generator_context(context)?;
+        memory_strategy::prepare_execution_with_lifetimes(
+            self.descriptor.id,
+            self.pipe.device.clone(),
+            contract,
+            context,
+            memory_strategy::flux2_component_lifetimes(self.pipe.variant),
+            Some(self.memory_admission.clone()),
+        )
+        .map(Some)
+    }
+
     fn begin_memory_strategy_request(
         &self,
         context: &gen_core::MemoryRunContext,
@@ -1910,14 +1932,14 @@ impl Generator for Flux2Generator {
         };
         memory_strategy::validate_context(contract, context, self.loaded_quant)?;
         memory_strategy::validate_registered_generator_context(context)?;
-        Ok(Some(Box::new(
-            memory_strategy::Flux2MemoryScope::new_bound(
-                self.pipe.device.clone(),
-                contract,
-                context,
-                self.memory_admission.clone(),
-            )?,
-        )))
+        memory_strategy::begin_bound_legacy_request(
+            self.descriptor.id,
+            self.pipe.device.clone(),
+            contract,
+            context,
+            self.memory_admission.clone(),
+        )
+        .map(Some)
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
@@ -1950,6 +1972,56 @@ impl Generator for Flux2Generator {
         scope: Option<&mut dyn gen_core::MemoryRequestScope>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
+        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
+        let observer = scope_observer
+            .as_mut()
+            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
+        self.generate_planned_inner(req, plan, None, observer, on_progress)
+    }
+
+    fn generate_planned_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        self.generate_planned_inner(req, plan, execution, observer, on_progress)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || self.observe_loaded(),
+        )
+    }
+}
+
+impl Flux2Generator {
+    fn generate_planned_inner(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
         self.validate(req)?;
         plan.check_request(&self.descriptor, req)?;
         if let Some(loaded) = &self.load_binding {
@@ -1959,20 +2031,19 @@ impl Generator for Flux2Generator {
         // resolving defaults into an internal clone; that clone is not a second request.
         let _lifecycle = candle_gen::lock_recover(&self.lifecycle);
         self.memory_admission.consume_for_generate(req)?;
+        let effective_memory = execution
+            .and_then(|exec| exec.effective_memory_for(req))
+            .or(req.memory);
         // Resolve an omitted seed once for the whole request. The same value must drive both the
         // autoregressive caption sampler and diffusion so the persisted recipe is reproducible.
         let mut resolved_req = req.clone();
         resolved_req.seed = Some(plan.base_seed());
+        resolved_req.memory = effective_memory;
         let req = &resolved_req;
-        let stage_residency = req
-            .memory
-            .as_ref()
-            .is_some_and(|memory| memory.stage_residency);
-        let stream_transformer_blocks = req
-            .memory
-            .as_ref()
-            .is_some_and(|memory| memory.stream_transformer_blocks);
-        if req.memory.as_ref().is_some_and(|memory| {
+        let stage_residency = effective_memory.is_some_and(|memory| memory.stage_residency);
+        let stream_transformer_blocks =
+            effective_memory.is_some_and(|memory| memory.stream_transformer_blocks);
+        if effective_memory.is_some_and(|memory| {
             memory.tile_vae_decode || memory.chunk_attention || memory.stream_transformer_blocks
         }) && !stage_residency
         {
@@ -1982,7 +2053,7 @@ impl Generator for Flux2Generator {
             )));
         }
         if req.use_pid()
-            && req.memory.is_some_and(|memory| {
+            && effective_memory.is_some_and(|memory| {
                 memory.tile_vae_decode || memory.chunk_attention || memory.stream_transformer_blocks
             })
         {
@@ -1999,11 +2070,27 @@ impl Generator for Flux2Generator {
         }
         *candle_gen::lock_recover(&self.stream_cancel) = req.cancel.clone();
         *candle_gen::lock_recover(&self.bounded_host_decode) =
-            req.memory.is_some_and(|memory| memory.tile_vae_decode);
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
-        let images = self.residency.run_request_scoped(
+            effective_memory.is_some_and(|memory| memory.tile_vae_decode);
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(exec.observer().with_decode_validator(
+                memory_strategy::decode_validator_for_provider(self.descriptor.id)?,
+            )),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        let driver = self.residency.stage_driver(
+            execution,
+            memory_strategy::flux2_component_lifetimes(self.pipe.variant),
             stage_residency,
             stream_transformer_blocks,
+        )?;
+        let images = driver.run_two_phase(
             &req.cancel,
             req.use_pid(),
             on_progress,
@@ -2067,10 +2154,12 @@ pub(crate) fn route_base(variant: Flux2Variant) -> gen_core::RouteRecord {
         bindings = match variant {
             Flux2Variant::Klein9b => bindings
                 .with_memory_registration(KLEIN_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(KLEIN_MEMORY_BEHAVIOR),
+                .with_memory_behavior_registration(KLEIN_MEMORY_BEHAVIOR)
+                .with_memory_execution_registration(KLEIN_MEMORY_EXECUTION),
             Flux2Variant::Dev => bindings
                 .with_memory_registration(DEV_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(DEV_MEMORY_BEHAVIOR),
+                .with_memory_behavior_registration(DEV_MEMORY_BEHAVIOR)
+                .with_memory_execution_registration(DEV_MEMORY_EXECUTION),
         };
     }
 
@@ -2544,8 +2633,10 @@ pub fn register_memory_contract_surfaces(
     registry
         .register_memory_strategy(KLEIN_MEMORY_REGISTRATION)
         .register_memory_behavior(KLEIN_MEMORY_BEHAVIOR)
+        .register_memory_execution(KLEIN_MEMORY_EXECUTION)
         .register_memory_strategy(DEV_MEMORY_REGISTRATION)
         .register_memory_behavior(DEV_MEMORY_BEHAVIOR)
+        .register_memory_execution(DEV_MEMORY_EXECUTION)
 }
 
 const DEV_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
@@ -2572,6 +2663,20 @@ const KLEIN_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
         provider_id: config::FLUX2_KLEIN_9B_ID,
         valid_fixtures: memory_strategy::registered_valid_fixture,
         begin_request: memory_strategy::registered_begin_request,
+    };
+
+const DEV_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: config::FLUX2_DEV_ID,
+        valid_fixtures: memory_strategy::registered_valid_fixture,
+        prepare_execution: memory_strategy::registered_prepare_execution,
+    };
+
+const KLEIN_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: config::FLUX2_KLEIN_9B_ID,
+        valid_fixtures: memory_strategy::registered_valid_fixture,
+        prepare_execution: memory_strategy::registered_prepare_execution,
     };
 
 /// Build the complete explicit Candle FLUX.2 provider catalog.

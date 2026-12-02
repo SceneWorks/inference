@@ -217,6 +217,45 @@ pub(crate) fn registered_begin_request(
     )
 }
 
+pub(crate) fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        PROVIDER_ID,
+        spec,
+        contract,
+        context,
+        registered_execution,
+    )
+}
+
+fn registered_execution(
+    provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _loaded_tier: gen_core::MemoryNumericTier,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    candle_gen_flux::memory_strategy::reference_backbone_execution(
+        provider_id,
+        candle_core::Device::Cpu,
+        contract,
+        context,
+    )
+    .map(Some)
+}
+
+pub(crate) fn pulid_memory_execution() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
+        provider_id: PROVIDER_ID,
+        valid_fixtures: registered_valid_fixture,
+        prepare_execution: registered_prepare_execution,
+    }
+}
+
 pub(crate) const PULID_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
     gen_core::MemoryRegistration {
         provider_id: PROVIDER_ID,

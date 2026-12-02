@@ -653,6 +653,19 @@ impl Generator for Supra2Image {
     fn memory_strategy_safety_check(&self, context: &MemoryRunContext) -> MemorySafetyDecision {
         memory_strategy::safety(&self.spec, &self.memory, context)
     }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        if let MemorySafetyDecision::Reject { reason } = self.memory_strategy_safety_check(context)
+        {
+            return Err(gen_core::Error::Unsupported(reason));
+        }
+        Ok(None)
+    }
 }
 
 fn footprint(spec: &LoadSpec) -> gen_core::Result<PerComponentBytes> {

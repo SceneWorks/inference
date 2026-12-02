@@ -753,6 +753,18 @@ impl Generator for MossImageGenerator {
         };
         decision
     }
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &MemoryRunContext,
+        _plan: Option<&RenderPlan>,
+    ) -> gen_core::Result<Option<MemoryRunHandle<'_>>> {
+        if let MemorySafetyDecision::Reject { reason } = self.memory_strategy_safety_check(context)
+        {
+            return Err(gen_core::Error::Unsupported(reason));
+        }
+        Ok(None)
+    }
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
         let edit_req = req
             .extensions

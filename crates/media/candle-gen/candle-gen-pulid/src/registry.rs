@@ -144,6 +144,9 @@ pub(crate) fn route_pulid_flux() -> RouteRecord {
                     .with_memory_registration(crate::memory_strategy::PULID_MEMORY_REGISTRATION)
                     .with_memory_behavior_registration(
                         crate::memory_strategy::PULID_MEMORY_BEHAVIOR,
+                    )
+                    .with_memory_execution_registration(
+                        crate::memory_strategy::pulid_memory_execution(),
                     );
             }
             bindings
@@ -297,15 +300,46 @@ impl Generator for PulidFluxGenerator {
         scope: Option<&mut dyn gen_core::MemoryRequestScope>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
+        let observer = scope_observer
+            .as_mut()
+            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
+        self.generate_planned_with_execution(req, plan, None, observer, on_progress)
+    }
+
+    fn generate_planned_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        self.generate_planned_with_execution(req, plan, execution, observer, on_progress)
+            .map(|completed| completed.generation)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
         self.descriptor
             .capabilities
             .validate_request(self.descriptor.id, req)?;
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         let (pulid_req, reference) = pulid_req_and_ref(req)?;
-        self.model.generate_planned_with_scope_and_execution_report(
+        self.model.generate_planned_with_execution_and_report(
             &pulid_req,
             reference,
             plan,
-            scope,
+            execution,
+            observer,
             on_progress,
         )
     }

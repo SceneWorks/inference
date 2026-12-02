@@ -108,8 +108,10 @@ pub fn register_memory_contract_surfaces(
     registry
         .register_memory_strategy(memory_strategy::BASE_MEMORY_REGISTRATION)
         .register_memory_behavior(memory_strategy::BASE_MEMORY_BEHAVIOR_REGISTRATION)
+        .register_memory_execution(memory_strategy::base_memory_execution_registration())
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
         .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR_REGISTRATION)
+        .register_memory_execution(memory_strategy::memory_execution_registration())
 }
 
 /// Build the complete explicit Candle FLUX 3 provider catalog.

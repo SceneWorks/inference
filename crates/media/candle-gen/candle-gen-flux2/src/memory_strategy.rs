@@ -10,10 +10,10 @@ use candle_gen::candle_core::Device;
 use candle_gen::gen_core::{
     self, GenerationMemory, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
     MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryGeometry,
-    MemoryMode, MemoryNumericTier, MemoryPhase, MemoryPrerequisiteScope, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, PerComponentBytes, Precision, Quant,
-    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    MemoryMode, MemoryNumericTier, MemoryPrerequisiteScope, MemoryProviderContract,
+    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunHandle,
+    MemorySafetyDecision, MemoryStrategy, PerComponentBytes, Precision, PreparedMemoryExecution,
+    Quant, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
     RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
     RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
     RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
@@ -23,7 +23,9 @@ use candle_gen::gen_core::{
     TransformerComponent, WeightsSource,
 };
 #[cfg(test)]
-use candle_gen::gen_core::{MemoryFormulaKind, MemoryStrategyCapability, MemoryStrategySupport};
+use candle_gen::gen_core::{
+    MemoryFormulaKind, MemoryStrategyCapability, MemoryStrategySupport, PhaseObserver,
+};
 use std::sync::{Arc, Mutex};
 
 fn selected_encoder_discovery_roots(
@@ -1188,6 +1190,25 @@ impl Flux2AdmissionRegistry {
         context: &MemoryRunContext,
         expected_memory: Option<GenerationMemory>,
     ) -> gen_core::Result<u64> {
+        self.begin_inner(contract, context, expected_memory, true)
+    }
+
+    fn begin_execution(
+        &self,
+        contract: &MemoryProviderContract,
+        context: &MemoryRunContext,
+        expected_memory: Option<GenerationMemory>,
+    ) -> gen_core::Result<u64> {
+        self.begin_inner(contract, context, expected_memory, false)
+    }
+
+    fn begin_inner(
+        &self,
+        contract: &MemoryProviderContract,
+        context: &MemoryRunContext,
+        expected_memory: Option<GenerationMemory>,
+        require_pre_approved: bool,
+    ) -> gen_core::Result<u64> {
         if contract.provider_id != self.provider_id {
             return Err(gen_core::Error::Unsupported(format!(
                 "{}: memory contract belongs to {}",
@@ -1201,17 +1222,20 @@ impl Flux2AdmissionRegistry {
                 self.provider_id
             )));
         }
-        let approved = state.approved_context.take().ok_or_else(|| {
-            gen_core::Error::Unsupported(format!(
-                "{}: memory request begin skipped the safety handshake",
-                self.provider_id
-            ))
-        })?;
-        if approved != *context {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: memory context changed after safety approval",
-                self.provider_id
-            )));
+        match state.approved_context.take() {
+            Some(approved) if approved != *context => {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: memory context changed after safety approval",
+                    self.provider_id
+                )));
+            }
+            None if require_pre_approved => {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: memory request begin skipped the safety handshake",
+                    self.provider_id
+                )));
+            }
+            _ => {}
         }
         state.next_token = state.next_token.wrapping_add(1).max(1);
         let token = state.next_token;
@@ -1249,6 +1273,46 @@ impl Flux2AdmissionRegistry {
                 "{}: request changed while configuring memory admission",
                 self.provider_id
             )));
+        }
+        active.binding = Some(binding);
+        Ok(())
+    }
+
+    fn configure_execution(
+        &self,
+        token: u64,
+        execution: &PreparedMemoryExecution,
+        request: &GenerationRequest,
+    ) -> gen_core::Result<()> {
+        let mut state = candle_gen::lock_recover(&self.inner);
+        let active = state.active.as_mut().ok_or_else(|| {
+            gen_core::Error::Unsupported(format!(
+                "{}: memory execution guard is no longer active",
+                self.provider_id
+            ))
+        })?;
+        let effective_memory = execution.effective_memory_for(request);
+        let mut binding = Flux2RequestBinding::from_request(request);
+        binding.memory = effective_memory;
+        if active.token != token
+            || active.consumed
+            || binding.geometry != active.context.geometry
+            || binding.use_pid != active.context.use_pid
+            || binding.has_phases != active.context.has_phases
+            || !same_ladder(effective_memory, active.expected_memory)
+        {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{}: stale or changed memory execution request",
+                self.provider_id
+            )));
+        }
+        if let Some(existing) = active.binding.as_ref() {
+            if existing.request_address != binding.request_address {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: stale, reused, or already-configured memory token",
+                    self.provider_id
+                )));
+            }
         }
         active.binding = Some(binding);
         Ok(())
@@ -1320,227 +1384,228 @@ impl Flux2AdmissionRegistry {
     }
 }
 
-pub struct Flux2MemoryScope {
-    device: Device,
-    provider_id: String,
-    decode_tile_edges: Vec<u32>,
-    decode_overlaps: Vec<u32>,
-    attention_chunk_sizes: Vec<u32>,
-    base_transformer_blocks: u32,
-    geometry: MemoryGeometry,
-    memory: Option<GenerationMemory>,
-    transformer_window: Option<u32>,
-    use_pid: bool,
-    has_phases: bool,
-    admission: Option<Flux2AdmissionRegistry>,
-    token: Option<u64>,
-    finished: bool,
-}
-
-impl Flux2MemoryScope {
-    pub fn new(
-        device: Device,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-    ) -> Self {
-        let decode = contract
-            .capability(MemoryStrategy::BoundedDecode)
-            .expect("FLUX.2 contract publishes bounded decode");
-        let attention = contract
-            .capability(MemoryStrategy::BoundedAttention)
-            .expect("FLUX.2 contract publishes bounded attention");
-        Self {
-            device,
-            provider_id: contract.provider_id.clone(),
-            decode_tile_edges: decode.parameters.decode_tile_edges.clone(),
-            decode_overlaps: decode.parameters.decode_overlaps.clone(),
-            attention_chunk_sizes: attention.parameters.attention_chunk_sizes.clone(),
-            base_transformer_blocks: profile(&contract.provider_id)
-                .expect("validated FLUX.2 provider contract")
-                .base_transformer_blocks,
-            geometry: context.geometry,
-            memory: contract.generation_memory(&context.selection),
-            transformer_window: contract
-                .engages(
-                    context.selection.strategy,
-                    MemoryStrategy::BoundedTransformerResidency,
-                )
-                .then_some(context.selection.parameters.transformer_window_size)
-                .flatten(),
-            use_pid: context.use_pid,
-            has_phases: context.has_phases,
-            admission: None,
-            token: None,
-            finished: false,
+fn same_ladder(actual: Option<GenerationMemory>, expected: Option<GenerationMemory>) -> bool {
+    match (actual, expected) {
+        (None, None) => true,
+        (Some(lhs), Some(rhs)) => {
+            lhs.stage_residency == rhs.stage_residency
+                && lhs.tile_vae_decode == rhs.tile_vae_decode
+                && lhs.decode_tile_edge == rhs.decode_tile_edge
+                && lhs.decode_overlap == rhs.decode_overlap
+                && lhs.chunk_attention == rhs.chunk_attention
+                && lhs.attention_chunk_size == rhs.attention_chunk_size
+                && lhs.stream_transformer_blocks == rhs.stream_transformer_blocks
+                && lhs.transformer_window_size == rhs.transformer_window_size
         }
-    }
-
-    pub(crate) fn new_bound(
-        device: Device,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-        admission: Flux2AdmissionRegistry,
-    ) -> gen_core::Result<Self> {
-        let token = admission.begin(
-            contract,
-            context,
-            contract.generation_memory(&context.selection),
-        )?;
-        let mut scope = Self::new(device, contract, context);
-        scope.admission = Some(admission);
-        scope.token = Some(token);
-        Ok(scope)
-    }
-
-    fn active(&self) -> gen_core::Result<()> {
-        if self.finished {
-            Err(gen_core::Error::Msg(format!(
-                "{}: memory request scope is already finished",
-                self.provider_id
-            )))
-        } else {
-            Ok(())
-        }
+        _ => false,
     }
 }
 
-impl MemoryRequestScope for Flux2MemoryScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        self.active()?;
-        if request.use_pid() != self.use_pid
-            || request.width != self.geometry.width
-            || request.height != self.geometry.height
-            || request.count != self.geometry.batch
-            || request.image_reference_count() != self.geometry.reference_count
-            || request.frames.unwrap_or(1) != self.geometry.frames
-            || request
-                .features
-                .phases
-                .as_ref()
-                .is_some_and(|phases| !phases.is_empty())
-                != self.has_phases
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: request route or geometry changed after admission",
-                self.provider_id
-            )));
-        }
-        request.memory = self.memory;
-        if let (Some(admission), Some(token)) = (&self.admission, self.token) {
-            admission.configure(token, request)?;
-        }
-        Ok(())
-    }
+pub(crate) fn flux2_component_lifetimes(variant: Flux2Variant) -> gen_core::ComponentLifetimes {
+    gen_core::ComponentLifetimes::from_residency_surface(
+        &crate::route_base(variant).structure.residency,
+    )
+}
 
-    fn enter_phase(&mut self, _phase: MemoryPhase) -> gen_core::Result<()> {
-        self.active()
-    }
-
-    fn leave_phase(&mut self, _phase: MemoryPhase) -> gen_core::Result<()> {
-        self.active()
-    }
-
-    fn configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        geometry: MemoryGeometry,
-    ) -> gen_core::Result<()> {
-        self.active()?;
-        if geometry != self.geometry {
+pub(crate) fn decode_validator(
+    provider_id: &'static str,
+    decode_tile_edges: &'static [u32],
+    decode_overlaps: &'static [u32],
+) -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
+    move |use_pid, tile_edge, overlap| {
+        if use_pid {
             return Err(gen_core::Error::Unsupported(format!(
-                "{}: decode geometry changed after admission",
-                self.provider_id
-            )));
-        }
-        if self.use_pid {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: PiD has no admitted FLUX.2 VAE decode plan",
-                self.provider_id
+                "{provider_id}: PiD has no admitted FLUX.2 VAE decode plan"
             )));
         }
         candle_gen::request_scope::validate_r2_decode_domain_with_overlaps(
-            &self.provider_id,
+            provider_id,
             &gen_core::KL2D_FLUX2_TILING_LAW,
-            &self.decode_tile_edges,
-            &self.decode_overlaps,
+            decode_tile_edges,
+            decode_overlaps,
             Some(tile_edge),
             Some(overlap),
         )
     }
+}
 
-    fn configure_attention(&mut self, chunk_size: u32) -> gen_core::Result<()> {
-        self.active()?;
-        if self.attention_chunk_sizes.contains(&chunk_size) {
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: attention chunk size is not in {:?}, got {chunk_size}",
-                self.provider_id, self.attention_chunk_sizes
-            )))
-        }
-    }
+pub(crate) fn decode_validator_for_provider(
+    provider_id: &'static str,
+) -> gen_core::Result<impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static> {
+    let prof = profile(provider_id)?;
+    Ok(decode_validator(
+        provider_id,
+        prof.decode_tile_edges,
+        prof.decode_overlaps,
+    ))
+}
 
-    fn materialize_transformer_window(
-        &mut self,
-        first_block: u32,
-        block_count: u32,
-    ) -> gen_core::Result<()> {
-        self.active()?;
-        let Some(window) = self.transformer_window else {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: bounded transformer residency was not selected",
-                self.provider_id
-            )));
-        };
-        if window == 0 || block_count == 0 || !first_block.is_multiple_of(window) {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: invalid transformer window {block_count} at {first_block}",
-                self.provider_id
-            )));
-        }
-        if first_block >= self.base_transformer_blocks {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: transformer window starts past the {}-block base",
-                self.provider_id, self.base_transformer_blocks
-            )));
-        }
-        let expected = window.min(self.base_transformer_blocks - first_block);
-        if block_count == expected {
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: admitted window {window} requires {expected} blocks at {first_block}, got {block_count}",
-                self.provider_id
-            )))
-        }
-    }
-
-    fn finish(&mut self, _outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        self.active()?;
-        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-        )
-        .map_err(gen_core::Error::from)?;
-        if let (Some(admission), Some(token)) = (&self.admission, self.token) {
-            admission.finish(token)?;
-        }
-        self.finished = true;
-        Ok(())
+fn provider_id_static(provider_id: &str) -> gen_core::Result<&'static str> {
+    match provider_id {
+        FLUX2_DEV_ID => Ok(FLUX2_DEV_ID),
+        FLUX2_KLEIN_9B_ID => Ok(FLUX2_KLEIN_9B_ID),
+        _ => Err(gen_core::Error::Unsupported(format!(
+            "unknown FLUX.2 memory provider {provider_id}"
+        ))),
     }
 }
 
-impl Drop for Flux2MemoryScope {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-            );
-            if let (Some(admission), Some(token)) = (&self.admission, self.token) {
-                admission.abandon(token);
-            }
-            self.finished = true;
+fn configure_flux2_legacy_scope(
+    provider_id: &'static str,
+    device: Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<candle_gen::request_scope::CandleRequestScopeConfig> {
+    let profile = profile(provider_id)?;
+    let attention = contract
+        .capability(MemoryStrategy::BoundedAttention)
+        .expect("FLUX.2 contract publishes bounded attention");
+    let expected_chunk_sizes = attention.parameters.attention_chunk_sizes.clone();
+    let expected_has_phases = context.has_phases;
+    let mut cfg = candle_gen::request_scope::CandleRequestScopeConfig::new(
+        provider_id,
+        device,
+        context.geometry,
+        contract.generation_memory(&context.selection),
+        context.use_pid,
+        profile.base_transformer_blocks as usize,
+        decode_validator(
+            provider_id,
+            profile.decode_tile_edges,
+            profile.decode_overlaps,
+        ),
+    )?;
+    cfg.attention_chunk_size = contract
+        .engages(context.selection.strategy, MemoryStrategy::BoundedAttention)
+        .then_some(
+            context
+                .selection
+                .parameters
+                .attention_chunk_size
+                .unwrap_or(ATTENTION_CHUNK_SIZE),
+        );
+    cfg.transformer_window = contract
+        .engages(
+            context.selection.strategy,
+            MemoryStrategy::BoundedTransformerResidency,
+        )
+        .then_some(context.selection.parameters.transformer_window_size)
+        .flatten();
+    cfg.set_request_validator(move |request| {
+        let _ = &expected_chunk_sizes;
+        let actual_has_phases = request
+            .features
+            .phases
+            .as_ref()
+            .is_some_and(|phases| !phases.is_empty());
+        if actual_has_phases != expected_has_phases {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: request phases changed after admission"
+            )));
         }
+        Ok(())
+    });
+    Ok(cfg)
+}
+
+pub(crate) fn begin_bound_legacy_request(
+    provider_id: &'static str,
+    device: Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    admission: Flux2AdmissionRegistry,
+) -> gen_core::Result<Box<dyn MemoryRequestScope>> {
+    let expected_memory = contract.generation_memory(&context.selection);
+    let token = admission.begin(contract, context, expected_memory)?;
+    let mut cfg = match configure_flux2_legacy_scope(provider_id, device.clone(), contract, context)
+    {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            admission.abandon(token);
+            return Err(err);
+        }
+    };
+    let configure_admission = admission.clone();
+    cfg.set_post_configure_hook(move |request| configure_admission.configure(token, request));
+    let finish_admission = admission.clone();
+    let finish_device = device;
+    Ok(Box::new(
+        candle_gen::request_scope::CandleRequestScopeCore::with_outcome_cleanup(
+            cfg,
+            move |_outcome| {
+                if let Err(err) = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(finish_device.clone()),
+                )
+                .map_err(gen_core::Error::from)
+                {
+                    finish_admission.abandon(token);
+                    return Err(err);
+                }
+                finish_admission.finish(token)
+            },
+        ),
+    ))
+}
+
+pub(crate) fn prepare_execution_with_lifetimes(
+    provider_id: &'static str,
+    device: Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    lifetimes: gen_core::ComponentLifetimes,
+    admission: Option<Flux2AdmissionRegistry>,
+) -> gen_core::Result<MemoryRunHandle<'static>> {
+    let profile = profile(provider_id)?;
+    let expected_has_phases = context.has_phases;
+    let mut plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        provider_id,
+        device.clone(),
+        contract,
+        context,
+    )?
+    .with_component_lifetimes(Some(lifetimes))
+    .with_transformer_blocks(profile.base_transformer_blocks as usize)?
+    .with_request_validator(move |request| {
+        let actual_has_phases = request
+            .features
+            .phases
+            .as_ref()
+            .is_some_and(|phases| !phases.is_empty());
+        if actual_has_phases != expected_has_phases {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: request phases changed after admission"
+            )));
+        }
+        Ok(())
+    });
+
+    if let Some(admission) = admission {
+        let expected_memory = contract.generation_memory(&context.selection);
+        let token = admission.begin_execution(contract, context, expected_memory)?;
+        let configure_admission = admission.clone();
+        plan = plan.with_on_apply(move |execution, request| {
+            configure_admission.configure_execution(token, execution, request)
+        });
+        let cleanup_admission = admission;
+        let cleanup_device = device;
+        Ok(plan.into_handle_with_action(move |_outcome| {
+            if let Err(err) = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(cleanup_device.clone()),
+            )
+            .map_err(gen_core::Error::from)
+            {
+                cleanup_admission.abandon(token);
+                return Err(err);
+            }
+            cleanup_admission.finish(token)
+        }))
+    } else {
+        Ok(plan.into_handle_with_action(move |_outcome| {
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+            )
+            .map_err(gen_core::Error::from)
+        }))
     }
 }
 
@@ -1560,16 +1625,55 @@ pub fn registered_valid_fixture(
     gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
+pub fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let provider_id = provider_id_static(&contract.provider_id)?;
+    gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        provider_id,
+        spec,
+        contract,
+        context,
+        registered_execution,
+    )
+}
+
+fn registered_execution(
+    provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _loaded_tier: MemoryNumericTier,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let variant = match provider_id {
+        FLUX2_DEV_ID => Flux2Variant::Dev,
+        FLUX2_KLEIN_9B_ID => Flux2Variant::Klein9b,
+        _ => {
+            return Err(gen_core::Error::Unsupported(format!(
+                "unknown FLUX.2 memory provider {provider_id}"
+            )))
+        }
+    };
+    prepare_execution_with_lifetimes(
+        provider_id,
+        Device::Cpu,
+        contract,
+        context,
+        flux2_component_lifetimes(variant),
+        None,
+    )
+    .map(Some)
+}
+
 pub fn registered_begin_request(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
 ) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    let provider_id = if contract.provider_id == FLUX2_DEV_ID {
-        FLUX2_DEV_ID
-    } else {
-        FLUX2_KLEIN_9B_ID
-    };
+    let provider_id = provider_id_static(&contract.provider_id)?;
     gen_core::standard_begin_request(
         &MEMORY_PROFILE,
         provider_id,
@@ -1581,22 +1685,26 @@ pub fn registered_begin_request(
 }
 
 fn registered_scope(
-    _provider_id: &'static str,
+    provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     _loaded_tier: MemoryNumericTier,
 ) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    Ok(Some(Box::new(Flux2MemoryScope::new(
-        Device::Cpu,
-        contract,
-        context,
-    ))))
+    Ok(Some(Box::new(
+        candle_gen::request_scope::CandleRequestScopeCore::new(configure_flux2_legacy_scope(
+            provider_id,
+            Device::Cpu,
+            contract,
+            context,
+        )?),
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_gen::gen_core::MemoryRunOutcome;
     use std::path::PathBuf;
 
     /// sc-22727: `selected_encoder_discovery_roots` widened confinement to the Hugging Face cache
@@ -2373,29 +2481,42 @@ mod tests {
 
     #[test]
     fn klein_scope_rejects_unsupported_tiled_candidate_and_block_domain() {
-        let contract = klein_provider_contract(&spec()).unwrap();
+        let spec = spec();
+        let contract = klein_provider_contract(&spec).unwrap();
         let context = registered_valid_fixture(
-            &spec(),
+            &spec,
             &contract,
             MemoryStrategy::BoundedTransformerResidency,
         )
         .unwrap()
         .remove(0)
         .context;
-        let mut scope = Flux2MemoryScope::new(Device::Cpu, &contract, &context);
-        assert!(scope.configure_decode(768, 128, context.geometry).is_err());
-        assert!(scope
-            .configure_decode(
+        let handle = registered_prepare_execution(&spec, &contract, &context)
+            .unwrap()
+            .unwrap();
+        let mut observer = handle
+            .execution()
+            .observer()
+            .with_decode_validator(decode_validator(
+                FLUX2_KLEIN_9B_ID,
+                KLEIN_DECODE_TILE_EDGES,
+                KLEIN_DECODE_OVERLAPS,
+            ));
+        assert!(observer
+            .on_configure_decode(768, 128, context.geometry)
+            .is_err());
+        assert!(observer
+            .on_configure_decode(
                 KLEIN_DECODE_TILE_EDGE,
                 KLEIN_DECODE_OVERLAP,
                 context.geometry,
             )
             .is_ok());
-        assert!(scope
-            .materialize_transformer_window(KLEIN_BASE_TRANSFORMER_BLOCKS, 1)
+        assert!(observer
+            .on_materialize_transformer_window(KLEIN_BASE_TRANSFORMER_BLOCKS, 1)
             .is_err());
-        assert!(scope
-            .materialize_transformer_window(KLEIN_BASE_TRANSFORMER_BLOCKS - 1, 1)
+        assert!(observer
+            .on_materialize_transformer_window(KLEIN_BASE_TRANSFORMER_BLOCKS - 1, 1)
             .is_ok());
     }
 
@@ -2490,12 +2611,19 @@ mod tests {
             .remove(0)
             .context;
         let registry = Flux2AdmissionRegistry::new(FLUX2_DEV_ID);
+        let lifetimes = flux2_component_lifetimes(Flux2Variant::Dev);
 
         let wrong_provider = Flux2AdmissionRegistry::new("not_flux2_dev");
         wrong_provider.approve(&context).unwrap();
-        assert!(
-            Flux2MemoryScope::new_bound(Device::Cpu, &contract, &context, wrong_provider,).is_err()
-        );
+        assert!(prepare_execution_with_lifetimes(
+            FLUX2_DEV_ID,
+            Device::Cpu,
+            &contract,
+            &context,
+            lifetimes.clone(),
+            Some(wrong_provider),
+        )
+        .is_err());
 
         let manual_memory = contract.generation_memory(&context.selection).unwrap();
         let manual = GenerationRequest {
@@ -2506,15 +2634,26 @@ mod tests {
         assert!(registry.consume_for_generate(&manual).is_err());
 
         assert!(
-            Flux2MemoryScope::new_bound(Device::Cpu, &contract, &context, registry.clone(),)
-                .is_err(),
+            begin_bound_legacy_request(
+                FLUX2_DEV_ID,
+                Device::Cpu,
+                &contract,
+                &context,
+                registry.clone(),
+            )
+            .is_err(),
             "begin without safety approval must fail"
         );
 
-        registry.approve(&context).unwrap();
-        let mut unconfigured =
-            Flux2MemoryScope::new_bound(Device::Cpu, &contract, &context, registry.clone())
-                .unwrap();
+        let mut unconfigured = prepare_execution_with_lifetimes(
+            FLUX2_DEV_ID,
+            Device::Cpu,
+            &contract,
+            &context,
+            lifetimes.clone(),
+            Some(registry.clone()),
+        )
+        .unwrap();
         assert!(registry
             .consume_for_generate(&GenerationRequest {
                 prompt: "unconfigured".to_owned(),
@@ -2524,15 +2663,23 @@ mod tests {
         unconfigured.finish(MemoryRunOutcome::Canceled).unwrap();
 
         registry.approve(&context).unwrap();
-        let mut scope =
-            Flux2MemoryScope::new_bound(Device::Cpu, &contract, &context, registry.clone())
-                .unwrap();
+        let mut handle = prepare_execution_with_lifetimes(
+            FLUX2_DEV_ID,
+            Device::Cpu,
+            &contract,
+            &context,
+            lifetimes,
+            Some(registry.clone()),
+        )
+        .unwrap();
         let mut request = GenerationRequest {
             prompt: "bound".to_owned(),
             ..Default::default()
         };
-        scope.configure_request(&mut request).unwrap();
-        let copied = request.clone();
+        handle.apply_to_request(&mut request).unwrap();
+        handle.validate_admitted_request(&request).unwrap();
+        let mut copied = request.clone();
+        assert!(handle.apply_to_request(&mut copied).is_err());
         assert!(registry.consume_for_generate(&copied).is_err());
 
         request.width /= 2;
@@ -2545,7 +2692,7 @@ mod tests {
 
         registry.consume_for_generate(&request).unwrap();
         assert!(registry.consume_for_generate(&request).is_err());
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
     }
 }
 

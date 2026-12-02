@@ -1002,6 +1002,23 @@ impl QwenEdit {
         references: &[Image],
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
+        self.generate_with_memory_context_with_execution(
+            context,
+            None,
+            req,
+            references,
+            on_progress,
+        )
+    }
+
+    pub(crate) fn generate_with_memory_context_with_execution(
+        &self,
+        context: &MemoryRunContext,
+        execution: Option<&candle_gen::gen_core::PreparedMemoryExecution>,
+        req: &QwenEditRequest,
+        references: &[Image],
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
         let (image, pag) = run_edit_request(
             &self.lifecycle,
             || {
@@ -1028,7 +1045,7 @@ impl QwenEdit {
                     )
                     .map_err(|error| CandleError::Msg(error.to_string()))?;
                     validate_memory_request(context, contract, spec, req, references.len())?;
-                    self.generate_inner(req, references, on_progress)
+                    self.generate_inner_with_execution(req, references, execution, on_progress)
                 })
             },
             || sync_device(&self.device),
@@ -1089,6 +1106,16 @@ impl QwenEdit {
         references: &[Image],
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(Image, Option<candle_gen::gen_core::PagExecutionReport>)> {
+        self.generate_inner_with_execution(req, references, None, on_progress)
+    }
+
+    fn generate_inner_with_execution(
+        &self,
+        req: &QwenEditRequest,
+        references: &[Image],
+        execution: Option<&candle_gen::gen_core::PreparedMemoryExecution>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<(Image, Option<candle_gen::gen_core::PagExecutionReport>)> {
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
@@ -1110,9 +1137,13 @@ impl QwenEdit {
                     .into(),
             ));
         }
-        let (image, actual_steps) = self.residency.run_request_scoped(
+        let driver = self.residency.stage_driver(
+            execution,
+            crate::memory_strategy::qwen_component_lifetimes(),
             stage_residency,
             memory.stream_transformer_blocks,
+        )?;
+        let (image, actual_steps) = driver.run_two_phase(
             &req.cancel,
             false,
             on_progress,

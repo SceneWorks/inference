@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use candle_gen::gen_core::{
     self, Conditioning, GenerationOutput, GenerationRequest, Generator, Image, LoadSpec,
-    MemoryGeometry, MemoryPhase, MemoryRequestScope, MemoryRunContext, MemorySafetyDecision,
-    ModelDescriptor, Progress, WeightsSource,
+    MemoryRequestScope, MemoryRunContext, MemorySafetyDecision, ModelDescriptor, Progress,
+    WeightsSource,
 };
 
 use crate::control_fun::{
@@ -86,64 +86,6 @@ struct ActiveEditAdmission {
     model: QwenEdit,
 }
 
-struct QwenEditMemoryScope {
-    inner: crate::memory_strategy::QwenMemoryScope,
-    active_admission: Arc<Mutex<Option<ActiveEditAdmission>>>,
-}
-
-impl QwenEditMemoryScope {
-    fn clear_admission(&self) {
-        *candle_gen::lock_recover(&self.active_admission) = None;
-    }
-}
-
-impl Drop for QwenEditMemoryScope {
-    fn drop(&mut self) {
-        self.clear_admission();
-    }
-}
-
-impl MemoryRequestScope for QwenEditMemoryScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        self.inner.configure_request(request)
-    }
-
-    fn enter_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
-        self.inner.enter_phase(phase)
-    }
-
-    fn leave_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
-        self.inner.leave_phase(phase)
-    }
-
-    fn configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        geometry: MemoryGeometry,
-    ) -> gen_core::Result<()> {
-        self.inner.configure_decode(tile_edge, overlap, geometry)
-    }
-
-    fn configure_attention(&mut self, chunk_size: u32) -> gen_core::Result<()> {
-        self.inner.configure_attention(chunk_size)
-    }
-
-    fn materialize_transformer_window(
-        &mut self,
-        first_block: u32,
-        block_count: u32,
-    ) -> gen_core::Result<()> {
-        self.inner
-            .materialize_transformer_window(first_block, block_count)
-    }
-
-    fn finish(&mut self, outcome: gen_core::MemoryRunOutcome) -> gen_core::Result<()> {
-        self.clear_admission();
-        self.inner.finish(outcome)
-    }
-}
-
 struct QwenEditGenerator {
     descriptor: ModelDescriptor,
     paths: QwenEditPaths,
@@ -156,11 +98,88 @@ struct QwenEditGenerator {
 }
 
 impl QwenEditGenerator {
+    fn stage_admitted_edit_model(
+        &self,
+        context: &MemoryRunContext,
+    ) -> gen_core::Result<
+        Option<(
+            candle_gen::candle_core::Device,
+            &gen_core::MemoryProviderContract,
+        )>,
+    > {
+        let Some(contract) = self.memory_contract.as_ref() else {
+            return Ok(None);
+        };
+        let mut slot = candle_gen::lock_recover(&self.active_admission);
+        if slot.is_some() {
+            return Err(gen_core::Error::Msg(format!(
+                "{}: an admitted memory request scope is already active on this generator",
+                self.descriptor.id
+            )));
+        }
+        let admitted_model =
+            QwenEdit::load_with_memory_context(&self.paths, &self.loaded_spec, context)
+                .map_err(gen_core::Error::from)?;
+        let device = admitted_model.device().clone();
+        *slot = Some(ActiveEditAdmission {
+            context: context.clone(),
+            model: admitted_model,
+        });
+        Ok(Some((device, contract)))
+    }
+
+    fn observe_loaded(&self) {
+        candle_gen::execution::policy("qwen/edit_route", self.descriptor.id.into());
+        candle_gen::execution::policy("qwen/lightning", format!("{}", self.lightning).into());
+    }
+
+    fn generate_planned_checked(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        self.validate(req)?;
+        plan.check_request(&self.descriptor, req)?;
+        plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(exec.observer().with_decode_validator(
+                crate::memory_strategy::qwen_decode_validator(self.descriptor.id),
+            )),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let _run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        self.generate_report_inner(req, execution, on_progress)
+    }
+
     fn generate_report_inner(
         &self,
         request: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
+        let effective_memory = execution
+            .and_then(|exec| exec.effective_memory_for(request))
+            .or(request.memory);
+        let merged_request;
+        let request = if effective_memory != request.memory {
+            merged_request = {
+                let mut cloned = request.clone();
+                cloned.memory = effective_memory;
+                cloned
+            };
+            &merged_request
+        } else {
+            request
+        };
         self.validate(request)?;
         let references = extract_edit_references(request, self.descriptor.id)?;
         let default_steps = if self.lightning {
@@ -188,8 +207,9 @@ impl QwenEditGenerator {
                 )));
             }
             let edit_req = build_edit_request(request, steps, guidance, base_seed, self.lightning);
-            return admitted.model.generate_with_memory_context_with_report(
+            return admitted.model.generate_with_memory_context_with_execution(
                 &admitted.context,
+                execution,
                 &edit_req,
                 &references,
                 on_progress,
@@ -254,39 +274,62 @@ impl Generator for QwenEditGenerator {
         MemorySafetyDecision::from_validation(validated)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + '_>>> {
-        let Some(contract) = self.memory_contract.as_ref() else {
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        if self.memory_contract.is_none() {
+            return Ok(None);
+        }
+        candle_gen::request_scope::admit(self.memory_strategy_safety_check(context))?;
+        let Some((device, contract)) = self.stage_admitted_edit_model(context)? else {
             return Ok(None);
         };
-        let mut slot = candle_gen::lock_recover(&self.active_admission);
-        if slot.is_some() {
-            return Err(gen_core::Error::Msg(format!(
-                "{}: an admitted memory request scope is already active on this generator",
-                self.descriptor.id
-            )));
-        }
-        let admitted_model =
-            QwenEdit::load_with_memory_context(&self.paths, &self.loaded_spec, context)
-                .map_err(gen_core::Error::from)?;
-        let device = admitted_model.device().clone();
-        *slot = Some(ActiveEditAdmission {
-            context: context.clone(),
-            model: admitted_model,
-        });
-        drop(slot);
-        let inner = crate::memory_strategy::QwenMemoryScope::new(
+        let cleanup_admission = Arc::clone(&self.active_admission);
+        let sync_device = device.clone();
+        crate::memory_strategy::prepare_qwen_execution_with_action(
             self.descriptor.id,
             device,
             contract,
             context,
-        );
-        Ok(Some(Box::new(QwenEditMemoryScope {
-            inner,
-            active_admission: Arc::clone(&self.active_admission),
-        })))
+            move |_| {
+                *candle_gen::lock_recover(&cleanup_admission) = None;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
+                )
+                .map_err(gen_core::Error::from)
+            },
+        )
+    }
+
+    fn begin_memory_strategy_request(
+        &self,
+        context: &MemoryRunContext,
+    ) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + '_>>> {
+        let Some((device, contract)) = self.stage_admitted_edit_model(context)? else {
+            return Ok(None);
+        };
+        let cfg = crate::memory_strategy::qwen_legacy_scope_config(
+            self.descriptor.id,
+            device.clone(),
+            contract,
+            context,
+        )?;
+        let cleanup_admission = Arc::clone(&self.active_admission);
+        Ok(Some(Box::new(
+            candle_gen::request_scope::CandleRequestScopeCore::with_outcome_cleanup(
+                cfg,
+                move |_| {
+                    *candle_gen::lock_recover(&cleanup_admission) = None;
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+                    )
+                    .map_err(gen_core::Error::from)
+                },
+            ),
+        )))
     }
 
     fn generate_with_execution_report(
@@ -294,10 +337,7 @@ impl Generator for QwenEditGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_with(self, req, on_progress, || {
-            candle_gen::execution::policy("qwen/edit_route", self.descriptor.id.into());
-            candle_gen::execution::policy("qwen/lightning", format!("{}", self.lightning).into());
-        })
+        candle_gen::execution::capture_with(self, req, on_progress, || self.observe_loaded())
     }
 
     fn generate_planned(
@@ -311,7 +351,21 @@ impl Generator for QwenEditGenerator {
         plan.check_request(&self.descriptor, req)?;
         plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
         let _run = gen_core::RenderRun::new(plan, &req.cancel, scope);
-        self.generate_report_inner(req, on_progress)
+        self.generate_report_inner(req, None, on_progress)
+    }
+
+    fn generate_planned_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        self.generate_planned_checked(req, plan, execution, observer, on_progress)
     }
 
     fn generate_planned_with_execution_report(
@@ -322,9 +376,27 @@ impl Generator for QwenEditGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
         candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            candle_gen::execution::policy("qwen/edit_route", self.descriptor.id.into());
-            candle_gen::execution::policy("qwen/lightning", format!("{}", self.lightning).into());
+            self.observe_loaded()
         })
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || self.observe_loaded(),
+        )
     }
 
     fn validate(&self, request: &GenerationRequest) -> gen_core::Result<()> {
@@ -354,7 +426,7 @@ impl Generator for QwenEditGenerator {
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        let report = self.generate_report_inner(request, on_progress)?;
+        let report = self.generate_report_inner(request, None, on_progress)?;
         report.output.ok_or_else(|| {
             gen_core::Error::Msg(format!("{}: produced no output", self.descriptor.id))
         })
@@ -519,6 +591,38 @@ struct QwenFunControlGenerator {
     model: QwenFunControl,
 }
 
+impl QwenFunControlGenerator {
+    fn observe_loaded(&self) {
+        candle_gen::execution::policy("qwen/control_route", self.descriptor.id.into());
+    }
+
+    fn generate_planned_inner(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        self.validate(req)?;
+        plan.check_request(&self.descriptor, req)?;
+        plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(exec.observer()),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let _run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        self.generate(req, on_progress)
+            .map(gen_core::GenerationReport::from_output)
+    }
+}
+
 impl Generator for QwenFunControlGenerator {
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
@@ -529,9 +633,7 @@ impl Generator for QwenFunControlGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_with(self, req, on_progress, || {
-            candle_gen::execution::policy("qwen/control_route", self.descriptor.id.into());
-        })
+        candle_gen::execution::capture_with(self, req, on_progress, || self.observe_loaded())
     }
 
     fn generate_planned(
@@ -549,6 +651,20 @@ impl Generator for QwenFunControlGenerator {
             .map(gen_core::GenerationReport::from_output)
     }
 
+    fn generate_planned_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        self.generate_planned_inner(req, plan, execution, observer, on_progress)
+    }
+
     fn generate_planned_with_execution_report(
         &self,
         req: &GenerationRequest,
@@ -557,8 +673,27 @@ impl Generator for QwenFunControlGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
         candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            candle_gen::execution::policy("qwen/control_route", self.descriptor.id.into());
+            self.observe_loaded()
         })
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || self.observe_loaded(),
+        )
     }
 
     fn validate(&self, request: &GenerationRequest) -> gen_core::Result<()> {
@@ -819,11 +954,6 @@ mod tests {
             MemorySafetyDecision::Accept
         );
 
-        let mut scope = generator
-            .begin_memory_strategy_request(&context)
-            .expect("begin_memory_strategy_request succeeds")
-            .expect("staged-residency edit contract opens a request scope");
-
         let ref_img = Image {
             width: 64,
             height: 64,
@@ -843,17 +973,21 @@ mod tests {
             cancel,
             ..Default::default()
         };
-        scope
-            .configure_request(&mut req)
-            .expect("scope configures staged-residency request");
+        let mut handle = generator
+            .prepare_memory_execution(&req, &context, None)
+            .expect("prepare_memory_execution succeeds")
+            .expect("staged-residency edit contract opens a memory run handle");
+        handle
+            .apply_to_request(&mut req)
+            .expect("handle configures staged-residency request");
         let staged_memory = req
             .memory
-            .expect("scope attaches staged-residency GenerationMemory");
+            .expect("handle attaches staged-residency GenerationMemory");
         assert!(staged_memory.stage_residency);
 
-        // Both direct generate() and generate_planned() execute through the admitted
-        // QwenEdit::generate_with_memory_context_with_report path, passing memory-authority
-        // validation and hitting the early cancel fence inside generate_inner.
+        // Both direct generate() and generate_planned_with_memory_execution() execute through the
+        // admitted QwenEdit::generate_with_memory_context_with_execution path, passing
+        // memory-authority validation and hitting the early cancel fence inside generate_inner.
         let direct_err = generator
             .generate(&req, &mut |_| {})
             .expect_err("pre-cancelled request should stop at generate_inner cancel fence");
@@ -867,19 +1001,25 @@ mod tests {
             .expect("plan compiles")
             .expect("plan returned");
         let planned_err = generator
-            .generate_planned(&req, &plan, Some(&mut *scope), &mut |_| {})
+            .generate_planned_with_memory_execution(
+                &req,
+                &plan,
+                Some(handle.execution()),
+                None,
+                &mut |_| {},
+            )
             .expect_err("pre-cancelled planned request should stop at generate_inner cancel fence");
         assert!(
             matches!(planned_err, gen_core::Error::Canceled),
             "expected Canceled from planned admitted path, got: {planned_err}"
         );
 
-        // Tampering with memory controls inside an active scope is still rejected by
+        // Tampering with memory controls inside an active execution handle is still rejected by
         // QwenEdit's concrete validate_memory_request check.
         req.memory = None;
         let drifted_err = generator
             .generate(&req, &mut |_| {})
-            .expect_err("memory control drift inside active scope must fail closed");
+            .expect_err("memory control drift inside active execution must fail closed");
         assert!(
             drifted_err
                 .to_string()
@@ -887,16 +1027,16 @@ mod tests {
             "unexpected drift error: {drifted_err}"
         );
 
-        // Finishing the scope releases the admitted context; constrained memory without a
-        // scope is once again rejected by validate_memory_authority.
-        scope
+        // Finishing the handle releases the admitted context; constrained memory without a
+        // handle is once again rejected by validate_memory_authority.
+        handle
             .finish(gen_core::MemoryRunOutcome::Canceled)
-            .expect("finish scope succeeds");
-        drop(scope);
+            .expect("finish handle succeeds");
+        drop(handle);
         req.memory = Some(staged_memory);
         let unadmitted_err = generator
             .generate(&req, &mut |_| {})
-            .expect_err("constrained memory outside a scope must be rejected");
+            .expect_err("constrained memory outside a handle must be rejected");
         assert!(
             unadmitted_err
                 .to_string()

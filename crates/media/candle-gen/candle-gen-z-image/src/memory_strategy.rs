@@ -1028,6 +1028,47 @@ pub(crate) fn control_contract(
     }
 }
 
+pub(crate) fn z_image_decode_validator(
+    provider_id: &'static str,
+) -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
+    move |use_pid, tile_edge, overlap| {
+        if use_pid {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: PiD uses an alternate decoder whose explicit tile plan is not yet wired"
+            )));
+        }
+        candle_gen::request_scope::validate_r2_decode_domain(
+            provider_id,
+            &gen_core::KL2D_16CH_TILING_LAW,
+            &[DECODE_TILE_EDGE],
+            DECODE_OVERLAP,
+            Some(tile_edge),
+            Some(overlap),
+        )
+    }
+}
+
+pub(crate) fn prepare_execution(
+    provider_id: &'static str,
+    device: Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    candle_gen::request_scope::prepare_candle_execution(
+        MemorySafetyDecision::Accept,
+        provider_id,
+        device,
+        contract,
+        context,
+        move |mut plan| {
+            plan.execution.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
+            plan.with_transformer_blocks(
+                candle_transformers::models::z_image::transformer::Config::z_image_turbo().n_layers,
+            )
+        },
+    )
+}
+
 pub(crate) fn request_scope(
     provider_id: &'static str,
     device: Device,
@@ -1041,21 +1082,7 @@ pub(crate) fn request_scope(
         contract.generation_memory(&context.selection),
         context.use_pid,
         candle_transformers::models::z_image::transformer::Config::z_image_turbo().n_layers,
-        move |use_pid, tile_edge, overlap| {
-            if use_pid {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{provider_id}: PiD uses an alternate decoder whose explicit tile plan is not yet wired"
-                )));
-            }
-            candle_gen::request_scope::validate_r2_decode_domain(
-                provider_id,
-                &gen_core::KL2D_16CH_TILING_LAW,
-                &[DECODE_TILE_EDGE],
-                DECODE_OVERLAP,
-                Some(tile_edge),
-                Some(overlap),
-            )
-        },
+        z_image_decode_validator(provider_id),
     )?;
     config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
     config.transformer_window = contract
@@ -1200,6 +1227,32 @@ pub(crate) fn registered_valid_fixture(
         &MEMORY_PROFILE
     };
     gen_core::standard_registered_valid_fixture(profile, spec, contract, strategy)
+}
+
+pub(crate) fn registered_prepare_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        provider_id,
+        spec,
+        contract,
+        context,
+        registered_execution_handle,
+    )
+}
+
+fn registered_execution_handle(
+    provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _loaded_tier: MemoryNumericTier,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution(provider_id, Device::Cpu, contract, context)
 }
 
 pub(crate) fn registered_begin_request(
@@ -2511,6 +2564,62 @@ mod tests {
         assert!(scope.configure_request(&mut overflow).is_err());
         scope.finish(MemoryRunOutcome::Complete).unwrap();
         assert!(scope.configure_request(&mut prefix).is_err());
+    }
+
+    #[test]
+    fn execution_handle_applies_exact_parameters_and_validates_hooks() {
+        use gen_core::PhaseObserver as _;
+
+        let spec = spec();
+        let contract = provider_contract(crate::MODEL_ID, &spec).unwrap();
+        let mut context = context(&contract);
+        context.geometry.batch = 3;
+        let mut handle =
+            (crate::TURBO_MEMORY_EXECUTION.prepare_execution)(&spec, &contract, &context)
+                .unwrap()
+                .expect("registered execution must construct the Candle execution handle");
+        let mut prefix = GenerationRequest {
+            width: 768,
+            height: 768,
+            count: 1,
+            ..Default::default()
+        };
+        handle.apply_to_request(&mut prefix).unwrap();
+        assert_eq!(
+            prefix.memory,
+            generation_memory(&contract, context.selection)
+        );
+        {
+            let mut observer = handle
+                .execution()
+                .observer()
+                .with_decode_validator(z_image_decode_validator(crate::MODEL_ID));
+            observer
+                .on_configure_decode(
+                    DECODE_TILE_EDGE,
+                    DECODE_OVERLAP,
+                    MemoryGeometry {
+                        batch: 1,
+                        ..context.geometry
+                    },
+                )
+                .unwrap();
+            observer
+                .on_configure_attention(ATTENTION_CHUNK_SIZE)
+                .unwrap();
+            observer.on_materialize_transformer_window(0, 4).unwrap();
+            assert!(observer.on_materialize_transformer_window(1, 4).is_err());
+        }
+        let mut overflow = GenerationRequest {
+            width: 768,
+            height: 768,
+            count: 4,
+            ..Default::default()
+        };
+        assert!(handle.apply_to_request(&mut overflow).is_err());
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
+        assert!(handle.apply_to_request(&mut prefix).is_err());
+        assert!(handle.finish(MemoryRunOutcome::Complete).is_err());
     }
 
     #[test]

@@ -137,7 +137,8 @@ impl KolorsGenerator {
         &self,
         req: &GenerationRequest,
         plan: Option<&gen_core::RenderPlan>,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         self.validate(req)?;
@@ -145,7 +146,22 @@ impl KolorsGenerator {
             plan.check_request(&self.descriptor, req)?;
             plan.check_load_compatible(&self.loaded_spec)?;
         }
-        let mut run = plan.map(|plan| gen_core::RenderRun::new(plan, &req.cancel, scope));
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(
+                exec.observer()
+                    .with_decode_validator(memory_strategy::decode_validator(MODEL_ID)),
+            ),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let mut run = plan.map(|plan| {
+            gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer)
+        });
         // A pre-canceled request must not trigger the lazy multi-gigabyte component load. Render
         // has additional checkpoints after request setup, at every image, and before decode.
         if req.cancel.is_cancelled() {
@@ -156,7 +172,10 @@ impl KolorsGenerator {
             seal.ensure_unchanged()?;
         }
         let _lifecycle = candle_gen::lock_recover(&self.lifecycle);
-        let memory = req.memory.unwrap_or_default();
+        let memory = execution
+            .and_then(|exec| exec.effective_memory_for(req))
+            .or(req.memory)
+            .unwrap_or_default();
         if memory.tile_vae_decode || memory.chunk_attention || memory.stream_transformer_blocks {
             return Err(gen_core::Error::Unsupported(
                 "kolors: Decode, Attention, and Transformer memory strategies are Missing".into(),
@@ -412,9 +431,15 @@ impl Generator for KolorsGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         if let Some(plan) = compile_kolors_for_mode(&self.loaded_spec, req, false)? {
-            return self.generate_planned(req, &plan, None, on_progress);
+            return self.generate_planned_with_memory_execution(
+                req,
+                &plan,
+                None,
+                None,
+                on_progress,
+            );
         }
-        let output = self.run_generate(req, None, None, on_progress)?;
+        let output = self.run_generate(req, None, None, None, on_progress)?;
         Ok(gen_core::GenerationReport::from_output(output))
     }
 
@@ -425,7 +450,28 @@ impl Generator for KolorsGenerator {
         scope: Option<&mut dyn gen_core::MemoryRequestScope>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
-        let output = self.run_generate(req, Some(plan), scope, on_progress)?;
+        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
+        let observer = scope_observer
+            .as_mut()
+            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
+        let output = self.run_generate(req, Some(plan), None, observer, on_progress)?;
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.low_res_start = plan.low_res_start_execution_report("f32", 4, "base_unet")?;
+        Ok(report)
+    }
+
+    fn generate_planned_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        let output = self.run_generate(req, Some(plan), execution, observer, on_progress)?;
         let mut report = gen_core::GenerationReport::from_output(output);
         report.low_res_start = plan.low_res_start_execution_report("f32", 4, "base_unet")?;
         Ok(report)
@@ -443,6 +489,35 @@ impl Generator for KolorsGenerator {
             req,
             plan,
             scope,
+            on_progress,
+            || {
+                candle_gen::execution::unobserved_adapters(
+                    self.adapters.len(),
+                    "candle-gen-kolors/src/lib.rs",
+                );
+            },
+        )?;
+        gen_core::generator::CompletedGeneration::new(
+            completed.generation,
+            completed.execution,
+            self.descriptor(),
+        )
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        let completed = candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
             on_progress,
             || {
                 candle_gen::execution::unobserved_adapters(
@@ -508,12 +583,33 @@ impl Generator for KolorsGenerator {
         seal.ensure_unchanged()?;
         let tier = seal.tier();
         memory_strategy::validate_context(&self.memory_contract, context, tier)?;
-        Ok(Some(Box::new(memory_strategy::KolorsMemoryScope::new(
+        memory_strategy::begin_bound_legacy_request(
             self.device.clone(),
             &self.memory_contract,
             context,
             self.memory_admission.clone(),
-        )?)))
+        )
+        .map(Some)
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        let seal = self.load_seal.as_ref().ok_or_else(|| {
+            gen_core::Error::Unsupported("kolors: physical load seal is unavailable".into())
+        })?;
+        seal.ensure_unchanged()?;
+        let tier = seal.tier();
+        memory_strategy::validate_context(&self.memory_contract, context, tier)?;
+        memory_strategy::prepare_bound_execution(
+            self.device.clone(),
+            &self.memory_contract,
+            context,
+            self.memory_admission.clone(),
+        )
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
@@ -775,7 +871,8 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
             .with_render_plan(compile_kolors)
             .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
             .with_memory_registration(memory_strategy::memory_registration())
-            .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR),
+            .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(memory_strategy::memory_execution()),
     }
 }
 
@@ -795,7 +892,8 @@ pub(crate) fn route_ip_composed() -> gen_core::RouteRecord {
     route.bindings = gen_core::RouteBindings::default()
         .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
         .with_composed_memory_registration(memory_strategy::IP_MEMORY_REGISTRATION)
-        .with_memory_behavior_registration(memory_strategy::IP_MEMORY_BEHAVIOR);
+        .with_memory_behavior_registration(memory_strategy::IP_MEMORY_BEHAVIOR)
+        .with_memory_execution_registration(memory_strategy::ip_memory_execution());
     route
 }
 
@@ -819,7 +917,8 @@ pub(crate) fn route_control_composed() -> gen_core::RouteRecord {
     route.bindings = gen_core::RouteBindings::default()
         .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
         .with_composed_memory_registration(memory_strategy::CONTROL_MEMORY_REGISTRATION)
-        .with_memory_behavior_registration(memory_strategy::CONTROL_MEMORY_BEHAVIOR);
+        .with_memory_behavior_registration(memory_strategy::CONTROL_MEMORY_BEHAVIOR)
+        .with_memory_execution_registration(memory_strategy::control_memory_execution());
     route
 }
 
@@ -856,10 +955,13 @@ pub fn register_memory_contract_surfaces(
     registry
         .register_memory_strategy(memory_strategy::memory_registration())
         .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR)
+        .register_memory_execution(memory_strategy::memory_execution())
         .register_composed_memory_strategy(memory_strategy::IP_MEMORY_REGISTRATION)
         .register_memory_behavior(memory_strategy::IP_MEMORY_BEHAVIOR)
+        .register_memory_execution(memory_strategy::ip_memory_execution())
         .register_composed_memory_strategy(memory_strategy::CONTROL_MEMORY_REGISTRATION)
         .register_memory_behavior(memory_strategy::CONTROL_MEMORY_BEHAVIOR)
+        .register_memory_execution(memory_strategy::control_memory_execution())
 }
 
 /// Build the complete explicit Candle Kolors provider catalog.

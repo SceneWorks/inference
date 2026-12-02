@@ -96,7 +96,8 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
                 .with_memory_runtime_facts(memory_strategy::runtime_facts)
                 .with_memory_registration(memory_strategy::BASE_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR),
+                .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR)
+                .with_memory_execution_registration(BASE_MEMORY_EXECUTION),
         ),
         Variant::Aesthetic => (
             "anima-aesthetic",
@@ -105,7 +106,8 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
                 .with_memory_runtime_facts(memory_strategy::runtime_facts)
                 .with_memory_registration(memory_strategy::AESTHETIC_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(AESTHETIC_MEMORY_BEHAVIOR),
+                .with_memory_behavior_registration(AESTHETIC_MEMORY_BEHAVIOR)
+                .with_memory_execution_registration(AESTHETIC_MEMORY_EXECUTION),
         ),
         Variant::Turbo => (
             "anima-turbo",
@@ -114,7 +116,8 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
                 .with_memory_runtime_facts(memory_strategy::runtime_facts)
                 .with_memory_registration(memory_strategy::TURBO_MEMORY_REGISTRATION)
-                .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR),
+                .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR)
+                .with_memory_execution_registration(TURBO_MEMORY_EXECUTION),
         ),
     };
 
@@ -297,155 +300,6 @@ enum AnimaHeavyPhase {
     Staged(Box<loader::AnimaRenderComponents>),
 }
 
-struct AnimaMemoryScope {
-    memory: Option<gen_core::GenerationMemory>,
-    geometry: gen_core::MemoryGeometry,
-    use_pid: bool,
-    has_phases: bool,
-    cleanup: Box<dyn FnMut() -> gen_core::Result<()>>,
-    lifecycle: AnimaMemoryLifecycle,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AnimaMemoryLifecycle {
-    Active,
-    CleanupPending,
-    Complete,
-}
-
-impl AnimaMemoryScope {
-    fn new(
-        contract: &gen_core::MemoryProviderContract,
-        context: &gen_core::MemoryRunContext,
-        device: Device,
-    ) -> Self {
-        Self::with_cleanup(
-            contract,
-            context,
-            Box::new(move || {
-                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                    &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
-                )
-                .map_err(gen_core::Error::from)
-            }),
-        )
-    }
-
-    fn with_cleanup(
-        contract: &gen_core::MemoryProviderContract,
-        context: &gen_core::MemoryRunContext,
-        cleanup: Box<dyn FnMut() -> gen_core::Result<()>>,
-    ) -> Self {
-        Self {
-            memory: contract.generation_memory(&context.selection),
-            geometry: context.geometry,
-            use_pid: context.use_pid,
-            has_phases: context.has_phases,
-            cleanup,
-            lifecycle: AnimaMemoryLifecycle::Active,
-        }
-    }
-
-    fn active(&self) -> gen_core::Result<()> {
-        if self.lifecycle != AnimaMemoryLifecycle::Active {
-            Err(gen_core::Error::Msg(
-                "anima memory request scope is already finished".to_owned(),
-            ))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn cleanup_pending(&mut self) -> gen_core::Result<()> {
-        debug_assert_eq!(self.lifecycle, AnimaMemoryLifecycle::CleanupPending);
-        match (self.cleanup)() {
-            Ok(()) => {
-                self.lifecycle = AnimaMemoryLifecycle::Complete;
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
-    }
-}
-
-impl gen_core::MemoryRequestScope for AnimaMemoryScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        self.active()?;
-        let geometry = gen_core::MemoryGeometry {
-            width: request.width,
-            height: request.height,
-            batch: request.count,
-            frames: request.frames.unwrap_or(1),
-            reference_count: request.image_reference_count(),
-        };
-        let phases_present = request.features.phases.is_some();
-        let has_phases = request
-            .features
-            .phases
-            .as_ref()
-            .is_some_and(|phases| !phases.is_empty());
-        if geometry != self.geometry
-            || !request.conditioning.is_empty()
-            || request.use_pid() != self.use_pid
-            || phases_present != self.has_phases
-            || has_phases != self.has_phases
-        {
-            return Err(gen_core::Error::Unsupported(
-                "anima: request route, geometry, or conditioning changed after memory admission"
-                    .to_owned(),
-            ));
-        }
-        request.memory = self.memory;
-        Ok(())
-    }
-
-    fn enter_phase(&mut self, _phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
-        self.active()
-    }
-    fn leave_phase(&mut self, _phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
-        self.active()
-    }
-    fn configure_decode(
-        &mut self,
-        _: u32,
-        _: u32,
-        _: gen_core::MemoryGeometry,
-    ) -> gen_core::Result<()> {
-        self.active()?;
-        Err(gen_core::Error::Unsupported(
-            "anima: bounded decode is not implemented".to_owned(),
-        ))
-    }
-    fn configure_attention(&mut self, _: u32) -> gen_core::Result<()> {
-        self.active()?;
-        Err(gen_core::Error::Unsupported(
-            "anima: bounded attention is not implemented".to_owned(),
-        ))
-    }
-    fn materialize_transformer_window(&mut self, _: u32, _: u32) -> gen_core::Result<()> {
-        self.active()?;
-        Err(gen_core::Error::Unsupported(
-            "anima: transformer block streaming is not implemented".to_owned(),
-        ))
-    }
-    fn finish(&mut self, _outcome: gen_core::MemoryRunOutcome) -> gen_core::Result<()> {
-        self.active()?;
-        self.lifecycle = AnimaMemoryLifecycle::CleanupPending;
-        self.cleanup_pending()
-    }
-}
-
-impl Drop for AnimaMemoryScope {
-    fn drop(&mut self) {
-        if self.lifecycle == AnimaMemoryLifecycle::Active {
-            self.lifecycle = AnimaMemoryLifecycle::CleanupPending;
-        }
-        if self.lifecycle == AnimaMemoryLifecycle::CleanupPending {
-            let _ = self.cleanup_pending();
-        }
-    }
-}
-
 pub fn load_base(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
     load_variant(spec, Variant::Base)
 }
@@ -618,11 +472,32 @@ impl Generator for Anima {
         {
             return Err(gen_core::Error::Unsupported(reason));
         }
-        Ok(Some(Box::new(AnimaMemoryScope::new(
+        memory_strategy::begin_legacy_request(
+            self.descriptor.id,
+            self.device.clone(),
             contract,
             context,
+        )
+        .map(Some)
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        let Some(contract) = self.memory_contract.as_ref() else {
+            return Ok(None);
+        };
+        let decision = self.memory_strategy_safety_check(context);
+        memory_strategy::prepare_execution(
+            self.descriptor.id,
             self.device.clone(),
-        ))))
+            contract,
+            context,
+            decision,
+        )
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
@@ -650,7 +525,7 @@ impl Generator for Anima {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-        self.generate_planned(req, &plan, None, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 
     fn generate_planned(
@@ -658,6 +533,61 @@ impl Generator for Anima {
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
         scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
+        let observer = scope_observer
+            .as_mut()
+            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
+        self.generate_planned_inner(req, plan, None, observer, on_progress)
+    }
+
+    fn generate_planned_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        self.generate_planned_inner(req, plan, execution, observer, on_progress)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || {
+                candle_gen::execution::unobserved_adapters(
+                    self.adapters.len(),
+                    "candle-gen-anima/src/lib.rs",
+                );
+            },
+        )
+    }
+}
+
+impl Anima {
+    fn generate_planned_inner(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         plan.check_request(&self.descriptor, req)?;
@@ -669,7 +599,10 @@ impl Generator for Anima {
         candle_gen::execution::policy("anima/lib/cfg_on", format!("{cfg_on:?}").into());
         let negative = req.negative_prompt.clone().unwrap_or_default();
 
-        let stage_residency = req.memory.is_some_and(|memory| memory.stage_residency);
+        let effective_memory = execution
+            .and_then(|exec| exec.effective_memory_for(req))
+            .or(req.memory);
+        let stage_residency = effective_memory.is_some_and(|memory| memory.stage_residency);
         candle_gen::execution::policy(
             "anima/lib/stage_residency",
             format!("{stage_residency:?}").into(),
@@ -680,12 +613,26 @@ impl Generator for Anima {
                 self.descriptor.id
             )));
         }
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
-        let images = self.residency.run_request_scoped(
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(exec.observer()),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        let driver = self.residency.stage_driver(
+            execution,
+            memory_strategy::anima_component_lifetimes(),
             stage_residency,
             false,
+        )?;
+        let images = driver.run_two_phase(
             &req.cancel,
-            false,
+            req.use_pid(),
             on_progress,
             |text| {
                 run.begin_conditioning()
@@ -879,6 +826,9 @@ pub fn register_memory_contract_surfaces(
         .register_memory_behavior(BASE_MEMORY_BEHAVIOR)
         .register_memory_behavior(AESTHETIC_MEMORY_BEHAVIOR)
         .register_memory_behavior(TURBO_MEMORY_BEHAVIOR)
+        .register_memory_execution(BASE_MEMORY_EXECUTION)
+        .register_memory_execution(AESTHETIC_MEMORY_EXECUTION)
+        .register_memory_execution(TURBO_MEMORY_EXECUTION)
 }
 
 const BASE_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
@@ -900,6 +850,38 @@ const TURBO_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
         provider_id: "anima_turbo",
         valid_fixtures: memory_strategy::registered_valid_fixture,
         begin_request: memory_strategy::registered_begin_request,
+    };
+
+const BASE_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: "anima_base",
+        valid_fixtures: memory_strategy::registered_valid_fixture,
+        prepare_execution: |spec, contract, context| {
+            memory_strategy::registered_prepare_execution("anima_base", spec, contract, context)
+        },
+    };
+
+const AESTHETIC_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: "anima_aesthetic",
+        valid_fixtures: memory_strategy::registered_valid_fixture,
+        prepare_execution: |spec, contract, context| {
+            memory_strategy::registered_prepare_execution(
+                "anima_aesthetic",
+                spec,
+                contract,
+                context,
+            )
+        },
+    };
+
+const TURBO_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: "anima_turbo",
+        valid_fixtures: memory_strategy::registered_valid_fixture,
+        prepare_execution: |spec, contract, context| {
+            memory_strategy::registered_prepare_execution("anima_turbo", spec, contract, context)
+        },
     };
 
 /// Build the complete explicit Candle Anima provider catalog.
@@ -1354,7 +1336,7 @@ mod tests {
 
     #[test]
     fn memory_scope_binds_request_axes_and_retries_failed_cleanup_only_on_drop() {
-        use gen_core::{GenerationPhase, MemoryRequestScope, MemoryRunOutcome};
+        use gen_core::{GenerationPhase, MemoryRunOutcome};
         use std::cell::Cell;
         use std::rc::Rc;
 
@@ -1371,34 +1353,38 @@ mod tests {
         .context;
         let cleanup_calls = Rc::new(Cell::new(0));
         let cleanup_calls_for_scope = Rc::clone(&cleanup_calls);
-        let mut scope = AnimaMemoryScope::with_cleanup(
+        let mut handle = memory_strategy::prepare_execution_with_cleanup(
+            "anima_base",
+            Device::Cpu,
             &contract,
             &context,
-            Box::new(move || {
+            move |_| {
                 let calls = cleanup_calls_for_scope.get() + 1;
                 cleanup_calls_for_scope.set(calls);
                 (calls > 1)
                     .then_some(())
                     .ok_or_else(|| gen_core::Error::Msg("injected synchronize failure".to_owned()))
-            }),
-        );
+            },
+        )
+        .unwrap()
+        .expect("anima execution handle");
         let exact = || gen_core::MemoryBehaviorFixture::new(context.clone()).request;
         let mut admitted = exact();
-        scope.configure_request(&mut admitted).unwrap();
+        handle.apply_to_request(&mut admitted).unwrap();
 
         let mut pid = exact();
         pid.features.pid = Some(candle_gen::gen_core::PidParams::enabled());
-        assert!(scope.configure_request(&mut pid).is_err());
+        assert!(handle.apply_to_request(&mut pid).is_err());
         let mut phases = exact();
         phases.features.phases = Some(vec![GenerationPhase {
             steps: 1,
             guidance: None,
             adapters: Vec::new(),
         }]);
-        assert!(scope.configure_request(&mut phases).is_err());
+        assert!(handle.apply_to_request(&mut phases).is_err());
         let mut empty_phases = exact();
         empty_phases.features.phases = Some(Vec::new());
-        assert!(scope.configure_request(&mut empty_phases).is_err());
+        assert!(handle.apply_to_request(&mut empty_phases).is_err());
         let mut conditioning = exact();
         conditioning
             .conditioning
@@ -1410,21 +1396,21 @@ mod tests {
                 },
                 strength: None,
             });
-        assert!(scope.configure_request(&mut conditioning).is_err());
+        assert!(handle.apply_to_request(&mut conditioning).is_err());
 
-        assert!(scope
+        assert!(handle
             .finish(MemoryRunOutcome::Error {
                 message: "synthetic request failure".to_owned(),
             })
             .is_err());
-        assert!(scope.configure_request(&mut exact()).is_err());
-        assert!(scope.finish(MemoryRunOutcome::Complete).is_err());
+        assert!(handle.apply_to_request(&mut exact()).is_err());
+        assert!(handle.finish(MemoryRunOutcome::Complete).is_err());
         assert_eq!(
             cleanup_calls.get(),
             1,
             "failed finish must not retry cleanup inline"
         );
-        drop(scope);
+        drop(handle);
         assert_eq!(
             cleanup_calls.get(),
             2,

@@ -17,7 +17,7 @@ use candle_gen::gen_core::{
     self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture,
     MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryFormulaVariable, MemoryMode,
     MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, Precision, Quant, ResidentRequestMemory,
+    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, Precision, Quant, ResidentRequestMemory,
     RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
     RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
     RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
@@ -1154,6 +1154,26 @@ pub(crate) fn safety_check(
     gen_core::standard_safety_check(&MEMORY_PROFILE, contract, context, bf16_tier(quant))
 }
 
+pub(crate) fn prepare_execution(
+    provider_id: &'static str,
+    device: Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    transformer_blocks: usize,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    candle_gen::request_scope::prepare_candle_execution(
+        MemorySafetyDecision::Accept,
+        provider_id,
+        device,
+        contract,
+        context,
+        move |mut plan| {
+            plan.execution.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
+            plan.with_transformer_blocks(transformer_blocks)
+        },
+    )
+}
+
 pub(crate) fn request_scope(
     provider_id: &'static str,
     device: Device,
@@ -1215,6 +1235,32 @@ pub(crate) fn validate_direct_operation_identity(
         context.geometry.width,
         context.geometry.height
     )))
+}
+
+pub(crate) fn registered_prepare_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        provider_id,
+        spec,
+        contract,
+        context,
+        registered_execution_handle,
+    )
+}
+
+fn registered_execution_handle(
+    provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _loaded_tier: MemoryNumericTier,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution(provider_id, Device::Cpu, contract, context, 42)
 }
 
 pub(crate) fn registered_begin_request(
@@ -2576,6 +2622,11 @@ mod tests {
             };
 
             let (contract, context) = route(crate::MODEL_ID);
+            registered_prepare_execution(crate::MODEL_ID, &load_spec, &contract, &context)
+                .unwrap_or_else(|error| {
+                    panic!("{mode:?} must be admitted on the quality provider: {error}")
+                })
+                .expect("SenseNova always installs an execution handle");
             registered_begin_request(crate::MODEL_ID, &load_spec, &contract, &context)
                 .unwrap_or_else(|error| {
                     panic!("{mode:?} must be admitted on the quality provider: {error}")
@@ -2583,6 +2634,13 @@ mod tests {
                 .expect("SenseNova always installs a request scope");
 
             let (contract, context) = route(crate::MODEL_ID_FAST);
+            assert!(registered_prepare_execution(
+                crate::MODEL_ID_FAST,
+                &load_spec,
+                &contract,
+                &context
+            )
+            .is_err());
             let refusal =
                 registered_begin_request(crate::MODEL_ID_FAST, &load_spec, &contract, &context)
                     .err()
