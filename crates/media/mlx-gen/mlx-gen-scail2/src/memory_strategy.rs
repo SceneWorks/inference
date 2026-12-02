@@ -509,7 +509,9 @@ pub(crate) struct PreparedMemory {
 }
 
 impl PreparedMemory {
-    pub(crate) fn prepare(spec: &LoadSpec) -> gen_core::Result<Self> {
+    fn capture_verified_artifacts(
+        spec: &LoadSpec,
+    ) -> gen_core::Result<(Vec<AdapterReceipt>, ArtifactReceipt, MemoryNumericTier)> {
         validate_load_spec(spec)?;
         spec.validate_prepared_file_pins()?;
         let adapters = spec
@@ -530,23 +532,35 @@ impl PreparedMemory {
                 artifact.tier.directory()
             )));
         }
-        let runtime = RouteMemoryRuntimeFacts {
+        Ok((adapters, artifact, tier))
+    }
+
+    fn runtime_facts_from_parts(
+        spec: &LoadSpec,
+        artifact: &ArtifactReceipt,
+        adapters_present: bool,
+    ) -> RouteMemoryRuntimeFacts {
+        RouteMemoryRuntimeFacts {
             asset_facts: artifact.facts,
             resident_components: Vec::new(),
             replace_resident_components: false,
             include_overlay_variable: None,
-            calibration_override: Some(production_calibration_identity(spec, !adapters.is_empty())),
+            calibration_override: Some(production_calibration_identity(spec, adapters_present)),
             streamable_override: None,
             phase_facts_override: None,
-            architecture_facts_override: None,
+            architecture_facts_override: Some(architecture_facts(spec)),
             resolved_quant_override: None,
-        };
-        let mut contract = crate::pipeline::route_scail2().derive_memory_contract_with_overrides(
+        }
+    }
+
+    pub(crate) fn prepare(spec: &LoadSpec) -> gen_core::Result<Self> {
+        let (adapters, artifact, tier) = Self::capture_verified_artifacts(spec)?;
+        let runtime = Self::runtime_facts_from_parts(spec, &artifact, !adapters.is_empty());
+        let contract = crate::pipeline::route_scail2().derive_memory_contract_with_overrides(
             spec,
             RouteMemoryDerivationMode::Production,
             runtime,
         )?;
-        contract.architecture_facts = architecture_facts(spec);
         let structural_evidence = build_structural_evidence(&artifact, &adapters, tier);
         structural_evidence.validate()?;
         Ok(Self {
@@ -982,6 +996,23 @@ pub(crate) fn scail2_memory_contract_spec() -> RouteMemoryContractSpec {
         default_engagement_exclusions: &[],
         pinned_load_shape: None,
     }
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    if provider_id != PROVIDER_ID {
+        return Err(gen_core::Error::Unsupported(format!(
+            "unknown SCAIL-2 provider {provider_id}"
+        )));
+    }
+    let (adapters, artifact, _) = PreparedMemory::capture_verified_artifacts(spec)?;
+    Ok(PreparedMemory::runtime_facts_from_parts(
+        spec,
+        &artifact,
+        !adapters.is_empty(),
+    ))
 }
 
 pub fn provider_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {

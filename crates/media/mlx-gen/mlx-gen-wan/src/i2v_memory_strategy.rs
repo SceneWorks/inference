@@ -530,16 +530,7 @@ fn a14b_contract(
     provider_id: &'static str,
 ) -> gen_core::Result<gen_core::MemoryProviderContract> {
     let route = a14b_route(provider_id)?;
-    let route_record = a14b_route_record(route)?;
-    route_record.validate_memory_load(spec, gen_core::RouteMemoryDerivationMode::Production)?;
-    let prepared = prepare(spec, provider_id)?;
-    let mut contract = route_record.derive_memory_contract_with_overrides(
-        spec,
-        gen_core::RouteMemoryDerivationMode::Production,
-        runtime_facts_from_prepared(&prepared),
-    )?;
-    contract.architecture_facts = prepared.contract.architecture_facts;
-    Ok(contract)
+    a14b_route_record(route)?.memory_contract_for_route(spec)
 }
 
 /// The A14B tier this registration is operating on: the artifact's when a receipt sealed, and the

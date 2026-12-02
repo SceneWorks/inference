@@ -375,12 +375,9 @@ fn canonical_artifact_identity_for_source(
 /// Exact resident-only contract, resolved before provider construction from the same direct files
 /// the loader opens. Zero or crossed facts are errors, never a headroom-only candidate.
 pub fn memory_strategy_contract(spec: &LoadSpec) -> Result<MemoryProviderContract> {
-    let mut contract = crate::pipeline::route()
+    crate::pipeline::route()
         .memory_contract_for_route(spec)
-        .map_err(|error| Error::Msg(error.to_string()))?;
-    // Materialized snapshot `config.json` may customize Wan dimensions/depth outside the preset.
-    contract.architecture_facts = architecture_facts(spec);
-    Ok(contract)
+        .map_err(|error| Error::Msg(error.to_string()))
 }
 
 pub(crate) fn runtime_facts(
@@ -450,7 +447,7 @@ pub(crate) fn runtime_facts(
         calibration_override: Some(production_calibration_identity(spec)),
         streamable_override: None,
         phase_facts_override: None,
-        architecture_facts_override: None,
+        architecture_facts_override: Some(architecture_facts(spec)),
         resolved_quant_override: None,
     })
 }

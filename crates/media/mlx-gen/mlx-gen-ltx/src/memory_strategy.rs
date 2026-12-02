@@ -34,7 +34,8 @@ use mlx_gen::gen_core::{
     RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
     RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
     RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
-    RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease, WeightsSource,
+    RouteStaticActivationWidth, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
+    WeightsSource,
 };
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::{GenerationRequest, Result};
@@ -778,7 +779,13 @@ pub(crate) fn ltx_2_3_memory_contract_spec() -> RouteMemoryContractSpec {
             production_default: RouteCalibrationSource::None,
             route_aliases: &[],
         },
-        architecture: RouteMemoryArchitectureSpec::Static(ltx_static_architecture_facts()),
+        architecture: RouteMemoryArchitectureSpec::StaticDynamicWidth {
+            facts: ltx_static_architecture_facts(),
+            width: RouteStaticActivationWidth::FromSpecPrecision {
+                bf16: mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH,
+                fp32: mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH,
+            },
+        },
         phase_facts: None,
         load_rules: RouteMemoryLoadRules {
             require_dir_in_weights_free: false,
@@ -952,6 +959,7 @@ fn runtime_facts_for_gemma(
             fingerprint,
             spec.load_shape,
         ))),
+        architecture_facts_override: Some(architecture_facts(spec)),
         ..Default::default()
     })
 }
@@ -1002,19 +1010,16 @@ pub(crate) fn contract_for_loaded(
         return Ok(None);
     };
     let runtime = runtime_facts_for_gemma(spec, gemma_dir, &fingerprint)?;
-    let mut contract = crate::model::route()
+    let contract = crate::model::route()
         .derive_memory_contract_with_overrides(spec, RouteMemoryDerivationMode::Production, runtime)
         .map_err(mlx_gen::Error::from)?;
-    contract.architecture_facts = architecture_facts(spec);
     Ok(Some((contract, tier, route_overlay(spec))))
 }
 
 pub fn memory_strategy_contract(spec: &LoadSpec) -> Result<MemoryProviderContract> {
-    let mut contract = crate::model::route()
+    crate::model::route()
         .memory_contract_for_route(spec)
-        .map_err(mlx_gen::Error::from)?;
-    contract.architecture_facts = architecture_facts(spec);
-    Ok(contract)
+        .map_err(mlx_gen::Error::from)
 }
 
 #[cfg(test)]
@@ -1026,9 +1031,7 @@ pub(crate) fn weights_free_memory_strategy_contract(
             "ltx_2_3 has no deferred/block-window loader; use EagerMaterialization".into(),
         ));
     }
-    let mut contract = crate::model::route().weights_free_memory_contract(spec)?;
-    contract.architecture_facts = architecture_facts(spec);
-    Ok(contract)
+    crate::model::route().weights_free_memory_contract(spec)
 }
 
 fn fixture_contract(contract: &MemoryProviderContract) -> bool {

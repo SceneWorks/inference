@@ -3042,3 +3042,40 @@ fn production_calibration_fingerprints_are_pinned() {
     );
     assert_eq!(production_calibration_fingerprint(&weightless_spec()), None);
 }
+
+#[test]
+fn route_and_registry_memory_contract_for_route_match_contract_for_with_fp32_and_snapshot_config() {
+    let preset = crate::dit::config::MiniMaxH3DitConfig::default();
+    let mutated_dir = tempfile::tempdir().unwrap();
+    let mut mutated = dit_config_json(&preset);
+    mutated["num_layers"] = serde_json::json!(7);
+    mutated["attention_head_dim"] = serde_json::json!(160);
+    let mut spec = spec_for_dit_config(mutated_dir.path(), &mutated);
+    spec.precision = Precision::Fp32;
+
+    let registry = crate::register_providers(ProviderRegistryBuilder::new())
+        .build()
+        .unwrap();
+    let expected = contract_for(&spec).unwrap();
+    let from_route = crate::model::route()
+        .memory_contract_for_route(&spec)
+        .unwrap();
+    let from_registry_route = registry
+        .memory_contract_for_route(crate::MODEL_ID, &spec)
+        .unwrap()
+        .unwrap();
+    let from_registry_strategy = registry
+        .memory_strategy_contract(crate::MODEL_ID, &spec)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(expected.architecture_facts.transformer_blocks, Some(7));
+    assert_eq!(expected.architecture_facts.head_dim, Some(160));
+    assert_eq!(
+        expected.architecture_facts.activation_dtype_width,
+        Some(mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH)
+    );
+    assert_eq!(from_route, expected);
+    assert_eq!(from_registry_route, expected);
+    assert_eq!(from_registry_strategy, expected);
+}

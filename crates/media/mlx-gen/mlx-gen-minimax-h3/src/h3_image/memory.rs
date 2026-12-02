@@ -67,9 +67,9 @@ use mlx_gen::gen_core::{
     RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
     RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
     RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RouteStagedResidencyMode,
-    RouteStaticArchitectureFacts, RouteStaticComponentResidency, RouteStaticResidentComponent,
-    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
-    StagedWeightSchedule, StreamedWeightFacts, TransformerComponent,
+    RouteStaticActivationWidth, RouteStaticArchitectureFacts, RouteStaticComponentResidency,
+    RouteStaticResidentComponent, RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy,
+    RouteWindowSequentialOffload, StagedWeightSchedule, StreamedWeightFacts, TransformerComponent,
 };
 
 use mlx_gen::attention::{AttentionBudget, AttentionChunkAxis};
@@ -282,7 +282,13 @@ pub(crate) fn image_memory_contract_spec() -> RouteMemoryContractSpec {
             production_default: RouteCalibrationSource::None,
             route_aliases: &[],
         },
-        architecture: RouteMemoryArchitectureSpec::Static(static_architecture_facts()),
+        architecture: RouteMemoryArchitectureSpec::StaticDynamicWidth {
+            facts: static_architecture_facts(),
+            width: RouteStaticActivationWidth::FromSpecPrecision {
+                bf16: mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH,
+                fp32: mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH,
+            },
+        },
         phase_facts: Some(RoutePhaseFactsSpec {
             staged_weights: StagedWeightSchedule::ThreeStage,
             architecture: None,
@@ -398,23 +404,19 @@ pub(crate) fn runtime_facts(
         calibration_override: Some(None),
         streamable_override: Some(streamable(spec)),
         phase_facts_override: Some(Some(phase_facts)),
-        architecture_facts_override: None,
+        architecture_facts_override: Some(architecture_facts(spec)),
         resolved_quant_override: None,
     })
 }
 
 /// The production contract: header-exact bytes, no calibration identity (unmeasured).
 pub fn contract_for(spec: &LoadSpec) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
-    let mut contract = crate::h3_image::model::route().memory_contract_for_route(spec)?;
-    contract.architecture_facts = architecture_facts(spec);
-    Ok(contract)
+    crate::h3_image::model::route().memory_contract_for_route(spec)
 }
 
 /// The weights-free contract catalog conformance resolves instead of [`contract_for`].
 pub fn weights_free_contract(spec: &LoadSpec) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
-    let mut contract = crate::h3_image::model::route().weights_free_memory_contract(spec)?;
-    contract.architecture_facts = architecture_facts(spec);
-    Ok(contract)
+    crate::h3_image::model::route().weights_free_memory_contract(spec)
 }
 
 /// The family's admission predicates the shared pipeline cannot know: the decode geometry, no PiD
@@ -1080,5 +1082,45 @@ mod tests {
         );
         assert!(c.lifecycle.transformer_window_materialization);
         assert!(c.asset_facts.overlay_bytes > 0, "{:?}", c.asset_facts);
+    }
+
+    #[test]
+    fn route_and_registry_memory_contract_for_route_match_contract_for_with_fp32() {
+        let mut spec = LoadSpec::new(WeightsSource::Dir("/nonexistent-minimax-h3-image".into()));
+        spec.precision = mlx_gen::Precision::Fp32;
+
+        let registry =
+            crate::h3_image::register_providers(mlx_gen::gen_core::ProviderRegistryBuilder::new())
+                .build()
+                .unwrap();
+        let expected = contract_for(&spec).unwrap();
+        let from_route = crate::h3_image::model::route()
+            .memory_contract_for_route(&spec)
+            .unwrap();
+        let from_registry_route = registry
+            .memory_contract_for_route(IMAGE_MODEL_ID, &spec)
+            .unwrap()
+            .unwrap();
+        let from_registry_strategy = registry
+            .memory_strategy_contract(IMAGE_MODEL_ID, &spec)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            expected.architecture_facts.activation_dtype_width,
+            Some(mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH)
+        );
+        assert_eq!(from_route, expected);
+        assert_eq!(from_registry_route, expected);
+        assert_eq!(from_registry_strategy, expected);
+
+        let wf_expected = weights_free_contract(&spec).unwrap();
+        let wf_route = crate::h3_image::model::route()
+            .weights_free_memory_contract(&spec)
+            .unwrap();
+        assert_eq!(
+            wf_expected.architecture_facts.activation_dtype_width,
+            Some(mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH)
+        );
+        assert_eq!(wf_route, wf_expected);
     }
 }

@@ -470,16 +470,14 @@ pub(crate) fn runtime_facts(
         calibration_override: Some(calibration),
         streamable_override: Some(streamable(spec)),
         phase_facts_override: Some(phase_facts),
-        architecture_facts_override: None,
+        architecture_facts_override: Some(architecture_facts(spec)),
         resolved_quant_override: None,
     })
 }
 
 /// The production contract: asset facts read off the resolved snapshot.
 pub fn contract_for(spec: &LoadSpec) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
-    let mut contract = crate::model::route().memory_contract_for_route(spec)?;
-    contract.architecture_facts = architecture_facts(spec);
-    Ok(contract)
+    crate::model::route().memory_contract_for_route(spec)
 }
 
 /// The weights-free fixture contract: the identical route declaration with zero asset facts.

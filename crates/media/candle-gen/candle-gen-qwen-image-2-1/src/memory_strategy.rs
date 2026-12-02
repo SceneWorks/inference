@@ -870,11 +870,7 @@ pub fn weights_free_memory_strategy_contract(
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
     let variant = variant_for(provider_id)?;
-    let mut contract = crate::route_for(variant).weights_free_memory_contract(spec)?;
-    if gen_core::resolved_snapshot_root(spec).is_some() {
-        contract.architecture_facts = snapshot_architecture_facts(provider_id, spec);
-    }
-    Ok(contract)
+    crate::route_for(variant).weights_free_memory_contract(spec)
 }
 
 fn validate_decode(

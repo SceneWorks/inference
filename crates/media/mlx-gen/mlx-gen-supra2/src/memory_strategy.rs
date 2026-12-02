@@ -97,6 +97,9 @@ pub(crate) fn runtime_facts(provider_id: &str, spec: &LoadSpec) -> Result<RouteM
     let sources = Supra2Sources::resolve_checked(spec, BundleCheck::SizesOnly)?;
     Ok(RouteMemoryRuntimeFacts {
         asset_facts: facts(&sources)?,
+        architecture_facts_override: Some(memory_architecture_facts(
+            &sources.bundle.manifest.config,
+        )),
         ..RouteMemoryRuntimeFacts::default()
     })
 }
@@ -108,17 +111,16 @@ pub(crate) fn contract_with_facts(
     let spec = LoadSpec::new(WeightsSource::Dir(std::path::PathBuf::new()));
     let runtime = RouteMemoryRuntimeFacts {
         asset_facts: f,
+        architecture_facts_override: Some(memory_architecture_facts(cfg)),
         ..RouteMemoryRuntimeFacts::default()
     };
-    let mut c = crate::model::route_supra2()
+    crate::model::route_supra2()
         .derive_memory_contract_with_overrides(
             &spec,
             RouteMemoryDerivationMode::Production,
             runtime,
         )
-        .expect("Supra2 route contract derivation");
-    c.architecture_facts = memory_architecture_facts(cfg);
-    c
+        .expect("Supra2 route contract derivation")
 }
 
 pub(crate) fn contract_for(s: &Supra2Sources) -> Result<MemoryProviderContract> {

@@ -242,6 +242,7 @@ fn dir_runtime_facts(provider_id: &str, spec: &LoadSpec) -> CoreResult<RouteMemo
         replace_resident_components: true,
         calibration_override: Some(measured_calibration(provider_id, spec)?),
         streamable_override: Some(streamable_base_transformer(spec, provider_id)?),
+        architecture_facts_override: Some(crate::block_memory_strategy::architecture_facts(spec)),
         ..Default::default()
     })
 }
@@ -357,6 +358,7 @@ fn native_runtime_facts_from_spec(
         replace_resident_components: true,
         calibration_override: Some(None),
         streamable_override: Some(streamable),
+        architecture_facts_override: Some(crate::block_memory_strategy::architecture_facts(spec)),
         ..Default::default()
     })
 }
@@ -383,13 +385,11 @@ pub fn memory_strategy_contract(
         let base = mlx_gen::require_base_snapshot(spec, provider_id)?;
         return native_memory_strategy_contract_from_spec(provider_id, spec, base, false);
     }
-    let mut contract = route.derive_memory_contract_with_overrides(
+    route.derive_memory_contract_with_overrides(
         spec,
         RouteMemoryDerivationMode::Production,
         dir_runtime_facts(provider_id, spec)?,
-    )?;
-    contract.architecture_facts = crate::block_memory_strategy::architecture_facts(spec);
-    Ok(contract)
+    )
 }
 
 /// Declaration-equivalent contract derived directly from the declarative route for weights-free
@@ -433,14 +433,11 @@ pub(crate) fn native_memory_strategy_contract_from_spec(
         )));
     }
     let runtime = native_runtime_facts_from_spec(provider_id, spec, base_snapshot_dir, streamable)?;
-    let mut contract = crate::model_control::route_control()
-        .derive_memory_contract_with_overrides(
-            spec,
-            RouteMemoryDerivationMode::Production,
-            runtime,
-        )?;
-    contract.architecture_facts = crate::block_memory_strategy::architecture_facts(spec);
-    Ok(contract)
+    crate::model_control::route_control().derive_memory_contract_with_overrides(
+        spec,
+        RouteMemoryDerivationMode::Production,
+        runtime,
+    )
 }
 
 /// Is an **authorized** calibration fault armed for `phase` on this request-scoped memory selection?

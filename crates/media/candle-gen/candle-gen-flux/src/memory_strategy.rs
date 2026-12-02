@@ -616,7 +616,7 @@ pub fn reference_backbone_runtime_facts(
         ))),
         streamable_override: None,
         phase_facts_override: None,
-        architecture_facts_override: None,
+        architecture_facts_override: Some(snapshot_architecture_facts(provider_id, spec)),
         resolved_quant_override: None,
     })
 }
@@ -640,7 +640,6 @@ pub fn reference_backbone_contract(
         runtime,
     )?;
     contract.provider_id = provider_id.to_owned();
-    contract.architecture_facts = snapshot_architecture_facts(provider_id, spec);
     Ok(contract)
 }
 

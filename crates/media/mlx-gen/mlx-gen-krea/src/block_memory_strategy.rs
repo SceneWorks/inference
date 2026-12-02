@@ -455,6 +455,7 @@ fn dir_runtime_facts_and_plan(
         },
         calibration_override: Some(production_calibration_identity(provider_id, spec)),
         streamable_override: Some(plan.streamable_transformer),
+        architecture_facts_override: Some(architecture_facts(spec)),
         ..Default::default()
     };
     Ok((runtime, plan))
@@ -547,6 +548,7 @@ fn native_runtime_facts_from_spec(
         },
         calibration_override: Some(production_calibration_identity(provider_id, spec)),
         streamable_override: Some(streamable),
+        architecture_facts_override: Some(architecture_facts(spec)),
         ..Default::default()
     })
 }
@@ -585,12 +587,11 @@ pub(crate) fn memory_strategy_contract_with_plan(
     let route = route_for_provider(provider_id)?;
     route.validate_memory_load(spec, RouteMemoryDerivationMode::Production)?;
     let (runtime, plan) = dir_runtime_facts_and_plan(provider_id, spec)?;
-    let mut contract = route.derive_memory_contract_with_overrides(
+    let contract = route.derive_memory_contract_with_overrides(
         spec,
         RouteMemoryDerivationMode::Production,
         runtime,
     )?;
-    contract.architecture_facts = architecture_facts(spec);
     Ok((contract, plan))
 }
 
@@ -672,12 +673,11 @@ pub(crate) fn native_memory_strategy_contract_from_spec(
     if streamable && matches!(derive_spec.weights, WeightsSource::File(_)) {
         derive_spec.weights = WeightsSource::Dir(base_snapshot_dir.to_path_buf());
     }
-    let mut contract = route_for_provider(provider_id)?.derive_memory_contract_with_overrides(
+    let contract = route_for_provider(provider_id)?.derive_memory_contract_with_overrides(
         &derive_spec,
         RouteMemoryDerivationMode::Production,
         runtime,
     )?;
-    contract.architecture_facts = architecture_facts(spec);
     Ok(contract)
 }
 

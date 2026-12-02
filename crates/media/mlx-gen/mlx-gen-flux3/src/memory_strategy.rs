@@ -51,8 +51,8 @@ use mlx_gen::gen_core::{
     RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
     RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
     RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
-    RouteRecord, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
-    RouteSynchronizedPhaseRelease, StagedWeightSchedule,
+    RouteRecord, RouteStagedResidencyMode, RouteStaticActivationWidth,
+    RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease, StagedWeightSchedule,
 };
 #[cfg(test)]
 use mlx_gen::gen_core::{MemoryBehaviorRoute, MemoryMode};
@@ -250,16 +250,22 @@ pub(crate) fn flux3_memory_contract_spec(distilled: bool) -> RouteMemoryContract
             production_default: RouteCalibrationSource::None,
             route_aliases: &[],
         },
-        architecture: RouteMemoryArchitectureSpec::Static(RouteStaticArchitectureFacts {
-            attention_heads: None,
-            head_dim: None,
-            transformer_blocks: None,
-            patch_size: mlx_gen::architecture_facts::axis(2u32),
-            latent_channels: None,
-            vae_spatial_scale: mlx_gen::architecture_facts::axis(8u32),
-            vae_temporal_scale: None,
-            activation_dtype_width: Some(compute_width(Precision::Bf16)),
-        }),
+        architecture: RouteMemoryArchitectureSpec::StaticDynamicWidth {
+            facts: RouteStaticArchitectureFacts {
+                attention_heads: None,
+                head_dim: None,
+                transformer_blocks: None,
+                patch_size: mlx_gen::architecture_facts::axis(2u32),
+                latent_channels: None,
+                vae_spatial_scale: mlx_gen::architecture_facts::axis(8u32),
+                vae_temporal_scale: None,
+                activation_dtype_width: Some(compute_width(Precision::Bf16)),
+            },
+            width: RouteStaticActivationWidth::FromSpecPrecision {
+                bf16: compute_width(Precision::Bf16),
+                fp32: compute_width(Precision::Fp32),
+            },
+        },
         phase_facts: Some(RoutePhaseFactsSpec {
             staged_weights: StagedWeightSchedule::ThreeStage,
             architecture: None,
@@ -315,9 +321,7 @@ pub fn weights_free_memory_strategy_contract(
         ));
     }
 
-    let mut contract = route.weights_free_memory_contract(spec)?;
-    contract.architecture_facts.activation_dtype_width = Some(compute_width(spec.precision));
-    Ok(contract)
+    route.weights_free_memory_contract(spec)
 }
 
 /// The executable contract for a real load: the declaration plus the resident bytes of what the
@@ -454,7 +458,7 @@ fn runtime_facts_from(
             calibration_override: Some(calibration),
             streamable_override: None,
             phase_facts_override: None,
-            architecture_facts_override: None,
+            architecture_facts_override: Some(architecture_facts(Some(config), spec.precision)),
             resolved_quant_override: None,
         },
     ))
@@ -493,13 +497,11 @@ pub(crate) fn generation_contract(
     } else {
         crate::model::route_base()
     };
-    let mut contract = route.derive_memory_contract_with_overrides(
+    route.derive_memory_contract_with_overrides(
         spec,
         RouteMemoryDerivationMode::Production,
         runtime,
-    )?;
-    contract.architecture_facts = architecture_facts(Some(config), spec.precision);
-    Ok(contract)
+    )
 }
 
 /// What the PUP slot actually holds per load policy. `Sequential` always takes the exclusive

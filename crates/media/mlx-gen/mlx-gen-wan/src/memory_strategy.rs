@@ -973,6 +973,7 @@ pub(crate) fn runtime_facts(
             calibration_fingerprint(tier, false),
             spec.load_shape,
         ))),
+        architecture_facts_override: Some(architecture_facts(spec)),
         ..Default::default()
     })
 }
@@ -989,14 +990,14 @@ fn production_contract_and_tier(
             calibration_fingerprint(tier, false),
             spec.load_shape,
         ))),
+        architecture_facts_override: Some(architecture_facts(spec)),
         ..Default::default()
     };
-    let mut contract = route.derive_memory_contract_with_overrides(
+    let contract = route.derive_memory_contract_with_overrides(
         spec,
         gen_core::RouteMemoryDerivationMode::Production,
         runtime,
     )?;
-    contract.architecture_facts = architecture_facts(spec);
     Ok((contract, tier))
 }
 

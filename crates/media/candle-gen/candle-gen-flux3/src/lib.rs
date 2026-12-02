@@ -173,7 +173,10 @@ mod tests {
                 .route_record(id)
                 .is_some_and(|route| route.structure.memory_contract.is_some()));
         }
-        assert_eq!(registry.memory_contract_surfaces().unwrap().len(), 12);
+        assert_eq!(
+            registry.memory_contract_surfaces().unwrap().len(),
+            if cfg!(feature = "cuda") { 20 } else { 12 }
+        );
     }
 }
 

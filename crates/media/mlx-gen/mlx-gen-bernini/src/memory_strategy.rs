@@ -1154,6 +1154,7 @@ pub(crate) fn runtime_facts(
             overlay_bytes: 0,
         },
         calibration_override: Some(calibration),
+        architecture_facts_override: Some(architecture_facts(spec)),
         ..Default::default()
     })
 }
@@ -1163,9 +1164,7 @@ pub fn memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    let mut contract = route_for_provider(provider_id)?.memory_contract_for_route(spec)?;
-    contract.architecture_facts = architecture_facts(spec);
-    Ok(contract)
+    route_for_provider(provider_id)?.memory_contract_for_route(spec)
 }
 
 /// Declaration-equivalent contract used by weights-free registry conformance. Structure, parameter
