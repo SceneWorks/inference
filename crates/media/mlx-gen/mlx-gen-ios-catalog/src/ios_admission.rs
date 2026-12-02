@@ -2060,7 +2060,7 @@ fn anchored_demand_using_source_capacity(
         };
         let optimized_plan = crate::pricing::build_program_live_set_plan(
             registry,
-            &optimized_context.provider,
+            optimized_context.provider,
             &optimized_context.spec,
             optimized_context.geometry,
             &at_optimized,
@@ -2116,7 +2116,7 @@ fn anchored_demand_using_source_capacity(
             };
             let resident_plan = crate::pricing::build_program_live_set_plan(
                 registry,
-                &resident_context.provider,
+                resident_context.provider,
                 &resident_context.spec,
                 resident_context.geometry,
                 &resident_program,
@@ -4797,7 +4797,7 @@ mod plan_admission_error_classification_tests {
 
         // 1. Invalid selection (unserved Resident OR invalid decode_tile_edge) -> Strategy (NOT
         // Capacity) even when memory is roomy.
-        let mut wrong_sel = valid_sel.clone();
+        let mut wrong_sel = valid_sel;
         wrong_sel.strategy = MemoryStrategy::Resident;
         wrong_sel.parameters.decode_tile_edge = Some(17);
         let err = admit_ios_request_live_set_plan(IosPlanAdmissionInput {

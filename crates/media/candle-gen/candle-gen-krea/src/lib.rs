@@ -3171,7 +3171,7 @@ const KREA_TURBO_FORMULA_VARIABLES: &[gen_core::MemoryFormulaVariable] = &[
     gen_core::MemoryFormulaVariable::BatchCount,
     gen_core::MemoryFormulaVariable::OverlayBytes,
 ];
-const KREA_TURBO_DECODE_OVERLAPS: &[u32] = &SUPPORTED_DECODE_OVERLAPS;
+const KREA_TURBO_DECODE_OVERLAPS: &[u32] = SUPPORTED_DECODE_OVERLAPS;
 const KREA_TURBO_PREREQUISITES: &[gen_core::RoutePrerequisiteEdge] = &[
     gen_core::RoutePrerequisiteEdge {
         strategy: gen_core::MemoryStrategy::BoundedDecode,
@@ -3203,7 +3203,7 @@ fn krea_turbo_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
         staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
         codec: gen_core::RouteCodecMemorySpec::TilingSupported {
-            tile_edges: &SUPPORTED_DECODE_TILE_EDGES,
+            tile_edges: SUPPORTED_DECODE_TILE_EDGES,
             overlaps: KREA_TURBO_DECODE_OVERLAPS,
             clean_base_only: false,
             requires_staged_residency: false,
@@ -3213,12 +3213,12 @@ fn krea_turbo_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
         },
         pid_decode: None,
         attention: gen_core::RouteAttentionMemorySpec::Chunked {
-            chunk_sizes: &SUPPORTED_ATTENTION_CHUNK_SIZES,
+            chunk_sizes: SUPPORTED_ATTENTION_CHUNK_SIZES,
             clean_base_only: false,
             requires_staged_residency: false,
         },
         block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
-            window_sizes: &SUPPORTED_TRANSFORMER_WINDOWS,
+            window_sizes: SUPPORTED_TRANSFORMER_WINDOWS,
             components: &[],
             requires_deferred_materialization: false,
             requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,

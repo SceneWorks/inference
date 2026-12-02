@@ -2117,11 +2117,8 @@ fn prepare_execution_with_cleanup(
             if let Some(memory) = selection_memory.filter(|memory| memory.tile_vae_decode) {
                 validate_decode(provider_id, memory.decode_tile_edge, memory.decode_overlap)?;
             }
-            Ok(plan
-                .with_component_lifetimes(Some(lifetimes))
-                .with_transformer_blocks(
-                    crate::config::TransformerConfig::production().num_layers,
-                )?)
+            plan.with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(crate::config::TransformerConfig::production().num_layers)
         },
     )
 }

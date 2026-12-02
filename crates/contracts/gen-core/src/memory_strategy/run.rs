@@ -358,7 +358,7 @@ impl PreparedMemoryExecution {
 
         Ok(Self {
             provider_id: std::borrow::Cow::Owned(contract.provider_id.clone()),
-            selection: context.selection.clone(),
+            selection: context.selection,
             geometry: context.geometry,
             request_reference_count: None,
             load_shape: context.load_shape,
@@ -797,12 +797,14 @@ impl RequestExecutionGuard for NoopExecutionGuard {
     }
 }
 
+type ApplyExecutionHook<'a> =
+    Box<dyn FnMut(&PreparedMemoryExecution, &GenerationRequest) -> Result<()> + 'a>;
+
 /// Closure-backed [`RequestExecutionGuard`] preserving terminal-failure retry semantics on `Drop`
 /// (retrying only the cleanup action when [`finish`](Self::finish) returned an error).
 pub struct FnExecutionGuard<'a> {
     provider_id: std::borrow::Cow<'static, str>,
-    on_apply:
-        Option<Box<dyn FnMut(&PreparedMemoryExecution, &GenerationRequest) -> Result<()> + 'a>>,
+    on_apply: Option<ApplyExecutionHook<'a>>,
     on_finish: Box<dyn FnMut(MemoryRunOutcome) -> Result<()> + 'a>,
     state: GuardLifecycleState,
     pending_outcome: Option<MemoryRunOutcome>,

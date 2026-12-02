@@ -1269,9 +1269,8 @@ fn prepare_execution_with_cleanup(
         contract,
         context,
         move |plan| {
-            Ok(plan
-                .with_component_lifetimes(Some(lifetimes))
-                .with_transformer_blocks(widest_windowable_stack())?)
+            plan.with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(widest_windowable_stack())
         },
     )
 }

@@ -701,10 +701,7 @@ impl<'a, Text, Heavy, R: ResidencyRuntime> ResidencyStageDriver<'a, Text, Heavy,
         } else {
             lifetimes.as_resident()
         };
-        if stage_residency
-            || streamable
-            || (effective_lifetimes.reloads_per_request() && stage_residency)
-        {
+        if stage_residency || streamable {
             residency.ensure_rebuildable("stage or rematerialize components")?;
         }
         Ok(Self {

@@ -546,7 +546,7 @@ pub fn check_memory_execution_fixture(
                 registration.provider_id
             ));
         }
-        if observer.recorded_render_phases() != &[(MemoryPhase::Denoise, phase_identity)] {
+        if observer.recorded_render_phases() != [(MemoryPhase::Denoise, phase_identity)] {
             errors.push(format!(
                 "{}: {strategy:?} observer failed to record phase identity",
                 registration.provider_id

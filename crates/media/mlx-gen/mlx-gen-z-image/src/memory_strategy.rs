@@ -1096,11 +1096,10 @@ fn prepare_execution_with_cleanup(
                     overlap,
                 )?;
             }
-            Ok(plan
-                .with_component_lifetimes(Some(lifetimes))
+            plan.with_component_lifetimes(Some(lifetimes))
                 .with_transformer_blocks(
                     crate::transformer::ZImageTransformerConfig::turbo().n_layers,
-                )?)
+                )
         },
     )
 }

@@ -719,9 +719,8 @@ fn prepare_execution_with_cleanup(
                     .validate(use_pid, Some(edge), Some(overlap))
                     .map_err(CoreError::Unsupported)?;
             }
-            Ok(plan
-                .with_component_lifetimes(Some(lifetimes))
-                .with_transformer_blocks(blocks)?)
+            plan.with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(blocks)
         },
     )
 }

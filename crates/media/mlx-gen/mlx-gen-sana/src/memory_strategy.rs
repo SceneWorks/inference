@@ -883,11 +883,10 @@ fn prepare_with_cleanup(
                     .validate(false, memory.decode_tile_edge, memory.decode_overlap)
                     .map_err(CoreError::Unsupported)?;
             }
-            Ok(plan
-                .with_component_lifetimes(Some(lifetimes))
+            plan.with_component_lifetimes(Some(lifetimes))
                 .with_transformer_blocks(
                     crate::config::SanaTransformerConfig::sana_1600m().num_layers as usize,
-                )?)
+                )
         },
     )
 }

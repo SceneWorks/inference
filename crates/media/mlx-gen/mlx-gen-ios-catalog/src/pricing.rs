@@ -2455,9 +2455,9 @@ mod m9_parity_tests {
         projected <= cap_bytes && now.available_bytes.is_none_or(|avail| remaining <= avail)
     }
 
-    fn price_candidate<'a>(
+    fn price_candidate(
         registry: &crate::ProviderRegistry,
-        c: &'a crate::IosCandidate,
+        c: &crate::IosCandidate,
     ) -> (IosQuantumProgram, mlx_gen::gen_core::RequestLiveSetPlan) {
         let window = token_window(c).unwrap();
         let req = IosPricingRequest {

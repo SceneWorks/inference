@@ -838,9 +838,8 @@ fn prepare_execution_with_cleanup(
                     overlap,
                 )?;
             }
-            Ok(plan
-                .with_component_lifetimes(Some(lifetimes))
-                .with_transformer_blocks(crate::config::Krea2Config::turbo().num_layers)?)
+            plan.with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(crate::config::Krea2Config::turbo().num_layers)
         },
     )
 }

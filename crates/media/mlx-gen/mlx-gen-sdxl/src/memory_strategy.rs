@@ -1439,7 +1439,7 @@ fn prepare_with_cleanup(
                     )?;
                 }
             }
-            Ok(plan.with_transformer_blocks(widest_transformer_stack())?)
+            plan.with_transformer_blocks(widest_transformer_stack())
         },
     )
 }

@@ -1192,7 +1192,7 @@ mod tests {
                 &load,
                 RouteMemoryDerivationMode::Production,
                 RouteMemoryRuntimeFacts {
-                    architecture_facts_override: Some(facts.clone()),
+                    architecture_facts_override: Some(facts),
                     ..Default::default()
                 },
             )

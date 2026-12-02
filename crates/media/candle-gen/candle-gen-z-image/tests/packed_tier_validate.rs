@@ -23,7 +23,8 @@ use candle_gen::gen_core::{
     GenerationMemory, GenerationOutput, GenerationRequest, Image, LoadShape, LoadSpec,
     MemoryBudget, MemoryCacheState, MemoryGeometry, MemoryMode, MemoryNumericTier,
     MemoryOptimizationAuthority, MemoryRunContext, MemoryRunOutcome, MemorySelection,
-    MemoryStrategy, MemoryStrategyParameters, Precision, Progress, Quant, WeightsSource,
+    MemoryStrategy, MemoryStrategyParameters, PhaseObserver, Precision, Progress, Quant,
+    WeightsSource,
 };
 
 use candle_gen_z_image::{ZImageControl, ZImageControlPaths, ZImageControlRequest};
@@ -452,16 +453,13 @@ fn render_base_ladder_at(
     {
         let mut observer = handle.execution().observer();
         if contract.engages(strategy, MemoryStrategy::BoundedDecode) {
-            gen_core::PhaseObserver::on_configure_decode(&mut observer, 512, 128, context.geometry)
-                .unwrap();
+            PhaseObserver::on_configure_decode(&mut observer, 512, 128, context.geometry).unwrap();
         }
         if contract.engages(strategy, MemoryStrategy::BoundedAttention) {
-            gen_core::PhaseObserver::on_configure_attention(&mut observer, 64 * 1024 * 1024)
-                .unwrap();
+            PhaseObserver::on_configure_attention(&mut observer, 64 * 1024 * 1024).unwrap();
         }
         if let Some(window) = transformer_window_size {
-            gen_core::PhaseObserver::on_materialize_transformer_window(&mut observer, 0, window)
-                .unwrap();
+            PhaseObserver::on_materialize_transformer_window(&mut observer, 0, window).unwrap();
         }
     }
     handle.apply_to_request(&mut request).unwrap();

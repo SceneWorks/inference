@@ -790,7 +790,6 @@ fn prepare_execution_with_cleanup(
             plan.with_component_lifetimes(Some(lifetimes))
                 .with_default_frames(context.geometry.frames)
                 .with_transformer_blocks(48)
-                .map_err(gen_core::Error::from)
         },
     )
 }

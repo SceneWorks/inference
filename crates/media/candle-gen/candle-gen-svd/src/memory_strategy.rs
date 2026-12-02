@@ -195,17 +195,17 @@ fn component_bytes(path: &Path) -> gen_core::Result<u64> {
     })
 }
 
+struct CapturedSvdArtifacts<'a> {
+    root: &'a Path,
+    revision: String,
+    facts: MemoryAssetFacts,
+    files: Vec<SealedFile>,
+    artifact_identity: String,
+    tier: MemoryNumericTier,
+}
+
 impl PreparedSvdMemory {
-    fn capture_artifacts(
-        spec: &LoadSpec,
-    ) -> gen_core::Result<(
-        &Path,
-        String,
-        MemoryAssetFacts,
-        Vec<SealedFile>,
-        String,
-        MemoryNumericTier,
-    )> {
+    fn capture_artifacts(spec: &LoadSpec) -> gen_core::Result<CapturedSvdArtifacts<'_>> {
         let root = validate_load_spec(spec)?;
         spec.validate_prepared_file_pins()?;
         let revision = repository_revision(root)?;
@@ -279,12 +279,25 @@ impl PreparedSvdMemory {
             quant: None,
             component_precision_floors: &[],
         };
-        Ok((root, revision, facts, files, artifact_identity, tier))
+        Ok(CapturedSvdArtifacts {
+            root,
+            revision,
+            facts,
+            files,
+            artifact_identity,
+            tier,
+        })
     }
 
     pub fn prepare(spec: &LoadSpec) -> gen_core::Result<Self> {
-        let (root, revision, facts, files, artifact_identity, tier) =
-            Self::capture_artifacts(spec)?;
+        let CapturedSvdArtifacts {
+            root,
+            revision,
+            facts,
+            files,
+            artifact_identity,
+            tier,
+        } = Self::capture_artifacts(spec)?;
         let contract = crate::route().derive_memory_contract_with_overrides(
             spec,
             RouteMemoryDerivationMode::Production,
@@ -522,13 +535,12 @@ pub(crate) fn runtime_facts(
     _provider_id: &str,
     spec: &LoadSpec,
 ) -> gen_core::Result<RouteMemoryRuntimeFacts> {
-    let (root, _revision, facts, _files, _identity, _tier) =
-        PreparedSvdMemory::capture_artifacts(spec)?;
+    let captured = PreparedSvdMemory::capture_artifacts(spec)?;
     Ok(RouteMemoryRuntimeFacts {
-        asset_facts: facts,
+        asset_facts: captured.facts,
         architecture_facts_override: Some(architecture_facts_from_snapshot(
             crate::MODEL_ID,
-            root,
+            captured.root,
             spec,
         )),
         ..Default::default()

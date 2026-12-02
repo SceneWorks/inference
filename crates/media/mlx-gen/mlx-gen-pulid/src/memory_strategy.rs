@@ -534,9 +534,8 @@ fn prepare_with_cleanup(
         contract,
         context,
         move |plan| {
-            Ok(plan
-                .with_component_lifetimes(Some(lifetimes))
-                .with_transformer_blocks(57)?)
+            plan.with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(57)
         },
     )
 }

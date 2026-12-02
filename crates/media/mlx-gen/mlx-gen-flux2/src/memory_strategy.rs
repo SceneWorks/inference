@@ -840,9 +840,8 @@ fn prepare_dev_execution_with_cleanup(
         contract,
         context,
         move |plan| {
-            Ok(plan
-                .with_component_lifetimes(Some(lifetimes))
-                .with_transformer_blocks(48)?)
+            plan.with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(48)
         },
     )
 }
@@ -1583,9 +1582,8 @@ fn prepare_klein_execution_with_cleanup(
         contract,
         context,
         move |plan| {
-            Ok(plan
-                .with_component_lifetimes(Some(lifetimes))
-                .with_transformer_blocks(32)?)
+            plan.with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(32)
         },
     )
 }

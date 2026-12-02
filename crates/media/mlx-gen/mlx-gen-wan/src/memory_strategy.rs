@@ -1305,7 +1305,7 @@ fn prepare_execution_with_cleanup(
 ) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     let default_frames = calibrated_default_frames()?;
     let lifetimes = crate::i2v_memory_strategy::wan_component_lifetimes(MODEL_ID)?;
-    let blocks = WanModelConfig::wan22_ti2v_5b().num_layers as usize;
+    let blocks = WanModelConfig::wan22_ti2v_5b().num_layers;
     mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
         safety_check(contract, loaded_tier, context),
         cleanup,

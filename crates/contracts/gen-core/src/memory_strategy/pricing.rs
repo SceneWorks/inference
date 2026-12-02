@@ -2948,16 +2948,29 @@ pub fn qualify_flux1_low_res_transition_bound(
 // MEM-5: Phase Identity Lifecycle Trace and Multi-Phase Rung Persistence
 // -------------------------------------------------------------------------------------------------
 
+type RecordedAttentionConfig = (u32, Option<(MemoryPhase, usize, MemoryGeometry)>);
+type RecordedWindowConfig = (u32, u32, Option<(MemoryPhase, usize, MemoryGeometry)>);
+
+struct LowResLifecycleTrace<'a> {
+    phase_entries: &'a [(MemoryPhase, usize, usize, u32, u32)],
+    attention_configs: &'a [RecordedAttentionConfig],
+    window_configs: &'a [RecordedWindowConfig],
+    decode_configs: &'a [(u32, u32, MemoryGeometry)],
+}
+
 fn verify_low_res_lifecycle_entries(
-    phase_entries: &[(MemoryPhase, usize, usize, u32, u32)],
-    attention_configs: &[(u32, Option<(MemoryPhase, usize, MemoryGeometry)>)],
-    window_configs: &[(u32, u32, Option<(MemoryPhase, usize, MemoryGeometry)>)],
-    decode_configs: &[(u32, u32, MemoryGeometry)],
+    trace: &LowResLifecycleTrace<'_>,
     low_res_plan: &ResolvedLowResStartPlan,
     expect_attention_chunk: Option<u32>,
     expect_transformer_window: Option<(u32, u32)>,
     expect_decode_tile: Option<(u32, u32)>,
 ) -> Result<()> {
+    let LowResLifecycleTrace {
+        phase_entries,
+        attention_configs,
+        window_configs,
+        decode_configs,
+    } = *trace;
     let expected_entries = vec![
         (
             MemoryPhase::Conditioning,
@@ -3153,11 +3166,14 @@ impl<'a> PhaseLifecycleRecorder<'a> {
                 RecordedPhaseLifecycleEvent::LeavePhase { .. } => {}
             }
         }
+        let trace = LowResLifecycleTrace {
+            phase_entries: &phase_entries,
+            attention_configs: &attention_configs,
+            window_configs: &window_configs,
+            decode_configs: &decode_configs,
+        };
         verify_low_res_lifecycle_entries(
-            &phase_entries,
-            &attention_configs,
-            &window_configs,
-            &decode_configs,
+            &trace,
             low_res_plan,
             expect_attention_chunk,
             expect_transformer_window,
