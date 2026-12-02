@@ -1,4 +1,4 @@
-//! Proofs of the header-only iOS pricing ([`crate::ios_pricing`]) against the production quanta.
+//! Proofs of the header-only iOS pricing ([`crate::quantum_pricing`]) against the production quanta.
 //!
 //! A tiny snapshot with the production component structure (text encoder, DiT, VAE and a
 //! Fun-Controlnet-Union checkpoint, at tiny widths, random bf16 weights) is written as safetensors;
@@ -25,7 +25,9 @@ use mlx_gen::ios_quantum::{
 use mlx_gen::{CancelFlag, FlowMatchEuler};
 use mlx_rs::{random, Array, Dtype};
 
-use crate::ios_pricing::{fold, ios_quantum_phase, Component, Facts, Mode, Model, Priced, Route};
+use crate::quantum_pricing::{
+    fold, ios_quantum_phase, Component, Facts, Mode, Model, Priced, Route,
+};
 use crate::text_encoder::ZTextEncoderConfig;
 use crate::transformer::ZImageTransformerConfig;
 
@@ -83,7 +85,7 @@ fn in_cpu_child(name: &str) -> bool {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                &format!("ios_pricing_tests::{name}"),
+                &format!("quantum_pricing_tests::{name}"),
                 "--nocapture",
                 "--test-threads=1",
                 "--include-ignored",
@@ -367,7 +369,7 @@ fn snapshot_with_control_storage(control_weights: Dtype, control_bias: Dtype) ->
     }
     // Synthetic native conversion proof only: choose actual quantizer leaves by the SAME source
     // target set, not by rank-2 guessing. Dense patch embedder and all norms remain untouched.
-    let control_storage = crate::ios_pricing::control_quantization_targets()
+    let control_storage = crate::quantum_pricing::control_quantization_targets()
         .into_iter()
         .flat_map(|(path, _)| {
             [
@@ -993,7 +995,7 @@ fn assert_priced_exactly(mode: Mode, edge: u32) {
             largest_by_phase(&want),
             "{mode:?}: largest scratch per phase"
         );
-        let pricing = fold(&priced);
+        let pricing = mlx_gen::ios_pricing::assemble_ios_pricing(&fold(&priced));
         for p in &pricing.phases {
             assert!(
                 observed
@@ -1023,26 +1025,26 @@ fn assert_priced_exactly(mode: Mode, edge: u32) {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn text_pricing_equals_the_observed_quanta() {
     if !in_cpu_child("text_pricing_equals_the_observed_quanta") {
-        eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::text_pricing_equals_the_observed_quanta");
+        eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::text_pricing_equals_the_observed_quanta");
         return;
     }
     let mut parent_completion: Option<CpuChildCompletion> = None;
     assert_priced_exactly(Mode::Text, EDGE);
     let _ = parent_completion.replace(CpuChildCompletion);
-    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED ios_pricing_tests::text_pricing_equals_the_observed_quanta");
+    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED quantum_pricing_tests::text_pricing_equals_the_observed_quanta");
 }
 
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn reference_pricing_equals_the_observed_quanta() {
     if !in_cpu_child("reference_pricing_equals_the_observed_quanta") {
-        eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::reference_pricing_equals_the_observed_quanta");
+        eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::reference_pricing_equals_the_observed_quanta");
         return;
     }
     let mut parent_completion: Option<CpuChildCompletion> = None;
     assert_priced_exactly(Mode::Reference, EDGE);
     let _ = parent_completion.replace(CpuChildCompletion);
-    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED ios_pricing_tests::reference_pricing_equals_the_observed_quanta");
+    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED quantum_pricing_tests::reference_pricing_equals_the_observed_quanta");
 }
 
 /// The whole-image encode and the untiled decode (an image within both tiles).
@@ -1050,39 +1052,39 @@ fn reference_pricing_equals_the_observed_quanta() {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn untiled_reference_pricing_equals_the_observed_quanta() {
     if !in_cpu_child("untiled_reference_pricing_equals_the_observed_quanta") {
-        eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::untiled_reference_pricing_equals_the_observed_quanta");
+        eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::untiled_reference_pricing_equals_the_observed_quanta");
         return;
     }
     let mut parent_completion: Option<CpuChildCompletion> = None;
     assert_priced_exactly(Mode::Reference, SMALL_EDGE);
     let _ = parent_completion.replace(CpuChildCompletion);
-    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED ios_pricing_tests::untiled_reference_pricing_equals_the_observed_quanta");
+    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED quantum_pricing_tests::untiled_reference_pricing_equals_the_observed_quanta");
 }
 
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn control_pricing_equals_the_observed_quanta() {
     if !in_cpu_child("control_pricing_equals_the_observed_quanta") {
-        eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::control_pricing_equals_the_observed_quanta");
+        eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::control_pricing_equals_the_observed_quanta");
         return;
     }
     let mut parent_completion: Option<CpuChildCompletion> = None;
     assert_priced_exactly(Mode::Control, EDGE);
     let _ = parent_completion.replace(CpuChildCompletion);
-    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED ios_pricing_tests::control_pricing_equals_the_observed_quanta");
+    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED quantum_pricing_tests::control_pricing_equals_the_observed_quanta");
 }
 
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn control_reference_pricing_equals_the_observed_quanta() {
     if !in_cpu_child("control_reference_pricing_equals_the_observed_quanta") {
-        eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::control_reference_pricing_equals_the_observed_quanta");
+        eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::control_reference_pricing_equals_the_observed_quanta");
         return;
     }
     let mut parent_completion: Option<CpuChildCompletion> = None;
     assert_priced_exactly(Mode::ControlReference, EDGE);
     let _ = parent_completion.replace(CpuChildCompletion);
-    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED ios_pricing_tests::control_reference_pricing_equals_the_observed_quanta");
+    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED quantum_pricing_tests::control_reference_pricing_equals_the_observed_quanta");
 }
 
 /// Actual tiny native quantization + the production Control block guard, not a metadata-only
@@ -1164,7 +1166,7 @@ fn control_postpack_and_replayed_metadata_match_actual_native_quanta() {
                 let shell_packed = is_packed(&actual.control_layers[0]);
                 let refiner_packed = is_packed(&actual.control_noise_refiner()[0]);
                 let raw = Component::read(&WeightsSource::File(snap.control.clone())).unwrap();
-                let projected_tensors = crate::ios_pricing::control_quantization_targets()
+                let projected_tensors = crate::quantum_pricing::control_quantization_targets()
                     .into_iter()
                     .flat_map(|(path, _)| {
                         ["weight", "bias", "scales", "biases"]
@@ -1378,7 +1380,7 @@ fn every_quantum_label_maps_to_one_phase() {
     }
 }
 
-/// [`crate::ios_pricing::tile_extent`] against the tiles `mlx_gen::vae_tiling::tiled_conv2d_3x3_nhwc`
+/// [`crate::quantum_pricing::tile_extent`] against the tiles `mlx_gen::vae_tiling::tiled_conv2d_3x3_nhwc`
 /// actually cuts (its preprocess hook sees each halo-expanded tile).
 #[test]
 fn tile_extent_is_the_largest_tile_the_tiler_cuts() {
@@ -1404,7 +1406,7 @@ fn tile_extent_is_the_largest_tile_the_tiler_cuts() {
         })
         .unwrap();
         assert_eq!(
-            crate::ios_pricing::tile_extent(h, w, edge),
+            crate::quantum_pricing::tile_extent(h, w, edge),
             largest.get(),
             "{h}x{w} at {edge}"
         );
@@ -1455,7 +1457,7 @@ pub(crate) fn packed_transformer(snap: &Snapshot, root: &Path, bits: i32) {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_deferred_control_load_packs_only_its_resident_blocks() {
     if !in_cpu_child("a_deferred_control_load_packs_only_its_resident_blocks") {
-        eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::a_deferred_control_load_packs_only_its_resident_blocks");
+        eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::a_deferred_control_load_packs_only_its_resident_blocks");
         return;
     }
     let mut parent_completion: Option<CpuChildCompletion> = None;
@@ -1554,7 +1556,7 @@ fn a_deferred_control_load_packs_only_its_resident_blocks() {
         .forward_budgeted(&x, 0.5, &cap, Some(&cc), 0.8, plan)
         .is_err());
     let _ = parent_completion.replace(CpuChildCompletion);
-    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED ios_pricing_tests::a_deferred_control_load_packs_only_its_resident_blocks");
+    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED quantum_pricing_tests::a_deferred_control_load_packs_only_its_resident_blocks");
 }
 
 /// Actual native leaf construction/packing, with an independently retained raw dictionary. This
@@ -1656,7 +1658,7 @@ fn constructor_bias_ownership_matches_actual_native_packing() {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn encoder_carry_matches_ordinary_and_streamed_run_finish_chronology() {
     if !in_cpu_child("encoder_carry_matches_ordinary_and_streamed_run_finish_chronology") {
-        eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::encoder_carry_matches_ordinary_and_streamed_run_finish_chronology");
+        eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::encoder_carry_matches_ordinary_and_streamed_run_finish_chronology");
         return;
     }
     let mut parent_completion: Option<CpuChildCompletion> = None;
@@ -1780,7 +1782,7 @@ fn encoder_carry_matches_ordinary_and_streamed_run_finish_chronology() {
         "ZIMAGE_ENCODER_CARRY_NATIVE_BODY_COMPLETED_V1 mechanisms=2 fixture_owners_dropped=1 cpu_sync=0"
     );
     let _ = parent_completion.replace(CpuChildCompletion);
-    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED ios_pricing_tests::encoder_carry_matches_ordinary_and_streamed_run_finish_chronology");
+    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED quantum_pricing_tests::encoder_carry_matches_ordinary_and_streamed_run_finish_chronology");
 }
 
 #[test]
@@ -2063,7 +2065,7 @@ impl Snapshot {
             control_kind: kind,
             original_factory_source: include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/src/ios_pricing_tests.rs"
+                "/src/quantum_pricing_tests.rs"
             )),
             actual_vocab_size: self.te_cfg.vocab_size,
             configurations: [
@@ -2158,7 +2160,8 @@ fn original_sidecar_describes_manual_inputs_without_default_dto_facts() {
     let controls = crate::sampling::resolve(&actual.request).unwrap();
     assert_eq!(controls.steps(), 3);
     assert_eq!(controls.solver(), mlx_gen::Solver::Euler);
-    crate::ios_pricing::validate_pricing_roles(crate::model_control::MODEL_ID, 1, 0, 0, 1).unwrap();
+    crate::quantum_pricing::validate_pricing_roles(crate::model_control::MODEL_ID, 1, 0, 0, 1)
+        .unwrap();
     assert_eq!(
         actual.program["actual_sources"]["control"],
         snap.control.to_str().unwrap()

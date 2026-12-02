@@ -14,7 +14,9 @@ const MIB: u64 = 1 << 20;
 /// A synthetic counted pricing: text encoders 600 MiB resident (+10 scratch); the U-Net 2000 MiB
 /// resident (1500 when staged) + a resnet scratch of 300 MiB per megapixel; the VAE 200 MiB
 /// resident, decoding untiled at 1600 MiB per megapixel or tiled at a flat 400 MiB.
-fn synthetic(req: &IosPricingRequest<'_>) -> mlx_gen::Result<IosPricing> {
+fn synthetic(
+    req: &IosPricingRequest<'_>,
+) -> mlx_gen::Result<mlx_gen::ios_pricing::IosQuantumProgram> {
     let mp = |bytes: u64| {
         bytes * u64::from(req.geometry.width) * u64::from(req.geometry.height) / (1024 * 1024)
     };
@@ -32,7 +34,7 @@ fn synthetic(req: &IosPricingRequest<'_>) -> mlx_gen::Result<IosPricing> {
         },
         "anchor re-pricing must use the ANCHOR load form, not the requesting endpoint's"
     );
-    let mut p = IosPricing::default();
+    let mut p = mlx_gen::ios_pricing::IosQuantumProgram::default();
     classed(&mut p, Conditioning, 600 * MIB, 10 * MIB, "SDXL CLIP layer");
     classed(
         &mut p,
@@ -73,12 +75,18 @@ fn priced<T>(body: impl FnOnce() -> T) -> T {
 
 /// Every synthetic window is a CLASSED profile (class, basis, owner domain), as the certified law
 /// requires; the classes name the synthetic operation per phase.
-fn classed(p: &mut IosPricing, phase: IosPhase, resident: u64, scratch: u64, label: &str) {
-    p.take_window(mlx_gen::ios_pricing::IosWindowPrice {
+fn classed(
+    p: &mut mlx_gen::ios_pricing::IosQuantumProgram,
+    phase: IosPhase,
+    resident: u64,
+    scratch: u64,
+    label: &str,
+) {
+    p.take_window(mlx_gen::ios_pricing::IosQuantumWindowSpec {
         phase,
         class: Some(format!("synthetic/{}/{label}", phase.as_key())),
         label: label.into(),
-        resident_bytes: resident,
+        structural_bytes: resident,
         held_bytes: 0,
         scratch_bytes: scratch,
         basis: Some(mlx_gen::ios_pricing::IosWorkBasis::default()),
@@ -631,7 +639,9 @@ fn sdxl_missing_attention_is_rejected_and_literal_endpoints_select_only_supporte
 #[test]
 fn matching_sampling_class_derives_without_a_float_grid_and_reprices_the_anchor_recipe() {
     use mlx_gen::gen_core::CfgBatching;
-    fn context_price(req: &IosPricingRequest<'_>) -> mlx_gen::Result<IosPricing> {
+    fn context_price(
+        req: &IosPricingRequest<'_>,
+    ) -> mlx_gen::Result<mlx_gen::ios_pricing::IosQuantumProgram> {
         // Anchors are payload-free token replays; only the actual request carries generation.
         if let Some(actual) = req.generation {
             let resolved = crate::sdxl::sampling::ResolvedSampling::resolve(actual).unwrap();

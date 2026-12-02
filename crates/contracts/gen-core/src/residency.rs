@@ -179,6 +179,40 @@ impl ComponentLifetimes {
             .find(|edge| edge.component_id == component_id)
             .map(|edge| edge.policy)
     }
+
+    /// Chronological stage order for component liveness checks (`SW-7015`).
+    const fn phase_stage_order(phase: ResidencyPhaseKind) -> u8 {
+        match phase {
+            ResidencyPhaseKind::PromptEncode => 0,
+            ResidencyPhaseKind::ConditioningEncode => 1,
+            ResidencyPhaseKind::Denoise => 2,
+            ResidencyPhaseKind::Upsample => 3,
+            ResidencyPhaseKind::Decode => 4,
+            ResidencyPhaseKind::AudioSynthesize => 5,
+        }
+    }
+
+    /// Return deduplicated component identifiers declared live during `phase` according to
+    /// [`ComponentResidencyPolicy`]. Components whose edge introduces them at or before `phase`
+    /// remain live unless they carry `DropAfterPhase(drop_phase)` with `drop_phase < phase`.
+    pub fn components_live_in_phase(&self, phase: ResidencyPhaseKind) -> Vec<String> {
+        let target = Self::phase_stage_order(phase);
+        let mut live = Vec::new();
+        for edge in &self.edges {
+            if Self::phase_stage_order(edge.phase) > target {
+                continue;
+            }
+            let dropped_earlier = matches!(
+                edge.policy,
+                ComponentResidencyPolicy::DropAfterPhase(drop_phase)
+                    if Self::phase_stage_order(drop_phase) < target
+            );
+            if !dropped_earlier && !live.iter().any(|id| id == &edge.component_id) {
+                live.push(edge.component_id.clone());
+            }
+        }
+        live
+    }
 }
 
 /// Backend behavior at a component-release boundary.

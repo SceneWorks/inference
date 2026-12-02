@@ -542,7 +542,7 @@ pub fn resolved_encode_tile(memory: Option<GenerationMemory>) -> Option<i32> {
 }
 
 /// [`resolved_encode_tile`] with the iOS quantum scope's state given explicitly (`ios`): what a
-/// request resolves to on a device, priced off it by [`crate::ios_pricing`].
+/// request resolves to on a device, priced off it by [`crate::quantum_pricing`].
 pub fn resolved_encode_tile_on(memory: Option<GenerationMemory>, ios: bool) -> Option<i32> {
     let requested = memory
         .filter(|memory| memory.tile_vae_decode)

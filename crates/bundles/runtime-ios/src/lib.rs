@@ -174,40 +174,20 @@ pub mod media {
         now: super::ProcessMemory,
         at_admission: super::ProcessMemory,
     ) -> Result<()> {
-        let realized = match (now.footprint, at_admission.footprint) {
-            (Some(current), Some(admitted)) => current.saturating_sub(admitted),
-            // No kernel reading: the headroom consumed since admission.
-            _ => match (at_admission.available, now.available) {
-                (Some(then), Some(current)) => then.saturating_sub(current),
-                _ => 0,
+        crate::gen_core::evaluate_ios_incremental_capacity(
+            required_bytes,
+            crate::gen_core::IosProcessMemoryReading {
+                footprint_bytes: now.footprint,
+                available_bytes: now.available,
             },
-        };
-        let remaining = required_bytes.saturating_sub(realized);
-        let held = now
-            .footprint
-            .or_else(|| at_admission.footprint.map(|f| f.saturating_add(realized)))
-            .unwrap_or(0);
-        let projected = held.saturating_add(remaining);
-        let projected_mib = u32::try_from(projected.div_ceil(1 << 20))
-            .map_err(|_| Error::Unsupported("iOS footprint exceeds runtime range".into()))?;
-        super::admit_estimate_mib(Some(projected_mib))
-            .inspect_err(|_| record_capacity_refusal())?;
-        let Some(available) = now.available else {
-            // Off-iOS / no live reading: nothing to refuse on beyond the cap.
-            return Ok(());
-        };
-        if remaining > available {
-            record_capacity_refusal();
-            return Err(Error::Unsupported(format!(
-                "iOS admission: {} MiB still to come (demand + margin {} MiB, {} MiB realized \
-                 since admission) exceeds the {} MiB of per-process headroom left",
-                remaining >> 20,
-                required_bytes >> 20,
-                realized >> 20,
-                available >> 20
-            )));
-        }
-        Ok(())
+            crate::gen_core::IosProcessMemoryReading {
+                footprint_bytes: at_admission.footprint,
+                available_bytes: at_admission.available,
+            },
+            super::IOS_APP_MEMORY_CAP_BYTES,
+        )
+        .map(|_| ())
+        .inspect_err(|_| record_capacity_refusal())
     }
 
     static CAPACITY_REFUSED: std::sync::atomic::AtomicBool =
@@ -763,7 +743,11 @@ pub const IOS_APP_MEMORY_CAP_MIB: u32 = mlx_gen_ios_catalog::IOS_MEMORY_BUDGET_M
 /// The same observed entitled-target OS process ceiling, MiB; not a safe model working budget.
 /// An LLM-only build omits the catalog and carries the value; a test prevents mirror drift.
 #[cfg(not(feature = "media"))]
-pub const IOS_APP_MEMORY_CAP_MIB: u32 = 6144;
+pub const IOS_APP_MEMORY_CAP_MIB: u32 = crate::gen_core::IOS_APP_MEMORY_CAP_MIB;
+
+/// Exact byte-unit iOS per-app ceiling (`IOS_APP_MEMORY_CAP_MIB * 1 MiB = 6,442,450,944 B`),
+/// shared with `sceneworks-gen-core`.
+pub const IOS_APP_MEMORY_CAP_BYTES: u64 = crate::gen_core::IOS_APP_MEMORY_CAP_BYTES;
 
 /// Admit a request whose footprint estimate is `estimate_mib`, against [`IOS_APP_MEMORY_CAP_MIB`].
 ///
@@ -967,7 +951,7 @@ pub struct ProcessMemory {
 pub fn process_memory() -> ProcessMemory {
     ProcessMemory {
         footprint: phys_footprint_bytes(),
-        available: os_proc_available_mib().map(|mib| (mib * 1048576.0).floor() as u64),
+        available: os_proc_available_bytes(),
     }
 }
 
@@ -1000,21 +984,32 @@ fn phys_footprint_bytes() -> Option<u64> {
     }
 }
 
-/// `os_proc_available_memory()` in MiB, or `None` where it does not exist or reports no budget.
-fn os_proc_available_mib() -> Option<f64> {
+#[inline]
+#[cfg(any(target_os = "ios", test))]
+fn available_bytes_from_raw(bytes: usize) -> Option<u64> {
+    (bytes > 0).then_some(bytes as u64)
+}
+
+/// `os_proc_available_memory()` in exact bytes, or `None` where it does not exist or reports no
+/// budget.
+pub fn os_proc_available_bytes() -> Option<u64> {
     #[cfg(target_os = "ios")]
     {
         extern "C" {
             fn os_proc_available_memory() -> usize;
         }
         // SAFETY: no arguments, no pointers; returns 0 when unavailable.
-        let bytes = unsafe { os_proc_available_memory() };
-        (bytes > 0).then(|| bytes as f64 / (1024.0 * 1024.0))
+        available_bytes_from_raw(unsafe { os_proc_available_memory() })
     }
     #[cfg(not(target_os = "ios"))]
     {
         None
     }
+}
+
+/// `os_proc_available_memory()` in MiB, or `None` where it does not exist or reports no budget.
+fn os_proc_available_mib() -> Option<f64> {
+    os_proc_available_bytes().map(|bytes| bytes as f64 / (1024.0 * 1024.0))
 }
 
 /// Build the complete validated iOS runtime composition.
@@ -1671,6 +1666,90 @@ mod tests {
         assert!(incremental_capacity(u64::MAX, overflow, overflow).is_err());
         // The helper's existing refusal recorder is not read or cleared here: the decision
         // assertions do not depend on shared flag state and cannot consume another test's flag.
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn m9_exact_byte_boundaries_600mib_200mib_realized_and_6144mib_cap() {
+        use super::media::incremental_capacity;
+        use super::ProcessMemory;
+        const MIB: u64 = 1 << 20;
+
+        let cap = super::IOS_APP_MEMORY_CAP_BYTES;
+        assert_eq!(cap, 6_442_450_944);
+        assert_eq!(cap, u64::from(super::IOS_APP_MEMORY_CAP_MIB) << 20);
+
+        let required = 600 * MIB;
+        let at_admission = ProcessMemory {
+            footprint: Some(100 * MIB),
+            available: Some(600 * MIB),
+        };
+        // Cold: requires the full 600 MiB (fits at 600 MiB, refuses at 1 B under).
+        incremental_capacity(required, at_admission, at_admission).unwrap();
+        let cold_one_under = ProcessMemory {
+            footprint: Some(100 * MIB),
+            available: Some(600 * MIB - 1),
+        };
+        assert!(incremental_capacity(required, cold_one_under, cold_one_under).is_err());
+
+        // Realized 200 MiB since admission -> remaining 400 MiB fits at 400 MiB, refuses at
+        // 400 MiB - 1 B and 399 MiB.
+        incremental_capacity(
+            required,
+            ProcessMemory {
+                footprint: Some(300 * MIB),
+                available: Some(400 * MIB),
+            },
+            at_admission,
+        )
+        .unwrap();
+        assert!(incremental_capacity(
+            required,
+            ProcessMemory {
+                footprint: Some(300 * MIB),
+                available: Some(400 * MIB - 1),
+            },
+            at_admission,
+        )
+        .is_err());
+        assert!(incremental_capacity(
+            required,
+            ProcessMemory {
+                footprint: Some(300 * MIB),
+                available: Some(399 * MIB),
+            },
+            at_admission,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn app_memory_cap_matches_gen_core_byte_and_mib_in_both_partitions() {
+        assert_eq!(super::IOS_APP_MEMORY_CAP_MIB, 6144);
+        assert_eq!(
+            super::IOS_APP_MEMORY_CAP_MIB,
+            super::gen_core::IOS_APP_MEMORY_CAP_MIB
+        );
+        assert_eq!(super::IOS_APP_MEMORY_CAP_BYTES, 6_442_450_944);
+        assert_eq!(
+            super::IOS_APP_MEMORY_CAP_BYTES,
+            super::gen_core::IOS_APP_MEMORY_CAP_BYTES
+        );
+    }
+
+    #[test]
+    fn os_proc_available_bytes_preserves_exact_integer_bytes_without_float_loss() {
+        assert_eq!(super::available_bytes_from_raw(0), None);
+        assert_eq!(super::available_bytes_from_raw(1), Some(1));
+        let exact_non_f64 = (1_usize << 53) + 1;
+        assert_eq!(
+            super::available_bytes_from_raw(exact_non_f64),
+            Some(exact_non_f64 as u64)
+        );
+        assert_eq!(
+            super::process_memory().available,
+            super::os_proc_available_bytes()
+        );
     }
 
     /// The capture permit is not an admission and is unavailable off-device: without bounded

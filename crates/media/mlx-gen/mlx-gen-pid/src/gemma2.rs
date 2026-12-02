@@ -119,7 +119,7 @@ fn dtype_bytes(dtype: Dtype) -> u64 {
 /// Sum the promoted dense projection copies a Gemma-2 layer makes when its stored weight dtype
 /// differs from the activation `compute` dtype (packed projections run `quantized_matmul` on
 /// stored codes and same-dtype dense weights are used in place: 0). Matches
-/// `mlx_gen_sana::ios_pricing::gemma_facts`.
+/// `mlx_gen_sana::quantum_pricing::gemma_facts`.
 fn layer_promoted_weight_bytes(w: &Weights, layer_prefix: &str, compute: Dtype) -> u64 {
     const PROJECTIONS: [&str; 7] = [
         "self_attn.q_proj",

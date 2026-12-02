@@ -3,8 +3,10 @@
 //! Source-generated phase pressure is a predictor, not a bound on process demand. Enabling this
 //! model requires approval of the response, unproved host/driver residual and preparation laws.
 use crate::evidence::{AnchorOutcome, AnchorRow};
-use mlx_gen::ios_pricing::{IosCertificatePremise, IosHostGrowth, IosPhase, IosPricing};
+use mlx_gen::gen_core::RequestLiveSetPlan;
+use mlx_gen::ios_pricing::{IosCertificatePremise, IosHostGrowth, IosPhase};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const PROCESS_PRESSURE_PREMISE_ID: &str = "ios/target-process-pressure-estimate-v1";
 pub const PROCESS_RESIDUAL_PREMISE_ID: &str = "ios/target-process-pressure-host-residual-v1";
@@ -156,8 +158,10 @@ impl EngineeringProcessModel {
     pub fn estimate(
         &self,
         optimized: &AnchorRow,
-        optimized_price: &IosPricing,
-        request_price: &IosPricing,
+        optimized_plan: &RequestLiveSetPlan,
+        optimized_absent: &BTreeMap<IosPhase, String>,
+        request_plan: &RequestLiveSetPlan,
+        request_absent: &BTreeMap<IosPhase, String>,
     ) -> Result<(u64, u64), String> {
         self.validate()?;
         self.validate_row(optimized)?;
@@ -165,7 +169,13 @@ impl EngineeringProcessModel {
             mlx_gen::ios_pricing::IosMemoryCoordinate::BeforeModelLoad,
         )?;
         Ok((
-            pressure_estimate(measured, optimized_price, request_price)?,
+            pressure_estimate(
+                measured,
+                optimized_plan,
+                optimized_absent,
+                request_plan,
+                request_absent,
+            )?,
             margin,
         ))
     }
@@ -176,9 +186,10 @@ impl EngineeringProcessModel {
     pub fn validate_resident(
         &self,
         optimized: &AnchorRow,
-        optimized_price: &IosPricing,
+        optimized_plan: &RequestLiveSetPlan,
+        optimized_absent: &BTreeMap<IosPhase, String>,
         resident: &AnchorRow,
-        resident_price: Option<&IosPricing>,
+        resident_plan: Option<(&RequestLiveSetPlan, &BTreeMap<IosPhase, String>)>,
     ) -> Result<(), String> {
         self.validate_row(resident)?;
         if !same_pressure_family(&optimized.key, &resident.key) {
@@ -187,10 +198,14 @@ impl EngineeringProcessModel {
         if matches!(resident.outcome, AnchorOutcome::Refused { .. }) {
             return Ok(());
         }
+        let (resident_plan, resident_absent) =
+            resident_plan.ok_or("completed resident lacks source pricing")?;
         let (predicted, _) = self.estimate(
             optimized,
-            optimized_price,
-            resident_price.ok_or("completed resident lacks source pricing")?,
+            optimized_plan,
+            optimized_absent,
+            resident_plan,
+            resident_absent,
         )?;
         let (measured, _) = resident.exact_growth_and_margin_at(
             mlx_gen::ios_pricing::IosMemoryCoordinate::BeforeModelLoad,
@@ -234,7 +249,7 @@ pub fn same_pressure_family(
     a: &crate::evidence::EvidenceKey,
     b: &crate::evidence::EvidenceKey,
 ) -> bool {
-    let retirement = mlx_gen_sana::ios_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX;
+    let retirement = mlx_gen_sana::quantum_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX;
     a.machine == b.machine
         && a.provider == b.provider
         && a.route == b.route
@@ -283,39 +298,21 @@ pub(crate) fn pressure_family_anchors<'a>(
     Ok((resident, optimized))
 }
 
-fn pressure(pricing: &IosPricing, phase: IosPhase) -> Result<Option<u64>, String> {
-    let mut found = pricing.phases.iter().filter(|price| price.phase == phase);
-    let value = match found.next() {
-        Some(price) => Some(
-            price
-                .resident_bytes
-                .checked_add(price.scratch_bytes)
-                .filter(|p| *p > 0)
-                .ok_or("invalid/overflowing phase pressure")?,
-        ),
-        None if pricing.absent_phases.contains_key(&phase) => None,
-        None => {
-            return Err(format!(
-                "engineering estimate has an unaccounted {} phase",
-                phase.as_key()
-            ))
-        }
-    };
-    if found.next().is_some() {
-        return Err("engineering estimate has duplicate phase summaries".into());
-    }
-    Ok(value)
-}
-
 fn pressure_estimate(
     measured: u64,
-    optimized: &IosPricing,
-    request: &IosPricing,
+    optimized: &RequestLiveSetPlan,
+    optimized_absent: &BTreeMap<IosPhase, String>,
+    request: &RequestLiveSetPlan,
+    request_absent: &BTreeMap<IosPhase, String>,
 ) -> Result<u64, String> {
+    let optimized_pressures =
+        mlx_gen::ios_pricing::ios_phase_pressures_from_plan(optimized, optimized_absent)?;
+    let request_pressures =
+        mlx_gen::ios_pricing::ios_phase_pressures_from_plan(request, request_absent)?;
     let mut estimate = measured;
     for phase in IosPhase::ALL {
-        let base = pressure(optimized, phase)?;
-        let Some(next) = pressure(request, phase)? else {
+        let base = optimized_pressures.get(&phase).copied();
+        let Some(next) = request_pressures.get(&phase).copied() else {
             continue;
         };
         let base = base.ok_or_else(|| {
@@ -365,38 +362,56 @@ fn policy_from_json(json: &str) -> Result<crate::PremisePolicy, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn profile(scale: u64) -> IosPricing {
-        let mut profile = IosPricing::default();
+    fn profile(scale: u64) -> (RequestLiveSetPlan, BTreeMap<IosPhase, String>) {
+        let mut program = mlx_gen::ios_pricing::IosQuantumProgram::default();
         for phase in IosPhase::ALL {
-            profile.take(phase, 100, scale, "fixture");
+            program.take(phase, 100, scale, "fixture");
         }
-        profile
+        let plan = mlx_gen::ios_pricing::build_request_live_set_plan(
+            &program,
+            "fixture",
+            None,
+            &mlx_gen::gen_core::ComponentLifetimes::default(),
+            mlx_gen::gen_core::MemoryGeometry {
+                width: 512,
+                height: 512,
+                batch: 1,
+                frames: 1,
+                reference_count: 0,
+            },
+        )
+        .unwrap();
+        (plan, program.absent_phases)
     }
     #[test]
     fn smaller_pressure_keeps_measured_demand_and_larger_pressure_rounds_up() {
+        let (p100, a100) = profile(100);
+        let (p0, a0) = profile(0);
+        let (p101, a101) = profile(101);
         assert_eq!(
-            pressure_estimate(1001, &profile(100), &profile(0)).unwrap(),
+            pressure_estimate(1001, &p100, &a100, &p0, &a0).unwrap(),
             1001
         );
         assert_eq!(
-            pressure_estimate(1001, &profile(100), &profile(101)).unwrap(),
+            pressure_estimate(1001, &p100, &a100, &p101, &a101).unwrap(),
             1007
         );
         assert_eq!(
-            pressure_estimate(u64::MAX, &profile(0), &profile(100)).unwrap_err(),
+            pressure_estimate(u64::MAX, &p0, &a0, &p100, &a100).unwrap_err(),
             "engineering pressure estimate overflows bytes"
         );
     }
     #[test]
     fn missing_duplicate_or_new_phases_never_borrow_an_anchor_residual() {
-        let mut missing = profile(100);
-        missing.phases.pop();
-        assert!(pressure_estimate(1, &missing, &profile(100)).is_err());
-        missing.phase_not_run(IosPhase::Decode, "did not run");
-        assert!(pressure_estimate(1, &missing, &profile(100)).is_err());
-        let mut duplicate = profile(100);
-        duplicate.phases.push(duplicate.phases[0].clone());
-        assert!(pressure_estimate(1, &profile(100), &duplicate).is_err());
+        let (req, req_abs) = profile(100);
+        let (mut missing, mut missing_abs) = profile(100);
+        missing.operations.pop();
+        assert!(pressure_estimate(1, &missing, &missing_abs, &req, &req_abs).is_err());
+        missing_abs.insert(IosPhase::Decode, "did not run".into());
+        assert!(pressure_estimate(1, &missing, &missing_abs, &req, &req_abs).is_err());
+        let (contradictory, mut contradictory_abs) = profile(100);
+        contradictory_abs.insert(IosPhase::Load, "contradictory absent mark".into());
+        assert!(pressure_estimate(1, &req, &req_abs, &contradictory, &contradictory_abs).is_err());
     }
     #[test]
     fn absent_reviewed_model_has_no_implicit_approval() {

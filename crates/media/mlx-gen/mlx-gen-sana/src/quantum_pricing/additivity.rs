@@ -29,7 +29,7 @@ use mlx_gen::gen_core::{
     MemoryStrategySupport, OffloadPolicy, Quant,
 };
 use mlx_gen::ios_anchor_law::{area, derive_certified, MeasuredRun};
-use mlx_gen::ios_pricing::{IosAnchorObservation, IosWindowBound};
+use mlx_gen::ios_pricing::{IosAnchorObservation, IosPricing, IosWindowBound};
 
 #[path = "capture_observations.rs"]
 mod capture_observations;
@@ -81,7 +81,7 @@ fn in_cpu_child(name: &str) -> bool {
             .args([
                 "--exact",
                 "--include-ignored",
-                &format!("ios_pricing::additivity::{name}"),
+                &format!("quantum_pricing::additivity::{name}"),
                 "--nocapture",
                 "--test-threads=1",
             ])
@@ -652,8 +652,8 @@ impl Request {
         }
     }
 
-    fn pricing(&self) -> IosPricing {
-        let mut pricing = IosPricing::default();
+    fn pricing(&self) -> mlx_gen::ios_pricing::IosPricing {
+        let mut program = IosQuantumProgram::default();
         for quantum in priced_quanta_in_regime(
             &self.facts(),
             &self.plan(),
@@ -662,12 +662,12 @@ impl Request {
         )
         .unwrap()
         {
-            pricing.take_window(quantum.window);
+            program.take_window(quantum.window);
         }
         if !self.img2img {
-            pricing.phase_not_run(IosPhase::Encode, "text mode has no reference encode");
+            program.phase_not_run(IosPhase::Encode, "text mode has no reference encode");
         }
-        pricing
+        mlx_gen::ios_pricing::assemble_ios_pricing(&program)
     }
 
     /// One fresh load + generate in the generator's `Sequential` phase order
@@ -1391,7 +1391,7 @@ fn joined_native_sprint_matches_ordinary_pixels_and_completes_receipts() {
     )
     .expect("real configured invocation must complete every captured-prefix receipt");
 
-    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED ios_pricing::additivity::joined_native_sprint_matches_ordinary_pixels_and_completes_receipts");
+    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED quantum_pricing::additivity::joined_native_sprint_matches_ordinary_pixels_and_completes_receipts");
 }
 
 /// Literal resident TEXT uses the production warm callback's encoder superset, independent of
@@ -1478,7 +1478,7 @@ fn resident_text_keeps_and_prices_the_production_encoder_superset() {
                     0
                 };
                 assert_eq!(
-                    q.window.resident_bytes, expected,
+                    q.window.structural_bytes, expected,
                     "{tier} sprint={sprint} {} structural warm encoder/decoder inventory exactly once",
                     q.label
                 );
@@ -1495,7 +1495,7 @@ fn resident_text_keeps_and_prices_the_production_encoder_superset() {
         }
     }
     if std::env::var_os("IOS_CAPTURE_IN_CHILD").is_some() {
-        eprintln!("\nIOS_CAPTURE_BODY_COMPLETED ios_pricing::additivity::resident_text_keeps_and_prices_the_production_encoder_superset");
+        eprintln!("\nIOS_CAPTURE_BODY_COMPLETED quantum_pricing::additivity::resident_text_keeps_and_prices_the_production_encoder_superset");
     }
 }
 
@@ -1513,7 +1513,7 @@ fn every_mode_is_derivable_from_the_text_anchor() {
     let failures = prove_all(|_, _| {}, TIERS.len());
     assert!(failures.is_empty(), "not additive: {failures:#?}");
     if std::env::var_os("IOS_CAPTURE_IN_CHILD").is_some() {
-        eprintln!("\nIOS_CAPTURE_BODY_COMPLETED ios_pricing::additivity::every_mode_is_derivable_from_the_text_anchor");
+        eprintln!("\nIOS_CAPTURE_BODY_COMPLETED quantum_pricing::additivity::every_mode_is_derivable_from_the_text_anchor");
     }
 }
 
@@ -1555,6 +1555,6 @@ fn dropping_the_carried_sampler_state_breaks_the_proof() {
         );
     }
     if std::env::var_os("IOS_CAPTURE_IN_CHILD").is_some() {
-        eprintln!("\nIOS_CAPTURE_BODY_COMPLETED ios_pricing::additivity::dropping_the_carried_sampler_state_breaks_the_proof");
+        eprintln!("\nIOS_CAPTURE_BODY_COMPLETED quantum_pricing::additivity::dropping_the_carried_sampler_state_breaks_the_proof");
     }
 }

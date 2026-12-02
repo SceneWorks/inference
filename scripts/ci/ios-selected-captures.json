@@ -152,14 +152,14 @@
   {
     "package": "mlx-gen-sana",
     "target": "lib",
-    "fqn": "ios_pricing::additivity::every_mode_is_derivable_from_the_text_anchor",
-    "source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs"
+    "fqn": "quantum_pricing::additivity::every_mode_is_derivable_from_the_text_anchor",
+    "source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs"
   },
   {
     "package": "mlx-gen-sana",
     "target": "lib",
-    "fqn": "ios_pricing::additivity::dropping_the_carried_sampler_state_breaks_the_proof",
-    "source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs"
+    "fqn": "quantum_pricing::additivity::dropping_the_carried_sampler_state_breaks_the_proof",
+    "source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs"
   },
   {
     "package": "mlx-gen-sdxl",
@@ -344,8 +344,8 @@
   {
     "package": "mlx-gen-sana",
     "target": "lib",
-    "fqn": "ios_pricing::additivity::resident_text_keeps_and_prices_the_production_encoder_superset",
-    "source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs"
+    "fqn": "quantum_pricing::additivity::resident_text_keeps_and_prices_the_production_encoder_superset",
+    "source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs"
   },
   {
     "package": "mlx-gen",

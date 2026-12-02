@@ -287,7 +287,7 @@ impl MemoryStrategyParameters {
 }
 
 /// Provider lifecycle phases whose scarce backend residency may be separated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MemoryPhase {
     Conditioning,
     Denoise,

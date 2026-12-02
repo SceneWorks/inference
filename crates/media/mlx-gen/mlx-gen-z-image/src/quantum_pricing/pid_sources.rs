@@ -15,7 +15,7 @@ use mlx_gen::adapters::loader::source_facts::{
 };
 use mlx_gen::gen_core::weightsmeta as wm;
 use mlx_gen::gen_core::{LoadSpec, WeightsSource};
-use mlx_gen::ios_pricing::{IosPhase, IosPricing, IosWindowPrice};
+use mlx_gen::ios_pricing::{IosPhase, IosQuantumProgram, IosQuantumWindowSpec};
 use mlx_gen::ios_quantum::Backend;
 use mlx_gen::sampler::flow_sampling::ResolvedFlowControls;
 use mlx_gen::{Error, Result};
@@ -3572,7 +3572,7 @@ fn source_window_price(
     base_resident: u64,
     base_held: u64,
     class: &str,
-) -> Result<IosWindowPrice> {
+) -> Result<IosQuantumWindowSpec> {
     let resident = window.resident_roots.clone();
     let created = window.created_roots.clone();
     // Positive disjoint partitions of SAME source slots, not upper-minus-upper/common labels.
@@ -3580,8 +3580,8 @@ fn source_window_price(
         .difference(&resident)
         .copied()
         .collect::<BTreeSet<_>>();
-    Ok(IosWindowPrice {phase:window.phase,class:Some(format!("{class}/source-op-{}-{}",window.operation_start,window.operation_end)),
-        label:window.site.clone(),resident_bytes:base_resident.checked_add(capacity_sum(prefix,&resident)?).ok_or_else(||Error::Msg("PiD source resident overflow".into()))?,
+    Ok(IosQuantumWindowSpec {phase:window.phase,class:Some(format!("{class}/source-op-{}-{}",window.operation_start,window.operation_end)),
+        label:window.site.clone(),structural_bytes:base_resident.checked_add(capacity_sum(prefix,&resident)?).ok_or_else(||Error::Msg("PiD source resident overflow".into()))?,
         held_bytes:window.host.iter().try_fold(base_held,|sum,demand|match demand {
             HostDemand::Bytes {bytes,..}=>sum.checked_add(*bytes).ok_or_else(||Error::Msg("PiD coincident concrete HOST source overflow".into())),
             HostDemand::Symbolic {..}=>Ok(sum), // preserved explicit UNBOUND term in source prefix, NEVER asserted zero physical cost
@@ -3595,7 +3595,7 @@ pub(super) struct PidFailure {
     error: Error,
     adapter_prefix: AdapterSourcePrefix,
     source: Arc<Prefix>,
-    committed: Vec<IosWindowPrice>,
+    committed: Vec<IosQuantumWindowSpec>,
     attempted_case_id: Option<u64>,
     adapter_attempted_case_id: Option<u64>,
 }
@@ -3628,7 +3628,7 @@ impl PidFailure {
                 "pid-source-pricing-prior-window",
                 &[
                     ("ordinal", ordinal as u64),
-                    ("resident_bytes", window.resident_bytes),
+                    ("resident_bytes", window.structural_bytes),
                     ("held_bytes", window.held_bytes),
                     ("scratch_bytes", window.scratch_bytes),
                 ],
@@ -3650,7 +3650,7 @@ struct SourceSummary {
     host_symbolic_owners: usize,
 }
 pub(super) struct PidReport {
-    pricing: IosPricing,
+    program: IosQuantumProgram,
     /// Small summaries only. The observer receives EVERY full ordered case prefix before commit;
     /// do not eagerly retain a Cartesian collection of all graph tapes in the admission process.
     source_cases: Vec<SourceSummary>,
@@ -3697,7 +3697,7 @@ fn base_context(
             f,
             IosPhase::Load,
             mlx_gen::adapters::loader::ADAPTER_LOAD_QUANTUM,
-            crate::ios_pricing::WindowPoint {
+            crate::quantum_pricing::WindowPoint {
                 point: 0,
                 structural,
                 staged,
@@ -3724,7 +3724,7 @@ fn base_context(
             f,
             q.window.phase,
             q.label,
-            crate::ios_pricing::WindowPoint {
+            crate::quantum_pricing::WindowPoint {
                 point: q.source_point,
                 structural: q.source_structural,
                 staged,
@@ -3739,7 +3739,7 @@ fn base_context(
             f,
             IosPhase::Decode,
             "PiD source decode",
-            crate::ios_pricing::WindowPoint {
+            crate::quantum_pricing::WindowPoint {
                 point: 0,
                 structural: if staged { 0 } else { structural },
                 staged,
@@ -3773,17 +3773,17 @@ fn base_context(
     })
 }
 fn add_source_owner(
-    pricing: &mut IosPricing,
+    program: &mut IosQuantumProgram,
     prefix: &Prefix,
     roots: &BTreeSet<Slot>,
-    predicate: impl Fn(&IosWindowPrice) -> bool,
+    predicate: impl Fn(&IosQuantumWindowSpec) -> bool,
 ) -> Result<()> {
     let roots = closure(prefix, roots)?;
     let bytes = capacity_sum(prefix, &roots)?;
-    for window in &mut pricing.windows {
+    for window in &mut program.windows {
         if predicate(window) {
-            window.resident_bytes = window
-                .resident_bytes
+            window.structural_bytes = window
+                .structural_bytes
                 .checked_add(bytes)
                 .ok_or_else(|| Error::Msg("PiD retained source union overflow".into()))?;
         }
@@ -3796,8 +3796,8 @@ fn pid_source_prices(
     route: &Route,
     scale: i32,
     class: &str,
-) -> Result<IosPricing> {
-    let mut pricing = IosPricing::default();
+) -> Result<IosQuantumProgram> {
+    let mut program = IosQuantumProgram::default();
     for window in &prefix.windows {
         let (resident, held) = match window.phase {
             IosPhase::Load => (base.load_resident, base.load_held),
@@ -3825,9 +3825,9 @@ fn pid_source_prices(
                 .and_then(|n| n.checked_add(completed))
                 .ok_or_else(|| Error::Msg("PiD coincident serial source overflow".into()))?;
         }
-        pricing.take_window(price);
+        program.take_window(price);
     }
-    Ok(pricing)
+    Ok(program)
 }
 fn decoded_conversion(
     p: &mut Program,
@@ -3873,7 +3873,8 @@ fn decoded_conversion(
     Ok(())
 }
 
-type ObserveFn<'a> = dyn FnMut(u64, &[Condition], &Prefix, &IosPricing, bool) -> Result<()> + 'a;
+type ObserveFn<'a> =
+    dyn FnMut(u64, &[Condition], &Prefix, &IosQuantumProgram, bool) -> Result<()> + 'a;
 
 struct RefusalContext<'a> {
     base: &'a BaseContext,
@@ -3883,7 +3884,7 @@ struct RefusalContext<'a> {
 
 struct Unified<'a> {
     next: u64,
-    pricing: IosPricing,
+    program: IosQuantumProgram,
     source_cases: Vec<SourceSummary>,
     observe: &'a mut ObserveFn<'a>,
     complete: u64,
@@ -3896,7 +3897,7 @@ impl<'a> Unified<'a> {
     fn new(observe: &'a mut ObserveFn<'a>) -> Self {
         Unified {
             next: 0,
-            pricing: IosPricing::default(),
+            program: IosQuantumProgram::default(),
             source_cases: Vec::new(),
             complete: 0,
             refused: 0,
@@ -3908,7 +3909,7 @@ impl<'a> Unified<'a> {
     }
     fn commit(
         &mut self,
-        mut local: IosPricing,
+        mut local: IosQuantumProgram,
         conditions: Vec<Condition>,
         prefix: Arc<Prefix>,
         complete: bool,
@@ -3958,9 +3959,9 @@ impl<'a> Unified<'a> {
             );
         }
         for window in local.windows {
-            self.pricing.take_window(window);
+            self.program.take_window(window);
         }
-        self.pricing.absent_phases.extend(local.absent_phases);
+        self.program.absent_phases.extend(local.absent_phases);
         self.source_cases.push(summary);
         self.pending = Arc::new(Prefix::default());
         self.attempted_case_id = None;
@@ -3995,7 +3996,7 @@ impl<'a> Unified<'a> {
     fn finish(self) -> std::result::Result<PidReport, Box<PidFailure>> {
         if self.complete != 0 {
             return Ok(PidReport {
-                pricing: self.pricing,
+                program: self.program,
                 source_cases: self.source_cases,
                 refused_cases: self.refused,
                 complete_cases: self.complete,
@@ -4012,7 +4013,7 @@ impl<'a> Unified<'a> {
             error,
             adapter_prefix,
             source,
-            committed: self.pricing.windows,
+            committed: self.program.windows,
             attempted_case_id: None,
             adapter_attempted_case_id: None,
         }))
@@ -4060,7 +4061,7 @@ struct CaseSources<'a> {
     adapter: &'a AdapterSourceCase,
     ledger: &'a super::adapter_sources::Ledger,
     quanta: &'a [Priced],
-    base_pricing: &'a IosPricing,
+    base_program: &'a IosQuantumProgram,
     controls: &'a Controls,
     work_basis: Option<PidWorkBasis>,
 }
@@ -4076,7 +4077,7 @@ fn source_case(
         adapter,
         ledger,
         quanta,
-        base_pricing,
+        base_program,
         controls,
         work_basis,
     } = args;
@@ -4119,7 +4120,7 @@ fn source_case(
             );
         }
         return unified.commit(
-            base_pricing.clone(),
+            base_program.clone(),
             vec![Condition::EngineUsed(false)],
             Arc::new(Prefix::default()),
             true,
@@ -4163,7 +4164,7 @@ fn source_case(
         engine.cfg.sr_scale,
     )?;
     if !controls.use_pid {
-        let mut local = base_pricing.clone();
+        let mut local = base_program.clone();
         add_source_owner(&mut local, &loaded.prefix, &engine.raw_engine, |window| {
             window.phase != IosPhase::Load
         })?;
@@ -4230,7 +4231,7 @@ fn source_case(
                     },
                 ]);
                 // SAME retained student map. Rebuilding a decoder is not a source-file reopening.
-                let built = (|| -> Result<(IosPricing, Tensor)> {
+                let built = (|| -> Result<(IosQuantumProgram, Tensor)> {
                     construct_student(&mut p, &mut e.student, &e.cfg)?;
                     p.hold_host(
                         "PiD per-generation Sampler t_list clone",
@@ -4255,7 +4256,7 @@ fn source_case(
                             mul(route.width as i32, e.cfg.sr_scale)?,
                         )?;
                     }
-                    let mut local = base_pricing.clone();
+                    let mut local = base_program.clone();
                     local
                         .windows
                         .retain(|window| window.phase != IosPhase::Decode);
@@ -4426,11 +4427,11 @@ fn price_request_using<'a>(
                 "Z PiD source pricing requires snapshot directory".into(),
             ));
         };
-        let mut headers = wm::safetensors_path_tensor_headers(root.join("transformer"))
-            .map_err(Error::from)?
-            .into_iter()
-            .map(|header| (header.name.clone(), header))
-            .collect::<BTreeMap<_, _>>();
+        let mut headers =
+            mlx_gen::ios_pricing::inventory::HeaderInventory::read_raw(&root.join("transformer"))?
+                .into_iter()
+                .map(|header| (header.name.clone(), header))
+                .collect::<BTreeMap<_, _>>();
         crate::loader::remap_transformer_header_keys(&mut headers);
         let cfg = model.facts.dit_cfg.clone();
         let kohya = crate::transformer::adapter_header_targets(&cfg, false)
@@ -4481,7 +4482,7 @@ fn price_request_using<'a>(
             if matches!(adapter.outcome, AdapterSourceOutcome::Refused(_)) {
                 // Native adapter failure is BEFORE PiD opening. Do not eagerly touch a future
                 // PiD file and hide this earlier source history or make a refused generation valid.
-                let mut local = IosPricing::default();
+                let mut local = IosQuantumProgram::default();
                 for window in super::adapter_sources::load_windows(
                     &model,
                     adapter,
@@ -4518,7 +4519,7 @@ fn price_request_using<'a>(
                     adapter,
                     ledger: &ledger,
                     quanta,
-                    base_pricing: &base,
+                    base_program: &base,
                     controls: &controls,
                     work_basis,
                 },
@@ -4538,7 +4539,7 @@ fn price_request_using<'a>(
             error: Error::Msg("PiD source enumeration did not finish".into()),
             adapter_prefix: AdapterSourcePrefix::default(),
             source: unified.pending,
-            committed: unified.pricing.windows,
+            committed: unified.program.windows,
             attempted_case_id: None,
             adapter_attempted_case_id: None,
         })),
@@ -4553,7 +4554,7 @@ fn price_request_using<'a>(
                 error,
                 adapter_prefix: prefix,
                 source: unified.pending,
-                committed: unified.pricing.windows,
+                committed: unified.program.windows,
                 attempted_case_id: unified.attempted_case_id,
                 adapter_attempted_case_id: attempted_case_id,
             }))
@@ -4571,7 +4572,7 @@ pub(super) fn price_before_existing_guard(
     sampling: &ResolvedFlowControls,
     initial_width: u64,
     work_basis: Option<PidWorkBasis>,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     let actual = req.generation.map(PidWorkBasis::actual);
     if actual
         .zip(work_basis)
@@ -4590,7 +4591,7 @@ pub(super) fn price_before_existing_guard(
         actual.or(work_basis),
     )
     .map_err(|failure| failure.into_legacy_error())?;
-    let source_windows = report.pricing.windows.len();
+    let source_windows = report.program.windows.len();
     let workspaces = report
         .source_cases
         .iter()
@@ -5354,14 +5355,15 @@ mod source_tests {
     #[test]
     fn composite_consumer_abort_keeps_same_prefix_and_prior_whole_case_only_once() {
         let calls = std::cell::Cell::new(0);
-        let mut observer = |id: u64, _: &[Condition], _: &Prefix, _: &IosPricing, _: bool| {
-            calls.set(calls.get() + 1);
-            if id == 1 {
-                Err(Error::Io(std::io::Error::from_raw_os_error(13)))
-            } else {
-                Ok(())
-            }
-        };
+        let mut observer =
+            |id: u64, _: &[Condition], _: &Prefix, _: &IosQuantumProgram, _: bool| {
+                calls.set(calls.get() + 1);
+                if id == 1 {
+                    Err(Error::Io(std::io::Error::from_raw_os_error(13)))
+                } else {
+                    Ok(())
+                }
+            };
         let mut unified = Unified::new(&mut observer);
         let mut first = Program::default();
         first.begin();
@@ -5393,14 +5395,14 @@ mod source_tests {
             count: 1,
             execution: Default::default(),
         };
-        let pricing = pid_source_prices(&first.prefix, &base, &route, 4, "independent").unwrap();
+        let program = pid_source_prices(&first.prefix, &base, &route, 4, "independent").unwrap();
         unified
-            .commit(pricing, vec![], Arc::new(first.prefix), false)
+            .commit(program, vec![], Arc::new(first.prefix), false)
             .unwrap();
-        assert_eq!(unified.pricing.windows.len(), 1);
-        assert_eq!(unified.pricing.windows[0].scratch_bytes, 12);
-        assert_eq!(unified.pricing.windows[0].label, "independent first window");
-        let expected = unified.pricing.windows.clone(); // frozen successful prior commit, not the failing producer's result
+        assert_eq!(unified.program.windows.len(), 1);
+        assert_eq!(unified.program.windows[0].scratch_bytes, 12);
+        assert_eq!(unified.program.windows[0].label, "independent first window");
+        let expected = unified.program.windows.clone(); // frozen successful prior commit, not the failing producer's result
         let mut current = Program::default();
         current.begin();
         current
@@ -5418,7 +5420,7 @@ mod source_tests {
             .unwrap();
         let error = unified
             .commit(
-                IosPricing::default(),
+                IosQuantumProgram::default(),
                 vec![],
                 Arc::new(current.prefix),
                 true,
@@ -5428,7 +5430,7 @@ mod source_tests {
         assert_eq!(calls.get(), 2);
         assert_eq!(unified.attempted_case_id, Some(1));
         assert_eq!(
-            unified.pricing.windows, expected,
+            unified.program.windows, expected,
             "failed current case never commits/replays; prior whole windows remain"
         );
         assert_eq!(

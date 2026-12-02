@@ -214,7 +214,7 @@ mod mlx_gen {
         self.compile_run(self.audio_source(True), False)
 
     def coordinate_source(self, mutation=False):
-        text = (self.SDXL / 'ios_pricing.rs').read_text(encoding='utf-8')
+        text = (self.SDXL / 'quantum_pricing.rs').read_text(encoding='utf-8')
         body = rust_function(text, 'ancestral_body_coordinate')
         if mutation:
             body = body.replace('Some("first") => first', 'Some("first") => steady')

@@ -355,7 +355,7 @@ pub fn preflight_resident_request(
     )?;
     let tiling = crate::pipeline::resolved_decode_plan(request.memory, false)
         .map(|plan| (plan.edge, plan.overlap));
-    let future = crate::ios_pricing::planned_decode_upsample_guard(
+    let future = crate::quantum_pricing::planned_decode_upsample_guard(
         &DcAeConfig::sana_f32c32(),
         request.width,
         request.height,
@@ -1434,7 +1434,7 @@ mod tests {
                     }),
                     ..Default::default()
                 };
-                let planned = crate::ios_pricing::planned_decode_upsample_guard(
+                let planned = crate::quantum_pricing::planned_decode_upsample_guard(
                     &DcAeConfig::sana_f32c32(),
                     1024,
                     1024,

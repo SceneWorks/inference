@@ -23,8 +23,8 @@ use mlx_gen::ios_anchor_law::{derive_certified, MeasuredAnchor, MeasuredRun};
 use mlx_gen::ios_pricing::{IosPhase, IosPricing, IosWindowBound};
 use mlx_gen::ios_quantum::{with_cpu_diagnostic_headroom, Backend};
 
-use crate::ios_pricing::{fold, ios_quantum_phase, Mode, Model, Route};
-use crate::ios_pricing_tests::{
+use crate::quantum_pricing::{fold, ios_quantum_phase, Mode, Model, Route};
+use crate::quantum_pricing_tests::{
     image, packed_transformer, run_request, snapshot, Snapshot, AMPLE, EDGE,
 };
 
@@ -167,7 +167,7 @@ fn selections(
     bits: Option<i32>,
 ) -> [(String, GenerationMemory, LoadSpec); 2] {
     [false, true].map(|resident| {
-        let spec = crate::ios_pricing_tests::endpoint_spec(root, bits, resident);
+        let spec = crate::quantum_pricing_tests::endpoint_spec(root, bits, resident);
         assert_eq!(
             spec.offload_policy,
             if resident {
@@ -253,12 +253,12 @@ fn selections(
 /// The counted pricing of `route` on the fixture's tier (the CPU backend the run executes on).
 fn pricing(snap: &Snapshot, spec: &LoadSpec, route: &Route) -> IosPricing {
     let facts = snap.facts_for_spec(route.mode.control(), spec);
-    fold(
+    mlx_gen::ios_pricing::assemble_ios_pricing(&fold(
         &Model::new(facts)
             .unwrap()
             .quanta(route, Backend::Cpu)
             .unwrap(),
-    )
+    ))
 }
 
 /// One actual native-counter boundary, never a source-certified physical lower/transfer.
@@ -710,7 +710,7 @@ fn prove(
         &mut three_root_point_lower::source_correspondence::SourceMap,
     ),
 ) -> Vec<(String, Verdict)> {
-    use crate::ios_pricing_tests::original_execution_sidecar::Position;
+    use crate::quantum_pricing_tests::original_execution_sidecar::Position;
     use three_root_point_lower::source_correspondence as source;
     let snap = snapshot();
     println!("| case | selection | tier | same-family anchor B | mode measured B | mode derived B | verdict | source coverage |");
@@ -813,7 +813,7 @@ fn provider_certificates(
     anchor: &Measured,
     at_anchor: &IosPricing,
     request: &IosPricing,
-) -> crate::ios_pricing::certificates::WindowCertificates {
+) -> crate::quantum_pricing::certificates::WindowCertificates {
     let facts = snap.facts_for_spec(route.mode.control(), spec);
     let model = Model::new(facts).unwrap();
     // The EXACT original run_request sampling program: three-step static-shift curated Euler and
@@ -828,13 +828,13 @@ fn provider_certificates(
     sampling
         .window(usize::from(route.mode.img2img()), end)
         .unwrap();
-    crate::ios_pricing::certificates::window_certificates(
+    crate::quantum_pricing::certificates::window_certificates(
         &model,
         route,
         &sampling,
-        crate::ios_pricing::certificates::CertifiedExecution {
+        crate::quantum_pricing::certificates::CertifiedExecution {
             // The original fixture quantizes the composed transformer BEFORE loading the VAE.
-            load_order: crate::ios_pricing::certificates::HeavyLoadOrder::QuantizeBeforeVae,
+            load_order: crate::quantum_pricing::certificates::HeavyLoadOrder::QuantizeBeforeVae,
             // measure() runs run_request inside with_cpu_diagnostic_headroom: the iOS scope.
             ios_quantum_scope: true,
             // in_cpu_child() pins the global default device/stream to CPU and installs no
@@ -959,7 +959,7 @@ fn dropping_the_control_components_breaks_the_proof() {
 /// The ORIGINAL legal intermediate, NOT a resident endpoint: Sequential+Deferred, explicit no
 /// staging/window selection, with the production deferred fallback running full-cover TE/DiT windows.
 fn deferred_full_cover_unstaged(provider: &str, tier: &Tier) -> (GenerationMemory, LoadSpec) {
-    let spec = crate::ios_pricing_tests::endpoint_spec(&tier.root, tier.bits, false);
+    let spec = crate::quantum_pricing_tests::endpoint_spec(&tier.root, tier.bits, false);
     assert_eq!(spec.offload_policy, OffloadPolicy::Sequential);
     assert_eq!(spec.load_shape, LoadShape::DeferredMaterialization);
     let contract =
@@ -1167,7 +1167,7 @@ mod original_pre_embed_capacity {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    use crate::ios_pricing::{Component, Facts};
+    use crate::quantum_pricing::{Component, Facts};
     use mlx_gen::gen_core::weightsmeta::{Dtype, SafetensorsTensorHeader as Header};
     use mlx_gen::ios_pricing::{IosMemoryCoordinate, IosMemoryDomain};
     use mlx_gen::{Error, Result};
@@ -1536,7 +1536,7 @@ mod original_pre_embed_capacity {
                 |name| crate::loader::control_load_keeps(true, name),
                 page,
             )?;
-            for (target, _) in crate::ios_pricing::control_quantization_targets() {
+            for (target, _) in crate::quantum_pricing::control_quantization_targets() {
                 if crate::loader::control_load_keeps(true, &target) {
                     out.quant(
                         "control-load",
@@ -1707,7 +1707,7 @@ mod original_pre_embed_capacity {
                 headers,
             }
         }
-        let cfg = crate::ios_pricing_tests::dit_cfg();
+        let cfg = crate::quantum_pricing_tests::dit_cfg();
         let mut packed = BTreeMap::new();
         for (_, target) in crate::transformer::adapter_header_targets(&cfg, true) {
             for (suffix, dtype, shape) in [
@@ -2259,7 +2259,7 @@ mod original_pre_embed_capacity {
 #[cfg(target_os = "macos")]
 mod three_root_point_lower {
     use super::*;
-    use crate::ios_pricing_tests::original_execution_sidecar::{self, Position};
+    use crate::quantum_pricing_tests::original_execution_sidecar::{self, Position};
     use mlx_gen::gen_core::weightsmeta::{safetensors_path_tensor_headers, Dtype as Stored};
     use mlx_gen::gen_core::{ControlKind, Quant, WeightsSource};
     use mlx_gen::ios_pricing::{IosMemoryBaseline, IosMemoryCoordinate, IosMemoryDomain};
@@ -2371,7 +2371,7 @@ mod three_root_point_lower {
         let expected = original_execution_sidecar::original_token_program(
             include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/src/ios_pricing_tests.rs"
+                "/src/quantum_pricing_tests.rs"
             )),
             vocab,
         )?;
@@ -2458,7 +2458,7 @@ mod three_root_point_lower {
         let WeightsSource::Dir(root) = &spec.weights else {
             return Err(unsupported("not a literal original tier directory"));
         };
-        let expected_spec = crate::ios_pricing_tests::endpoint_spec(root, Some(8), false);
+        let expected_spec = crate::quantum_pricing_tests::endpoint_spec(root, Some(8), false);
         if spec.precision != expected_spec.precision {
             return Err(unsupported("not original fixture precision"));
         }
@@ -2685,7 +2685,7 @@ mod three_root_point_lower {
         let tokens = original_execution_sidecar::original_token_program(
             include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/src/ios_pricing_tests.rs"
+                "/src/quantum_pricing_tests.rs"
             )),
             151_936,
         )
@@ -2798,8 +2798,11 @@ mod three_root_point_lower {
             request_bytes(&raw, &wrong).is_err(),
             "THREE_ROOT_UNPROVED_VIEW_NOT_EVIDENCE"
         );
-        let mut spec =
-            crate::ios_pricing_tests::endpoint_spec(Path::new("HOST-shape-only"), Some(8), false);
+        let mut spec = crate::quantum_pricing_tests::endpoint_spec(
+            Path::new("HOST-shape-only"),
+            Some(8),
+            false,
+        );
         assert!(
             caller_position(&spec, &route(Mode::Reference, GenerationMemory::default())).is_err(),
             "THREE_ROOT_OTHER_ROLE_NOT_EVIDENCE"
@@ -2968,8 +2971,8 @@ mod three_root_point_lower {
     /// a caption cast, a whole phase, a whole request, or ProcessGrowth.
     pub(in crate::ios_additivity_tests) mod source_correspondence {
         use super::*;
-        use crate::ios_pricing::Component;
-        use crate::ios_pricing_tests::original_execution_sidecar::{Position, Projection};
+        use crate::quantum_pricing::Component;
+        use crate::quantum_pricing_tests::original_execution_sidecar::{Position, Projection};
         use mlx_gen::ios_pricing::{IosAnchorObservation, IosWindowPrice};
         use std::collections::BTreeMap;
         use std::path::PathBuf;
@@ -3051,7 +3054,7 @@ mod three_root_point_lower {
                         .checked_add(1)
                         .ok_or_else(|| invalid("role count overflow"))?;
                 }
-                crate::ios_pricing::validate_pricing_roles(
+                crate::quantum_pricing::validate_pricing_roles(
                     &projection.provider,
                     projection.request.memory_reference_count(),
                     counts[0],
@@ -3503,7 +3506,7 @@ mod three_root_point_lower {
         }
         fn family_with_sources(
             mut family: Family,
-            raw: &crate::ios_pricing::Facts,
+            raw: &crate::quantum_pricing::Facts,
         ) -> mlx_gen::Result<Family> {
             let mut components = vec![
                 ("TE", raw.te.clone()),
@@ -3583,7 +3586,10 @@ mod three_root_point_lower {
             let model = Model::new(raw)?;
             let constructor_origins = model.dit_constructor_origins().clone();
             let priced = model.quanta(route, Backend::Cpu)?;
-            let windows = priced.iter().map(|p| p.window.clone()).collect::<Vec<_>>();
+            let windows = priced
+                .iter()
+                .map(|p| p.window.to_window_price())
+                .collect::<Vec<_>>();
             let operations = operations(
                 &windows,
                 &allocation,
@@ -4180,7 +4186,7 @@ mod three_root_point_lower {
         #[test]
         fn actual_typed_projection_family_ignores_endpoint_execution_but_not_roles() {
             use mlx_gen::gen_core::{Conditioning, GenerationRequest};
-            let spec = crate::ios_pricing_tests::endpoint_spec(
+            let spec = crate::quantum_pricing_tests::endpoint_spec(
                 Path::new("HOST-literal-source"),
                 Some(8),
                 false,

@@ -1482,6 +1482,7 @@ fn complete_envelope_overflow_is_refused_before_seal_and_valid_sum_is_preserved(
         admitted.context().predicted_peak_bytes,
         admitted.required_bytes()
     );
+    assert!(admitted.request_plan().is_some());
     });
 }
 

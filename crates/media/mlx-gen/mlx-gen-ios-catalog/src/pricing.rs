@@ -6,10 +6,71 @@
 //! scaling), but nothing of it would be derivable: every other configuration refuses `no_evidence`.
 
 use mlx_gen::ios_pricing::{
-    IosCertifiedBounder, IosExecutionFacts, IosPhase, IosPricer, IosQuantumPhase,
+    IosCertifiedBounder, IosExecutionFacts, IosPhase, IosPricingRequest, IosQuantumPhase,
+    IosQuantumProgram, IosQuantumProgramBuilder,
 };
 
-type Pricing = (IosPricer, IosQuantumPhase);
+pub(crate) fn route_lifetimes(
+    registry: &crate::ProviderRegistry,
+    provider: &str,
+) -> mlx_gen::gen_core::ComponentLifetimes {
+    registry
+        .route_record(provider)
+        .map(|record| {
+            mlx_gen::gen_core::ComponentLifetimes::from_residency_surface(
+                &record.structure.residency,
+            )
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn build_program_live_set_plan(
+    registry: &crate::ProviderRegistry,
+    provider: &str,
+    spec: &mlx_gen::LoadSpec,
+    geometry: mlx_gen::gen_core::MemoryGeometry,
+    program: &IosQuantumProgram,
+) -> mlx_gen::Result<mlx_gen::gen_core::RequestLiveSetPlan> {
+    let contract = registry
+        .memory_strategy_contract(provider, spec)
+        .map_err(|error| mlx_gen::Error::Unsupported(error.to_string()))?;
+    let lifetimes = route_lifetimes(registry, provider);
+    mlx_gen::ios_pricing::build_request_live_set_plan(
+        program,
+        provider,
+        contract.as_ref(),
+        &lifetimes,
+        geometry,
+    )
+    .map_err(|error| mlx_gen::Error::Unsupported(error.to_string()))
+}
+
+/// Price one iOS request directly from the family [`IosQuantumProgram`], [`MemoryProviderContract`],
+/// [`ComponentLifetimes`], and actual [`MemoryGeometry`] into a canonical
+/// [`mlx_gen::gen_core::RequestLiveSetPlan`] in
+/// [`mlx_gen::gen_core::MemoryBudgetDomain::UnifiedMemory`] (`MEM-6` / `SW-7015`).
+pub fn price_request_live_set_plan(
+    registry: &crate::ProviderRegistry,
+    request: &IosPricingRequest<'_>,
+) -> mlx_gen::Result<(IosQuantumProgram, mlx_gen::gen_core::RequestLiveSetPlan)> {
+    let Some((pricer, _)) = provider_pricing(request.provider) else {
+        return Err(mlx_gen::Error::Unsupported(format!(
+            "{}: no counted iOS pricing",
+            request.provider
+        )));
+    };
+    let program = pricer(request)?;
+    let plan = build_program_live_set_plan(
+        registry,
+        request.provider,
+        request.spec,
+        request.geometry,
+        &program,
+    )?;
+    Ok((program, plan))
+}
+
+type Pricing = (IosQuantumProgramBuilder, IosQuantumPhase);
 
 #[cfg(test)]
 thread_local! {
@@ -48,7 +109,7 @@ fn sdxl_certified_bounder(
     certified_scope(crate::sdxl::SDXL_ID, execution)?;
     let replay = match anchor_request.replay {
         None => None,
-        Some(replay) => Some(mlx_gen_sdxl::ios_pricing::SdxlReplay {
+        Some(replay) => Some(mlx_gen_sdxl::quantum_pricing::SdxlReplay {
             token: replay.token,
             true_reference_count: replay.true_reference_count as usize,
             mask_count: replay.mask_count as usize,
@@ -69,7 +130,7 @@ fn sdxl_certified_bounder(
             },
         }),
     };
-    mlx_gen_sdxl::ios_pricing::ios_bounder_with_replay(
+    mlx_gen_sdxl::quantum_pricing::ios_bounder_with_replay(
         anchor_request.pricing,
         replay,
         anchor_pricing,
@@ -81,7 +142,7 @@ fn sdxl_certified_bounder(
 
 /// The SDXL Metal-capture-retirement premise id (named platform premise, unapproved by default).
 pub(crate) fn sdxl_retirement_premise_id() -> &'static str {
-    mlx_gen_sdxl::ios_pricing::SdxlRetirementPremise::MetalSynchronizeRetirement.id()
+    mlx_gen_sdxl::quantum_pricing::SdxlRetirementPremise::MetalSynchronizeRetirement.id()
 }
 
 /// SDXL's PREMISE-MODE bounder, registered and selected ONLY when admission policy approves the
@@ -96,8 +157,8 @@ fn sdxl_premise_bounder(
     execution: &IosExecutionFacts,
 ) -> mlx_gen::Result<mlx_gen::ios_pricing::IosCertifiedBounds> {
     certified_scope(crate::sdxl::SDXL_ID, execution)?;
-    mlx_gen_sdxl::ios_pricing::ios_bounder_with_premise(
-        mlx_gen_sdxl::ios_pricing::SdxlRetirementPremise::MetalSynchronizeRetirement,
+    mlx_gen_sdxl::quantum_pricing::ios_bounder_with_premise(
+        mlx_gen_sdxl::quantum_pricing::SdxlRetirementPremise::MetalSynchronizeRetirement,
         anchor_request.pricing,
         anchor_pricing,
         request.pricing,
@@ -108,7 +169,7 @@ fn sdxl_premise_bounder(
 
 /// Map a premise-dependent SDXL result into certified bounds carrying exactly its premise.
 fn sdxl_premised(
-    premised: mlx_gen_sdxl::ios_pricing::SdxlPremisedBounds,
+    premised: mlx_gen_sdxl::quantum_pricing::SdxlPremisedBounds,
 ) -> mlx_gen::ios_pricing::IosCertifiedBounds {
     mlx_gen::ios_pricing::IosCertifiedBounds {
         bounds: premised.bounds,
@@ -164,7 +225,7 @@ fn iris_certified_bounder(
             )?)
         }
     };
-    let bounds = mlx_gen_iris::ios_pricing::ios_bounder_with_replay(
+    let bounds = mlx_gen_iris::quantum_pricing::ios_bounder_with_replay(
         anchor_request.pricing,
         replay
             .as_ref()
@@ -173,7 +234,7 @@ fn iris_certified_bounder(
         request.pricing,
         request_pricing,
     )?;
-    let analysis = mlx_gen_iris::ios_pricing::host_analysis_without_facts(
+    let analysis = mlx_gen_iris::quantum_pricing::host_analysis_without_facts(
         request.pricing,
         execution.callback_host,
     )?;
@@ -212,7 +273,7 @@ pub(crate) fn iris_certified_bounder_with_source_capacity(
                     anchor_request.pricing.provider
                 )));
             }
-            mlx_gen_iris::ios_pricing::check_replay_source_capacity_for_provider(
+            mlx_gen_iris::quantum_pricing::check_replay_source_capacity_for_provider(
                 anchor_request.pricing.provider,
                 replay.token,
                 next,
@@ -223,7 +284,7 @@ pub(crate) fn iris_certified_bounder_with_source_capacity(
             )?)
         }
     };
-    let analysis = mlx_gen_iris::ios_pricing::ios_bounder_with_replay_analysis(
+    let analysis = mlx_gen_iris::quantum_pricing::ios_bounder_with_replay_analysis(
         anchor_request.pricing,
         replay
             .as_ref()
@@ -248,8 +309,8 @@ pub(crate) fn iris_certified_bounder_with_source_capacity(
 enum IrisHostClaim<'a> {
     Complete(mlx_gen::Result<(u64, u64)>),
     Incomplete(
-        &'a mlx_gen_iris::ios_pricing::IrisHostAnalysis,
-        Option<&'a mlx_gen_iris::ios_pricing::IrisHostAnalysis>,
+        &'a mlx_gen_iris::quantum_pricing::IrisHostAnalysis,
+        Option<&'a mlx_gen_iris::quantum_pricing::IrisHostAnalysis>,
     ),
 }
 impl From<mlx_gen::Result<(u64, u64)>> for IrisHostClaim<'_> {
@@ -259,14 +320,14 @@ impl From<mlx_gen::Result<(u64, u64)>> for IrisHostClaim<'_> {
 }
 impl<'a>
     From<(
-        &'a mlx_gen_iris::ios_pricing::IrisHostAnalysis,
-        Option<&'a mlx_gen_iris::ios_pricing::IrisHostAnalysis>,
+        &'a mlx_gen_iris::quantum_pricing::IrisHostAnalysis,
+        Option<&'a mlx_gen_iris::quantum_pricing::IrisHostAnalysis>,
     )> for IrisHostClaim<'a>
 {
     fn from(
         value: (
-            &'a mlx_gen_iris::ios_pricing::IrisHostAnalysis,
-            Option<&'a mlx_gen_iris::ios_pricing::IrisHostAnalysis>,
+            &'a mlx_gen_iris::quantum_pricing::IrisHostAnalysis,
+            Option<&'a mlx_gen_iris::quantum_pricing::IrisHostAnalysis>,
         ),
     ) -> Self {
         Self::Incomplete(value.0, value.1)
@@ -358,14 +419,14 @@ fn provider_proven_bounder(provider: &str) -> Option<(IosCertifiedBounder, Execu
     match provider {
         crate::sdxl::SDXL_ID => Some((sdxl_certified_bounder, certified_scope)),
         "sana_1600m" | "sana_sprint_1600m" => Some((
-            mlx_gen_sana::ios_pricing::ios_certified_bounder,
+            mlx_gen_sana::quantum_pricing::ios_certified_bounder,
             certified_scope,
         )),
         "iris_3b" | crate::ios_admission::IRIS_RESTORE_ID | crate::ios_admission::IRIS_DEPTH_ID => {
             Some((iris_certified_bounder, certified_scope))
         }
         id if crate::zimage::is_z_image(id) => Some((
-            mlx_gen_z_image::ios_pricing::ios_certified_bounder,
+            mlx_gen_z_image::quantum_pricing::ios_certified_bounder,
             certified_scope,
         )),
         _ => None,
@@ -409,26 +470,26 @@ pub fn provider_pricing(provider: &str) -> Option<Pricing> {
     }
     match provider {
         "sana_1600m" | "sana_sprint_1600m" => Some((
-            mlx_gen_sana::ios_pricing::ios_pricing,
-            mlx_gen_sana::ios_pricing::ios_quantum_phase,
+            mlx_gen_sana::quantum_pricing::quantum_program,
+            mlx_gen_sana::quantum_pricing::ios_quantum_phase,
         )),
         crate::anima::ANIMA_TURBO_ID => Some((
-            mlx_gen_anima::ios_pricing::ios_pricing,
-            mlx_gen_anima::ios_pricing::ios_quantum_phase,
+            mlx_gen_anima::quantum_pricing::quantum_program,
+            mlx_gen_anima::quantum_pricing::ios_quantum_phase,
         )),
         "iris_3b" | crate::ios_admission::IRIS_RESTORE_ID | crate::ios_admission::IRIS_DEPTH_ID => {
             Some((
-                mlx_gen_iris::ios_pricing::ios_pricing,
-                mlx_gen_iris::ios_pricing::ios_quantum_phase,
+                mlx_gen_iris::quantum_pricing::quantum_program,
+                mlx_gen_iris::quantum_pricing::ios_quantum_phase,
             ))
         }
         crate::sdxl::SDXL_ID => Some((
-            mlx_gen_sdxl::ios_pricing::ios_pricing,
-            mlx_gen_sdxl::ios_pricing::ios_quantum_phase,
+            mlx_gen_sdxl::quantum_pricing::quantum_program,
+            mlx_gen_sdxl::quantum_pricing::ios_quantum_phase,
         )),
         id if crate::zimage::is_z_image(id) => Some((
-            mlx_gen_z_image::ios_pricing::ios_pricing,
-            mlx_gen_z_image::ios_pricing::ios_quantum_phase,
+            mlx_gen_z_image::quantum_pricing::quantum_program,
+            mlx_gen_z_image::quantum_pricing::ios_quantum_phase,
         )),
         _ => None,
     }
@@ -508,7 +569,7 @@ pub fn anchor_variant_for_roles(
     let references = reference_role_count(aggregate_references, masks, controls)
         .map_err(|error| error.to_string())?;
     if crate::zimage::is_z_image(provider) {
-        mlx_gen_z_image::ios_pricing::validate_pricing_roles(
+        mlx_gen_z_image::quantum_pricing::validate_pricing_roles(
             provider,
             aggregate_references,
             references,
@@ -681,10 +742,10 @@ mod tests {
                 generation: None,
                 ..live
             };
-            assert!(matches!(mlx_gen_z_image::ios_pricing::ios_pricing(&live), Err(mlx_gen::Error::Msg(reason)) if reason == reader_error),
+            assert!(matches!(mlx_gen_z_image::quantum_pricing::quantum_program(&live), Err(mlx_gen::Error::Msg(reason)) if reason == reader_error),
                 "valid live Z role partition must reach the metadata reader, not fabricate a numeric price");
             assert!(
-                matches!(mlx_gen_z_image::ios_pricing::ios_pricing_with_token(&replay, sampling.token(), 1, refs, 0, 1), Err(mlx_gen::Error::Msg(reason)) if reason == reader_error),
+                matches!(mlx_gen_z_image::quantum_pricing::quantum_program_with_token(&replay, sampling.token(), 1, refs, 0, 1), Err(mlx_gen::Error::Msg(reason)) if reason == reader_error),
                 "valid scalar Z token roles must reach the same metadata reader"
             );
             assert!(
@@ -703,11 +764,11 @@ mod tests {
                 ..bad_live
             };
             assert!(
-                matches!(mlx_gen_z_image::ios_pricing::ios_pricing(&bad_live), Err(mlx_gen::Error::Unsupported(reason)) if reason == role_error),
+                matches!(mlx_gen_z_image::quantum_pricing::quantum_program(&bad_live), Err(mlx_gen::Error::Unsupported(reason)) if reason == role_error),
                 "live Z aggregate mismatch must fail before metadata/model work"
             );
             assert!(
-                matches!(mlx_gen_z_image::ios_pricing::ios_pricing_with_token(&bad_replay, sampling.token(), 1, refs, 0, 1), Err(mlx_gen::Error::Unsupported(reason)) if reason == role_error),
+                matches!(mlx_gen_z_image::quantum_pricing::quantum_program_with_token(&bad_replay, sampling.token(), 1, refs, 0, 1), Err(mlx_gen::Error::Unsupported(reason)) if reason == role_error),
                 "token Z aggregate mismatch must use the same role guard"
             );
         }
@@ -767,7 +828,7 @@ mod tests {
             token_window: 0,
         };
         assert!(
-            matches!(mlx_gen_z_image::ios_pricing::ios_pricing(&duplicate_req), Err(mlx_gen::Error::Unsupported(reason)) if reason == role_error)
+            matches!(mlx_gen_z_image::quantum_pricing::quantum_program(&duplicate_req), Err(mlx_gen::Error::Unsupported(reason)) if reason == role_error)
         );
         let replay = IosPricingRequest {
             generation: None,
@@ -784,7 +845,7 @@ mod tests {
             (provider, 2, 1, 0, 1),
         ] {
             assert!(
-                mlx_gen_z_image::ios_pricing::validate_pricing_roles(
+                mlx_gen_z_image::quantum_pricing::validate_pricing_roles(
                     p, aggregate, refs, masks, controls
                 )
                 .is_ok(),
@@ -799,7 +860,7 @@ mod tests {
             ("unknown-z-provider", 0, 0, 0, 0),
         ] {
             assert!(
-                mlx_gen_z_image::ios_pricing::validate_pricing_roles(
+                mlx_gen_z_image::quantum_pricing::validate_pricing_roles(
                     p, aggregate, refs, masks, controls
                 )
                 .is_err(),
@@ -831,7 +892,7 @@ mod tests {
             ..duplicate_req
         };
         assert!(
-            matches!(mlx_gen_z_image::ios_pricing::ios_pricing(&unknown_req),
+            matches!(mlx_gen_z_image::quantum_pricing::quantum_program(&unknown_req),
             Err(mlx_gen::Error::Unsupported(reason)) if reason == "Z-Image pricing: unsupported conditioning kind")
         );
         let mut sdxl_carrier = duplicate.clone();
@@ -849,7 +910,7 @@ mod tests {
             ..duplicate_req
         };
         assert!(
-            matches!(mlx_gen_sdxl::ios_pricing::ios_pricing(&sdxl_live), Err(mlx_gen::Error::Unsupported(reason)) if reason == "sdxl pricing generation and admitted aggregate image counts differ")
+            matches!(mlx_gen_sdxl::quantum_pricing::quantum_program(&sdxl_live), Err(mlx_gen::Error::Unsupported(reason)) if reason == "sdxl pricing generation and admitted aggregate image counts differ")
         );
         let recipe = mlx_gen_sdxl::sampling::SamplingRecipe::from_request(&sdxl_carrier).unwrap();
         let sdxl_replay = IosPricingRequest {
@@ -857,7 +918,7 @@ mod tests {
             ..sdxl_live
         };
         assert!(
-            matches!(mlx_gen_sdxl::ios_pricing::ios_pricing_with_recipe(&sdxl_replay, &recipe,
+            matches!(mlx_gen_sdxl::quantum_pricing::quantum_program_with_recipe(&sdxl_replay, &recipe,
             mlx_gen_sdxl::sampling::SamplingWorkFacts { reference_count: 0, mask_count: 0, control_count: 1 , reference_image: None}),
             Err(mlx_gen::Error::Unsupported(reason)) if reason == "sdxl captured recipe and geometry aggregate image counts differ")
         );
@@ -1192,9 +1253,8 @@ mod host_integration {
                         work,
                     )
                     .unwrap_or_else(|e| panic!("{provider}/{route}/{tier}/{edge}: {e}"));
-                    let (pricer, _) = super::provider_pricing(provider).unwrap();
                     let window = crate::ios_admission::token_window(&c).unwrap();
-                    let priced = pricer(&IosPricingRequest {
+                    let req = IosPricingRequest {
                         provider,
                         spec: &c.spec,
                         mode: &c.context.mode,
@@ -1214,10 +1274,13 @@ mod host_integration {
                             IosWork::Depth(request) => Some(request),
                             _ => None,
                         },
-                    })
-                    .unwrap_or_else(|e| panic!("{provider}/{route}/{tier}/{edge}: {e}"));
+                    };
+                    let (program, plan) = super::price_request_live_set_plan(&registry, &req)
+                        .unwrap_or_else(|e| panic!("{provider}/{route}/{tier}/{edge}: {e}"));
+                    let priced = mlx_gen::ios_pricing::assemble_ios_pricing(&program);
                     let worst = priced.phases.iter().max_by_key(|p| p.peak_bytes()).unwrap();
-                    let total = priced.peak_bytes() + mlx_gen::ios_quantum::PROCESS_RESERVE_BYTES;
+                    let total = plan.unified_peak_bytes().unwrap()
+                        + mlx_gen::ios_quantum::PROCESS_RESERVE_BYTES;
                     println!(
                         "| {provider} | {route} | {tier} | {edge} | {:?} {:?} | {} | {} ({}) | {} |",
                         strategy,
@@ -1542,7 +1605,7 @@ mod host_integration {
         let id = super::sdxl_retirement_premise_id();
         assert_eq!(
             id,
-            mlx_gen_sdxl::ios_pricing::SdxlRetirementPremise::MetalSynchronizeRetirement.id()
+            mlx_gen_sdxl::quantum_pricing::SdxlRetirementPremise::MetalSynchronizeRetirement.id()
         );
         let selected = |provider: &str, approves: &dyn Fn(&str) -> bool| {
             super::provider_bounder_under(provider, approves).map(|(_, _, premise)| premise)
@@ -1557,14 +1620,14 @@ mod host_integration {
             selected(crate::sdxl::SDXL_ID, &|candidate| candidate == near_miss),
             Some(None)
         );
-        let proven_only = mlx_gen_sdxl::ios_pricing::SdxlRetirementPremise::ProvenOnly.id();
+        let proven_only = mlx_gen_sdxl::quantum_pricing::SdxlRetirementPremise::ProvenOnly.id();
         assert_eq!(
             selected(crate::sdxl::SDXL_ID, &|candidate| candidate == proven_only),
             Some(None)
         );
         assert_eq!(selected("iris_3b", &|_| true), Some(None));
         assert!(super::provider_bounder(crate::sdxl::SDXL_ID).is_some());
-        let mapped = super::sdxl_premised(mlx_gen_sdxl::ios_pricing::SdxlPremisedBounds {
+        let mapped = super::sdxl_premised(mlx_gen_sdxl::quantum_pricing::SdxlPremisedBounds {
             premise: id,
             bounds: Vec::new(),
         });
@@ -1609,6 +1672,1269 @@ mod host_integration {
         assert!(unproved.premises.is_empty());
         assert!(
             matches!(unproved.host, IosHostGrowth::Unproved(ref reason) if reason.contains("named gap"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod m9_parity_tests {
+    use crate::ios_admission::{
+        build_candidate, token_window, IosWork, IRIS_DEPTH_ID, IRIS_RESTORE_ID,
+    };
+    use mlx_gen::gen_core::{
+        admit_ios_request_live_set_plan, bind_ios_process_growth_envelope, GenerationRequest,
+        Image, IosPlanAdmissionInput, IosProcessMemoryReading, LoadSpec, MemoryBudgetDomain,
+        MemoryStrategy, TransformRequest, WeightsSource, IOS_APP_MEMORY_CAP_BYTES,
+        IOS_APP_MEMORY_CAP_MIB,
+    };
+    use mlx_gen::ios_pricing::{
+        assemble_ios_pricing, ios_phase_pressures_from_plan, IosPhase, IosPricingRequest,
+        IosQuantumProgram,
+    };
+    use std::path::Path;
+
+    const MIB: u64 = 1 << 20;
+
+    fn write_sparse_headers(
+        path: &Path,
+        dtype: &str,
+        elem_bytes: usize,
+        headers: impl IntoIterator<Item = (String, Vec<usize>)>,
+    ) {
+        use std::io::Write;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut map = serde_json::Map::new();
+        let mut offset = 0usize;
+        for (name, shape) in headers {
+            let bytes = shape.iter().product::<usize>() * elem_bytes;
+            assert!(map
+                .insert(
+                    name,
+                    serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + bytes]})
+                )
+                .is_none());
+            offset += bytes;
+        }
+        let header = serde_json::to_vec(&map).unwrap();
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(&header).unwrap();
+        file.set_len((8 + header.len() + offset) as u64).unwrap();
+    }
+
+    fn write_sparse_bf16_headers(
+        path: &Path,
+        headers: impl IntoIterator<Item = (String, Vec<usize>)>,
+    ) {
+        write_sparse_headers(path, "BF16", 2, headers);
+    }
+
+    fn write_sdxl_headers(root: &Path) {
+        crate::sdxl::tests::populate(root);
+        let push_clip = |out: &mut Vec<(String, Vec<usize>)>,
+                         cfg: mlx_gen_sdxl::config::ClipTextConfig| {
+            let d = cfg.model_dims as usize;
+            let mlp = d * 4;
+            out.push((
+                "text_model.embeddings.token_embedding.weight".into(),
+                vec![cfg.vocab_size as usize, d],
+            ));
+            out.push((
+                "text_model.embeddings.position_embedding.weight".into(),
+                vec![cfg.max_length as usize, d],
+            ));
+            for i in 0..cfg.num_layers {
+                let p = format!("text_model.encoder.layers.{i}");
+                for ln in ["layer_norm1", "layer_norm2"] {
+                    out.push((format!("{p}.{ln}.weight"), vec![d]));
+                    out.push((format!("{p}.{ln}.bias"), vec![d]));
+                }
+                for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                    out.push((format!("{p}.self_attn.{proj}.weight"), vec![d, d]));
+                    out.push((format!("{p}.self_attn.{proj}.bias"), vec![d]));
+                }
+                out.push((format!("{p}.mlp.fc1.weight"), vec![mlp, d]));
+                out.push((format!("{p}.mlp.fc1.bias"), vec![mlp]));
+                out.push((format!("{p}.mlp.fc2.weight"), vec![d, mlp]));
+                out.push((format!("{p}.mlp.fc2.bias"), vec![d]));
+            }
+            out.push(("text_model.final_layer_norm.weight".into(), vec![d]));
+            out.push(("text_model.final_layer_norm.bias".into(), vec![d]));
+            if let Some(proj) = cfg.projection_dim {
+                out.push(("text_projection.weight".into(), vec![proj as usize, d]));
+            }
+        };
+        let mut te1 = Vec::new();
+        push_clip(&mut te1, mlx_gen_sdxl::config::ClipTextConfig::sdxl_te1());
+        write_sparse_headers(&root.join("text_encoder/model.safetensors"), "F16", 2, te1);
+
+        let mut te2 = Vec::new();
+        push_clip(&mut te2, mlx_gen_sdxl::config::ClipTextConfig::sdxl_te2());
+        write_sparse_headers(
+            &root.join("text_encoder_2/model.safetensors"),
+            "F16",
+            2,
+            te2,
+        );
+
+        let push_resnet = |out: &mut Vec<(String, Vec<usize>)>,
+                           p: &str,
+                           in_c: usize,
+                           out_c: usize,
+                           temb: Option<usize>| {
+            out.push((format!("{p}.norm1.weight"), vec![in_c]));
+            out.push((format!("{p}.norm1.bias"), vec![in_c]));
+            out.push((format!("{p}.conv1.weight"), vec![out_c, in_c, 3, 3]));
+            out.push((format!("{p}.conv1.bias"), vec![out_c]));
+            if let Some(td) = temb {
+                out.push((format!("{p}.time_emb_proj.weight"), vec![out_c, td]));
+                out.push((format!("{p}.time_emb_proj.bias"), vec![out_c]));
+            }
+            out.push((format!("{p}.norm2.weight"), vec![out_c]));
+            out.push((format!("{p}.norm2.bias"), vec![out_c]));
+            out.push((format!("{p}.conv2.weight"), vec![out_c, out_c, 3, 3]));
+            out.push((format!("{p}.conv2.bias"), vec![out_c]));
+            if in_c != out_c {
+                out.push((format!("{p}.conv_shortcut.weight"), vec![out_c, in_c, 1, 1]));
+                out.push((format!("{p}.conv_shortcut.bias"), vec![out_c]));
+            }
+        };
+        let push_transformer =
+            |out: &mut Vec<(String, Vec<usize>)>, p: &str, ch: usize, layers: i32, ctx: usize| {
+                out.push((format!("{p}.norm.weight"), vec![ch]));
+                out.push((format!("{p}.norm.bias"), vec![ch]));
+                out.push((format!("{p}.proj_in.weight"), vec![ch, ch]));
+                out.push((format!("{p}.proj_in.bias"), vec![ch]));
+                for l in 0..layers {
+                    let b = format!("{p}.transformer_blocks.{l}");
+                    for n in ["norm1", "norm2", "norm3"] {
+                        out.push((format!("{b}.{n}.weight"), vec![ch]));
+                        out.push((format!("{b}.{n}.bias"), vec![ch]));
+                    }
+                    for a in ["attn1", "attn2"] {
+                        let kv = if a == "attn2" { ctx } else { ch };
+                        out.push((format!("{b}.{a}.to_q.weight"), vec![ch, ch]));
+                        out.push((format!("{b}.{a}.to_k.weight"), vec![ch, kv]));
+                        out.push((format!("{b}.{a}.to_v.weight"), vec![ch, kv]));
+                        out.push((format!("{b}.{a}.to_out.0.weight"), vec![ch, ch]));
+                        out.push((format!("{b}.{a}.to_out.0.bias"), vec![ch]));
+                    }
+                    out.push((format!("{b}.ff.net.0.proj.weight"), vec![8 * ch, ch]));
+                    out.push((format!("{b}.ff.net.0.proj.bias"), vec![8 * ch]));
+                    out.push((format!("{b}.ff.net.2.weight"), vec![ch, 4 * ch]));
+                    out.push((format!("{b}.ff.net.2.bias"), vec![ch]));
+                }
+                out.push((format!("{p}.proj_out.weight"), vec![ch, ch]));
+                out.push((format!("{p}.proj_out.bias"), vec![ch]));
+            };
+
+        let ucfg = mlx_gen_sdxl::config::UNetConfig::sdxl_base();
+        let temb = ucfg.time_embed_dim() as usize;
+        let add_in = ucfg.projection_class_embeddings_input_dim.unwrap_or(2816) as usize;
+        let c0 = ucfg.block_out_channels[0] as usize;
+        let ctx = ucfg.cross_attention_dim[0] as usize;
+        let mut unet = vec![
+            (
+                "conv_in.weight".into(),
+                vec![c0, ucfg.in_channels as usize, 3, 3],
+            ),
+            ("conv_in.bias".into(), vec![c0]),
+            ("time_embedding.linear_1.weight".into(), vec![temb, c0]),
+            ("time_embedding.linear_1.bias".into(), vec![temb]),
+            ("time_embedding.linear_2.weight".into(), vec![temb, temb]),
+            ("time_embedding.linear_2.bias".into(), vec![temb]),
+            ("add_embedding.linear_1.weight".into(), vec![temb, add_in]),
+            ("add_embedding.linear_1.bias".into(), vec![temb]),
+            ("add_embedding.linear_2.weight".into(), vec![temb, temb]),
+            ("add_embedding.linear_2.bias".into(), vec![temb]),
+        ];
+        let n_u = ucfg.num_blocks();
+        let mut skips = vec![c0];
+        let mut cur = c0;
+        for i in 0..n_u {
+            let out_c = ucfg.block_out_channels[i] as usize;
+            let has_attn = ucfg.down_block_types[i].contains("CrossAttn");
+            for r in 0..ucfg.layers_per_block[i] {
+                push_resnet(
+                    &mut unet,
+                    &format!("down_blocks.{i}.resnets.{r}"),
+                    cur,
+                    out_c,
+                    Some(temb),
+                );
+                cur = out_c;
+                if has_attn {
+                    push_transformer(
+                        &mut unet,
+                        &format!("down_blocks.{i}.attentions.{r}"),
+                        out_c,
+                        ucfg.transformer_layers_per_block[i],
+                        ctx,
+                    );
+                }
+                skips.push(out_c);
+            }
+            if i < n_u - 1 {
+                unet.push((
+                    format!("down_blocks.{i}.downsamplers.0.conv.weight"),
+                    vec![out_c, out_c, 3, 3],
+                ));
+                unet.push((
+                    format!("down_blocks.{i}.downsamplers.0.conv.bias"),
+                    vec![out_c],
+                ));
+                skips.push(out_c);
+            }
+        }
+        push_resnet(&mut unet, "mid_block.resnets.0", cur, cur, Some(temb));
+        push_transformer(
+            &mut unet,
+            "mid_block.attentions.0",
+            cur,
+            *ucfg.transformer_layers_per_block.last().unwrap(),
+            ctx,
+        );
+        push_resnet(&mut unet, "mid_block.resnets.1", cur, cur, Some(temb));
+        for k in 0..n_u {
+            let ci = n_u - 1 - k;
+            let out_c = ucfg.block_out_channels[ci] as usize;
+            let has_attn = ucfg.up_block_types[ci].contains("CrossAttn");
+            for r in 0..ucfg.layers_per_block[ci] + 1 {
+                let skip = skips.pop().unwrap();
+                push_resnet(
+                    &mut unet,
+                    &format!("up_blocks.{k}.resnets.{r}"),
+                    cur + skip,
+                    out_c,
+                    Some(temb),
+                );
+                cur = out_c;
+                if has_attn {
+                    push_transformer(
+                        &mut unet,
+                        &format!("up_blocks.{k}.attentions.{r}"),
+                        out_c,
+                        ucfg.transformer_layers_per_block[ci],
+                        ctx,
+                    );
+                }
+            }
+            if ci > 0 {
+                unet.push((
+                    format!("up_blocks.{k}.upsamplers.0.conv.weight"),
+                    vec![out_c, out_c, 3, 3],
+                ));
+                unet.push((format!("up_blocks.{k}.upsamplers.0.conv.bias"), vec![out_c]));
+            }
+        }
+        assert!(skips.is_empty());
+        unet.push(("conv_norm_out.weight".into(), vec![cur]));
+        unet.push(("conv_norm_out.bias".into(), vec![cur]));
+        unet.push((
+            "conv_out.weight".into(),
+            vec![ucfg.out_channels as usize, cur, 3, 3],
+        ));
+        unet.push(("conv_out.bias".into(), vec![ucfg.out_channels as usize]));
+        write_sparse_headers(
+            &root.join("unet/diffusion_pytorch_model.safetensors"),
+            "F16",
+            2,
+            unet,
+        );
+
+        let vcfg = mlx_gen_sdxl::config::VaeConfig::sdxl_base();
+        let vc0 = vcfg.block_out_channels[0] as usize;
+        let v_last = *vcfg.block_out_channels.last().unwrap() as usize;
+        let n_v = vcfg.block_out_channels.len();
+        let push_vae_attn = |out: &mut Vec<(String, Vec<usize>)>, p: &str, ch: usize| {
+            out.push((format!("{p}.group_norm.weight"), vec![ch]));
+            out.push((format!("{p}.group_norm.bias"), vec![ch]));
+            for proj in ["to_q", "to_k", "to_v", "to_out.0"] {
+                out.push((format!("{p}.{proj}.weight"), vec![ch, ch]));
+                out.push((format!("{p}.{proj}.bias"), vec![ch]));
+            }
+        };
+        let mut vae = vec![
+            (
+                "encoder.conv_in.weight".into(),
+                vec![vc0, vcfg.in_channels as usize, 3, 3],
+            ),
+            ("encoder.conv_in.bias".into(), vec![vc0]),
+        ];
+        let mut vcur = vc0;
+        for i in 0..n_v {
+            let out_c = vcfg.block_out_channels[i] as usize;
+            for r in 0..vcfg.layers_per_block {
+                push_resnet(
+                    &mut vae,
+                    &format!("encoder.down_blocks.{i}.resnets.{r}"),
+                    vcur,
+                    out_c,
+                    None,
+                );
+                vcur = out_c;
+            }
+            if i < n_v - 1 {
+                vae.push((
+                    format!("encoder.down_blocks.{i}.downsamplers.0.conv.weight"),
+                    vec![out_c, out_c, 3, 3],
+                ));
+                vae.push((
+                    format!("encoder.down_blocks.{i}.downsamplers.0.conv.bias"),
+                    vec![out_c],
+                ));
+            }
+        }
+        push_resnet(
+            &mut vae,
+            "encoder.mid_block.resnets.0",
+            v_last,
+            v_last,
+            None,
+        );
+        push_vae_attn(&mut vae, "encoder.mid_block.attentions.0", v_last);
+        push_resnet(
+            &mut vae,
+            "encoder.mid_block.resnets.1",
+            v_last,
+            v_last,
+            None,
+        );
+        vae.push(("encoder.conv_norm_out.weight".into(), vec![v_last]));
+        vae.push(("encoder.conv_norm_out.bias".into(), vec![v_last]));
+        vae.push((
+            "encoder.conv_out.weight".into(),
+            vec![vcfg.latent_channels_out as usize, v_last, 3, 3],
+        ));
+        vae.push((
+            "encoder.conv_out.bias".into(),
+            vec![vcfg.latent_channels_out as usize],
+        ));
+        vae.push((
+            "quant_conv.weight".into(),
+            vec![
+                vcfg.latent_channels_out as usize,
+                vcfg.latent_channels_out as usize,
+                1,
+                1,
+            ],
+        ));
+        vae.push((
+            "quant_conv.bias".into(),
+            vec![vcfg.latent_channels_out as usize],
+        ));
+        vae.push((
+            "post_quant_conv.weight".into(),
+            vec![
+                vcfg.latent_channels_in as usize,
+                vcfg.latent_channels_in as usize,
+                1,
+                1,
+            ],
+        ));
+        vae.push((
+            "post_quant_conv.bias".into(),
+            vec![vcfg.latent_channels_in as usize],
+        ));
+        vae.push((
+            "decoder.conv_in.weight".into(),
+            vec![v_last, vcfg.latent_channels_in as usize, 3, 3],
+        ));
+        vae.push(("decoder.conv_in.bias".into(), vec![v_last]));
+        push_resnet(
+            &mut vae,
+            "decoder.mid_block.resnets.0",
+            v_last,
+            v_last,
+            None,
+        );
+        push_vae_attn(&mut vae, "decoder.mid_block.attentions.0", v_last);
+        push_resnet(
+            &mut vae,
+            "decoder.mid_block.resnets.1",
+            v_last,
+            v_last,
+            None,
+        );
+        vcur = v_last;
+        for i in 0..n_v {
+            let out_c = vcfg.block_out_channels[n_v - 1 - i] as usize;
+            for r in 0..vcfg.layers_per_block + 1 {
+                push_resnet(
+                    &mut vae,
+                    &format!("decoder.up_blocks.{i}.resnets.{r}"),
+                    vcur,
+                    out_c,
+                    None,
+                );
+                vcur = out_c;
+            }
+            if i < n_v - 1 {
+                vae.push((
+                    format!("decoder.up_blocks.{i}.upsamplers.0.conv.weight"),
+                    vec![out_c, out_c, 3, 3],
+                ));
+                vae.push((
+                    format!("decoder.up_blocks.{i}.upsamplers.0.conv.bias"),
+                    vec![out_c],
+                ));
+            }
+        }
+        vae.push(("decoder.conv_norm_out.weight".into(), vec![vc0]));
+        vae.push(("decoder.conv_norm_out.bias".into(), vec![vc0]));
+        vae.push((
+            "decoder.conv_out.weight".into(),
+            vec![vcfg.out_channels as usize, vc0, 3, 3],
+        ));
+        vae.push((
+            "decoder.conv_out.bias".into(),
+            vec![vcfg.out_channels as usize],
+        ));
+        write_sparse_headers(
+            &root.join("vae/diffusion_pytorch_model.safetensors"),
+            "F32",
+            4,
+            vae,
+        );
+    }
+
+    fn write_sana_headers(root: &Path) -> LoadSpec {
+        let gemma_layers = mlx_gen_sana::Gemma2Config::gemma_2_2b().num_layers;
+        let trunk_layers = mlx_gen_sana::SanaTransformerConfig::sana_1600m().num_layers;
+        let mut te_headers = vec![("model.embed_tokens.weight".to_string(), vec![8, 8])];
+        for i in 0..gemma_layers {
+            for l in [
+                "self_attn.q_proj",
+                "self_attn.k_proj",
+                "self_attn.v_proj",
+                "self_attn.o_proj",
+                "mlp.gate_proj",
+                "mlp.up_proj",
+                "mlp.down_proj",
+            ] {
+                te_headers.push((format!("model.layers.{i}.{l}.weight"), vec![8, 8]));
+            }
+        }
+        write_sparse_bf16_headers(
+            &root.join("text_encoder/gemma-2-2b-it.safetensors"),
+            te_headers,
+        );
+
+        let mut trunk_headers = vec![
+            ("patch_embed.proj.weight".to_string(), vec![8, 8]),
+            ("proj_out.weight".into(), vec![8, 8]),
+            ("caption_projection.linear_1.weight".into(), vec![8, 8]),
+            ("caption_projection.linear_2.weight".into(), vec![8, 8]),
+            ("time_embed.linear.weight".into(), vec![8, 8]),
+            (
+                "time_embed.emb.timestep_embedder.linear_1.weight".into(),
+                vec![8, 8],
+            ),
+            (
+                "time_embed.emb.timestep_embedder.linear_2.weight".into(),
+                vec![8, 8],
+            ),
+            (
+                "time_embed.timestep_embedder.linear_1.weight".into(),
+                vec![8, 8],
+            ),
+            (
+                "time_embed.timestep_embedder.linear_2.weight".into(),
+                vec![8, 8],
+            ),
+            (
+                "time_embed.guidance_embedder.linear_1.weight".into(),
+                vec![8, 8],
+            ),
+            (
+                "time_embed.guidance_embedder.linear_2.weight".into(),
+                vec![8, 8],
+            ),
+        ];
+        for i in 0..trunk_layers {
+            for leaf in [
+                "ff.conv_inverted",
+                "ff.conv_depth",
+                "ff.conv_point",
+                "attn2.to_q",
+                "attn2.to_k",
+                "attn2.to_v",
+                "attn2.to_out.0",
+                "attn1.to_q",
+                "attn1.to_k",
+                "attn1.to_v",
+                "attn1.to_out.0",
+            ] {
+                trunk_headers.push((format!("transformer_blocks.{i}.{leaf}.weight"), vec![8, 8]));
+            }
+        }
+        write_sparse_bf16_headers(&root.join("transformer/a.safetensors"), trunk_headers);
+        write_sparse_bf16_headers(
+            &root.join("vae/a.safetensors"),
+            [
+                ("decoder.conv.weight".to_string(), vec![8, 8]),
+                ("encoder.conv.weight".to_string(), vec![8, 8]),
+            ],
+        );
+        std::fs::write(
+            root.join("text_encoder/tokenizer.json"),
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../contracts/gen-core/tests/fixtures/tiny_gemma3_tokenizer.json"
+            )),
+        )
+        .unwrap();
+        crate::sana_load_spec(WeightsSource::Dir(root.to_owned()))
+    }
+
+    fn write_anima_headers(root: &Path) -> LoadSpec {
+        let dit_cfg = mlx_gen_anima::config::DitConfig::anima();
+        let cond_cfg = mlx_gen_anima::config::ConditionerConfig::anima();
+        let qwen_cfg = mlx_gen_anima::config::Qwen3Config::anima();
+
+        let hidden = dit_cfg.hidden_size();
+        let adaln = dit_cfg.adaln_lora_dim;
+        let ctx = dit_cfg.text_embed_dim;
+        let head = dit_cfg.attention_head_dim;
+        let ff = (hidden as f32 * dit_cfg.mlp_ratio) as usize;
+        let (pt, ph, pw) = dit_cfg.patch_size;
+        let patch_in = dit_cfg.patch_in_channels() * pt * ph * pw;
+        let patch_out = pt * ph * pw * dit_cfg.out_channels;
+
+        let mut dit_headers: Vec<(String, Vec<usize>)> = Vec::new();
+        for i in 0..dit_cfg.num_layers {
+            let b = format!("net.blocks.{i}");
+            for attn in ["self_attn", "cross_attn"] {
+                let kv_in = if attn == "cross_attn" { ctx } else { hidden };
+                dit_headers.push((format!("{b}.{attn}.q_proj.weight"), vec![hidden, hidden]));
+                dit_headers.push((format!("{b}.{attn}.k_proj.weight"), vec![hidden, kv_in]));
+                dit_headers.push((format!("{b}.{attn}.v_proj.weight"), vec![hidden, kv_in]));
+                dit_headers.push((
+                    format!("{b}.{attn}.output_proj.weight"),
+                    vec![hidden, hidden],
+                ));
+                dit_headers.push((format!("{b}.{attn}.q_norm.weight"), vec![head]));
+                dit_headers.push((format!("{b}.{attn}.k_norm.weight"), vec![head]));
+            }
+            dit_headers.push((format!("{b}.mlp.layer1.weight"), vec![ff, hidden]));
+            dit_headers.push((format!("{b}.mlp.layer2.weight"), vec![hidden, ff]));
+            for norm in [
+                "adaln_modulation_self_attn",
+                "adaln_modulation_cross_attn",
+                "adaln_modulation_mlp",
+            ] {
+                dit_headers.push((format!("{b}.{norm}.1.weight"), vec![adaln, hidden]));
+                dit_headers.push((format!("{b}.{norm}.2.weight"), vec![3 * hidden, adaln]));
+            }
+        }
+        dit_headers.push((
+            "net.x_embedder.proj.1.weight".into(),
+            vec![hidden, patch_in],
+        ));
+        dit_headers.push((
+            "net.t_embedder.1.linear_1.weight".into(),
+            vec![hidden, hidden],
+        ));
+        dit_headers.push((
+            "net.t_embedder.1.linear_2.weight".into(),
+            vec![3 * hidden, hidden],
+        ));
+        dit_headers.push(("net.t_embedding_norm.weight".into(), vec![hidden]));
+        dit_headers.push((
+            "net.final_layer.adaln_modulation.1.weight".into(),
+            vec![adaln, hidden],
+        ));
+        dit_headers.push((
+            "net.final_layer.adaln_modulation.2.weight".into(),
+            vec![2 * hidden, adaln],
+        ));
+        dit_headers.push((
+            "net.final_layer.linear.weight".into(),
+            vec![patch_out, hidden],
+        ));
+
+        let d = cond_cfg.model_dim;
+        let src = cond_cfg.source_dim;
+        let chd = cond_cfg.head_dim();
+        let cff = (cond_cfg.mlp_ratio * d as f32).round() as usize;
+        let p = "net.llm_adapter";
+        dit_headers.push((
+            format!("{p}.embed.weight"),
+            vec![cond_cfg.target_vocab_size, d],
+        ));
+        for i in 0..cond_cfg.num_layers {
+            let b = format!("{p}.blocks.{i}");
+            for (attn, kv_in) in [("self_attn", d), ("cross_attn", src)] {
+                dit_headers.push((format!("{b}.{attn}.q_proj.weight"), vec![d, d]));
+                dit_headers.push((format!("{b}.{attn}.k_proj.weight"), vec![d, kv_in]));
+                dit_headers.push((format!("{b}.{attn}.v_proj.weight"), vec![d, kv_in]));
+                dit_headers.push((format!("{b}.{attn}.o_proj.weight"), vec![d, d]));
+                dit_headers.push((format!("{b}.{attn}.q_norm.weight"), vec![chd]));
+                dit_headers.push((format!("{b}.{attn}.k_norm.weight"), vec![chd]));
+            }
+            for norm in ["norm_self_attn", "norm_cross_attn", "norm_mlp"] {
+                dit_headers.push((format!("{b}.{norm}.weight"), vec![d]));
+            }
+            dit_headers.push((format!("{b}.mlp.0.weight"), vec![cff, d]));
+            dit_headers.push((format!("{b}.mlp.0.bias"), vec![cff]));
+            dit_headers.push((format!("{b}.mlp.2.weight"), vec![d, cff]));
+            dit_headers.push((format!("{b}.mlp.2.bias"), vec![d]));
+        }
+        dit_headers.push((format!("{p}.out_proj.weight"), vec![cond_cfg.target_dim, d]));
+        dit_headers.push((format!("{p}.out_proj.bias"), vec![cond_cfg.target_dim]));
+        dit_headers.push((format!("{p}.norm.weight"), vec![cond_cfg.target_dim]));
+        write_sparse_bf16_headers(
+            &root
+                .join("split_files/diffusion_models")
+                .join(mlx_gen_anima::config::Variant::Turbo.dit_filename()),
+            dit_headers,
+        );
+
+        let h = qwen_cfg.hidden_size as usize;
+        let inter = h * 3;
+        let qd = (qwen_cfg.n_heads * qwen_cfg.head_dim) as usize;
+        let kvd = (qwen_cfg.n_kv_heads * qwen_cfg.head_dim) as usize;
+        let mut te_headers = vec![(
+            "model.embed_tokens.weight".to_string(),
+            vec![qwen_cfg.vocab_size as usize, h],
+        )];
+        for i in 0..qwen_cfg.n_layers {
+            let b = format!("model.layers.{i}");
+            te_headers.push((format!("{b}.input_layernorm.weight"), vec![h]));
+            te_headers.push((format!("{b}.post_attention_layernorm.weight"), vec![h]));
+            te_headers.push((format!("{b}.self_attn.q_proj.weight"), vec![qd, h]));
+            te_headers.push((format!("{b}.self_attn.k_proj.weight"), vec![kvd, h]));
+            te_headers.push((format!("{b}.self_attn.v_proj.weight"), vec![kvd, h]));
+            te_headers.push((format!("{b}.self_attn.o_proj.weight"), vec![h, qd]));
+            te_headers.push((
+                format!("{b}.self_attn.q_norm.weight"),
+                vec![qwen_cfg.head_dim as usize],
+            ));
+            te_headers.push((
+                format!("{b}.self_attn.k_norm.weight"),
+                vec![qwen_cfg.head_dim as usize],
+            ));
+            te_headers.push((format!("{b}.mlp.gate_proj.weight"), vec![inter, h]));
+            te_headers.push((format!("{b}.mlp.up_proj.weight"), vec![inter, h]));
+            te_headers.push((format!("{b}.mlp.down_proj.weight"), vec![h, inter]));
+        }
+        te_headers.push(("model.norm.weight".into(), vec![h]));
+        write_sparse_bf16_headers(
+            &root.join("split_files/text_encoders/qwen_3_06b_base.safetensors"),
+            te_headers,
+        );
+
+        let (d1, d2, d4) = (96usize, 192, 384);
+        let mut vae_headers: Vec<(String, Vec<usize>)> = Vec::new();
+        let push_res = |out: &mut Vec<(String, Vec<usize>)>, p: String, i: usize, o: usize| {
+            out.push((format!("{p}.residual.0.gamma"), vec![i, 1, 1, 1]));
+            out.push((format!("{p}.residual.2.weight"), vec![o, i, 3, 3, 3]));
+            out.push((format!("{p}.residual.2.bias"), vec![o]));
+            out.push((format!("{p}.residual.3.gamma"), vec![o, 1, 1, 1]));
+            out.push((format!("{p}.residual.6.weight"), vec![o, o, 3, 3, 3]));
+            out.push((format!("{p}.residual.6.bias"), vec![o]));
+            if i != o {
+                out.push((format!("{p}.shortcut.weight"), vec![o, i, 1, 1, 1]));
+                out.push((format!("{p}.shortcut.bias"), vec![o]));
+            }
+        };
+        for side in ["encoder", "decoder"] {
+            push_res(&mut vae_headers, format!("{side}.middle.0"), d4, d4);
+            push_res(&mut vae_headers, format!("{side}.middle.2"), d4, d4);
+            vae_headers.push((format!("{side}.middle.1.norm.gamma"), vec![d4, 1, 1]));
+            vae_headers.push((
+                format!("{side}.middle.1.to_qkv.weight"),
+                vec![3 * d4, d4, 1, 1],
+            ));
+            vae_headers.push((format!("{side}.middle.1.to_qkv.bias"), vec![3 * d4]));
+            vae_headers.push((format!("{side}.middle.1.proj.weight"), vec![d4, d4, 1, 1]));
+            vae_headers.push((format!("{side}.middle.1.proj.bias"), vec![d4]));
+        }
+        push_res(&mut vae_headers, "encoder.downsamples.0".into(), d1, d1);
+        push_res(&mut vae_headers, "encoder.downsamples.1".into(), d1, d1);
+        push_res(&mut vae_headers, "encoder.downsamples.3".into(), d1, d2);
+        push_res(&mut vae_headers, "encoder.downsamples.4".into(), d2, d2);
+        push_res(&mut vae_headers, "encoder.downsamples.6".into(), d2, d4);
+        push_res(&mut vae_headers, "encoder.downsamples.7".into(), d4, d4);
+        push_res(&mut vae_headers, "encoder.downsamples.9".into(), d4, d4);
+        push_res(&mut vae_headers, "encoder.downsamples.10".into(), d4, d4);
+        for (i, (a, b)) in [
+            (0, (d4, d4)),
+            (1, (d4, d4)),
+            (2, (d4, d4)),
+            (4, (d2, d4)),
+            (5, (d4, d4)),
+            (6, (d4, d4)),
+            (8, (d2, d2)),
+            (9, (d2, d2)),
+            (10, (d2, d2)),
+            (12, (d1, d1)),
+            (13, (d1, d1)),
+            (14, (d1, d1)),
+        ] {
+            push_res(&mut vae_headers, format!("decoder.upsamples.{i}"), a, b);
+        }
+        vae_headers.push(("encoder.conv1.weight".into(), vec![d1, 3, 3, 3, 3]));
+        vae_headers.push(("encoder.conv1.bias".into(), vec![d1]));
+        for (i, ch, time) in [(2, d1, false), (5, d2, true), (8, d4, true)] {
+            vae_headers.push((
+                format!("encoder.downsamples.{i}.resample.1.weight"),
+                vec![ch, ch, 3, 3],
+            ));
+            vae_headers.push((format!("encoder.downsamples.{i}.resample.1.bias"), vec![ch]));
+            if time {
+                vae_headers.push((
+                    format!("encoder.downsamples.{i}.time_conv.weight"),
+                    vec![ch, ch, 3, 1, 1],
+                ));
+                vae_headers.push((format!("encoder.downsamples.{i}.time_conv.bias"), vec![ch]));
+            }
+        }
+        vae_headers.push(("encoder.head.0.gamma".into(), vec![d4, 1, 1, 1]));
+        vae_headers.push(("encoder.head.2.weight".into(), vec![32, d4, 3, 3, 3]));
+        vae_headers.push(("encoder.head.2.bias".into(), vec![32]));
+        vae_headers.push(("conv1.weight".into(), vec![32, 32, 1, 1, 1]));
+        vae_headers.push(("conv1.bias".into(), vec![32]));
+        vae_headers.push(("conv2.weight".into(), vec![16, 16, 1, 1, 1]));
+        vae_headers.push(("conv2.bias".into(), vec![16]));
+        vae_headers.push(("decoder.conv1.weight".into(), vec![d4, 16, 3, 3, 3]));
+        vae_headers.push(("decoder.conv1.bias".into(), vec![d4]));
+        for (i, out, inp, time) in [(3, d2, d4, true), (7, d2, d4, true), (11, d1, d2, false)] {
+            vae_headers.push((
+                format!("decoder.upsamples.{i}.resample.1.weight"),
+                vec![out, inp, 3, 3],
+            ));
+            vae_headers.push((format!("decoder.upsamples.{i}.resample.1.bias"), vec![out]));
+            if time {
+                vae_headers.push((
+                    format!("decoder.upsamples.{i}.time_conv.weight"),
+                    vec![2 * inp, inp, 3, 1, 1],
+                ));
+                vae_headers.push((
+                    format!("decoder.upsamples.{i}.time_conv.bias"),
+                    vec![2 * inp],
+                ));
+            }
+        }
+        vae_headers.push(("decoder.head.0.gamma".into(), vec![d1, 1, 1, 1]));
+        vae_headers.push(("decoder.head.2.weight".into(), vec![3, d1, 3, 3, 3]));
+        vae_headers.push(("decoder.head.2.bias".into(), vec![3]));
+        write_sparse_bf16_headers(
+            &root.join("split_files/vae/qwen_image_vae.safetensors"),
+            vae_headers,
+        );
+        crate::anima_turbo_load_spec(WeightsSource::Dir(root.to_owned()))
+    }
+
+    fn legacy_incremental_admits(
+        required_bytes: u64,
+        now: IosProcessMemoryReading,
+        at_admission: IosProcessMemoryReading,
+        cap_bytes: u64,
+    ) -> bool {
+        let realized = match (now.footprint_bytes, at_admission.footprint_bytes) {
+            (Some(current), Some(admitted)) => current.saturating_sub(admitted),
+            _ => match (at_admission.available_bytes, now.available_bytes) {
+                (Some(then), Some(current)) => then.saturating_sub(current),
+                _ => 0,
+            },
+        };
+        let remaining = required_bytes.saturating_sub(realized);
+        let held = now
+            .footprint_bytes
+            .or_else(|| {
+                at_admission
+                    .footprint_bytes
+                    .map(|f| f.saturating_add(realized))
+            })
+            .unwrap_or(0);
+        let Some(projected) = held.checked_add(remaining) else {
+            return false;
+        };
+        projected <= cap_bytes && now.available_bytes.is_none_or(|avail| remaining <= avail)
+    }
+
+    fn price_candidate<'a>(
+        registry: &crate::ProviderRegistry,
+        c: &'a crate::IosCandidate,
+    ) -> (IosQuantumProgram, mlx_gen::gen_core::RequestLiveSetPlan) {
+        let window = token_window(c).unwrap();
+        let req = IosPricingRequest {
+            provider: &c.provider,
+            spec: &c.spec,
+            mode: &c.context.mode,
+            geometry: c.context.geometry,
+            selection: &c.context.selection,
+            execution: &c.execution,
+            token_window: window,
+            generation: match &c.work {
+                IosWork::Generate(r) => Some(r),
+                _ => None,
+            },
+            transform: match &c.work {
+                IosWork::Restore(r) => Some(r),
+                _ => None,
+            },
+            depth: match &c.work {
+                IosWork::Depth(r) => Some(r),
+                _ => None,
+            },
+        };
+        super::price_request_live_set_plan(registry, &req)
+            .unwrap_or_else(|e| panic!("price_request_live_set_plan({}): {e}", c.provider))
+    }
+
+    /// M9 + E3 + MEM-6: compare legacy vs plan-based pricing, cold/resident/falling-headroom
+    /// incremental capacity decisions, and absolute cap across all 7 iOS families (9 routes).
+    #[test]
+    fn seven_route_plan_bytes_and_incremental_decisions_match_pre_edit_baseline() {
+        let registry = crate::provider_registry().unwrap();
+        let sana_dir = tempfile::tempdir().unwrap();
+        let sdxl_dir = tempfile::tempdir().unwrap();
+        let anima_dir = tempfile::tempdir().unwrap();
+        let z_dir = tempfile::tempdir().unwrap();
+
+        let sana_spec = write_sana_headers(sana_dir.path());
+        write_sdxl_headers(sdxl_dir.path());
+        let anima_spec = write_anima_headers(anima_dir.path());
+        let z_control_path = z_dir.path().join("control.safetensors");
+        crate::ios_admission::write_z_image_public_fixture(z_dir.path(), &z_control_path);
+        let z_control = WeightsSource::File(z_control_path);
+
+        let iris_fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../mlx-gen-iris/tests/fixtures");
+        let mut iris_spec =
+            LoadSpec::new(WeightsSource::Dir(iris_fixtures.join("tiny-snapshot/iris")));
+        iris_spec.components.insert(
+            "text_encoder".into(),
+            WeightsSource::Dir(iris_fixtures.join("tiny-snapshot/text_encoder")),
+        );
+        let iris_restore_spec = LoadSpec::new(WeightsSource::Dir(
+            iris_fixtures.join("tiny-snapshot/upscaler"),
+        ));
+        let iris_depth_spec = LoadSpec::new(WeightsSource::Dir(iris_fixtures.join("tiny-depth")));
+
+        let gen = |edge| {
+            IosWork::Generate(GenerationRequest {
+                prompt: "m9 parity".into(),
+                width: edge,
+                height: edge,
+                count: 1,
+                ..Default::default()
+            })
+        };
+        let img = |edge| Image {
+            width: edge,
+            height: edge,
+            pixels: vec![0; (edge * edge * 3) as usize],
+        };
+
+        let sana_base = build_candidate(
+            &registry,
+            "sana_1600m",
+            sana_spec.clone(),
+            None,
+            MemoryStrategy::BoundedDecode,
+            gen(512),
+        )
+        .unwrap();
+        let sana_sprint = build_candidate(
+            &registry,
+            "sana_sprint_1600m",
+            sana_spec,
+            None,
+            MemoryStrategy::BoundedDecode,
+            gen(512),
+        )
+        .unwrap();
+        let sdxl_cand = crate::sdxl::tests::candidate(
+            &registry,
+            sdxl_dir.path(),
+            "sdxl",
+            512,
+            None,
+            "text_to_image",
+        );
+        let anima_cand = build_candidate(
+            &registry,
+            crate::ANIMA_TURBO_ID,
+            crate::anima_turbo_load_spec(anima_spec.weights.clone()),
+            None,
+            MemoryStrategy::BoundedTransformerResidency,
+            gen(512),
+        )
+        .unwrap();
+        let mut z_base_spec = crate::zimage::z_image_turbo_load_spec(
+            WeightsSource::Dir(z_dir.path().to_owned()),
+            None,
+        );
+        z_base_spec.quantize = Some(mlx_gen::gen_core::Quant::Q8);
+        let z_base = build_candidate(
+            &registry,
+            crate::zimage::Z_IMAGE_TURBO_ID,
+            z_base_spec,
+            None,
+            MemoryStrategy::BoundedTransformerResidency,
+            crate::zimage::tests::work("text", 512),
+        )
+        .unwrap();
+        let mut z_ctrl_spec = crate::zimage::z_image_turbo_load_spec(
+            WeightsSource::Dir(z_dir.path().to_owned()),
+            Some(z_control),
+        );
+        z_ctrl_spec.quantize = Some(mlx_gen::gen_core::Quant::Q8);
+        let z_ctrl = build_candidate(
+            &registry,
+            crate::zimage::Z_IMAGE_TURBO_CONTROL_ID,
+            z_ctrl_spec,
+            None,
+            MemoryStrategy::BoundedTransformerResidency,
+            crate::zimage::tests::work("control", 512),
+        )
+        .unwrap();
+        let iris_gen = build_candidate(
+            &registry,
+            "iris_3b",
+            crate::configured_load_form(
+                &registry,
+                "iris_3b",
+                &iris_spec,
+                MemoryStrategy::BoundedTransformerResidency,
+            )
+            .unwrap(),
+            None,
+            MemoryStrategy::BoundedTransformerResidency,
+            gen(32),
+        )
+        .unwrap();
+        let iris_restore = build_candidate(
+            &registry,
+            IRIS_RESTORE_ID,
+            crate::configured_load_form(
+                &registry,
+                IRIS_RESTORE_ID,
+                &iris_restore_spec,
+                MemoryStrategy::BoundedTransformerResidency,
+            )
+            .unwrap(),
+            None,
+            MemoryStrategy::BoundedTransformerResidency,
+            IosWork::Restore(TransformRequest {
+                image: img(32),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let iris_depth = build_candidate(
+            &registry,
+            IRIS_DEPTH_ID,
+            crate::configured_load_form(
+                &registry,
+                IRIS_DEPTH_ID,
+                &iris_depth_spec,
+                MemoryStrategy::BoundedTransformerResidency,
+            )
+            .unwrap(),
+            None,
+            MemoryStrategy::BoundedTransformerResidency,
+            IosWork::Depth(gen_core_iris::depth::DepthRequest {
+                image: img(32),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+
+        let routes = [
+            ("sana_1600m", &sana_base, None),
+            ("sana_sprint_1600m", &sana_sprint, None),
+            ("sdxl", &sdxl_cand, None),
+            ("anima_turbo", &anima_cand, None),
+            ("z_image_turbo", &z_base, None),
+            ("z_image_turbo_control", &z_ctrl, None),
+            ("iris_3b", &iris_gen, None),
+            (
+                "iris_3b_restore",
+                &iris_restore,
+                Some((1_875_944_u64, 89_usize)),
+            ),
+            ("iris_3b_depth", &iris_depth, Some((944_656, 34))),
+        ];
+
+        for (label, candidate, expected_baseline) in routes {
+            let (program, plan) = price_candidate(&registry, candidate);
+            let pricing = assemble_ios_pricing(&program);
+            let plan_peak = plan.unified_peak_bytes().unwrap();
+            assert_eq!(
+                plan_peak,
+                pricing.peak_bytes(),
+                "{label}: RequestLiveSetPlan peak diverges from IosQuantumProgram peak"
+            );
+            if let Some((expected_peak, expected_windows)) = expected_baseline {
+                assert_eq!(
+                    plan_peak, expected_peak,
+                    "{label}: pre-edit peak byte baseline mismatch"
+                );
+                assert_eq!(
+                    program.windows.len(),
+                    expected_windows,
+                    "{label}: pre-edit window count mismatch"
+                );
+                assert!(
+                    plan.operations.len() >= expected_windows,
+                    "{label}: RequestLiveSetPlan operation count smaller than window count"
+                );
+            }
+            let pressures = ios_phase_pressures_from_plan(&plan, &program.absent_phases).unwrap();
+            for p in &pricing.phases {
+                assert_eq!(
+                    pressures.get(&p.phase).copied(),
+                    Some(p.peak_bytes()),
+                    "{label}: phase {:?} pressure mismatch",
+                    p.phase
+                );
+            }
+            let unified = plan
+                .price_domain(MemoryBudgetDomain::UnifiedMemory)
+                .unwrap();
+            assert_eq!(unified.request_peak_bytes, plan_peak);
+
+            let contract = registry
+                .memory_strategy_contract(&candidate.provider, &candidate.spec)
+                .unwrap()
+                .unwrap();
+            let lifetimes = super::route_lifetimes(&registry, &candidate.provider);
+            let margin = 32 * MIB;
+            let required = plan_peak + margin;
+            let resident_delta = (plan_peak / 3).max(1);
+
+            let run_new =
+                |now: IosProcessMemoryReading, at_adm: IosProcessMemoryReading, cap_bytes: u64| {
+                    admit_ios_request_live_set_plan(IosPlanAdmissionInput {
+                        contract: &contract,
+                        lifetimes: &lifetimes,
+                        selection: &candidate.context.selection,
+                        plan: &plan,
+                        margin_bytes: margin,
+                        now,
+                        at_admission: at_adm,
+                        cap_bytes,
+                    })
+                };
+
+            let baseline = 100 * MIB;
+            let effective_cap = IOS_APP_MEMORY_CAP_BYTES.max(baseline + required + MIB);
+            let cold_adm = IosProcessMemoryReading {
+                footprint_bytes: Some(baseline),
+                available_bytes: Some(required),
+            };
+            let cold_under = IosProcessMemoryReading {
+                footprint_bytes: Some(baseline),
+                available_bytes: Some(required - 1),
+            };
+            let warm_fit = IosProcessMemoryReading {
+                footprint_bytes: Some(baseline + resident_delta),
+                available_bytes: Some(required - resident_delta),
+            };
+            let warm_under = IosProcessMemoryReading {
+                footprint_bytes: Some(baseline + resident_delta),
+                available_bytes: Some(required - resident_delta - 1),
+            };
+            let falling_refuse = IosProcessMemoryReading {
+                footprint_bytes: Some(baseline),
+                available_bytes: Some(required - 1),
+            };
+            let unrelated_resident_base = IosProcessMemoryReading {
+                footprint_bytes: Some(baseline + 2_000 * MIB),
+                available_bytes: Some(required - 1),
+            };
+            let cap_fit = IosProcessMemoryReading {
+                footprint_bytes: Some(effective_cap - required),
+                available_bytes: Some(required),
+            };
+            let cap_over = IosProcessMemoryReading {
+                footprint_bytes: Some(effective_cap - required + 1),
+                available_bytes: Some(required),
+            };
+
+            let mut scenarios = vec![
+                ("cold_fit", cold_adm, cold_adm, effective_cap, true),
+                (
+                    "cold_1b_under",
+                    cold_under,
+                    cold_under,
+                    effective_cap,
+                    false,
+                ),
+                ("warm_resident_fit", warm_fit, cold_adm, effective_cap, true),
+                (
+                    "warm_resident_1b_under",
+                    warm_under,
+                    cold_adm,
+                    effective_cap,
+                    false,
+                ),
+                (
+                    "falling_headroom_no_growth",
+                    falling_refuse,
+                    cold_adm,
+                    effective_cap,
+                    false,
+                ),
+                (
+                    "unrelated_preexisting_footprint",
+                    unrelated_resident_base,
+                    unrelated_resident_base,
+                    effective_cap,
+                    false,
+                ),
+                ("cap_exact_fit", cap_fit, cap_fit, effective_cap, true),
+                ("cap_1b_over", cap_over, cap_over, effective_cap, false),
+            ];
+            if baseline + required > IOS_APP_MEMORY_CAP_BYTES {
+                scenarios.push((
+                    "exceeds_ios_app_cap_6144mib",
+                    cold_adm,
+                    cold_adm,
+                    IOS_APP_MEMORY_CAP_BYTES,
+                    false,
+                ));
+            }
+            for (name, now, at_adm, cap, expected_fit) in scenarios {
+                let old_fit = legacy_incremental_admits(required, now, at_adm, cap);
+                let new_res = run_new(now, at_adm, cap);
+                assert_eq!(
+                    old_fit, expected_fit,
+                    "{label}/{name}: legacy decision unexpected"
+                );
+                assert_eq!(
+                    new_res.is_ok(),
+                    old_fit,
+                    "{label}/{name}: new decision diverged from legacy: {new_res:?}"
+                );
+                if let Ok(receipt) = new_res {
+                    assert_eq!(receipt.plan_peak_bytes, plan_peak);
+                    assert_eq!(receipt.demand_bytes, plan_peak);
+                    assert_eq!(receipt.capacity.required_bytes, required);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m9_600mib_200mib_realized_witness_and_cap_exact_boundaries() {
+        assert_eq!(IOS_APP_MEMORY_CAP_MIB, 6144);
+        assert_eq!(IOS_APP_MEMORY_CAP_BYTES, 6_442_450_944);
+        assert_eq!(
+            mlx_gen::ios_quantum::PROCESS_RESERVE_BYTES,
+            mlx_gen::gen_core::IOS_PROCESS_RESERVE_BYTES
+        );
+
+        let registry = crate::provider_registry().unwrap();
+        let sana_dir = tempfile::tempdir().unwrap();
+        let sana_spec = write_sana_headers(sana_dir.path());
+        let cand = build_candidate(
+            &registry,
+            "sana_1600m",
+            sana_spec,
+            None,
+            MemoryStrategy::BoundedDecode,
+            IosWork::Generate(GenerationRequest {
+                prompt: "m9".into(),
+                width: 512,
+                height: 512,
+                count: 1,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let (_, mut plan) = price_candidate(&registry, &cand);
+        let contract = registry
+            .memory_strategy_contract(&cand.provider, &cand.spec)
+            .unwrap()
+            .unwrap();
+        let lifetimes = super::route_lifetimes(&registry, &cand.provider);
+
+        let required = 600 * MIB;
+        bind_ios_process_growth_envelope(&mut plan, required).unwrap();
+        let cold = IosProcessMemoryReading {
+            footprint_bytes: Some(100 * MIB),
+            available_bytes: Some(600 * MIB),
+        };
+        let eval = |now: IosProcessMemoryReading, at_adm: IosProcessMemoryReading| {
+            admit_ios_request_live_set_plan(IosPlanAdmissionInput {
+                contract: &contract,
+                lifetimes: &lifetimes,
+                selection: &cand.context.selection,
+                plan: &plan,
+                margin_bytes: 0,
+                now,
+                at_admission: at_adm,
+                cap_bytes: IOS_APP_MEMORY_CAP_BYTES,
+            })
+        };
+
+        // Cold requires full 600 MiB.
+        assert!(eval(cold, cold).is_ok());
+        assert!(eval(
+            IosProcessMemoryReading {
+                footprint_bytes: Some(100 * MIB),
+                available_bytes: Some(600 * MIB - 1),
+            },
+            cold,
+        )
+        .is_err());
+
+        // 200 MiB realized -> 400 MiB remaining fits at 400 MiB, refuses at 400 MiB - 1 B and 399 MiB.
+        let fit = eval(
+            IosProcessMemoryReading {
+                footprint_bytes: Some(300 * MIB),
+                available_bytes: Some(400 * MIB),
+            },
+            cold,
+        )
+        .unwrap();
+        assert_eq!(fit.capacity.realized_bytes, 200 * MIB);
+        assert_eq!(fit.capacity.remaining_bytes, 400 * MIB);
+        assert!(eval(
+            IosProcessMemoryReading {
+                footprint_bytes: Some(300 * MIB),
+                available_bytes: Some(400 * MIB - 1),
+            },
+            cold,
+        )
+        .is_err());
+        assert!(eval(
+            IosProcessMemoryReading {
+                footprint_bytes: Some(300 * MIB),
+                available_bytes: Some(399 * MIB),
+            },
+            cold,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn shared_quantum_phase_attribution_and_sana_retirement_hooks_stay_wired() {
+        assert_eq!(
+            super::quantum_phase("sana_1600m", mlx_gen::sampler::SAMPLER_STEP_QUANTUM),
+            Some(IosPhase::Denoise)
+        );
+        assert_eq!(
+            super::quantum_phase("anima_turbo", mlx_gen::sampler::SAMPLER_STEP_QUANTUM),
+            Some(IosPhase::Denoise)
+        );
+        assert_eq!(
+            super::quantum_phase("z_image_turbo", mlx_gen::sampler::SAMPLER_STEP_QUANTUM),
+            Some(IosPhase::Denoise)
+        );
+        assert_eq!(
+            super::quantum_phase("sana_1600m", "DC-AE block"),
+            Some(IosPhase::Decode)
+        );
+        assert_eq!(
+            super::quantum_phase("sdxl", "SDXL UNet resnet"),
+            Some(IosPhase::Denoise)
         );
     }
 }

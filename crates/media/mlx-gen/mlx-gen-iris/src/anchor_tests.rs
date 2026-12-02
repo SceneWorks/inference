@@ -28,8 +28,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
-use crate::ios_pricing::{ios_pricing, ios_quantum_phase};
 use crate::packed::ConvertKind;
+use crate::quantum_pricing::{ios_quantum_phase, quantum_program};
+
+fn ios_pricing(req: &IosPricingRequest<'_>) -> mlx_gen::Result<IosPricing> {
+    quantum_program(req).map(|program| mlx_gen::ios_pricing::assemble_ios_pricing(&program))
+}
 use crate::stream_tests::{
     backbone_dir, fixtures, generation_spec, in_cpu_child, restore_request, AMPLE,
 };
@@ -472,7 +476,7 @@ fn report_native_underprediction(side: &str, captured: &Captured, pricing: &IosP
     if !IosPhase::ALL.into_iter().any(under) {
         return;
     }
-    let labels = crate::ios_pricing::quantum_labels();
+    let labels = crate::quantum_pricing::quantum_labels();
     let label = |id: Option<usize>| id.and_then(|n| labels.get(n)).copied().unwrap_or("<none>");
     // Cross-phase baseline CONTEXT is emitted only when an actual phase underpredicts. It is
     // never a separate capture or a claim that any passing phase failed.
@@ -627,8 +631,9 @@ fn observe_marks<T>(body: impl FnOnce() -> T) -> (T, IosAnchorObservation) {
     let sink = std::sync::Arc::clone(&recorded);
     // Every Checked/Synchronized label must be one of this crate's source labels: the provider's
     // caller-callback host term prices each delivered label by the longest of them.
-    let labels: std::collections::BTreeSet<&'static str> =
-        crate::ios_pricing::quantum_labels().into_iter().collect();
+    let labels: std::collections::BTreeSet<&'static str> = crate::quantum_pricing::quantum_labels()
+        .into_iter()
+        .collect();
     let foreign: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     let foreign_sink = std::sync::Arc::clone(&foreign);
     struct RemoveListener;
@@ -690,7 +695,7 @@ fn observe_marks<T>(body: impl FnOnce() -> T) -> (T, IosAnchorObservation) {
     let foreign = foreign.lock().expect("foreign label lock").clone();
     assert!(
         foreign.is_empty(),
-        "quantum labels outside crate::ios_pricing::quantum_labels(): {foreign:?}"
+        "quantum labels outside crate::quantum_pricing::quantum_labels(): {foreign:?}"
     );
     let observation = recorded
         .lock()
@@ -710,7 +715,7 @@ fn measure(mut body: impl FnMut() -> mlx_gen::Result<()>) -> Captured {
         phases: BTreeMap::new(),
     };
     let mut observations = Vec::new();
-    let labels = native_trace_enabled().then(|| Rc::new(crate::ios_pricing::quantum_labels()));
+    let labels = native_trace_enabled().then(|| Rc::new(crate::quantum_pricing::quantum_labels()));
     let mut diagnostics = labels.as_ref().map(|_| [NativeTrace::default(); 3]);
     for repeat in 0..3 {
         let trace = labels
@@ -829,7 +834,7 @@ fn certify(
     let (request_ctx, priced) = request;
     let mut witnessed = at_anchor.clone();
     witnessed.observations = anchor_run.observations.clone();
-    let bounds = crate::ios_pricing::ios_bounder(anchor_ctx, &witnessed, request_ctx, priced)
+    let bounds = crate::quantum_pricing::ios_bounder(anchor_ctx, &witnessed, request_ctx, priced)
         .unwrap_or_else(|e| panic!("{name}: the Iris source bounder failed: {e}"));
     let g = anchor_ctx.geometry;
     derive_certified(
@@ -849,7 +854,7 @@ fn assert_replay_anchor_certifies(
     actual: (&IosPricingRequest<'_>, &IosPricing),
     free: (
         &IosPricingRequest<'_>,
-        crate::ios_pricing::IrisReplay<'_>,
+        crate::quantum_pricing::IrisReplay<'_>,
         &IosPricing,
     ),
     request: (&IosPricingRequest<'_>, &IosPricing),
@@ -871,9 +876,9 @@ fn assert_replay_anchor_certifies(
     };
     let (witnessed, replay_witnessed) = (witness(at_anchor), witness(replayed));
     let actual_bounds =
-        crate::ios_pricing::ios_bounder(actual_ctx, &witnessed, request_ctx, priced)
+        crate::quantum_pricing::ios_bounder(actual_ctx, &witnessed, request_ctx, priced)
             .unwrap_or_else(|e| panic!("{name}: actual anchor refused: {e}"));
-    let replay_bounds = crate::ios_pricing::ios_bounder_with_replay(
+    let replay_bounds = crate::quantum_pricing::ios_bounder_with_replay(
         free_ctx,
         Some(replay),
         &replay_witnessed,
@@ -886,7 +891,7 @@ fn assert_replay_anchor_certifies(
         replay_bounds, actual_bounds,
         "{name}: the token-replay anchor certified differently"
     );
-    match crate::ios_pricing::ios_bounder(free_ctx, &replay_witnessed, request_ctx, priced) {
+    match crate::quantum_pricing::ios_bounder(free_ctx, &replay_witnessed, request_ctx, priced) {
         Err(mlx_gen::Error::Unsupported(reason)) => assert_eq!(reason, missing, "{name}"),
         other => panic!("{name}: a carrier-free anchor without its token was {other:?}"),
     }
@@ -1078,8 +1083,8 @@ fn generation_pricing(
 thread_local! {
     static GENERATION_ENDPOINT: Cell<Option<bool>> = const { Cell::new(None) };
     static ENDPOINT_COMPONENTS: RefCell<BTreeMap<&'static str, usize>> = const { RefCell::new(BTreeMap::new()) };
-    static GENERATION_EPOCHS: RefCell<VecDeque<crate::ios_pricing::GenerationEpoch>> = const { RefCell::new(VecDeque::new()) };
-    static CURRENT_EPOCH: Cell<Option<crate::ios_pricing::GenerationEpoch>> = const { Cell::new(None) };
+    static GENERATION_EPOCHS: RefCell<VecDeque<crate::quantum_pricing::GenerationEpoch>> = const { RefCell::new(VecDeque::new()) };
+    static CURRENT_EPOCH: Cell<Option<crate::quantum_pricing::GenerationEpoch>> = const { Cell::new(None) };
     static GENERATION_SHAPE: Cell<Option<[i32; 4]>> = const { Cell::new(None) };
 }
 
@@ -1248,7 +1253,7 @@ fn run_generation_endpoint(
         .map_err(mlx_gen::Error::from)?;
     let config = gen_core_iris::IrisConfig::from_dir(&resources.backbone_dir)
         .map_err(mlx_gen::Error::from)?;
-    let recipe = crate::ios_pricing::resolved_generation_recipe(&config, request, 42)?;
+    let recipe = crate::quantum_pricing::resolved_generation_recipe(&config, request, 42)?;
     let shape = [
         recipe.params.prompts.len() as i32,
         config.model.in_channels as i32,
@@ -1258,8 +1263,8 @@ fn run_generation_endpoint(
     struct Restore(
         Option<bool>,
         BTreeMap<&'static str, usize>,
-        VecDeque<crate::ios_pricing::GenerationEpoch>,
-        Option<crate::ios_pricing::GenerationEpoch>,
+        VecDeque<crate::quantum_pricing::GenerationEpoch>,
+        Option<crate::quantum_pricing::GenerationEpoch>,
         Option<[i32; 4]>,
     );
     impl Drop for Restore {
@@ -1404,8 +1409,8 @@ fn prompt_batch_checks(scaling: BatchScaling) -> PromptBatchChecks {
             let batched_priced = ios_pricing(&batched_ctx).unwrap();
             // The catalog's payload-free anchor: the same context with no carrier, plus the
             // anchor's recorded canonical sampling token.
-            let token = crate::ios_pricing::canonical_token(
-                &crate::ios_pricing::generation_metadata_config(&spec).unwrap(),
+            let token = crate::quantum_pricing::canonical_token(
+                &crate::quantum_pricing::generation_metadata_config(&spec).unwrap(),
                 &anchor_request,
             )
             .unwrap();
@@ -1419,8 +1424,11 @@ fn prompt_batch_checks(scaling: BatchScaling) -> PromptBatchChecks {
                 (&anchor_ctx, &at_anchor),
                 (
                     &free_ctx,
-                    crate::ios_pricing::IrisReplay::Generation(&token),
-                    &crate::ios_pricing::ios_pricing_with_token(&free_ctx, &token).unwrap(),
+                    crate::quantum_pricing::IrisReplay::Generation(&token),
+                    &mlx_gen::ios_pricing::assemble_ios_pricing(
+                        &crate::quantum_pricing::quantum_program_with_token(&free_ctx, &token)
+                            .unwrap(),
+                    ),
                 ),
                 (&batched_ctx, &batched_priced),
                 "iris_3b pricing requires the actual generation request or its recorded sampling \
@@ -1480,7 +1488,7 @@ fn prompt_batch_checks(scaling: BatchScaling) -> PromptBatchChecks {
 }
 
 fn prompt_batch_body() {
-    const { assert!(crate::ios_pricing::IOS_NON_ADDITIVE_BATCH) };
+    const { assert!(crate::quantum_pricing::IOS_NON_ADDITIVE_BATCH) };
     let PromptBatchChecks { batches, wides } = prompt_batch_checks(BATCH);
     assert_eq!(
         batches.len(),
@@ -1546,8 +1554,8 @@ fn metadata_body() {
     request.count = 2;
     request.cfg_interval = Some((0.25, 0.75));
     request.scheduler_shift = Some(1.0);
-    let config = crate::ios_pricing::generation_metadata_config(&spec).unwrap();
-    let recipe = crate::ios_pricing::resolved_generation_recipe(&config, &request, 42).unwrap();
+    let config = crate::quantum_pricing::generation_metadata_config(&spec).unwrap();
+    let recipe = crate::quantum_pricing::resolved_generation_recipe(&config, &request, 42).unwrap();
     type Record = (String, Vec<(String, u64)>);
     let records = Arc::new(Mutex::new((Vec::<Record>::new(), false)));
     let sink = records.clone();
@@ -2029,20 +2037,20 @@ fn downstream_body() {
             };
             let (anchor_ctx, request_ctx) = (ctx(at, &first_request), ctx(second, &second_request));
             restore_host
-                .push(crate::ios_pricing::restoration_decode_host_bytes(&anchor_ctx).unwrap());
+                .push(crate::quantum_pricing::restoration_decode_host_bytes(&anchor_ctx).unwrap());
             let (at_anchor, priced) = (
                 ios_pricing(&anchor_ctx).unwrap(),
                 ios_pricing(&request_ctx).unwrap(),
             );
             // Without the anchor run's actual marks there is no witness and no certificate.
             assert!(
-                crate::ios_pricing::ios_bounder(&anchor_ctx, &at_anchor, &request_ctx, &priced)
+                crate::quantum_pricing::ios_bounder(&anchor_ctx, &at_anchor, &request_ctx, &priced)
                     .is_err(),
                 "{tier} {rung}: an unwitnessed restoration anchor was certified"
             );
             // The catalog's payload-free restoration anchor: no TransformRequest, only its token.
             let token =
-                crate::ios_pricing::canonical_restoration_token(&spec, &first_request).unwrap();
+                crate::quantum_pricing::canonical_restoration_token(&spec, &first_request).unwrap();
             let free_ctx = IosPricingRequest {
                 transform: None,
                 ..anchor_ctx
@@ -2053,10 +2061,14 @@ fn downstream_body() {
                 (&anchor_ctx, &at_anchor),
                 (
                     &free_ctx,
-                    crate::ios_pricing::IrisReplay::Restoration(&token),
-                    &crate::ios_pricing::pricing_facts_with_restoration_token(&free_ctx, &token)
+                    crate::quantum_pricing::IrisReplay::Restoration(&token),
+                    &mlx_gen::ios_pricing::assemble_ios_pricing(
+                        &crate::quantum_pricing::pricing_facts_with_restoration_token(
+                            &free_ctx, &token,
+                        )
                         .unwrap()
-                        .pricing,
+                        .program,
+                    ),
                 ),
                 (&request_ctx, &priced),
                 "Iris restoration pricing requires the actual TransformRequest \
@@ -2107,12 +2119,13 @@ fn downstream_body() {
             );
             // Without the anchor run's actual marks there is no witness and no certificate.
             assert!(
-                crate::ios_pricing::ios_bounder(&anchor_ctx, &at_anchor, &request_ctx, &priced)
+                crate::quantum_pricing::ios_bounder(&anchor_ctx, &at_anchor, &request_ctx, &priced)
                     .is_err(),
                 "{tier} {rung}: an unwitnessed depth anchor was certified"
             );
             // The catalog's payload-free depth anchor: no DepthRequest, only its recorded token.
-            let token = crate::ios_pricing::canonical_depth_token(&spec, &first_request).unwrap();
+            let token =
+                crate::quantum_pricing::canonical_depth_token(&spec, &first_request).unwrap();
             let free_ctx = IosPricingRequest {
                 depth: None,
                 ..anchor_ctx
@@ -2123,10 +2136,12 @@ fn downstream_body() {
                 (&anchor_ctx, &at_anchor),
                 (
                     &free_ctx,
-                    crate::ios_pricing::IrisReplay::Depth(&token),
-                    &crate::ios_pricing::pricing_facts_with_depth_token(&free_ctx, &token)
-                        .unwrap()
-                        .pricing,
+                    crate::quantum_pricing::IrisReplay::Depth(&token),
+                    &mlx_gen::ios_pricing::assemble_ios_pricing(
+                        &crate::quantum_pricing::pricing_facts_with_depth_token(&free_ctx, &token)
+                            .unwrap()
+                            .program,
+                    ),
                 ),
                 (&request_ctx, &priced),
                 "Iris depth pricing requires actual DepthRequest source/resolution",

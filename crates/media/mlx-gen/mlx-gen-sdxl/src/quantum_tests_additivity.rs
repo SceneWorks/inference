@@ -9,7 +9,7 @@
 //! a fresh load per run, measured by `mlx_gen::ios_anchor_law::measure_phases`.
 
 use super::*;
-use crate::ios_pricing::ios_non_additive_modes;
+use crate::quantum_pricing::ios_non_additive_modes;
 use mlx_gen::gen_core::{GenerationMemory, MemoryGeometry, MemoryMode, MemorySelection};
 use mlx_gen::ios_anchor_law::{area, derive_certified, measure_phases, Derivation, MeasuredRun};
 use mlx_gen::ios_pricing::{IosPricing, IosPricingRequest};
@@ -142,13 +142,14 @@ fn endpoint_inputs(s: &Snapshot, regime: &Regime) -> Inputs {
     inputs
 }
 
-/// `ios_pricing` of the request on the fixture (its architecture, the CPU kernel transients).
+/// `quantum_program` assembled pricing of the request on the fixture (its architecture, the CPU kernel transients).
 fn pricing(s: &Snapshot, regime: &Regime) -> IosPricing {
     crate::quantum::with_backend(Backend::Cpu, || {
-        Priced::build(&endpoint_inputs(s, regime))
+        let program = Priced::build(&endpoint_inputs(s, regime))
             .and_then(|priced| priced.price(regime))
             .unwrap()
-            .0
+            .0;
+        mlx_gen::ios_pricing::assemble_ios_pricing(&program)
     })
 }
 
@@ -698,7 +699,7 @@ fn captured_source_profile(
     memory: &GenerationMemory,
 ) -> (MeasuredRun, IosPricing) {
     let mut inputs = endpoint_inputs(snapshot, regime);
-    let mut profile = crate::ios_pricing::source_pricing_for_test(&mut inputs, regime).unwrap();
+    let mut profile = crate::quantum_pricing::source_pricing_for_test(&mut inputs, regime).unwrap();
     let files = Files::of(snapshot);
     with_cpu_diagnostic_headroom(PLENTY, || run(&files, regime, memory)).unwrap();
     let mut worst = MeasuredRun {
@@ -919,7 +920,8 @@ fn control_ip_coincident_logical_windows_follow_actual_barriers() {
             .push(snap.file("controlnet/diffusion_pytorch_model.safetensors"));
         inputs.streamable = false;
         let profile = crate::quantum::with_backend(Backend::Cpu, || {
-            Priced::build(&inputs).and_then(|p| p.price(&r)).unwrap().0
+            let program = Priced::build(&inputs).and_then(|p| p.price(&r)).unwrap().0;
+            mlx_gen::ios_pricing::assemble_ios_pricing(&program)
         });
         let (result, observation) = observe_actual_marks(|| {
             with_cpu_diagnostic_headroom(PLENTY, || {
@@ -1091,7 +1093,10 @@ fn control_ip_coincident_logical_windows_follow_actual_barriers() {
     inputs.streamable = false;
     let (ip_profile, text_profile) = crate::quantum::with_backend(Backend::Cpu, || {
         let p = Priced::build(&inputs).unwrap();
-        (p.price(&ip).unwrap().0, p.price(&text).unwrap().0)
+        (
+            mlx_gen::ios_pricing::assemble_ios_pricing(&p.price(&ip).unwrap().0),
+            mlx_gen::ios_pricing::assemble_ios_pricing(&p.price(&text).unwrap().0),
+        )
     });
     let (result, observation) = observe_actual_marks(|| {
         with_cpu_diagnostic_headroom(PLENTY, || {
@@ -2314,7 +2319,7 @@ fn actual_sampler_epochs_and_denoise_peak_bindings() {
                         .and_then(|mark| mark.fields.get("page_bytes"))
                         .copied()
                         .expect("actual allocation-scope page witness");
-                    let source_prefix = if crate::ios_pricing::forward_prefix_differs(
+                    let source_prefix = if crate::quantum_pricing::forward_prefix_differs(
                         (
                             anchor_regime.route,
                             anchor_regime.has_init,
@@ -2322,7 +2327,7 @@ fn actual_sampler_epochs_and_denoise_peak_bindings() {
                         ),
                         (r.route, r.has_init, r.initial_state_dtype()),
                     ) {
-                        crate::ios_pricing::uncancelled_forward_prefix_upper(
+                        crate::quantum_pricing::uncancelled_forward_prefix_upper(
                             &mut endpoint_inputs(snap, &r),
                             &r,
                             page,
@@ -2363,7 +2368,7 @@ fn actual_sampler_epochs_and_denoise_peak_bindings() {
                         })
                         .unwrap()
                     });
-                    let bounds = crate::ios_pricing::bound_ancestral_forward_windows(
+                    let bounds = crate::quantum_pricing::bound_ancestral_forward_windows(
                         anchor_regime,
                         anchor_profile,
                         &r,
@@ -2543,7 +2548,7 @@ fn every_additive_mode_is_derived_from_the_text_anchor() {
                 let (measured, profile) =
                     captured_source_profile(&snapshot, &request, &mode_memory);
                 let request_inputs = endpoint_inputs(&snapshot, &request);
-                let bounds = crate::ios_pricing::certified_request_bounds_for_test(
+                let bounds = crate::quantum_pricing::certified_request_bounds_for_test(
                     &text_inputs,
                     &text,
                     &at_anchor,
@@ -2562,7 +2567,7 @@ fn every_additive_mode_is_derived_from_the_text_anchor() {
                 let mut unwitnessed = at_anchor.clone();
                 unwitnessed.observations.clear();
                 assert!(
-                    crate::ios_pricing::certified_request_bounds_for_test(
+                    crate::quantum_pricing::certified_request_bounds_for_test(
                         &text_inputs,
                         &text,
                         &unwitnessed,
@@ -2577,7 +2582,7 @@ fn every_additive_mode_is_derived_from_the_text_anchor() {
                 let mut forged = profile.clone();
                 forged.windows[0].scratch_bytes += 1;
                 assert!(
-                    crate::ios_pricing::certified_request_bounds_for_test(
+                    crate::quantum_pricing::certified_request_bounds_for_test(
                         &text_inputs,
                         &text,
                         &at_anchor,
@@ -2657,7 +2662,7 @@ fn serial_count_two_uses_real_geometry_and_complete_native_bounds() {
     );
     let anchor_inputs = endpoint_inputs(&snapshot, &text);
     let request_inputs = endpoint_inputs(&snapshot, &request);
-    let bounds = crate::ios_pricing::certified_request_bounds_for_test(
+    let bounds = crate::quantum_pricing::certified_request_bounds_for_test(
         &anchor_inputs,
         &text,
         &at_anchor,
@@ -2674,7 +2679,7 @@ fn serial_count_two_uses_real_geometry_and_complete_native_bounds() {
     )
     .unwrap();
     assert_certified_native_run(&measured, &derived, "q4 resident serial count two");
-    let single_bounds = crate::ios_pricing::certified_request_bounds_for_test(
+    let single_bounds = crate::quantum_pricing::certified_request_bounds_for_test(
         &anchor_inputs,
         &text,
         &at_anchor,
@@ -2782,9 +2787,9 @@ fn payload_free_text_anchor_replay_preserves_native_certificates() {
         )
     };
     let token = actual.sampling.recipe().canonical_token();
-    let precedence = crate::ios_pricing::resolve_bound_side_for_test(
+    let precedence = crate::quantum_pricing::resolve_bound_side_for_test(
         &req,
-        Some(crate::ios_pricing::SdxlReplay {
+        Some(crate::quantum_pricing::SdxlReplay {
             token: "not-an-sdxl-token",
             true_reference_count: usize::MAX,
             mask_count: usize::MAX,
@@ -2796,15 +2801,15 @@ fn payload_free_text_anchor_replay_preserves_native_certificates() {
     assert_eq!(identity(&precedence), identity(&actual));
     assert_eq!(precedence.sampling.recipe().canonical_token(), token);
     req.generation = None;
-    let missing = crate::ios_pricing::resolve_bound_side_for_test(&req, None);
+    let missing = crate::quantum_pricing::resolve_bound_side_for_test(&req, None);
     assert!(
         matches!(missing, Err(mlx_gen::Error::Unsupported(ref message))
             if message == "SDXL native certificate: payload-free side requires an SDXL sampling replay token"),
         "payload-free anchor without replay must return the exact source refusal"
     );
-    let mut replayed = crate::ios_pricing::resolve_bound_side_for_test(
+    let mut replayed = crate::quantum_pricing::resolve_bound_side_for_test(
         &req,
-        Some(crate::ios_pricing::SdxlReplay {
+        Some(crate::quantum_pricing::SdxlReplay {
             token: &token,
             true_reference_count: 0,
             mask_count: 0,
@@ -2824,14 +2829,14 @@ fn payload_free_text_anchor_replay_preserves_native_certificates() {
     let actual_inputs = endpoint_inputs(&snapshot, &actual);
     let mut replayed_inputs = endpoint_inputs(&snapshot, &replayed);
     let mut replayed_profile =
-        crate::ios_pricing::source_pricing_for_test(&mut replayed_inputs, &replayed).unwrap();
+        crate::quantum_pricing::source_pricing_for_test(&mut replayed_inputs, &replayed).unwrap();
     assert_eq!(replayed_profile.phases, at_anchor.phases);
     assert_eq!(replayed_profile.windows, at_anchor.windows);
     assert_eq!(replayed_profile.absent_phases, at_anchor.absent_phases);
     assert!(replayed_profile.observations.is_empty());
     replayed_profile.observations = at_anchor.observations.clone();
     replayed_profile.request_baseline = at_anchor.request_baseline.clone();
-    let actual_bounds = crate::ios_pricing::certified_request_bounds_for_test(
+    let actual_bounds = crate::quantum_pricing::certified_request_bounds_for_test(
         &actual_inputs,
         &actual,
         &at_anchor,
@@ -2840,7 +2845,7 @@ fn payload_free_text_anchor_replay_preserves_native_certificates() {
         &at_anchor,
     )
     .unwrap();
-    let replayed_bounds = crate::ios_pricing::certified_request_bounds_for_test(
+    let replayed_bounds = crate::quantum_pricing::certified_request_bounds_for_test(
         &replayed_inputs,
         &replayed,
         &replayed_profile,
@@ -2908,7 +2913,7 @@ fn dropping_the_controlnet_from_c_req_fails_the_proof() {
         let (measured, profile) = captured_source_profile(&snapshot, &control, &control_memory);
         let anchor_inputs = endpoint_inputs(&snapshot, &text);
         let request_inputs = endpoint_inputs(&snapshot, &control);
-        let bounds = crate::ios_pricing::certified_request_bounds_for_test(
+        let bounds = crate::quantum_pricing::certified_request_bounds_for_test(
             &anchor_inputs,
             &text,
             &at_anchor,
@@ -2932,14 +2937,14 @@ fn dropping_the_controlnet_from_c_req_fails_the_proof() {
                 load.resident = 0;
                 *resident = 0;
             }
-            priced.price(&control).unwrap().0
+            mlx_gen::ios_pricing::assemble_ios_pricing(&priced.price(&control).unwrap().0)
         });
         assert_ne!(
             mutated.windows, profile.windows,
             "ControlNet removal must change the ledger"
         );
         assert!(
-            crate::ios_pricing::certified_request_bounds_for_test(
+            crate::quantum_pricing::certified_request_bounds_for_test(
                 &anchor_inputs,
                 &text,
                 &at_anchor,
@@ -3407,9 +3412,9 @@ fn payload_free_ip_anchor_replay_preserves_native_certificates() {
     let mut actual = Regime::from_request(&req).unwrap();
     let token = actual.sampling.recipe().canonical_token();
     req.generation = None;
-    let missing_source = crate::ios_pricing::resolve_bound_side_for_test(
+    let missing_source = crate::quantum_pricing::resolve_bound_side_for_test(
         &req,
-        Some(crate::ios_pricing::SdxlReplay {
+        Some(crate::quantum_pricing::SdxlReplay {
             token: &token,
             true_reference_count: 1,
             mask_count: 0,
@@ -3421,9 +3426,9 @@ fn payload_free_ip_anchor_replay_preserves_native_certificates() {
         matches!(missing_source, Err(mlx_gen::Error::Unsupported(ref message))
         if message == "sdxl IP pricing needs actual ReferenceImageFacts; missing legacy source facts are not crop geometry")
     );
-    let mut replayed = crate::ios_pricing::resolve_bound_side_for_test(
+    let mut replayed = crate::quantum_pricing::resolve_bound_side_for_test(
         &req,
-        Some(crate::ios_pricing::SdxlReplay {
+        Some(crate::quantum_pricing::SdxlReplay {
             token: &token,
             true_reference_count: 1,
             mask_count: 0,
@@ -3446,14 +3451,14 @@ fn payload_free_ip_anchor_replay_preserves_native_certificates() {
     let actual_inputs = endpoint_inputs(&snapshot, &actual);
     let mut replayed_inputs = endpoint_inputs(&snapshot, &replayed);
     let mut replayed_profile =
-        crate::ios_pricing::source_pricing_for_test(&mut replayed_inputs, &replayed).unwrap();
+        crate::quantum_pricing::source_pricing_for_test(&mut replayed_inputs, &replayed).unwrap();
     assert_eq!(replayed_profile.phases, actual_profile.phases);
     assert_eq!(replayed_profile.windows, actual_profile.windows);
     assert_eq!(replayed_profile.absent_phases, actual_profile.absent_phases);
     assert!(replayed_profile.observations.is_empty());
     replayed_profile.observations = actual_profile.observations.clone();
     replayed_profile.request_baseline = actual_profile.request_baseline.clone();
-    let actual_bounds = crate::ios_pricing::certified_request_bounds_for_test(
+    let actual_bounds = crate::quantum_pricing::certified_request_bounds_for_test(
         &actual_inputs,
         &actual,
         &actual_profile,
@@ -3462,7 +3467,7 @@ fn payload_free_ip_anchor_replay_preserves_native_certificates() {
         &actual_profile,
     )
     .unwrap();
-    let replayed_bounds = crate::ios_pricing::certified_request_bounds_for_test(
+    let replayed_bounds = crate::quantum_pricing::certified_request_bounds_for_test(
         &replayed_inputs,
         &replayed,
         &replayed_profile,

@@ -690,7 +690,7 @@ fn phase_facts(spec: &LoadSpec) -> CoreResult<mlx_gen::gen_core::MemoryPhaseFact
             streamed_weight_facts(&tensors, |key| indexed_block_key(key, "layers."))?;
     }
     if let Ok(headers) =
-        mlx_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(root.join("vae"))
+        mlx_gen::ios_pricing::inventory::HeaderInventory::read_raw(&root.join("vae"))
     {
         // decode/decoded_tiled promote latents with f32 scaling and shift arrays. The shared
         // decoder tail has three 2x upsamplers, regardless of stored VAE weight precision.

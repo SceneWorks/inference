@@ -22,7 +22,9 @@ use mlx_gen::gen_core::weightsmeta::{Dtype as StoredDtype, SafetensorsTensorHead
 use mlx_gen::gen_core::{
     adapter_stack_resident_bytes, AdapterResidencyMode, GenerationMemory, LoadSpec, MemoryMode,
 };
-use mlx_gen::ios_pricing::{IosPhase, IosPricing, IosPricingRequest, IosWindowPrice, IosWorkBasis};
+use mlx_gen::ios_pricing::{
+    IosPhase, IosPricingRequest, IosQuantumProgram, IosQuantumWindowSpec, IosWorkBasis,
+};
 use mlx_gen::ios_quantum::{dtype_bytes, sampler_step_bytes, tensor_bytes, Backend};
 use mlx_gen::sampler::SAMPLER_STEP_QUANTUM;
 use mlx_gen::weights::Weights;
@@ -98,12 +100,12 @@ pub(crate) struct PricedQuantum {
     pub(crate) label: &'static str,
     pub(crate) resident_bytes: u64,
     pub(crate) scratch_bytes: u64,
-    pub(crate) window: IosWindowPrice,
+    pub(crate) window: IosQuantumWindowSpec,
 }
 
-/// The [`mlx_gen::ios_pricing::IosPricer`] for `anima_turbo` (and the other Anima variants, which
-/// share the architecture): read the load's headers and price the request's phases.
-pub fn ios_pricing(req: &IosPricingRequest<'_>) -> Result<IosPricing> {
+/// The [`mlx_gen::ios_pricing::IosQuantumProgramBuilder`] for `anima_turbo` (and the other Anima
+/// variants, which share the architecture): read the load's headers and declare the request's quanta.
+pub fn quantum_program(req: &IosPricingRequest<'_>) -> Result<IosQuantumProgram> {
     req.validate_work_context()?;
     let generation = mlx_gen::sampler::flow_sampling::require_generation(req.generation)?;
     let variant = Variant::from_id(req.provider)
@@ -118,11 +120,11 @@ pub fn ios_pricing(req: &IosPricingRequest<'_>) -> Result<IosPricing> {
 
 /// Explicit payload-free anchor replay: no media or GenerationRequest is constructed. Typed
 /// mode/geometry/load and the separately supplied serial count remain enclosing case facts.
-pub fn ios_pricing_with_token(
+pub fn quantum_program_with_token(
     req: &IosPricingRequest<'_>,
     token: &str,
     count: u32,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     req.validate_work_context()?;
     if req.provider != Variant::Turbo.id() {
         return Err(Error::Unsupported(
@@ -142,7 +144,7 @@ fn price_request_controls(
     req: &IosPricingRequest<'_>,
     count: u32,
     sampling: Option<mlx_gen::sampler::flow_sampling::ResolvedFlowControls>,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     if count == 0 {
         return Err(Error::Unsupported(
             "pricing requires a positive serial output count".into(),
@@ -177,7 +179,7 @@ fn price_request_controls(
         backend: Backend::Metal,
     };
     let quanta = price_quanta(&facts, work, req.execution)?;
-    let mut pricing = IosPricing::default();
+    let mut program = IosQuantumProgram::default();
     if let Some(sampling) = sampling {
         let elements = u64::from(work.width / crate::config::VAE_COMPRESSION)
             * u64::from(work.height / crate::config::VAE_COMPRESSION)
@@ -216,7 +218,7 @@ fn price_request_controls(
                         .saturating_add(callback.callback_outer_bytes)
                         .saturating_add(caller_input)
                         .saturating_add(host_schedule);
-                    pricing.take_window(window);
+                    program.take_window(window);
                 }
                 if quantum.label == SAMPLER_STEP_QUANTUM {
                     let mut final_window = quantum.window.clone();
@@ -226,91 +228,17 @@ fn price_request_controls(
                         sampling.allocation_class()
                     ));
                     final_window.held_bytes = final_window.held_bytes.saturating_add(host_schedule);
-                    pricing.take_window(final_window);
+                    program.take_window(final_window);
                 }
             } else {
-                pricing.take_window(quantum.window.clone());
+                program.take_window(quantum.window.clone());
             }
         }
     } else {
-        pricing = fold(&quanta);
+        program = fold(&quanta);
     }
-    pricing.phase_not_run(IosPhase::Encode, "Anima serves text-to-image only");
-    Ok(pricing)
-}
-
-/// Actual configured Anima-Turbo adapter graph, using only validated headers and the bounded
-/// alpha-control exception. Convert-at-install packing is read from the artifact, not guessed
-/// from advisory spec.quantize. No media, model, Array, factor payload or continuous value is used.
-pub fn configured_overlay_semantic_facts(spec: &LoadSpec) -> Result<serde_json::Value> {
-    use mlx_gen::adapters::facts::{linear_header_facts, native_header_dtype};
-    use mlx_gen::gen_core::weightsmeta as wm;
-    crate::model::validate_load_precision(spec, Variant::Turbo.id())?;
-    let root = crate::loader::resolve_split_files(&spec.weights)?;
-    let file = root
-        .join("diffusion_models")
-        .join(Variant::Turbo.dit_filename());
-    let headers = wm::safetensors_path_tensor_headers(&file).map_err(Error::from)?;
-    for header in &headers {
-        native_header_dtype(header.dtype)?;
-    }
-    let prefix = headers
-        .iter()
-        .find_map(|header| header.name.strip_suffix(PREFIX_ANCHOR))
-        .ok_or_else(|| Error::Msg("Anima adapter facts: DiT root prefix not found".into()))?
-        .to_owned();
-    let headers = headers
-        .into_iter()
-        .map(|header| (header.name.clone(), header))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let (dit, conditioner, _) = crate::loader::model_configs();
-    let paths = |globals| {
-        let mut paths = crate::transformer::adapter_target_paths(dit.num_layers, globals);
-        paths.extend(
-            crate::conditioner::adapter_target_paths(conditioner.num_layers, globals)
-                .into_iter()
-                .map(|path| format!("llm_adapter.{path}")),
-        );
-        paths
-    };
-    let kohya = paths(false);
-    let mut projections = std::collections::BTreeMap::new();
-    for path in paths(true) {
-        let base = format!("{prefix}.{path}");
-        projections.insert(
-            path,
-            linear_header_facts(&headers, &base, mlx_gen::quant::DEFAULT_GROUP_SIZE, None)?,
-        );
-    }
-    let adapters = mlx_gen::adapters::loader::configured_adapter_semantic_facts(
-        &spec.adapters,
-        &kohya,
-        mlx_gen::adapters::DEFAULT_LYCORIS_DTYPE,
-        |path| {
-            let mut segments = path.split('.').map(str::to_owned).collect::<Vec<_>>();
-            let index = if segments.first().is_some_and(|s| s == "blocks") {
-                Some(1)
-            } else if segments.first().is_some_and(|s| s == "llm_adapter")
-                && segments.get(1).is_some_and(|s| s == "blocks")
-            {
-                Some(2)
-            } else {
-                None
-            };
-            if let Some(index) = index {
-                let Some(value) = segments.get(index).and_then(|s| s.parse::<usize>().ok()) else {
-                    return Ok(None);
-                };
-                segments[index] = value.to_string();
-            }
-            let canonical = segments.join(".");
-            Ok(projections
-                .get(&canonical)
-                .cloned()
-                .map(|facts| (canonical, facts)))
-        },
-    )?;
-    Ok(serde_json::json!({"schema":"anima_configured_overlay_semantics_v1","adapters":adapters}))
+    program.phase_not_run(IosPhase::Encode, "Anima serves text-to-image only");
+    Ok(program)
 }
 
 /// The phase every quantum label this route emits runs in — this crate's own labels, the shared
@@ -348,8 +276,7 @@ pub fn ios_quantum_phase(label: &str) -> Option<IosPhase> {
 pub(crate) fn snapshot_facts(spec: &LoadSpec, variant: Variant) -> Result<AnimaPricingFacts> {
     let root = crate::loader::resolve_split_files(&spec.weights)?;
     let component = |path: std::path::PathBuf| -> Result<_> {
-        let headers = mlx_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(&path)
-            .map_err(|e| Error::Msg(e.to_string()))?;
+        let headers = mlx_gen::ios_pricing::inventory::HeaderInventory::read_raw(&path)?;
         let plan = if headers.iter().any(|h| {
             matches!(
                 h.dtype,
@@ -390,34 +317,13 @@ pub(crate) fn snapshot_facts(spec: &LoadSpec, variant: Variant) -> Result<AnimaP
     })
 }
 
-/// Fold priced quanta into the per-phase price (each phase's worst resident + scratch quantum).
-pub(crate) fn fold(quanta: &[PricedQuantum]) -> IosPricing {
-    let mut pricing = IosPricing::default();
+/// Fold priced quanta into an [`IosQuantumProgram`].
+pub(crate) fn fold(quanta: &[PricedQuantum]) -> IosQuantumProgram {
+    let mut program = IosQuantumProgram::default();
     for q in quanta {
-        pricing.take_window(q.window.clone());
+        program.take_window(q.window.clone());
     }
-    pricing
-}
-
-/// The MLX dtype of a stored tensor.
-fn mlx_dtype(dtype: StoredDtype) -> Dtype {
-    match dtype {
-        StoredDtype::BOOL => Dtype::Bool,
-        StoredDtype::U8 | StoredDtype::F8_E4M3 | StoredDtype::F8_E5M2 | StoredDtype::F8_E8M0 => {
-            Dtype::Uint8
-        }
-        StoredDtype::I8 => Dtype::Int8,
-        StoredDtype::U16 => Dtype::Uint16,
-        StoredDtype::I16 => Dtype::Int16,
-        StoredDtype::F16 => Dtype::Float16,
-        StoredDtype::BF16 => Dtype::Bfloat16,
-        StoredDtype::U32 => Dtype::Uint32,
-        StoredDtype::I32 => Dtype::Int32,
-        StoredDtype::F32 => Dtype::Float32,
-        StoredDtype::U64 => Dtype::Uint64,
-        StoredDtype::I64 => Dtype::Int64,
-        StoredDtype::F64 => Dtype::Float64,
-    }
+    program
 }
 
 /// Shape-only placeholders for every header: lazy `zeros`, never evaluated (nothing is allocated
@@ -434,7 +340,7 @@ fn placeholders(
             .map(|&d| i32::try_from(d))
             .collect::<std::result::Result<Vec<i32>, _>>()
             .map_err(|_| Error::Unsupported(format!("{}: dimension overflow", h.name)))?;
-        let dtype = mlx_dtype(h.dtype);
+        let dtype = mlx_gen::ios_pricing::inventory::stored_to_mlx_dtype(h.dtype);
         let companion = plan.is_some_and(|p| {
             p.companions
                 .binary_search_by(|c| c.physical_key.cmp(&h.name))
@@ -723,7 +629,7 @@ pub(crate) fn price_quanta(
             },
             ..Default::default()
         };
-        let window = IosWindowPrice {
+        let window = IosQuantumWindowSpec {
             phase,
             class: Some(format!(
                 "anima/{}/{label}/source-op-{}",
@@ -731,7 +637,7 @@ pub(crate) fn price_quanta(
                 *point
             )),
             label: label.into(),
-            resident_bytes: structural,
+            structural_bytes: structural,
             held_bytes: held,
             scratch_bytes,
             basis: Some(basis),
