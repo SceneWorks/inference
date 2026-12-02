@@ -1413,6 +1413,24 @@ pub(crate) fn safety_check(
     MemorySafetyDecision::from_validation(validate_context(contract, context, seal))
 }
 
+pub(crate) fn sdxl_decode_validator() -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
+    |use_pid, edge, overlap| {
+        if use_pid {
+            return Err(gen_core::Error::Unsupported(
+                "sdxl: PiD has no admitted native-VAE tiled decode receipt".into(),
+            ));
+        }
+        candle_gen::request_scope::validate_r2_decode_domain(
+            crate::MODEL_ID,
+            &gen_core::KL2D_SDXL_TILING_LAW,
+            DECODE_TILE_EDGES,
+            DECODE_OVERLAP,
+            Some(edge),
+            Some(overlap),
+        )
+    }
+}
+
 pub(crate) fn request_scope(
     device: candle_gen::candle_core::Device,
     contract: &MemoryProviderContract,
@@ -1425,21 +1443,7 @@ pub(crate) fn request_scope(
         contract.generation_memory(&context.selection),
         context.use_pid,
         0,
-        |use_pid, edge, overlap| {
-            if use_pid {
-                return Err(gen_core::Error::Unsupported(
-                    "sdxl: PiD has no admitted native-VAE tiled decode receipt".into(),
-                ));
-            }
-            candle_gen::request_scope::validate_r2_decode_domain(
-                crate::MODEL_ID,
-                &gen_core::KL2D_SDXL_TILING_LAW,
-                DECODE_TILE_EDGES,
-                DECODE_OVERLAP,
-                Some(edge),
-                Some(overlap),
-            )
-        },
+        sdxl_decode_validator(),
     )?;
     config.attention_chunk_size = contract
         .engages_selection(&context.selection, MemoryStrategy::BoundedAttention)
@@ -1448,6 +1452,21 @@ pub(crate) fn request_scope(
     Ok(candle_gen::request_scope::CandleRequestScopeCore::new(
         config,
     ))
+}
+
+pub(crate) fn prepare_admitted_execution(
+    device: candle_gen::candle_core::Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    candle_gen::request_scope::prepare_candle_execution(
+        MemorySafetyDecision::Accept,
+        crate::MODEL_ID,
+        device,
+        contract,
+        context,
+        |plan| plan.with_transformer_blocks(0),
+    )
 }
 
 /// Admission for a contract minted without weights.
@@ -1615,12 +1634,34 @@ pub(crate) fn registered_begin_request(
     )?)))
 }
 
+pub(crate) fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    if contract.asset_facts == MemoryAssetFacts::default() {
+        validate_weights_free_context(spec, contract, context)?;
+    } else {
+        let seal = SdxlArtifactSeal::capture(spec)?;
+        validate_context(contract, context, &seal)?;
+    }
+    prepare_admitted_execution(candle_gen::candle_core::Device::Cpu, contract, context)
+}
+
 pub(crate) const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
     gen_core::MemoryBehaviorRegistration {
         provider_id: crate::MODEL_ID,
         valid_fixtures: registered_valid_fixtures,
         begin_request: registered_begin_request,
     };
+
+pub(crate) const fn memory_execution() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
+        provider_id: crate::MODEL_ID,
+        valid_fixtures: registered_valid_fixtures,
+        prepare_execution: registered_prepare_execution,
+    }
+}
 
 pub(crate) const fn memory_registration() -> gen_core::MemoryRegistration {
     gen_core::MemoryRegistration {
@@ -2998,5 +3039,42 @@ mod tests {
         crossed.geometry.reference_count = 0;
         crossed.has_reference = false;
         assert!(validate_context(contract, &crossed, &seal).is_err());
+
+        // Execution handle & PhaseObserver coverage.
+        {
+            use gen_core::PhaseObserver as _;
+
+            let mut handle = prepare_admitted_execution(Device::Cpu, contract, &context)
+                .unwrap()
+                .expect("sdxl opens execution handle");
+            let mut exec_req = gen_core::GenerationRequest {
+                prompt: "fixture".into(),
+                width: context.geometry.width,
+                height: context.geometry.height,
+                count: context.geometry.batch,
+                ..Default::default()
+            };
+            handle.apply_to_request(&mut exec_req).unwrap();
+            assert!(!exec_req.memory.unwrap().stage_residency);
+            assert!(exec_req.memory.unwrap().tile_vae_decode);
+            assert!(exec_req.memory.unwrap().chunk_attention);
+            {
+                let mut observer = handle
+                    .execution()
+                    .observer()
+                    .with_decode_validator(sdxl_decode_validator());
+                observer
+                    .on_configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, context.geometry)
+                    .unwrap();
+                observer
+                    .on_configure_attention(ATTENTION_CHUNK_SIZE)
+                    .unwrap();
+                assert!(observer
+                    .on_configure_decode(128, DECODE_OVERLAP, context.geometry)
+                    .is_err());
+            }
+            handle.finish(gen_core::MemoryRunOutcome::Canceled).unwrap();
+            assert!(handle.apply_to_request(&mut exec_req).is_err());
+        }
     }
 }

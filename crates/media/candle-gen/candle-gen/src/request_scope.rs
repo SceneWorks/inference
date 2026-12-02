@@ -160,7 +160,12 @@ pub fn requested_optional_decode_tiling_with_law(
 
 type DecodeValidator = Box<dyn Fn(bool, u32, u32) -> Result<()> + 'static>;
 type RequestValidator = Box<dyn Fn(&GenerationRequest) -> Result<()> + 'static>;
-type CleanupAction = Box<dyn FnMut() -> Result<()> + 'static>;
+type PostConfigureHook = Box<dyn FnMut(&GenerationRequest) -> Result<()> + 'static>;
+type ExecutionApplyHook =
+    Box<dyn FnMut(&PreparedMemoryExecution, &GenerationRequest) -> Result<()> + 'static>;
+type PhaseLeaveHook = Box<dyn FnMut(MemoryPhase) -> Result<()> + 'static>;
+type DecodeGeometryNormalizer = Box<dyn Fn(MemoryGeometry) -> MemoryGeometry + 'static>;
+type CleanupAction = Box<dyn FnMut(MemoryRunOutcome) -> Result<()> + 'static>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LifecycleState {
@@ -186,6 +191,9 @@ pub struct CandleRequestScopeConfig {
     pub transformer_blocks: u32,
     pub decode_validator: DecodeValidator,
     request_validator: Option<RequestValidator>,
+    post_configure_hook: Option<PostConfigureHook>,
+    phase_leave_hook: Option<PhaseLeaveHook>,
+    decode_geometry_normalizer: Option<DecodeGeometryNormalizer>,
 }
 
 impl CandleRequestScopeConfig {
@@ -215,6 +223,9 @@ impl CandleRequestScopeConfig {
             transformer_blocks,
             decode_validator: Box::new(decode_validator),
             request_validator: None,
+            post_configure_hook: None,
+            phase_leave_hook: None,
+            decode_geometry_normalizer: None,
         })
     }
 
@@ -226,6 +237,31 @@ impl CandleRequestScopeConfig {
     ) {
         self.request_validator = Some(Box::new(validator));
     }
+
+    /// Install a stateful hook executed after `request.memory` is populated in
+    /// [`CandleRequestScopeCore::configure_request`] (`SW-7014`).
+    pub fn set_post_configure_hook(
+        &mut self,
+        hook: impl FnMut(&GenerationRequest) -> Result<()> + 'static,
+    ) {
+        self.post_configure_hook = Some(Box::new(hook));
+    }
+
+    /// Install an optional phase-leave hook (for example per-phase device synchronization)
+    /// evaluated in [`CandleRequestScopeCore::leave_phase`] (`SW-7014`).
+    pub fn set_phase_leave_hook(&mut self, hook: impl FnMut(MemoryPhase) -> Result<()> + 'static) {
+        self.phase_leave_hook = Some(Box::new(hook));
+    }
+
+    /// Normalize hook `MemoryGeometry` passed to [`CandleRequestScopeCore::configure_decode`] when
+    /// a legacy provider route distinguishes carrier-level references from decoder references
+    /// (`SW-7014`).
+    pub fn set_decode_geometry_normalizer(
+        &mut self,
+        normalizer: impl Fn(MemoryGeometry) -> MemoryGeometry + 'static,
+    ) {
+        self.decode_geometry_normalizer = Some(Box::new(normalizer));
+    }
 }
 
 /// The Candle twin of MLX's shared request scope. Candle cleanup is a device synchronization; its
@@ -234,23 +270,34 @@ pub struct CandleRequestScopeCore {
     config: CandleRequestScopeConfig,
     cleanup: CleanupAction,
     state: LifecycleState,
+    pending_outcome: Option<MemoryRunOutcome>,
 }
 
 impl CandleRequestScopeCore {
     pub fn new(config: CandleRequestScopeConfig) -> Self {
         let device = config.device.clone();
-        Self::with_cleanup_action(
-            config,
-            Box::new(move || device.synchronize().map_err(Error::backend)),
-        )
+        Self::with_outcome_cleanup(config, move |_| {
+            device.synchronize().map_err(Error::backend)
+        })
     }
 
-    fn with_cleanup_action(config: CandleRequestScopeConfig, cleanup: CleanupAction) -> Self {
+    pub fn with_outcome_cleanup(
+        config: CandleRequestScopeConfig,
+        cleanup: impl FnMut(MemoryRunOutcome) -> Result<()> + 'static,
+    ) -> Self {
         Self {
             config,
-            cleanup,
+            cleanup: Box::new(cleanup),
             state: LifecycleState::Active,
+            pending_outcome: None,
         }
+    }
+
+    pub fn with_cleanup_action(
+        config: CandleRequestScopeConfig,
+        mut cleanup: Box<dyn FnMut() -> Result<()> + 'static>,
+    ) -> Self {
+        Self::with_outcome_cleanup(config, move |_| cleanup())
     }
 
     fn ensure_active(&self) -> Result<()> {
@@ -264,10 +311,11 @@ impl CandleRequestScopeCore {
         }
     }
 
-    fn cleanup_pending(&mut self) -> Result<()> {
+    fn cleanup_pending(&mut self, outcome: MemoryRunOutcome) -> Result<()> {
         debug_assert_eq!(self.state, LifecycleState::CleanupPending);
-        match (self.cleanup)() {
+        match (self.cleanup)(outcome) {
             Ok(()) => {
+                self.pending_outcome = None;
                 self.state = LifecycleState::Complete;
                 Ok(())
             }
@@ -375,6 +423,9 @@ impl MemoryRequestScope for CandleRequestScopeCore {
             validator(request)?;
         }
         request.memory = self.config.memory;
+        if let Some(post_hook) = self.config.post_configure_hook.as_mut() {
+            post_hook(request)?;
+        }
         Ok(())
     }
 
@@ -391,8 +442,12 @@ impl MemoryRequestScope for CandleRequestScopeCore {
         self.enter_phase(phase)
     }
 
-    fn leave_phase(&mut self, _phase: MemoryPhase) -> Result<()> {
-        self.ensure_active()
+    fn leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
+        self.ensure_active()?;
+        if let Some(hook) = self.config.phase_leave_hook.as_mut() {
+            hook(phase)?;
+        }
+        Ok(())
     }
 
     fn configure_decode(
@@ -402,7 +457,12 @@ impl MemoryRequestScope for CandleRequestScopeCore {
         geometry: MemoryGeometry,
     ) -> Result<()> {
         self.ensure_active()?;
-        self.validate_geometry(geometry)?;
+        let normalized = self
+            .config
+            .decode_geometry_normalizer
+            .as_ref()
+            .map_or(geometry, |normalize| normalize(geometry));
+        self.validate_geometry(normalized)?;
         (self.config.decode_validator)(self.config.use_pid, tile_edge, overlap)
     }
 
@@ -449,10 +509,11 @@ impl MemoryRequestScope for CandleRequestScopeCore {
         }
     }
 
-    fn finish(&mut self, _outcome: MemoryRunOutcome) -> Result<()> {
+    fn finish(&mut self, outcome: MemoryRunOutcome) -> Result<()> {
         self.ensure_active()?;
+        self.pending_outcome = Some(outcome.clone());
         self.state = LifecycleState::CleanupPending;
-        self.cleanup_pending()
+        self.cleanup_pending(outcome)
     }
 }
 
@@ -462,7 +523,11 @@ impl Drop for CandleRequestScopeCore {
             self.state = LifecycleState::CleanupPending;
         }
         if self.state == LifecycleState::CleanupPending {
-            let _ = self.cleanup_pending();
+            let outcome = self
+                .pending_outcome
+                .take()
+                .unwrap_or(MemoryRunOutcome::Canceled);
+            let _ = self.cleanup_pending(outcome);
         }
     }
 }
@@ -474,6 +539,7 @@ pub struct CandleExecutionPlan {
     pub execution: PreparedMemoryExecution,
     device: Device,
     request_validator: Option<RequestValidator>,
+    on_apply_hook: Option<ExecutionApplyHook>,
 }
 
 impl CandleExecutionPlan {
@@ -492,6 +558,7 @@ impl CandleExecutionPlan {
             execution,
             device,
             request_validator: None,
+            on_apply_hook: None,
         })
     }
 
@@ -527,6 +594,16 @@ impl CandleExecutionPlan {
         self
     }
 
+    /// Install a stateful guard hook evaluated in [`CandleExecutionGuard::on_apply`] with both the
+    /// immutable [`PreparedMemoryExecution`] and the incoming [`GenerationRequest`] (`SW-7014`).
+    pub fn with_on_apply(
+        mut self,
+        hook: impl FnMut(&PreparedMemoryExecution, &GenerationRequest) -> Result<()> + 'static,
+    ) -> Self {
+        self.on_apply_hook = Some(Box::new(hook));
+        self
+    }
+
     pub fn into_handle(self) -> MemoryRunHandle<'static> {
         let device = self.device.clone();
         self.into_handle_with_action(move |_| device.synchronize().map_err(Error::backend))
@@ -550,6 +627,7 @@ impl CandleExecutionPlan {
         let guard = CandleExecutionGuard {
             provider_id: self.provider_id,
             request_validator: self.request_validator,
+            on_apply_hook: self.on_apply_hook,
             cleanup: Box::new(cleanup),
             state: LifecycleState::Active,
             pending_outcome: None,
@@ -563,6 +641,7 @@ impl CandleExecutionPlan {
 pub struct CandleExecutionGuard {
     provider_id: &'static str,
     request_validator: Option<RequestValidator>,
+    on_apply_hook: Option<ExecutionApplyHook>,
     cleanup: Box<dyn FnMut(MemoryRunOutcome) -> Result<()> + 'static>,
     state: LifecycleState,
     pending_outcome: Option<MemoryRunOutcome>,
@@ -596,12 +675,15 @@ impl CandleExecutionGuard {
 impl RequestExecutionGuard for CandleExecutionGuard {
     fn on_apply(
         &mut self,
-        _execution: &PreparedMemoryExecution,
+        execution: &PreparedMemoryExecution,
         request: &GenerationRequest,
     ) -> Result<()> {
         self.ensure_active()?;
         if let Some(validator) = &self.request_validator {
             validator(request)?;
+        }
+        if let Some(hook) = self.on_apply_hook.as_mut() {
+            hook(execution, request)?;
         }
         Ok(())
     }

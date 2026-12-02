@@ -1489,25 +1489,15 @@ mod tests {
     fn preopened_first_span_covers_preparation_and_closes_before_next_span() {
         use gen_core::render::{PackedImagePass, RenderPhaseIdentity};
         use gen_core::{
-            Capabilities, GenerationRequest, MemoryGeometry, MemoryPhase, MemoryRequestScope,
-            MemoryRunOutcome, Modality, ModelDescriptor, RenderPlan, RenderRun,
+            Capabilities, GenerationRequest, MemoryPhase, Modality, ModelDescriptor, PhaseObserver,
+            RenderPlan, RenderRun,
         };
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        struct Scope(Rc<RefCell<Vec<String>>>);
-        impl MemoryRequestScope for Scope {
-            fn configure_request(&mut self, _: &mut GenerationRequest) -> gen_core::Result<()> {
-                unreachable!()
-            }
-            fn finish(&mut self, _: MemoryRunOutcome) -> gen_core::Result<()> {
-                unreachable!()
-            }
-            fn enter_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
-                self.0.borrow_mut().push(format!("enter {phase:?}"));
-                Ok(())
-            }
-            fn enter_render_phase(
+        struct Observer(Rc<RefCell<Vec<String>>>);
+        impl PhaseObserver for Observer {
+            fn on_enter_phase(
                 &mut self,
                 phase: MemoryPhase,
                 id: &RenderPhaseIdentity,
@@ -1517,23 +1507,9 @@ mod tests {
                     .push(format!("enter {phase:?} {}", id.phase));
                 Ok(())
             }
-            fn leave_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
+            fn on_leave_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
                 self.0.borrow_mut().push(format!("leave {phase:?}"));
                 Ok(())
-            }
-            fn configure_decode(
-                &mut self,
-                _: u32,
-                _: u32,
-                _: MemoryGeometry,
-            ) -> gen_core::Result<()> {
-                unreachable!()
-            }
-            fn configure_attention(&mut self, _: u32) -> gen_core::Result<()> {
-                unreachable!()
-            }
-            fn materialize_transformer_window(&mut self, _: u32, _: u32) -> gen_core::Result<()> {
-                unreachable!()
             }
         }
 
@@ -1566,8 +1542,8 @@ mod tests {
         .with_inert_split_at(1)
         .unwrap();
         let events = Rc::new(RefCell::new(Vec::new()));
-        let mut scope = Scope(Rc::clone(&events));
-        let run = RenderRun::new(&plan, &req.cancel, Some(&mut scope));
+        let mut observer = Observer(Rc::clone(&events));
+        let run = RenderRun::with_phase_observer(&plan, &req.cancel, Some(&mut observer));
         run.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
         run.images_with_denoise_phases(
             &mut |_| {},

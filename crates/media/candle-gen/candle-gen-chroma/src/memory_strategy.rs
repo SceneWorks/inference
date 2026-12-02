@@ -9,16 +9,14 @@ use candle_gen::gen_core::snapshot_inventory::{
     collect_regular_files, hex_lower, sha256_file, update_framed, InventoryPolicy,
 };
 use candle_gen::gen_core::snapshot_source::{path_components, SceneWorksSnapshot, TierSources};
-#[cfg(test)]
-use candle_gen::gen_core::MemoryStrategySupport;
 use candle_gen::gen_core::{
     self, AdapterKind, GenerationMemory, GenerationRequest, LoadSpec, MemoryAssetFacts,
     MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
     MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, Precision, Quant, ResidentRequestMemory,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSpec,
-    RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
+    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunHandle,
+    MemorySafetyDecision, MemoryStrategy, Precision, PreparedMemoryExecution, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
     RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
     RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
     RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
@@ -29,6 +27,8 @@ use candle_gen::gen_core::{
     MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryBudget, MemoryCacheState,
     MemoryOptimizationAuthority,
 };
+#[cfg(test)]
+use candle_gen::gen_core::{MemoryRunOutcome, MemoryStrategySupport};
 use sha2::{Digest, Sha256};
 
 pub const PID_FLUX_REVISION: &str = "6d5c1f1049e863f1757f68fd81c6bc850a95609d";
@@ -1493,6 +1493,21 @@ pub(crate) struct AdmissionRegistry {
     inner: Arc<Mutex<AdmissionState>>,
 }
 
+fn same_ladder(lhs: Option<GenerationMemory>, rhs: Option<GenerationMemory>) -> bool {
+    let normalize = |m: GenerationMemory| GenerationMemory {
+        stage_residency: m.stage_residency,
+        tile_vae_decode: m.tile_vae_decode,
+        decode_tile_edge: m.decode_tile_edge,
+        decode_overlap: m.decode_overlap,
+        chunk_attention: m.chunk_attention,
+        attention_chunk_size: m.attention_chunk_size,
+        stream_transformer_blocks: m.stream_transformer_blocks,
+        transformer_window_size: m.transformer_window_size,
+        ..GenerationMemory::default()
+    };
+    lhs.map(normalize) == rhs.map(normalize)
+}
+
 impl AdmissionRegistry {
     pub(crate) fn new(provider_id: &'static str) -> Self {
         Self {
@@ -1517,10 +1532,11 @@ impl AdmissionRegistry {
         candle_gen::lock_recover(&self.inner).approved_context = None;
     }
 
-    fn begin(
+    fn begin_inner(
         &self,
         contract: &MemoryProviderContract,
         context: &MemoryRunContext,
+        require_pre_approved: bool,
     ) -> gen_core::Result<u64> {
         if contract.provider_id != self.provider_id {
             return Err(gen_core::Error::Unsupported(format!(
@@ -1535,17 +1551,20 @@ impl AdmissionRegistry {
                 self.provider_id
             )));
         }
-        let approved = state.approved_context.take().ok_or_else(|| {
-            gen_core::Error::Unsupported(format!(
-                "{}: memory request skipped the safety handshake",
-                self.provider_id
-            ))
-        })?;
-        if approved != *context {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: memory context changed after safety approval",
-                self.provider_id
-            )));
+        match state.approved_context.take() {
+            Some(approved) if approved != *context => {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: memory context changed after safety approval",
+                    self.provider_id
+                )));
+            }
+            None if require_pre_approved => {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: memory request skipped the safety handshake",
+                    self.provider_id
+                )));
+            }
+            _ => {}
         }
         state.next_token = state.next_token.wrapping_add(1).max(1);
         let token = state.next_token;
@@ -1557,6 +1576,22 @@ impl AdmissionRegistry {
             consumed: false,
         });
         Ok(token)
+    }
+
+    fn begin(
+        &self,
+        contract: &MemoryProviderContract,
+        context: &MemoryRunContext,
+    ) -> gen_core::Result<u64> {
+        self.begin_inner(contract, context, true)
+    }
+
+    fn begin_execution(
+        &self,
+        contract: &MemoryProviderContract,
+        context: &MemoryRunContext,
+    ) -> gen_core::Result<u64> {
+        self.begin_inner(contract, context, false)
     }
 
     fn configure(&self, token: u64, request: &GenerationRequest) -> gen_core::Result<()> {
@@ -1576,6 +1611,36 @@ impl AdmissionRegistry {
         {
             return Err(gen_core::Error::Unsupported(format!(
                 "{}: stale or changed memory request",
+                self.provider_id
+            )));
+        }
+        active.binding = Some(binding);
+        Ok(())
+    }
+
+    fn configure_execution(
+        &self,
+        token: u64,
+        execution: &PreparedMemoryExecution,
+        request: &GenerationRequest,
+    ) -> gen_core::Result<()> {
+        let mut state = candle_gen::lock_recover(&self.inner);
+        let active = state.active.as_mut().ok_or_else(|| {
+            gen_core::Error::Unsupported(format!(
+                "{}: memory execution guard is no longer active",
+                self.provider_id
+            ))
+        })?;
+        let effective_memory = execution.effective_memory_for(request);
+        let mut binding = RequestBinding::from_request(request);
+        binding.memory = effective_memory;
+        if active.token != token
+            || active.consumed
+            || binding.geometry != active.context.geometry
+            || !same_ladder(effective_memory, active.expected_memory)
+        {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{}: stale or changed memory execution request",
                 self.provider_id
             )));
         }
@@ -1639,54 +1704,99 @@ impl AdmissionRegistry {
     }
 }
 
-pub(crate) struct ChromaMemoryScope {
-    core: candle_gen::request_scope::CandleRequestScopeCore,
+pub(crate) fn chroma_component_lifetimes() -> gen_core::ComponentLifetimes {
+    gen_core::ComponentLifetimes::from_residency_surface(
+        &crate::route_for(crate::ChromaVariant::Hd)
+            .structure
+            .residency,
+    )
+}
+
+pub(crate) fn decode_validator(
+    provider_id: &'static str,
+) -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
+    move |_use_pid, _edge, _overlap| {
+        Err(gen_core::Error::Unsupported(format!(
+            "{provider_id}: bounded decode is Missing"
+        )))
+    }
+}
+
+fn transformer_block_count() -> usize {
+    crate::config::ChromaTransformerConfig::default().num_layers
+        + crate::config::ChromaTransformerConfig::default().num_single_layers
+}
+
+pub(crate) fn begin_bound_legacy_request(
+    provider_id: &'static str,
+    device: Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
     admission: AdmissionRegistry,
-    token: u64,
-    finished: bool,
+) -> gen_core::Result<Box<dyn MemoryRequestScope>> {
+    let token = admission.begin(contract, context)?;
+    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+        provider_id,
+        device.clone(),
+        context.geometry,
+        contract.generation_memory(&context.selection),
+        context.use_pid,
+        transformer_block_count(),
+        decode_validator(provider_id),
+    )?;
+    let admission_for_config = admission.clone();
+    config.set_post_configure_hook(move |request| admission_for_config.configure(token, request));
+    let admission_for_cleanup = admission;
+    let core = candle_gen::request_scope::CandleRequestScopeCore::with_outcome_cleanup(
+        config,
+        move |_| {
+            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+            )
+            .map_err(candle_gen::gen_core::Error::from);
+            let finish = admission_for_cleanup.finish(token);
+            sync.and(finish)
+        },
+    );
+    Ok(Box::new(core))
 }
 
-impl ChromaMemoryScope {
-    pub(crate) fn new_bound(
-        provider_id: &'static str,
-        device: Device,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-        admission: AdmissionRegistry,
-    ) -> gen_core::Result<Self> {
-        let token = admission.begin(contract, context)?;
-        let core = request_scope(provider_id, device, contract, context)?;
-        Ok(Self {
-            core,
-            admission,
-            token,
-            finished: false,
-        })
-    }
-}
-
-impl MemoryRequestScope for ChromaMemoryScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        self.core.configure_request(request)?;
-        self.admission.configure(self.token, request)
-    }
-
-    candle_gen::gen_core::delegate_memory_request_scope!(core);
-
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        self.core.finish(outcome)?;
-        self.admission.finish(self.token)?;
-        self.finished = true;
-        Ok(())
-    }
-}
-
-impl Drop for ChromaMemoryScope {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.admission.abandon(self.token);
-        }
-    }
+pub(crate) fn prepare_bound_execution(
+    provider_id: &'static str,
+    device: Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    admission: AdmissionRegistry,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let token = admission.begin_execution(contract, context)?;
+    let lifetimes = chroma_component_lifetimes();
+    let blocks = transformer_block_count();
+    let admission_for_apply = admission.clone();
+    let admission_for_cleanup = admission;
+    let sync_device = device.clone();
+    candle_gen::request_scope::prepare_candle_execution_with_cleanup(
+        MemorySafetyDecision::Accept,
+        provider_id,
+        device,
+        contract,
+        context,
+        move |_| {
+            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
+            )
+            .map_err(candle_gen::gen_core::Error::from);
+            admission_for_cleanup.abandon(token);
+            sync
+        },
+        move |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(blocks)?
+                .with_on_apply(move |execution, request| {
+                    admission_for_apply.configure_execution(token, execution, request)
+                }))
+        },
+    )
 }
 
 pub(crate) fn request_scope(
@@ -1701,13 +1811,8 @@ pub(crate) fn request_scope(
         context.geometry,
         contract.generation_memory(&context.selection),
         context.use_pid,
-        crate::config::ChromaTransformerConfig::default().num_layers
-            + crate::config::ChromaTransformerConfig::default().num_single_layers,
-        move |_use_pid, _edge, _overlap| {
-            Err(gen_core::Error::Unsupported(format!(
-                "{provider_id}: bounded decode is Missing"
-            )))
-        },
+        transformer_block_count(),
+        decode_validator(provider_id),
     )?;
     Ok(candle_gen::request_scope::CandleRequestScopeCore::new(
         config,
@@ -1743,6 +1848,21 @@ fn registered_scope(
         contract,
         context,
     )?)))
+}
+
+pub(crate) fn registered_prepare_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let safety = registered_safety_check(spec, contract, context);
+    if let MemorySafetyDecision::Reject { reason } = safety {
+        return Err(gen_core::Error::Unsupported(reason));
+    }
+    let admission = AdmissionRegistry::new(provider_id);
+    admission.approve(context)?;
+    prepare_bound_execution(provider_id, Device::Cpu, contract, context, admission)
 }
 
 pub(crate) fn registered_valid_fixture(
@@ -2534,13 +2654,14 @@ mod tests {
         assert!(admission.consume_for_generate(&bypass).is_err());
 
         admission.approve(&context).unwrap();
-        let mut scope = ChromaMemoryScope::new_bound(
+        let mut handle = prepare_bound_execution(
             provider,
             Device::Cpu,
             &contract,
             &context,
             admission.clone(),
         )
+        .unwrap()
         .unwrap();
         let mut request = GenerationRequest {
             width: 1024,
@@ -2548,16 +2669,16 @@ mod tests {
             count: 1,
             ..Default::default()
         };
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
 
         let copied = GenerationRequest { ..request.clone() };
         assert!(admission.consume_for_generate(&copied).is_err());
         admission.consume_for_generate(&request).unwrap();
         assert!(admission.consume_for_generate(&request).is_err());
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
 
-        // Also verify `ChromaGenerator::generate_planned` enforces `consume_for_generate` even when
-        // `scope.is_some()` (rather than skipping admission when a scope is supplied).
+        // Also verify `ChromaGenerator::generate_planned_with_memory_execution` enforces
+        // `consume_for_generate` even when `observer.is_some()`.
         let temp = tempfile::tempdir().unwrap();
         let route = ROUTES[1];
         let root = fixture_root(temp.path(), route, "q4");
@@ -2569,10 +2690,6 @@ mod tests {
             generator.memory_strategy_safety_check(&run),
             MemorySafetyDecision::Accept
         );
-        let mut scope = generator
-            .begin_memory_strategy_request(&run)
-            .unwrap()
-            .unwrap();
         let mut req = GenerationRequest {
             prompt: "a lighthouse".into(),
             width: 1024,
@@ -2581,18 +2698,30 @@ mod tests {
             steps: Some(4),
             ..Default::default()
         };
+        let mut handle = generator
+            .prepare_memory_execution(&req, &run, None)
+            .unwrap()
+            .unwrap();
         let plan = crate::compile_trajectory_for(crate::ChromaVariant::Base, &req)
             .unwrap()
             .bind_load(&load);
-        scope.configure_request(&mut req).unwrap();
+        handle.apply_to_request(&mut req).unwrap();
         let unsealed_copy = req.clone();
-        let copy_err = generator
-            .generate_planned(&unsealed_copy, &plan, Some(&mut *scope), &mut |_| {})
-            .unwrap_err()
-            .to_string();
+        let copy_err = {
+            let mut observer = handle.execution().observer();
+            generator.generate_planned_with_memory_execution(
+                &unsealed_copy,
+                &plan,
+                Some(handle.execution()),
+                Some(&mut observer),
+                &mut |_| {},
+            )
+        }
+        .unwrap_err()
+        .to_string();
         assert!(
             copy_err.contains("request changed or admission was already consumed"),
-            "generate_planned with Some(scope) must reject an unsealed copy, got: {copy_err}"
+            "generate_planned_with_memory_execution must reject an unsealed copy, got: {copy_err}"
         );
     }
 
@@ -2621,25 +2750,23 @@ mod tests {
             },
         ] {
             admission.approve(&run).unwrap();
-            let mut scope = ChromaMemoryScope::new_bound(
-                provider,
-                Device::Cpu,
-                &contract,
-                &run,
-                admission.clone(),
-            )
-            .unwrap();
-            scope.finish(outcome).unwrap();
+            let mut handle =
+                prepare_bound_execution(provider, Device::Cpu, &contract, &run, admission.clone())
+                    .unwrap()
+                    .unwrap();
+            handle.finish(outcome).unwrap();
         }
 
         admission.approve(&run).unwrap();
-        let scope =
-            ChromaMemoryScope::new_bound(provider, Device::Cpu, &contract, &run, admission.clone())
+        let handle =
+            prepare_bound_execution(provider, Device::Cpu, &contract, &run, admission.clone())
+                .unwrap()
                 .unwrap();
-        drop(scope);
+        drop(handle);
         admission.approve(&run).unwrap();
         let mut replacement =
-            ChromaMemoryScope::new_bound(provider, Device::Cpu, &contract, &run, admission)
+            prepare_bound_execution(provider, Device::Cpu, &contract, &run, admission)
+                .unwrap()
                 .unwrap();
         replacement.finish(MemoryRunOutcome::Complete).unwrap();
     }

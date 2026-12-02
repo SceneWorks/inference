@@ -563,6 +563,19 @@ pub(crate) fn registered_begin_request(
     )
 }
 
+pub(crate) fn registered_prepare_execution(
+    facts: Option<&admission::ImageMemoryFacts>,
+    device: candle_gen::candle_core::Device,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    estimate_gate(facts, contract, context)?;
+    let tier = MEMORY_PROFILE.tier.resolve(spec, contract)?;
+    gen_core::standard_validate_context(&MEMORY_PROFILE, contract, context, tier)?;
+    registered_execution_with_device(IMAGE_MODEL_ID, device, contract, context)
+}
+
 fn registered_scope(
     provider_id: &'static str,
     _spec: &LoadSpec,
@@ -599,6 +612,47 @@ fn registered_scope(
     )))
 }
 
+fn registered_execution(
+    provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _loaded_tier: MemoryNumericTier,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    registered_execution_with_device(
+        provider_id,
+        candle_gen::default_device()?,
+        contract,
+        context,
+    )
+}
+
+fn registered_execution_with_device(
+    provider_id: &'static str,
+    device: candle_gen::candle_core::Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    let sync_device = device.clone();
+    let mut plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        provider_id,
+        device,
+        contract,
+        context,
+    )?
+    .with_transformer_blocks(crate::dit::MiniMaxH3DitConfig::image().num_layers)?;
+    plan.execution = plan
+        .execution
+        .with_attention_chunk_size(context.selection.parameters.attention_chunk_size)
+        .with_transformer_window(context.selection.parameters.transformer_window_size);
+    Ok(Some(crate::memory_strategy::activate_execution_plan(
+        provider_id,
+        sync_device,
+        plan,
+        context,
+    )?))
+}
+
 /// The memory-strategy registration paired with the `minimax_h3_image` generator.
 pub const IMAGE_MEMORY_REGISTRATION: candle_gen::gen_core::MemoryRegistration = candle_gen::gen_core::profile_memory_registration!(
     MEMORY_PROFILE,
@@ -612,6 +666,14 @@ pub const IMAGE_MEMORY_BEHAVIOR: candle_gen::gen_core::MemoryBehaviorRegistratio
     IMAGE_MODEL_ID,
     registered_scope
 );
+
+pub(crate) const fn image_memory_execution() -> candle_gen::gen_core::MemoryExecutionRegistration {
+    candle_gen::gen_core::profile_memory_execution_registration!(
+        MEMORY_PROFILE,
+        IMAGE_MODEL_ID,
+        registered_execution
+    )
+}
 
 #[cfg(test)]
 mod tests;

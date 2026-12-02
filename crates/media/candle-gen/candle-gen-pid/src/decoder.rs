@@ -450,17 +450,17 @@ mod tests {
     use crate::config::SamplerConfig;
     use candle_gen::candle_core::Device;
     use candle_gen::gen_core::{
-        self, render::PackedImagePass, Capabilities, GenerationRequest, MemoryGeometry,
-        MemoryPhase, MemoryRequestScope, MemoryRunOutcome, Modality, ModelDescriptor, RenderPlan,
+        self, render::PackedImagePass, render::RenderPhaseIdentity, Capabilities,
+        GenerationRequest, MemoryPhase, Modality, ModelDescriptor, PhaseObserver, RenderPlan,
     };
     use std::sync::{Arc, Mutex};
 
-    struct SpyScope {
+    struct SpyObserver {
         events: Mutex<Vec<&'static str>>,
         fail_enter_decode: bool,
     }
 
-    impl SpyScope {
+    impl SpyObserver {
         fn new(fail_enter_decode: bool) -> Self {
             Self {
                 events: Mutex::new(Vec::new()),
@@ -469,11 +469,12 @@ mod tests {
         }
     }
 
-    impl MemoryRequestScope for SpyScope {
-        fn configure_request(&mut self, _request: &mut GenerationRequest) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn enter_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
+    impl PhaseObserver for SpyObserver {
+        fn on_enter_phase(
+            &mut self,
+            phase: MemoryPhase,
+            _identity: &RenderPhaseIdentity,
+        ) -> gen_core::Result<()> {
             let label = match phase {
                 MemoryPhase::Conditioning => "enter_Conditioning",
                 MemoryPhase::Denoise => "enter_Denoise",
@@ -485,34 +486,13 @@ mod tests {
             }
             Ok(())
         }
-        fn leave_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
+        fn on_leave_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
             let label = match phase {
                 MemoryPhase::Conditioning => "leave_Conditioning",
                 MemoryPhase::Denoise => "leave_Denoise",
                 MemoryPhase::Decode => "leave_Decode",
             };
             candle_gen::lock_recover(&self.events).push(label);
-            Ok(())
-        }
-        fn configure_decode(
-            &mut self,
-            _tile_edge: u32,
-            _overlap: u32,
-            _geometry: MemoryGeometry,
-        ) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn configure_attention(&mut self, _chunk_size: u32) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn materialize_transformer_window(
-            &mut self,
-            _first_block: u32,
-            _block_count: u32,
-        ) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn finish(&mut self, _outcome: MemoryRunOutcome) -> gen_core::Result<()> {
             Ok(())
         }
     }
@@ -551,8 +531,9 @@ mod tests {
         assert!(decoder.cancel.is_none());
 
         let s10_plan = decoder.plan().render_plan(2, 2, 1).unwrap();
-        let mut scope = SpyScope::new(false);
-        let render_run = RenderRun::new(&s10_plan, &run_cancel, Some(&mut scope));
+        let mut observer = SpyObserver::new(false);
+        let render_run =
+            RenderRun::with_phase_observer(&s10_plan, &run_cancel, Some(&mut observer));
         let err = decoder
             .decode_in_run(&zero_latents(), Some(&render_run), None)
             .unwrap_err();
@@ -631,8 +612,9 @@ mod tests {
             .decode_in_run(&zero_latents(), Some(&bad_steps_run), None)
             .is_err());
 
-        let mut refusing_scope = SpyScope::new(true);
-        let refused_scope_run = RenderRun::new(&s10_plan, &untripped, Some(&mut refusing_scope));
+        let mut refusing_observer = SpyObserver::new(true);
+        let refused_scope_run =
+            RenderRun::with_phase_observer(&s10_plan, &untripped, Some(&mut refusing_observer));
         assert!(decoder
             .decode_in_run(&zero_latents(), Some(&refused_scope_run), None)
             .is_err());
@@ -640,15 +622,16 @@ mod tests {
         assert_eq!(decoder.test_draw_calls(), 0);
         assert_eq!(steps_seen.load(Ordering::SeqCst), 0);
 
-        let mut good_scope = SpyScope::new(false);
-        let good_run = RenderRun::new(&s10_plan, &untripped, Some(&mut good_scope));
+        let mut good_observer = SpyObserver::new(false);
+        let good_run =
+            RenderRun::with_phase_observer(&s10_plan, &untripped, Some(&mut good_observer));
         decoder
             .decode_in_run(&zero_latents(), Some(&good_run), None)
             .unwrap();
         assert_eq!(decoder.test_draw_calls(), 1);
         assert_eq!(steps_seen.load(Ordering::SeqCst), 4);
         assert_eq!(
-            *candle_gen::lock_recover(&good_scope.events),
+            *candle_gen::lock_recover(&good_observer.events),
             vec!["enter_Decode", "leave_Decode"]
         );
     }

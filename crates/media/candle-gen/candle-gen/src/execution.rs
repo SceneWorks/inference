@@ -401,6 +401,128 @@ pub fn capture_planned_with_execution<G: Generator + ?Sized>(
     })
 }
 
+/// Active [`PhaseObserver`](gen_core::PhaseObserver) guard for `VideoDenoisePhase` trajectories
+/// (`SW-7014`).
+pub struct ActiveVideoDenoiseObserver<'o>(Option<&'o mut dyn gen_core::PhaseObserver>);
+
+impl ActiveVideoDenoiseObserver<'_> {
+    pub fn finish(self) -> gen_core::Result<()> {
+        if let Some(observer) = self.0 {
+            observer.on_leave_phase(gen_core::MemoryPhase::Denoise)?;
+        }
+        Ok(())
+    }
+}
+
+/// Validate `phase` and enter `MemoryPhase::Denoise` on `observer` for a native video trajectory
+/// (`SW-7014`).
+pub fn enter_video_phase<'o, S, P>(
+    phase: &gen_core::render::video::VideoDenoisePhase<S, P>,
+    cancel: &gen_core::CancelFlag,
+    mut observer: Option<&'o mut dyn gen_core::PhaseObserver>,
+) -> gen_core::Result<ActiveVideoDenoiseObserver<'o>> {
+    if cancel.is_cancelled() {
+        return Err(gen_core::Error::Canceled);
+    }
+    phase.validate()?;
+    if let Some(observer) = observer.as_deref_mut() {
+        observer.on_enter_video_phase(&phase.identity, phase.latent_frames)?;
+    }
+    Ok(ActiveVideoDenoiseObserver(observer))
+}
+
+/// Scope one [`VideoDenoisePhase`](gen_core::render::video::VideoDenoisePhase) under `observer`
+/// (`SW-7014`).
+pub fn run_video_phase<S, P, T, E: From<gen_core::Error>>(
+    phase: &gen_core::render::video::VideoDenoisePhase<S, P>,
+    cancel: &gen_core::CancelFlag,
+    observer: Option<&mut dyn gen_core::PhaseObserver>,
+    body: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let active = enter_video_phase(phase, cancel, observer)?;
+    let output = body()?;
+    active.finish()?;
+    Ok(output)
+}
+
+/// Phase observer that synchronizes a Candle [`Device`] whenever a render phase completes,
+/// forwarding every hook to an optional outer [`PhaseObserver`](gen_core::PhaseObserver)
+/// (`SW-7014`).
+pub struct SyncPhaseObserver<'o> {
+    device: Device,
+    inner: Option<&'o mut dyn gen_core::PhaseObserver>,
+}
+
+impl<'o> SyncPhaseObserver<'o> {
+    pub fn new(device: Device, inner: Option<&'o mut dyn gen_core::PhaseObserver>) -> Self {
+        Self { device, inner }
+    }
+}
+
+impl gen_core::PhaseObserver for SyncPhaseObserver<'_> {
+    fn on_enter_phase(
+        &mut self,
+        phase: gen_core::MemoryPhase,
+        identity: &gen_core::render::RenderPhaseIdentity,
+    ) -> gen_core::Result<()> {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.on_enter_phase(phase, identity)?;
+        }
+        Ok(())
+    }
+
+    fn on_enter_video_phase(
+        &mut self,
+        identity: &gen_core::render::RenderPhaseIdentity,
+        latent_frames: u32,
+    ) -> gen_core::Result<()> {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.on_enter_video_phase(identity, latent_frames)?;
+        }
+        Ok(())
+    }
+
+    fn on_leave_phase(&mut self, phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.on_leave_phase(phase)?;
+        }
+        gen_core::exec_policy::ExecPolicy::synchronize(&crate::exec_policy::CandleExecPolicy::new(
+            self.device.clone(),
+        ))
+        .map_err(gen_core::Error::from)
+    }
+
+    fn on_configure_decode(
+        &mut self,
+        tile_edge: u32,
+        overlap: u32,
+        geometry: gen_core::MemoryGeometry,
+    ) -> gen_core::Result<()> {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.on_configure_decode(tile_edge, overlap, geometry)?;
+        }
+        Ok(())
+    }
+
+    fn on_configure_attention(&mut self, chunk_size: u32) -> gen_core::Result<()> {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.on_configure_attention(chunk_size)?;
+        }
+        Ok(())
+    }
+
+    fn on_materialize_transformer_window(
+        &mut self,
+        first_block: u32,
+        block_count: u32,
+    ) -> gen_core::Result<()> {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.on_materialize_transformer_window(first_block, block_count)?;
+        }
+        Ok(())
+    }
+}
+
 /// Capture one provider-owned execution body, including its already configured request
 /// scope. Progress callbacks run outside capture and cancellation precedes publication.
 pub fn capture_generation(
@@ -630,8 +752,22 @@ mod tests {
             scope: Option<&mut dyn gen_core::MemoryRequestScope>,
             progress: &mut dyn FnMut(Progress),
         ) -> gen_core::Result<gen_core::GenerationReport> {
+            let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
+            let observer = scope_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
+            self.generate_planned_with_memory_execution(req, plan, None, observer, progress)
+        }
+        fn generate_planned_with_memory_execution(
+            &self,
+            req: &GenerationRequest,
+            plan: &gen_core::RenderPlan,
+            _execution: Option<&gen_core::PreparedMemoryExecution>,
+            observer: Option<&mut dyn gen_core::PhaseObserver>,
+            progress: &mut dyn FnMut(Progress),
+        ) -> gen_core::Result<gen_core::GenerationReport> {
             // Metadata only: the admitted phases wrap the same fixture body.
-            let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
+            let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, observer);
             run.encode(|| {
                 policy("fixture/conditioning", json!("inside"));
                 Ok::<_, gen_core::Error>(())
@@ -658,38 +794,34 @@ mod tests {
                 policy("fixture/loaded", json!("at_load"));
             })
         }
+        fn generate_planned_with_execution(
+            &self,
+            req: &GenerationRequest,
+            plan: &gen_core::RenderPlan,
+            execution: Option<&gen_core::PreparedMemoryExecution>,
+            observer: Option<&mut dyn gen_core::PhaseObserver>,
+            progress: &mut dyn FnMut(Progress),
+        ) -> gen_core::Result<CompletedGeneration> {
+            capture_planned_with_execution(self, req, plan, execution, observer, progress, || {
+                policy("fixture/loaded", json!("at_load"));
+            })
+        }
     }
 
     #[derive(Default)]
     struct PhaseLog(Vec<(bool, gen_core::MemoryPhase)>);
-    impl gen_core::MemoryRequestScope for PhaseLog {
-        fn configure_request(&mut self, _: &mut GenerationRequest) -> gen_core::Result<()> {
-            unreachable!("the runner configures before the provider runs")
-        }
-        fn enter_phase(&mut self, phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
+    impl gen_core::PhaseObserver for PhaseLog {
+        fn on_enter_phase(
+            &mut self,
+            phase: gen_core::MemoryPhase,
+            _identity: &gen_core::render::RenderPhaseIdentity,
+        ) -> gen_core::Result<()> {
             self.0.push((true, phase));
             Ok(())
         }
-        fn leave_phase(&mut self, phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
+        fn on_leave_phase(&mut self, phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
             self.0.push((false, phase));
             Ok(())
-        }
-        fn configure_decode(
-            &mut self,
-            _: u32,
-            _: u32,
-            _: gen_core::MemoryGeometry,
-        ) -> gen_core::Result<()> {
-            unreachable!("the fixture has no tiled decode")
-        }
-        fn configure_attention(&mut self, _: u32) -> gen_core::Result<()> {
-            unreachable!("the fixture has no attention budget")
-        }
-        fn materialize_transformer_window(&mut self, _: u32, _: u32) -> gen_core::Result<()> {
-            unreachable!("the fixture streams no transformer blocks")
-        }
-        fn finish(&mut self, _: gen_core::MemoryRunOutcome) -> gen_core::Result<()> {
-            unreachable!("the runner owns finish")
         }
     }
 
@@ -1117,19 +1249,25 @@ mod tests {
             ..Default::default()
         };
         let plan = fixture_plan(&req);
-        let mut scope = PhaseLog::default();
+        let mut observer = PhaseLog::default();
         let identity = resolved(
             Fixture
-                .generate_planned_with_execution_report(&req, &plan, Some(&mut scope), &mut |_| {
-                    // The consumer's callback is not this provider's execution.
-                    policy("consumer/callback", json!("outside"));
-                    draw("consumer_callback", 100, 99);
-                })
+                .generate_planned_with_execution(
+                    &req,
+                    &plan,
+                    None,
+                    Some(&mut observer),
+                    &mut |_| {
+                        // The consumer's callback is not this provider's execution.
+                        policy("consumer/callback", json!("outside"));
+                        draw("consumer_callback", 100, 99);
+                    },
+                )
                 .unwrap(),
         );
         use gen_core::MemoryPhase::{Conditioning, Decode, Denoise};
         assert_eq!(
-            scope.0,
+            observer.0,
             [
                 (true, Conditioning),
                 (false, Conditioning),

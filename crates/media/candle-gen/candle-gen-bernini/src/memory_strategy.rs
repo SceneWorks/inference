@@ -17,15 +17,15 @@ use candle_gen::gen_core::{
     self, Conditioning, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
     MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
     MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
-    MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategySupport, OffloadPolicy, ResidentRequestMemory,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
-    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
-    RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
-    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
-    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
+    MemoryNumericTier, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, WeightsSource,
 };
 use candle_gen::gen_core::{MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryMode};
 use candle_gen::{CandleError, Result as CandleResult};
@@ -2070,61 +2070,75 @@ enum BerniniMemoryRoute {
     Ads2v,
 }
 
-struct BerniniMemoryRequestScope {
-    inner: candle_gen::request_scope::CandleRequestScopeCore,
-    provider_id: String,
+fn validate_bernini_request_receipt(
+    provider_id: &str,
     route: Option<BerniniMemoryRoute>,
-    expected_reference_receipt: Option<String>,
+    expected_reference_receipt: Option<&str>,
+    request: &GenerationRequest,
+) -> gen_core::Result<()> {
+    let receipt = if let Some(route) = route {
+        validate_memory_request(provider_id, request, route)?
+    } else {
+        validate_still_request(request)?;
+        None
+    };
+    if receipt.as_deref() != expected_reference_receipt {
+        return Err(gen_core::Error::Unsupported(
+            "Bernini Candle ordered conditioning sources changed after admission".into(),
+        ));
+    }
+    Ok(())
 }
 
-impl MemoryRequestScope for BerniniMemoryRequestScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        let receipt = if let Some(route) = self.route {
-            validate_memory_request(&self.provider_id, request, route)?
-        } else {
-            validate_still_request(request)?;
-            None
-        };
-        if receipt != self.expected_reference_receipt {
-            return Err(gen_core::Error::Unsupported(
-                "Bernini Candle ordered conditioning sources changed after admission".into(),
-            ));
-        }
-        self.inner.configure_request(request)
+fn normalize_bernini_geometry(
+    route: Option<BerniniMemoryRoute>,
+    mut geometry: gen_core::MemoryGeometry,
+) -> gen_core::MemoryGeometry {
+    if matches!(
+        route,
+        Some(BerniniMemoryRoute::Clip | BerniniMemoryRoute::MultiClip)
+    ) {
+        geometry.reference_count = 0;
+    } else if route == Some(BerniniMemoryRoute::ClipAndImages) {
+        geometry.reference_count = geometry.reference_count.saturating_sub(1);
+    } else if route == Some(BerniniMemoryRoute::Ads2v) {
+        geometry.reference_count = geometry.reference_count.saturating_sub(2);
     }
-    fn enter_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
-        self.inner.enter_phase(phase)
-    }
-    fn leave_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
-        self.inner.leave_phase(phase)
-    }
-    fn configure_decode(
-        &mut self,
-        edge: u32,
-        overlap: u32,
-        mut geometry: gen_core::MemoryGeometry,
-    ) -> gen_core::Result<()> {
-        if matches!(
-            self.route,
-            Some(BerniniMemoryRoute::Clip | BerniniMemoryRoute::MultiClip)
-        ) {
-            geometry.reference_count = 0;
-        } else if self.route == Some(BerniniMemoryRoute::ClipAndImages) {
-            geometry.reference_count = geometry.reference_count.saturating_sub(1);
-        } else if self.route == Some(BerniniMemoryRoute::Ads2v) {
-            geometry.reference_count = geometry.reference_count.saturating_sub(2);
-        }
-        self.inner.configure_decode(edge, overlap, geometry)
-    }
-    fn configure_attention(&mut self, chunk: u32) -> gen_core::Result<()> {
-        self.inner.configure_attention(chunk)
-    }
-    fn materialize_transformer_window(&mut self, first: u32, count: u32) -> gen_core::Result<()> {
-        self.inner.materialize_transformer_window(first, count)
-    }
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        self.inner.finish(outcome)
-    }
+    geometry
+}
+
+fn bernini_route_from_context(
+    context: &MemoryRunContext,
+) -> gen_core::Result<(bool, Option<BerniniMemoryRoute>)> {
+    let is_still = matches!(context.mode.as_key(), "text_to_image" | "edit");
+    let route = if is_still {
+        None
+    } else {
+        Some(match context.mode.as_key() {
+            "video_to_video" => BerniniMemoryRoute::Clip,
+            "reference_to_video" => BerniniMemoryRoute::Images,
+            "reference_video_to_video" => BerniniMemoryRoute::ClipAndImages,
+            "multi_video_to_video" => BerniniMemoryRoute::MultiClip,
+            "ads2v" => BerniniMemoryRoute::Ads2v,
+            mode => {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "Bernini memory scope cannot configure crossed mode {mode}"
+                )))
+            }
+        })
+    };
+    Ok((is_still, route))
+}
+
+fn component_lifetimes_for_provider(provider_id: &str) -> Option<gen_core::ComponentLifetimes> {
+    let residency = match provider_id {
+        crate::pipeline::MODEL_ID => crate::pipeline::route_renderer().structure.residency,
+        crate::bernini::MODEL_ID => crate::bernini::route_full().structure.residency,
+        _ => return None,
+    };
+    Some(gen_core::ComponentLifetimes::from_residency_surface(
+        &residency,
+    ))
 }
 
 /// Seal the load-exact memory contract, or report *why* no contract exists.
@@ -2373,6 +2387,28 @@ pub fn registered_begin_request(
     )
 }
 
+pub fn registered_prepare_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    if contract.provider_id != provider_id {
+        return Err(gen_core::Error::Unsupported(format!(
+            "Bernini behavior registration {provider_id} received crossed contract {}",
+            contract.provider_id
+        )));
+    }
+    gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        provider_id,
+        spec,
+        contract,
+        context,
+        registered_execution,
+    )
+}
+
 fn registered_scope(
     _provider_id: &'static str,
     _spec: &LoadSpec,
@@ -2381,6 +2417,16 @@ fn registered_scope(
     loaded_tier: MemoryNumericTier,
 ) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
     begin_request(contract, loaded_tier, Device::Cpu, context)
+}
+
+fn registered_execution(
+    _provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    loaded_tier: MemoryNumericTier,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution(contract, loaded_tier, Device::Cpu, context)
 }
 
 pub fn begin_request(
@@ -2392,36 +2438,10 @@ pub fn begin_request(
     if let MemorySafetyDecision::Reject { reason } = safety_check(contract, loaded_tier, context) {
         return Err(gen_core::Error::Unsupported(reason));
     }
-    let is_still = matches!(context.mode.as_key(), "text_to_image" | "edit");
-    let route = if is_still {
-        None
-    } else {
-        Some(match context.mode.as_key() {
-            "video_to_video" => BerniniMemoryRoute::Clip,
-            "reference_to_video" => BerniniMemoryRoute::Images,
-            "reference_video_to_video" => BerniniMemoryRoute::ClipAndImages,
-            "multi_video_to_video" => BerniniMemoryRoute::MultiClip,
-            "ads2v" => BerniniMemoryRoute::Ads2v,
-            mode => {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "Bernini memory scope cannot configure crossed mode {mode}"
-                )))
-            }
-        })
-    };
+    let (is_still, route) = bernini_route_from_context(context)?;
     let expected_reference_receipt =
         route.and_then(|_| source_receipt_from_overlay(context.overlay.as_deref()));
-    let mut geometry = context.geometry;
-    if matches!(
-        route,
-        Some(BerniniMemoryRoute::Clip | BerniniMemoryRoute::MultiClip)
-    ) {
-        geometry.reference_count = 0;
-    } else if route == Some(BerniniMemoryRoute::ClipAndImages) {
-        geometry.reference_count = geometry.reference_count.saturating_sub(1);
-    } else if route == Some(BerniniMemoryRoute::Ads2v) {
-        geometry.reference_count = geometry.reference_count.saturating_sub(2);
-    }
+    let geometry = normalize_bernini_geometry(route, context.geometry);
     let provider_id = match contract.provider_id.as_str() {
         crate::pipeline::MODEL_ID => crate::pipeline::MODEL_ID,
         crate::bernini::MODEL_ID => crate::bernini::MODEL_ID,
@@ -2433,7 +2453,7 @@ pub fn begin_request(
     };
     let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
         provider_id,
-        device,
+        device.clone(),
         geometry,
         contract.generation_memory(&context.selection),
         context.use_pid,
@@ -2441,11 +2461,75 @@ pub fn begin_request(
         |_pid, edge, overlap| validate_decode(Some(edge), Some(overlap)),
     )?;
     config.default_frames = if is_still { 1 } else { DEFAULT_FRAMES_14B };
-    Ok(Some(Box::new(BerniniMemoryRequestScope {
-        inner: candle_gen::request_scope::CandleRequestScopeCore::new(config),
-        provider_id: provider_id.to_owned(),
-        route,
-        expected_reference_receipt,
+    config.set_decode_geometry_normalizer(move |geometry| {
+        normalize_bernini_geometry(route, geometry)
+    });
+    config.set_request_validator(move |request| {
+        validate_bernini_request_receipt(
+            provider_id,
+            route,
+            expected_reference_receipt.as_deref(),
+            request,
+        )
+    });
+    Ok(Some(Box::new(
+        candle_gen::request_scope::CandleRequestScopeCore::with_outcome_cleanup(
+            config,
+            move |_| {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+                )
+                .map_err(gen_core::Error::from)
+            },
+        ),
+    )))
+}
+
+pub fn prepare_execution(
+    contract: &MemoryProviderContract,
+    loaded_tier: MemoryNumericTier,
+    device: Device,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    if let MemorySafetyDecision::Reject { reason } = safety_check(contract, loaded_tier, context) {
+        return Err(gen_core::Error::Unsupported(reason));
+    }
+    let (is_still, route) = bernini_route_from_context(context)?;
+    let expected_reference_receipt =
+        route.and_then(|_| source_receipt_from_overlay(context.overlay.as_deref()));
+    let provider_id = match contract.provider_id.as_str() {
+        crate::pipeline::MODEL_ID => crate::pipeline::MODEL_ID,
+        crate::bernini::MODEL_ID => crate::bernini::MODEL_ID,
+        _ => {
+            return Err(gen_core::Error::Unsupported(
+                "unknown Bernini provider".into(),
+            ))
+        }
+    };
+    let sync_device = device.clone();
+    let mut plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        provider_id,
+        device,
+        contract,
+        context,
+    )?
+    .with_component_lifetimes(component_lifetimes_for_provider(provider_id))
+    .with_default_frames(if is_still { 1 } else { DEFAULT_FRAMES_14B })
+    .with_transformer_blocks(80)?;
+    plan.execution.geometry = normalize_bernini_geometry(route, plan.execution.geometry);
+    let plan = plan.with_request_validator(move |request| {
+        validate_bernini_request_receipt(
+            provider_id,
+            route,
+            expected_reference_receipt.as_deref(),
+            request,
+        )
+    });
+    Ok(Some(plan.into_handle_with_action(move |_| {
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
+        )
+        .map_err(gen_core::Error::from)
     })))
 }
 
@@ -2497,6 +2581,26 @@ pub const FULL_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
         },
     };
 
+pub const fn renderer_memory_execution() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
+        provider_id: crate::pipeline::MODEL_ID,
+        valid_fixtures: registered_valid_fixtures,
+        prepare_execution: |spec, contract, context| {
+            registered_prepare_execution(crate::pipeline::MODEL_ID, spec, contract, context)
+        },
+    }
+}
+
+pub const fn full_memory_execution() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
+        provider_id: crate::bernini::MODEL_ID,
+        valid_fixtures: registered_valid_fixtures,
+        prepare_execution: |spec, contract, context| {
+            registered_prepare_execution(crate::bernini::MODEL_ID, spec, contract, context)
+        },
+    }
+}
+
 /// Provider-owned registration hook used by the CUDA catalog and source-derived wiring checks.
 ///
 /// The lifecycle behaviors register unconditionally (as SenseNova and LTX already do): the
@@ -2511,11 +2615,14 @@ pub fn register_memory_strategy(
         .register_memory_strategy(FULL_MEMORY_REGISTRATION)
         .register_memory_behavior(RENDERER_MEMORY_BEHAVIOR)
         .register_memory_behavior(FULL_MEMORY_BEHAVIOR)
+        .register_memory_execution(renderer_memory_execution())
+        .register_memory_execution(full_memory_execution())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_gen::gen_core::{MemoryPhase, MemoryRunOutcome};
 
     fn weights_free_contract_for(
         provider_id: &str,
@@ -3326,6 +3433,15 @@ mod tests {
                 let mut request = fixture.request.clone();
                 scope.configure_request(&mut request).unwrap();
                 scope.finish(MemoryRunOutcome::Complete).unwrap();
+
+                let mut handle =
+                    registered_prepare_execution(provider_id, &spec, &contract, &fixture.context)
+                        .unwrap()
+                        .expect("positive-control execution handle");
+                assert!(handle.execution().component_lifetimes.is_some());
+                let mut exec_request = fixture.request.clone();
+                handle.apply_to_request(&mut exec_request).unwrap();
+                handle.finish(MemoryRunOutcome::Complete).unwrap();
             }
 
             for outcome in [
@@ -3343,7 +3459,32 @@ mod tests {
                 scope.configure_request(&mut request).unwrap();
                 scope.enter_phase(MemoryPhase::Conditioning).unwrap();
                 scope.leave_phase(MemoryPhase::Conditioning).unwrap();
-                scope.finish(outcome).unwrap();
+                scope.finish(outcome.clone()).unwrap();
+
+                let mut handle = registered_prepare_execution(
+                    provider_id,
+                    &spec,
+                    &contract,
+                    &fixtures[1].context,
+                )
+                .unwrap()
+                .expect("execution handle");
+                let mut exec_request = fixtures[1].request.clone();
+                handle.apply_to_request(&mut exec_request).unwrap();
+                {
+                    use gen_core::PhaseObserver;
+                    let id = gen_core::render::RenderPhaseIdentity {
+                        pass: 0,
+                        phase: 0,
+                        geometry: fixtures[1].context.geometry,
+                    };
+                    let mut observer = handle.execution().observer();
+                    observer
+                        .on_enter_phase(MemoryPhase::Conditioning, &id)
+                        .unwrap();
+                    observer.on_leave_phase(MemoryPhase::Conditioning).unwrap();
+                }
+                handle.finish(outcome).unwrap();
             }
 
             let mut scope =
@@ -3361,6 +3502,28 @@ mod tests {
                 )
                 .unwrap();
             scope.finish(MemoryRunOutcome::Complete).unwrap();
+
+            let mut handle =
+                prepare_execution(&contract, tier(&spec), Device::Cpu, &fixtures[3].context)
+                    .unwrap()
+                    .expect("MV2V execution handle");
+            let mut exec_request = fixtures[3].request.clone();
+            handle.apply_to_request(&mut exec_request).unwrap();
+            {
+                use gen_core::PhaseObserver;
+                let mut observer = handle.execution().observer();
+                observer
+                    .on_configure_decode(
+                        parameters.decode_tile_edge.unwrap(),
+                        parameters.decode_overlap.unwrap(),
+                        normalize_bernini_geometry(
+                            Some(BerniniMemoryRoute::MultiClip),
+                            fixtures[3].context.geometry,
+                        ),
+                    )
+                    .unwrap();
+            }
+            handle.finish(MemoryRunOutcome::Complete).unwrap();
         }
     }
 

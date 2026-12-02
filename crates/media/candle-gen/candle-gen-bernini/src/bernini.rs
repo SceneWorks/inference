@@ -597,7 +597,8 @@ pub(crate) fn route_full() -> gen_core::RouteRecord {
     {
         bindings = bindings
             .with_memory_registration(crate::memory_strategy::FULL_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(crate::memory_strategy::FULL_MEMORY_BEHAVIOR);
+            .with_memory_behavior_registration(crate::memory_strategy::FULL_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(crate::memory_strategy::full_memory_execution());
     }
 
     gen_core::RouteRecord {
@@ -912,6 +913,18 @@ impl Generator for Bernini {
             return Err(gen_core::Error::Unsupported(self.memory_refusal.clone()));
         };
         crate::memory_strategy::begin_request(contract, tier, self.device.clone(), context)
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        let (Some(contract), Some(tier)) = (&self.memory_strategy, self.memory_tier) else {
+            return Err(gen_core::Error::Unsupported(self.memory_refusal.clone()));
+        };
+        crate::memory_strategy::prepare_execution(contract, tier, self.device.clone(), context)
     }
 }
 

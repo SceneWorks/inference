@@ -172,12 +172,39 @@ fn registered_scope(
     super::begin_request(contract, candle_gen::candle_core::Device::Cpu, context)
 }
 
+fn registered_execution(
+    _provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _tier: MemoryNumericTier,
+) -> candle_gen::gen_core::Result<Option<candle_gen::gen_core::MemoryRunHandle<'static>>> {
+    super::execution::prepare_execution(contract, candle_gen::candle_core::Device::Cpu, context)
+}
+
 pub const MEMORY_BEHAVIOR: candle_gen::gen_core::MemoryBehaviorRegistration =
     candle_gen::gen_core::MemoryBehaviorRegistration {
         provider_id: MODEL_ID,
         valid_fixtures: registered_fixture,
         begin_request: registered_begin_request,
     };
+
+pub(crate) const fn memory_execution() -> candle_gen::gen_core::MemoryExecutionRegistration {
+    candle_gen::gen_core::MemoryExecutionRegistration {
+        provider_id: MODEL_ID,
+        valid_fixtures: registered_fixture,
+        prepare_execution: |spec, contract, context| {
+            candle_gen::gen_core::standard_prepare_execution(
+                &super::MEMORY_PROFILE,
+                MODEL_ID,
+                spec,
+                contract,
+                context,
+                registered_execution,
+            )
+        },
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -217,6 +244,28 @@ mod tests {
         assert!(super::super::active_context().is_none());
         let next = registered_begin_request(&spec, &contract, context).unwrap();
         drop(next);
+        assert!(super::super::active_context().is_none());
+
+        let mut handle = (memory_execution().prepare_execution)(&spec, &contract, context)
+            .unwrap()
+            .unwrap();
+        let mut exec_request = candle_gen::gen_core::GenerationRequest {
+            width: 1344,
+            height: 768,
+            frames: Some(124),
+            ..Default::default()
+        };
+        handle.apply_to_request(&mut exec_request).unwrap();
+        let memory = exec_request.memory.unwrap();
+        assert!(memory.stream_transformer_blocks);
+        assert_eq!(memory.transformer_window_size, Some(1));
+        assert_eq!(
+            memory.transformer_window_component,
+            Some(TransformerComponent::Both)
+        );
+        assert_eq!(super::super::active_context().as_ref(), Some(context));
+        assert!((memory_execution().prepare_execution)(&spec, &contract, context).is_err());
+        drop(handle);
         assert!(super::super::active_context().is_none());
     }
 }

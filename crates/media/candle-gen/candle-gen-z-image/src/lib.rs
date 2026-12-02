@@ -139,12 +139,16 @@ pub fn register_memory_contract_surfaces(
     registry
         .register_memory_strategy(TURBO_MEMORY_REGISTRATION)
         .register_memory_behavior(TURBO_MEMORY_BEHAVIOR)
+        .register_memory_execution(TURBO_MEMORY_EXECUTION)
         .register_memory_strategy(BASE_MEMORY_REGISTRATION)
         .register_memory_behavior(BASE_MEMORY_BEHAVIOR)
+        .register_memory_execution(BASE_MEMORY_EXECUTION)
         .register_memory_strategy(TURBO_CONTROL_MEMORY_REGISTRATION)
         .register_memory_behavior(TURBO_CONTROL_MEMORY_BEHAVIOR)
+        .register_memory_execution(TURBO_CONTROL_MEMORY_EXECUTION)
         .register_memory_strategy(BASE_CONTROL_MEMORY_REGISTRATION)
         .register_memory_behavior(BASE_CONTROL_MEMORY_BEHAVIOR)
+        .register_memory_execution(BASE_CONTROL_MEMORY_EXECUTION)
 }
 
 /// Build the complete explicit Candle Z-Image provider catalog.
@@ -439,6 +443,19 @@ impl Generator for ZImageGenerator {
         )?)))
     }
 
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        let Some(contract) = self.memory_strategy.as_ref() else {
+            return Ok(None);
+        };
+        memory_strategy::validate_context(MODEL_ID, contract, context, self.loaded_quant)?;
+        memory_strategy::prepare_execution(MODEL_ID, self.device.clone(), contract, context)
+    }
+
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
         // The shared capability floor: the descriptor advertises a single `Reference` (img2img, sc-11783)
         // but no guidance and no negative prompt, so guidance / negative / a MultiReference / any other
@@ -498,7 +515,7 @@ impl Generator for ZImageGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         let plan = compile_turbo_trajectory(req)?;
-        self.generate_planned(req, &plan, None, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 
     fn generate_planned(
@@ -508,12 +525,98 @@ impl Generator for ZImageGenerator {
         scope: Option<&mut dyn gen_core::MemoryRequestScope>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
+        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
+        let observer = scope_observer
+            .as_mut()
+            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
+        self.generate_planned_inner(req, plan, None, observer, on_progress)
+    }
+
+    fn generate_planned_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        self.generate_planned_inner(req, plan, execution, observer, on_progress)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || {
+                candle_gen::execution::unobserved_adapters(
+                    self.adapters.len(),
+                    "candle-gen-z-image/src/lib.rs",
+                );
+                candle_gen::execution::policy(
+                    "loaded/loaded_quant",
+                    format!("{:?}", self.loaded_quant).into(),
+                );
+            },
+        )
+    }
+}
+
+impl ZImageGenerator {
+    fn generate_planned_inner(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
         self.validate(req)?;
         plan.check_request(&self.descriptor, req)?;
         if self.comfyui.is_none() {
             plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.file_pin_spec))?;
         }
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(
+                exec.observer()
+                    .with_decode_validator(memory_strategy::z_image_decode_validator(MODEL_ID)),
+            ),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        let effective_memory = execution
+            .and_then(|exec| exec.effective_memory_for(req))
+            .or(req.memory);
+        let effective_request;
+        let effective_req = if effective_memory != req.memory {
+            effective_request = {
+                let mut cloned = req.clone();
+                cloned.memory = effective_memory;
+                cloned
+            };
+            &effective_request
+        } else {
+            req
+        };
         let resolved_pag = self.descriptor.capabilities.resolve_pag(MODEL_ID, req)?;
         let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
         let _lifecycle = candle_gen::lock_recover(&self.lifecycle);
@@ -554,7 +657,7 @@ impl Generator for ZImageGenerator {
         self.file_pin_spec.read_files_unchanged(
             self.file_pin_spec.file_source_paths(),
             || {
-                if let Some(memory) = req.memory.as_ref().filter(|memory| {
+                if let Some(memory) = effective_memory.as_ref().filter(|memory| {
                     memory.stage_residency
                         || memory.tile_vae_decode
                         || memory.chunk_attention
@@ -582,9 +685,9 @@ impl Generator for ZImageGenerator {
                     drop(candle_gen::lock_recover(&self.components).take());
                     drop(candle_gen::lock_recover(&self.vae_encoder).take());
                     let sequential_result = if resolved_nag.is_some() || req.guidance.unwrap_or(0.0) != 0.0 || req.scheduler_shift.is_some() {
-                        pipe.render_base_sequential(&experimental_cfg_request(req), Some(&run), resolved_pag.as_ref(), on_progress)
+                        pipe.render_base_sequential(&experimental_cfg_request(effective_req), Some(&run), resolved_pag.as_ref(), on_progress)
                     } else {
-                        pipe.render_sequential(req, Some(&run), resolved_pag.as_ref(), on_progress)
+                        pipe.render_sequential(effective_req, Some(&run), resolved_pag.as_ref(), on_progress)
                     };
                     self.record_pipeline_receipts(&pipe);
                     let (images, actual_steps) = sequential_result?;
@@ -602,11 +705,11 @@ impl Generator for ZImageGenerator {
                 // errors on >1 reference; the capability floor in `validate` already rejects any
                 // non-`Reference` conditioning. Mirrors the base generator + the shared
                 // `render_base` img2img (sc-8646).
-                let reference = pipeline::resolve_reference(req)?;
-                let steps = req.steps.map(|s| s as usize).unwrap_or(DEFAULT_STEPS);
+                let reference = pipeline::resolve_reference(effective_req)?;
+                let steps = effective_req.steps.map(|s| s as usize).unwrap_or(DEFAULT_STEPS);
                 let start_step = match &reference {
                     Some((_, strength)) => {
-                        if req.features.low_res_start.is_some() {
+                        if effective_req.features.low_res_start.is_some() {
                             gen_core::resolve_img2img_init_time_step(steps, *strength)?
                         } else {
                             pipeline::init_time_step(steps, *strength)
@@ -624,10 +727,10 @@ impl Generator for ZImageGenerator {
                 };
 
                 let (images, actual_steps) = if resolved_nag.is_some() || req.guidance.unwrap_or(0.0) != 0.0 || req.scheduler_shift.is_some() {
-                    let request = experimental_cfg_request(req);
+                    let request = experimental_cfg_request(effective_req);
                     pipe.render_base(&request, Some(&run), &components, clean.as_ref(), start_step, resolved_pag.as_ref(), on_progress)?
                 } else {
-                    pipe.render(req, Some(&run), &components, clean.as_ref(), start_step, resolved_pag.as_ref(), on_progress)?
+                    pipe.render(effective_req, Some(&run), &components, clean.as_ref(), start_step, resolved_pag.as_ref(), on_progress)?
                 };
                 let mut report = gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
                 report.pag = resolved_pag.as_ref().map(|resolved| resolved.execution_report(actual_steps));
@@ -844,7 +947,8 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
     {
         bindings = bindings
             .with_memory_registration(BASE_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR);
+            .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(BASE_MEMORY_EXECUTION);
     }
     route.bindings = bindings;
     route
@@ -878,7 +982,8 @@ pub(crate) fn route_turbo_control() -> gen_core::RouteRecord {
     {
         bindings = bindings
             .with_memory_registration(TURBO_CONTROL_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(TURBO_CONTROL_MEMORY_BEHAVIOR);
+            .with_memory_behavior_registration(TURBO_CONTROL_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(TURBO_CONTROL_MEMORY_EXECUTION);
     }
     route.bindings = bindings;
     route
@@ -909,7 +1014,8 @@ pub(crate) fn route_base_control() -> gen_core::RouteRecord {
     {
         bindings = bindings
             .with_memory_registration(BASE_CONTROL_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(BASE_CONTROL_MEMORY_BEHAVIOR);
+            .with_memory_behavior_registration(BASE_CONTROL_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(BASE_CONTROL_MEMORY_EXECUTION);
     }
     route.bindings = bindings;
     route
@@ -1047,7 +1153,8 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
     {
         bindings = bindings
             .with_memory_registration(TURBO_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR);
+            .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(TURBO_MEMORY_EXECUTION);
     }
 
     gen_core::RouteRecord {
@@ -1512,6 +1619,52 @@ const BASE_CONTROL_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
         },
     };
 
+const TURBO_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: MODEL_ID,
+        valid_fixtures: memory_strategy::registered_valid_fixture,
+        prepare_execution: |spec, contract, context| {
+            memory_strategy::registered_prepare_execution(MODEL_ID, spec, contract, context)
+        },
+    };
+
+const BASE_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: base::MODEL_ID,
+        valid_fixtures: memory_strategy::registered_valid_fixture,
+        prepare_execution: |spec, contract, context| {
+            memory_strategy::registered_prepare_execution(base::MODEL_ID, spec, contract, context)
+        },
+    };
+
+const TURBO_CONTROL_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: "z_image_turbo_control",
+        valid_fixtures: memory_strategy::registered_valid_fixture,
+        prepare_execution: |spec, contract, context| {
+            memory_strategy::registered_prepare_execution(
+                "z_image_turbo_control",
+                spec,
+                contract,
+                context,
+            )
+        },
+    };
+
+const BASE_CONTROL_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: "z_image_control",
+        valid_fixtures: memory_strategy::registered_valid_fixture,
+        prepare_execution: |spec, contract, context| {
+            memory_strategy::registered_prepare_execution(
+                "z_image_control",
+                spec,
+                contract,
+                context,
+            )
+        },
+    };
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1600,8 +1753,10 @@ mod tests {
         let registry = gen_core::ProviderRegistryBuilder::new()
             .register_composed_memory_strategy(TURBO_CONTROL_MEMORY_REGISTRATION)
             .register_memory_behavior(TURBO_CONTROL_MEMORY_BEHAVIOR)
+            .register_memory_execution(TURBO_CONTROL_MEMORY_EXECUTION)
             .register_composed_memory_strategy(BASE_CONTROL_MEMORY_REGISTRATION)
             .register_memory_behavior(BASE_CONTROL_MEMORY_BEHAVIOR)
+            .register_memory_execution(BASE_CONTROL_MEMORY_EXECUTION)
             .build()
             .unwrap();
         let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
@@ -1643,6 +1798,18 @@ mod tests {
         let surfaces = registry
             .memory_contract_surfaces()
             .expect("weights-free Z-Image surfaces");
+        assert_eq!(
+            registry
+                .memory_execution_registrations()
+                .map(|registration| registration.provider_id)
+                .collect::<Vec<_>>(),
+            [
+                MODEL_ID,
+                base::MODEL_ID,
+                "z_image_turbo_control",
+                "z_image_control",
+            ]
+        );
 
         for (provider_id, expects_control, fingerprint) in [
             (MODEL_ID, false, memory_strategy::CALIBRATION_FINGERPRINT),

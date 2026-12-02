@@ -996,12 +996,29 @@ impl Generator for Scail2 {
         scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        let mut scope_observer = scope.map(gen_core::LegacyScopePhaseObserver);
+        let observer = scope_observer
+            .as_mut()
+            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
+        self.generate_with_memory_execution(req, None, observer, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         capture_scail2_execution(
             self.descriptor(),
             req,
             on_progress,
             self.adapters.len(),
-            |progress| self.generate_scoped(req, scope, progress),
+            |progress| self.generate_with_observer(req, observer, progress),
         )
     }
 
@@ -1010,7 +1027,7 @@ impl Generator for Scail2 {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        self.generate_scoped(req, None, on_progress)
+        self.generate_with_observer(req, None, on_progress)
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
@@ -1043,6 +1060,18 @@ impl Generator for Scail2 {
             return Ok(None);
         };
         crate::memory_strategy::begin_request(memory, self.device.clone(), context)
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        let Some(memory) = &self.memory_strategy else {
+            return Ok(None);
+        };
+        crate::memory_strategy::prepare_execution(memory, self.device.clone(), context)
     }
 }
 
@@ -1275,17 +1304,17 @@ fn reject_over_area(id: &str, width: u32, height: u32) -> gen_core::Result<()> {
 }
 
 impl Scail2 {
-    fn generate_scoped(
+    fn generate_with_observer(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         self.validate(req)?;
         if let Some(memory) = &self.memory_strategy {
             memory.ensure_unchanged(&self.adapters)?;
         }
-        let output = self.run(req, scope, on_progress)?;
+        let output = self.run(req, observer, on_progress)?;
         if let Some(memory) = &self.memory_strategy {
             memory.ensure_unchanged(&self.adapters)?;
         }
@@ -1296,7 +1325,7 @@ impl Scail2 {
     fn run(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<GenerationOutput> {
         let (characters, driving, (width, height)) = registered_inputs(&self.descriptor, req)?;
@@ -1321,12 +1350,12 @@ impl Scail2 {
             segment_overlap: SEGMENT_OVERLAP,
         };
         let te_cfg = TextEncoderConfig::umt5_xxl();
-        crate::generate::generate_scoped(
+        crate::generate::generate_with_observer(
             || self.components(),
             &te_cfg,
             &job,
             &req.cancel,
-            scope,
+            observer,
             on_progress,
         )
     }

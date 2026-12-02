@@ -685,6 +685,42 @@ pub(crate) fn begin_request(
     begin(contract, loaded_tier, expected_overlay, device, context)
 }
 
+pub(crate) fn prepare_execution(
+    contract: &MemoryProviderContract,
+    loaded_tier: MemoryNumericTier,
+    expected_overlay: Option<&str>,
+    device: Device,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    if let MemorySafetyDecision::Reject { reason } =
+        safety_check(contract, loaded_tier, expected_overlay, context)
+    {
+        return Err(gen_core::Error::Unsupported(reason));
+    }
+    let mut plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        LTX_2_5_DISTILLED_MODEL_ID,
+        device,
+        contract,
+        context,
+    )?
+    .with_default_frames(DEFAULT_FRAMES)
+    .with_transformer_blocks(48)?;
+    if contract.engages_selection(&context.selection, MemoryStrategy::BoundedAttention) {
+        plan.execution = plan
+            .execution
+            .with_attention_chunk_size(context.selection.parameters.attention_chunk_size);
+    }
+    if contract.engages_selection(
+        &context.selection,
+        MemoryStrategy::BoundedTransformerResidency,
+    ) {
+        plan.execution = plan
+            .execution
+            .with_transformer_window(context.selection.parameters.transformer_window_size);
+    }
+    Ok(Some(plan.into_handle()))
+}
+
 fn registered_begin_request(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
@@ -692,6 +728,26 @@ fn registered_begin_request(
 ) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
     match registered_contract_matches(spec, contract) {
         Ok(true) => begin(
+            contract,
+            resolved_numeric_tier(spec)?,
+            gen_core::adapter_stack_identity(&spec.adapters).as_deref(),
+            Device::Cpu,
+            context,
+        ),
+        Ok(false) => Err(gen_core::Error::Unsupported(format!(
+            "{LTX_2_5_DISTILLED_MODEL_ID}: caller contract differs from the exact registered load contract"
+        ))),
+        Err(error) => Err(error),
+    }
+}
+
+fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    match registered_contract_matches(spec, contract) {
+        Ok(true) => prepare_execution(
             contract,
             resolved_numeric_tier(spec)?,
             gen_core::adapter_stack_identity(&spec.adapters).as_deref(),
@@ -761,6 +817,16 @@ pub(crate) const LTX_2_5_DISTILLED_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegi
         valid_fixtures: registered_valid_fixtures,
         begin_request: registered_begin_request,
     };
+
+pub(crate) const fn ltx_2_5_distilled_memory_execution() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
+        provider_id: LTX_2_5_DISTILLED_MODEL_ID,
+        valid_fixtures: registered_valid_fixtures,
+        prepare_execution: |spec, contract, context| {
+            registered_prepare_execution(spec, contract, context)
+        },
+    }
+}
 
 /// Validate and resolve request-local transformer loader choices. Both `Generator::validate` and
 /// the split component constructor call this, so a direct trait caller cannot bypass the shared

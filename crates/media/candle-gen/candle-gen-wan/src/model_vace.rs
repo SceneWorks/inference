@@ -541,6 +541,22 @@ impl Generator for WanVaceGenerator {
             None => Ok(None),
         }
     }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        match &self.i2v_memory {
+            Some(prepared) => crate::i2v_memory_strategy::prepare_execution(
+                prepared,
+                self.device.clone(),
+                context,
+            ),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Primary typed route declaration for Candle Wan-VACE (`REG-1`, `AP5`).

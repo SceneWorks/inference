@@ -449,7 +449,7 @@ impl SdxlGenerator {
         &self,
         req: &GenerationRequest,
         plan: Option<&gen_core::RenderPlan>,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        mut run: Option<gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         let allow_planned_reference = plan.is_some_and(|p| p.produced_reference().is_some());
@@ -462,7 +462,6 @@ impl SdxlGenerator {
             plan.check_request(&self.descriptor, req)?;
             plan.check_load_compatible(&self.file_pin_spec)?;
         }
-        let mut run = plan.map(|plan| gen_core::RenderRun::new(plan, &req.cancel, scope));
         if let Some(seal) = &self.artifact_seal {
             seal.ensure_unchanged()?;
         }
@@ -909,23 +908,12 @@ fn compile_sdxl_for_mode(
     Ok(Some(plan))
 }
 
-impl Generator for SdxlGenerator {
-    fn generate_with_execution_report(
+impl SdxlGenerator {
+    fn finalize_completed_generation(
         &self,
-        req: &candle_gen::gen_core::GenerationRequest,
-        on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
+        req: &GenerationRequest,
+        mut completed: candle_gen::gen_core::generator::CompletedGeneration,
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        if let Some(plan) = compile_sdxl_for_mode(&self.file_pin_spec, req, false)? {
-            return self.generate_planned_with_execution_report(req, &plan, None, on_progress);
-        }
-        let mut completed = candle_gen::execution::capture_with(self, req, on_progress, || {
-            candle_gen::execution::unobserved_adapters(
-                self.adapters.len(),
-                "candle-gen-sdxl/src/lib.rs",
-            );
-            candle_gen::execution::policy("loaded/dtype", format!("{:?}", self.dtype).into());
-            candle_gen::execution::policy("loaded/quant", format!("{:?}", self.quant).into());
-        })?;
         if self.adapters.is_empty()
             && self.pid_spec.is_none()
             && self.ldm.is_none()
@@ -950,13 +938,56 @@ impl Generator for SdxlGenerator {
         )
     }
 
+    fn effective_request<'r>(
+        req: &'r GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+    ) -> std::borrow::Cow<'r, GenerationRequest> {
+        let effective_memory = execution
+            .and_then(|exec| exec.effective_memory_for(req))
+            .or(req.memory);
+        if effective_memory != req.memory {
+            let mut cloned = req.clone();
+            cloned.memory = effective_memory;
+            std::borrow::Cow::Owned(cloned)
+        } else {
+            std::borrow::Cow::Borrowed(req)
+        }
+    }
+}
+
+impl Generator for SdxlGenerator {
+    fn generate_with_execution_report(
+        &self,
+        req: &candle_gen::gen_core::GenerationRequest,
+        on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
+    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(plan) = compile_sdxl_for_mode(&self.file_pin_spec, req, false)? {
+            return self.generate_planned_with_execution(req, &plan, None, None, on_progress);
+        }
+        let completed = candle_gen::execution::capture_with(self, req, on_progress, || {
+            candle_gen::execution::unobserved_adapters(
+                self.adapters.len(),
+                "candle-gen-sdxl/src/lib.rs",
+            );
+            candle_gen::execution::policy("loaded/dtype", format!("{:?}", self.dtype).into());
+            candle_gen::execution::policy("loaded/quant", format!("{:?}", self.quant).into());
+        })?;
+        self.finalize_completed_generation(req, completed)
+    }
+
     fn generate_with_report(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         if let Some(plan) = compile_sdxl_for_mode(&self.file_pin_spec, req, false)? {
-            return self.generate_planned(req, &plan, None, on_progress);
+            return self.generate_planned_with_memory_execution(
+                req,
+                &plan,
+                None,
+                None,
+                on_progress,
+            );
         }
         let output = self.run_generate(req, None, None, on_progress)?;
         Ok(gen_core::GenerationReport::from_output(output))
@@ -969,7 +1000,40 @@ impl Generator for SdxlGenerator {
         scope: Option<&mut dyn gen_core::MemoryRequestScope>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
-        let output = self.run_generate(req, Some(plan), scope, on_progress)?;
+        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
+        let output = self.run_generate(req, Some(plan), Some(run), on_progress)?;
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.low_res_start = plan.low_res_start_execution_report("f16", 4, "base_unet")?;
+        Ok(report)
+    }
+
+    fn generate_planned_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        let req = Self::effective_request(req, execution);
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(
+                exec.observer()
+                    .with_decode_validator(memory_strategy::sdxl_decode_validator()),
+            ),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        let output = self.run_generate(req.as_ref(), Some(plan), Some(run), on_progress)?;
         let mut report = gen_core::GenerationReport::from_output(output);
         report.low_res_start = plan.low_res_start_execution_report("f16", 4, "base_unet")?;
         Ok(report)
@@ -982,7 +1046,7 @@ impl Generator for SdxlGenerator {
         scope: Option<&mut dyn gen_core::MemoryRequestScope>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        let mut completed = candle_gen::execution::capture_planned_with(
+        let completed = candle_gen::execution::capture_planned_with(
             self,
             req,
             plan,
@@ -997,28 +1061,34 @@ impl Generator for SdxlGenerator {
                 candle_gen::execution::policy("loaded/quant", format!("{:?}", self.quant).into());
             },
         )?;
-        if self.adapters.is_empty()
-            && self.pid_spec.is_none()
-            && self.ldm.is_none()
-            && self.quant.is_none()
-            && self.dtype == DType::F16
-        {
-            if let (ExecutionIdentity::Resolved { identity }, Ok(tier)) = (
-                &mut completed.execution,
-                resolved_numeric_tier(&self.file_pin_spec),
-            ) {
-                if qualified_replay_route(req, identity, tier.quant) {
-                    identity.deterministic_replay = ExecutionReplaySupport::Deterministic {
-                        scope: "same_device_pinned_runtime".into(),
-                    };
-                }
-            }
-        }
-        gen_core::generator::CompletedGeneration::new(
-            completed.generation,
-            completed.execution,
-            self.descriptor(),
-        )
+        self.finalize_completed_generation(req, completed)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        let completed = candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || {
+                candle_gen::execution::unobserved_adapters(
+                    self.adapters.len(),
+                    "candle-gen-sdxl/src/lib.rs",
+                );
+                candle_gen::execution::policy("loaded/dtype", format!("{:?}", self.dtype).into());
+                candle_gen::execution::policy("loaded/quant", format!("{:?}", self.quant).into());
+            },
+        )?;
+        self.finalize_completed_generation(req, completed)
     }
 
     fn descriptor(&self) -> &ModelDescriptor {
@@ -1043,6 +1113,25 @@ impl Generator for SdxlGenerator {
             );
         };
         memory_strategy::safety_check(contract, context, self.artifact_seal.as_ref())
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        let Some(contract) = self.memory_contract.as_ref() else {
+            return Ok(None);
+        };
+        let seal = self.artifact_seal.as_ref().ok_or_else(|| {
+            gen_core::Error::Unsupported(
+                "sdxl: authoritative memory contract has no artifact seal".into(),
+            )
+        })?;
+        seal.ensure_unchanged()?;
+        memory_strategy::validate_context(contract, context, seal)?;
+        memory_strategy::prepare_admitted_execution(self.device.clone(), contract, context)
     }
 
     fn begin_memory_strategy_request(
@@ -1286,7 +1375,8 @@ pub(crate) fn route_sdxl() -> gen_core::RouteRecord {
             .with_render_plan(compile_sdxl)
             .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
             .with_memory_registration(memory_strategy::memory_registration())
-            .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR),
+            .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(memory_strategy::memory_execution()),
     }
 }
 
@@ -1495,6 +1585,7 @@ pub fn register_memory_contract_surfaces(
     registry
         .register_memory_strategy(memory_strategy::memory_registration())
         .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR)
+        .register_memory_execution(memory_strategy::memory_execution())
 }
 
 /// Build the complete explicit Candle SDXL provider catalog.

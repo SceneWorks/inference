@@ -11,7 +11,7 @@ use candle_gen::gen_core::MemoryStrategySupport;
 use candle_gen::gen_core::{
     self, AdapterKind, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
     MemoryCalibrationIdentity, MemoryFormulaVariable, MemoryNumericTier, MemoryProviderContract,
-    MemoryRequestScope, MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
+    MemoryRequestScope, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
     MemoryStructuralResidentEvidence, Precision, Quant, ResidentRequestMemory,
     RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
     RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
@@ -994,41 +994,31 @@ pub(crate) fn validate_active_request(
     validate_request_identity(memory, context, request)
 }
 
-struct Scail2MemoryScope<'a> {
-    inner: Box<dyn MemoryRequestScope + 'a>,
-    memory: &'a PreparedMemory,
-    context: MemoryRunContext,
-    finished: bool,
+struct ActiveScail2ContextGuard {
+    active_context: Arc<Mutex<Option<MemoryRunContext>>>,
+    armed: bool,
 }
 
-impl MemoryRequestScope for Scail2MemoryScope<'_> {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        self.inner.configure_request(request)?;
-        validate_request_identity(self.memory, &self.context, request)
-    }
-
-    candle_gen::gen_core::delegate_memory_request_scope!(inner);
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        let result = self.inner.finish(outcome);
-        *self
-            .memory
-            .active_context
-            .lock()
-            .expect("SCAIL active context") = None;
-        self.finished = true;
-        result
-    }
-}
-
-impl Drop for Scail2MemoryScope<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            *self
-                .memory
-                .active_context
-                .lock()
-                .expect("SCAIL active context") = None;
+impl ActiveScail2ContextGuard {
+    fn install(memory: &PreparedMemory, context: &MemoryRunContext) -> Self {
+        *candle_gen::lock_recover(&memory.active_context) = Some(context.clone());
+        Self {
+            active_context: Arc::clone(&memory.active_context),
+            armed: true,
         }
+    }
+
+    fn clear(&mut self) {
+        if self.armed {
+            *candle_gen::lock_recover(&self.active_context) = None;
+            self.armed = false;
+        }
+    }
+}
+
+impl Drop for ActiveScail2ContextGuard {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -1201,7 +1191,7 @@ pub(crate) fn begin_request<'a>(
     validate_route(&memory.contract, memory.tier, context)?;
     let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
         PROVIDER_ID,
-        device,
+        device.clone(),
         context.geometry,
         memory.contract.generation_memory(&context.selection),
         false,
@@ -1213,14 +1203,60 @@ pub(crate) fn begin_request<'a>(
         },
     )?;
     config.default_frames = context.geometry.frames;
-    *candle_gen::lock_recover(&memory.active_context) = Some(context.clone());
-    Ok(Some(Box::new(Scail2MemoryScope {
-        inner: Box::new(candle_gen::request_scope::CandleRequestScopeCore::new(
-            config,
-        )),
-        memory,
-        context: context.clone(),
-        finished: false,
+    let memory_for_validate = memory.clone();
+    let context_for_validate = context.clone();
+    config.set_request_validator(move |request| {
+        validate_request_identity(&memory_for_validate, &context_for_validate, request)
+    });
+    let mut active_guard = Some(ActiveScail2ContextGuard::install(memory, context));
+    let core = candle_gen::request_scope::CandleRequestScopeCore::with_outcome_cleanup(
+        config,
+        move |_| {
+            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+            )
+            .map_err(candle_gen::gen_core::Error::from);
+            if let Some(mut guard) = active_guard.take() {
+                guard.clear();
+            }
+            sync
+        },
+    );
+    Ok(Some(Box::new(core)))
+}
+
+pub(crate) fn prepare_execution(
+    memory: &PreparedMemory,
+    device: Device,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    memory.artifact.ensure_unchanged()?;
+    validate_context_identity(memory, context)?;
+    validate_route(&memory.contract, memory.tier, context)?;
+    let memory_for_validate = memory.clone();
+    let context_for_validate = context.clone();
+    let sync_device = device.clone();
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        PROVIDER_ID,
+        device,
+        &memory.contract,
+        context,
+    )?
+    .with_default_frames(context.geometry.frames)
+    .with_transformer_blocks(0)?
+    .with_request_validator(move |request| {
+        validate_request_identity(&memory_for_validate, &context_for_validate, request)
+    });
+    let mut active_guard = Some(ActiveScail2ContextGuard::install(memory, context));
+    Ok(Some(plan.into_handle_with_action(move |_| {
+        let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
+        )
+        .map_err(candle_gen::gen_core::Error::from);
+        if let Some(mut guard) = active_guard.take() {
+            guard.clear();
+        }
+        sync
     })))
 }
 
@@ -1676,6 +1712,24 @@ pub(crate) mod tests {
         let plain = request("animation", 832, 480, 45);
         assert!(plain.memory.is_none());
         validate_active_request(&prepared, &plain).unwrap();
+
+        // Repeat the same identity-binding and Drop cleanup verification for `prepare_execution`.
+        let mut handle = prepare_execution(&prepared, Device::Cpu, &context)
+            .unwrap()
+            .unwrap();
+        let mut crossed_handle_request = executing;
+        assert!(handle
+            .apply_to_request(&mut crossed_handle_request)
+            .is_err());
+        let mut admitted_handle_request = exact.clone();
+        handle
+            .apply_to_request(&mut admitted_handle_request)
+            .unwrap();
+        let mut memory_managed = admitted_handle_request.clone();
+        memory_managed.memory = Some(gen_core::GenerationMemory::default());
+        validate_active_request(&prepared, &memory_managed).unwrap();
+        drop(handle);
+        assert!(validate_active_request(&prepared, &memory_managed).is_err());
     }
 
     /// A declared `WxH` with an empty or short buffer is not a carrier.

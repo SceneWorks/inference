@@ -149,7 +149,10 @@ fn route_depth_composed() -> candle_gen::gen_core::RouteRecord {
             .with_memory_load_validation(|_, spec| Ok(depth::refuse_unsupported_spec(spec)?))
             .with_memory_runtime_facts(memory_strategy::depth_runtime_facts)
             .with_composed_memory_registration(memory_strategy::DEPTH_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(memory_strategy::DEPTH_MEMORY_BEHAVIOR_REGISTRATION),
+            .with_memory_behavior_registration(memory_strategy::DEPTH_MEMORY_BEHAVIOR_REGISTRATION)
+            .with_memory_execution_registration(
+                memory_strategy::depth_memory_execution_registration(),
+            ),
     }
 }
 
@@ -201,6 +204,9 @@ pub(crate) fn route_restore_composed() -> candle_gen::gen_core::RouteRecord {
             .with_composed_memory_registration(memory_strategy::RESTORE_MEMORY_REGISTRATION)
             .with_memory_behavior_registration(
                 memory_strategy::RESTORE_MEMORY_BEHAVIOR_REGISTRATION,
+            )
+            .with_memory_execution_registration(
+                memory_strategy::restore_memory_execution_registration(),
             ),
     }
 }
@@ -233,10 +239,13 @@ pub fn register_memory_contract_surfaces(
     registry
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
         .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR_REGISTRATION)
+        .register_memory_execution(memory_strategy::memory_execution_registration())
         .register_composed_memory_strategy(memory_strategy::DEPTH_MEMORY_REGISTRATION)
         .register_memory_behavior(memory_strategy::DEPTH_MEMORY_BEHAVIOR_REGISTRATION)
+        .register_memory_execution(memory_strategy::depth_memory_execution_registration())
         .register_composed_memory_strategy(memory_strategy::RESTORE_MEMORY_REGISTRATION)
         .register_memory_behavior(memory_strategy::RESTORE_MEMORY_BEHAVIOR_REGISTRATION)
+        .register_memory_execution(memory_strategy::restore_memory_execution_registration())
 }
 
 /// Build the complete explicit Candle Iris provider catalog.

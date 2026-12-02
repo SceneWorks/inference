@@ -558,8 +558,6 @@ impl KolorsControl {
         skeleton: &Image,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Image> {
-        use candle_gen::gen_core::MemoryRequestScope as _;
-
         let admitted = self
             .admitted_context
             .as_ref()
@@ -587,9 +585,9 @@ impl KolorsControl {
             .ensure_unchanged()
             .map_err(|error| CandleError::Msg(error.to_string()))?;
         // sc-20762 review: bind the request to the admitted memory key and run it inside the shared
-        // Candle request lifecycle, so cancellation/error cleanup and double-finish rejection are
-        // the same contract every peer route implements.
-        let mut scope = crate::memory_strategy::bespoke_request_scope(
+        // Candle execution handle lifecycle, so cancellation/error cleanup and double-finish
+        // rejection match every peer route.
+        let mut handle = crate::memory_strategy::bespoke_prepare_execution(
             crate::memory_strategy::CONTROL_PROVIDER_ID,
             self.device.clone(),
             contract,
@@ -614,7 +612,7 @@ impl KolorsControl {
             },
         };
         // `finish` performs the device synchronization the contract's cleanup semantics promise.
-        let cleanup = scope
+        let cleanup = handle
             .finish(outcome)
             .map_err(|error| CandleError::Msg(error.to_string()));
         match (result, cleanup) {

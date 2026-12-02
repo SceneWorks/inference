@@ -10,9 +10,9 @@ use candle_gen::candle_core::Device;
 use candle_gen::gen_core::{
     self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryCalibrationIdentity,
     MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
-    MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy,
-    Precision, Quant, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    MemoryNumericTier, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
+    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy, Precision, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
     RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
     RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
     RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
@@ -739,117 +739,83 @@ fn registered_safety_check(
     gen_core::standard_registered_safety_check(&MEMORY_PROFILE, spec, contract, context)
 }
 
-struct LtxMemoryScope {
-    inner: candle_gen::request_scope::CandleRequestScopeCore,
-    admitted: gen_core::MemoryGeometry,
-    admitted_mode: String,
-    admitted_overlay: Option<String>,
-}
-impl MemoryRequestScope for LtxMemoryScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        let fitted = |image: &gen_core::Image, strength: f32| {
-            image.width == request.width
-                && image.height == request.height
-                && strength.to_bits() == STRENGTH_BITS
-        };
-        let exact_conditioning = match self.admitted_mode.as_str() {
-            "image_to_video" => match request.conditioning.as_slice() {
-                [gen_core::Conditioning::Reference { image, strength }] => {
-                    fitted(image, strength.unwrap_or(1.0))
-                }
-                _ => false,
-            },
-            "first_last_frame" => match request.conditioning.as_slice() {
-                [gen_core::Conditioning::Keyframe {
-                    image: first,
-                    frame_idx: 0,
-                    strength: first_strength,
-                }, gen_core::Conditioning::Keyframe {
-                    image: last,
-                    frame_idx: -1,
-                    strength: last_strength,
-                }] => fitted(first, *first_strength) && fitted(last, *last_strength),
-                _ => false,
-            },
-            "extend_clip" => match request.conditioning.as_slice() {
-                [gen_core::Conditioning::VideoClip {
-                    frames,
-                    frame_idx: 0,
-                    strength,
-                }] if frames.len() == request.frames.unwrap_or(0) as usize && *strength == 1.0 => {
-                    frames
-                        .iter()
-                        .all(|image| image.width == request.width && image.height == request.height)
-                }
-                _ => false,
-            },
-            "video_bridge" => match request.conditioning.as_slice() {
-                [gen_core::Conditioning::VideoClip {
-                    frames: left,
-                    frame_idx: 0,
-                    strength: left_strength,
-                }, gen_core::Conditioning::VideoClip {
-                    frames: right,
-                    frame_idx: -1,
-                    strength: right_strength,
-                }] if left.len() == request.frames.unwrap_or(0) as usize
-                    && right.len() == left.len()
-                    && *left_strength == 1.0
-                    && *right_strength == 1.0 =>
-                {
-                    left.iter()
-                        .chain(right)
-                        .all(|image| image.width == request.width && image.height == request.height)
-                }
-                _ => false,
-            },
-            // The receipt is rebuilt from the executing request and compared to the admitted
-            // overlay, so the mask blend weight, mask mode and reference cardinality cannot change
-            // after admission even though the geometry cannot see them.
-            "replace_person" => {
-                replace_person_receipt(request).as_deref() == self.admitted_overlay.as_deref()
+fn validate_admitted_request(
+    admitted_mode: &str,
+    admitted_overlay: Option<&str>,
+    request: &GenerationRequest,
+) -> gen_core::Result<()> {
+    let fitted = |image: &gen_core::Image, strength: f32| {
+        image.width == request.width
+            && image.height == request.height
+            && strength.to_bits() == STRENGTH_BITS
+    };
+    let exact_conditioning = match admitted_mode {
+        "image_to_video" => match request.conditioning.as_slice() {
+            [gen_core::Conditioning::Reference { image, strength }] => {
+                fitted(image, strength.unwrap_or(1.0))
             }
             _ => false,
-        };
-        if !exact_conditioning
-            || request.fps.is_none_or(|fps| {
-                !frame_count_matches_fps(fps, request.frames.unwrap_or(DEFAULT_FRAMES))
-            })
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: request crossed the admitted conditioning/FPS/strength identity"
-            )));
-        }
-        self.inner.configure_request(request)
+        },
+        "first_last_frame" => match request.conditioning.as_slice() {
+            [gen_core::Conditioning::Keyframe {
+                image: first,
+                frame_idx: 0,
+                strength: first_strength,
+            }, gen_core::Conditioning::Keyframe {
+                image: last,
+                frame_idx: -1,
+                strength: last_strength,
+            }] => fitted(first, *first_strength) && fitted(last, *last_strength),
+            _ => false,
+        },
+        "extend_clip" => match request.conditioning.as_slice() {
+            [gen_core::Conditioning::VideoClip {
+                frames,
+                frame_idx: 0,
+                strength,
+            }] if frames.len() == request.frames.unwrap_or(0) as usize && *strength == 1.0 => {
+                frames
+                    .iter()
+                    .all(|image| image.width == request.width && image.height == request.height)
+            }
+            _ => false,
+        },
+        "video_bridge" => match request.conditioning.as_slice() {
+            [gen_core::Conditioning::VideoClip {
+                frames: left,
+                frame_idx: 0,
+                strength: left_strength,
+            }, gen_core::Conditioning::VideoClip {
+                frames: right,
+                frame_idx: -1,
+                strength: right_strength,
+            }] if left.len() == request.frames.unwrap_or(0) as usize
+                && right.len() == left.len()
+                && *left_strength == 1.0
+                && *right_strength == 1.0 =>
+            {
+                left.iter()
+                    .chain(right)
+                    .all(|image| image.width == request.width && image.height == request.height)
+            }
+            _ => false,
+        },
+        // The receipt is rebuilt from the executing request and compared to the admitted
+        // overlay, so the mask blend weight, mask mode and reference cardinality cannot change
+        // after admission even though the geometry cannot see them.
+        "replace_person" => replace_person_receipt(request).as_deref() == admitted_overlay,
+        _ => false,
+    };
+    if !exact_conditioning
+        || request.fps.is_none_or(|fps| {
+            !frame_count_matches_fps(fps, request.frames.unwrap_or(DEFAULT_FRAMES))
+        })
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: request crossed the admitted conditioning/FPS/strength identity"
+        )));
     }
-    fn enter_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
-        self.inner.enter_phase(phase)
-    }
-    fn leave_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
-        self.inner.leave_phase(phase)
-    }
-    fn configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        geometry: gen_core::MemoryGeometry,
-    ) -> gen_core::Result<()> {
-        if geometry != self.admitted {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: decode geometry crossed admission"
-            )));
-        }
-        self.inner.configure_decode(tile_edge, overlap, geometry)
-    }
-    fn configure_attention(&mut self, chunk_size: u32) -> gen_core::Result<()> {
-        self.inner.configure_attention(chunk_size)
-    }
-    fn materialize_transformer_window(&mut self, first: u32, count: u32) -> gen_core::Result<()> {
-        self.inner.materialize_transformer_window(first, count)
-    }
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        self.inner.finish(outcome)
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -882,12 +848,38 @@ pub(crate) fn begin_request(
         |_pid, edge, overlap| validate_decode(Some(edge), Some(overlap)),
     )?;
     config.default_frames = DEFAULT_FRAMES;
-    Ok(Some(Box::new(LtxMemoryScope {
-        inner: candle_gen::request_scope::CandleRequestScopeCore::new(config),
-        admitted: context.geometry,
-        admitted_mode: context.mode.as_key().to_owned(),
-        admitted_overlay: context.overlay.clone(),
-    })))
+    let admitted_mode = context.mode.as_key().to_owned();
+    let admitted_overlay = context.overlay.clone();
+    config.set_request_validator(move |request| {
+        validate_admitted_request(&admitted_mode, admitted_overlay.as_deref(), request)
+    });
+    Ok(Some(Box::new(
+        candle_gen::request_scope::CandleRequestScopeCore::new(config),
+    )))
+}
+
+pub(crate) fn prepare_execution(
+    contract: &MemoryProviderContract,
+    loaded_tier: MemoryNumericTier,
+    device: Device,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    if let MemorySafetyDecision::Reject { reason } =
+        safety_check_for_tier(contract, loaded_tier, context)
+    {
+        return Err(gen_core::Error::Unsupported(reason));
+    }
+    let admitted_mode = context.mode.as_key().to_owned();
+    let admitted_overlay = context.overlay.clone();
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        MODEL_ID, device, contract, context,
+    )?
+    .with_default_frames(DEFAULT_FRAMES)
+    .with_transformer_blocks(48)?
+    .with_request_validator(move |request| {
+        validate_admitted_request(&admitted_mode, admitted_overlay.as_deref(), request)
+    });
+    Ok(Some(plan.into_handle()))
 }
 
 fn registered_begin_request(
@@ -914,6 +906,32 @@ fn registered_scope(
     loaded_tier: MemoryNumericTier,
 ) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
     begin_request(contract, loaded_tier, Device::Cpu, context)
+}
+
+fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    registered_contract_identity(spec, contract)?;
+    gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        MODEL_ID,
+        spec,
+        contract,
+        context,
+        registered_execution,
+    )
+}
+
+fn registered_execution(
+    _provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    loaded_tier: MemoryNumericTier,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution(contract, loaded_tier, Device::Cpu, context)
 }
 
 fn registered_valid_fixtures(
@@ -1162,6 +1180,16 @@ pub(crate) const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
         begin_request: registered_begin_request,
     };
 
+pub(crate) const fn memory_execution() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
+        provider_id: crate::MODEL_ID,
+        valid_fixtures: registered_valid_fixtures,
+        prepare_execution: |spec, contract, context| {
+            registered_prepare_execution(spec, contract, context)
+        },
+    }
+}
+
 pub(crate) fn selected_decode_cap(
     request: &GenerationRequest,
 ) -> candle_gen::Result<Option<(u32, u32)>> {
@@ -1187,7 +1215,9 @@ pub(crate) fn selected_decode_cap(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_gen::gen_core::{MemoryBehaviorRoute, MemoryMode, MemoryStrategyParameters};
+    use candle_gen::gen_core::{
+        MemoryBehaviorRoute, MemoryMode, MemoryRunOutcome, MemoryStrategyParameters,
+    };
 
     fn fixture_spec() -> LoadSpec {
         let mut spec = LoadSpec::new(WeightsSource::Dir("/weights/ltx/q4".into()));
@@ -1217,7 +1247,7 @@ mod tests {
             .expect("the calibrated LTX request scope");
         let mut zero_fps = GenerationRequest {
             fps: Some(0),
-            ..fixture.request
+            ..fixture.request.clone()
         };
         let error = scope
             .configure_request(&mut zero_fps)
@@ -1230,6 +1260,19 @@ mod tests {
             .to_string()
             .contains("conditioning/FPS/strength identity"));
         assert_eq!(zero_fps.memory, None);
+
+        let mut handle = (memory_execution().prepare_execution)(exact, &contract, &fixture.context)
+            .unwrap()
+            .expect("the calibrated LTX execution handle");
+        let mut exec_zero_fps = GenerationRequest {
+            fps: Some(0),
+            ..fixture.request.clone()
+        };
+        assert!(handle.apply_to_request(&mut exec_zero_fps).is_err());
+        let mut valid_req = fixture.request.clone();
+        handle.apply_to_request(&mut valid_req).unwrap();
+        assert!(valid_req.memory.is_some());
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
     }
 
     /// AC (epic SC-22657, E2): the LTX-2.3 contract publishes the architecture axes of the config
@@ -1775,12 +1818,78 @@ mod tests {
                 .configure_request(&mut crossed)
                 .unwrap_err()
                 .to_string();
+            let expected = if label == "reference cardinality" {
+                "does not fit admitted"
+            } else {
+                "conditioning/FPS/strength identity"
+            };
+            assert!(
+                error.contains(expected),
+                "crossing the {label} must not be admitted: {error}"
+            );
+            assert_eq!(crossed.memory, None, "{label}");
+        }
+        scope.finish(MemoryRunOutcome::Complete).unwrap();
+
+        let mut handle = (memory_execution().prepare_execution)(
+            fixture.load_spec.as_ref().unwrap(),
+            &contract,
+            &fixture.context,
+        )
+        .unwrap()
+        .unwrap();
+        let mut handle_accepted = fixture.request.clone();
+        handle.apply_to_request(&mut handle_accepted).unwrap();
+        assert!(handle_accepted.memory.is_some());
+        let mut handle_swapped = fixture.request.clone();
+        handle_swapped.conditioning.swap(0, 1);
+        handle.apply_to_request(&mut handle_swapped).unwrap();
+        for (label, cross) in [
+            (
+                "mask blend weight",
+                Box::new(|request: &mut GenerationRequest| {
+                    if let gen_core::Conditioning::ControlClip {
+                        masking_strength, ..
+                    } = &mut request.conditioning[0]
+                    {
+                        *masking_strength = 0.5;
+                    }
+                }) as Box<dyn Fn(&mut GenerationRequest)>,
+            ),
+            (
+                "replacement mode",
+                Box::new(|request: &mut GenerationRequest| {
+                    if let gen_core::Conditioning::ControlClip { mode, .. } =
+                        &mut request.conditioning[0]
+                    {
+                        *mode = gen_core::ReplacementMode::FaceOnly;
+                    }
+                }),
+            ),
+            (
+                "clip start frame",
+                Box::new(|request: &mut GenerationRequest| {
+                    if let gen_core::Conditioning::ControlClip { start_frame, .. } =
+                        &mut request.conditioning[0]
+                    {
+                        *start_frame = 1;
+                    }
+                }),
+            ),
+        ] {
+            let mut crossed = fixture.request.clone();
+            cross(&mut crossed);
+            let error = handle
+                .apply_to_request(&mut crossed)
+                .unwrap_err()
+                .to_string();
             assert!(
                 error.contains("conditioning/FPS/strength identity"),
                 "crossing the {label} must not be admitted: {error}"
             );
             assert_eq!(crossed.memory, None, "{label}");
         }
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
     }
 
     #[test]

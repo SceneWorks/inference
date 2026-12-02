@@ -956,6 +956,68 @@ pub(crate) fn registered_valid_fixture(
     gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
+pub(crate) fn three_stage_component_lifetimes() -> gen_core::ComponentLifetimes {
+    gen_core::ComponentLifetimes::for_staged_schedule(gen_core::StagedWeightSchedule::ThreeStage)
+}
+
+pub(crate) fn prepare_execution_with_device(
+    id: &'static str,
+    device: candle_gen::candle_core::Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<gen_core::MemoryRunHandle<'static>>> {
+    let reference_plan = gen_core_flux3::references::ReferenceExecutionPlan::with_resources(
+        context.geometry,
+        context.reference_resources.clone(),
+    );
+    let transformer_blocks = contract
+        .architecture_facts
+        .transformer_blocks
+        .unwrap_or_default() as usize;
+    candle_gen::request_scope::prepare_candle_execution(
+        MemorySafetyDecision::Accept,
+        id,
+        device,
+        contract,
+        context,
+        |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(three_stage_component_lifetimes()))
+                .with_transformer_blocks(transformer_blocks)?
+                .with_request_validator(move |req| {
+                    let _ = reference_plan.validate_admitted_request(req)?;
+                    Ok(())
+                }))
+        },
+    )
+}
+
+pub(crate) fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<gen_core::MemoryRunHandle<'static>>> {
+    let id = route_id(&contract.provider_id)?;
+    gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        id,
+        spec,
+        contract,
+        context,
+        prepare_execution,
+    )
+}
+
+fn prepare_execution(
+    id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _loaded_tier: MemoryNumericTier,
+) -> CoreResult<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution_with_device(id, candle_gen::candle_core::Device::Cpu, contract, context)
+}
+
 /// The executable admission seam: the shared Candle request scope, whose `configure_request`
 /// writes the admitted `GenerationMemory` onto the request that [`crate::model::Flux3Klein`]
 /// then honours.
@@ -1077,6 +1139,14 @@ pub const MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
         begin_request: registered_begin_request,
     };
 
+pub(crate) fn memory_execution_registration() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
+        provider_id: MODEL_ID,
+        valid_fixtures: registered_valid_fixture,
+        prepare_execution: registered_prepare_execution,
+    }
+}
+
 pub const BASE_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
     provider_id: gen_core::flux3::BASE_MODEL_ID,
     contract: |spec| memory_strategy_contract(gen_core::flux3::BASE_MODEL_ID, spec),
@@ -1090,6 +1160,14 @@ pub const BASE_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistratio
         valid_fixtures: registered_valid_fixture,
         begin_request: registered_begin_request,
     };
+
+pub(crate) fn base_memory_execution_registration() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
+        provider_id: gen_core::flux3::BASE_MODEL_ID,
+        valid_fixtures: registered_valid_fixture,
+        prepare_execution: registered_prepare_execution,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1648,5 +1726,38 @@ mod tests {
         ));
         assert!(!text_encoder_keeps("lm_head.weight", true));
         assert!(text_encoder_keeps("lm_head.weight", false));
+    }
+
+    #[test]
+    fn memory_execution_registration_validates_distilled_and_base_fixtures() {
+        let package = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mlx-gen/mlx-gen-flux3/tests/fixtures/tiny-snapshot");
+        let spec = LoadSpec::new(WeightsSource::Dir(package));
+        let distilled_route = crate::model::route_distilled();
+        let distilled_exec = memory_execution_registration();
+        let mut errors = Vec::new();
+        gen_core_testkit::check_memory_execution_registration(
+            &MEMORY_REGISTRATION,
+            Some(&distilled_route),
+            Some(&distilled_exec),
+            &spec,
+            &mut errors,
+        );
+        assert!(
+            errors.is_empty(),
+            "flux3 distilled execution errors: {errors:?}"
+        );
+
+        let base_route = crate::model::route_base();
+        let base_exec = base_memory_execution_registration();
+        let mut errors = Vec::new();
+        gen_core_testkit::check_memory_execution_registration(
+            &BASE_MEMORY_REGISTRATION,
+            Some(&base_route),
+            Some(&base_exec),
+            &sentinel(),
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "flux3 base execution errors: {errors:?}");
     }
 }

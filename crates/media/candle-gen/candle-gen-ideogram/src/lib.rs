@@ -208,15 +208,49 @@ impl Generator for Ideogram4Generator {
             context,
             tier,
         )?;
-        Ok(Some(Box::new(
-            memory_strategy::IdeogramMemoryScope::new_bound(
-                self.descriptor.id,
-                self.device.clone(),
-                &self.memory_contract,
-                context,
-                self.memory_admission.clone(),
-            )?,
-        )))
+        memory_strategy::begin_bound_legacy_request(
+            self.descriptor.id,
+            self.device.clone(),
+            &self.memory_contract,
+            context,
+            self.memory_admission.clone(),
+        )
+        .map(Some)
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        if let Some(receipt) = &self.load_receipt {
+            receipt.ensure_unchanged()?;
+        }
+        let tier = self
+            .load_receipt
+            .as_ref()
+            .map(|receipt| receipt.route.tier)
+            .unwrap_or_else(
+                || match self.root.file_name().and_then(|name| name.to_str()) {
+                    Some("q4") => Some(Quant::Q4),
+                    Some("q8") => Some(Quant::Q8),
+                    _ => None,
+                },
+            );
+        memory_strategy::validate_context(
+            self.descriptor.id,
+            &self.memory_contract,
+            context,
+            tier,
+        )?;
+        memory_strategy::prepare_bound_execution(
+            self.descriptor.id,
+            self.device.clone(),
+            &self.memory_contract,
+            context,
+            self.memory_admission.clone(),
+        )
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
@@ -429,7 +463,8 @@ pub(crate) fn route_quality() -> gen_core::RouteRecord {
                 Ok(memory_strategy::receipt_runtime_facts(spec, &receipt))
             })
             .with_memory_registration(QUALITY_MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(QUALITY_MEMORY_BEHAVIOR),
+            .with_memory_behavior_registration(QUALITY_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(QUALITY_MEMORY_EXECUTION),
     }
 }
 
@@ -450,7 +485,8 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
             Ok(memory_strategy::receipt_runtime_facts(spec, &receipt))
         })
         .with_memory_registration(TURBO_MEMORY_REGISTRATION)
-        .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR);
+        .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR)
+        .with_memory_execution_registration(TURBO_MEMORY_EXECUTION);
     route
 }
 
@@ -595,14 +631,34 @@ const TURBO_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
         },
     };
 
+const QUALITY_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: MODEL_ID,
+        valid_fixtures: memory_strategy::registered_valid_fixture,
+        prepare_execution: |spec, contract, context| {
+            memory_strategy::registered_prepare_execution(MODEL_ID, spec, contract, context)
+        },
+    };
+
+const TURBO_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: MODEL_ID_TURBO,
+        valid_fixtures: memory_strategy::registered_valid_fixture,
+        prepare_execution: |spec, contract, context| {
+            memory_strategy::registered_prepare_execution(MODEL_ID_TURBO, spec, contract, context)
+        },
+    };
+
 pub fn register_memory_contract_surfaces(
     registry: gen_core::ProviderRegistryBuilder,
 ) -> gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(QUALITY_MEMORY_REGISTRATION)
         .register_memory_behavior(QUALITY_MEMORY_BEHAVIOR)
+        .register_memory_execution(QUALITY_MEMORY_EXECUTION)
         .register_memory_strategy(TURBO_MEMORY_REGISTRATION)
         .register_memory_behavior(TURBO_MEMORY_BEHAVIOR)
+        .register_memory_execution(TURBO_MEMORY_EXECUTION)
 }
 
 /// Build the complete explicit Candle Ideogram provider catalog.

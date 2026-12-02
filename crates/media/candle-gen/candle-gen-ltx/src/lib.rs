@@ -2004,6 +2004,18 @@ impl Generator for LtxGenerator {
         };
         memory_strategy::begin_request(contract, tier, self.device.clone(), context)
     }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
+            return Ok(None);
+        };
+        memory_strategy::prepare_execution(contract, tier, self.device.clone(), context)
+    }
 }
 
 /// LTX-2.3 distilled video descriptor — two-stage rectified-flow (no CFG / negative prompt;
@@ -2025,7 +2037,8 @@ pub(crate) fn route_ltx_2_3() -> gen_core::RouteRecord {
     {
         bindings = bindings
             .with_memory_registration(memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR);
+            .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(memory_strategy::memory_execution());
     }
 
     gen_core::RouteRecord {
@@ -2225,6 +2238,9 @@ pub(crate) fn route_ltx_2_5_for_variant(
             .with_memory_registration(memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_REGISTRATION)
             .with_memory_behavior_registration(
                 memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_BEHAVIOR,
+            )
+            .with_memory_execution_registration(
+                memory_strategy_2_5::ltx_2_5_distilled_memory_execution(),
             );
     }
     route.bindings = bindings;
@@ -2905,6 +2921,25 @@ impl Generator for Ltx25Generator {
             context,
         )
     }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
+            return Ok(None);
+        };
+        let overlay = gen_core::adapter_stack_identity(&self.adapters);
+        memory_strategy_2_5::prepare_execution(
+            contract,
+            tier,
+            overlay.as_deref(),
+            self.device.clone(),
+            context,
+        )
+    }
 }
 
 /// Add the Candle LTX generator and trainer to an explicit media registry builder via one-call
@@ -2928,8 +2963,10 @@ pub fn register_memory_contract_surfaces(
     registry
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
         .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR)
+        .register_memory_execution(memory_strategy::memory_execution())
         .register_memory_strategy(memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_REGISTRATION)
         .register_memory_behavior(memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_BEHAVIOR)
+        .register_memory_execution(memory_strategy_2_5::ltx_2_5_distilled_memory_execution())
 }
 
 /// Build the complete explicit Candle LTX provider catalog.

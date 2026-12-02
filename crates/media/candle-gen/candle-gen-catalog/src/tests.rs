@@ -2164,6 +2164,14 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
                 .iter()
                 .map(|s| s.matches(".register_memory_behavior(").count())
                 .sum();
+            let with_execution_calls: usize = stripped_sources
+                .iter()
+                .map(|s| s.matches(".with_memory_execution_registration(").count())
+                .sum();
+            let surface_execution_calls: usize = stripped_sources
+                .iter()
+                .map(|s| s.matches(".register_memory_execution(").count())
+                .sum();
             if with_behavior_calls > 0 {
                 cuda_behavior_crates.insert(dir.clone());
                 assert!(
@@ -2172,6 +2180,19 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
                      .with_memory_behavior_registration(...) but only {surface_behavior_calls} via \
                      .register_memory_behavior(...) in non-test sources; hosted candle-cuda export \
                      would diverge from live runtime-cuda on memory.has_memory_behavior"
+                );
+                assert_eq!(
+                    with_execution_calls, with_behavior_calls,
+                    "{dir} registers {with_behavior_calls} CUDA memory behavior(s) via \
+                     .with_memory_behavior_registration(...) but {with_execution_calls} via \
+                     .with_memory_execution_registration(...)"
+                );
+                assert!(
+                    surface_execution_calls >= with_execution_calls,
+                    "{dir} registers {with_execution_calls} CUDA memory execution(s) via \
+                     .with_memory_execution_registration(...) but only {surface_execution_calls} via \
+                     .register_memory_execution(...) in non-test sources; hosted candle-cuda export \
+                     would diverge from live runtime-cuda on memory_execution"
                 );
             }
         }
@@ -2220,6 +2241,28 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
         .memory_behavior_registrations()
         .map(|b| b.provider_id)
         .collect();
+    let registered_executions: BTreeSet<&str> = cuda_descriptor_registry
+        .memory_execution_registrations()
+        .map(|e| e.provider_id)
+        .collect();
+    assert_eq!(
+        registered_executions, registered_behaviors,
+        "cuda_descriptor_provider_registry() memory_execution_registrations must match memory_behavior_registrations"
+    );
+    let provider_registry =
+        super::provider_registry().expect("provider_registry must compose cleanly");
+    let provider_behaviors: BTreeSet<&str> = provider_registry
+        .memory_behavior_registrations()
+        .map(|b| b.provider_id)
+        .collect();
+    let provider_executions: BTreeSet<&str> = provider_registry
+        .memory_execution_registrations()
+        .map(|e| e.provider_id)
+        .collect();
+    assert_eq!(
+        provider_executions, provider_behaviors,
+        "provider_registry() memory_execution_registrations must match memory_behavior_registrations"
+    );
     for expected_behavior_id in [
         "flux1_schnell",
         "flux1_dev",
@@ -2252,6 +2295,10 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
         assert!(
             registered_behaviors.contains(expected_behavior_id),
             "cuda_descriptor_provider_registry() is missing MemoryBehaviorRegistration for `{expected_behavior_id}`"
+        );
+        assert!(
+            registered_executions.contains(expected_behavior_id),
+            "cuda_descriptor_provider_registry() is missing MemoryExecutionRegistration for `{expected_behavior_id}`"
         );
     }
 

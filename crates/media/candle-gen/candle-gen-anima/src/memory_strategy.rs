@@ -362,6 +362,124 @@ pub fn loaded_safety_check(
     )
 }
 
+pub(crate) fn anima_component_lifetimes() -> gen_core::ComponentLifetimes {
+    gen_core::ComponentLifetimes::from_residency_surface(
+        &crate::route_for(crate::Variant::Base).structure.residency,
+    )
+}
+
+fn decode_validator() -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
+    |_use_pid, _tile_edge, _overlap| {
+        Err(gen_core::Error::Unsupported(
+            "anima: bounded decode is not implemented".to_owned(),
+        ))
+    }
+}
+
+fn anima_request_validator(
+    context: &MemoryRunContext,
+) -> impl Fn(&gen_core::GenerationRequest) -> gen_core::Result<()> + 'static {
+    let expected_geometry = context.geometry;
+    let expected_use_pid = context.use_pid;
+    let expected_has_phases = context.has_phases;
+    move |request: &gen_core::GenerationRequest| {
+        let geometry = gen_core::MemoryGeometry {
+            width: request.width,
+            height: request.height,
+            batch: request.count,
+            frames: request.frames.unwrap_or(1),
+            reference_count: request.image_reference_count(),
+        };
+        let phases_present = request.features.phases.is_some();
+        let has_phases = request
+            .features
+            .phases
+            .as_ref()
+            .is_some_and(|phases| !phases.is_empty());
+        if geometry != expected_geometry
+            || !request.conditioning.is_empty()
+            || request.use_pid() != expected_use_pid
+            || phases_present != expected_has_phases
+            || has_phases != expected_has_phases
+        {
+            return Err(gen_core::Error::Unsupported(
+                "anima: request route, geometry, or conditioning changed after memory admission"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn begin_legacy_request(
+    provider_id: &'static str,
+    device: candle_gen::candle_core::Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Box<dyn MemoryRequestScope>> {
+    let mut cfg = candle_gen::request_scope::CandleRequestScopeConfig::new(
+        provider_id,
+        device,
+        context.geometry,
+        contract.generation_memory(&context.selection),
+        context.use_pid,
+        0,
+        decode_validator(),
+    )?;
+    cfg.set_request_validator(anima_request_validator(context));
+    Ok(Box::new(
+        candle_gen::request_scope::CandleRequestScopeCore::new(cfg),
+    ))
+}
+
+pub(crate) fn prepare_execution(
+    provider_id: &'static str,
+    device: candle_gen::candle_core::Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    safety: MemorySafetyDecision,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    let lifetimes = anima_component_lifetimes();
+    let validator = anima_request_validator(context);
+    candle_gen::request_scope::prepare_candle_execution(
+        safety,
+        provider_id,
+        device,
+        contract,
+        context,
+        |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_request_validator(validator))
+        },
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_execution_with_cleanup(
+    provider_id: &'static str,
+    device: candle_gen::candle_core::Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    cleanup: impl FnMut(gen_core::MemoryRunOutcome) -> gen_core::Result<()> + 'static,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    let lifetimes = anima_component_lifetimes();
+    let validator = anima_request_validator(context);
+    candle_gen::request_scope::prepare_candle_execution_with_cleanup(
+        MemorySafetyDecision::Accept,
+        provider_id,
+        device,
+        contract,
+        context,
+        cleanup,
+        |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_request_validator(validator))
+        },
+    )
+}
+
 /// Provider-owned behavior fixture for every exact Anima Candle route.  The fixture is deliberately
 /// weights-free but carries the same tier, route and calibration identity the worker will admit.
 pub fn registered_valid_fixture(
@@ -382,11 +500,34 @@ pub fn registered_begin_request(
     if let MemorySafetyDecision::Reject { reason } = safety_check(spec, contract, context) {
         return Err(gen_core::Error::Unsupported(reason));
     }
-    Ok(Some(Box::new(crate::AnimaMemoryScope::new(
+    begin_legacy_request(
+        leak_provider_id(&contract.provider_id),
+        candle_gen::candle_core::Device::Cpu,
         contract,
         context,
+    )
+    .map(Some)
+}
+
+pub(crate) fn registered_prepare_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution(
+        provider_id,
         candle_gen::candle_core::Device::Cpu,
-    ))))
+        contract,
+        context,
+        safety_check(spec, contract, context),
+    )
+}
+
+fn leak_provider_id(provider_id: &str) -> &'static str {
+    Variant::from_id(provider_id)
+        .map(Variant::id)
+        .unwrap_or("anima_base")
 }
 
 macro_rules! registration {
