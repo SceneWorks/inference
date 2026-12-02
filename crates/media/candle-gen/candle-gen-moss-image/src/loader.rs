@@ -225,7 +225,7 @@ fn transformer_config_with_check(
         // Construction authenticates shared inputs; each request selects its transformer.
         return Ok(MossImageConfig::default());
     };
-    if mode.is_full_fp32() {
+    if mode.uses_replacement_transformer() {
         let component = mode.transformer_component();
         let source = spec.components.get(component).ok_or_else(|| {
             gen_core::Error::Unsupported(format!("MOSS selected FP32 mode requires {component}"))
@@ -264,7 +264,7 @@ fn snapshot_files(selection: Option<MossImageAcceleration>) -> impl Iterator<Ite
     SNAPSHOT_FILES.iter().copied().filter(move |relative| {
         *relative != "LICENSE"
             && (!relative.starts_with("transformer/")
-                || selection.is_some_and(|m| !m.is_full_fp32()))
+                || selection.is_some_and(|m| !m.uses_replacement_transformer()))
     })
 }
 impl Sources {
@@ -369,11 +369,14 @@ impl Sources {
         }
         let shared_only = selection.is_none();
         let mode = selection.unwrap_or(MossImageAcceleration::Off);
-        let full_fp32 = mode.is_full_fp32();
+        let full_fp32 = mode.uses_replacement_transformer();
         let unmerged = mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16);
         let required: &[&str] = match mode {
             MossImageAcceleration::Off => &[],
             MossImageAcceleration::Turbo4Fp32 => &[TURBO4_TRANSFORMER_COMPONENT],
+            MossImageAcceleration::Turbo8Bf16 | MossImageAcceleration::Turbo8Fp32 => {
+                &[DMD_LORA_COMPONENT]
+            }
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) => &[
                 DMD_LORA_COMPONENT,
                 DMD_TIME_COMPONENT,
@@ -544,7 +547,7 @@ impl Sources {
             }
         }
         let mut headers = validate_source_dtypes(&ordinary, check)?;
-        let lora = if unmerged {
+        let lora = if unmerged || mode.is_turbo8() {
             optional_file(
                 spec,
                 DMD_LORA_COMPONENT,
@@ -582,6 +585,10 @@ impl Sources {
         }
         let mixed = match (lora, time, data.clone()) {
             (None, None, _) => None,
+            (Some(l), None, None) if mode.is_turbo8() => {
+                validate_fp32(&l, &dmd_lora_shapes(), check)?;
+                Some(vec![l])
+            }
             (Some(l), Some(t), Some(d)) => {
                 validate_fp32(&l, &dmd_lora_shapes(), check)?;
                 validate_fp32(&t, &dmd_replacement_shapes(), check)?;
@@ -735,6 +742,7 @@ impl Sources {
         let mut a = self.ordinary.clone();
         match mode {
             MossImageAcceleration::Off=>(),
+            MossImageAcceleration::Turbo8Bf16 | MossImageAcceleration::Turbo8Fp32 => a.extend(self.mixed.clone().ok_or_else(||gen_core::Error::Unsupported("MOSS eight-step flow requires its frozen LoRA".into()))?),
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16)=>a.extend(self.mixed.clone().ok_or_else(||gen_core::Error::Unsupported("MOSS unmerged_bf16 needs prepared moss-dmd-lora/time/dataspace; provision frozen DMD assets".into()))?),
             MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32) | MossImageAcceleration::Turbo4Fp32 =>{a.retain(|a|a.role!=MossImageAssetRole::Transformer);a.extend(self.full.clone().ok_or_else(||gen_core::Error::Unsupported("MOSS full_fp32 needs prepared published moss-dmd-transformer/dataspace; provision frozen full FP32 DMD assets".into()))?);}
         }
@@ -1662,6 +1670,8 @@ mod constructor_tests {
         for mode in [
             MossImageAcceleration::Off,
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16),
+            MossImageAcceleration::Turbo8Bf16,
+            MossImageAcceleration::Turbo8Fp32,
         ] {
             assert!(transformer_config(Some(mode), &spec, &ordinary).is_err());
             assert_eq!(

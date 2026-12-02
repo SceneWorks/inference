@@ -387,6 +387,9 @@ pub fn moss_dmd_components(acceleration: MossImageAcceleration) -> &'static [&'s
     match acceleration {
         MossImageAcceleration::Off => &[],
         MossImageAcceleration::Turbo4Fp32 => &[TURBO4_TRANSFORMER_COMPONENT],
+        MossImageAcceleration::Turbo8Bf16 | MossImageAcceleration::Turbo8Fp32 => {
+            &[DMD_LORA_COMPONENT]
+        }
         MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) => &[
             DMD_LORA_COMPONENT,
             DMD_TIME_COMPONENT,

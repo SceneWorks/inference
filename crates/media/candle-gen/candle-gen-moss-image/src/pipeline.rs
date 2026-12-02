@@ -60,7 +60,7 @@ impl Renderer {
             }
         }
         let mixed = mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16);
-        let adapter = if mixed {
+        let adapter = if mixed || mode.is_turbo8() {
             Some(load_weights(
                 &assets,
                 MossImageAssetRole::DmdLora,
@@ -102,7 +102,7 @@ impl Renderer {
         } else {
             None
         };
-        let dmd_report = if mixed {
+        let dmd_report = if mixed || mode.is_turbo8() {
             Some(AdapterApplyReport {
                 adapter_path: assets
                     .iter()

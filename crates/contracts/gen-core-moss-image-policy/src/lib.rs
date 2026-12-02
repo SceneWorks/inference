@@ -82,6 +82,8 @@ pub enum MossImageAcceleration {
     Off,
     Dmd(MossDmdPrecision),
     Turbo4Fp32,
+    Turbo8Bf16,
+    Turbo8Fp32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,6 +91,8 @@ pub enum MossImageAcceleration {
 enum AccelerationWire {
     Off,
     Turbo4Fp32,
+    Turbo8Bf16,
+    Turbo8Fp32,
     UnmergedBf16,
     FullFp32,
 }
@@ -100,6 +104,8 @@ impl Serialize for MossImageAcceleration {
         match self {
             Self::Off => AccelerationWire::Off,
             Self::Turbo4Fp32 => AccelerationWire::Turbo4Fp32,
+            Self::Turbo8Bf16 => AccelerationWire::Turbo8Bf16,
+            Self::Turbo8Fp32 => AccelerationWire::Turbo8Fp32,
             Self::Dmd(MossDmdPrecision::UnmergedBf16) => AccelerationWire::UnmergedBf16,
             Self::Dmd(MossDmdPrecision::FullFp32) => AccelerationWire::FullFp32,
         }
@@ -113,6 +119,8 @@ impl<'de> Deserialize<'de> for MossImageAcceleration {
         Ok(match AccelerationWire::deserialize(deserializer)? {
             AccelerationWire::Off => Self::Off,
             AccelerationWire::Turbo4Fp32 => Self::Turbo4Fp32,
+            AccelerationWire::Turbo8Bf16 => Self::Turbo8Bf16,
+            AccelerationWire::Turbo8Fp32 => Self::Turbo8Fp32,
             AccelerationWire::UnmergedBf16 => Self::Dmd(MossDmdPrecision::UnmergedBf16),
             AccelerationWire::FullFp32 => Self::Dmd(MossDmdPrecision::FullFp32),
         })
@@ -519,14 +527,18 @@ impl MossImageResolved {
         )?;
         let accelerated = matches!(options.acceleration, MossImageAcceleration::Dmd(_));
         let turbo4 = options.acceleration == MossImageAcceleration::Turbo4Fp32;
+        let turbo8 = matches!(
+            options.acceleration,
+            MossImageAcceleration::Turbo8Bf16 | MossImageAcceleration::Turbo8Fp32
+        );
         let steps = request.steps.unwrap_or(if turbo4 {
             4
-        } else if accelerated {
+        } else if accelerated || turbo8 {
             8
         } else {
             50
         });
-        let guidance = request.guidance.unwrap_or(if turbo4 {
+        let guidance = request.guidance.unwrap_or(if turbo4 || turbo8 {
             1.0
         } else if accelerated {
             0.0
@@ -575,14 +587,14 @@ impl MossImageResolved {
                 "DMD uses fixed step codes, no Euler, layer skipping or SLG",
             )?;
         }
-        if turbo4 {
+        if turbo4 || turbo8 {
             require(
                 variant == MossImageVariant::Sft,
-                "4-step turbo requires the exact SFT parent",
+                "turbo flow sampling requires the exact SFT parent",
             )?;
             require(
-                (4..=8).contains(&steps) && guidance == 1.0,
-                "4-step turbo requires 4-8 steps and guidance 1",
+                (if turbo4 { 4..=8 } else { 1..=8 }).contains(&steps) && guidance == 1.0,
+                "turbo flow sampling requires its supported step range and guidance 1",
             )?;
             require(
                 request.scheduler_shift.is_none_or(|s| s == 5.0)
@@ -592,7 +604,7 @@ impl MossImageResolved {
                     && options.uncond_skip_layers.is_none()
                     && request.pag.is_none()
                     && options.pag.is_none(),
-                "4-step turbo uses shift 5, training shift 1 and no CFG/SLG/PAG",
+                "turbo flow sampling uses shift 5, training shift 1 and no CFG/SLG/PAG",
             )?;
         }
         let pag = match effective_pag_config(request.pag.as_ref(), options.pag.as_ref())? {
@@ -617,7 +629,7 @@ impl MossImageResolved {
                 .clone()
                 .filter(|v| v != "moss_training_grid"),
             max_sequence_length: options.max_sequence_length,
-            uncond_skip_layers: if accelerated || turbo4 {
+            uncond_skip_layers: if accelerated || turbo4 || turbo8 {
                 vec![]
             } else {
                 options.uncond_skip_layers.unwrap_or_else(|| vec![22])

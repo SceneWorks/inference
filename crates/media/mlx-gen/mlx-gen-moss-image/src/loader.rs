@@ -315,7 +315,7 @@ fn snapshot_files(selection: Option<MossImageAcceleration>) -> impl Iterator<Ite
     SNAPSHOT_FILES.iter().copied().filter(move |relative| {
         *relative != "LICENSE"
             && (!relative.starts_with("transformer/")
-                || selection.is_some_and(|m| !m.is_full_fp32()))
+                || selection.is_some_and(|m| !m.uses_replacement_transformer()))
     })
 }
 fn transformer_config(
@@ -326,7 +326,7 @@ fn transformer_config(
     if selection.is_none() {
         return Ok(MossImageConfig::default());
     }
-    let assets = if selection.is_some_and(MossImageAcceleration::is_full_fp32) {
+    let assets = if selection.is_some_and(MossImageAcceleration::uses_replacement_transformer) {
         optional
     } else {
         ordinary
@@ -380,7 +380,9 @@ impl Sources {
                 )?,
             );
         }
-        if self.selection == Some(MossImageAcceleration::Turbo4Fp32)
+        if self
+            .selection
+            .is_some_and(|mode| mode == MossImageAcceleration::Turbo4Fp32 || mode.is_turbo8())
             || self
                 .ordinary
                 .iter()
@@ -421,7 +423,9 @@ impl Sources {
             .map(|asset| asset.pin.target_fingerprint().size)
             .max()
             .unwrap_or(0)
-            .max(crate::memory_strategy::PUBLISHED_SOURCE_STAGING_BYTES))
+            .max(crate::memory_strategy::published_source_staging_bytes(
+                self.selection.unwrap_or(MossImageAcceleration::Off),
+            )?))
     }
     pub(crate) fn working_set_budget(&self) -> Result<Option<u64>> {
         #[cfg(feature = "test-support")]
@@ -519,7 +523,7 @@ impl Sources {
             ));
         }
         let mode = selection.unwrap_or(MossImageAcceleration::Off);
-        let full = mode.is_full_fp32();
+        let full = mode.uses_replacement_transformer();
         if variant == MossImageVariant::Base && mode != MossImageAcceleration::Off {
             return Err(Error::Unsupported("MOSS DMD requires SFT".into()));
         }
@@ -820,7 +824,7 @@ impl Sources {
                 "MOSS prepared source mode mismatch".into(),
             ));
         }
-        let full = mode.is_full_fp32();
+        let full = mode.uses_replacement_transformer();
         let mut assets: Vec<_> = self
             .ordinary
             .iter()
@@ -902,7 +906,7 @@ impl Sources {
         for key in native_keys.iter().filter(|key| !key.ends_with(".weight")) {
             let _ = weights.get(key);
         }
-        let dtype = if mode.is_full_fp32() {
+        let dtype = if mode.uses_replacement_transformer() {
             Dtype::Float32
         } else {
             Dtype::Bfloat16
@@ -922,6 +926,10 @@ impl Sources {
             return Err(Error::Unsupported(
                 "MOSS transformer source dtype mismatch".into(),
             ));
+        }
+        drop(checks);
+        if mode == MossImageAcceleration::Turbo8Fp32 {
+            weights.cast_all(Dtype::Float32)?;
         }
         let mut model = Transformer::load(&weights, Geometry::from(&self.config))?;
         if !weights.unused_keys().is_empty() {
@@ -959,6 +967,28 @@ impl Sources {
             replacements.materialize_accessed()?;
             if !lora.unused_keys().is_empty() || !replacements.unused_keys().is_empty() {
                 return Err(Error::Unsupported("unconsumed MOSS DMD tensors".into()));
+            }
+        }
+        if mode.is_turbo8() {
+            let lora = read_weights(
+                assets
+                    .iter()
+                    .copied()
+                    .filter(|a| a.role == MossImageAssetRole::DmdLora),
+                |_| true,
+                cancel,
+            )?;
+            if lora.len() != 756 {
+                return Err(Error::Unsupported(
+                    "incomplete/extra MOSS eight-step LoRA tensors".into(),
+                ));
+            }
+            model.install_eight_step_lora(&lora, 128)?;
+            lora.materialize_accessed()?;
+            if !lora.unused_keys().is_empty() {
+                return Err(Error::Unsupported(
+                    "unconsumed MOSS eight-step LoRA tensors".into(),
+                ));
             }
         }
         model.materialize_owned(cancel)?;
@@ -1452,6 +1482,8 @@ mod cpu_tests {
         for mode in [
             MossImageAcceleration::Off,
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16),
+            MossImageAcceleration::Turbo8Bf16,
+            MossImageAcceleration::Turbo8Fp32,
         ] {
             assert!(
                 transformer_config(Some(mode), &ordinary, std::slice::from_ref(&selected)).is_err()

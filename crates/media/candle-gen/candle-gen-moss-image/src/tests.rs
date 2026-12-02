@@ -1767,6 +1767,104 @@ fn sft_sampling_choices_execute_the_native_graph_and_turbo4_is_euler() {
             );
         }
     }
+    let eight = fixture("dmd_fixture.json");
+    let mut factors = HashMap::new();
+    for (name, values) in eight["adapters"].as_object().unwrap() {
+        factors.insert(
+            format!("diffusion_model.{name}.lora_down.weight"),
+            tensor(&values["down"], DType::F32),
+        );
+        factors.insert(
+            format!("diffusion_model.{name}.lora_up.weight"),
+            tensor(&values["up"], DType::F32),
+        );
+        factors.insert(
+            format!("diffusion_model.{name}.alpha"),
+            Tensor::new(values["alpha"].as_f64().unwrap() as f32, &Device::Cpu).unwrap(),
+        );
+    }
+    let adapter = Weights::from_map(factors);
+    for mode in [
+        MossImageAcceleration::Turbo8Bf16,
+        MossImageAcceleration::Turbo8Fp32,
+    ] {
+        let dtype = if mode.is_full_fp32() {
+            DType::F32
+        } else {
+            DType::BF16
+        };
+        let parent = weights(&eight["base_weights"], dtype);
+        let adapted = Transformer::load(&parent, geometry(&eight), Some(&adapter)).unwrap();
+        let original = Transformer::load(&parent, geometry(&eight), None).unwrap();
+        let probe = tensor(&eight["noise"], dtype);
+        let ctx = tensor(&eight["conditioning"], dtype);
+        let mask = vec![1; ctx.dim(1).unwrap()];
+        let predict = |m: &Transformer| {
+            loader::tensor_f32(
+                &m.forward(&probe, 500., &ctx, &mask, &[], &CancelFlag::new())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_ne!(
+            predict(&adapted),
+            predict(&original),
+            "eight-step residual must change the original parent"
+        );
+        let conditioning = crate::text_encoder::Conditioning {
+            rows: vec![ctx],
+            receipts: vec![],
+        };
+        for sampler in ["euler", "er_sde"] {
+            for scheduler in [
+                "moss_training_grid",
+                "simple",
+                "beta",
+                "normal",
+                "sgm_uniform",
+            ] {
+                let mut req = request.clone();
+                req.steps = Some(8);
+                req.sampler = Some(sampler.into());
+                req.scheduler = Some(scheduler.into());
+                req.extensions.moss_image = Some(gen_core::MossImageExtension::from_options(
+                    MossImageOptions {
+                        acceleration: mode,
+                        ..Default::default()
+                    },
+                ));
+                let resolved = MossImageResolved::resolve(MossImageVariant::Sft, &req).unwrap();
+                let run = || {
+                    crate::pipeline::sample_graph(
+                        &adapted,
+                        None,
+                        &req,
+                        &resolved,
+                        MossImageAdvancedInputs::default(),
+                        &conditioning,
+                        None,
+                        &mut |_| {},
+                    )
+                    .unwrap()
+                };
+                let first = run();
+                let second = run();
+                let values =
+                    loader::tensor_f32(&__model_proof_output!(first.latents.contiguous()).unwrap())
+                        .unwrap();
+                assert!(values.iter().all(|v| v.is_finite()));
+                assert_eq!(
+                    values,
+                    loader::tensor_f32(&second.latents).unwrap(),
+                    "{mode:?}/{sampler}/{scheduler}"
+                );
+                assert_eq!(
+                    first.sampling,
+                    resolved.ordinary_sampling_receipt().unwrap()
+                );
+            }
+        }
+    }
     #[cfg(feature = "model-inference-proof")]
     println!("MODEL_INFERENCE_BODY_COMPLETED tests::sft_sampling_choices_execute_the_native_graph_and_turbo4_is_euler");
 }
