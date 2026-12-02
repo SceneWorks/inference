@@ -102,13 +102,13 @@
 
 #[allow(unused_imports)]
 use mlx_gen::gen_core::{
-    adapter_stack_resident_bytes, AdapterResidencyMode, Error as CoreError, MemoryAssetFacts,
-    MemoryBehaviorFixture, MemoryCalibrationIdentity, MemoryComponentKind,
+    adapter_stack_resident_bytes, AdapterResidencyMode, ComponentLifetimes, Error as CoreError,
+    MemoryAssetFacts, MemoryBehaviorFixture, MemoryCalibrationIdentity, MemoryComponentKind,
     MemoryComponentResidency, MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaKind,
     MemoryFormulaVariable, MemoryMode, MemoryNumericTier, MemoryPrerequisiteScope,
     MemoryProfileFixtures, MemoryProfileGates, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategyPrerequisite, MemoryStrategySupport, ProviderMemoryProfile,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategyPrerequisite, MemoryStrategySupport, ProviderMemoryProfile,
     ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
     RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
     RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
@@ -655,6 +655,67 @@ pub(crate) fn registered_valid_fixture(
     strategy: MemoryStrategy,
 ) -> CoreResult<Vec<MemoryBehaviorFixture>> {
     mlx_gen::gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
+}
+
+pub(crate) fn component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    let variant = Variant::from_id(provider_id).ok_or_else(|| {
+        CoreError::Unsupported(format!("{provider_id}: unknown anima provider id"))
+    })?;
+    Ok(ComponentLifetimes::from_residency_surface(
+        &crate::model::route_for(variant).structure.residency,
+    ))
+}
+
+pub(crate) fn registered_prepare_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        provider_id,
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+pub(crate) fn prepare_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        provider_id,
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+fn prepare_execution_with_cleanup(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = component_lifetimes(provider_id)?;
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(spec, contract, context),
+        cleanup,
+        provider_id,
+        contract,
+        context,
+        move |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(DitConfig::anima().num_layers)?)
+        },
+    )
 }
 
 pub(crate) fn registered_begin_request(
@@ -1306,5 +1367,14 @@ mod tests {
             &spec(LoadShape::EagerMaterialization)
         )
         .is_err());
+    }
+
+    #[test]
+    fn sw_7014_anima_execution_registry_conforms() {
+        let registry = crate::provider_registry().unwrap();
+        gen_core_testkit::memory_execution_registry_conformance(
+            &registry,
+            &spec(LoadShape::DeferredMaterialization),
+        );
     }
 }

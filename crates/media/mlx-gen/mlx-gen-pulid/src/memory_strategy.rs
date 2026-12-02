@@ -32,21 +32,21 @@ use std::path::{Path, PathBuf};
 
 #[allow(unused_imports)]
 use mlx_gen::gen_core::{
-    standard_registered_safety_check, ArtifactSeal, Error as CoreError, MemoryBehaviorFixture,
-    MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
-    MemoryFingerprintPin, MemoryFingerprintTable, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryMode, MemoryNumericTier, MemoryOptimizationAuthority, MemoryPrerequisiteScope,
-    MemoryProfileGates, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile,
-    ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
-    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
-    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
-    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
-    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
-    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RoutePrerequisiteEdge,
-    RoutePrerequisiteEmission, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
-    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
-    StagedWeightSchedule, TransformerComponent,
+    standard_registered_safety_check, ArtifactSeal, ComponentLifetimes, Error as CoreError,
+    MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryComponentKind,
+    MemoryComponentResidency, MemoryFingerprintPin, MemoryFingerprintTable, MemoryFormulaKind,
+    MemoryFormulaVariable, MemoryMode, MemoryNumericTier, MemoryOptimizationAuthority,
+    MemoryPrerequisiteScope, MemoryProfileGates, MemoryProviderContract, MemoryRequestScope,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, ProviderMemoryProfile, ResidentRequestMemory, Result as CoreResult,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
+    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
+    RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy,
+    RouteWindowSequentialOffload, StagedWeightSchedule, TransformerComponent,
 };
 use mlx_gen::{LoadSpec, WeightsSource};
 
@@ -512,6 +512,59 @@ pub fn registered_fixture(
     let mut fixture = MemoryBehaviorFixture::new(context);
     fixture.request.prompt = "weights-free PuLID memory behavior".into();
     Ok(vec![fixture])
+}
+
+pub(crate) fn component_lifetimes() -> ComponentLifetimes {
+    ComponentLifetimes::from_residency_surface(
+        &crate::pulid_flux::route_pulid_flux().structure.residency,
+    )
+}
+
+fn prepare_with_cleanup(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = component_lifetimes();
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(spec, contract, context),
+        cleanup,
+        crate::pulid_flux::MODEL_ID,
+        contract,
+        context,
+        move |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(57)?)
+        },
+    )
+}
+
+pub fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_with_cleanup(
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+pub fn prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_with_cleanup(
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
 }
 
 pub fn registered_begin_request(
@@ -1411,5 +1464,15 @@ mod sc27307_fingerprint_pins {
             production_calibration_fingerprint(&base.with_quant(mlx_gen::Quant::Nvfp4)),
             None
         );
+    }
+
+    #[test]
+    fn sw_7014_pulid_execution_registry_conforms() {
+        let registry = crate::provider_registry().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/pulid".into()))
+            .with_quant(mlx_gen::Quant::Q4)
+            .with_offload_policy(mlx_gen::OffloadPolicy::Sequential)
+            .with_load_shape(mlx_gen::LoadShape::DeferredMaterialization);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 }

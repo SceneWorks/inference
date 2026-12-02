@@ -50,13 +50,12 @@
 //! registry conformance keeps its own [`STATIC_BEHAVIOR_FINGERPRINT`] family, which never equals a
 //! production string.
 
-#[cfg(test)]
-use mlx_gen::gen_core::MemoryStrategySupport;
 use mlx_gen::gen_core::{
-    self, Error as CoreError, LoadShape, LoadSpec, MemoryAssetFacts, MemoryCalibrationIdentity,
-    MemoryFormulaVariable, MemoryMode, MemoryPrerequisiteScope, MemoryProviderContract,
-    MemoryRequestScope, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    ResidentRequestMemory, RouteMemoryRuntimeFacts, TransformerComponent,
+    self, ComponentLifetimes, Error as CoreError, LoadShape, LoadSpec, MemoryAssetFacts,
+    MemoryCalibrationIdentity, MemoryFormulaVariable, MemoryMode, MemoryPrerequisiteScope,
+    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunHandle,
+    MemorySafetyDecision, MemoryStrategy, ResidentRequestMemory, RouteMemoryRuntimeFacts,
+    TransformerComponent,
 };
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::{GenerationRequest, OffloadPolicy};
@@ -513,6 +512,66 @@ pub(crate) fn registered_fixture(
     strategy: MemoryStrategy,
 ) -> mlx_gen::gen_core::Result<Vec<mlx_gen::gen_core::MemoryBehaviorFixture>> {
     mlx_gen::gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
+}
+
+pub(crate) fn component_lifetimes(
+    provider_id: &str,
+) -> mlx_gen::gen_core::Result<ComponentLifetimes> {
+    Ok(ComponentLifetimes::from_residency_surface(
+        &route_for(provider_id)?.structure.residency,
+    ))
+}
+
+fn prepare_execution_with_cleanup(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let provider = provider_static(&contract.provider_id)?;
+    let lifetimes = component_lifetimes(provider)?;
+    let blocks = match variant_for(provider)? {
+        Sd3Variant::Large | Sd3Variant::LargeTurbo => LARGE_NUM_LAYERS,
+        Sd3Variant::Medium => MEDIUM_NUM_LAYERS,
+    };
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(spec, contract, context),
+        cleanup,
+        provider,
+        contract,
+        context,
+        move |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(blocks)?)
+        },
+    )
+}
+
+pub(crate) fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+pub(crate) fn prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
 }
 
 fn begin_request_with_cleanup(

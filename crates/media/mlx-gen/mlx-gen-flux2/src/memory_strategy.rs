@@ -9,14 +9,14 @@
 //! calibration coefficients never live in a provider.
 
 use mlx_gen::gen_core::{
-    self, standard_memory_strategy_safety_check, AdapterResidencyMode, Error as CoreError,
-    LoadShape, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture, MemoryBehaviorRoute,
-    MemoryBudget, MemoryCacheState, MemoryCalibrationIdentity, MemoryComponentKind,
-    MemoryComponentResidency, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
-    MemoryOptimizationAuthority, MemoryPrerequisiteScope, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategySupport, Quant, RouteMemoryDerivationMode,
-    RouteMemoryRuntimeFacts, TransformerComponent,
+    self, standard_memory_strategy_safety_check, AdapterResidencyMode, ComponentLifetimes,
+    Error as CoreError, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture,
+    MemoryBehaviorRoute, MemoryBudget, MemoryCacheState, MemoryCalibrationIdentity,
+    MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryMode,
+    MemoryNumericTier, MemoryOptimizationAuthority, MemoryPrerequisiteScope,
+    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
+    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, Quant,
+    RouteMemoryDerivationMode, RouteMemoryRuntimeFacts, TransformerComponent,
 };
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::{GenerationRequest, OffloadPolicy, WeightsSource};
@@ -751,6 +751,100 @@ fn dev_control_fixture(
         scale: None,
     }];
     Ok(fixture)
+}
+
+pub(crate) fn component_lifetimes(
+    provider_id: &str,
+) -> mlx_gen::gen_core::Result<ComponentLifetimes> {
+    let residency = match provider_id {
+        FLUX2_DEV_ID => Flux2Variant::Dev.route_record().structure.residency,
+        FLUX2_DEV_EDIT_ID => Flux2Variant::DevEdit.route_record().structure.residency,
+        FLUX2_DEV_CONTROL_ID => Flux2Variant::Dev.route_record().structure.residency,
+        crate::config::FLUX2_KLEIN_9B_ID => {
+            Flux2Variant::Klein9b.route_record().structure.residency
+        }
+        crate::config::FLUX2_KLEIN_9B_EDIT_ID => {
+            Flux2Variant::Klein9bEdit.route_record().structure.residency
+        }
+        crate::config::FLUX2_KLEIN_9B_KV_EDIT_ID => {
+            Flux2Variant::Klein9bKvEdit
+                .route_record()
+                .structure
+                .residency
+        }
+        other => {
+            return Err(CoreError::Unsupported(format!(
+                "unknown FLUX.2 memory provider {other}"
+            )));
+        }
+    };
+    Ok(ComponentLifetimes::from_residency_surface(&residency))
+}
+
+pub(crate) fn registered_dev_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
+    let tier = crate::model::effective_dev_memory_numeric_tier(spec, &contract.provider_id)?;
+    prepare_dev_execution_with_cleanup(
+        contract,
+        context,
+        tier,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+pub(crate) fn prepare_dev_execution(
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    expected_tier: MemoryNumericTier,
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
+    prepare_dev_execution_with_cleanup(
+        contract,
+        context,
+        expected_tier,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+fn prepare_dev_execution_with_cleanup(
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    expected_tier: MemoryNumericTier,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
+    let decision = match contract.provider_id.as_str() {
+        FLUX2_DEV_ID => dev_t2i_safety_check(contract, context, expected_tier),
+        FLUX2_DEV_EDIT_ID => safety_check(contract, context, expected_tier),
+        FLUX2_DEV_CONTROL_ID => dev_control_safety_check(contract, context, expected_tier),
+        provider => MemorySafetyDecision::Reject {
+            reason: format!("unknown FLUX.2 Dev memory provider {provider}"),
+        },
+    };
+    let provider_id = match contract.provider_id.as_str() {
+        FLUX2_DEV_ID => FLUX2_DEV_ID,
+        FLUX2_DEV_EDIT_ID => FLUX2_DEV_EDIT_ID,
+        FLUX2_DEV_CONTROL_ID => FLUX2_DEV_CONTROL_ID,
+        provider => {
+            return Err(CoreError::Unsupported(format!(
+                "unknown FLUX.2 Dev memory provider {provider}"
+            )));
+        }
+    };
+    let lifetimes = component_lifetimes(provider_id)?;
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        decision,
+        cleanup,
+        provider_id,
+        contract,
+        context,
+        move |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(48)?)
+        },
+    )
 }
 
 pub(crate) fn registered_dev_begin_request(
@@ -1502,6 +1596,55 @@ fn executable_klein_fixture(context: MemoryRunContext) -> mlx_gen::gen_core::Mem
     };
     fixture.request.features.phases = None;
     fixture
+}
+
+pub(crate) fn registered_klein_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_klein_execution_with_cleanup(
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+pub(crate) fn prepare_klein_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_klein_execution_with_cleanup(
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+fn prepare_klein_execution_with_cleanup(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let expected_tier = klein_expected_tier(&contract.provider_id, spec)?;
+    let provider_id = klein_provider_static(&contract.provider_id)?;
+    let lifetimes = component_lifetimes(provider_id)?;
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        klein_safety_check(spec, contract, context, expected_tier),
+        cleanup,
+        provider_id,
+        contract,
+        context,
+        move |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(32)?)
+        },
+    )
 }
 
 pub(crate) fn registered_klein_begin_request(
@@ -2858,5 +3001,14 @@ mod tests {
             registered_klein_fixture(&pid_spec, &pid, MemoryStrategy::BoundedDecode).unwrap();
         assert!(fixtures.iter().any(|fixture| !fixture.context.use_pid));
         assert!(fixtures.iter().any(|fixture| fixture.context.use_pid));
+    }
+
+    #[test]
+    fn sw_7014_flux2_execution_registry_conforms() {
+        let registry = crate::provider_registry().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/flux2".into()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 }

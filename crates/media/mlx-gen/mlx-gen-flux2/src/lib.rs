@@ -332,11 +332,12 @@ mod explicit_registry_tests {
     #[test]
     fn sw6946_flux2_m3_non_square_plain_img2img_low_res_start_fixture_and_pricing() {
         use mlx_gen::gen_core::{
-            memory_strategy::trace_planned_low_res_scope_lifecycle,
+            memory_strategy::trace_planned_low_res_phase_lifecycle,
             sampling::{compute_mu, image_seq_len, init_time_step},
             CancelFlag, Conditioning, GenerationRequest, Image, LoadShape, LoadSpec,
-            LowResStartSpec, MemoryBehaviorRoute, MemoryMode, MemorySafetyDecision, MemoryStrategy,
-            OffloadPolicy, WeightsSource, FLUX2_PACKED_LATENT_SPACE,
+            LowResStartSpec, MemoryBehaviorRoute, MemoryMode, MemoryRunOutcome,
+            MemorySafetyDecision, MemoryStrategy, OffloadPolicy, WeightsSource,
+            FLUX2_PACKED_LATENT_SPACE,
         };
 
         let registry = super::provider_registry().unwrap();
@@ -522,14 +523,14 @@ mod explicit_registry_tests {
             MemorySafetyDecision::Reject { .. }
         ));
 
-        let mut dev_scope = crate::memory_strategy::registered_dev_begin_request(
+        let mut dev_handle = crate::memory_strategy::registered_dev_prepare_execution(
             &dev_eager_spec,
             &dev_contract,
             &dev_img2img_ctx,
         )
         .unwrap()
-        .expect("staged Dev img2img scope");
-        let dev_m3_req = GenerationRequest {
+        .expect("staged Dev img2img execution handle");
+        let mut dev_m3_req = GenerationRequest {
             prompt: "a brass astrolabe on a wooden desk".into(),
             width: 1024,
             height: 768,
@@ -545,20 +546,25 @@ mod explicit_registry_tests {
             },
             ..Default::default()
         };
+        dev_handle.apply_to_request(&mut dev_m3_req).unwrap();
         let dev_plan = registry
             .compile_render_plan(super::FLUX2_DEV_ID, &dev_eager_spec, &dev_m3_req)
             .unwrap()
             .unwrap();
-        let events = trace_planned_low_res_scope_lifecycle(
-            &dev_plan,
-            &CancelFlag::new(),
-            dev_scope.as_mut(),
-            None,
-            None,
-            None,
-        )
-        .expect("Dev img2img low_res_start scope lifecycle");
+        let events = {
+            let mut dev_observer = dev_handle.execution().observer();
+            trace_planned_low_res_phase_lifecycle(
+                &dev_plan,
+                &CancelFlag::new(),
+                &mut dev_observer,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("Dev img2img low_res_start phase lifecycle");
         assert!(!events.is_empty());
+        dev_handle.finish(MemoryRunOutcome::Complete).unwrap();
     }
 }
 

@@ -887,7 +887,7 @@ impl Flux1 {
         )
     }
 
-    fn generate_with_prepared_injector_planned_with_execution<
+    pub fn generate_with_prepared_injector_planned_with_execution<
         I: crate::transformer::DitImageInjector,
     >(
         &self,
@@ -1176,7 +1176,7 @@ impl Flux1 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn generate_with_prepared_injector_cfg_planned_with_execution<
+    pub fn generate_with_prepared_injector_cfg_planned_with_execution<
         I: crate::transformer::DitImageInjector,
     >(
         &self,

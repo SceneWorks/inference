@@ -1183,7 +1183,29 @@ impl Generator for Chroma {
         scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
-        let output = self.generate_planned_impl(req, plan, scope, on_progress)?;
+        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
+        let observer = scope_observer
+            .as_mut()
+            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
+        let output = self.generate_planned_with_observer(req, plan, None, observer, on_progress)?;
+        let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
+        report.low_res_start = plan.low_res_start_execution_report("bf16", 2, "base_dit")?;
+        Ok(report)
+    }
+
+    fn generate_planned_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &mlx_gen::gen_core::RenderPlan,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        let output =
+            self.generate_planned_with_observer(req, plan, execution, observer, on_progress)?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.low_res_start = plan.low_res_start_execution_report("bf16", 2, "base_dit")?;
         Ok(report)
@@ -1208,13 +1230,22 @@ impl Generator for Chroma {
         crate::memory_strategy::begin_request(&self.loaded_spec, &self.memory_strategy, context)
     }
 
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &mlx_gen::gen_core::MemoryRunContext,
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(&self.loaded_spec, &self.memory_strategy, context)
+    }
+
     fn generate_with_execution_report(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-        self.generate_planned_with_execution_report(req, &plan, None, on_progress)
+        self.generate_planned_with_execution(req, &plan, None, None, on_progress)
     }
 
     fn generate_planned_with_execution_report(
@@ -1224,11 +1255,27 @@ impl Generator for Chroma {
         scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        mlx_gen::image_execution::complete_planned_image_report(
+        let mut scope_observer = scope.map(mlx_gen::gen_core::LegacyScopePhaseObserver);
+        let observer = scope_observer
+            .as_mut()
+            .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver);
+        self.generate_planned_with_execution(req, plan, None, observer, on_progress)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &mlx_gen::gen_core::RenderPlan,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        mlx_gen::image_execution::complete_planned_image_report_with_execution(
             self,
             req,
             plan,
-            scope,
+            execution,
+            observer,
             on_progress,
             || {
                 mlx_gen::image_execution::policy_debug(
@@ -1257,11 +1304,12 @@ impl Chroma {
         validate_request_for_variant(self.variant, req)
     }
 
-    fn generate_planned_impl(
+    fn generate_planned_with_observer(
         &self,
         req: &GenerationRequest,
         plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         plan.check_request(&self.descriptor, req)?;
@@ -1283,11 +1331,27 @@ impl Chroma {
             &self.memory_strategy,
         )?;
         mlx_gen::image_execution::policy_debug("chroma.tiling", &tiling);
-        let run = mlx_gen::gen_core::RenderRun::new(plan, &req.cancel, scope);
-
-        self.residency.run_request_scoped(
+        let lifetimes = crate::memory_strategy::component_lifetimes(self.descriptor.id)?;
+        let driver = self.residency.stage_driver(
+            execution,
+            lifetimes,
             rung_plan.stage_residency,
             rung_plan.streamable,
+        )?;
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(exec.observer()),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver),
+        };
+        let run =
+            mlx_gen::gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+
+        driver.run_two_phase(
             &req.cancel,
             req.use_pid(),
             on_progress,
@@ -1470,7 +1534,7 @@ pub(crate) fn component_footprint(
 }
 
 macro_rules! memory_registration {
-    ($registration:ident, $behavior:ident, $provider_id:expr) => {
+    ($registration:ident, $behavior:ident, $execution:ident, $provider_id:expr) => {
         pub(crate) const $registration: mlx_gen::gen_core::MemoryRegistration =
             mlx_gen::gen_core::MemoryRegistration {
                 provider_id: $provider_id,
@@ -1483,22 +1547,31 @@ macro_rules! memory_registration {
                 valid_fixtures: crate::memory_strategy::registered_fixture,
                 begin_request: crate::memory_strategy::registered_begin_request,
             };
+        pub(crate) const $execution: mlx_gen::gen_core::MemoryExecutionRegistration =
+            mlx_gen::gen_core::MemoryExecutionRegistration {
+                provider_id: $provider_id,
+                valid_fixtures: crate::memory_strategy::registered_fixture,
+                prepare_execution: crate::memory_strategy::registered_prepare_execution,
+            };
     };
 }
 
 memory_registration!(
     HD_MEMORY_REGISTRATION,
     HD_MEMORY_BEHAVIOR,
+    HD_MEMORY_EXECUTION,
     crate::CHROMA1_HD_ID
 );
 memory_registration!(
     BASE_MEMORY_REGISTRATION,
     BASE_MEMORY_BEHAVIOR,
+    BASE_MEMORY_EXECUTION,
     crate::CHROMA1_BASE_ID
 );
 memory_registration!(
     FLASH_MEMORY_REGISTRATION,
     FLASH_MEMORY_BEHAVIOR,
+    FLASH_MEMORY_EXECUTION,
     crate::CHROMA1_FLASH_ID
 );
 
@@ -1511,7 +1584,8 @@ pub fn route_hd() -> mlx_gen::gen_core::RouteRecord {
     .with_render_plan(|spec, req| compile_base(ChromaVariant::Hd, spec, req))
     .with_memory_registration(HD_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(HD_MEMORY_BEHAVIOR);
+    .with_memory_behavior_registration(HD_MEMORY_BEHAVIOR)
+    .with_memory_execution_registration(HD_MEMORY_EXECUTION);
     route
 }
 
@@ -1524,7 +1598,8 @@ pub fn route_base() -> mlx_gen::gen_core::RouteRecord {
     .with_render_plan(|spec, req| compile_base(ChromaVariant::Base, spec, req))
     .with_memory_registration(BASE_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR);
+    .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR)
+    .with_memory_execution_registration(BASE_MEMORY_EXECUTION);
     route
 }
 
@@ -1537,7 +1612,8 @@ pub fn route_flash() -> mlx_gen::gen_core::RouteRecord {
     .with_render_plan(|spec, req| compile_base(ChromaVariant::Flash, spec, req))
     .with_memory_registration(FLASH_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(FLASH_MEMORY_BEHAVIOR);
+    .with_memory_behavior_registration(FLASH_MEMORY_BEHAVIOR)
+    .with_memory_execution_registration(FLASH_MEMORY_EXECUTION);
     route
 }
 
@@ -1827,12 +1903,14 @@ mod tests {
         )
         .expect("weights-free residency");
 
+        let lifetimes = crate::memory_strategy::component_lifetimes(crate::CHROMA1_HD_ID)
+            .expect("chroma component lifetimes");
         let run = |component: Option<TransformerComponent>| {
             scope.set(component);
             residency
-                .run_request_scoped(
-                    true,
-                    component.is_some(),
+                .stage_driver(None, lifetimes.clone(), true, component.is_some())
+                .expect("stage driver")
+                .run_two_phase(
                     &CancelFlag::new(),
                     false,
                     &mut |_| {},

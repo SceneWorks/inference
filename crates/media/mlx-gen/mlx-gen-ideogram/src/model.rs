@@ -165,7 +165,8 @@ pub fn route_quality() -> RouteRecord {
             .with_footprint(component_footprint)
             .with_memory_registration(QUALITY_MEMORY_REGISTRATION)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-            .with_memory_behavior_registration(QUALITY_MEMORY_BEHAVIOR),
+            .with_memory_behavior_registration(QUALITY_MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(QUALITY_MEMORY_EXECUTION),
     }
 }
 
@@ -193,7 +194,8 @@ pub fn route_turbo() -> RouteRecord {
     .with_footprint(component_footprint)
     .with_memory_registration(TURBO_MEMORY_REGISTRATION)
     .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
-    .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR);
+    .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR)
+    .with_memory_execution_registration(TURBO_MEMORY_EXECUTION);
     route
 }
 
@@ -466,11 +468,39 @@ impl Generator for Ideogram4 {
         )
     }
 
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &mlx_gen::gen_core::MemoryRunContext,
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(
+            self.descriptor.id,
+            &self.memory_strategy,
+            self.precision,
+            self.quant,
+            context,
+        )
+    }
+
     fn generate_with_execution_report(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        _observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         mlx_gen::image_execution::complete_image_report_attempt(
             self.descriptor(),
             &req.cancel,
@@ -487,7 +517,7 @@ impl Generator for Ideogram4 {
                 );
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_observed(req, &mut progress)
+                self.generate_observed_with_execution(req, execution, &mut progress)
                     .map(mlx_gen::gen_core::GenerationReport::from_output)
             },
         )
@@ -500,7 +530,17 @@ impl Ideogram4 {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
-        self.generate_impl(req, on_progress).map_err(Into::into)
+        self.generate_observed_with_execution(req, None, on_progress)
+    }
+
+    fn generate_observed_with_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<GenerationOutput> {
+        self.generate_impl_with_execution(req, execution, on_progress)
+            .map_err(Into::into)
     }
 }
 
@@ -510,11 +550,13 @@ impl Ideogram4 {
     /// bridges the tail into [`gen_core::Error`] (epic 3720).
     /// The staged residency lifecycle (tokenize + Qwen3-VL encode → **drop the TE** under `Sequential`
     /// → load the two DiTs + VAE + optional PiD → edit-prep/denoise/decode → free the heavy bundle) is
-    /// driven by the shared [`Residency::run`] seam (sc-10840), which owns the eval/drop/clear
-    /// discipline, the stage-boundary cancel checks, and the error-safe cache flush.
-    fn generate_impl(
+    /// driven by the shared [`ResidencyStageDriver::run_two_phase`] seam (`SW-7014`), which owns
+    /// the eval/drop/clear discipline, the stage-boundary cancel checks, and the error-safe cache
+    /// flush.
+    fn generate_impl_with_execution(
         &self,
         req: &GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         validate_request(&self.descriptor.capabilities, req)?;
@@ -533,8 +575,15 @@ impl Ideogram4 {
         // Edit (img2img / inpaint): resolve a source `Reference` (+ optional `Mask`); the VAE encode
         // happens in the heavy render closure (the VAE is a heavy-phase component). `None` → T2I.
         let edit = resolve_edit(req)?;
+        let lifetimes = crate::memory_strategy::component_lifetimes(self.descriptor.id)?;
+        let driver = self.residency.stage_driver(
+            execution,
+            lifetimes,
+            self.residency.is_sequential(),
+            false,
+        )?;
 
-        self.residency.run(
+        driver.run_two_phase(
             &req.cancel,
             req.use_pid(),
             on_progress,
@@ -773,6 +822,27 @@ pub(crate) const TURBO_MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistr
         valid_fixtures: crate::memory_strategy::registered_valid_fixture,
         begin_request: |spec, contract, context| {
             crate::memory_strategy::registered_begin_request(
+                MODEL_ID_TURBO,
+                spec,
+                contract,
+                context,
+            )
+        },
+    };
+pub(crate) const QUALITY_MEMORY_EXECUTION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
+        provider_id: MODEL_ID,
+        valid_fixtures: crate::memory_strategy::registered_valid_fixture,
+        prepare_execution: |spec, contract, context| {
+            crate::memory_strategy::registered_prepare_execution(MODEL_ID, spec, contract, context)
+        },
+    };
+pub(crate) const TURBO_MEMORY_EXECUTION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
+        provider_id: MODEL_ID_TURBO,
+        valid_fixtures: crate::memory_strategy::registered_valid_fixture,
+        prepare_execution: |spec, contract, context| {
+            crate::memory_strategy::registered_prepare_execution(
                 MODEL_ID_TURBO,
                 spec,
                 contract,

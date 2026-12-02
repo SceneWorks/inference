@@ -62,11 +62,11 @@
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 use mlx_gen::gen_core::{
     self, adapter_stack_resident_bytes, standard_memory_strategy_safety_check,
-    AdapterResidencyMode, Error as CoreError, LoadShape, LoadSpec, MemoryCalibrationIdentity,
-    MemoryComponentKind, MemoryMode, MemoryNumericTier, MemoryPhase, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory, RouteMemoryRuntimeFacts,
-    TransformerComponent,
+    AdapterResidencyMode, ComponentLifetimes, Error as CoreError, LoadShape, LoadSpec,
+    MemoryCalibrationIdentity, MemoryComponentKind, MemoryMode, MemoryNumericTier, MemoryPhase,
+    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
+    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
+    ResidentRequestMemory, RouteMemoryRuntimeFacts, TransformerComponent,
 };
 #[cfg(test)]
 use mlx_gen::gen_core::{
@@ -955,6 +955,63 @@ fn begin_request_with_cleanup(
             mlx_gen::request_scope::selected_transformer_window(contract, context);
         Ok(config)
     })
+}
+
+pub(crate) fn component_lifetimes(
+    provider_id: &str,
+) -> mlx_gen::gen_core::Result<ComponentLifetimes> {
+    let variant = variant_for(provider_id)?;
+    Ok(ComponentLifetimes::from_residency_surface(
+        &variant.route_record().structure.residency,
+    ))
+}
+
+fn prepare_execution_with_cleanup(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let provider = provider_static(&contract.provider_id)?;
+    let lifetimes = component_lifetimes(provider)?;
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(spec, contract, context),
+        cleanup,
+        provider,
+        contract,
+        context,
+        move |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(window_stack_depth())?)
+        },
+    )
+}
+
+pub(crate) fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+pub(crate) fn prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
 }
 
 pub(crate) fn registered_begin_request(
@@ -2228,6 +2285,15 @@ mod tests {
         assert_eq!(window_stack_depth(), cfg.num_single_layers);
         assert!(window_stack_depth() >= cfg.num_layers);
         assert!(window_stack_depth() >= mlx_gen::towers::t5::T5_BLOCKS);
+    }
+
+    #[test]
+    fn sw_7014_chroma_execution_registry_conforms() {
+        let registry = crate::provider_registry().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/chroma".into()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 }
 

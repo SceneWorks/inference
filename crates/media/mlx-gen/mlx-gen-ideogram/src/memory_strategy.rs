@@ -35,17 +35,17 @@
 //! namespace, which can never equal a production string.
 
 use mlx_gen::gen_core::{
-    standard_safety_check, Error as CoreError, MemoryCalibrationIdentity, MemoryFingerprintTable,
-    MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaVariable, MemoryNumericTier,
-    MemoryProfileFixtures, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile, Result as CoreResult,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
-    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
-    RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
-    StagedWeightSchedule,
+    standard_safety_check, ComponentLifetimes, Error as CoreError, MemoryCalibrationIdentity,
+    MemoryFingerprintTable, MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaVariable,
+    MemoryNumericTier, MemoryProfileFixtures, MemoryProviderContract, MemoryRequestScope,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile,
+    Result as CoreResult, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RoutePhaseFactsSpec, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
+    RouteSynchronizedPhaseRelease, StagedWeightSchedule,
 };
 use mlx_gen::{LoadSpec, OffloadPolicy, Precision, Quant, WeightsSource};
 
@@ -553,6 +553,66 @@ fn refuse_decode(provider_id: &str, edge: u32, overlap: u32) -> CoreError {
         "{provider_id}: bounded decode is not implemented (rung 2 is declared Missing; requested \
          edge {edge} overlap {overlap})"
     ))
+}
+
+pub(crate) fn component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    Ok(ComponentLifetimes::from_residency_surface(
+        &route_for_provider(provider_id)?.structure.residency,
+    ))
+}
+
+fn prepare_execution_with_cleanup(
+    provider_id: &'static str,
+    safety: MemorySafetyDecision,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = component_lifetimes(provider_id)?;
+    let blocks = Ideogram4DitConfig::v4().num_layers.max(0) as usize;
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety,
+        cleanup,
+        provider_id,
+        contract,
+        context,
+        move |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(blocks)?)
+        },
+    )
+}
+
+pub(crate) fn registered_prepare_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        provider_id,
+        registered_safety_check(spec, contract, context),
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+pub(crate) fn prepare_execution(
+    provider_id: &'static str,
+    contract: &MemoryProviderContract,
+    precision: Precision,
+    quant: Option<Quant>,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        provider_id,
+        safety_check(contract, precision, quant, context),
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
 }
 
 fn begin_request_with_cleanup(
@@ -1094,5 +1154,13 @@ mod sc27307_fingerprint_pins {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn sw_7014_ideogram_execution_registry_conforms() {
+        let registry = crate::provider_registry().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/ideogram".into()))
+            .with_offload_policy(OffloadPolicy::Sequential);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 }
