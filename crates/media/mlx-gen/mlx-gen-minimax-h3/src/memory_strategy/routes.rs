@@ -324,14 +324,6 @@ pub fn begin_request(
     )
 }
 
-/// The shared MLX Bf16/Q4/Q8 witness set: this provider ships all three tiers and both eager and
-/// deferred (sc-18662) materialization shapes, so no selector filter is needed. A local name (the
-/// wan/ltx idiom) so the fixture registration spells identically across the two backends for the
-/// cross-backend geometry gate.
-pub(super) fn memory_contract_surface_specs() -> Vec<mlx_gen::gen_core::MemoryContractSurfaceSpec> {
-    mlx_gen::gen_core::mlx_memory_contract_surface_specs()
-}
-
 /// Request-only sparse estimate; off leaves the dense memory contract byte-for-byte unchanged.
 pub fn veda_workspace_bound(
     req: mlx_gen::gen_core::veda::workspace::Request<'_>,

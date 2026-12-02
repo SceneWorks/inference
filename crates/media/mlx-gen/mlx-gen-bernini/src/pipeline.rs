@@ -194,6 +194,7 @@ pub fn route_renderer() -> RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: ProductLimits {
@@ -221,15 +222,7 @@ pub fn route_renderer() -> RouteRecord {
         bindings: RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
             .with_footprint(component_footprint)
             .with_memory_registration(crate::memory_strategy::RENDERER_MEMORY_REGISTRATION)
-            .with_memory_fixture(
-                mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-                |spec| {
-                    crate::memory_strategy::weights_free_memory_strategy_contract(
-                        crate::memory_strategy::RENDERER_ID,
-                        spec,
-                    )
-                },
-            )
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_behavior_registration(crate::memory_strategy::RENDERER_MEMORY_BEHAVIOR),
     }
 }

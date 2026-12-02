@@ -1,7 +1,8 @@
 use super::*;
 use mlx_gen::gen_core::{
-    MemoryBudget, MemoryCacheState, MemoryProviderContract, MemoryRunOutcome, MemorySelection,
-    MemoryStrategyParameters, Precision, ProviderRegistryBuilder,
+    MemoryBackendRealization, MemoryBudget, MemoryCacheState, MemoryFormulaKind,
+    MemoryProviderContract, MemoryRunOutcome, MemorySelection, MemoryStrategyParameters, Precision,
+    ProviderRegistryBuilder,
 };
 use mlx_gen::GenerationRequest;
 use std::path::Path;
@@ -813,7 +814,7 @@ fn resolved_contract_is_declared_and_not_the_compatibility_default() {
     assert!(contract.lifecycle.synchronized_phase_release);
 }
 
-/// The registration is wired end to end: removing any one of the three lines, or misspelling
+/// The registration is wired end to end: removing any one of the lines, or misspelling
 /// the provider id on any of them, fails `build()`.
 #[test]
 fn the_three_memory_registrations_are_present_and_id_matched() {
@@ -826,10 +827,8 @@ fn the_three_memory_registrations_are_present_and_id_matched() {
                 .any(|r| r.provider_id == MODEL_ID),
         ),
         (
-            "contract fixture",
-            registry
-                .memory_contract_fixture_registrations()
-                .any(|r| r.provider_id == MODEL_ID),
+            "route memory contract",
+            crate::model::route().structure.memory_contract.is_some(),
         ),
         (
             "behavior",
@@ -862,7 +861,7 @@ fn the_three_memory_registrations_are_present_and_id_matched() {
 fn contract_reports_its_own_provider_id() {
     assert_eq!(declared().provider_id, MODEL_ID);
     assert_eq!(MEMORY_REGISTRATION.provider_id, MODEL_ID);
-    assert_eq!(MEMORY_CONTRACT_FIXTURE.provider_id, MODEL_ID);
+    assert_eq!(crate::model::route().route_id, MODEL_ID);
     assert_eq!(MEMORY_BEHAVIOR.provider_id, MODEL_ID);
 }
 
@@ -884,7 +883,7 @@ fn registry_conformance_drives_every_implemented_rung_weights_free() {
 #[test]
 fn fixture_contract_is_weights_free_and_matches_the_route_declaration() {
     let spec = weightless_spec();
-    let fixture = (MEMORY_CONTRACT_FIXTURE.contract)(&spec).expect("fixture contract");
+    let fixture = weights_free_contract(&spec).expect("fixture contract");
     assert_eq!(fixture.asset_facts, MemoryAssetFacts::default());
     let production = (MEMORY_REGISTRATION.contract)(&spec).expect("production contract");
     assert_eq!(fixture.strategies, production.strategies);

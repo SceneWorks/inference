@@ -194,13 +194,18 @@
 
 use mlx_gen::gen_core::{
     safetensors_path_bytes, standard_memory_behavior_context, AdapterResidencyMode,
-    Error as CoreError, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBackendRealization,
-    MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryComponentKind,
-    MemoryComponentResidency, MemoryFormulaKind, MemoryFormulaVariable, MemoryGeometry,
-    MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier, MemoryParameterRanges, MemoryPhase,
-    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability, MemoryStrategySupport,
-    ResidentRequestMemory, TransformerComponent, WeightsSource,
+    Error as CoreError, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture,
+    MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
+    MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryParameterRanges,
+    MemoryPhase, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
+    RouteStaticArchitectureFacts, RouteStaticComponentResidency, RouteStaticResidentComponent,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, TransformerComponent, WeightsSource,
 };
 
 // sc-27342: the measured constants, component byte accounting, contract assembly and route
@@ -323,14 +328,6 @@ pub const MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
         provider_id: MODEL_ID,
         contract: contract_for,
         safety_check,
-    };
-
-/// The weights-free contract fixture catalog conformance resolves instead of [`contract_for`].
-pub const MEMORY_CONTRACT_FIXTURE: mlx_gen::gen_core::MemoryContractFixtureRegistration =
-    mlx_gen::gen_core::MemoryContractFixtureRegistration {
-        provider_id: MODEL_ID,
-        contract: weights_free_contract,
-        surface_specs: memory_contract_surface_specs,
     };
 
 /// The executable behavior seam every optimized implemented rung must have.

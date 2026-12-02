@@ -371,21 +371,6 @@ impl ComponentBytes {
         })
     }
 
-    /// The declaration-only footprint: no filesystem, no resolved tier, and therefore the
-    /// architecture's own bf16 figure for the sub-stack.
-    pub(super) fn weights_free() -> Self {
-        Self {
-            text_encoder: 0,
-            dit: 0,
-            adaln: ADALN_EVICTED_BYTES,
-            pruning: None,
-            video_vae: 0,
-            audio_vae: 0,
-            overlay: 0,
-            native_quant: None,
-        }
-    }
-
     /// The two decoders are one contract field; H3 is the first family with two of them.
     pub(super) fn decoder(&self) -> u64 {
         self.video_vae.saturating_add(self.audio_vae)

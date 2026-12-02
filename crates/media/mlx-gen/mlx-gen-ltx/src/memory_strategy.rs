@@ -23,13 +23,18 @@
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 use mlx_gen::gen_core::{
     self, AdapterKind, AdapterResidencyMode, LoadShape, LoadSpec, MemoryAssetFacts,
-    MemoryBackendRealization, MemoryBehaviorFixture, MemoryBehaviorRoute,
-    MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency, MemoryFormulaKind,
-    MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier,
-    MemoryParameterRanges, MemoryPhase, MemoryPrerequisiteScope, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability, MemoryStrategyPrerequisite,
-    MemoryStrategySupport, Quant, ResidentRequestMemory, WeightsSource,
+    MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryComponentKind,
+    MemoryComponentResidency, MemoryContractSurfaceSelector, MemoryContractSurfaceTier,
+    MemoryFormulaVariable, MemoryMode, MemoryNumericTier, MemoryPrerequisiteScope,
+    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
+    MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy,
+    Quant, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
+    RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease, WeightsSource,
 };
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::{GenerationRequest, Result};
@@ -660,29 +665,132 @@ fn admitted_reference_axis(overlay: Option<&str>) -> Option<&str> {
         .find(|axis| axis.starts_with("reference:image:"))
 }
 
-fn strategies() -> Vec<MemoryStrategyCapability> {
-    MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| MemoryStrategyCapability {
-            strategy,
-            support: match strategy {
-                MemoryStrategy::Resident
-                | MemoryStrategy::StagedResidency
-                | MemoryStrategy::BoundedDecode => MemoryStrategySupport::Implemented,
-                MemoryStrategy::BoundedAttention | MemoryStrategy::BoundedTransformerResidency => {
-                    MemoryStrategySupport::Missing
-                }
-            },
-            parameters: match strategy {
-                MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                    decode_tile_edges: decode_tile_edges(),
-                    decode_overlaps: vec![DECODE_OVERLAP],
-                    ..Default::default()
-                },
-                _ => MemoryParameterRanges::default(),
-            },
-        })
-        .collect()
+pub(crate) const LTX_DECODE_TILE_EDGES: [u32; 8] = {
+    let src = crate::pipeline::LTX_VAE_SPATIAL_PX;
+    let mut out = [0_u32; 8];
+    let mut i = 0;
+    while i < src.len() {
+        out[i] = src[i] as u32;
+        i += 1;
+    }
+    out
+};
+
+pub(crate) const LTX_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+
+const LTX_2_3_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q8,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q8,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+];
+
+pub(crate) const LTX_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::FrameCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::OverlayBytes,
+    MemoryFormulaVariable::DecodeTileArea,
+];
+
+const LTX_2_3_PREREQUISITES: &[RoutePrerequisiteEdge] = &[RoutePrerequisiteEdge {
+    strategy: MemoryStrategy::BoundedDecode,
+    prerequisite: MemoryStrategy::StagedResidency,
+    scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+    emission: RoutePrerequisiteEmission::Always,
+}];
+
+pub(crate) fn ltx_static_architecture_facts() -> RouteStaticArchitectureFacts {
+    let dit = crate::config::LtxConfig::video_only_defaults();
+    RouteStaticArchitectureFacts {
+        attention_heads: mlx_gen::architecture_facts::axis(dit.num_attention_heads),
+        head_dim: mlx_gen::architecture_facts::axis(dit.attention_head_dim),
+        transformer_blocks: mlx_gen::architecture_facts::axis(dit.num_layers),
+        patch_size: None,
+        latent_channels: mlx_gen::architecture_facts::axis(crate::model::LATENT_CHANNELS),
+        vae_spatial_scale: mlx_gen::architecture_facts::axis(crate::model::SPATIAL_SCALE),
+        vae_temporal_scale: mlx_gen::architecture_facts::axis(crate::model::TEMPORAL_SCALE),
+        activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
+    }
+}
+
+pub(crate) fn ltx_2_3_memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::Custom(LTX_2_3_SURFACE_SELECTORS),
+        backend: RouteMemoryBackendSpec::MLX_STANDARD,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: &LTX_DECODE_TILE_EDGES,
+            overlaps: LTX_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: LTX_2_3_PREREQUISITES,
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: LTX_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(STATIC_CALIBRATION_FINGERPRINT),
+            production_default: RouteCalibrationSource::None,
+        },
+        architecture: RouteMemoryArchitectureSpec::Static(ltx_static_architecture_facts()),
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+    }
 }
 
 /// Architecture axes shared by both registered LTX-2 routes (epic SC-22657, E2).
@@ -781,87 +889,87 @@ pub(crate) fn activation_dtype_width(spec: &LoadSpec) -> u32 {
     }
 }
 
-fn build_contract(
-    spec: &LoadSpec,
-    asset_declaration: AssetDeclaration,
-    calibration_fingerprint: &str,
-) -> Result<MemoryProviderContract> {
+pub(crate) fn validate_load(_route_id: &str, spec: &LoadSpec) -> gen_core::Result<()> {
     if spec.load_shape != LoadShape::EagerMaterialization {
-        return Err(mlx_gen::Error::Unsupported(
+        return Err(gen_core::Error::Unsupported(
             "ltx_2_3 has no deferred/block-window loader; use EagerMaterialization".into(),
         ));
     }
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let variables = vec![
-        MemoryFormulaVariable::AssetBytes,
-        MemoryFormulaVariable::PixelCount,
-        MemoryFormulaVariable::FrameCount,
-        MemoryFormulaVariable::BatchCount,
-        MemoryFormulaVariable::ConditioningTokenCount,
-        MemoryFormulaVariable::OverlayBytes,
-        MemoryFormulaVariable::DecodeTileArea,
-    ];
-    let formula = if asset_declaration.resident_components.is_empty() {
-        MemoryFormulaKind::PhaseEnvelope {
-            phases: phases.clone(),
-            variables,
-        }
-    } else {
-        MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases: phases.clone(),
-            variables,
-            resident_components: asset_declaration.resident_components,
-        }
+    let WeightsSource::Dir(root) = &spec.weights else {
+        return Err(gen_core::Error::Msg(
+            "ltx_2_3 memory contract requires a split model directory".into(),
+        ));
     };
-    Ok(MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: architecture_facts(spec),
-        provider_id: crate::MODEL_ID.to_owned(),
-        backend: MemoryBackendRealization::MlxMetal {
-            bounded_wired_residency: true,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
-        strategies: strategies(),
-        // LTX declares no decode-quality geometry policy table, so this route carries no semantic
-        // decode authority — the fail-closed default every non-declaring provider contract uses.
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        // LTX stages Gemma before the AvDiT for every render. A selected decode rung therefore
-        // co-engages rung 1 even though the shared cost-order default intentionally does not.
-        additional_prerequisites: vec![(
-            MemoryStrategy::BoundedDecode,
-            MemoryStrategyPrerequisite::Rung {
-                rung: MemoryStrategy::StagedResidency,
-                scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-            },
-        )],
-        default_engagement_exclusions: Vec::new(),
-        // Gen-core requires Resident as the no-new-control baseline. It does not assert literal
-        // co-residency: preserving defaults keeps LTX's historical always-staged phase order and
-        // automatic decode guard. SC-18816 will make that unconditional staging separately visible.
-        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            decode_tiling: true,
-            attention_chunking: false,
-            transformer_window_materialization: false,
-        },
-        formula,
-        calibration: Some(MemoryCalibrationIdentity::new(
-            calibration_fingerprint,
-            spec.load_shape,
-        )),
+    let split =
+        SplitModel::from_model_dir(root).map_err(|e| gen_core::Error::Msg(e.to_string()))?;
+    let tier = numeric_tier_from_split(spec, &split).map_err(gen_core::Error::from)?;
+    let gemma_dir = crate::model::resolve_gemma_dir(spec.text_encoder.as_ref())
+        .map_err(|e| gen_core::Error::Msg(e.to_string()))?;
+    if let Some(quant) = crate::model::resolve_gemma_quant(&gemma_dir)
+        .map_err(|e| gen_core::Error::Msg(e.to_string()))?
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "ltx_2_3: the calibrated memory contract requires canonical dense-bf16 Gemma; \
+             the requested Gemma snapshot declares {}-bit group-{} quantization",
+            quant.bits, quant.group
+        )));
+    }
+    if !adapters_have_load_exact_additive_accounting(spec).map_err(gen_core::Error::from)? {
+        return Err(gen_core::Error::Unsupported(
+            "ltx_2_3: calibrated memory admission supports additive LoRA factors but not \
+             LoKr/LoHa routes that reconstruct dense bf16 deltas"
+                .into(),
+        ));
+    }
+    if production_calibration_fingerprint(&tier).is_none() {
+        return Err(gen_core::Error::Unsupported(format!(
+            "ltx_2_3: the checkpoint declares an unshipped packed tier {:?}",
+            tier.quant
+        )));
+    }
+    Ok(())
+}
+
+fn runtime_facts_for_gemma(
+    spec: &LoadSpec,
+    gemma_dir: &std::path::Path,
+    fingerprint: &str,
+) -> Result<RouteMemoryRuntimeFacts> {
+    let asset_declaration = production_asset_declaration(spec, gemma_dir)?;
+    Ok(RouteMemoryRuntimeFacts {
         asset_facts: asset_declaration.facts,
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
+        resident_components: asset_declaration.resident_components,
+        replace_resident_components: true,
+        include_overlay_variable: None,
+        calibration_override: Some(Some(MemoryCalibrationIdentity::new(
+            fingerprint,
+            spec.load_shape,
+        ))),
+        ..Default::default()
     })
+}
+
+pub(crate) fn runtime_facts(
+    _route_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let WeightsSource::Dir(root) = &spec.weights else {
+        return Err(gen_core::Error::Msg(
+            "ltx_2_3 memory contract requires a split model directory".into(),
+        ));
+    };
+    let split =
+        SplitModel::from_model_dir(root).map_err(|e| gen_core::Error::Msg(e.to_string()))?;
+    let tier = numeric_tier_from_split(spec, &split).map_err(gen_core::Error::from)?;
+    let gemma_dir = crate::model::resolve_gemma_dir(spec.text_encoder.as_ref())
+        .map_err(|e| gen_core::Error::Msg(e.to_string()))?;
+    let fingerprint = production_calibration_fingerprint(&tier).ok_or_else(|| {
+        gen_core::Error::Unsupported(format!(
+            "ltx_2_3: the checkpoint declares an unshipped packed tier {:?}",
+            tier.quant
+        ))
+    })?;
+    runtime_facts_for_gemma(spec, &gemma_dir, &fingerprint).map_err(gen_core::Error::from)
 }
 
 pub(crate) fn contract_for_loaded(
@@ -876,80 +984,43 @@ pub(crate) fn contract_for_loaded(
     if gemma_quant.is_some() || !adapters_have_load_exact_additive_accounting(spec)? {
         return Ok(None);
     }
+    if spec.load_shape != LoadShape::EagerMaterialization {
+        return Err(mlx_gen::Error::Unsupported(
+            "ltx_2_3 has no deferred/block-window loader; use EagerMaterialization".into(),
+        ));
+    }
     let tier = numeric_tier_from_split(spec, split)?;
     // sc-22737: the identity names the tier the checkpoint carries, not the route.
     let Some(fingerprint) = production_calibration_fingerprint(&tier) else {
         return Ok(None);
     };
-    let contract = build_contract(
-        spec,
-        production_asset_declaration(spec, gemma_dir)?,
-        &fingerprint,
-    )?;
+    let runtime = runtime_facts_for_gemma(spec, gemma_dir, &fingerprint)?;
+    let mut contract = crate::model::route()
+        .derive_memory_contract_with_overrides(spec, RouteMemoryDerivationMode::Production, runtime)
+        .map_err(mlx_gen::Error::from)?;
+    contract.architecture_facts = architecture_facts(spec);
     Ok(Some((contract, tier, route_overlay(spec))))
 }
 
 pub fn memory_strategy_contract(spec: &LoadSpec) -> Result<MemoryProviderContract> {
-    let WeightsSource::Dir(root) = &spec.weights else {
-        return Err(mlx_gen::Error::Msg(
-            "ltx_2_3 memory contract requires a split model directory".into(),
-        ));
-    };
-    let split = SplitModel::from_model_dir(root)?;
-    let tier = numeric_tier_from_split(spec, &split)?;
-    let gemma_dir = crate::model::resolve_gemma_dir(spec.text_encoder.as_ref())?;
-    if let Some(quant) = crate::model::resolve_gemma_quant(&gemma_dir)? {
-        return Err(mlx_gen::Error::Unsupported(format!(
-            "ltx_2_3: the calibrated memory contract requires canonical dense-bf16 Gemma; \
-             the requested Gemma snapshot declares {}-bit group-{} quantization",
-            quant.bits, quant.group
-        )));
-    }
-    if !adapters_have_load_exact_additive_accounting(spec)? {
-        return Err(mlx_gen::Error::Unsupported(
-            "ltx_2_3: calibrated memory admission supports additive LoRA factors but not \
-             LoKr/LoHa routes that reconstruct dense bf16 deltas"
-                .into(),
-        ));
-    }
-    let fingerprint = production_calibration_fingerprint(&tier).ok_or_else(|| {
-        mlx_gen::Error::Unsupported(format!(
-            "ltx_2_3: the checkpoint declares an unshipped packed tier {:?}",
-            tier.quant
-        ))
-    })?;
-    build_contract(
-        spec,
-        production_asset_declaration(spec, &gemma_dir)?,
-        &fingerprint,
-    )
+    let mut contract = crate::model::route()
+        .memory_contract_for_route(spec)
+        .map_err(mlx_gen::Error::from)?;
+    contract.architecture_facts = architecture_facts(spec);
+    Ok(contract)
 }
 
 pub(crate) fn weights_free_memory_strategy_contract(
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
-    build_contract(
-        spec,
-        AssetDeclaration {
-            facts: MemoryAssetFacts::default(),
-            resident_components: Vec::new(),
-        },
-        STATIC_CALIBRATION_FINGERPRINT,
-    )
-    .map_err(Into::into)
-}
-
-/// LTX witnesses the shared MLX tiers under both offload policies, but only the eager half of the
-/// materialization axis. `build_contract` rejects `DeferredMaterialization` outright — LTX has no
-/// deferred/block-window loader — so publishing the deferred selectors would advertise a load
-/// surface no contract can be built for, and the registry conformance walk (which constructs every
-/// published selector) would fail the whole MLX catalog. The witness set is the provider's own
-/// finite inventory, not the shared default.
-pub(crate) fn memory_contract_surface_specs() -> Vec<gen_core::MemoryContractSurfaceSpec> {
-    gen_core::mlx_memory_contract_surface_specs()
-        .into_iter()
-        .filter(|surface| surface.selector.load_shape == LoadShape::EagerMaterialization)
-        .collect()
+    if spec.load_shape != LoadShape::EagerMaterialization {
+        return Err(gen_core::Error::Unsupported(
+            "ltx_2_3 has no deferred/block-window loader; use EagerMaterialization".into(),
+        ));
+    }
+    let mut contract = crate::model::route().weights_free_memory_contract(spec)?;
+    contract.architecture_facts = architecture_facts(spec);
+    Ok(contract)
 }
 
 fn fixture_contract(contract: &MemoryProviderContract) -> bool {
@@ -1894,7 +1965,9 @@ mod tests {
     /// to LTX instead of surfacing it as eight red `mlx-gen-catalog` tests.
     #[test]
     fn every_published_contract_surface_builds_and_no_deferred_surface_is_published() {
-        let surfaces = memory_contract_surface_specs();
+        let surfaces = crate::model::route()
+            .derive_memory_contract_surfaces()
+            .expect("derived ltx_2_3 surfaces");
         assert_eq!(
             surfaces.len(),
             gen_core::mlx_memory_contract_surface_specs().len() / 2,
@@ -2713,19 +2786,24 @@ mod tests {
         // evaluates the lazy dequantization graph, so the conditioning floor is their exact sum.
         assert_eq!(enhancer_bytes, 664);
 
-        let contract = build_contract(
-            &spec,
-            AssetDeclaration {
-                facts: MemoryAssetFacts {
-                    base_bytes: enhancer_bytes,
-                    conditioning_bytes: enhancer_bytes,
+        let contract = crate::model::route()
+            .derive_memory_contract_with_overrides(
+                &spec,
+                RouteMemoryDerivationMode::Production,
+                RouteMemoryRuntimeFacts {
+                    asset_facts: MemoryAssetFacts {
+                        base_bytes: enhancer_bytes,
+                        conditioning_bytes: enhancer_bytes,
+                        ..Default::default()
+                    },
+                    calibration_override: Some(Some(MemoryCalibrationIdentity::new(
+                        STATIC_CALIBRATION_FINGERPRINT,
+                        spec.load_shape,
+                    ))),
                     ..Default::default()
                 },
-                resident_components: Vec::new(),
-            },
-            STATIC_CALIBRATION_FINGERPRINT,
-        )
-        .unwrap();
+            )
+            .unwrap();
         assert_eq!(contract.asset_facts.conditioning_bytes, enhancer_bytes);
         assert_eq!(contract.total_resident_bytes(), enhancer_bytes);
     }
