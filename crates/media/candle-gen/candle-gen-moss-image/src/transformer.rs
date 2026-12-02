@@ -916,6 +916,11 @@ impl Transformer {
     pub(crate) fn device(&self) -> &Device {
         self.video.base.device()
     }
+    #[cfg(test)]
+    pub(crate) fn immutable_base_tensor_id(&self) -> candle_gen::candle_core::TensorId {
+        self.video.base.weight().id()
+    }
+
     pub(crate) fn resident_bytes(&self) -> u64 {
         self.resident_bytes
             + self

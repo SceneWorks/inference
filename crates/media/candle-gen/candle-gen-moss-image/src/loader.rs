@@ -903,10 +903,30 @@ impl<R: Read> Read for HashReader<'_, R> {
         Ok(n)
     }
 }
+#[cfg(test)]
 fn stream_headers_with_check(
     reader: impl Read,
     bytes: u64,
     digest: &[u8; 32],
+    check: &mut dyn FnMut() -> gen_core::Result<()>,
+) -> gen_core::Result<HeaderFacts> {
+    read_headers_with_check(reader, bytes, Some(digest), check)
+}
+
+// Only called inside an approved pin's read_unchanged bracket. The shared ArtifactSeal
+// already proved the complete file digest, so metadata admission reads bounded headers only.
+fn sealed_headers_with_check(
+    reader: impl Read,
+    bytes: u64,
+    check: &mut dyn FnMut() -> gen_core::Result<()>,
+) -> gen_core::Result<HeaderFacts> {
+    read_headers_with_check(reader, bytes, None, check)
+}
+
+fn read_headers_with_check(
+    reader: impl Read,
+    bytes: u64,
+    digest: Option<&[u8; 32]>,
     check: &mut dyn FnMut() -> gen_core::Result<()>,
 ) -> gen_core::Result<HeaderFacts> {
     let mut reader = HashReader {
@@ -922,18 +942,20 @@ fn stream_headers_with_check(
             bytes,
             "MOSS authenticated stream",
         )?;
-        let mut chunk = [0u8; 64 * 1024];
-        while reader.read(&mut chunk)? != 0 {
-            if reader.bytes > bytes {
+        if let Some(digest) = digest {
+            let mut chunk = [0u8; 64 * 1024];
+            while reader.read(&mut chunk)? != 0 {
+                if reader.bytes > bytes {
+                    return Err(gen_core::Error::Unsupported(
+                        "MOSS stream size mismatch".into(),
+                    ));
+                }
+            }
+            if reader.bytes != bytes || reader.hash.clone().finalize()[..] != digest[..] {
                 return Err(gen_core::Error::Unsupported(
-                    "MOSS stream size mismatch".into(),
+                    "MOSS streamed source SHA/size mismatch".into(),
                 ));
             }
-        }
-        if reader.bytes != bytes || reader.hash.clone().finalize()[..] != digest[..] {
-            return Err(gen_core::Error::Unsupported(
-                "MOSS streamed source SHA/size mismatch".into(),
-            ));
         }
         Ok(layout.tensors.into_iter().map(|t| t.header).collect())
     })();
@@ -965,12 +987,7 @@ fn asset_headers(
             check,
             |check| {
                 a.pin.read_unchanged(|path| {
-                    stream_headers_with_check(
-                        std::fs::File::open(path)?,
-                        bytes,
-                        a.pin.require_content_sha256()?,
-                        check,
-                    )
+                    sealed_headers_with_check(std::fs::File::open(path)?, bytes, check)
                 })
             },
         );
@@ -999,18 +1016,7 @@ fn asset_headers(
                         "MOSS opened source size mismatch".into(),
                     ));
                 }
-                let source = gen_core::load_activity::reader::SourceProgress::new(
-                    path,
-                    Some(identity.bytes),
-                );
-                let mut file = source.reader(file)?;
-                file.begin();
-                stream_headers_with_check(
-                    file,
-                    identity.bytes,
-                    a.pin.require_content_sha256()?,
-                    check,
-                )
+                sealed_headers_with_check(file, identity.bytes, check)
             });
             check()?;
             result
@@ -1413,6 +1419,52 @@ mod header_cpu_tests {
         assert!(
             matches!(Sources::selected_with_check(MossImageVariant::Sft, &spec, MossImageAcceleration::Off, &CancelFlag::default(), &mut || Err(gen_core::Error::Unsupported("owned deadline".into()))), Err(gen_core::Error::Unsupported(message)) if message == "owned deadline")
         );
+    }
+
+    #[test]
+    fn sealed_metadata_reads_no_tensor_payload_and_warm_reentry_opens_nothing() {
+        let data = fixture();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), &data).unwrap();
+        let pin = PinnedWeightsFile::pin(tmp.path()).unwrap();
+        let key = (
+            "sealed-header-test",
+            "rev",
+            "tensor.safetensors",
+            data.len() as u64,
+            *pin.require_content_sha256().unwrap(),
+        );
+        let cache = HeaderCache::default();
+        let read = Cell::new(0);
+        let largest = Cell::new(0);
+        let headers = cached_headers(&cache, key, &pin, None, || {
+            pin.read_unchanged(|_| {
+                sealed_headers_with_check(
+                    Counted {
+                        bytes: Cursor::new(data.clone()),
+                        read: &read,
+                        largest: &largest,
+                        cancel: None,
+                    },
+                    data.len() as u64,
+                    &mut || Ok(()),
+                )
+            })
+        })
+        .unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(read.get(), data.len() - 131072);
+        let before = read.get();
+        assert_eq!(
+            cached_headers(&cache, key, &pin, None, || panic!(
+                "warm metadata reopened a source"
+            ))
+            .unwrap(),
+            headers
+        );
+        assert_eq!(read.get(), before);
+        std::fs::write(tmp.path(), b"changed").unwrap();
+        assert!(cached_headers(&cache, key, &pin, None, || panic!("stale source read")).is_err());
     }
 
     #[test]

@@ -2159,3 +2159,110 @@ fn prompt_enhancement_sink_reports_typed_outcomes_through_a_clone() {
         "PromptEnhancementSink(false)"
     );
 }
+
+#[test]
+fn adapter_reconfiguration_preserves_base_seals_and_accepts_replaced_adapter_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.safetensors");
+    let adapter = dir.path().join("adapter.safetensors");
+    std::fs::write(&base, b"immutable base").unwrap();
+    std::fs::write(&adapter, b"old adapter").unwrap();
+    let prepared = |adapters: Vec<AdapterSpec>| {
+        let mut spec = LoadSpec::new(WeightsSource::File(base.clone())).with_adapters(adapters);
+        let mut pins = vec![PinnedWeightsFile::pin(&base).unwrap()];
+        pins.extend(
+            spec.adapters
+                .iter()
+                .map(|a| PinnedWeightsFile::pin(&a.path).unwrap()),
+        );
+        spec.prepare_with_file_pins(pins).unwrap();
+        spec
+    };
+    let first = prepared(vec![AdapterSpec::new(
+        adapter.clone(),
+        1.0,
+        AdapterKind::Lora,
+    )]);
+    std::fs::write(&adapter, b"replacement adapter bytes").unwrap();
+    let incoming = prepared(vec![AdapterSpec::new(
+        adapter.clone(),
+        0.7,
+        AdapterKind::Lora,
+    )]);
+    assert!(first.validate_prepared_file_pins().is_err());
+    let updated = first.reconfigured_adapters_from(&incoming).unwrap();
+    assert_eq!(
+        updated.prepared_file_pin_for(&base).unwrap(),
+        first.prepared_file_pin_for(&base).unwrap()
+    );
+    assert_eq!(
+        updated.prepared_file_pin_for(&adapter).unwrap(),
+        incoming.prepared_file_pin_for(&adapter).unwrap()
+    );
+    assert_eq!(updated.adapters[0].scale, 0.7);
+    let plain = updated
+        .reconfigured_adapters_from(&prepared(vec![]))
+        .unwrap();
+    assert!(plain.adapters.is_empty());
+    assert_eq!(plain.prepared_file_pins().iter().count(), 1);
+    std::fs::write(&base, b"mutated base").unwrap();
+    assert!(updated.reconfigured_adapters_from(&incoming).is_err());
+}
+
+#[test]
+fn adapter_reconfiguration_recomposes_bound_inventory_without_refreshing_base_identity() {
+    for directory in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let base_dir = dir.path().join("base");
+        std::fs::create_dir(&base_dir).unwrap();
+        let base = base_dir.join("base.safetensors");
+        let first_path = dir.path().join("first.safetensors");
+        let second_path = dir.path().join("second.safetensors");
+        std::fs::write(&base, b"immutable base").unwrap();
+        std::fs::write(&first_path, b"first adapter").unwrap();
+        std::fs::write(&second_path, b"second adapter").unwrap();
+        let prepared = |path: Option<&std::path::Path>| {
+            let mut spec = LoadSpec::new(if directory {
+                WeightsSource::Dir(base_dir.clone())
+            } else {
+                WeightsSource::File(base.clone())
+            });
+            if let Some(path) = path {
+                spec.adapters
+                    .push(AdapterSpec::new(path.to_path_buf(), 1.0, AdapterKind::Lora));
+            }
+            spec.prepare_file_sources().unwrap();
+            let inventory = crate::SourceInventory::capture(&spec).unwrap();
+            spec.bind_source_inventory(inventory).unwrap();
+            spec
+        };
+        let first = prepared(Some(&first_path));
+        // An obsolete adapter may disappear; the retained base must still be guarded.
+        std::fs::remove_file(&first_path).unwrap();
+        let incoming = prepared(Some(&second_path));
+        let updated = first.reconfigured_adapters_from(&incoming).unwrap();
+        updated.validate_prepared_file_pins().unwrap();
+        updated
+            .read_prepared_files_unchanged(|| Ok::<_, crate::Error>(()))
+            .unwrap();
+        assert_eq!(
+            updated
+                .source_inventory()
+                .unwrap()
+                .member_pin(&base)
+                .unwrap(),
+            first.source_inventory().unwrap().member_pin(&base).unwrap()
+        );
+        let plain = updated.reconfigured_adapters_from(&prepared(None)).unwrap();
+        plain.validate_prepared_file_pins().unwrap();
+        assert!(plain
+            .source_inventory()
+            .unwrap()
+            .member_pin(&second_path)
+            .unwrap()
+            .is_none());
+        // Neither a fresh incoming inventory nor composition may refresh the resident base seal.
+        std::fs::write(&base, b"changed base bytes").unwrap();
+        assert!(updated.reconfigured_adapters_from(&prepared(None)).is_err());
+    }
+}

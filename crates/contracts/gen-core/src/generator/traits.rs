@@ -49,6 +49,24 @@ pub trait Generator {
         None
     }
 
+    /// Whether this provider implements atomic adapter replacement without loading its base again.
+    fn supports_adapter_reconfiguration(&self) -> bool {
+        false
+    }
+
+    /// Replace only the request's adapter stack while retaining immutable base components.
+    /// The cache owner calls this exclusively, after proving the base load identity is unchanged.
+    /// A provider must validate incoming seals, bound temporary allocations by `budget`, and commit
+    /// atomically. `false` leaves the instance unchanged and requests the ordinary cold-load path.
+    /// Unsupported providers inherit that fallback; they never silently ignore an adapter change.
+    fn try_reconfigure_adapters(
+        &mut self,
+        _spec: &crate::LoadSpec,
+        _budget: crate::MemoryBudget,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Materialized weights owned by this exact loaded, planned video generator.
     /// They remain live throughout the request. A caller can deduct them once from a
     /// gross cold price when its committed snapshot already contains those same bytes.

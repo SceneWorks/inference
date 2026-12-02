@@ -19,6 +19,7 @@ use candle_gen_flux2::vae::Flux2Vae;
 use gen_core_moss_image::moss_image::*;
 use rand::{rngs::StdRng, SeedableRng};
 
+#[derive(Clone)]
 pub(crate) struct Renderer {
     pub mode: MossImageAcceleration,
     pub transformer: Transformer,

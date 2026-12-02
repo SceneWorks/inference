@@ -584,14 +584,16 @@ impl MossImageResolved {
                 (4..=8).contains(&steps) && guidance == 1.0,
                 "4-step turbo requires 4-8 steps and guidance 1",
             )?;
-            require(request.sampler.as_deref().is_none_or(|s| s == "euler")
-                && request.scheduler.as_deref().is_none_or(|s| s == "moss_training_grid")
-                && request.scheduler_shift.is_none_or(|s| s == 5.0)
-                && options.training_shift.is_none_or(|s| s == 1.0)
-                && request.negative_prompt.as_deref().is_none_or(str::is_empty)
-                && options.slg.is_none() && options.uncond_skip_layers.is_none()
-                && request.pag.is_none() && options.pag.is_none(),
-                "4-step turbo uses release Euler sampling, shift 5, training shift 1 and no CFG/SLG/PAG")?;
+            require(
+                request.scheduler_shift.is_none_or(|s| s == 5.0)
+                    && options.training_shift.is_none_or(|s| s == 1.0)
+                    && request.negative_prompt.as_deref().is_none_or(str::is_empty)
+                    && options.slg.is_none()
+                    && options.uncond_skip_layers.is_none()
+                    && request.pag.is_none()
+                    && options.pag.is_none(),
+                "4-step turbo uses shift 5, training shift 1 and no CFG/SLG/PAG",
+            )?;
         }
         let pag = match effective_pag_config(request.pag.as_ref(), options.pag.as_ref())? {
             Some(cfg) => {

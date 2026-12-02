@@ -1304,6 +1304,87 @@ impl Generator for MossImage {
     fn memory_strategy_safety_check(&self, context: &MemoryRunContext) -> MemorySafetyDecision {
         memory_strategy::safety(&self.spec, &self.memory, context)
     }
+    fn supports_adapter_reconfiguration(&self) -> bool {
+        self.spec.prepared_file_pins().is_finalized()
+    }
+
+    fn try_reconfigure_adapters(
+        &mut self,
+        spec: &LoadSpec,
+        budget: gen_core::MemoryBudget,
+    ) -> gen_core::Result<bool> {
+        if !self.supports_adapter_reconfiguration() || !spec.prepared_file_pins().is_finalized() {
+            return Ok(false);
+        }
+        (|| -> Result<bool> {
+            let next_spec = self.spec.reconfigured_adapters_from(spec)?;
+            let pins = next_spec
+                .adapters
+                .iter()
+                .map(|a| {
+                    next_spec
+                        .prepared_file_pin_for(&a.path)?
+                        .cloned()
+                        .ok_or_else(|| {
+                            Error::Unsupported("MOSS missing prepared adapter seal".into())
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            self.sources.ensure_unchanged()?;
+            let bytes =
+                crate::adapters::estimated_bytes(&next_spec.adapters, &self.sources.config)?;
+            let staging = pins
+                .iter()
+                .map(|p| p.target_fingerprint().size)
+                .max()
+                .unwrap_or(0);
+            if bytes.saturating_mul(2).saturating_add(staging) > budget.effective_bytes() {
+                return Ok(false);
+            }
+            let facts = memory_strategy::facts(&self.sources)?;
+            let (memory, _) = memory_strategy::loaded_admission(
+                self.variant,
+                facts,
+                bytes,
+                self.sources.load_staging_bytes()?,
+            )?;
+            let state = self
+                .state
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let replacement = state
+                .renderer
+                .as_ref()
+                .map(|(mode, current)| {
+                    let mut next = current.clone();
+                    next.clear_custom_adapters();
+                    next.custom_reports = crate::adapters::apply_pinned(
+                        &mut next,
+                        self.variant,
+                        &next_spec.adapters,
+                        &pins,
+                    )?;
+                    self.sources.ensure_unchanged()?;
+                    Ok::<_, Error>((*mode, next))
+                })
+                .transpose()?;
+            self.sources.drain_cache()?;
+            state.renderer = replacement;
+            state.report = None;
+            state.apply_reports.clear();
+            *self
+                .edit_report
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.spec = next_spec;
+            self.custom_pins = pins;
+            self.custom_adapter_bytes = bytes;
+            self.memory = memory;
+            Ok(true)
+        })()
+        .map_err(gen_core::Error::from)
+    }
+
     fn retained_weight_bytes(&self) -> Option<u64> {
         self.state
             .lock()

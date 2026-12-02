@@ -41,7 +41,7 @@ fn ordinary_sft_accepts_only_the_curated_pairs_and_retains_defaults() {
 }
 
 #[test]
-fn turbo4_uses_euler_cfg_one_and_refuses_ordinary_overrides() {
+fn turbo4_defaults_to_euler_cfg_one_and_accepts_experimental_sampling_choices() {
     let request = MossPolicyRequest {
         moss_image: Some(MossImageOptions {
             acceleration: MossImageAcceleration::Turbo4Fp32,
@@ -68,14 +68,34 @@ fn turbo4_uses_euler_cfg_one_and_refuses_ordinary_overrides() {
         )
         .is_ok());
     }
-    assert!(MossImageResolved::resolve(
-        MossImageVariant::Sft,
-        &MossPolicyRequest {
-            sampler: Some("er_sde".into()),
-            ..request.clone()
+    for sampler in MOSS_SFT_SAMPLERS {
+        for scheduler in MOSS_SFT_SCHEDULERS {
+            let resolved = MossImageResolved::resolve(
+                MossImageVariant::Sft,
+                &MossPolicyRequest {
+                    sampler: Some((*sampler).into()),
+                    scheduler: Some((*scheduler).into()),
+                    ..request.clone()
+                },
+            )
+            .unwrap();
+            let encoded = serde_json::to_string(&resolved).unwrap();
+            assert_eq!(
+                serde_json::from_str::<MossImageResolved>(&encoded).unwrap(),
+                resolved
+            );
         }
-    )
-    .is_err());
+    }
+    for scheduler in ["karras", "exponential", "unknown"] {
+        assert!(MossImageResolved::resolve(
+            MossImageVariant::Sft,
+            &MossPolicyRequest {
+                scheduler: Some(scheduler.into()),
+                ..request.clone()
+            }
+        )
+        .is_err());
+    }
     assert!(MossImageResolved::resolve(
         MossImageVariant::Sft,
         &MossPolicyRequest {

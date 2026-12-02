@@ -469,6 +469,63 @@ impl SourceInventory {
         })
     }
 
+    /// Retain the exact base membership and tokens, replacing only separately configured
+    /// adapter files with the incoming prepared tokens. No source is re-pinned or rehashed.
+    pub(crate) fn recompose_adapters(&self, base: &LoadSpec, composed: &LoadSpec) -> Result<Self> {
+        let base_roots = base
+            .file_source_paths()
+            .into_iter()
+            .chain(base.directory_source_paths())
+            .map(std::path::absolute)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let retained = |path: &Path| base_roots.iter().any(|root| path.starts_with(root));
+        let mut roots = composed
+            .file_source_paths()
+            .into_iter()
+            .chain(composed.directory_source_paths())
+            .map(std::path::absolute)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        roots.sort();
+        roots.dedup();
+        let mut entries = self
+            .entries
+            .iter()
+            .filter(|path| retained(path))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut pins = self
+            .pins
+            .iter()
+            .filter(|pin| retained(pin.loader_path()))
+            .cloned()
+            .collect::<Vec<_>>();
+        for adapter in &composed.adapters {
+            let pin = composed
+                .prepared_file_pin_for(&adapter.path)?
+                .ok_or_else(|| {
+                    Error::Unsupported(
+                        "adapter reconfiguration is missing its prepared inventory token".into(),
+                    )
+                })?;
+            if !pins
+                .iter()
+                .any(|old| old.loader_path() == pin.loader_path())
+            {
+                entries.push(pin.loader_path().to_path_buf());
+                pins.push(pin.clone());
+            }
+        }
+        entries.sort();
+        entries.dedup();
+        let inventory = Self {
+            roots,
+            entries,
+            pins,
+        };
+        inventory.verify_for(composed)?;
+        Ok(inventory)
+    }
+
     pub fn capture(spec: &LoadSpec) -> Result<Self> {
         spec.validate_prepared_file_pins()?;
         let mut roots = spec
