@@ -718,6 +718,17 @@ impl Transformer {
         }
         Ok(())
     }
+    pub(crate) fn clear_custom_adapters(&mut self) {
+        for block in &mut self.blocks {
+            for projection in &mut block.projections {
+                projection.custom.set_adapters(Vec::new());
+                projection.lokr.clear();
+            }
+        }
+        self.custom_reports.clear();
+        self.custom_owned_bytes = 0;
+    }
+
     pub(crate) fn materialize_custom(&mut self) -> Result<()> {
         let mut bytes = 0u64;
         for block in &self.blocks {

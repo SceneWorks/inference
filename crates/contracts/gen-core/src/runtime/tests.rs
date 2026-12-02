@@ -2159,3 +2159,52 @@ fn prompt_enhancement_sink_reports_typed_outcomes_through_a_clone() {
         "PromptEnhancementSink(false)"
     );
 }
+
+#[test]
+fn adapter_reconfiguration_preserves_base_seals_and_accepts_replaced_adapter_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.safetensors");
+    let adapter = dir.path().join("adapter.safetensors");
+    std::fs::write(&base, b"immutable base").unwrap();
+    std::fs::write(&adapter, b"old adapter").unwrap();
+    let prepared = |adapters: Vec<AdapterSpec>| {
+        let mut spec = LoadSpec::new(WeightsSource::File(base.clone())).with_adapters(adapters);
+        let mut pins = vec![PinnedWeightsFile::pin(&base).unwrap()];
+        pins.extend(
+            spec.adapters
+                .iter()
+                .map(|a| PinnedWeightsFile::pin(&a.path).unwrap()),
+        );
+        spec.prepare_with_file_pins(pins).unwrap();
+        spec
+    };
+    let first = prepared(vec![AdapterSpec::new(
+        adapter.clone(),
+        1.0,
+        AdapterKind::Lora,
+    )]);
+    std::fs::write(&adapter, b"replacement adapter bytes").unwrap();
+    let incoming = prepared(vec![AdapterSpec::new(
+        adapter.clone(),
+        0.7,
+        AdapterKind::Lora,
+    )]);
+    assert!(first.validate_prepared_file_pins().is_err());
+    let updated = first.reconfigured_adapters_from(&incoming).unwrap();
+    assert_eq!(
+        updated.prepared_file_pin_for(&base).unwrap(),
+        first.prepared_file_pin_for(&base).unwrap()
+    );
+    assert_eq!(
+        updated.prepared_file_pin_for(&adapter).unwrap(),
+        incoming.prepared_file_pin_for(&adapter).unwrap()
+    );
+    assert_eq!(updated.adapters[0].scale, 0.7);
+    let plain = updated
+        .reconfigured_adapters_from(&prepared(vec![]))
+        .unwrap();
+    assert!(plain.adapters.is_empty());
+    assert_eq!(plain.prepared_file_pins().iter().count(), 1);
+    std::fs::write(&base, b"mutated base").unwrap();
+    assert!(updated.reconfigured_adapters_from(&incoming).is_err());
+}

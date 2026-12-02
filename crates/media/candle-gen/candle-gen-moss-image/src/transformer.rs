@@ -916,8 +916,20 @@ impl Transformer {
     pub(crate) fn device(&self) -> &Device {
         self.video.base.device()
     }
+    #[cfg(test)]
+    pub(crate) fn immutable_base_tensor_id(&self) -> candle_gen::candle_core::TensorId {
+        self.video.base.weight().id()
+    }
+
     pub(crate) fn resident_bytes(&self) -> u64 {
-        self.resident_bytes
+        let custom = self
+            .layers
+            .iter()
+            .flat_map(|b| [&b.q, &b.k, &b.v, &b.o, &b.up_gate, &b.down])
+            .flat_map(|linear| &linear.residuals)
+            .map(crate::adapters::Residual::resident_bytes)
+            .sum::<u64>();
+        self.resident_bytes.saturating_add(custom)
             + self
                 .training_context
                 .values()

@@ -198,8 +198,49 @@ The source authority is its pinned model card and five transformer files, whose 
 sizes and SHA-256 identities are in `gen-core/src/moss_image_assets.rs`. Its license is the
 model-card Apache-2.0 declaration; no standalone LICENSE is present. No author Python code
 is added to production. Shared SFT encoder/tokenizer/VAE/scheduler assets retain their pins.
-The model uses the release Euler schedule, guidance 1 and default four steps (4-8 supported
+The model defaults to the release Euler schedule, guidance 1 and four steps (4-8 supported
 for the author's high-resolution recommendations), with no CFG, SLG, PAG or data-space
 recurrence. Its optional transformer component has independent source/cache identity;
 OFF never loads or inherits it. The selected FP32 weights and largest owned shard are
-charged through the existing provider memory-estimation paths.
+charged through the existing provider memory-estimation paths. Users may select Euler or
+ER-SDE with any supported SFT scheduler for four-step turbo; release recommendations
+remain defaults, not mandatory sampler choices. This does not change the custom
+recurrence used by the legacy eight-step data-space DMD package.
+
+## Candle inference memory admission
+
+Text-to-image admission uses the same score-element budget and query-row planner as
+MOSS's shared materialized attention fallback. It reserves FP32 scores and probabilities
+for one planned chunk, plus the existing linear activation, conditioning, decoder,
+selected-weight, source-shard and fixed-overhead allowances. This applies to ordinary,
+eight-step DMD and four-step turbo generation; it does not change sampling or precision.
+At 2048 square with 4096 conditioning tokens, the dense transformer attention allowance
+was 75 GiB; the chunked allowance is below 8 GB. For single-image DMD, the unchanged
+18 GiB decoder workspace is then the largest phase workspace. These are structural
+estimates, not measured device peaks or calibrated optimized-fit claims.
+
+Edit generation retains its dense body allowance: its BF16-rounded eager attention is
+not query-chunked, and the additional reference estimate subtracts that dense body
+allowance. Both cold edit admission and in-generator edit admission use this policy.
+Automatic attention chunking is distinct from request-selected chunk sizes, VAE tiling
+and transformer block streaming, which this provider still rejects. Sequential phase
+residency and worker batch splitting remain available through their existing paths.
+
+
+## Warm models and adapter composition
+
+The shared generator-cache interface permits a provider to replace a prepared adapter
+stack while retaining immutable base components. Reconfiguration runs exclusively on
+the cache owner, validates the base identity and incoming file seals, and bounds the
+coexisting replacement factors and source staging against the live backend budget.
+Unsupported or nonfitting updates retain the ordinary cold-load path. A rejected adapter
+update leaves the previous cache entry intact; changing actual base weights or precision
+still invalidates it. Candle and MLX MOSS implement this interface by sharing frozen
+weight handles and replacing only custom residual factors and their execution receipts.
+
+Resolution, seed, prompt and sampler changes remain request state, outside load identity.
+Candle MOSS retains prepared per-mode metadata with the warm generator; cancellation and
+source mutation checks remain active. Metadata preparation reads only bounded safetensors
+headers inside the existing approved file-seal bracket, rather than hashing every weight
+payload again. Initial file acquisition uses the shared proven-digest memo/store; actual
+new weight materialization retains its owned-byte authentication.

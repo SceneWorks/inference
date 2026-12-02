@@ -1458,6 +1458,61 @@ impl LoadSpec {
     }
 
     /// Builder-style LoRA/LoKr adapters to bake on at load time (replaces any already set).
+    /// Retain this load's immutable sources and replace only its prepared adapter stack.
+    /// Incoming model slots are ignored. Changed or missing seals fail before mutation.
+    pub fn reconfigured_adapters_from(&self, incoming: &Self) -> crate::Result<Self> {
+        incoming.validate_prepared_file_pins()?;
+        if !self.prepared_file_pins().is_finalized()
+            || !incoming.prepared_file_pins().is_finalized()
+        {
+            return Err(crate::Error::Unsupported(
+                "adapter reconfiguration requires prepared source seals".into(),
+            ));
+        }
+        let old_paths = self
+            .adapters
+            .iter()
+            .map(|a| std::path::absolute(&a.path))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut result = self.clone();
+        result.adapters = incoming.adapters.clone();
+        let files = result
+            .file_source_paths()
+            .into_iter()
+            .map(std::path::absolute)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let directories = result
+            .directory_source_paths()
+            .into_iter()
+            .map(std::path::absolute)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut pins = self
+            .prepared_file_pins()
+            .iter()
+            .filter(|(path, _)| {
+                !old_paths.contains(path)
+                    || files.contains(path)
+                    || directories.iter().any(|dir| path.starts_with(dir))
+            })
+            .map(|(path, pin)| (path.clone(), pin.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for adapter in &incoming.adapters {
+            let pin = incoming
+                .prepared_file_pin_for(&adapter.path)?
+                .ok_or_else(|| {
+                    crate::Error::Unsupported(
+                        "adapter reconfiguration is missing a prepared source seal".into(),
+                    )
+                })?;
+            pins.insert(pin.loader_path().to_path_buf(), pin.clone());
+        }
+        // This is a new composition, not a mutation of the old finalized receipt. All retained
+        // base tokens and incoming adapter tokens are validated again when finalizing this copy.
+        result.prepared_file_pins = PreparedFilePins::default();
+        result.prepare_with_file_pins(pins.into_values())?;
+        Ok(result)
+    }
+
     pub fn with_adapters(mut self, adapters: Vec<AdapterSpec>) -> Self {
         self.adapters = adapters;
         self

@@ -948,7 +948,10 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
             )?;
             (sigmas.len() - 1) as u32
         }
-        (MossImageSamplingReceipt::Curated { sampler, sigmas }, MossImageAcceleration::Off) => {
+        (
+            MossImageSamplingReceipt::Curated { sampler, sigmas },
+            MossImageAcceleration::Off | MossImageAcceleration::Turbo4Fp32,
+        ) => {
             require(
                 r.sampler.as_ref() == Some(sampler) && *sigmas == r.sigmas()?,
                 "receipt sampler/schedule differs from effective controls",
@@ -1233,6 +1236,22 @@ mod execution_receipt_tests {
         resolved.scheduler = Some("karras".into());
         assert!(resolved.sigmas().is_err());
     }
+    #[test]
+    fn turbo4_reports_all_supported_experimental_sampling_choices() {
+        for sampler in policy::MOSS_SFT_SAMPLERS {
+            for scheduler in policy::MOSS_SFT_SCHEDULERS {
+                let mut data = example(MossImageAcceleration::Turbo4Fp32);
+                data.resolved.sampler = (*sampler != "euler").then(|| (*sampler).into());
+                data.resolved.scheduler =
+                    (*scheduler != "moss_training_grid").then(|| (*scheduler).into());
+                data.sampling = data.resolved.ordinary_sampling_receipt().unwrap();
+                let report = MossImageExecutionReport::new(data).unwrap();
+                let wire = serde_json::to_string(&report).unwrap();
+                assert!(serde_json::from_str::<MossImageExecutionReport>(&wire).is_ok());
+            }
+        }
+    }
+
     fn example(mode: MossImageAcceleration) -> MossImageExecutionData {
         let resolved = MossImageResolved::resolve(
             MossImageVariant::Sft,
@@ -1251,7 +1270,11 @@ mod execution_receipt_tests {
         let assets = receipt_asset_paths(mode)
             .into_keys()
             .map(|(role, path)| {
-                let (repo, rev) = if matches!(
+                let (repo, rev) = if role == MossImageAssetRole::Transformer
+                    && mode == MossImageAcceleration::Turbo4Fp32
+                {
+                    (TURBO4_REPO, TURBO4_REVISION)
+                } else if matches!(
                     role,
                     MossImageAssetRole::DmdLora
                         | MossImageAssetRole::DmdTime
@@ -1272,7 +1295,10 @@ mod execution_receipt_tests {
                 }
             })
             .collect();
-        let sampling = if mode == MossImageAcceleration::Off {
+        let sampling = if matches!(
+            mode,
+            MossImageAcceleration::Off | MossImageAcceleration::Turbo4Fp32
+        ) {
             MossImageSamplingReceipt::Euler {
                 sigmas: moss_image_schedule(
                     resolved.steps,
@@ -1327,6 +1353,16 @@ mod execution_receipt_tests {
                 });
             } else {
                 component_dtypes.insert("transformer".into(), MossImageDtype::F32);
+            }
+        }
+        if mode == MossImageAcceleration::Turbo4Fp32 {
+            for key in [
+                "transformer",
+                "time_embedding",
+                "shared_block_modulation",
+                "video_head_modulation",
+            ] {
+                component_dtypes.insert(key.into(), MossImageDtype::F32);
             }
         }
         MossImageExecutionData {
