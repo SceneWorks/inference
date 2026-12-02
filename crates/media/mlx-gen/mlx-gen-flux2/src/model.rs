@@ -2493,21 +2493,8 @@ pub fn route_klein() -> mlx_gen::gen_core::RouteRecord {
     .with_render_plan(|spec, req| compile_base(Flux2Variant::Klein9b, spec, req))
     .with_activation_memory(crate::KLEIN_ACTIVATION_MEMORY_REGISTRATION.anchor)
     .with_memory_registration(KLEIN_MEMORY_REGISTRATION)
-    .with_memory_fixture(
-        mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-        |spec| {
-            crate::memory_strategy::weights_free_klein_contract(
-                crate::config::FLUX2_KLEIN_9B_ID,
-                spec,
-            )
-        },
-    )
-    .with_memory_surface_resolver(|surface| {
-        crate::memory_strategy::weights_free_klein_surface_contract(
-            crate::config::FLUX2_KLEIN_9B_ID,
-            surface,
-        )
-    })
+    .with_memory_runtime_facts(crate::memory_strategy::klein_runtime_facts)
+    .with_memory_load_validation(crate::memory_strategy::validate_klein_load)
     .with_memory_behavior_registration(KLEIN_MEMORY_BEHAVIOR);
     route
 }
@@ -2521,21 +2508,8 @@ pub fn route_klein_edit() -> mlx_gen::gen_core::RouteRecord {
         .with_footprint(klein_edit_component_footprint)
         .with_render_plan(|spec, req| compile_base(Flux2Variant::Klein9bEdit, spec, req))
         .with_memory_registration(KLEIN_EDIT_MEMORY_REGISTRATION)
-        .with_memory_fixture(
-            mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-            |spec| {
-                crate::memory_strategy::weights_free_klein_contract(
-                    crate::config::FLUX2_KLEIN_9B_EDIT_ID,
-                    spec,
-                )
-            },
-        )
-        .with_memory_surface_resolver(|surface| {
-            crate::memory_strategy::weights_free_klein_surface_contract(
-                crate::config::FLUX2_KLEIN_9B_EDIT_ID,
-                surface,
-            )
-        })
+        .with_memory_runtime_facts(crate::memory_strategy::klein_runtime_facts)
+        .with_memory_load_validation(crate::memory_strategy::validate_klein_load)
         .with_memory_behavior_registration(KLEIN_EDIT_MEMORY_BEHAVIOR);
     route
 }
@@ -2549,21 +2523,8 @@ pub fn route_klein_kv_edit() -> mlx_gen::gen_core::RouteRecord {
         .with_footprint(klein_kv_edit_component_footprint)
         .with_render_plan(|spec, req| compile_base(Flux2Variant::Klein9bKvEdit, spec, req))
         .with_memory_registration(KLEIN_KV_EDIT_MEMORY_REGISTRATION)
-        .with_memory_fixture(
-            mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-            |spec| {
-                crate::memory_strategy::weights_free_klein_contract(
-                    crate::config::FLUX2_KLEIN_9B_KV_EDIT_ID,
-                    spec,
-                )
-            },
-        )
-        .with_memory_surface_resolver(|surface| {
-            crate::memory_strategy::weights_free_klein_surface_contract(
-                crate::config::FLUX2_KLEIN_9B_KV_EDIT_ID,
-                surface,
-            )
-        })
+        .with_memory_runtime_facts(crate::memory_strategy::klein_runtime_facts)
+        .with_memory_load_validation(crate::memory_strategy::validate_klein_load)
         .with_memory_behavior_registration(KLEIN_KV_EDIT_MEMORY_BEHAVIOR);
     route
 }

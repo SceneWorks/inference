@@ -150,17 +150,25 @@ use mlx_gen::asset_facts::{
 };
 use mlx_gen::gen_core::standard_safety_check;
 use mlx_gen::gen_core::{
-    Error as CoreError, LoadSpec, MemoryAssetFacts, MemoryBackendRealization,
-    MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency, MemoryFixtureMode,
-    MemoryFixturePid, MemoryFixtureRoute, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryLifecycleCapabilities, MemoryNumericTier, MemoryParameterRanges, MemoryPhase,
-    MemoryProfileFixtures, MemoryProfileGates, MemoryProfileTier, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRuntimeSemantics,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability, MemoryStrategyParameters,
-    MemoryStrategySupport, ProviderMemoryProfile, Result as CoreResult, TransformerComponent,
+    Error as CoreError, ImagePipelineArchitecture, LoadSpec, MemoryAssetFacts, MemoryComponentKind,
+    MemoryComponentResidency, MemoryFixtureMode, MemoryFixturePid, MemoryFixtureRoute,
+    MemoryFormulaVariable, MemoryNumericTier, MemoryProfileFixtures, MemoryProfileGates,
+    MemoryProfileTier, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategyParameters,
+    ProviderMemoryProfile, ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
+    RoutePidDecodeSpec, RouteRecord, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, StagedWeightSchedule,
+    TransformerComponent,
 };
 #[cfg(test)]
-use mlx_gen::gen_core::{GenerationMemory, MemoryGeometry, MemoryRunOutcome};
+use mlx_gen::gen_core::{
+    GenerationMemory, MemoryFormulaKind, MemoryGeometry, MemoryParameterRanges, MemoryRunOutcome,
+    MemoryStrategySupport, RouteMemoryDerivationMode,
+};
 #[cfg(test)]
 use mlx_gen::GenerationRequest;
 use mlx_gen::{Quant, WeightsSource};
@@ -449,6 +457,151 @@ fn decode_routes(provider_id: &str) -> CoreResult<mlx_gen_pid::DecodeRoutes> {
     )
 }
 
+const Z_IMAGE_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::OverlayBytes,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::AttentionChunkSize,
+    MemoryFormulaVariable::TransformerWindowSize,
+];
+
+const Z_IMAGE_PUBLISHED_DECODE_EDGES: &[u32] = &[
+    mlx_gen_pid::budget::PREFERRED_TILE_EDGE as u32,
+    768,
+    640,
+    512,
+    448,
+    384,
+    320,
+    256,
+];
+
+const Z_IMAGE_PUBLISHED_DECODE_OVERLAPS: &[u32] = &[
+    mlx_gen_pid::budget::DEFAULT_TILE_OVERLAP as u32,
+    DECODE_OVERLAP,
+];
+
+const Z_IMAGE_PID_TILE_EDGES: &[u32] = &[mlx_gen_pid::budget::PREFERRED_TILE_EDGE as u32];
+
+fn route_for_provider(provider_id: &str) -> CoreResult<RouteRecord> {
+    match provider_id {
+        crate::model::MODEL_ID => Ok(crate::model::route_turbo()),
+        crate::model_base::MODEL_ID => Ok(crate::model_base::route_base()),
+        crate::model_control::MODEL_ID => Ok(crate::model_control::route_turbo_control()),
+        crate::model_base_control::MODEL_ID => Ok(crate::model_base_control::route_base_control()),
+        _ => Err(CoreError::Unsupported(format!(
+            "unknown Z-Image memory provider {provider_id}"
+        ))),
+    }
+}
+
+/// Declarative memory contract specification shared by all four registered Z-Image MLX routes.
+pub(crate) fn z_image_memory_contract_spec() -> RouteMemoryContractSpec {
+    let arch_facts = architecture_facts();
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MLX_STANDARD,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: Z_IMAGE_PUBLISHED_DECODE_EDGES,
+            overlaps: Z_IMAGE_PUBLISHED_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+        },
+        pid_decode: Some(RoutePidDecodeSpec {
+            native_tile_edges: DECODE_TILE_EDGES,
+            native_overlap: DECODE_OVERLAP,
+            pid_tile_edges: Z_IMAGE_PID_TILE_EDGES,
+            pid_overlap: mlx_gen_pid::budget::DEFAULT_TILE_OVERLAP as u32,
+        }),
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &[ATTENTION_CHUNK_SIZE],
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: false,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+        },
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: Z_IMAGE_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(MEMORY_CALIBRATION_FINGERPRINT),
+            production_default: RouteCalibrationSource::Fixed(MEMORY_CALIBRATION_FINGERPRINT),
+        },
+        architecture: RouteMemoryArchitectureSpec::Static(RouteStaticArchitectureFacts {
+            attention_heads: arch_facts.attention_heads,
+            head_dim: arch_facts.head_dim,
+            transformer_blocks: arch_facts.transformer_blocks,
+            patch_size: arch_facts.patch_size,
+            latent_channels: arch_facts.latent_channels,
+            vae_spatial_scale: arch_facts.vae_spatial_scale,
+            vae_temporal_scale: arch_facts.vae_temporal_scale,
+            activation_dtype_width: arch_facts.activation_dtype_width,
+        }),
+        phase_facts: Some(RoutePhaseFactsSpec {
+            staged_weights: StagedWeightSchedule::ThreeStage,
+            architecture: Some(ImagePipelineArchitecture::ZImageDit),
+            decoder_workspace: None,
+        }),
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+    }
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    let _ = decode_routes(provider_id)?;
+    let streamable = matches!(spec.weights, mlx_gen::WeightsSource::Dir(_))
+        && matches!(spec.load_shape, mlx_gen::LoadShape::DeferredMaterialization);
+    let (asset_facts, resident_components) = asset_facts(provider_id, spec, streamable)?;
+    let phase_facts = phase_facts(spec)?;
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts,
+        resident_components,
+        replace_resident_components: true,
+        include_overlay_variable: None,
+        calibration_override: None,
+        streamable_override: Some(streamable),
+        phase_facts_override: Some(Some(phase_facts)),
+        architecture_facts_override: None,
+    })
+}
+
 /// Build the Z-Image MLX provider contract for `provider_id`.
 ///
 /// `spec` supplies the load-exact asset facts: the component `.safetensors` sums under the resolved
@@ -461,46 +614,19 @@ pub fn memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    // SC-15754 / SC-15998: rung 4 is available only when this SPECIFIC load can execute it, and two
-    // independent load-time
-    // facts decide that. Declaring it here rather than failing at generate time is what keeps the
-    // selector from choosing a strategy the loaded generator cannot run — the contract is built per
-    // `LoadSpec`, so it can say so.
-    //
-    // 1. It rebuilds trunk blocks from the snapshot per window, so it needs a **re-openable source**.
-    //    A `WeightsSource::Dir` (every registry load) has one; a single-file / in-place ComfyUI load
-    //    does not.
-    // 2. `LoadShape::DeferredMaterialization` says the request wants those re-openable blocks instead
-    //    of bulk-committing the stack. `OffloadPolicy` is deliberately absent: phase release and
-    //    intra-phase block materialization are separate axes.
-    let streamable = matches!(spec.weights, mlx_gen::WeightsSource::Dir(_))
-        && matches!(spec.load_shape, mlx_gen::LoadShape::DeferredMaterialization);
-    let (asset_facts, resident_components) = asset_facts(provider_id, spec, streamable)?;
-    memory_strategy_contract_with_asset_facts(
-        provider_id,
-        spec,
-        streamable,
-        asset_facts,
-        resident_components,
-    )
+    route_for_provider(provider_id)?.memory_contract_for_route(spec)
 }
 
 /// Declaration-equivalent contract used only by weights-free registry conformance.
+#[cfg(test)]
 pub(crate) fn weights_free_memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    let streamable = matches!(spec.weights, mlx_gen::WeightsSource::Dir(_))
-        && matches!(spec.load_shape, mlx_gen::LoadShape::DeferredMaterialization);
-    memory_strategy_contract_with_asset_facts(
-        provider_id,
-        spec,
-        streamable,
-        MemoryAssetFacts::default(),
-        Vec::new(),
-    )
+    route_for_provider(provider_id)?.weights_free_memory_contract(spec)
 }
 
+#[cfg(test)]
 fn memory_strategy_contract_with_asset_facts(
     provider_id: &str,
     spec: &LoadSpec,
@@ -508,117 +634,21 @@ fn memory_strategy_contract_with_asset_facts(
     asset_facts: MemoryAssetFacts,
     resident_components: Vec<MemoryResidentComponent>,
 ) -> CoreResult<MemoryProviderContract> {
-    // Bound once: the declaration is checked at construction, so building it twice inside the
-    // capability map would re-run the check and re-allocate for no gain.
-    let routes = decode_routes(provider_id)?;
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let variables = vec![
-        MemoryFormulaVariable::AssetBytes,
-        MemoryFormulaVariable::PixelCount,
-        MemoryFormulaVariable::BatchCount,
-        MemoryFormulaVariable::ConditioningTokenCount,
-        // SC-16065: a control-variant load holds the Fun-Controlnet-Union network beside the
-        // base model. This term is zero for the base provider and load-bearing when `spec`
-        // carries the auxiliary checkpoint.
-        MemoryFormulaVariable::OverlayBytes,
-        MemoryFormulaVariable::DecodeTileArea,
-        MemoryFormulaVariable::AttentionChunkSize,
-        // SC-15754: transformer weight residency is now a *variable* of the peak, not a
-        // constant folded into `AssetBytes` — at window 1 the trunk contributes one block
-        // instead of thirty.
-        MemoryFormulaVariable::TransformerWindowSize,
-    ];
-    let formula = if resident_components.is_empty() {
-        MemoryFormulaKind::PhaseEnvelope { phases, variables }
-    } else {
-        MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases,
-            variables,
+    let phase_facts = phase_facts(spec)?;
+    route_for_provider(provider_id)?.derive_memory_contract_with_overrides(
+        spec,
+        RouteMemoryDerivationMode::Production,
+        RouteMemoryRuntimeFacts {
+            asset_facts,
             resident_components,
-        }
-    };
-    Ok(MemoryProviderContract {
-        phase_facts: Some(phase_facts(spec)?),
-        architecture_facts: architecture_facts(),
-        provider_id: provider_id.to_owned(),
-        backend: MemoryBackendRealization::MlxMetal {
-            // Unified memory: the wired-residency budget is what the staged phases release, weights
-            // are mmap-backed, and MLX's lazy graph needs explicit `eval` before a phase drop frees
-            // anything (`Residency::run_staged` owns that discipline). No host↔device transfer.
-            bounded_wired_residency: true,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
+            replace_resident_components: true,
+            include_overlay_variable: None,
+            calibration_override: None,
+            streamable_override: Some(streamable),
+            phase_facts_override: Some(Some(phase_facts)),
+            architecture_facts_override: None,
         },
-        strategies: MemoryStrategy::ALL
-            .into_iter()
-            .map(|strategy| MemoryStrategyCapability {
-                strategy,
-                support: match strategy {
-                    MemoryStrategy::BoundedTransformerResidency if !streamable => {
-                        MemoryStrategySupport::Missing
-                    }
-                    _ => MemoryStrategySupport::Implemented,
-                },
-                parameters: match strategy {
-                    MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                        decode_tile_edges: routes.published_edges(),
-                        decode_overlaps: routes.published_overlaps(),
-                        ..Default::default()
-                    },
-                    MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                        attention_chunk_sizes: vec![ATTENTION_CHUNK_SIZE],
-                        ..Default::default()
-                    },
-                    MemoryStrategy::BoundedTransformerResidency if streamable => {
-                        MemoryParameterRanges {
-                            transformer_window_sizes: TRANSFORMER_WINDOW_SIZES.to_vec(),
-                            transformer_window_components: TRANSFORMER_WINDOW_COMPONENTS.to_vec(),
-                            ..Default::default()
-                        }
-                    }
-                    _ => MemoryParameterRanges::default(),
-                },
-            })
-            .collect(),
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: Some(mlx_gen::gen_core::MemoryPidDecodeRoutes {
-            native: mlx_gen::gen_core::MemoryDecodeRouteDomain {
-                tile_edges: routes.native_edges().to_vec(),
-                tile_overlap: DECODE_OVERLAP,
-            },
-            pid: mlx_gen::gen_core::MemoryDecodeRouteDomain {
-                tile_edges: mlx_gen_pid::DecodeRoutes::pid_edges(),
-                tile_overlap: mlx_gen_pid::DecodeRoutes::pid_overlap(),
-            },
-        }),
-        load_shape: spec.load_shape,
-        additional_prerequisites: Vec::new(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: mlx_gen::gen_core::ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: vec![
-                MemoryPhase::Conditioning,
-                MemoryPhase::Denoise,
-                MemoryPhase::Decode,
-            ],
-            synchronized_phase_release: true,
-            decode_tiling: true,
-            attention_chunking: true,
-            transformer_window_materialization: streamable,
-        },
-        formula,
-        calibration: Some(MemoryCalibrationIdentity::new(
-            MEMORY_CALIBRATION_FINGERPRINT,
-            spec.load_shape,
-        )),
-        asset_facts,
-        runtime: MemoryRuntimeSemantics::default(),
-    })
+    )
 }
 
 fn phase_facts(spec: &LoadSpec) -> CoreResult<mlx_gen::gen_core::MemoryPhaseFacts> {

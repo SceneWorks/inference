@@ -292,11 +292,28 @@ mod explicit_registry_tests {
         assert_eq!(
             registry
                 .resident_only_memory_contract_registrations()
-                .map(|registration| registration.provider_id)
-                .collect::<Vec<_>>(),
-            [super::MODEL_ID]
+                .count(),
+            0
         );
         assert!(registry.memory_contract_surfaces().unwrap().is_empty());
+        let route = registry
+            .route_record(super::MODEL_ID)
+            .expect("route record registered");
+        assert!(route
+            .structure
+            .memory_contract
+            .as_ref()
+            .is_some_and(|spec| spec.resident_only));
+        assert!(route.derive_memory_contract_surfaces().unwrap().is_empty());
+        let surface_specs = route.memory_contract_surface_specs().unwrap();
+        assert_eq!(surface_specs.len(), 12);
+        for surface in surface_specs {
+            let contract = registry
+                .weights_free_memory_contract(super::MODEL_ID, &surface.spec)
+                .unwrap()
+                .expect("route-derived weights-free contract");
+            assert!(contract.conformance_errors().is_empty());
+        }
     }
 }
 

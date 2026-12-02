@@ -69,29 +69,7 @@ pub fn route_for(variant: Variant) -> RouteRecord {
             Variant::Turbo => |spec, req| compile_variant_plan(Variant::Turbo, spec, req),
         })
         .with_memory_registration(mem_reg)
-        .with_memory_fixture(
-            mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-            match variant {
-                Variant::Base => |spec| {
-                    crate::memory_strategy::weights_free_memory_strategy_contract(
-                        "anima_base",
-                        spec,
-                    )
-                },
-                Variant::Aesthetic => |spec| {
-                    crate::memory_strategy::weights_free_memory_strategy_contract(
-                        "anima_aesthetic",
-                        spec,
-                    )
-                },
-                Variant::Turbo => |spec| {
-                    crate::memory_strategy::weights_free_memory_strategy_contract(
-                        "anima_turbo",
-                        spec,
-                    )
-                },
-            },
-        )
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
         .with_memory_behavior_registration(mem_beh);
     if variant == Variant::Base {
         bindings =
@@ -162,6 +140,7 @@ pub fn route_for(variant: Variant) -> RouteRecord {
                 supports_sequential_offload: true,
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::anima_memory_contract_spec()),
             weight_plan: WeightPlanDeclaration {
                 source_kind: WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[Quant::Q4, Quant::Q8],

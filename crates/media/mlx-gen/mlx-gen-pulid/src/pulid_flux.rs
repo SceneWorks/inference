@@ -133,6 +133,7 @@ pub(crate) fn route_pulid_flux() -> gen_core::RouteRecord {
                 supports_sequential_offload: true,
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::pulid_memory_contract_spec()),
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[Quant::Q4, Quant::Q8],
@@ -178,10 +179,8 @@ pub(crate) fn route_pulid_flux() -> gen_core::RouteRecord {
         })
         .with_render_plan(compile_plan)
         .with_memory_registration(MEMORY_REGISTRATION)
-        .with_memory_fixture(
-            gen_core::mlx_memory_contract_surface_specs,
-            crate::memory_strategy::weights_free_contract,
-        )
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
+        .with_memory_load_validation(crate::memory_strategy::validate_load)
         .with_memory_behavior_registration(MEMORY_BEHAVIOR),
     }
 }
@@ -190,6 +189,7 @@ pub(crate) fn route_pulid_flux() -> gen_core::RouteRecord {
 pub(crate) fn route_flux1_dev_pulid() -> gen_core::RouteRecord {
     let mut route = route_pulid_flux();
     route.route_id = "flux1_dev_pulid";
+    route.structure.memory_contract = None;
     route.structure.weight_plan.plan =
         Some(crate::weight_plan::pulid_weight_plan("flux1_dev_pulid"));
     route.bindings = gen_core::RouteBindings::feature_route(Some("flux1_dev"), descriptor)

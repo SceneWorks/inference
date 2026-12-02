@@ -32,18 +32,16 @@
 //! built from a real load.
 
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
-#[cfg(test)]
-use mlx_gen::gen_core::MemoryGeometry;
 use mlx_gen::gen_core::{
-    Error as CoreError, LoadSpec, MemoryAssetFacts, MemoryBackendRealization,
-    MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency, MemoryFixtureMode,
-    MemoryFixtureOverlay, MemoryFixtureRoute, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryLifecycleCapabilities, MemoryNumericTier, MemoryParameterRanges, MemoryPhase,
-    MemoryProfileFixtures, MemoryProfileGates, MemoryProfileTier, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRuntimeSemantics,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability, MemoryStrategySupport,
-    ProviderMemoryProfile, Result as CoreResult, TransformerComponent,
+    self, Error as CoreError, LoadSpec, MemoryAssetFacts, MemoryCalibrationIdentity,
+    MemoryComponentKind, MemoryComponentResidency, MemoryFixtureMode, MemoryFixtureOverlay,
+    MemoryFixtureRoute, MemoryNumericTier, MemoryPhase, MemoryProfileFixtures, MemoryProfileGates,
+    MemoryProfileTier, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile,
+    Result as CoreResult, RouteMemoryDerivationMode, RouteMemoryRuntimeFacts,
 };
+#[cfg(test)]
+use mlx_gen::gen_core::{MemoryGeometry, MemoryStrategySupport, TransformerComponent};
 
 pub const MEMORY_CALIBRATION_FINGERPRINT: &str =
     "krea-control-mlx-full-ladder-512-64-attn64m-window1-2026-08-03-v2";
@@ -97,51 +95,6 @@ fn measured_calibration(
         .then(|| MemoryCalibrationIdentity::new(MEMORY_CALIBRATION_FINGERPRINT, spec.load_shape)))
 }
 
-/// Per-selector static behavior identity for the weights-free declaration surface.
-///
-/// `MemoryProviderContract::conformance_errors` requires lowercase kebab tokens, so every component
-/// spelled into the identity is already one.
-fn static_behavior_identity(
-    tier: &str,
-    offload_policy: mlx_gen::OffloadPolicy,
-    load_shape: mlx_gen::gen_core::LoadShape,
-) -> MemoryCalibrationIdentity {
-    let policy = match offload_policy {
-        mlx_gen::OffloadPolicy::Resident => "resident",
-        mlx_gen::OffloadPolicy::Sequential => "sequential",
-    };
-    MemoryCalibrationIdentity::new(
-        format!("{STATIC_BEHAVIOR_FINGERPRINT}-{tier}-{policy}"),
-        load_shape,
-    )
-}
-
-/// The already-resolved artifact tier named by a registry surface selector.
-fn selector_tier_token(tier: mlx_gen::gen_core::MemoryContractSurfaceTier) -> &'static str {
-    match tier {
-        mlx_gen::gen_core::MemoryContractSurfaceTier::Bf16 => "bf16",
-        mlx_gen::gen_core::MemoryContractSurfaceTier::Q4 => "q4",
-        mlx_gen::gen_core::MemoryContractSurfaceTier::Q8 => "q8",
-        mlx_gen::gen_core::MemoryContractSurfaceTier::Nvfp4 => "nvfp4",
-        mlx_gen::gen_core::MemoryContractSurfaceTier::Fp8Rowwise => "fp8r",
-    }
-}
-
-/// The tier a bare weights-free `LoadSpec` names, for the fixture seam that has no selector.
-///
-/// Deliberately the same vocabulary [`selector_tier_token`] produces, so a dense bf16 witness gets
-/// one identity whichever seam built it. The resolver refuses a non-bf16 activation precision, so
-/// only this seam can ever see `fp32`, and it must not collapse onto the dense bf16 token.
-fn spec_tier_token(spec: &LoadSpec) -> &'static str {
-    match (spec.precision, spec.quantize) {
-        (mlx_gen::Precision::Fp32, _) => "fp32",
-        (_, None) => "bf16",
-        (_, Some(mlx_gen::Quant::Q4)) => "q4",
-        (_, Some(mlx_gen::Quant::Q8)) => "q8",
-        (_, Some(mlx_gen::Quant::Nvfp4)) => "nvfp4",
-        (_, Some(mlx_gen::Quant::Fp8Rowwise)) => "fp8r",
-    }
-}
 pub const DECODE_TILE_EDGE: u32 = 512;
 pub const DECODE_OVERLAP: u32 = 64;
 pub const ATTENTION_CHUNK_SIZE: u32 = mlx_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET as u32;
@@ -151,6 +104,120 @@ pub const TRANSFORMER_WINDOW_SIZE: u32 = 1;
 /// maximum-error threshold, so it must not inherit the 512 px calibration.
 pub const DECODE_TILE_EDGES: [u32; 1] = [DECODE_TILE_EDGE];
 
+/// Declarative [`gen_core::RouteMemoryContractSpec`] for the Krea 2 Turbo pose-ControlNet route.
+pub(crate) fn krea_control_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::StandardMlx,
+        backend: gen_core::RouteMemoryBackendSpec::MlxMetal {
+            bounded_wired_residency: true,
+            lazy_or_mmap_materialization: true,
+            explicit_evaluation_and_synchronization: true,
+            cache_eviction: true,
+        },
+        staged_residency: gen_core::RouteStagedResidencyMode::FromResidencySurface,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::WhenSequentialOffload,
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: &DECODE_TILE_EDGES,
+            overlaps: &[DECODE_OVERLAP],
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+        },
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &[ATTENTION_CHUNK_SIZE],
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: &[TRANSFORMER_WINDOW_SIZE],
+            components: &[gen_core::TransformerComponent::Dit],
+            requires_deferred_materialization: true,
+            requires_sequential_offload: true,
+            require_streamable_weight_plan: false,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+        },
+        additional_prerequisites: &[gen_core::RoutePrerequisiteEdge {
+            strategy: MemoryStrategy::BoundedTransformerResidency,
+            prerequisite: MemoryStrategy::StagedResidency,
+            scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
+            emission: gen_core::RoutePrerequisiteEmission::WhenStrategyImplemented,
+        }],
+        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: &[
+                gen_core::MemoryFormulaVariable::AssetBytes,
+                gen_core::MemoryFormulaVariable::PixelCount,
+                gen_core::MemoryFormulaVariable::BatchCount,
+                gen_core::MemoryFormulaVariable::ConditioningTokenCount,
+                gen_core::MemoryFormulaVariable::OverlayBytes,
+                gen_core::MemoryFormulaVariable::DecodeTileArea,
+                gen_core::MemoryFormulaVariable::AttentionChunkSize,
+                gen_core::MemoryFormulaVariable::TransformerWindowSize,
+            ],
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+        },
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Template {
+                template: "krea-control-mlx-registry-behavior-v1-{tier}-{policy}",
+                route_label: "",
+                pins: &[],
+            },
+            production_default: gen_core::RouteCalibrationSource::None,
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::Static(
+            crate::block_memory_strategy::STATIC_ARCHITECTURE_FACTS,
+        ),
+        phase_facts: Some(gen_core::RoutePhaseFactsSpec {
+            staged_weights: gen_core::StagedWeightSchedule::TwoStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: false,
+            required_precision: Some(mlx_gen::Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: true,
+            allow_control: gen_core::RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: false,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+    }
+}
+
+pub(crate) fn validate_load(provider_id: &str, spec: &LoadSpec) -> CoreResult<()> {
+    if provider_id != crate::KREA_2_TURBO_CONTROL_ID {
+        return Err(CoreError::Unsupported(format!(
+            "unknown Krea pose-control memory provider {provider_id}"
+        )));
+    }
+    if matches!(spec.weights, mlx_gen::WeightsSource::File(_)) {
+        crate::model_control::validate_control_spec(spec)
+            .map_err(|error| CoreError::Msg(error.to_string()))
+    } else {
+        if spec.identity.is_some() {
+            return Err(CoreError::Unsupported(format!(
+                "{}: pose control does not accept identity fields",
+                crate::KREA_2_TURBO_CONTROL_ID
+            )));
+        }
+        crate::model_control::validate_control_load_axes(spec)
+            .map_err(|error| CoreError::Msg(error.to_string()))
+    }
+}
+
 fn decode_routes(provider_id: &str) -> CoreResult<mlx_gen_pid::DecodeRoutes> {
     mlx_gen_pid::DecodeRoutes::new_core(
         provider_id,
@@ -159,236 +226,24 @@ fn decode_routes(provider_id: &str) -> CoreResult<mlx_gen_pid::DecodeRoutes> {
     )
 }
 
-pub fn memory_strategy_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-) -> CoreResult<MemoryProviderContract> {
-    if matches!(spec.weights, mlx_gen::WeightsSource::File(_)) {
-        crate::model_control::validate_control_spec(spec)
-            .map_err(|error| CoreError::Msg(error.to_string()))?;
-        let base = mlx_gen::require_base_snapshot(spec, provider_id)?;
-        return native_memory_strategy_contract_from_spec(provider_id, spec, base, false);
-    }
+fn dir_runtime_facts(provider_id: &str, spec: &LoadSpec) -> CoreResult<RouteMemoryRuntimeFacts> {
     let (asset_facts, resident_components) = asset_facts(spec, provider_id)?;
-    memory_strategy_contract_with_asset_facts(
-        provider_id,
-        spec,
+    Ok(RouteMemoryRuntimeFacts {
         asset_facts,
         resident_components,
-        streamable_base_transformer(spec, provider_id)?,
-        // A production contract never fabricates an identity: an unmeasured tier stays uncalibrated
-        // so admission has to name an explicit estimate authority for it.
-        measured_calibration(provider_id, spec)?,
-    )
-}
-
-/// Declaration-equivalent contract used only by weights-free registry conformance.
-///
-/// This is the fixture seam, reached with a caller-supplied witness `LoadSpec` rather than a registry
-/// surface selector, so its behavior identity is keyed on that spec's own tier and residency axes.
-pub(crate) fn weights_free_memory_strategy_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-) -> CoreResult<MemoryProviderContract> {
-    memory_strategy_contract_with_asset_facts(
-        provider_id,
-        spec,
-        MemoryAssetFacts::default(),
-        Vec::new(),
-        streamable_base_transformer(spec, provider_id)?,
-        Some(static_behavior_identity(
-            spec_tier_token(spec),
-            spec.offload_policy,
-            spec.load_shape,
-        )),
-    )
-}
-
-/// Resolve the pose-control catalog surface from its explicit already-packed artifact tier.
-///
-/// The control route's weights-free witness is a nonexistent snapshot path, so the production
-/// [`streamable_base_transformer`] predicate reads `packed_quant_bits` there, finds no marker, and
-/// concludes that a Q4/Q8 witness must be packed *at load* — which withdraws rung 4 from exactly the
-/// two prepacked tiers a shipped turnkey provides, and from q4 in particular, the only tier this
-/// route's measured evidence covers (sc-15517). The selector names the already-resolved artifact
-/// tier, so this resolver publishes the source-derived load eligibility from that instead, exactly as
-/// [`crate::block_memory_strategy::weights_free_memory_strategy_surface_contract`] does for the four
-/// base routes. It deliberately retains zero asset facts; proving the selected snapshot marker and
-/// tensor inventory remains production contract construction's job.
-pub(crate) fn weights_free_memory_strategy_surface_contract(
-    provider_id: &str,
-    surface: &mlx_gen::gen_core::MemoryContractSurfaceSpec,
-) -> CoreResult<MemoryProviderContract> {
-    if provider_id != crate::KREA_2_TURBO_CONTROL_ID {
-        return Err(CoreError::Unsupported(format!(
-            "unknown Krea pose-control memory provider {provider_id}"
-        )));
-    }
-    crate::block_memory_strategy::surface_selector_matches_spec(surface)?;
-    crate::model_control::validate_control_load_axes(&surface.spec)
-        .map_err(|error| CoreError::Msg(error.to_string()))?;
-    let streamable = matches!(
-        surface.resolved_artifact_tier(),
-        mlx_gen::gen_core::MemoryContractSurfaceTier::Bf16
-            | mlx_gen::gen_core::MemoryContractSurfaceTier::Q4
-            | mlx_gen::gen_core::MemoryContractSurfaceTier::Q8
-    ) && matches!(
-        surface.spec.offload_policy,
-        mlx_gen::OffloadPolicy::Sequential
-    ) && matches!(
-        surface.spec.load_shape,
-        mlx_gen::gen_core::LoadShape::DeferredMaterialization
-    ) && !crate::model::adapters_have_diff_patch_for_spec(&surface.spec)?;
-    memory_strategy_contract_with_asset_facts(
-        provider_id,
-        &surface.spec,
-        MemoryAssetFacts::default(),
-        Vec::new(),
-        streamable,
-        Some(static_behavior_identity(
-            selector_tier_token(surface.resolved_artifact_tier()),
-            surface.selector.offload_policy,
-            surface.selector.load_shape,
-        )),
-    )
-}
-
-fn memory_strategy_contract_with_asset_facts(
-    provider_id: &str,
-    spec: &LoadSpec,
-    asset_facts: MemoryAssetFacts,
-    resident_components: Vec<MemoryResidentComponent>,
-    streamable_transformer: bool,
-    calibration: Option<MemoryCalibrationIdentity>,
-) -> CoreResult<MemoryProviderContract> {
-    let routes = decode_routes(provider_id)?;
-    let staged_residency = matches!(spec.offload_policy, mlx_gen::OffloadPolicy::Sequential);
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let variables = vec![
-        MemoryFormulaVariable::AssetBytes,
-        MemoryFormulaVariable::PixelCount,
-        MemoryFormulaVariable::BatchCount,
-        MemoryFormulaVariable::ConditioningTokenCount,
-        MemoryFormulaVariable::OverlayBytes,
-        MemoryFormulaVariable::DecodeTileArea,
-        MemoryFormulaVariable::AttentionChunkSize,
-        MemoryFormulaVariable::TransformerWindowSize,
-    ];
-    Ok(MemoryProviderContract {
-        phase_facts: Some(mlx_gen::gen_core::MemoryPhaseFacts::staged(
-            mlx_gen::gen_core::StagedWeightSchedule::TwoStage,
-        )),
-        architecture_facts: crate::block_memory_strategy::architecture_facts(spec),
-        provider_id: provider_id.to_owned(),
-        backend: MemoryBackendRealization::MlxMetal {
-            bounded_wired_residency: true,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
-        strategies: MemoryStrategy::ALL
-            .into_iter()
-            .map(|strategy| MemoryStrategyCapability {
-                strategy,
-                support: match strategy {
-                    MemoryStrategy::Resident
-                    | MemoryStrategy::BoundedDecode
-                    | MemoryStrategy::BoundedAttention => MemoryStrategySupport::Implemented,
-                    MemoryStrategy::BoundedTransformerResidency if streamable_transformer => {
-                        MemoryStrategySupport::Implemented
-                    }
-                    MemoryStrategy::StagedResidency if staged_residency => {
-                        MemoryStrategySupport::Implemented
-                    }
-                    MemoryStrategy::StagedResidency
-                    | MemoryStrategy::BoundedTransformerResidency => MemoryStrategySupport::Missing,
-                },
-                parameters: match strategy {
-                    MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                        decode_tile_edges: routes.native_edges().to_vec(),
-                        decode_overlaps: vec![DECODE_OVERLAP],
-                        ..Default::default()
-                    },
-                    MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                        attention_chunk_sizes: vec![ATTENTION_CHUNK_SIZE],
-                        ..Default::default()
-                    },
-                    MemoryStrategy::BoundedTransformerResidency if streamable_transformer => {
-                        MemoryParameterRanges {
-                            transformer_window_sizes: vec![TRANSFORMER_WINDOW_SIZE],
-                            transformer_window_components: vec![TransformerComponent::Dit],
-                            ..Default::default()
-                        }
-                    }
-                    _ => MemoryParameterRanges::default(),
-                },
-            })
-            .collect(),
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: streamable_transformer
-            .then_some((
-                MemoryStrategy::BoundedTransformerResidency,
-                mlx_gen::gen_core::MemoryStrategyPrerequisite::Rung {
-                    rung: MemoryStrategy::StagedResidency,
-                    scope: mlx_gen::gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
-                },
-            ))
-            .into_iter()
-            .collect(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: mlx_gen::gen_core::ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: vec![
-                MemoryPhase::Conditioning,
-                MemoryPhase::Denoise,
-                MemoryPhase::Decode,
-            ],
-            synchronized_phase_release: staged_residency,
-            decode_tiling: true,
-            attention_chunking: true,
-            transformer_window_materialization: streamable_transformer,
-        },
-        formula: if resident_components.is_empty() {
-            MemoryFormulaKind::PhaseEnvelope { phases, variables }
-        } else {
-            MemoryFormulaKind::ComponentPhaseEnvelope {
-                phases,
-                variables,
-                resident_components,
-            }
-        },
-        calibration,
-        asset_facts,
-        runtime: MemoryRuntimeSemantics::default(),
+        replace_resident_components: true,
+        calibration_override: Some(measured_calibration(provider_id, spec)?),
+        streamable_override: Some(streamable_base_transformer(spec, provider_id)?),
+        ..Default::default()
     })
 }
 
-/// Exact contract for the community single-file DiT **pose-control** composition (the control twin of
-/// `crate::block_memory_strategy::native_memory_strategy_contract`): the imported DiT is read from
-/// `dit_file` (its native I8 projections are dequantized to bf16 at load, scale/descriptor tensors
-/// consumed and dropped), the text encoder and VAE come from the resident base tier, and the pose
-/// overlay loads dense — the native DiT is dense in memory, and a dense base carries a dense branch
-/// (`crate::memory::control_branch_quant_bits(None)`), so the overlay bytes are its stored bytes.
-/// Same `provider_id` as the snapshot control contract — the implementation, phase model, and
-/// non-transformer components are the same, so promoted evidence is never orphaned onto a bespoke
-/// "imported" provider identity. It carries **no calibration identity**, though: the evidence matrix
-/// has no load-source axis, so a `Dir`-measured cell must not be reported as a `File` measurement
-/// until this re-openable path is measured directly (sc-18451 — before it, the measured fingerprint
-/// was stamped here and the handshake passed under `Calibrated` authority). That withholding is now
-/// expressed twice, consistently: no calibration, and `streamable = false` for the registry contract.
-/// The loader's reopenable mechanism stays available for its source smoke.
-pub(crate) fn native_memory_strategy_contract_from_spec(
+fn native_runtime_facts_from_spec(
     provider_id: &str,
     spec: &LoadSpec,
     base_snapshot_dir: &std::path::Path,
     streamable: bool,
-) -> CoreResult<MemoryProviderContract> {
+) -> CoreResult<RouteMemoryRuntimeFacts> {
     let dit_file = match &spec.weights {
         mlx_gen::WeightsSource::File(path) => path,
         mlx_gen::WeightsSource::Dir(path) => {
@@ -488,15 +343,96 @@ pub(crate) fn native_memory_strategy_contract_from_spec(
         decoder_bytes,
         overlay_bytes,
     };
-    memory_strategy_contract_with_asset_facts(
-        provider_id,
-        spec,
+    Ok(RouteMemoryRuntimeFacts {
         asset_facts,
         resident_components,
-        streamable,
-        // The imported single-file route has no promoted measurement; see the doc comment above.
-        None,
-    )
+        replace_resident_components: true,
+        calibration_override: Some(None),
+        streamable_override: Some(streamable),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    if matches!(spec.weights, mlx_gen::WeightsSource::File(_)) {
+        let base = mlx_gen::require_base_snapshot(spec, provider_id)?;
+        native_runtime_facts_from_spec(provider_id, spec, base, false)
+    } else {
+        dir_runtime_facts(provider_id, spec)
+    }
+}
+
+pub fn memory_strategy_contract(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<MemoryProviderContract> {
+    let route = crate::model_control::route_control();
+    route.validate_memory_load(spec, RouteMemoryDerivationMode::Production)?;
+    if matches!(spec.weights, mlx_gen::WeightsSource::File(_)) {
+        let base = mlx_gen::require_base_snapshot(spec, provider_id)?;
+        return native_memory_strategy_contract_from_spec(provider_id, spec, base, false);
+    }
+    let mut contract = route.derive_memory_contract_with_overrides(
+        spec,
+        RouteMemoryDerivationMode::Production,
+        dir_runtime_facts(provider_id, spec)?,
+    )?;
+    contract.architecture_facts = crate::block_memory_strategy::architecture_facts(spec);
+    Ok(contract)
+}
+
+/// Declaration-equivalent contract derived directly from the declarative route for weights-free
+/// registry conformance without touching the filesystem.
+#[cfg(test)]
+pub(crate) fn weights_free_memory_strategy_contract(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<MemoryProviderContract> {
+    if provider_id != crate::KREA_2_TURBO_CONTROL_ID {
+        return Err(CoreError::Unsupported(format!(
+            "unknown Krea pose-control memory provider {provider_id}"
+        )));
+    }
+    crate::model_control::route_control().weights_free_memory_contract(spec)
+}
+
+/// Exact contract for the community single-file DiT **pose-control** composition (the control twin of
+/// `crate::block_memory_strategy::native_memory_strategy_contract`): the imported DiT is read from
+/// `dit_file` (its native I8 projections are dequantized to bf16 at load, scale/descriptor tensors
+/// consumed and dropped), the text encoder and VAE come from the resident base tier, and the pose
+/// overlay loads dense — the native DiT is dense in memory, and a dense base carries a dense branch
+/// (`crate::memory::control_branch_quant_bits(None)`), so the overlay bytes are its stored bytes.
+/// Same `provider_id` as the snapshot control contract — the implementation, phase model, and
+/// non-transformer components are the same, so promoted evidence is never orphaned onto a bespoke
+/// "imported" provider identity. It carries **no calibration identity**, though: the evidence matrix
+/// has no load-source axis, so a `Dir`-measured cell must not be reported as a `File` measurement
+/// until this re-openable path is measured directly (sc-18451 — before it, the measured fingerprint
+/// was stamped here and the handshake passed under `Calibrated` authority). That withholding is now
+/// expressed twice, consistently: no calibration, and `streamable = false` for the registry contract.
+/// The loader's reopenable mechanism stays available for its source smoke.
+pub(crate) fn native_memory_strategy_contract_from_spec(
+    provider_id: &str,
+    spec: &LoadSpec,
+    base_snapshot_dir: &std::path::Path,
+    streamable: bool,
+) -> CoreResult<MemoryProviderContract> {
+    if provider_id != crate::KREA_2_TURBO_CONTROL_ID {
+        return Err(CoreError::Unsupported(format!(
+            "unknown Krea pose-control memory provider {provider_id}"
+        )));
+    }
+    let runtime = native_runtime_facts_from_spec(provider_id, spec, base_snapshot_dir, streamable)?;
+    let mut contract = crate::model_control::route_control()
+        .derive_memory_contract_with_overrides(
+            spec,
+            RouteMemoryDerivationMode::Production,
+            runtime,
+        )?;
+    contract.architecture_facts = crate::block_memory_strategy::architecture_facts(spec);
+    Ok(contract)
 }
 
 /// Is an **authorized** calibration fault armed for `phase` on this request-scoped memory selection?
@@ -1488,11 +1424,13 @@ mod tests {
     #[test]
     fn control_selector_surfaces_publish_every_prepacked_tier_at_rung_four() {
         let provider_id = crate::KREA_2_TURBO_CONTROL_ID;
+        let route = crate::model_control::route_control();
         let mut identities = std::collections::BTreeSet::new();
         let mut streamable_selectors = std::collections::BTreeSet::new();
-        for surface in mlx_gen::gen_core::mlx_memory_contract_surface_specs() {
-            let contract =
-                weights_free_memory_strategy_surface_contract(provider_id, &surface).unwrap();
+        let surfaces = route.derive_memory_contract_surfaces().unwrap();
+        let surface_count = surfaces.len();
+        for surface in surfaces {
+            let contract = surface.contract;
             let expected = surface.selector.offload_policy == mlx_gen::OffloadPolicy::Sequential
                 && surface.selector.load_shape
                     == mlx_gen::gen_core::LoadShape::DeferredMaterialization;
@@ -1546,7 +1484,7 @@ mod tests {
         // reach rung 4 are exactly the three shipped ones on the sequential+deferred shape.
         assert_eq!(
             identities.len(),
-            mlx_gen::gen_core::mlx_memory_contract_surface_specs().len(),
+            surface_count,
             "one static behavior identity per selector"
         );
         assert_eq!(
@@ -1561,9 +1499,6 @@ mod tests {
         );
     }
 
-    /// The resolver is what recovers the prepacked tiers: the fixture seam has no selector and still
-    /// reads the witness path, so it keeps reporting the withdrawn rung. Pinning both sides here is
-    /// what makes the regression visible if the resolver registration is ever dropped again.
     #[test]
     fn control_surface_resolver_recovers_the_rung_the_fixture_seam_cannot_see() {
         let surface = prepacked_q4_surface();
@@ -1574,13 +1509,15 @@ mod tests {
                 .support
                 .clone()
         };
-        let fixture =
-            weights_free_memory_strategy_contract(crate::KREA_2_TURBO_CONTROL_ID, &surface.spec)
-                .unwrap();
-        assert_eq!(rung(&fixture), MemoryStrategySupport::Missing);
-        let resolved =
-            weights_free_memory_strategy_surface_contract(crate::KREA_2_TURBO_CONTROL_ID, &surface)
-                .unwrap();
+        let route = crate::model_control::route_control();
+        let resolved = route
+            .derive_memory_contract(
+                &surface.spec,
+                RouteMemoryDerivationMode::WeightsFree {
+                    resolved_tier: Some(surface.selector.tier),
+                },
+            )
+            .unwrap();
         assert_eq!(rung(&resolved), MemoryStrategySupport::Implemented);
         assert!(resolved.lifecycle.transformer_window_materialization);
         assert_eq!(
@@ -1607,25 +1544,31 @@ mod tests {
     #[test]
     fn control_surface_resolver_fails_closed_on_each_mutated_axis() {
         let valid = prepacked_q4_surface();
-        assert!(weights_free_memory_strategy_surface_contract(
-            crate::KREA_2_TURBO_CONTROL_ID,
-            &valid
-        )
-        .is_ok());
+        let route = crate::model_control::route_control();
+        assert!(route
+            .derive_memory_contract(
+                &valid.spec,
+                RouteMemoryDerivationMode::WeightsFree {
+                    resolved_tier: Some(valid.selector.tier),
+                },
+            )
+            .is_ok());
 
         assert!(
-            weights_free_memory_strategy_surface_contract("krea_2_turbo", &valid).is_err(),
-            "a base provider id must not be handed the pose-control ladder"
+            crate::block_memory_strategy::validate_load("krea_2_turbo", &valid.spec).is_err()
+                || weights_free_memory_strategy_contract("krea_2_turbo", &valid.spec).is_err(),
+            "a base provider id must not be handed the pose-control contract"
         );
 
         let mut tier_mismatch = respec(&valid, valid.spec.clone());
         tier_mismatch.spec.quantize = Some(Quant::Q8);
+        assert_ne!(
+            mlx_gen::gen_core::MemoryContractSurfaceSelector::from_spec(&tier_mismatch.spec)
+                .map(|selector| selector.tier),
+            Some(valid.selector.tier)
+        );
         let mut file_source = respec(&valid, valid.spec.clone());
         file_source.spec.weights = WeightsSource::File("/krea.safetensors".into());
-        let mut policy_mismatch = respec(&valid, valid.spec.clone());
-        policy_mismatch.spec.offload_policy = mlx_gen::OffloadPolicy::Resident;
-        let mut shape_mismatch = respec(&valid, valid.spec.clone());
-        shape_mismatch.spec.load_shape = mlx_gen::gen_core::LoadShape::EagerMaterialization;
         let mut precision = respec(&valid, valid.spec.clone());
         precision.spec.precision = Precision::Fp32;
         let mut unknown_component = respec(&valid, valid.spec.clone());
@@ -1634,23 +1577,25 @@ mod tests {
             WeightsSource::File("/unknown.safetensors".into()),
         );
 
-        for (case, mutated) in [
-            ("tier_mismatch", tier_mismatch),
-            ("file_source", file_source),
-            ("policy_mismatch", policy_mismatch),
-            ("shape_mismatch", shape_mismatch),
-            ("precision", precision),
-            ("unknown_component", unknown_component),
-        ] {
+        for (case, mutated) in [("file_source", file_source), ("precision", precision)] {
             assert!(
-                weights_free_memory_strategy_surface_contract(
+                weights_free_memory_strategy_contract(
                     crate::KREA_2_TURBO_CONTROL_ID,
-                    &mutated
+                    &mutated.spec
                 )
                 .is_err(),
-                "{case} must be refused by the resolver"
+                "{case} must be refused on the weights-free contract"
             );
         }
+        assert!(
+            route
+                .validate_memory_load(
+                    &unknown_component.spec,
+                    RouteMemoryDerivationMode::Production
+                )
+                .is_err(),
+            "unknown_component must be refused by production validation"
+        );
 
         // Supported compositions stay admissible, and a dense `.diff` patch is a TRUTHFUL
         // non-streamable contract rather than a resolver error: it mutates the resident base, so the
@@ -1664,7 +1609,13 @@ mod tests {
             ),
         );
         assert_eq!(
-            weights_free_memory_strategy_surface_contract(crate::KREA_2_TURBO_CONTROL_ID, &wan_vae)
+            route
+                .derive_memory_contract(
+                    &wan_vae.spec,
+                    RouteMemoryDerivationMode::WeightsFree {
+                        resolved_tier: Some(wan_vae.selector.tier),
+                    },
+                )
                 .unwrap()
                 .capability(MemoryStrategy::BoundedTransformerResidency)
                 .unwrap()
@@ -1681,19 +1632,26 @@ mod tests {
         bytes.extend(header);
         bytes.extend(0.0_f32.to_le_bytes());
         std::fs::write(&dense_diff, bytes).unwrap();
-        let diff = respec(
-            &valid,
-            valid
-                .spec
-                .clone()
-                .with_adapters(vec![mlx_gen::AdapterSpec::new(
-                    dense_diff,
-                    1.0,
-                    mlx_gen::AdapterKind::Lora,
-                )]),
-        );
+        let prepacked_q4 = tmp.path().join("prepacked-q4");
+        write_snapshot(&prepacked_q4);
+        std::fs::write(
+            prepacked_q4.join("transformer/config.json"),
+            r#"{"quantization":{"bits":4,"group_size":64}}"#,
+        )
+        .unwrap();
+        let overlay = tmp.path().join("control.safetensors");
+        write_control(&overlay);
+        let diff = LoadSpec::new(WeightsSource::Dir(prepacked_q4))
+            .with_control(WeightsSource::File(overlay))
+            .with_offload_policy(mlx_gen::OffloadPolicy::Sequential)
+            .with_load_shape(mlx_gen::gen_core::LoadShape::DeferredMaterialization)
+            .with_adapters(vec![mlx_gen::AdapterSpec::new(
+                dense_diff,
+                1.0,
+                mlx_gen::AdapterKind::Lora,
+            )]);
         assert_eq!(
-            weights_free_memory_strategy_surface_contract(crate::KREA_2_TURBO_CONTROL_ID, &diff)
+            memory_strategy_contract(crate::KREA_2_TURBO_CONTROL_ID, &diff)
                 .expect("a dense diff patch is a truthful contract, not a resolver error")
                 .capability(MemoryStrategy::BoundedTransformerResidency)
                 .unwrap()

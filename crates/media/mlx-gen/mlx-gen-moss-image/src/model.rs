@@ -122,21 +122,21 @@ pub struct MossImage {
     state: Mutex<State>,
     edit_report: Mutex<Option<MossImageEditExecutionReport>>,
 }
-fn route_for(variant: MossImageVariant) -> gen_core::RouteRecord {
+pub(crate) fn route_for(variant: MossImageVariant) -> gen_core::RouteRecord {
     let is_base = variant == MossImageVariant::Base;
     let bindings = if is_base {
         gen_core::RouteBindings::generator(descriptor_base, load_base)
             .with_footprint(footprint_base)
             .with_memory_registration(BASE_MEMORY)
-            .with_memory_fixture(memory_strategy::surface_specs, |s| {
-                memory_strategy::fixture(MossImageVariant::Base, s)
+            .with_memory_runtime_facts(|_, spec| {
+                memory_strategy::runtime_facts(MossImageVariant::Base, spec)
             })
     } else {
         gen_core::RouteBindings::generator(descriptor_sft, load_sft)
             .with_footprint(footprint_sft)
             .with_memory_registration(SFT_MEMORY)
-            .with_memory_fixture(memory_strategy::surface_specs, |s| {
-                memory_strategy::fixture(MossImageVariant::Sft, s)
+            .with_memory_runtime_facts(|_, spec| {
+                memory_strategy::runtime_facts(MossImageVariant::Sft, spec)
             })
     };
     gen_core::RouteRecord {
@@ -219,6 +219,7 @@ fn route_for(variant: MossImageVariant) -> gen_core::RouteRecord {
                 supports_sequential_offload: false,
                 ..Default::default()
             },
+            memory_contract: Some(memory_strategy::moss_memory_contract_spec()),
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[],

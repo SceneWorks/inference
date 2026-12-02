@@ -3,14 +3,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[cfg(test)]
+use mlx_gen::gen_core::MemoryStrategySupport;
 use mlx_gen::gen_core::{
     self, AdapterKind, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
-    MemoryBackendRealization, MemoryCalibrationIdentity, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryLifecycleCapabilities, MemoryNumericTier, MemoryParameterRanges, MemoryPhase,
+    MemoryCalibrationIdentity, MemoryFormulaVariable, MemoryNumericTier, MemoryPhase,
     MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability, MemoryStrategySupport,
-    MemoryStructuralResidentEvidence, Precision, Quant, ResidentOnlyMemoryContractRegistration,
-    ResidentRequestMemory, WeightsSource, MEMORY_STRUCTURAL_RESIDENT_EVIDENCE_ABI,
+    MemorySafetyDecision, MemoryStrategy, MemoryStructuralResidentEvidence, Precision, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
+    WeightsSource, MEMORY_STRUCTURAL_RESIDENT_EVIDENCE_ABI,
 };
 use sha2::{Digest, Sha256};
 
@@ -524,11 +530,22 @@ impl PreparedMemory {
                 artifact.tier.directory()
             )));
         }
-        let contract = build_contract(
+        let runtime = RouteMemoryRuntimeFacts {
+            asset_facts: artifact.facts,
+            resident_components: Vec::new(),
+            replace_resident_components: false,
+            include_overlay_variable: None,
+            calibration_override: Some(production_calibration_identity(spec, !adapters.is_empty())),
+            streamable_override: None,
+            phase_facts_override: None,
+            architecture_facts_override: None,
+        };
+        let mut contract = crate::pipeline::route_scail2().derive_memory_contract_with_overrides(
             spec,
-            artifact.facts,
-            production_calibration_identity(spec, !adapters.is_empty()),
-        );
+            RouteMemoryDerivationMode::Production,
+            runtime,
+        )?;
+        contract.architecture_facts = architecture_facts(spec);
         let structural_evidence = build_structural_evidence(&artifact, &adapters, tier);
         structural_evidence.validate()?;
         Ok(Self {
@@ -877,64 +894,87 @@ fn architecture_facts_with_compute(
     }
 }
 
-fn build_contract(
-    spec: &LoadSpec,
-    facts: MemoryAssetFacts,
-    calibration: Option<MemoryCalibrationIdentity>,
-) -> MemoryProviderContract {
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: architecture_facts(spec),
-        provider_id: PROVIDER_ID.to_owned(),
-        backend: MemoryBackendRealization::MlxMetal {
+const SCAIL2_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::FrameCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::OverlayBytes,
+];
+
+fn static_preset_architecture_facts() -> RouteStaticArchitectureFacts {
+    let wan = crate::config::Scail2Config::scail2_14b().wan;
+    let (_, patch_h, patch_w) = wan.patch_size;
+    let (temporal_stride, spatial_stride, _) = wan.vae_stride;
+    RouteStaticArchitectureFacts {
+        attention_heads: mlx_gen::architecture_facts::axis(wan.num_heads),
+        head_dim: mlx_gen::architecture_facts::head_dim(wan.dim, wan.num_heads),
+        transformer_blocks: mlx_gen::architecture_facts::axis(wan.num_layers),
+        patch_size: (patch_h == patch_w)
+            .then(|| mlx_gen::architecture_facts::axis(patch_h))
+            .flatten(),
+        latent_channels: mlx_gen::architecture_facts::axis(wan.vae_z_dim),
+        vae_spatial_scale: mlx_gen::architecture_facts::axis(spatial_stride),
+        vae_temporal_scale: mlx_gen::architecture_facts::axis(temporal_stride),
+        activation_dtype_width: Some(if crate::compute_bf16_opt_in() {
+            mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH
+        } else {
+            mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH
+        }),
+    }
+}
+
+pub(crate) fn scail2_memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: true,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MlxMetal {
             bounded_wired_residency: false,
             lazy_or_mmap_materialization: true,
             explicit_evaluation_and_synchronization: true,
             cache_eviction: true,
         },
-        strategies: MemoryStrategy::ALL
-            .into_iter()
-            .map(|strategy| MemoryStrategyCapability {
-                strategy,
-                support: if strategy == MemoryStrategy::Resident {
-                    MemoryStrategySupport::Implemented
-                } else {
-                    MemoryStrategySupport::Missing
-                },
-                parameters: MemoryParameterRanges::default(),
-            })
-            .collect(),
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: Vec::new(),
-        default_engagement_exclusions: Vec::new(),
+        staged_residency: RouteStagedResidencyMode::Unsupported,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Never,
+        codec: RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: false,
-            decode_tiling: false,
-            attention_chunking: false,
-            transformer_window_materialization: false,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: SCAIL2_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
         },
-        formula: MemoryFormulaKind::PhaseEnvelope {
-            phases,
-            variables: vec![
-                MemoryFormulaVariable::AssetBytes,
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::FrameCount,
-                MemoryFormulaVariable::BatchCount,
-                MemoryFormulaVariable::OverlayBytes,
-            ],
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(WEIGHTS_FREE_CONFORMANCE_FINGERPRINT),
+            production_default: RouteCalibrationSource::None,
         },
-        calibration,
-        asset_facts: facts,
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
+        architecture: RouteMemoryArchitectureSpec::Static(static_preset_architecture_facts()),
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: true,
+            required_precision: Some(Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        lifecycle_phases_override: Some(&[
+            MemoryPhase::Conditioning,
+            MemoryPhase::Denoise,
+            MemoryPhase::Decode,
+        ]),
     }
 }
 
@@ -956,37 +996,19 @@ pub fn structural_resident_evidence(
     PreparedMemory::prepare(spec).map(|prepared| prepared.structural_evidence)
 }
 
-/// Weights-free catalog witness for the shipped Resident surface. Production loads still require
+/// Weights-free catalog contract derived from `route_scail2()`. Production loads still require
 /// the immutable canonical receipt in [`PreparedMemory::prepare`].
 ///
 /// The identity here is the isolated [`WEIGHTS_FREE_CONFORMANCE_FINGERPRINT`] (sc-22736), never a
 /// string [`production_calibration_fingerprint`] can mint: there is no artifact, no pin and no
-/// byte on this surface, so a registry-conformance witness must not be admissible as measured
+/// byte on this surface, so a registry conformance contract must not be admissible as measured
 /// evidence for any cell. Publishing an explicit conformance identity rather than `None` also
 /// means a consumer holding a *production* handshake is rejected by
 /// [`gen_core::standard_memory_strategy_safety_check`] here instead of being silently waved
 /// through the "no calibration declared" arm.
+#[cfg(test)]
 fn weights_free_resident_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    validate_load_spec(spec)?;
-    Ok(build_contract(
-        spec,
-        MemoryAssetFacts::default(),
-        Some(MemoryCalibrationIdentity::new(
-            WEIGHTS_FREE_CONFORMANCE_FINGERPRINT,
-            spec.load_shape,
-        )),
-    ))
-}
-
-/// The witness set for the Resident-only MLX SCAIL-2 surface.
-///
-/// All three shipped tiers since sc-22736 — `SceneWorks/scail2-mlx` ships `bf16`, `q8` and `q4` to
-/// every platform and BOTH engine lanes open that same per-tier turnkey, so witnessing only `bf16`
-/// left the two packed cells of this lane with no constructible weights-free contract at all. The
-/// offload and materialization selectors are published whole because the contract does not vary on
-/// them.
-fn resident_surface_specs() -> Vec<gen_core::MemoryContractSurfaceSpec> {
-    gen_core::mlx_memory_contract_surface_specs()
+    crate::pipeline::route_scail2().weights_free_memory_contract(spec)
 }
 
 fn validate_route(
@@ -1129,13 +1151,6 @@ pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
     },
 };
 
-pub const RESIDENT_ONLY_WITNESS: ResidentOnlyMemoryContractRegistration =
-    ResidentOnlyMemoryContractRegistration {
-        provider_id: PROVIDER_ID,
-        contract: weights_free_resident_contract,
-        surface_specs: resident_surface_specs,
-    };
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1157,7 +1172,9 @@ pub(crate) mod tests {
     /// restore `spec.quantize.is_some()` in `validate_load_spec`.
     #[test]
     fn the_weights_free_witness_set_covers_every_shipped_tier() {
-        let surfaces = resident_surface_specs();
+        let route = crate::pipeline::route_scail2();
+        let surfaces = route.memory_contract_surface_specs().unwrap();
+        assert!(route.derive_memory_contract_surfaces().unwrap().is_empty());
         assert_eq!(
             surfaces
                 .iter()
@@ -1201,7 +1218,10 @@ pub(crate) mod tests {
     /// z16 video VAE this crate declares, and passes the shared facts conformance check.
     #[test]
     fn architecture_facts_follow_the_scail2_14b_config() {
-        for surface in resident_surface_specs() {
+        for surface in crate::pipeline::route_scail2()
+            .memory_contract_surface_specs()
+            .unwrap()
+        {
             let contract = weights_free_resident_contract(&surface.spec).unwrap();
             assert_eq!(
                 contract.architecture_facts,
@@ -1401,7 +1421,7 @@ pub(crate) mod tests {
             }
         }
         let spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from("/unread")));
-        let contract = build_contract(&spec, MemoryAssetFacts::default(), None);
+        let contract = weights_free_resident_contract(&spec).unwrap();
         for strategy in MemoryStrategy::ALL {
             let expected = if strategy == MemoryStrategy::Resident {
                 MemoryStrategySupport::Implemented

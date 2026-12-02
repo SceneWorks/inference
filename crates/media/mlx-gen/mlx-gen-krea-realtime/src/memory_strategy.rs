@@ -8,12 +8,18 @@
 
 use std::path::{Path, PathBuf};
 
+#[allow(unused_imports)]
 use mlx_gen::gen_core::{
-    default_memory_strategy_safety_check, ArtifactSeal, MemoryBackendRealization,
-    MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency, MemoryFormulaKind,
+    default_memory_strategy_safety_check, ArtifactSeal, MemoryAssetFacts,
+    MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
     MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryPhase, MemoryProviderContract,
     MemoryRegistration, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategySupport, ResidentOnlyMemoryContractRegistration,
+    MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
 };
 use mlx_gen::{Error, LoadSpec, Result, WeightsSource};
 use sha2::{Digest, Sha256};
@@ -289,6 +295,7 @@ pub fn production_calibration_identity(spec: &LoadSpec) -> Option<MemoryCalibrat
 /// The tier token comes from `spec.quantize` alone because this seam touches no filesystem: there
 /// is no artifact whose packed marker could be read. `MemoryProviderContract::conformance_errors`
 /// requires lowercase kebab tokens, so every component spelled in is already one.
+#[cfg(test)]
 fn static_behavior_identity(spec: &LoadSpec) -> MemoryCalibrationIdentity {
     let tier = match spec.quantize {
         None => "bf16",
@@ -368,6 +375,23 @@ fn canonical_artifact_identity_for_source(
 /// Exact resident-only contract, resolved before provider construction from the same direct files
 /// the loader opens. Zero or crossed facts are errors, never a headroom-only candidate.
 pub fn memory_strategy_contract(spec: &LoadSpec) -> Result<MemoryProviderContract> {
+    let mut contract = crate::pipeline::route()
+        .memory_contract_for_route(spec)
+        .map_err(|error| Error::Msg(error.to_string()))?;
+    // Materialized snapshot `config.json` may customize Wan dimensions/depth outside the preset.
+    contract.architecture_facts = architecture_facts(spec);
+    Ok(contract)
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> mlx_gen::gen_core::Result<RouteMemoryRuntimeFacts> {
+    if provider_id != MODEL_ID {
+        return Err(mlx_gen::gen_core::Error::Unsupported(format!(
+            "unknown Krea Realtime provider {provider_id}"
+        )));
+    }
     let root = root(spec)?;
     let resolved_tier = tier(spec, root)?;
     let direct = required_direct_files(root, resolved_tier)?;
@@ -391,7 +415,7 @@ pub fn memory_strategy_contract(spec: &LoadSpec) -> Result<MemoryProviderContrac
         .and_then(|bytes| bytes.checked_add(decoder_bytes))
         .ok_or_else(|| Error::Unsupported(format!("{MODEL_ID}: resident byte sum overflow")))?;
     if base_bytes == 0 || conditioning_bytes == 0 || transformer_bytes == 0 || decoder_bytes == 0 {
-        return Err(Error::Unsupported(format!(
+        return Err(mlx_gen::gen_core::Error::Unsupported(format!(
             "{MODEL_ID}: incomplete zero resident asset facts"
         )));
     }
@@ -400,24 +424,34 @@ pub fn memory_strategy_contract(spec: &LoadSpec) -> Result<MemoryProviderContrac
             .checked_add(logical_bytes(&adapter.path)?)
             .ok_or_else(|| Error::Unsupported(format!("{MODEL_ID}: adapter byte overflow")))
     })?;
-    // `calibration` names the anchor cell this load belongs to — the (provider, artifact tier)
-    // coordinate a memory campaign captures against — not a completed campaign. Publishing it is
-    // what makes the cell measurable at all: the capture arm reads the identity off the loaded
-    // generator and refuses a contract without one. The immutable artifact receipt below is a
-    // separate, finer-grained quantity and stays out of the identity: it changes with every byte
-    // on disk, while the anchor coordinate must be stable across snapshots of the same tier. The
-    // receipt itself is checked where a request is admitted ([`safety_check`]).
-    contract_from_asset_facts(
-        spec,
-        production_calibration_identity(spec),
-        mlx_gen::gen_core::MemoryAssetFacts {
+    let mut resident_components = Vec::new();
+    if overlay_bytes > 0 {
+        resident_components.push(MemoryResidentComponent {
+            id: "adapter_stack".to_owned(),
+            kind: MemoryComponentKind::AdapterStack,
+            resident_bytes: overlay_bytes,
+            bounded_by: None,
+            residency: MemoryComponentResidency::WholeRender,
+        });
+    }
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
             base_bytes,
             conditioning_bytes,
             transformer_bytes,
             decoder_bytes,
             overlay_bytes,
         },
-    )
+        resident_components,
+        replace_resident_components: true,
+        include_overlay_variable: None,
+        // `calibration` names the anchor cell this load belongs to — the (provider, artifact tier)
+        // coordinate a memory campaign captures against — not a completed campaign.
+        calibration_override: Some(production_calibration_identity(spec)),
+        streamable_override: None,
+        phase_facts_override: None,
+        architecture_facts_override: None,
+    })
 }
 
 /// Architecture axes for the Krea Realtime 14B route (epic SC-22657, E2).
@@ -461,96 +495,94 @@ fn architecture_facts(spec: &LoadSpec) -> mlx_gen::gen_core::MemoryArchitectureF
     }
 }
 
-/// Shared contract shape for both publication seams.
-///
-/// `calibration` is threaded in rather than derived here because the two callers are answering
-/// different questions with it: the production path names the anchor cell of the artifact it just
-/// inspected, and the weights-free declaration path names its own static behavior. Deriving one
-/// rule inside this builder would let a weights-free witness publish a production string.
-fn contract_from_asset_facts(
-    spec: &LoadSpec,
-    calibration: Option<MemoryCalibrationIdentity>,
-    asset_facts: mlx_gen::gen_core::MemoryAssetFacts,
-) -> Result<MemoryProviderContract> {
-    let mut contract = MemoryProviderContract::compatibility_default(
-        MODEL_ID,
-        MemoryBackendRealization::MlxMetal {
+const KREA_REALTIME_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::OverlayBytes,
+];
+
+fn static_preset_architecture_facts() -> RouteStaticArchitectureFacts {
+    let wan = crate::config::KreaRealtimeConfig::krea_realtime_14b().wan;
+    let (_, patch_h, patch_w) = wan.patch_size;
+    let (temporal_stride, spatial_stride, _) = wan.vae_stride;
+    RouteStaticArchitectureFacts {
+        attention_heads: mlx_gen::architecture_facts::axis(wan.num_heads),
+        head_dim: mlx_gen::architecture_facts::head_dim(wan.dim, wan.num_heads),
+        transformer_blocks: mlx_gen::architecture_facts::axis(wan.num_layers),
+        patch_size: (patch_h == patch_w)
+            .then(|| mlx_gen::architecture_facts::axis(patch_h))
+            .flatten(),
+        latent_channels: mlx_gen::architecture_facts::axis(wan.vae_z_dim),
+        vae_spatial_scale: mlx_gen::architecture_facts::axis(spatial_stride),
+        vae_temporal_scale: mlx_gen::architecture_facts::axis(temporal_stride),
+        activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
+    }
+}
+
+pub(crate) fn krea_realtime_memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: true,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MlxMetal {
             bounded_wired_residency: false,
             lazy_or_mmap_materialization: true,
             explicit_evaluation_and_synchronization: false,
             cache_eviction: false,
         },
-    );
-    contract.load_shape = spec.load_shape;
-    contract.architecture_facts = architecture_facts(spec);
-    contract.calibration = calibration;
-    contract.asset_facts = asset_facts;
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        ..Default::default()
-    };
-    let mut resident_components = Vec::new();
-    if contract.asset_facts.overlay_bytes > 0 {
-        resident_components.push(MemoryResidentComponent {
-            id: "adapter_stack".to_owned(),
-            kind: MemoryComponentKind::AdapterStack,
-            resident_bytes: contract.asset_facts.overlay_bytes,
-            bounded_by: None,
-            residency: MemoryComponentResidency::WholeRender,
-        });
+        staged_residency: RouteStagedResidencyMode::Unsupported,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Never,
+        codec: RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::AlwaysComponentPhaseEnvelope,
+            base_variables: KREA_REALTIME_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Template {
+                template: "krea-realtime-14b-mlx-registry-behavior-v1-{tier}-{policy}",
+                route_label: "krea-realtime-14b",
+                pins: &[],
+            },
+            production_default: RouteCalibrationSource::None,
+        },
+        architecture: RouteMemoryArchitectureSpec::Static(static_preset_architecture_facts()),
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: true,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        lifecycle_phases_override: None,
     }
-    contract.formula = MemoryFormulaKind::ComponentPhaseEnvelope {
-        phases: contract.lifecycle.phases.clone(),
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::OverlayBytes,
-        ],
-        resident_components,
-    };
-    for capability in &mut contract.strategies {
-        capability.support = if capability.strategy == MemoryStrategy::Resident {
-            MemoryStrategySupport::Implemented
-        } else {
-            MemoryStrategySupport::Missing
-        };
-    }
-    let errors = contract.conformance_errors();
-    if !errors.is_empty() {
-        return Err(Error::Unsupported(format!(
-            "{MODEL_ID}: malformed resident contract: {}",
-            errors.join("; ")
-        )));
-    }
-    Ok(contract)
 }
 
-/// Weights-free registry witness for the provider's deliberately resident-only surface.
+/// Weights-free declaration contract derived from [`crate::pipeline::route()`].
 ///
 /// Production admission still uses [`memory_strategy_contract`] and its exact physical file facts.
-/// This witness carries no asset magnitudes: it exists only so catalog reconciliation can prove,
-/// for every shipped bf16/q4/q8 selector, that Krea Realtime exposes no optimized rung by omission.
-///
-/// It publishes a [`static_behavior_identity`], never a
-/// [`production_calibration_fingerprint`]: the two families are disjoint by construction, so a
-/// weights-free witness can never be mistaken for measured-cell evidence.
+/// This route declaration carries no asset magnitudes: it proves, for every shipped bf16/q4/q8
+/// selector, that Krea Realtime exposes no optimized rung by omission, and publishes a
+/// disjoint static behavior identity rather than a [`production_calibration_fingerprint`].
+#[cfg(test)]
 pub(crate) fn weights_free_resident_contract(spec: &LoadSpec) -> Result<MemoryProviderContract> {
-    if !matches!(
-        spec.quantize,
-        None | Some(mlx_gen::Quant::Q4) | Some(mlx_gen::Quant::Q8)
-    ) {
-        return Err(Error::Unsupported(format!(
-            "{MODEL_ID}: unsupported weights-free resident tier"
-        )));
-    }
-    contract_from_asset_facts(
-        spec,
-        Some(static_behavior_identity(spec)),
-        mlx_gen::gen_core::MemoryAssetFacts::default(),
-    )
+    crate::pipeline::route()
+        .weights_free_memory_contract(spec)
+        .map_err(|error| Error::Msg(error.to_string()))
 }
 
 pub(crate) fn safety_check(
@@ -633,8 +665,8 @@ pub(crate) fn loaded_safety_check(
 /// A materialized snapshot directory resolves the exact physical contract. A spec that names no
 /// materialized directory is not a load at all — it is a declaration probe, the shape catalog
 /// reconciliation and the SceneWorks planned-lane walk both synthesize — and it resolves the same
-/// weights-free declaration contract [`RESIDENT_ONLY_WITNESS`] publishes, so a caller that reaches
-/// this registration without a fixture still gets a well-formed, identity-carrying witness instead
+/// weights-free declaration contract [`crate::pipeline::route()`] derives, so a caller that reaches
+/// this registration without a fixture still gets a well-formed, identity-carrying contract instead
 /// of a directory-read error.
 ///
 /// This does not widen admission. The declaration contract carries zero asset magnitudes, and the
@@ -643,14 +675,9 @@ pub(crate) fn loaded_safety_check(
 /// nonexistent directory is still refused at the request boundary.
 fn registry_contract(spec: &LoadSpec) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
     if mlx_gen::architecture_facts::materialized_root(spec).is_none() {
-        return registry_resident_witness(spec);
+        return crate::pipeline::route().weights_free_memory_contract(spec);
     }
     memory_strategy_contract(spec).map_err(|error| mlx_gen::gen_core::Error::Msg(error.to_string()))
-}
-
-fn registry_resident_witness(spec: &LoadSpec) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
-    weights_free_resident_contract(spec)
-        .map_err(|error| mlx_gen::gen_core::Error::Msg(error.to_string()))
 }
 
 pub const REGISTRATION: MemoryRegistration = MemoryRegistration {
@@ -658,13 +685,6 @@ pub const REGISTRATION: MemoryRegistration = MemoryRegistration {
     contract: registry_contract,
     safety_check,
 };
-
-pub const RESIDENT_ONLY_WITNESS: ResidentOnlyMemoryContractRegistration =
-    ResidentOnlyMemoryContractRegistration {
-        provider_id: MODEL_ID,
-        contract: registry_resident_witness,
-        surface_specs: mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-    };
 
 /// Is an **authorized** calibration fault armed for `phase` on this request-scoped selection?
 ///
