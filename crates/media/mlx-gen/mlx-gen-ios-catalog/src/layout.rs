@@ -500,12 +500,14 @@ mod tests {
 pub fn configured_variant_digest(provider: &str, spec: &LoadSpec) -> Result<Option<[u8; 32]>> {
     let facts = match provider {
         "iris_3b" => mlx_gen_iris::adapters::generation_adapter_semantic_facts(spec)?,
-        crate::sdxl::SDXL_ID => mlx_gen_sdxl::ios_pricing::configured_overlay_semantic_facts(spec)?,
+        crate::sdxl::SDXL_ID => {
+            mlx_gen_sdxl::quantum_pricing::configured_overlay_semantic_facts(spec)?
+        }
         crate::anima::ANIMA_TURBO_ID => {
-            mlx_gen_anima::ios_pricing::configured_overlay_semantic_facts(spec)?
+            mlx_gen_anima::adapters::configured_overlay_semantic_facts(spec)?
         }
         id if crate::zimage::is_z_image(id) => {
-            mlx_gen_z_image::ios_pricing::configured_overlay_semantic_facts_for(id, spec)?
+            mlx_gen_z_image::quantum_pricing::configured_overlay_semantic_facts_for(id, spec)?
         }
         _ if spec.adapters.is_empty()
             && spec.control.is_none()

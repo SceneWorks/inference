@@ -66,3 +66,81 @@ pub fn apply_anima_adapters(
     let mut host = AnimaAdapterHost { dit, conditioner };
     apply_adapters_strict(&mut host, specs, "anima")
 }
+
+/// Actual configured Anima-Turbo adapter graph, using only validated headers and the bounded
+/// alpha-control exception. Convert-at-install packing is read from the artifact, not guessed
+/// from advisory spec.quantize. No media, model, Array, factor payload or continuous value is used.
+pub fn configured_overlay_semantic_facts(
+    spec: &mlx_gen::gen_core::LoadSpec,
+) -> Result<serde_json::Value> {
+    use mlx_gen::adapters::facts::{linear_header_facts, native_header_dtype};
+    use mlx_gen::gen_core::weightsmeta as wm;
+    crate::model::validate_load_precision(spec, crate::config::Variant::Turbo.id())?;
+    let root = crate::loader::resolve_split_files(&spec.weights)?;
+    let file = root
+        .join("diffusion_models")
+        .join(crate::config::Variant::Turbo.dit_filename());
+    let headers = wm::safetensors_path_tensor_headers(&file).map_err(mlx_gen::Error::from)?;
+    for header in &headers {
+        native_header_dtype(header.dtype)?;
+    }
+    let prefix = headers
+        .iter()
+        .find_map(|header| header.name.strip_suffix(crate::loader::PREFIX_ANCHOR))
+        .ok_or_else(|| {
+            mlx_gen::Error::Msg("Anima adapter facts: DiT root prefix not found".into())
+        })?
+        .to_owned();
+    let headers = headers
+        .into_iter()
+        .map(|header| (header.name.clone(), header))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let (dit, conditioner, _) = crate::loader::model_configs();
+    let paths = |globals| {
+        let mut paths = crate::transformer::adapter_target_paths(dit.num_layers, globals);
+        paths.extend(
+            crate::conditioner::adapter_target_paths(conditioner.num_layers, globals)
+                .into_iter()
+                .map(|path| format!("llm_adapter.{path}")),
+        );
+        paths
+    };
+    let kohya = paths(false);
+    let mut projections = std::collections::BTreeMap::new();
+    for path in paths(true) {
+        let base = format!("{prefix}.{path}");
+        projections.insert(
+            path,
+            linear_header_facts(&headers, &base, mlx_gen::quant::DEFAULT_GROUP_SIZE, None)?,
+        );
+    }
+    let adapters = mlx_gen::adapters::loader::configured_adapter_semantic_facts(
+        &spec.adapters,
+        &kohya,
+        mlx_gen::adapters::DEFAULT_LYCORIS_DTYPE,
+        |path| {
+            let mut segments = path.split('.').map(str::to_owned).collect::<Vec<_>>();
+            let index = if segments.first().is_some_and(|s| s == "blocks") {
+                Some(1)
+            } else if segments.first().is_some_and(|s| s == "llm_adapter")
+                && segments.get(1).is_some_and(|s| s == "blocks")
+            {
+                Some(2)
+            } else {
+                None
+            };
+            if let Some(index) = index {
+                let Some(value) = segments.get(index).and_then(|s| s.parse::<usize>().ok()) else {
+                    return Ok(None);
+                };
+                segments[index] = value.to_string();
+            }
+            let canonical = segments.join(".");
+            Ok(projections
+                .get(&canonical)
+                .cloned()
+                .map(|facts| (canonical, facts)))
+        },
+    )?;
+    Ok(serde_json::json!({"schema":"anima_configured_overlay_semantics_v1","adapters":adapters}))
+}

@@ -30,6 +30,8 @@ Four classes of regressions are rejected:
    weakening `ProviderRegistry::memory_contract_surfaces()` away from `route_record` +
    `derive_memory_contract`, or attaching `.with_*memory*` bindings in a `crates/media/**` crate
    or `RouteRecord` literal without `memory_contract: Some(...)`.
+5. `per-family-ios-pricing`: any `ios_pricing*` file/directory or `mod ios_pricing` declaration
+   inside per-family `crates/media/mlx-gen/mlx-gen-*/src/**` (`MEM-6` / `DEC-6` / `SW-7015`).
 """
 
 from __future__ import annotations
@@ -43,7 +45,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from check_attention_op import matching_brace, rust_production_mask  # noqa: E402
+from check_attention_op import matching_brace, rust_production_mask, strip_comments_and_strings  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 IGNORED_DIR_PARTS = frozenset(
@@ -141,6 +143,7 @@ ROUTE_RECORD_LITERAL = re.compile(r"\b(?:[A-Za-z_][A-Za-z0-9_]*::)*RouteRecord\s
 MEMORY_CONTRACT_SOME = re.compile(r"\bmemory_contract\s*:\s*Some\s*\(")
 MEMORY_CONTRACT_NONE = re.compile(r"\bmemory_contract\s*:\s*None\b")
 MEMORY_CONTRACT_MUT_SOME = re.compile(r"\.\s*memory_contract\s*=\s*Some\s*\(")
+MOD_IOS_PRICING_DECL = re.compile(r"\bmod\s+ios_pricing\b")
 
 
 def _iter_rust_files(base: Path, root: Path) -> list[tuple[str, Path]]:
@@ -449,6 +452,36 @@ def check(root: Path = ROOT) -> list[str]:
 
     if (root / "crates/contracts/gen-core").is_dir():
         violations.extend(_check_canonical_owners(root))
+    violations.extend(_check_no_per_family_ios_pricing(root))
+    return violations
+
+
+def _check_no_per_family_ios_pricing(root: Path) -> list[str]:
+    """Enforce DEC-6 / MEM-6 / SW-7015: zero per-family `ios_pricing*` files or `mod ios_pricing`."""
+    mlx_gen_root = root / "crates/media/mlx-gen"
+    if not mlx_gen_root.is_dir():
+        return []
+    violations: list[str] = []
+    for family_dir in sorted(mlx_gen_root.iterdir()):
+        if not family_dir.is_dir() or not family_dir.name.startswith("mlx-gen-"):
+            continue
+        src_dir = family_dir / "src"
+        if not src_dir.is_dir():
+            continue
+        for entry in sorted(src_dir.rglob("*")):
+            rel = entry.relative_to(root).as_posix()
+            if "ios_pricing" in entry.name:
+                violations.append(
+                    f"{rel}: [per-family-ios-pricing] per-family `ios_pricing` path is forbidden (`MEM-6` / `DEC-6`)"
+                )
+                continue
+            if entry.is_file() and entry.suffix == ".rs":
+                stripped = strip_comments_and_strings(entry.read_text(encoding="utf-8"))
+                m = MOD_IOS_PRICING_DECL.search(stripped)
+                if m is not None:
+                    violations.append(
+                        f"{rel}:{_line_no(stripped, m.start())}: [per-family-ios-pricing] per-family `mod ios_pricing` declaration is forbidden (`MEM-6` / `DEC-6`)"
+                    )
     return violations
 
 

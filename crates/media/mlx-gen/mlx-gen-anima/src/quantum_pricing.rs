@@ -239,80 +239,6 @@ fn price_request_controls(
     Ok(pricing)
 }
 
-/// Actual configured Anima-Turbo adapter graph, using only validated headers and the bounded
-/// alpha-control exception. Convert-at-install packing is read from the artifact, not guessed
-/// from advisory spec.quantize. No media, model, Array, factor payload or continuous value is used.
-pub fn configured_overlay_semantic_facts(spec: &LoadSpec) -> Result<serde_json::Value> {
-    use mlx_gen::adapters::facts::{linear_header_facts, native_header_dtype};
-    use mlx_gen::gen_core::weightsmeta as wm;
-    crate::model::validate_load_precision(spec, Variant::Turbo.id())?;
-    let root = crate::loader::resolve_split_files(&spec.weights)?;
-    let file = root
-        .join("diffusion_models")
-        .join(Variant::Turbo.dit_filename());
-    let headers = wm::safetensors_path_tensor_headers(&file).map_err(Error::from)?;
-    for header in &headers {
-        native_header_dtype(header.dtype)?;
-    }
-    let prefix = headers
-        .iter()
-        .find_map(|header| header.name.strip_suffix(PREFIX_ANCHOR))
-        .ok_or_else(|| Error::Msg("Anima adapter facts: DiT root prefix not found".into()))?
-        .to_owned();
-    let headers = headers
-        .into_iter()
-        .map(|header| (header.name.clone(), header))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let (dit, conditioner, _) = crate::loader::model_configs();
-    let paths = |globals| {
-        let mut paths = crate::transformer::adapter_target_paths(dit.num_layers, globals);
-        paths.extend(
-            crate::conditioner::adapter_target_paths(conditioner.num_layers, globals)
-                .into_iter()
-                .map(|path| format!("llm_adapter.{path}")),
-        );
-        paths
-    };
-    let kohya = paths(false);
-    let mut projections = std::collections::BTreeMap::new();
-    for path in paths(true) {
-        let base = format!("{prefix}.{path}");
-        projections.insert(
-            path,
-            linear_header_facts(&headers, &base, mlx_gen::quant::DEFAULT_GROUP_SIZE, None)?,
-        );
-    }
-    let adapters = mlx_gen::adapters::loader::configured_adapter_semantic_facts(
-        &spec.adapters,
-        &kohya,
-        mlx_gen::adapters::DEFAULT_LYCORIS_DTYPE,
-        |path| {
-            let mut segments = path.split('.').map(str::to_owned).collect::<Vec<_>>();
-            let index = if segments.first().is_some_and(|s| s == "blocks") {
-                Some(1)
-            } else if segments.first().is_some_and(|s| s == "llm_adapter")
-                && segments.get(1).is_some_and(|s| s == "blocks")
-            {
-                Some(2)
-            } else {
-                None
-            };
-            if let Some(index) = index {
-                let Some(value) = segments.get(index).and_then(|s| s.parse::<usize>().ok()) else {
-                    return Ok(None);
-                };
-                segments[index] = value.to_string();
-            }
-            let canonical = segments.join(".");
-            Ok(projections
-                .get(&canonical)
-                .cloned()
-                .map(|facts| (canonical, facts)))
-        },
-    )?;
-    Ok(serde_json::json!({"schema":"anima_configured_overlay_semantics_v1","adapters":adapters}))
-}
-
 /// The phase every quantum label this route emits runs in — this crate's own labels, the shared
 /// curated-solver step (`mlx_gen::sampler`) its denoise runs, and the Qwen-Image VAE decode labels
 /// (`mlx-gen-qwen-image`) its decode runs. `None` for a label it never emits.
@@ -399,27 +325,6 @@ pub(crate) fn fold(quanta: &[PricedQuantum]) -> IosPricing {
     pricing
 }
 
-/// The MLX dtype of a stored tensor.
-fn mlx_dtype(dtype: StoredDtype) -> Dtype {
-    match dtype {
-        StoredDtype::BOOL => Dtype::Bool,
-        StoredDtype::U8 | StoredDtype::F8_E4M3 | StoredDtype::F8_E5M2 | StoredDtype::F8_E8M0 => {
-            Dtype::Uint8
-        }
-        StoredDtype::I8 => Dtype::Int8,
-        StoredDtype::U16 => Dtype::Uint16,
-        StoredDtype::I16 => Dtype::Int16,
-        StoredDtype::F16 => Dtype::Float16,
-        StoredDtype::BF16 => Dtype::Bfloat16,
-        StoredDtype::U32 => Dtype::Uint32,
-        StoredDtype::I32 => Dtype::Int32,
-        StoredDtype::F32 => Dtype::Float32,
-        StoredDtype::U64 => Dtype::Uint64,
-        StoredDtype::I64 => Dtype::Int64,
-        StoredDtype::F64 => Dtype::Float64,
-    }
-}
-
 /// Shape-only placeholders for every header: lazy `zeros`, never evaluated (nothing is allocated
 /// and no payload is read), so a module built over them answers its quanta's formulas.
 fn placeholders(
@@ -434,7 +339,7 @@ fn placeholders(
             .map(|&d| i32::try_from(d))
             .collect::<std::result::Result<Vec<i32>, _>>()
             .map_err(|_| Error::Unsupported(format!("{}: dimension overflow", h.name)))?;
-        let dtype = mlx_dtype(h.dtype);
+        let dtype = mlx_gen::ios_pricing::inventory::stored_to_mlx_dtype(h.dtype);
         let companion = plan.is_some_and(|p| {
             p.companions
                 .binary_search_by(|c| c.physical_key.cmp(&h.name))

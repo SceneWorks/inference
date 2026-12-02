@@ -52,15 +52,15 @@ use crate::transformer::{ZImageTransformer, ZImageTransformerConfig};
 use crate::transformer_block::ZImageTransformerBlock;
 use crate::vae::Vae;
 
-#[path = "ios_pricing/certificates.rs"]
+#[path = "quantum_pricing/certificates.rs"]
 pub(crate) mod certificates;
 pub use certificates::{CertifiedExecution, HeavyLoadOrder};
 
-#[path = "ios_pricing/adapter_sources.rs"]
+#[path = "quantum_pricing/adapter_sources.rs"]
 mod adapter_sources;
-#[path = "ios_pricing/pid_sources.rs"]
+#[path = "quantum_pricing/pid_sources.rs"]
 mod pid_sources;
-#[path = "ios_pricing/pid_work_basis.rs"]
+#[path = "quantum_pricing/pid_work_basis.rs"]
 mod pid_work_basis;
 
 /// The phase every Z-Image quantum label (and the shared labels a Z-Image request emits: the
@@ -1900,7 +1900,7 @@ impl QuantizationCursor {
             facts,
             phase,
             label,
-            crate::ios_pricing::WindowPoint {
+            crate::quantum_pricing::WindowPoint {
                 point,
                 structural,
                 staged,
@@ -1963,7 +1963,7 @@ impl QuantizationCursor {
             .quantization_owner_window_for_components(
                 phase,
                 label,
-                crate::ios_pricing::WindowPoint {
+                crate::quantum_pricing::WindowPoint {
                     point: if label == q::DIT_EMBED { 0 } else { point },
                     structural,
                     staged,
@@ -2040,7 +2040,7 @@ impl Facts {
                 self,
                 phase,
                 operation.label,
-                crate::ios_pricing::WindowPoint {
+                crate::quantum_pricing::WindowPoint {
                     point: operation.source_point,
                     structural: operation.source_structural,
                     staged: route.execution.stage_residency,
@@ -2198,7 +2198,7 @@ impl Facts {
         self.quantization_owner_window_for_components(
             phase,
             label,
-            crate::ios_pricing::WindowPoint {
+            crate::quantum_pricing::WindowPoint {
                 point,
                 structural,
                 staged,
@@ -3386,7 +3386,7 @@ impl Model {
                 f,
                 phase,
                 label,
-                crate::ios_pricing::WindowPoint {
+                crate::quantum_pricing::WindowPoint {
                     point: *point,
                     structural,
                     staged,
@@ -4402,7 +4402,7 @@ mod load_quantization_header_tests {
                         &facts,
                         IosPhase::Decode,
                         q::VAE_DECODE_IN,
-                        crate::ios_pricing::WindowPoint {
+                        crate::quantum_pricing::WindowPoint {
                             point: 0,
                             structural: 0,
                             staged: true
@@ -4417,7 +4417,7 @@ mod load_quantization_header_tests {
                         &facts,
                         IosPhase::Decode,
                         q::VAE_DECODE_ATTENTION,
-                        crate::ios_pricing::WindowPoint {
+                        crate::quantum_pricing::WindowPoint {
                             point: 0,
                             structural: 0,
                             staged: true
@@ -4432,7 +4432,7 @@ mod load_quantization_header_tests {
                         &facts,
                         IosPhase::Decode,
                         q::VAE_DECODE_OUT,
-                        crate::ios_pricing::WindowPoint {
+                        crate::quantum_pricing::WindowPoint {
                             point: 0,
                             structural: 0,
                             staged: true
@@ -4448,7 +4448,7 @@ mod load_quantization_header_tests {
                         &facts,
                         IosPhase::Decode,
                         q::VAE_DECODE_IN,
-                        crate::ios_pricing::WindowPoint {
+                        crate::quantum_pricing::WindowPoint {
                             point: 0,
                             structural: 0,
                             staged: false
@@ -4597,7 +4597,7 @@ mod load_quantization_header_tests {
     #[ignore = "model inference; explicit model-proof workflow"]
     fn vae_histories_match_native_ordered_remap_conversion_and_forward() {
         const CHILD: &str = "ZIMAGE_VAE_HISTORY_CPU_CHILD";
-        const FQN: &str = "ios_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward";
+        const FQN: &str = "quantum_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward";
         if std::env::var_os(CHILD).is_none() {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -4611,7 +4611,7 @@ mod load_quantization_header_tests {
                 .status()
                 .unwrap();
             assert!(status.success(), "VAE history CPU child failed");
-            eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED ios_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward");
+            eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED quantum_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward");
             return;
         }
         // BEFORE any fixture/Array: the installed CPU device AND native default CPU stream,
@@ -4743,9 +4743,9 @@ mod load_quantization_header_tests {
                         "VAE-NATIVE-ACTUAL-CONSUMER-FORWARD");
                     let facts = empty_vae_facts();
                     let mut cold = QuantizationCursor::new(QuantizationHistory::RequestFirst, false);
-                    let before = cold.window_with_vae(&facts, IosPhase::Decode, q::VAE_DECODE_IN, crate::ios_pricing::WindowPoint { point: 0, structural: 0, staged: true }, Some(&owners))?.unwrap();
-                    let at = cold.window_with_vae(&facts, IosPhase::Decode, q::VAE_DECODE_ATTENTION, crate::ios_pricing::WindowPoint { point: 0, structural: 0, staged: true }, Some(&owners))?.unwrap();
-                    let after = cold.window_with_vae(&facts, IosPhase::Decode, q::VAE_DECODE_OUT, crate::ios_pricing::WindowPoint { point: 0, structural: 0, staged: true }, Some(&owners))?.unwrap();
+                    let before = cold.window_with_vae(&facts, IosPhase::Decode, q::VAE_DECODE_IN, crate::quantum_pricing::WindowPoint { point: 0, structural: 0, staged: true }, Some(&owners))?.unwrap();
+                    let at = cold.window_with_vae(&facts, IosPhase::Decode, q::VAE_DECODE_ATTENTION, crate::quantum_pricing::WindowPoint { point: 0, structural: 0, staged: true }, Some(&owners))?.unwrap();
+                    let after = cold.window_with_vae(&facts, IosPhase::Decode, q::VAE_DECODE_OUT, crate::quantum_pricing::WindowPoint { point: 0, structural: 0, staged: true }, Some(&owners))?.unwrap();
                     assert_eq!((before.0, before.1, at.0, at.1),
                         (at.0, 0, before.0, (if packed { 3 } else { 4 }) * 2304 + if packed { 0 } else { 8192 }),
                         "VAE-NATIVE-ACTUAL-CONSUMER-COLD-REPLAY");
@@ -4777,7 +4777,7 @@ mod load_quantization_header_tests {
             "VAE CPU synchronization after owners/Scope drop failed"
         );
         eprintln!("ZIMAGE_VAE_HISTORY_NATIVE_BODY_COMPLETED_V1 mechanisms=8 fixture_owners_dropped=1 cpu_sync=0");
-        eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED ios_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward");
+        eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED quantum_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward");
     }
 
     #[test]

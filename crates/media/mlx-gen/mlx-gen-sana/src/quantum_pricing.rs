@@ -66,84 +66,36 @@ pub fn ios_quantum_phase(label: &str) -> Option<IosPhase> {
 /// own two-endpoint families. An empty legacy inventory grants no text-anchor inheritance.
 pub const IOS_NON_ADDITIVE_MODES: &[&str] = &[];
 
-/// One tensor of a safetensors header inventory.
-#[derive(Clone, Debug)]
-struct Tensor {
-    dtype: Dtype,
-    shape: Vec<u64>,
-    elements: u64,
-    bytes: u64,
-}
+/// One tensor of a safetensors header inventory (reuses shared `mlx_gen::ios_pricing::inventory`).
+pub(super) type Tensor = mlx_gen::ios_pricing::inventory::HeaderTensor;
 
-/// A component directory's tensor headers, by name.
+/// A component directory's tensor headers, by name (backed by `HeaderInventory`).
 #[derive(Clone, Debug, Default)]
-pub struct Inventory(BTreeMap<String, Tensor>);
-
-fn mlx_dtype(dtype: mlx_gen::gen_core::weightsmeta::Dtype) -> Dtype {
-    use mlx_gen::gen_core::weightsmeta::Dtype as H;
-    match dtype {
-        H::F16 => Dtype::Float16,
-        H::BF16 => Dtype::Bfloat16,
-        H::F32 => Dtype::Float32,
-        H::F64 => Dtype::Float64,
-        H::U8 | H::F8_E5M2 | H::F8_E4M3 | H::F8_E8M0 => Dtype::Uint8,
-        H::I8 => Dtype::Int8,
-        H::BOOL => Dtype::Bool,
-        H::I16 => Dtype::Int16,
-        H::U16 => Dtype::Uint16,
-        H::I32 => Dtype::Int32,
-        H::U32 => Dtype::Uint32,
-        H::I64 => Dtype::Int64,
-        H::U64 => Dtype::Uint64,
-    }
-}
+pub struct Inventory(mlx_gen::ios_pricing::inventory::HeaderInventory);
 
 impl Inventory {
     /// Every safetensors header under `dir` (header bytes only).
     pub fn read(dir: &Path) -> Result<Self> {
-        let headers = mlx_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(dir)
-            .map_err(|e| Error::Msg(format!("{}: {e}", dir.display())))?;
-        Ok(Self(
-            headers
-                .into_iter()
-                .map(|h| {
-                    let tensor = Tensor {
-                        dtype: mlx_dtype(h.dtype),
-                        shape: h.shape.iter().map(|d| *d as u64).collect(),
-                        elements: h.shape.iter().map(|d| *d as u64).product(),
-                        bytes: h.data_bytes,
-                    };
-                    (h.name, tensor)
-                })
-                .collect(),
-        ))
+        mlx_gen::ios_pricing::inventory::HeaderInventory::read(dir).map(Self)
     }
 
     fn stored_where(&self, pred: impl Fn(&str) -> bool) -> u64 {
-        self.0
-            .iter()
-            .filter(|(k, _)| pred(k))
-            .fold(0u64, |a, (_, t)| a.saturating_add(t.bytes))
+        self.0.stored_where(pred)
     }
 
     /// The f32-resident bytes of the kept tensors: the DC-AE loaders cast every tensor they read to
     /// f32 (`crate::memory_strategy::resident_decoder_bytes`'s projection).
     fn f32_where(&self, pred: impl Fn(&str) -> bool) -> u64 {
-        self.0
-            .iter()
-            .filter(|(k, _)| pred(k))
-            .fold(0u64, |a, (_, t)| a.saturating_add(4 * t.elements))
+        self.0.f32_where(pred)
     }
 
     fn require(&self, name: &str) -> Result<&Tensor> {
-        self.0
-            .get(name)
-            .ok_or_else(|| Error::Msg(format!("SANA pricing: tensor {name} not in the snapshot")))
+        self.0.require(name, "SANA pricing")
     }
 
     /// `crate::quant::lin`'s packed detection: a `{base}.scales` companion.
     fn is_packed(&self, base: &str) -> bool {
-        self.0.contains_key(&format!("{base}.scales"))
+        self.0.is_packed(base)
     }
 }
 

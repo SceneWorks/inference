@@ -6,7 +6,7 @@
 //!   PiT stage matches the batched one within the bounded-attention tolerance;
 //! * **residency** — a streamed load holds only its skeleton, and each window is released before
 //!   the next one is read (the active memory at every window boundary stays flat);
-//! * **pricing** — [`crate::ios_pricing::ios_pricing`] states, per phase, exactly the largest
+//! * **pricing** — [`crate::quantum_pricing::ios_pricing`] states, per phase, exactly the largest
 //!   scratch the route's guards check on a real run of every regime.
 
 use std::cell::RefCell;
@@ -962,7 +962,7 @@ fn observed_phases(body: impl FnOnce() -> mlx_gen::Result<()>) -> BTreeMap<Strin
 fn assert_priced(
     name: &str,
     observed: &BTreeMap<String, u64>,
-    priced: &crate::ios_pricing::Priced,
+    priced: &crate::quantum_pricing::Priced,
 ) {
     let mut by_label: BTreeMap<String, u64> = BTreeMap::new();
     for &(_, label, scratch) in &priced.quanta {
@@ -984,7 +984,7 @@ fn assert_priced(
     }
     let mut per_phase: BTreeMap<IosPhase, u64> = BTreeMap::new();
     for (label, scratch) in observed {
-        let phase = crate::ios_pricing::ios_quantum_phase(label).unwrap();
+        let phase = crate::quantum_pricing::ios_quantum_phase(label).unwrap();
         let entry = per_phase.entry(phase).or_insert(0);
         *entry = (*entry).max(*scratch);
     }
@@ -1059,7 +1059,7 @@ fn generation_pricing_case(
         Ok(())
     });
     let mode = mlx_gen::gen_core::MemoryMode::TextToImage;
-    let pricing = crate::ios_pricing::price(
+    let pricing = crate::quantum_pricing::price(
         &IosPricingRequest {
             provider: crate::model::MODEL_ID,
             spec: &spec,
@@ -1078,7 +1078,7 @@ fn generation_pricing_case(
             depth: None,
             token_window,
         },
-        crate::ios_pricing::Pricing::default(),
+        crate::quantum_pricing::Pricing::default(),
     )
     .unwrap();
     assert_priced(name, &observed, &pricing);
@@ -1234,7 +1234,7 @@ fn pricing_body() {
         });
         let (chosen, memory) = selection(crate::restoration::MODEL_ID, &spec, strategy, None);
         let mode = crate::memory_strategy::memory_mode(gen_core_iris::IrisTask::Restoration);
-        let pricing = crate::ios_pricing::price(
+        let pricing = crate::quantum_pricing::price(
             &IosPricingRequest {
                 provider: crate::restoration::MODEL_ID,
                 spec: &spec,
@@ -1247,7 +1247,7 @@ fn pricing_body() {
                 depth: None,
                 token_window: 0,
             },
-            crate::ios_pricing::Pricing::default(),
+            crate::quantum_pricing::Pricing::default(),
         )
         .unwrap();
         assert_priced(
@@ -1275,7 +1275,7 @@ fn pricing_body() {
         });
         let (chosen, memory) = selection(crate::depth::DEPTH_MODEL_ID, &spec, strategy, None);
         let mode = crate::memory_strategy::memory_mode(gen_core_iris::IrisTask::Depth);
-        let pricing = crate::ios_pricing::price(
+        let pricing = crate::quantum_pricing::price(
             &IosPricingRequest {
                 provider: crate::depth::DEPTH_MODEL_ID,
                 spec: &spec,
@@ -1294,7 +1294,7 @@ fn pricing_body() {
                 depth: Some(&actual_depth),
                 token_window: 0,
             },
-            crate::ios_pricing::Pricing::default(),
+            crate::quantum_pricing::Pricing::default(),
         )
         .unwrap();
         assert_priced(&format!("depth {shape:?} {quant:?}"), &observed, &pricing);

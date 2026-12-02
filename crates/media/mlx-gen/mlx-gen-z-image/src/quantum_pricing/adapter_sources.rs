@@ -541,7 +541,7 @@ pub(super) fn load_windows(
             &model.facts,
             IosPhase::Load,
             mlx_gen::adapters::loader::ADAPTER_LOAD_QUANTUM,
-            crate::ios_pricing::WindowPoint {
+            crate::quantum_pricing::WindowPoint {
                 point: 0,
                 structural,
                 staged,
@@ -1484,7 +1484,7 @@ mod source_ledger_tests {
         }
         const CHILD: &str = "ZIMAGE_ADAPTER_ABORT_DIAGNOSTIC_HOST_CHILD";
         const DONE: &str = "ZIMAGE_ADAPTER_ABORT_DIAGNOSTIC_HOST_DONE";
-        const FQN: &str="ios_pricing::adapter_sources::source_ledger_tests::actual_legacy_listener_enabled_and_disabled_preserves_typed_causes";
+        const FQN: &str="quantum_pricing::adapter_sources::source_ledger_tests::actual_legacy_listener_enabled_and_disabled_preserves_typed_causes";
         if std::env::var_os(CHILD).is_none() {
             let dir = tempfile::tempdir().unwrap();
             let marker = dir.path().join("done");
@@ -1593,7 +1593,7 @@ mod native_source_proofs {
 
     const CHILD: &str = "ZIMAGE_ADAPTER_SOURCE_FACTORY_CPU_CHILD";
     const DONE: &str = "ZIMAGE_ADAPTER_SOURCE_FACTORY_CPU_DONE";
-    const FQN: &str = "ios_pricing::adapter_sources::native_source_proofs::native_unfused_sources_match_all_families_and_constructor_variants";
+    const FQN: &str = "quantum_pricing::adapter_sources::native_source_proofs::native_unfused_sources_match_all_families_and_constructor_variants";
 
     struct Completion;
     impl Drop for Completion {

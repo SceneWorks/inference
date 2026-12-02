@@ -20,39 +20,39 @@
     },
     {
       "path": ".github/workflows/ci.yml",
-      "sha256": "3b535e5265975c8b8d17dd9d273d9262eb5a0ba7f5ae7a82eb0ab550a86f5b48"
+      "sha256": "1ea68ed6bce2ba4fc6af8bbb4896e5a4e68a553b9d8c25a69d5b326fbad2e49b"
     },
     {
       "path": ".github/workflows/real-weights.yml",
-      "sha256": "a5899d293d3c2855eac24ebd814bf136058afaf387aa281207b7fae0d3cdfd44"
+      "sha256": "54e985631d3f97a1de2778fd722a03d3d442aedf3a953727d86d7949eb27f9b3"
     },
     {
       "path": "Cargo.lock",
-      "sha256": "d339695261c67bbd378510738c9499e1197501f018503577ddd819e4a9468857"
+      "sha256": "a4939fd13bde0d6fa10c8212b22d76d9588c527e760974cfeeaafc6d4449b633"
     },
     {
       "path": "Cargo.toml",
-      "sha256": "20a91b61dd8104e1faa906b455983a74bcf0d85fbb25036d0efe654ab065262c"
+      "sha256": "3db928e94a9abc849ede380c107576727b9f806ecb2199326f45953be08c0bce"
     },
     {
       "path": "crates/bundles/runtime-ios/Cargo.toml",
-      "sha256": "6ed72c8cea6755afddf8d67dc1bfd02f0e8aec88745468734938f9bb8a2de3d7"
+      "sha256": "45b4ad5dd13075633ccb639a7741608c72464c30b896ed14e73deb3383a86558"
     },
     {
       "path": "crates/bundles/runtime-ios/src/lib.rs",
-      "sha256": "6a239567a51a8a38dfd5edcbea8dc01c750a9cac1e7786e9acba8c19b0a8e103"
+      "sha256": "27bbde76846d44d2542866b473f4a28a07f084dc3f0f11ed0bf6d81dd5e4836e"
     },
     {
       "path": "crates/contracts/gen-core/Cargo.toml",
-      "sha256": "e20e773f9d575429b69caca2e15ad0fe1b2acb05b24bd2e04ff17336f70d1a8d"
+      "sha256": "50a6590f8470369de575cd11ee0ee66892b9c2863d03049259dcca357f1972dd"
     },
     {
       "path": "crates/contracts/gen-core/src/encoder_contract.rs",
-      "sha256": "9ae279cd692900560ea48163493cb053d9644161225540b4487e0a26f4ee51c8"
+      "sha256": "b8023c0318becdb146bb8f54d8639af18be157737d70a8e55ed63ab847275a4f"
     },
     {
       "path": "crates/contracts/gen-core/src/imageops.rs",
-      "sha256": "67698562ededf18047247ad475a8d00e7af7cfd3da3e7ea36fb024ec071e55ae"
+      "sha256": "71b644efaa6ab0e25d8ec9331f74be479b0d612686f801d49914b3159776b646"
     },
     {
       "path": "crates/contracts/gen-core/src/iris.rs",
@@ -72,23 +72,35 @@
     },
     {
       "path": "crates/contracts/gen-core/src/lib.rs",
-      "sha256": "72a07ce111fd6b1a74510602199d2f2a1e8cc4e25a0f7a7d1f8dc3d033df7e28"
+      "sha256": "ec50a4cfa3f3b3aa2453c7808cc4142e5f7cc480bb72faeee09554a6b7d99b69"
+    },
+    {
+      "path": "crates/contracts/gen-core/src/memory_strategy.rs",
+      "sha256": "cc5401d64689b12cd556576204495ad10cae4dd225c6f13a7b177b11a802b79d"
+    },
+    {
+      "path": "crates/contracts/gen-core/src/memory_strategy/pricing.rs",
+      "sha256": "fd5d3488784bcbea0aa4fc3c4d35d8bd1a5666bdefac352e6038635d2668c396"
+    },
+    {
+      "path": "crates/contracts/gen-core/src/memory_strategy/tests.rs",
+      "sha256": "2bc570e0c47cc2d603a093c70dc6108f613693fd3ce20426017123bc57032197"
     },
     {
       "path": "crates/contracts/gen-core/src/residency.rs",
-      "sha256": "003650ad0acbb3dc10e0399bf163e5f8eecb5586e9e15dc5ecb7e13bc8694790"
+      "sha256": "64e26e20818af567922d3b1fb17900bd16b5118d492eb82f800da1caa0d334a0"
     },
     {
       "path": "crates/contracts/gen-core/src/runtime.rs",
-      "sha256": "77fd64d088634f6487adb401f03d59eb7192fd31b0c139f60dfd340d58079cca"
+      "sha256": "33b78dd54365fdf5fe942aa265e393322547274af6135b4a1fa40da73d5dee66"
     },
     {
       "path": "crates/contracts/gen-core/src/sampling.rs",
-      "sha256": "2a2006c72c39d51a4c8c8bdb937cb580b756afd9d560f527bcc2d1d843983bc2"
+      "sha256": "96f93830337ab2021284952135ac221aea46433bdaac2999d408354f1dc64b56"
     },
     {
       "path": "crates/contracts/gen-core/src/sampling/cfgpp.rs",
-      "sha256": "905a2c4989d705cebcdf43f830e087c88b52d57d067e5397a0841353acdc57a8"
+      "sha256": "271f58d67a68c3d1e8dcffcc4b16631fcb7ec80e78f48c88a0e52a828261a3f4"
     },
     {
       "path": "crates/contracts/gen-core/src/sampling/latent_ops.rs",
@@ -96,63 +108,63 @@
     },
     {
       "path": "crates/contracts/gen-core/src/sampling/solvers.rs",
-      "sha256": "743320c1c02c1c446e8b3a57c31de742acb23fd7ba3fc2af1c4130f8d3dff759"
+      "sha256": "3660cbef352dde0f8e7098253c38be3cc617e018e52344af0393f4398d81921d"
     },
     {
       "path": "crates/contracts/gen-core/src/sampling/unified.rs",
-      "sha256": "8e3f6d2b85f313d0081954b6d7b0d5c747072ad059127df3afa3eb39bb643acb"
+      "sha256": "36ffe428d81f838999d1510e8199c9a0c91eb52887f119b3b46287385d0bebe5"
     },
     {
       "path": "crates/contracts/gen-core/src/source_inventory.rs",
-      "sha256": "eeaa5e13b75819031ba82c8a38f8ba5c3a8960ed64481f4863a81ed575f48ca6"
+      "sha256": "b223089c34c53d1b7a949f6f11924b2f4002682c8bfd327494be32124630171b"
     },
     {
       "path": "crates/contracts/gen-core/src/weightsmeta.rs",
-      "sha256": "5f8063320542d3ada199ec707e02030345b87cbc2077dc5b80f05200014a9e4d"
+      "sha256": "64dde54139ec01b98ecd845d70e71830f086f1b026f0238ec5703abf69e2a679"
     },
     {
       "path": "crates/media/mlx-gen/Cargo.toml",
-      "sha256": "3564d7adc1a7a2c8fb0e93e5f1f0ddaad9dec8649d2c5d34d82fa76a6a7fc676"
+      "sha256": "f9c82d0380e5cbc96571ebbb3f89e28678fe80ded57cd025f337f117d04c7d59"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-anima/Cargo.toml",
-      "sha256": "2b43ee077eb02b97a5b8a1c2f6d9c7e7900ee23bc52d9c2bb0085cfffd32fee3"
+      "sha256": "ebfd9a9dfd0dcffaffd186d83e1732fdd164250305762eff44b64e976a91970e"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-anima/src/conditioner.rs",
-      "sha256": "bcbe74c94f479f229bf9b5a398612a3c69bb3502e0c10e1f87a505d7a53e735a"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-anima/src/ios_pricing.rs",
-      "sha256": "cb806d914279cb86fec51333d51732364f7f0fc67204de9262b6515783b7e37d"
+      "sha256": "576efbd719d889597d41e2e56905d26f02d92ed6176be5495a391c777df69848"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-anima/src/lib.rs",
-      "sha256": "5b092578e37b2d54a017e996581e3f69548579e80ab839ed43cbba3f79f06de6"
+      "sha256": "6b674f9eb36bc85ed9fc4c73cbb97ebebbe3b583c2752bd7a016166e5b8007c6"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-anima/src/model.rs",
-      "sha256": "7ea4e9bf01dcc91113c4893513dc4984bf67087a9da3c630e9db68d80c4a3738"
+      "sha256": "76ca40b8d7fe5d532f9c855bc63eea33ac5be2854975a3ccadb5a9802906b577"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-anima/src/pipeline.rs",
-      "sha256": "8283e013a3d266fb78eaa4d3d5e9dd848303ebdd0c577fab2e48c29a870d61a7"
+      "sha256": "d9a35310a9c16d90904c1755784ba0a120b039345545026a247de09e980eb93a"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-anima/src/quantum_pricing.rs",
+      "sha256": "46b59f54d41d3acd9238fde2ad526d0beb5cda3694fac56c7509522084e752e9"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-anima/src/sampling.rs",
-      "sha256": "6ca327bac279af0867b76890c50773901bcb30c7a76e8f25eca9c5d0bf5f405e"
+      "sha256": "0fea43269025f0395ddbdf445977286a0c6188ec11b481c15f2f0f795d81b33f"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-anima/src/text_encoder.rs",
-      "sha256": "9027a15b3c6a50a5082122b121169667b1071da78b96faf162a7fef80db1aa25"
+      "sha256": "17f0bcee8575b3bf74e42a18c08b980e311cb533666c584ce1c17cfd25eb9516"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-anima/src/transformer.rs",
-      "sha256": "b75c8db8cd5642073a56f13a02f64c9609b7cbaf314ecc60b6ac9ab1b22328ae"
+      "sha256": "0f22074c6eca685883de83bfc73dd044cc346d0a9bfbe74de4c2c42a3e65820b"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-ios-catalog/Cargo.toml",
-      "sha256": "68b6accd9212aa99c6ee562ee5050d52d03369af0739568eafa1bffc46f918b5"
+      "sha256": "2e55d33f691e7b62cb49302fee1bcb184a7031c4d2094082e88a56bffeb23cf8"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-ios-catalog/src/admission.rs",
@@ -164,15 +176,15 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-ios-catalog/src/anchor_admission_tests.rs",
-      "sha256": "193342261c71968dcf92ad94125c3f4b474b6a6248507cb68861522327c58e3d"
+      "sha256": "d553856c8aa759e13e8b37734dd3907ff0261048b25055f0b05dee94d21308c8"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-ios-catalog/src/binding.rs",
-      "sha256": "1c4aa129682ccb7188865b42fa29e4382a906a1ed02db61dc4f9ce2e88e2b9e0"
+      "sha256": "73a91869094a5db5ef7829083aa06ad3b3b28ea86c87085e308bd94971b18fe8"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-ios-catalog/src/bound.rs",
-      "sha256": "9271697acc4e806e3540272074e4ed17a72522b79c921317ef92606f2f3cba4f"
+      "sha256": "d42100a71929cfc3a405d37dcb25d54999c951210b63dbefd63ece9e6549cb12"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-ios-catalog/src/capture_config.rs",
@@ -180,51 +192,51 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-ios-catalog/src/evidence.rs",
-      "sha256": "b2bc901337b2975755e5131ab5cfeaa9311f8bc4ce007e2d8018a7d040ed3cbe"
+      "sha256": "e03b0072c5ced56e62c84e21ed6b1ba3c4ef3556a03feb8cd9196f326df5c4a5"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-ios-catalog/src/ios_admission.rs",
-      "sha256": "62e4db4cf4104e5b2b970b616e0eb50f3b0171be45704fb6bffb42db4f7857ec"
+      "sha256": "f7adddb1fd4ad150ff9cf2726d8eb783307e6802e6e5c8c934a0ba9504589bf6"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-ios-catalog/src/ios_admission_tests.rs",
-      "sha256": "6fb0dbfe99858d9be7afe0f572a5f88e4ceb9b36b6e1c316ac4d322ae94d839e"
+      "sha256": "87bb2d9cd23270c6791dd37149ba838b09737c8c45793c6c78652b39d2cdc92c"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-ios-catalog/src/layout.rs",
-      "sha256": "09d3717bdc858b58c29bd609b18e5e0616e6020f2c353071a0cec21a0720c397"
+      "sha256": "27260d72493aba449f0fd97c337b6b5f70ab1696d231a57bbecc495b07e9802b"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-ios-catalog/src/lib.rs",
-      "sha256": "ab6c854220e3ca5e05cd76411bdd56de9f6e77efa6c48ba944bed2d3ce32924f"
+      "sha256": "bcefa8bf452823ab21be2aacc972e799afdc762fd22c9c614c33ed78fec01ebf"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-ios-catalog/src/pricing.rs",
-      "sha256": "3ea7df1edb718c75d038fba2c65814e43770c686c512085c5ad3cfa98a569570"
+      "sha256": "515c29d9061bebeecaf53ba709be74b3c76cf58f9f3b8465e9d4e2d27e915c75"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-ios-catalog/src/sampling.rs",
-      "sha256": "65720c316d578338e6ccb35b21d5672c398873728213ef6d163d649a7af7893b"
+      "sha256": "d5bb8f02221219bcf3a525eb9b761b49aa5a0e72017eeca4d18ebf4f1c3e3db0"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-ios-catalog/src/sdxl.rs",
-      "sha256": "9a7224d57e3e5ccb1e0d72b4b58a51107d31504231f412bf2839eb5520258397"
+      "sha256": "f88de588541144adc57ad2267034f6297e82f9ead4a7fe236d3ba8f11d70c91a"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-ios-catalog/src/source_work.rs",
-      "sha256": "7601edae55771c2a67145e9ecb75db4d90b8456b109238ff3e500fff763ed137"
+      "sha256": "c6f7993575d1717cd839fb3f2cc0c0f145ccf36fd5da6bae10aed21821a00acb"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-ios-catalog/src/zimage.rs",
-      "sha256": "ca5842f40c127c1a7cd32a0efe1d03b226e95940bbd1578901f64a1653a153aa"
+      "sha256": "d386431038006387387f6a5cece43809e3ae07c33354c96855a26d28cae27261"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/Cargo.toml",
-      "sha256": "55dfa8ec831c0d7e7de3ee3f167811ea236e4e9561092489518a5a3f1fc74cc5"
+      "sha256": "2ba1a3665fadc44b8464e0ab2c74f6cd8b7e7722bcb140901ca663c0f879282c"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/adapter_facts_tests.rs",
-      "sha256": "e1ff462e70b18f97172e7310d2380185fdfd4c820d104334fd3b47a3d04de4ec"
+      "sha256": "f9ad59ea8cbc474df821bd0e9390f0695727570ca2c4187a8eaf803adc4d3096"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/adapter_load.rs",
@@ -232,67 +244,67 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/adapters.rs",
-      "sha256": "c8e1e3a063880bc58e1bc0e3a878a3db507c0e6b1b7f5028d2bc9b4af319389a"
+      "sha256": "24d5fefb824736dda8c9ae7de77d77a184f93fb02561a049d1732a34ff422a89"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/anchor_tests.rs",
-      "sha256": "90647606fc1e2ca490d9667453f27641322a2cbd072e8e489797c13a1db135f4"
+      "sha256": "1e63f8a64305df835df4d891cf4b4b14132d5a41caf213f7d9b407a718109a9f"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/depth.rs",
-      "sha256": "a27ec86f67c99564fda63a034eac759afdd4dc86ae8f3998e1c3c60f8eed0399"
+      "sha256": "1c7a988a5b919ec1a2ed22db97f609e48c07dc6dfb79cc0d2fbf8d8fe5f35d64"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/dit.rs",
-      "sha256": "ff358a8c1b5238752acf1e04c0bd662eb02d3482bed2e2e94f069887cef9122f"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-iris/src/ios_pricing.rs",
-      "sha256": "dab571402922983c815d67c4c3a6d94100abceb98d8ca572713161990a4deba8"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-iris/src/ios_pricing/bounder.rs",
-      "sha256": "071c2ac20dc6e874f37a8d5b90da2658c142f7efac38df867e3f4eb556e2f47f"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-iris/src/ios_pricing/native_ledger.rs",
-      "sha256": "ce15a31e57b0aa1c21372d2bd56db61507c67fafaa5dacdcbbfb3d7db757783d"
+      "sha256": "768df09ff65eb3e7aef926b8d59e127676bf03055ae50e29d4fff066ba401be9"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/memory_strategy.rs",
-      "sha256": "bd69239f915050cdf8dc76364d61731430c9e4392bc7fad38f13cc587b1e0c74"
+      "sha256": "e7d813da0fb08dd1575b34ed921547a17015813f9e342ffe424babd130f414a9"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/model.rs",
-      "sha256": "805efdf12e909ce1f43a46a76f9bb55d89f0c9bf0d3e8426ba6934fc9ffd0a66"
+      "sha256": "e761220aab237595f82399e34819c392e1123bd41bfb39c3d146168661bb3ea9"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/nn.rs",
-      "sha256": "2a8f55a19b6bee883b9109b2535da33bcc02e65dbac783c7464ae53612ea9392"
+      "sha256": "00d2f538c06646ad737012a91723131a35246b7863496d94d47574492ed8bc88"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/packed.rs",
-      "sha256": "6eb5d73b20d0a4762172896ffc34a1da36ef93b078f7fe9b139a978920e578c3"
+      "sha256": "fda2d2b605d4ca628ba211d9f022e1bfa5d4446942261f6c58124e98f6508524"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/pipeline.rs",
-      "sha256": "fc6f034da394e651459fde781b5226bc3f4d756d5649480738741eab8710c812"
+      "sha256": "4c8c2d4739ca7be164769c1a238ca5ce784fd91e23717edb785ddcaa0278fbc9"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-iris/src/quantum_pricing.rs",
+      "sha256": "022efce5bac311e6383da57569c6e07612327f860ce51d9548ae34491496175a"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-iris/src/quantum_pricing/bounder.rs",
+      "sha256": "d124b6b8f18be908f9b203d5ac3745422d32b912d035ebec5cb27b2a67201b94"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-iris/src/quantum_pricing/native_ledger.rs",
+      "sha256": "dca4a1b234d518d4b53b16a23e2527a4926657807c7220e32deb1490a1e6f9b8"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/quantum_proofs.rs",
-      "sha256": "34c43d031b4198aaa34e851649f97dbacdc7c2e0214e148d2b95f14b6b1c9441"
+      "sha256": "989a2a0736d3830c4733ebcdb0ad2bd22dc2af894a9787ddcc5873e8b9eb876f"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/quantum_tests.rs",
-      "sha256": "08be989da80825ee1c52aca04a7640568f3adc363cd492d2a8e96675fee2a051"
+      "sha256": "0ffa99bce3528be18796f9a069e05b35a61124bbb3ba8829e7ebb63aa384a031"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/reachable_sizes.rs",
-      "sha256": "e843706ffc5ca44e1e982d9af32fb717141f9d0eb298c07d5e8a86a0c8028f26"
+      "sha256": "af9028398d85db621da7b0cd5d22f74129f20b08ed8c9cf3b2108f5b71f5a760"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/restoration.rs",
-      "sha256": "1d533ebebd52da85b415db9e9d382e5eef339d5cedfde88da5eaa09e7e141d28"
+      "sha256": "992da2ae89911950e51a2429d688a3940c01f6eeb7949505607f07d8c4b2dea5"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/retention.rs",
@@ -300,23 +312,23 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/solver.rs",
-      "sha256": "fe35fd7b48404d8684da8b4ed30d044713de841b9cb2d1998209b0f3f9ae67a4"
+      "sha256": "c97d75c8a76df553b4376fb700d7311c157bbbd83c78ee383dbb1a7753859cd0"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/stream.rs",
-      "sha256": "54ca12971d57e024c688ec8285d447a5a9ab46dd621316e2eb903e171a2fc36a"
+      "sha256": "2b86425efdb09dd574b5119c4da4488db6503cfdaf2b6ac3ce9d37c4d0f36921"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/stream_tests.rs",
-      "sha256": "5a799b01de27dae150c79423cea1782cdf95faacdd0251c1ee8530ed6923e8fe"
+      "sha256": "b3e9bc1d08ee25b2158280acbc1c08be12ded50573453e6a27b7632c49933a32"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/src/text_encoder.rs",
-      "sha256": "64679e232ee6b396e7f51f444487f1025f15440e860be74fde2495393b7581fc"
+      "sha256": "0ca671c269564db6ede585b4d6c1842dcfc0c4518c8ceb546405ac4fe8988bcd"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-iris/tests/common/metal_guard.rs",
-      "sha256": "b9adaa98233e1510136aec2d3f96831621d2e5b9145ecef97401ea6299355e90"
+      "sha256": "58c4300aed22eb1284493c0461354c36c581cebd97df06eede77ab723aa94e7e"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-pid/src/budget.rs",
@@ -332,83 +344,83 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-pid/src/decode_routes.rs",
-      "sha256": "c7590b5f75ce741548597748ac5338e192842525d0c742e09adb0586fc9c44c3"
+      "sha256": "a624e2b2584978386d10cc705f5c51080f1bb510c4ff100eb3afc715a260ffcd"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-pid/src/decoder.rs",
-      "sha256": "fef4b80b2e8bc39000d7af92f6e3342b482f15e05b578e4508efc6d9b780198f"
+      "sha256": "b9d067161244f9da8fcaf0661fd2b8bb19e500d02ad7ad155e3eb22eaa7da349"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-pid/src/engine.rs",
-      "sha256": "b3a4764ae93417a5a94c0574cf7c5b40513fdac38039dfe9ac4e1909be5d31a3"
+      "sha256": "5aa7b3713068aa493e3e3f13492201717e1006097f63f0da2eb05be573c14d84"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-pid/src/gemma2.rs",
-      "sha256": "ae5d86dffa5b2d39875347a536bd041a2fde336e4fafa116115342bb83884c90"
+      "sha256": "329dc9f3040ba03df85e47e9076d28cbfeb274a2ab04ac9b1690c18ac959f002"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-pid/src/lq.rs",
-      "sha256": "58f014895788223a13d61db054aa259693dc434c0b4733e41c34c873e249ce24"
+      "sha256": "df3d1c544139fe50414b150430163e8b2f64cd52e49a70698b1059e7897b4fbf"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-pid/src/sampler.rs",
-      "sha256": "366c4995a195b9ba90e09fce6c7bdb4418acb32e7f87c0c482416efe13f3f900"
+      "sha256": "3c98f824863689df37e9f63f685c60304e86177748de20030857defa000bf846"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-pid/src/tiling.rs",
-      "sha256": "3a3ba768e6339fe0a11c554d54dd2345e4f97b45ed8abf90cafe584668fabaf8"
+      "sha256": "007ac40ea81cf28427ce50a7d941cec0f1e60cc62543b5e471b985d6e23e04d4"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sana/Cargo.toml",
-      "sha256": "c5bc2ac5e5e866367be45228fb90ef3f0ff1bec04bb7acca1669d6ca687814c9"
+      "sha256": "a280bf61528b0667e7839f5b3bb2b5b2654fcd27e8fac5de7c9127f1fd7f962d"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sana/src/dc_ae.rs",
-      "sha256": "53267d2a936c3fab201b2d00564a8706a77820be3e9eb090a97b07f66821edfc"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing.rs",
-      "sha256": "1942511560b2453bc8533b2ddeb8b15dfcb899813f1ac2ac900bbe7a804935c8"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
-      "sha256": "b76c50bfdd52bc537c80c398c485537f3e78e6319e75696839b58cd40df06ce6"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/tests.rs",
-      "sha256": "9929b7ab723a5c67e348437df0c51afa5a6f0b206c5ad7349e5ba1b3e435d055"
+      "sha256": "5d2ffe5dce99bd0d7232d2dd290df99c1d8710dc4958d6002aaa24b3b062f0c7"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sana/src/lib.rs",
-      "sha256": "871a2240634c8b8ba14065d8f271f8f59d48a9d6b1b17416c29202c6b8f2caa0"
+      "sha256": "7c2a78d5f164bee4ba476977bc35a40f8eb1cf59df427a7f3190cbb703a6e17c"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sana/src/model.rs",
-      "sha256": "52b1c84400a5756ff46be2dc536f50b2f93e59fe7f8d13f3a55de3fa3f1fbc1f"
+      "sha256": "c7233c61f897fbb6fcf17061f7e215bd0441a24c66ba728621b003a6bfb13c00"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sana/src/pipeline.rs",
-      "sha256": "02403a87dc31e9a949ebe6fdb423b9f27a0012803cedad2499685456e49e1314"
+      "sha256": "f88a2c1ace47954a90a95c5cdcc74909948efb6ff40ebbe3fffab1aab3f0bf5c"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sana/src/quantum.rs",
-      "sha256": "c243581d3f81ae5eaa588b39f3445d91a67eb40753235b6e6d92e58650b469f2"
+      "sha256": "c277913a976dfd3a544b47b5dd488ca0d3261843f2871e4447b66f7cc5295de2"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing.rs",
+      "sha256": "f1c182151c6f475fbed7cc97b9039adc69860ef606123f807d16a8c4d2539c45"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
+      "sha256": "cd69ca697e35f447e55208689de228a2d8acc12fd9b014399a5fbb9601da7082"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/tests.rs",
+      "sha256": "498f506aea548dd2620bb0f5af71d8346596e5bf9745fde6acc98b963a8e9920"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sana/src/sampling.rs",
-      "sha256": "79572bff04059874f53ddef5a83cdb31911543b012df7cfbfb90e68d54316af9"
+      "sha256": "e1f787135ae851acfe44ce9e6e13f7edaecbe5a180eee3c8aacb65d47270b483"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sana/src/transformer.rs",
-      "sha256": "faa4c103f9d90a2154a2a4d8c4c7a731e090708e66c619b8672ad527ba960067"
+      "sha256": "ef89095d42bee41daeff71d395ae6839e993192b52eeccae10d84896ccdf160c"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/Cargo.toml",
-      "sha256": "c0236d93cc5edafb3b04c6822c46b9d0b892f07cd03f73af437b55fd2a67a458"
+      "sha256": "c4496befc3174f7410cde07d29a8cc42633979f4cb6f1a6fb18470eba530b121"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/adapters.rs",
-      "sha256": "ea88f0ceb9bd52d0444c47000ee5409d9ffd2253c2e65ddc52ee8dfb39014722"
+      "sha256": "fea4360d18e113b99a3205cbe11d39b496adbbcc3e736476370af07cb2d7b64b"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/block_stream.rs",
@@ -419,84 +431,84 @@
       "sha256": "0afbd6b268798bd3d1ce78234c72a371c7981a2b777928fe81c98d88e07108b1"
     },
     {
-      "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/ios_pricing.rs",
-      "sha256": "f7a0efc3588535221285850747185d8a639608287b438e0316118faafa805e22"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/ios_pricing/heavy_alias.rs",
-      "sha256": "04f7aeedf113e4255e49751c523b68892f842979c4136caff60da9be2f2242d6"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/ios_pricing/native_ledger.rs",
-      "sha256": "7306f02161d470e9418370043dadcd98e36faea3e4fb3b1fcbb912cca6185955"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/ios_pricing/text_alias.rs",
-      "sha256": "0c2f98c833405a6b7018df3abe7182e96075537ac7f3703ce338aacefb0135e8"
-    },
-    {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/ip_adapter.rs",
-      "sha256": "ed5ccc8a142733eced0f022b65b556aded25d15e9e19e623fac416cb0e654a53"
+      "sha256": "81ffdf345beb5398f8998d18d85e506f3d8a55e1df6e9cc6fe64d79dcbda566d"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/ip_adapter/pricing.rs",
-      "sha256": "a898415936720de0e0e88ca5a7c3815bdd1c38e39c939bff3ad3528a9c1a8a48"
+      "sha256": "346f01612baf7fc9b3cc7339fdaffae6932b57f7e64da9b70ff48b663c5ad3c4"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/ldm.rs",
-      "sha256": "bad42cb707fa5f50187e29d6f27ae18c759a47e1d6ad21a8512310d6cccbbd64"
+      "sha256": "958283c14ec61aa5725a0cd6f22f51b680589e97b8fb99a99c6a921a98ee3ce9"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/ldm/pricing.rs",
-      "sha256": "da9c0e6ce1aa1bed690c0bde4ed1cddb1b3660214f8b49e6eb950ffc8089b118"
+      "sha256": "0f430ee6b2aebd02aa3dc4973c71eace39901eaab0356dbec334c772ffb9ac60"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/lib.rs",
-      "sha256": "8330f2f8fe8ed29c101b0747c719507de21a68ac20cffecf6f236033a699fdf8"
+      "sha256": "09709a217d19ce611d5567ac0113309cc09d912e46e0da955aad8e4a6e45abc6"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/loader.rs",
-      "sha256": "2835d6c9c398030c254e01e564dbdb8e7e80c3a9e46a380b0509afdaf56e34f4"
+      "sha256": "4739da5fa0d4d8f03381aa855d6f3f243dd4c17ff77e1aeaf8e9f04c525e0e61"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/model.rs",
-      "sha256": "6ee0a429cd3169be8dfc6837cdb9fbd1c696d9aea1c244fe94d61b4982a92634"
+      "sha256": "c45894734d685183b8822219b40f6e664787fd726ee2f7611708443bc942cb63"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/pipeline.rs",
-      "sha256": "865e4bbb427deeec0516c0edaea9571a762117e6610f8ce332beb0eca6622bb5"
+      "sha256": "c61a43f8316340e9db1323661811aa6ef0bca7d7ce9638e6a3eb29aff791be96"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/quant.rs",
-      "sha256": "85daac9971096cf42e69e452da3d969c1076d7293264f329e5c8380b2da6b391"
+      "sha256": "30fd1978759e1e76fbced87354af125be32e4d0840673f04e6723bc7b3f3569f"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/quantum.rs",
-      "sha256": "f9bfcf6dc462e33a1cc1d3f01072ce4260de9607d62b850bd137186424fb845a"
+      "sha256": "5ac73e347e6949546c7a70179ea54798eac2f6cb690e51d665efad8ff829bcca"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/quantum_pricing.rs",
+      "sha256": "2db75bd3236b48631ca18137c7ffde4c5ccc6fbee7fc48c046546a46c157efa4"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/quantum_pricing/heavy_alias.rs",
+      "sha256": "01fc2ee068e5300ebcad6a0a7efd8fd210706ef65080e32f65b8c492f1e91985"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/quantum_pricing/native_ledger.rs",
+      "sha256": "094c9f797cd105bbdf8da5e881fe23da92cfb4fc3907ae1f430c6c68a3f4bdfb"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/quantum_pricing/text_alias.rs",
+      "sha256": "1b83181e0c79ef5eb4cef77cd28fd8473d995019872f2a1f3d22522fc9532aa6"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/quantum_tests.rs",
-      "sha256": "cbbb251b21298265e11f4fdfd2d614bd53cd9bdc57e77ebede4e8f85c01009b6"
+      "sha256": "5240a1344331a9f850af9ca8e110497befa2c0eaa36027ee046da27b0b0c62b2"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/quantum_tests_additivity.rs",
-      "sha256": "6f3ac68098816f640b2a137986b0326eba03833304b0cf66d399262ff9c07d6f"
+      "sha256": "c75537f8cda304adb91223b329805b368fb339429c7aea11ba5ffab6d7151a26"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/quantum_tests_pricing.rs",
-      "sha256": "8575518eadaeb2602e6d70969d284251bddf833fa96436817a2b3320f5275a6f"
+      "sha256": "7a533c411e025da678a8bee040d7e301e29643c45236f499e76343fd89cdde37"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/quantum_tests_reachable.rs",
-      "sha256": "d6978eb4bb3b0ee21dfb47411b399eeb2428a7832e84c4b377e34257e9d9622f"
+      "sha256": "574fb2f8098500fa4e0d8c31d1412659f9fc379502fe40e90106fe8eeb65ca41"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/sampler.rs",
-      "sha256": "b380ade5839e63bae4155b7d7fb474597a09663ccecb54d5945d8624cea1db7b"
+      "sha256": "273a074ffcf6e8e069f925d717708c551befa980bc1edfe45e7e135a482b2262"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/sampling.rs",
-      "sha256": "8da746e3e6ba86c27a72e9363afc84c9f6737ce45565b2e44ff7cebacfd66117"
+      "sha256": "9d51cc087733ae4a4e5b9404929b603fe31af8f614e343cc2d4f9ed3535d9538"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/sampling/source_context.rs",
@@ -504,7 +516,7 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/sampling_tests.rs",
-      "sha256": "19ea2e0df592ff5bf03fe20237be8349b269d1d2b5e4fbb70c47c7ce79813075"
+      "sha256": "7be9f780cf1da9e3a95fe685e3ead9b79735fc4a39ee79e95ffbeb1ae97e1f3c"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/test_support.rs",
@@ -512,11 +524,11 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/text_encoder.rs",
-      "sha256": "95e244ced646573fb1a5bc573bfff749def5d6fbaf042efd65bcc84523d19362"
+      "sha256": "3b4538e71cc77bedf766c77d91bbfc62d665a664de8f0b923ecaf49daa454531"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs",
-      "sha256": "da1fea92aef37f7e5033eb986b8fabeae94fd5280c22938c6a54c47594971783"
+      "sha256": "69483acb82cf7af52ec064c7a38ed0c8471f75ac0215a3455a6d7f301d9491dd"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer/host_preflight.rs",
@@ -524,7 +536,7 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/unet/block.rs",
-      "sha256": "1cc4b76ea5a18804942f43dfa2a5b64339e3e56cb7636974e7712e645cc3a5b9"
+      "sha256": "c94c1b6ab601883fc10ba63c00b5037dcc695cf597f638880532b01d8582ee2d"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/unet/controlnet.rs",
@@ -532,27 +544,27 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/unet/embeddings.rs",
-      "sha256": "9689361134fc664423d9c2a904e9f66b390148fe15300be4824be060df639e93"
+      "sha256": "91e94c0df107c0f2c8dd4d5ad5cc5ff826538be9a6f2215a916df4d31e21270e"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/unet/mod.rs",
-      "sha256": "832e675c20cf8435e65ef34d4b81da1328b3439e460b259f83b9d35f3e988725"
+      "sha256": "061408d76126d665c19c922d4ed751494333fd32803ba7ff8ab5c10c7809db9c"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/unet/pricing.rs",
-      "sha256": "32170a3cebb1ec6fb4aa55f9a3f0c70e4d37f0276dc51cbc539bf472fa2258b9"
+      "sha256": "a143d28bdb89a7518d98f6e88248df94b4e925c28cdf94ed467ca9ae4af12e88"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/unet/resnet.rs",
-      "sha256": "0338b51ae78791cf347590fe92b3be470f6593e109209d3f235f125777c11dad"
+      "sha256": "60599514b026a5f4ab9e8211471397157189869f240e05aa4c9583b53d89fe73"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/unet/transformer.rs",
-      "sha256": "4d6feaf979be3c700f07aa931d2488cbb38c75423030f2e00e2c2af1902dcfbf"
+      "sha256": "f145aea5207d62fdcbb169dfca82efcea6a4dbb6a04e4e9def3cad5e1a3bd109"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/vae.rs",
-      "sha256": "8ce7518406b307f303473180d972f978c4558263deeca8442afbed204f15c858"
+      "sha256": "a9a6cae388b19eb4df52bcd8f1cde70545a710d14a3e9437c6fdbeab1e4c5c39"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/vae/pricing.rs",
@@ -560,19 +572,19 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-sdxl/src/vision_encoder.rs",
-      "sha256": "44197d1f1ec72a1f38c6c45885af9dafbe05a90aaef7b255a7aecaf98b273749"
+      "sha256": "b4cea4e05b554c16c905b80e60b80804e10650e6dab8fcd7327746ebca480a66"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/Cargo.toml",
-      "sha256": "75b1482601a0d4ea17a4480794855f62deb62e810a616411a6859263636d93f7"
+      "sha256": "eee83c3e5c691cb2c9ce0682f8491583bb899c6a2a2a4d387dd5941e7a6ea672"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/adapters.rs",
-      "sha256": "ec365f0049376822fab9640930e43d29f15c184aacfba28f46cd63630563308c"
+      "sha256": "17a2f5db3075e76a6a1c30656b625fcea3e7a2d25d1ef6b3e5694f0d0759e137"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/attention.rs",
-      "sha256": "454c2ba9075af945f8fac60f22161d1cbce1b9ebd7551ddd343d1d47ec1cc648"
+      "sha256": "746044a6699ac0e30971b4460d4d46f812b99483607f5dc4aeb5d3309fa3f07c"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/block_stream.rs",
@@ -580,7 +592,7 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/comfyui.rs",
-      "sha256": "ace49bd49d726c5e5d4d2d232f5dc0eb1940f3c2d5c6732426d865c4b0db08be"
+      "sha256": "bea3a27d53ba543bd8086844736d01cc0e020de509e849cde0b52c4c8cae6951"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/context_block.rs",
@@ -588,7 +600,7 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/control_transformer.rs",
-      "sha256": "2bb08f3d271a67dbd108557235f02027842d7e16fb9d452467eba422880c63f6"
+      "sha256": "eefbdea4fb373caa756743522fcbd07d440a6ae79f8e1b5e4d775b0f2ad32b8b"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/control_transformer_block.rs",
@@ -600,7 +612,7 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/feed_forward.rs",
-      "sha256": "b952eef6a98eb9183eb628a8215cf78815a214c104bb39532c3db53cd146c897"
+      "sha256": "0c5768ef42a29af4a267abb71e631f31f6cf1ffeb14b6003e77e460f9e29482e"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/final_layer.rs",
@@ -608,107 +620,107 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_additivity_tests.rs",
-      "sha256": "9e4ebe89f92427e92d506ace101e5702322ef176ac09109d71a64e666fe1f235"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing.rs",
-      "sha256": "c80b65b3513e5507c268c2a1f3abb10c54b2a5e722c7dc463a3445a570d15c43"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/adapter_sources.rs",
-      "sha256": "70949021f7cb76b4b64e4480cfb8eb5eac77d0a5cfe9b210fe7124509cc03d1c"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/certificates.rs",
-      "sha256": "cb116da3882dab8875ee915dafc381fe05eadfbf7385f9608283a5059ba3d04e"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/certificates/cpu.rs",
-      "sha256": "14c84464ff5015b30586f3d0704cdc467c06658edaa045c95a32fa875c25a305"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/certificates/metal.rs",
-      "sha256": "705d2bb12b37b857790566669f233454af109882d6ca52502f1195ce430a5e21"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/certificates/vae_graph.rs",
-      "sha256": "e0e9a0570b3f1b59dddcbc02dd7cb31d50b09fd2d0b9b32909d516f6d9286fb2"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/certificates/z_graph.rs",
-      "sha256": "a7955832930f20b365256ef115da2bad1b6574c0f8e0fb6d30201eff7b2f4845"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/pid_sources.rs",
-      "sha256": "de6a9ab871078c042827c88bef54d06f1b7bd438d7a87a5dc8261e2b23796f9d"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/pid_sources/native_allocations.rs",
-      "sha256": "24e59f04189d750258ae9cf49b83582e50619937b9d1705d4424faf35acb5665"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/pid_work_basis.rs",
-      "sha256": "2b45a21502f755c91175447457d2943db4579409919849a94d2881eecc48199b"
-    },
-    {
-      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-      "sha256": "7c74c6fbff9926cb876c8690292f0b3b265eec9070d49a5c6a9bce9c9dd1f191"
+      "sha256": "e4ff291bac2d21e91185003387278785faed3da616c2352f7e9b799f47921272"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/lib.rs",
-      "sha256": "83d88693321f49c0a37a3d21d1f99452b0c3bd25cc53f1a8b8cd4676fdb792ff"
+      "sha256": "634a5bb8822293c4dd705fd768445a51a3bb01b9aa522c5ee22529ec0461ab66"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/loader.rs",
-      "sha256": "d24c95e4f5de94549f180d8545c00dcdd0918f55bb91d5c306d42537c334c5b3"
+      "sha256": "9fb48ed435bd69f92ab6dc57f3059798794ea43b819ffe710fae8693752527af"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/memory_strategy.rs",
-      "sha256": "21539e279f34ed2842e1bd2224e86cc4710dac4bb84351c52c4c025abdd2c142"
+      "sha256": "7823e31e45ef84ea3e59455032862f0b211843a51a2d1a28cd3a560eb0392186"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/model.rs",
-      "sha256": "d00a285c798d2525711b99d46d608b723f39367cc65938e316cd1e0580ae08af"
+      "sha256": "87f30ff00191ffd8c5b4780681ec4d2e4f14a9102daef296927d8f14c8f05b6d"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/model_base.rs",
-      "sha256": "90679d9982bd5e8c2552bc98ed1e27a9c0f57db7da726d1cd364d73ee388d0ce"
+      "sha256": "ec8c904d19b62105bfecbb74eb8c1b76d08318670d1256a159fc8dec418cbedd"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/model_base_control.rs",
-      "sha256": "e0d990b4ae5c810baeb2355bf1b44d4420942637d1d155640781e92f2cd81ff8"
+      "sha256": "26b24d511bfa6f43095a892c3326be696bb1edd23a2a6ef466377801b2664bec"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/model_control.rs",
-      "sha256": "ec85e3f7c38b76d3fed1c7438fa30bd1557ec0a07ac9b5710c555ca0440fa9e7"
+      "sha256": "412dd2dd7817a00aa58c85ac80e87a1f8e7d271d45e223204b59057b0f77a151"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/pipeline.rs",
-      "sha256": "c222e485a985264aa36dc9b1ff2e86fad377e6cd0e9b139f375a7d4404a60f3f"
+      "sha256": "48b43e033e324fccfbdc01cf4f3ea6cb4605271940697991a09dac30c40fb2ae"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/preview.rs",
-      "sha256": "8cae4d40fda822c78d0e5b8622f002bfa1ece58b586fabc5c7712e97ffb2da9e"
+      "sha256": "972f8293c257fc71ba9d9f1bb8c94106e332df9b04ffb64efa6099b3505b0b9d"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/quant.rs",
-      "sha256": "32b14dc01346262d9a0a2104d71ae0ca73227aa426d98b322e1f5feaef93d334"
+      "sha256": "af0735d0fcec1e88190e279ef9807396111a76a405845f98cf8e9370938f36e7"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum.rs",
-      "sha256": "6f9fcfba28a4cdc4f90cd338bb6e618eb2d31c9fdbf8b8b5aae9ed5fe2c85090"
+      "sha256": "a48d3f81ad60eea5f6f5a5abce19925309dc89b331813e93585b5ada277e838d"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing.rs",
+      "sha256": "c8938c835664d682972b1a27ad6cbe6f80f2e05c455e0c2f24d1b3efc2859d09"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/adapter_sources.rs",
+      "sha256": "e49d18d558223413b9807f8de9c7358a70ede1628931927c9305c2d3dd1ca696"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/certificates.rs",
+      "sha256": "d32ba76055b2ddeea35e0c02e98b56ece60b090beda34a1798653d2d44920575"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/certificates/cpu.rs",
+      "sha256": "14c84464ff5015b30586f3d0704cdc467c06658edaa045c95a32fa875c25a305"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/certificates/metal.rs",
+      "sha256": "705d2bb12b37b857790566669f233454af109882d6ca52502f1195ce430a5e21"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/certificates/vae_graph.rs",
+      "sha256": "e0e9a0570b3f1b59dddcbc02dd7cb31d50b09fd2d0b9b32909d516f6d9286fb2"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/certificates/z_graph.rs",
+      "sha256": "a7955832930f20b365256ef115da2bad1b6574c0f8e0fb6d30201eff7b2f4845"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/pid_sources.rs",
+      "sha256": "7dc5200e0e194cdd2db2c224af720102a3844a5dbcf37290654a780d24f48fc4"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/pid_sources/native_allocations.rs",
+      "sha256": "24e59f04189d750258ae9cf49b83582e50619937b9d1705d4424faf35acb5665"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/pid_work_basis.rs",
+      "sha256": "9d8ba188e28e7f287340b914d9eb077d4dc8200ac1320642c74f0cce812bd0f4"
+    },
+    {
+      "path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+      "sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_proofs.rs",
-      "sha256": "11025c3cbdef790b4f46d86787e30f4a356d2434163dc43000e6acffee082a1c"
+      "sha256": "b6d24c34fe76401451992d73c068dd5ded9a70123a89666b3297dfc1d6a33f3a"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_tests.rs",
-      "sha256": "5aa2f48ff23339d6c0e162b7883ea2bf9a284272be68a027970edc07c31f8cf8"
+      "sha256": "d3b7c0870db72ebd3e721600d2780306345d70259af69a62c1e468ac6d09b3df"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/reachable_sizes.rs",
-      "sha256": "1fad1bf0b19ff67a52ae7e9cdad5b47d5a0c0226a44796058f3b49cddb0f5cbe"
+      "sha256": "0fab91f18b36fc1662a65a2cd7c4836ed1c78a850cc05d019caa18f2457cd0d6"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/rope_embedder.rs",
@@ -716,7 +728,7 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/sampling.rs",
-      "sha256": "1b9f00f5c56b2679f05b646bb7de5d6dbc64f42f0f4208dc0b7d42ab5fde01c3"
+      "sha256": "8459df49290071313aa3c0a99725ca16a9a6b6fbd111e24e1ec97c5b89252203"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/text_encoder/attention.rs",
@@ -724,7 +736,7 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/text_encoder/encoder.rs",
-      "sha256": "e759bc73de34d8e064c4e2b7f7ef9892ad6cdf092a8f5f9d268866c3115f48dd"
+      "sha256": "4fca287c494c3c8ba6f05d5d81a23d341ce59f6ba5cc086baf65560ceb541d73"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/text_encoder/layer.rs",
@@ -736,19 +748,19 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/text_encoder/mod.rs",
-      "sha256": "a686a7962cd13622b076fdeaa87c264867e451868f7a0d442ffd1a931132daf8"
+      "sha256": "fdd23a7a77694306934ba09ea8f004939aa8f6b9fd4afe61a46c7c6f4652c079"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/text_encoder/stream.rs",
-      "sha256": "c954b3b0eba229a38d77769f359fc84528e7c25346e94d975796f2ab8f10c4e1"
+      "sha256": "7f22120d15f3691a8984a9cc07b605fbdd8fe6d63fe98d6b948df702461e9e85"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/timestep_embedder.rs",
-      "sha256": "f239d6e0985a1f91486362bbe0773ddf014a32e7f7676b5bea12ee681d964252"
+      "sha256": "0055fdd4661e66c3ff3efffc9a35f0880f31e6999bc59627596e095c9f6009e8"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/training.rs",
-      "sha256": "695fb68fd248710f1eca46eceedc79273aff6761cbcd1f2ae8ea36e9d3054f30"
+      "sha256": "faaf8b46daaa9b51537b3bb6528ebfdc82393c9a3b203c9b7ed2bbe7fe1101a7"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/training_adapter.rs",
@@ -756,55 +768,55 @@
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/transformer.rs",
-      "sha256": "c8894d42e6d139164659b24f686fb167cbfdc97ab104a6c880e1e3c371494ccf"
+      "sha256": "d78b27d2a5582a386b81a7c9d2e0f20def4882418acbcc2ca058e7466a0b9fa8"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/transformer_block.rs",
-      "sha256": "37569137b1a25bd507859b5769e1e8296367cbdf7efc70f03cdd5d91ec0e7b58"
+      "sha256": "c8bbf7f01e24e7c63572e97fae511e15d15f08b716e4f672208ec90a756761b6"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/vae/attention.rs",
-      "sha256": "9c944bc3be5e4f109dd9caccb36c3590e719bb6edf464c32173266d8ac42a1d4"
+      "sha256": "d49b465590a44765af26a86902f14cfc85cc29a57879f9291a89c318961f7c06"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/vae/conv_layers.rs",
-      "sha256": "6c7710dc04f23a4594637183e253d234fa2058ca1bccb0cca4c1b59edadc8387"
+      "sha256": "b365e9f475ed5a4f2fde95a4cfef0e6b6bf32546ec7388af2b9a0b9dc4acd423"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/vae/decoder.rs",
-      "sha256": "f3f079e37e6f38771323fe760d14ea092bd6be1f3deedd6932f2b4940667d927"
+      "sha256": "59e363cc434f78f3607baab9fd535596a684053a3a117d5446b4c3942485a029"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/vae/down_encoder_block.rs",
-      "sha256": "50d60d56b1643ab76232d4935ee05e7d12b4ce0201e11d4a356849e6b91b4766"
+      "sha256": "44406ed604163ae3587cfb01e4f08b7402bb7b44303e7919fc3043d495ffccba"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/vae/down_sampler.rs",
-      "sha256": "a61212dd93b120e0ac2d94e03619537c4d0c72e29daa84323df48273a9886d34"
+      "sha256": "8bd68572e0c0c776ab3137e46796a06332daada12d6faa47c12e427b18b6aba9"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/vae/encoder.rs",
-      "sha256": "3f633c8aa899de0273856c97d40dc19eeedf4ba0b81b76f9ac02cfd97f433d9d"
+      "sha256": "3f248101019a324114f728d645ac064788a0e4af4d2da2070166d66bac49b1ba"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/vae/mid_block.rs",
-      "sha256": "bc103efb09d2bccc91d0ec5d4c07358a94ff2c01d59759f7a43b9c302750820d"
+      "sha256": "0015cf8274c3cff1d80f9eda8ba26046618acc5c6c9186a294d234cbce77bade"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/vae/mod.rs",
-      "sha256": "c9d1ffa6d19277b025152bba9692b9c69b272f73076dcfb13e75edaa4e046a4f"
+      "sha256": "287bc7fb8633d6222ad5b1bbca293395cdb4de44614e7438e7d35175135b5582"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/vae/resnet_block.rs",
-      "sha256": "d02251d973cae43ae403a7ce6c7bd77dcc8c67879a11c5923ab136568bace9ca"
+      "sha256": "aab7a85647d22fc220377c2d2fa3357b296a25aa6e7455ed09f5b6b90f844906"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/vae/up_decoder_block.rs",
-      "sha256": "d1b49885b85554d29de0dc949def110ba158924d2fb953d51081cfa90760f229"
+      "sha256": "075cc95c36725da79b7acea6f6cda5aef8a46b6a68bad1a5e5e6c8c22dfe6b3b"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/src/vae/up_sampler.rs",
-      "sha256": "75c093367ecfa6d2ae0c4fca219219e55742f2f426c787f4fda24fe8c3165a82"
+      "sha256": "c71520a2762669e87f4d41729e4610f41a2f8dee306d8d96f3f3bcc6838efd26"
     },
     {
       "path": "crates/media/mlx-gen/mlx-gen-z-image/tests/common/original_z_execution_sidecar.rs",
@@ -812,35 +824,35 @@
     },
     {
       "path": "crates/media/mlx-gen/src/adapters.rs",
-      "sha256": "6c5576d106667981405ef967da8a2860233ff647cc39e57b91d9e603c8cb6172"
+      "sha256": "15a137a419ec906cb03387e7fb69c49b6d12879dae59173e730f5e91bf4a8463"
     },
     {
       "path": "crates/media/mlx-gen/src/adapters/facts.rs",
-      "sha256": "37a1af541d4fc17bc85d942a57993980a3c6bec85e1fbf36bcf69c56580941ea"
+      "sha256": "c3cb064d2cebd51a5a4aa3642a072b1d9294db849ce24656f605bf67d97e0e15"
     },
     {
       "path": "crates/media/mlx-gen/src/adapters/loader.rs",
-      "sha256": "b03aba6241630e62273604ae1938bb1eff095acead2916bd6a924b7241c9a743"
+      "sha256": "5958c5856cc5c838261862609b7bacb4cdf7227494db876d1abbf3b707a7b0e2"
     },
     {
       "path": "crates/media/mlx-gen/src/adapters/loader/source_facts.rs",
-      "sha256": "54b30f5c472227516a334517b873edd5d5fcfecfd9e991b23b4a6ff2a92d4c8e"
+      "sha256": "0a6d0b6509f6f8453a048017c30b8e42b85a1b1eeceb54cbcaeeab1cc7e486ed"
     },
     {
       "path": "crates/media/mlx-gen/src/array.rs",
-      "sha256": "269ce72afad672497fce54c99631619759e71a63eae610ac0689d6e7f2845fd8"
+      "sha256": "3d19515f7d12fbef812f9bd0f5e9a42ca39cbbee19da701a70e93decbf5348ad"
     },
     {
       "path": "crates/media/mlx-gen/src/coherence.rs",
-      "sha256": "1515299660e4e9487d3bcb5d897d166106d2a24de936759f5aeb43662ee8cf34"
+      "sha256": "384ed9306f4dc1bc10c4918255f4f4a138f6ff86c405e815ab359726f53dcb91"
     },
     {
       "path": "crates/media/mlx-gen/src/flow_sampling.rs",
-      "sha256": "e480e7f814cefb95d769c0effa029cdf643441d4ded5a0e018f2e95bd055a1e7"
+      "sha256": "4afe94a0b619aea98c1f1059bf72969b1c2bcf426a9a091cf7374aa5fd6c68db"
     },
     {
       "path": "crates/media/mlx-gen/src/flow_sampling_tests.rs",
-      "sha256": "778deb1e57ef70e03cf966d25ffcfc6afba07c575aa4a7fd8ac1661e0e9d1509"
+      "sha256": "a7cc4c94d7b3c301cc406b31d0c772683e417284e3ab19b1b7d540ceb4f62ef2"
     },
     {
       "path": "crates/media/mlx-gen/src/ios_anchor_law.rs",
@@ -848,39 +860,51 @@
     },
     {
       "path": "crates/media/mlx-gen/src/ios_pricing.rs",
-      "sha256": "dfdd92ecaf13929074f3cac8f7aae111557d2fe83629a0212777525e94f90327"
+      "sha256": "933ad52b9b864ae197af18791ecddf8369eef3e52ba612dad24109c2cf33a01f"
+    },
+    {
+      "path": "crates/media/mlx-gen/src/ios_pricing/inventory.rs",
+      "sha256": "8d7f24012a8cec7e366dcfb5d905cc1df7580ea9adc41f5a602ba72659c4aa0b"
+    },
+    {
+      "path": "crates/media/mlx-gen/src/ios_pricing/native_ledger.rs",
+      "sha256": "23f4e6db070026f4b94e517c3048657471ebbba6d2ee8e0170c59bb44da8cd13"
+    },
+    {
+      "path": "crates/media/mlx-gen/src/ios_pricing/plan.rs",
+      "sha256": "c50a76933c4e6fba944f4a2701d94d5dc295193f4c679c73028e13697dd1f2e5"
     },
     {
       "path": "crates/media/mlx-gen/src/ios_quantum.rs",
-      "sha256": "996ad5e4ba1937fa5ab6ffccde0bfd152ecbea445ad28cd23b5837df59f5ac36"
+      "sha256": "a78663ba08b007b09075c36407bde251bb08b2d254b5de66bb9743d849537fe9"
     },
     {
       "path": "crates/media/mlx-gen/src/ios_quantum_budget.rs",
-      "sha256": "7e33e81b227e8dd304e3412113179c4dc91192a55936f736e0fc7b9012316a61"
+      "sha256": "2c1cfc35001d992661ea09e6b268a91b29a3c92538ca9b4603495579d6493c73"
     },
     {
       "path": "crates/media/mlx-gen/src/ios_quantum_kernels.rs",
-      "sha256": "cca890772c31c6247b6169b20ae0890064e35d42e4bb20f4bcb63a2fd5e5f733"
+      "sha256": "db10045c4b83bd0c7da891ed92062b3b5d2a079b86fdb74bf8b08a1b7343c881"
     },
     {
       "path": "crates/media/mlx-gen/src/lib.rs",
-      "sha256": "3669983e750185cc51284656e26f69fa2de55051c808152eb273be386cf59554"
+      "sha256": "da239d58717b95711df98a2b4997f0cfda115db779e7f9addb5621670b343561"
     },
     {
       "path": "crates/media/mlx-gen/src/nn.rs",
-      "sha256": "20fd7e55dae057815d38207900bfeed552e5c65c67eb3bd213d53a81fabc0021"
+      "sha256": "ce932f4b8c7a06b9be184180c9f31597744b0dab00245cd786d469ce78213e86"
     },
     {
       "path": "crates/media/mlx-gen/src/quant.rs",
-      "sha256": "0ef8dc5e228f985ef212e947556d158236365da018b36bbd328522cb04d04c49"
+      "sha256": "f33e815f541a75654a5d7069e9293038b03f2880c39176aa53f76ef5a8706f31"
     },
     {
       "path": "crates/media/mlx-gen/src/residency.rs",
-      "sha256": "e44d56daea84b1d3a4512ec9397675fbb109ea71cb56e810069605f51d38a3af"
+      "sha256": "b5c3b157c2038d02282ba68731f95079a2aee22a4686598a32c0830ee2458bc1"
     },
     {
       "path": "crates/media/mlx-gen/src/sampler.rs",
-      "sha256": "8e9888d9928313bbaa65d339485a5fcaf64d7a7c06b494134327225a7cddea8c"
+      "sha256": "b5efd169873cf54aaa3efff9dbe0e1efc2ecab8e0c1f98837a73d4fdefa33976"
     },
     {
       "path": "crates/media/mlx-gen/src/solver_memory.rs",
@@ -888,11 +912,11 @@
     },
     {
       "path": "crates/media/mlx-gen/src/weights.rs",
-      "sha256": "93fd99660c78fba835dd8ee7c20bdfff1232e971a7bbcfefd5cbb4f8be356b69"
+      "sha256": "914aa419a2f6a526093de5e21b9fc964aeafd9e8f886977f64bb7e09cefc154a"
     },
     {
       "path": "docs/ios-device-runbook.md",
-      "sha256": "6a480c87d51f5bdb9b7d93449481d53a9d8f7b969c59e5e39daea40c62e17373"
+      "sha256": "d4e56613180e77f82e3932e8883903b725084bd6683cd5ad78a735b1aff29436"
     },
     {
       "path": "ios-host/smoke/Cargo.lock",
@@ -900,7 +924,7 @@
     },
     {
       "path": "ios-host/smoke/Cargo.toml",
-      "sha256": "6ef9b233ede5e967f8594f2834b123a6398f4bfb96b5595d7ef2e5259af7615d"
+      "sha256": "509266dad8f4f57c9976d514c420750a51bd98027dc6cb236433c676998bb66a"
     },
     {
       "path": "ios-host/smoke/examples/campaign_catalog.rs",
@@ -908,27 +932,27 @@
     },
     {
       "path": "ios-host/smoke/src/campaign.rs",
-      "sha256": "12ae3a8c541698a683c582998c3fb271ad73e684f2be869ff1e5457adbd0d94c"
+      "sha256": "a1dea72b867e0b93c57642e45ec15cbaeea59235e99b41a8903e11a2dcc3ab40"
     },
     {
       "path": "ios-host/smoke/src/campaign_admission_tests.rs",
-      "sha256": "2226c45775b3a50021d76d98b977203710ed7bdf4d7583abe9d2e972545c0cb7"
+      "sha256": "64a01fd1fa500b2dc039c4778a8f1b564cabe35d9d92cb6afa977f9fd2055728"
     },
     {
       "path": "ios-host/smoke/src/campaign_media.rs",
-      "sha256": "7a0ce41fc1cdaeb895a180af6f21cc8c1e4160832f03b9ea79401e0c368f5b75"
+      "sha256": "1c8a55cfac4732f8094d8eef8704c3de5cd725eb5a67276a8c3d35b1a136d837"
     },
     {
       "path": "ios-host/smoke/src/campaign_media_tests.rs",
-      "sha256": "913536ab451cd34cdaa4a36f3cc1fd4ae95441e18c34364f973ded3c7ef597c1"
+      "sha256": "88eab6c9157a860b76637ec0d597d72ac21ff484cfd4b3d01fd580a5dca62a39"
     },
     {
       "path": "ios-host/smoke/src/campaign_support.rs",
-      "sha256": "853a97831581cf4bce143883f26c1536614b95b0d33accf8d80859794a00dbb5"
+      "sha256": "08da79b066c19fe0e59578673752a0caedaffb2ae732709537b846e639a48bc3"
     },
     {
       "path": "ios-host/smoke/src/lib.rs",
-      "sha256": "a5df12e9ee0c012c5e7552dcad6d42d2bd219413b793f5bab94500e05df6a57f"
+      "sha256": "490e72846433b7b2d7004b1b9eba153cbe9223b797fd269c3bb570015f9c57e8"
     },
     {
       "path": "rust-toolchain.toml",
@@ -936,7 +960,7 @@
     },
     {
       "path": "scripts/check-workspace.py",
-      "sha256": "f9041b3e21c61f3940e387b9981316034a41ca0d8e96404e8479428373ee1b72"
+      "sha256": "3fc8b2924d886ca5183d19ab0a3db39fce48ea6b31b8adad8825a36c73ea3f0a"
     },
     {
       "path": "scripts/ci/clip_regex_test_rustc.py",
@@ -944,7 +968,7 @@
     },
     {
       "path": "scripts/ci/ios_pricing_compile_only.py",
-      "sha256": "56bd4b2b2b6c0568dc8985e84e5e6e78d65ad37510d3ca3ba7ec79c5477b6054"
+      "sha256": "31320e76078b9aad72a47f878b0e5df3c1a75b88a3a4497ac6ddb96443f17b34"
     },
     {
       "path": "scripts/ci/run_ci_collection.py",
@@ -956,23 +980,23 @@
     },
     {
       "path": "scripts/clock_assertions_baseline.txt",
-      "sha256": "6ec9a32c197f916e88d388845f01e7c8cce7d58a56955befbeef1b83a651f20d"
+      "sha256": "e37e439f2c40361a49aa484b84a9b59b7ae8ffbc82fcbf7321d1489395f7e6e4"
     },
     {
       "path": "scripts/ios/campaign.py",
-      "sha256": "2075aae8864bb2b5c6186a8442a2e858e85f75bbfba37c8dbd8d1d3cabffe38e"
+      "sha256": "a41faf16529644118d49eae8058846c87d839d1f8ec89ad807af17158404c357"
     },
     {
       "path": "scripts/tests/test_check_workspace.py",
-      "sha256": "2197fbabd8928a82b385f310af210232d596597197310ebb329c948868ce9240"
+      "sha256": "07a1b5c2b27146884b3e3508ff4b5ee7f06166e5c04b9cc341a3b52760c1a3de"
     },
     {
       "path": "scripts/tests/test_ci_collection.py",
-      "sha256": "21592a4166e65cf522be161ee5a683a86730209b4f7955f931da316a137d7c86"
+      "sha256": "b345745deb1bd08893b70f2de7656b488117ac165eca03008a8748d6dccd7018"
     },
     {
       "path": "scripts/tests/test_ci_workflow_policy.py",
-      "sha256": "8d21a74196a1105a255d7b8e01824dd0ffc60a7aa4097cafa9bb8f788e982cb3"
+      "sha256": "dfe155d2886249cbcc12990e63e44fe85835599a9034d8fa91e26bc92fcf4967"
     },
     {
       "path": "scripts/tests/test_clip_regex_certificate_runner.py",
@@ -980,11 +1004,11 @@
     },
     {
       "path": "scripts/tests/test_dependency_ci_policy.py",
-      "sha256": "209408142bf3df73fe31ab88ccee4492495d24bf2bf2f07abfc948ddc18c69c3"
+      "sha256": "8785ae5165b9d0e0b7d8d60071505ff1c4898de6af7ff746a9ca62a52a19b611"
     },
     {
       "path": "scripts/tests/test_ios_campaign.py",
-      "sha256": "7f1261394d83437d5bfb11243e2f2197cd043a8d078944a6fc30aa1b5ed06f75"
+      "sha256": "32f1f2b85cf9285ecc30ed9509a68ea18b3a4e5c37ddae6cdaac88f505dc5a8a"
     },
     {
       "path": "scripts/tests/test_ios_smoke_freshness.py",
@@ -1843,7 +1867,7 @@
     {
       "binary_binding": "mlx_gen",
       "fqn": "adapters::loader::source_facts::tests::family_validates_actual_stop_order_and_action_multiplicity_not_only_sets",
-      "source_sha256": "54b30f5c472227516a334517b873edd5d5fcfecfd9e991b23b4a6ff2a92d4c8e",
+      "source_sha256": "0a6d0b6509f6f8453a048017c30b8e42b85a1b1eeceb54cbcaeeab1cc7e486ed",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -1855,7 +1879,7 @@
     {
       "binary_binding": "mlx_gen",
       "fqn": "adapters::loader::source_facts::tests::callback_error_preserves_same_nonempty_prefix_once_without_replay",
-      "source_sha256": "54b30f5c472227516a334517b873edd5d5fcfecfd9e991b23b4a6ff2a92d4c8e",
+      "source_sha256": "0a6d0b6509f6f8453a048017c30b8e42b85a1b1eeceb54cbcaeeab1cc7e486ed",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -1867,7 +1891,7 @@
     {
       "binary_binding": "mlx_gen",
       "fqn": "adapters::loader::source_facts::tests::future_file_io_cannot_preempt_an_earlier_known_parse_failure",
-      "source_sha256": "54b30f5c472227516a334517b873edd5d5fcfecfd9e991b23b4a6ff2a92d4c8e",
+      "source_sha256": "0a6d0b6509f6f8453a048017c30b8e42b85a1b1eeceb54cbcaeeab1cc7e486ed",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -1879,7 +1903,7 @@
     {
       "binary_binding": "mlx_gen",
       "fqn": "adapters::loader::source_facts::tests::repeated_literal_paths_keep_file_epochs_and_global_same_target_slots",
-      "source_sha256": "54b30f5c472227516a334517b873edd5d5fcfecfd9e991b23b4a6ff2a92d4c8e",
+      "source_sha256": "0a6d0b6509f6f8453a048017c30b8e42b85a1b1eeceb54cbcaeeab1cc7e486ed",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -1891,7 +1915,7 @@
     {
       "binary_binding": "mlx_gen",
       "fqn": "adapters::loader::source_facts::tests::full_alpha_vector_cast_and_orphan_raw_materialization_survive_in_source_work",
-      "source_sha256": "54b30f5c472227516a334517b873edd5d5fcfecfd9e991b23b4a6ff2a92d4c8e",
+      "source_sha256": "0a6d0b6509f6f8453a048017c30b8e42b85a1b1eeceb54cbcaeeab1cc7e486ed",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -1903,7 +1927,7 @@
     {
       "binary_binding": "mlx_gen",
       "fqn": "adapters::loader::source_facts::tests::every_existing_unfused_family_produces_and_materializes_its_exact_source_keys",
-      "source_sha256": "54b30f5c472227516a334517b873edd5d5fcfecfd9e991b23b4a6ff2a92d4c8e",
+      "source_sha256": "0a6d0b6509f6f8453a048017c30b8e42b85a1b1eeceb54cbcaeeab1cc7e486ed",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -1915,7 +1939,7 @@
     {
       "binary_binding": "mlx_gen",
       "fqn": "adapters::loader::source_facts::tests::packed_tucker_probe_and_full_factor_precedence_keep_shadow_raw_sources",
-      "source_sha256": "54b30f5c472227516a334517b873edd5d5fcfecfd9e991b23b4a6ff2a92d4c8e",
+      "source_sha256": "0a6d0b6509f6f8453a048017c30b8e42b85a1b1eeceb54cbcaeeab1cc7e486ed",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -1927,7 +1951,7 @@
     {
       "binary_binding": "mlx_gen",
       "fqn": "adapters::loader::source_facts::tests::sequential_naive_products_preserve_integer_intermediate_and_local_shapes",
-      "source_sha256": "54b30f5c472227516a334517b873edd5d5fcfecfd9e991b23b4a6ff2a92d4c8e",
+      "source_sha256": "0a6d0b6509f6f8453a048017c30b8e42b85a1b1eeceb54cbcaeeab1cc7e486ed",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -1939,7 +1963,7 @@
     {
       "binary_binding": "mlx_gen",
       "fqn": "adapters::loader::source_facts::tests::operator_refusals_preserve_only_reached_casts_and_no_successful_output",
-      "source_sha256": "54b30f5c472227516a334517b873edd5d5fcfecfd9e991b23b4a6ff2a92d4c8e",
+      "source_sha256": "0a6d0b6509f6f8453a048017c30b8e42b85a1b1eeceb54cbcaeeab1cc7e486ed",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -1951,7 +1975,7 @@
     {
       "binary_binding": "mlx_gen",
       "fqn": "adapters::loader::source_facts::tests::failed_raw_materialization_is_consumed_once_before_any_future_file_observation",
-      "source_sha256": "54b30f5c472227516a334517b873edd5d5fcfecfd9e991b23b4a6ff2a92d4c8e",
+      "source_sha256": "0a6d0b6509f6f8453a048017c30b8e42b85a1b1eeceb54cbcaeeab1cc7e486ed",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -1963,7 +1987,7 @@
     {
       "binary_binding": "mlx_gen",
       "fqn": "adapters::loader::source_facts::tests::aggregate_zero_relaxation_does_not_change_successful_semantic_v1_json_or_unknown_targets",
-      "source_sha256": "54b30f5c472227516a334517b873edd5d5fcfecfd9e991b23b4a6ff2a92d4c8e",
+      "source_sha256": "0a6d0b6509f6f8453a048017c30b8e42b85a1b1eeceb54cbcaeeab1cc7e486ed",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -1975,7 +1999,7 @@
     {
       "binary_binding": "mlx_gen",
       "fqn": "adapters::loader::source_facts::tests::enumerator_abort_keeps_actual_pending_prefix_before_any_callback_delivery",
-      "source_sha256": "54b30f5c472227516a334517b873edd5d5fcfecfd9e991b23b4a6ff2a92d4c8e",
+      "source_sha256": "0a6d0b6509f6f8453a048017c30b8e42b85a1b1eeceb54cbcaeeab1cc7e486ed",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -1987,7 +2011,7 @@
     {
       "binary_binding": "mlx_gen",
       "fqn": "adapters::loader::source_facts::tests::same_width_f16_bf16_cast_is_conversion_work_not_source_clone",
-      "source_sha256": "54b30f5c472227516a334517b873edd5d5fcfecfd9e991b23b4a6ff2a92d4c8e",
+      "source_sha256": "0a6d0b6509f6f8453a048017c30b8e42b85a1b1eeceb54cbcaeeab1cc7e486ed",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -1998,200 +2022,200 @@
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::pid_work_basis::tests::actual_utf8_input_bytes_roundtrip_without_prompt_or_synthetic_replay_request",
-      "source_sha256": "2b45a21502f755c91175447457d2943db4579409919849a94d2881eecc48199b",
+      "fqn": "quantum_pricing::pid_work_basis::tests::actual_utf8_input_bytes_roundtrip_without_prompt_or_synthetic_replay_request",
+      "source_sha256": "9d8ba188e28e7f287340b914d9eb077d4dc8200ac1320642c74f0cce812bd0f4",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/pid_work_basis.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/pid_work_basis.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::pid_work_basis::tests::missing_is_not_empty_or_fixed300_and_old_successful_non_pid_token_is_identical",
-      "source_sha256": "2b45a21502f755c91175447457d2943db4579409919849a94d2881eecc48199b",
+      "fqn": "quantum_pricing::pid_work_basis::tests::missing_is_not_empty_or_fixed300_and_old_successful_non_pid_token_is_identical",
+      "source_sha256": "9d8ba188e28e7f287340b914d9eb077d4dc8200ac1320642c74f0cce812bd0f4",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/pid_work_basis.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/pid_work_basis.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::pid_work_basis::tests::canonical_a_tuple_encoding_is_accepted_by_the_existing_provider_replay_codec",
-      "source_sha256": "2b45a21502f755c91175447457d2943db4579409919849a94d2881eecc48199b",
+      "fqn": "quantum_pricing::pid_work_basis::tests::canonical_a_tuple_encoding_is_accepted_by_the_existing_provider_replay_codec",
+      "source_sha256": "9d8ba188e28e7f287340b914d9eb077d4dc8200ac1320642c74f0cce812bd0f4",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/pid_work_basis.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/pid_work_basis.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::pid_work_basis::tests::outer_decode_bound_is_inner_limit_plus_tuple_u64_not_a_prompt_cap",
-      "source_sha256": "2b45a21502f755c91175447457d2943db4579409919849a94d2881eecc48199b",
+      "fqn": "quantum_pricing::pid_work_basis::tests::outer_decode_bound_is_inner_limit_plus_tuple_u64_not_a_prompt_cap",
+      "source_sha256": "9d8ba188e28e7f287340b914d9eb077d4dc8200ac1320642c74f0cce812bd0f4",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/pid_work_basis.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/pid_work_basis.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::pid_work_basis::tests::malformed_outer_tokens_preserve_prefix_lowerhex_tuple_and_version_checks",
-      "source_sha256": "2b45a21502f755c91175447457d2943db4579409919849a94d2881eecc48199b",
+      "fqn": "quantum_pricing::pid_work_basis::tests::malformed_outer_tokens_preserve_prefix_lowerhex_tuple_and_version_checks",
+      "source_sha256": "9d8ba188e28e7f287340b914d9eb077d4dc8200ac1320642c74f0cce812bd0f4",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/pid_work_basis.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/pid_work_basis.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::pid_sources::source_tests::same_cache_endpoint_survives_steps_and_count_but_geometry_config_and_domain_do_not_alias",
-      "source_sha256": "de6a9ab871078c042827c88bef54d06f1b7bd438d7a87a5dc8261e2b23796f9d",
+      "fqn": "quantum_pricing::pid_sources::source_tests::same_cache_endpoint_survives_steps_and_count_but_geometry_config_and_domain_do_not_alias",
+      "source_sha256": "7dc5200e0e194cdd2db2c224af720102a3844a5dbcf37290654a780d24f48fc4",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/pid_sources.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/pid_sources.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::pid_sources::source_tests::lazy_caption_keeps_full_hidden_parent_and_frozen_old_window_survives_later_graph_detach",
-      "source_sha256": "de6a9ab871078c042827c88bef54d06f1b7bd438d7a87a5dc8261e2b23796f9d",
+      "fqn": "quantum_pricing::pid_sources::source_tests::lazy_caption_keeps_full_hidden_parent_and_frozen_old_window_survives_later_graph_detach",
+      "source_sha256": "7dc5200e0e194cdd2db2c224af720102a3844a5dbcf37290654a780d24f48fc4",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/pid_sources.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/pid_sources.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::pid_sources::source_tests::initial_noise_and_all_eps_are_distinct_full_resolution_source_factories",
-      "source_sha256": "de6a9ab871078c042827c88bef54d06f1b7bd438d7a87a5dc8261e2b23796f9d",
+      "fqn": "quantum_pricing::pid_sources::source_tests::initial_noise_and_all_eps_are_distinct_full_resolution_source_factories",
+      "source_sha256": "7dc5200e0e194cdd2db2c224af720102a3844a5dbcf37290654a780d24f48fc4",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/pid_sources.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/pid_sources.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::pid_sources::source_tests::row_strip_full_accumulator_and_full_normalizer_remain_coincident_not_tile_sized",
-      "source_sha256": "de6a9ab871078c042827c88bef54d06f1b7bd438d7a87a5dc8261e2b23796f9d",
+      "fqn": "quantum_pricing::pid_sources::source_tests::row_strip_full_accumulator_and_full_normalizer_remain_coincident_not_tile_sized",
+      "source_sha256": "7dc5200e0e194cdd2db2c224af720102a3844a5dbcf37290654a780d24f48fc4",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/pid_sources.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/pid_sources.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::pid_sources::source_tests::composite_consumer_abort_keeps_same_prefix_and_prior_whole_case_only_once",
-      "source_sha256": "de6a9ab871078c042827c88bef54d06f1b7bd438d7a87a5dc8261e2b23796f9d",
+      "fqn": "quantum_pricing::pid_sources::source_tests::composite_consumer_abort_keeps_same_prefix_and_prior_whole_case_only_once",
+      "source_sha256": "7dc5200e0e194cdd2db2c224af720102a3844a5dbcf37290654a780d24f48fc4",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/pid_sources.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/pid_sources.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::adapter_sources::source_ledger_tests::raw_union_is_by_epoch_key_but_alpha_and_constructor_work_is_by_action",
-      "source_sha256": "70949021f7cb76b4b64e4480cfb8eb5eac77d0a5cfe9b210fe7124509cc03d1c",
+      "fqn": "quantum_pricing::adapter_sources::source_ledger_tests::raw_union_is_by_epoch_key_but_alpha_and_constructor_work_is_by_action",
+      "source_sha256": "e49d18d558223413b9807f8de9c7358a70ede1628931927c9305c2d3dd1ca696",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/adapter_sources.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/adapter_sources.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::adapter_sources::source_ledger_tests::operation_identity_never_falls_back_to_first_same_label",
-      "source_sha256": "70949021f7cb76b4b64e4480cfb8eb5eac77d0a5cfe9b210fe7124509cc03d1c",
+      "fqn": "quantum_pricing::adapter_sources::source_ledger_tests::operation_identity_never_falls_back_to_first_same_label",
+      "source_sha256": "e49d18d558223413b9807f8de9c7358a70ede1628931927c9305c2d3dd1ca696",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/adapter_sources.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/adapter_sources.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::adapter_sources::source_ledger_tests::retained_endpoint_requires_the_exact_epoch_constructor_and_global_slot",
-      "source_sha256": "70949021f7cb76b4b64e4480cfb8eb5eac77d0a5cfe9b210fe7124509cc03d1c",
+      "fqn": "quantum_pricing::adapter_sources::source_ledger_tests::retained_endpoint_requires_the_exact_epoch_constructor_and_global_slot",
+      "source_sha256": "e49d18d558223413b9807f8de9c7358a70ede1628931927c9305c2d3dd1ca696",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/adapter_sources.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/adapter_sources.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::adapter_sources::source_ledger_tests::same_global_slot_consumes_cold_recurrent_zero_late_and_serial_history_owners",
-      "source_sha256": "70949021f7cb76b4b64e4480cfb8eb5eac77d0a5cfe9b210fe7124509cc03d1c",
+      "fqn": "quantum_pricing::adapter_sources::source_ledger_tests::same_global_slot_consumes_cold_recurrent_zero_late_and_serial_history_owners",
+      "source_sha256": "e49d18d558223413b9807f8de9c7358a70ede1628931927c9305c2d3dd1ca696",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/adapter_sources.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/adapter_sources.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::adapter_sources::source_ledger_tests::actual_callback_abort_preserves_prefix_and_previous_whole_windows_once",
-      "source_sha256": "70949021f7cb76b4b64e4480cfb8eb5eac77d0a5cfe9b210fe7124509cc03d1c",
+      "fqn": "quantum_pricing::adapter_sources::source_ledger_tests::actual_callback_abort_preserves_prefix_and_previous_whole_windows_once",
+      "source_sha256": "e49d18d558223413b9807f8de9c7358a70ede1628931927c9305c2d3dd1ca696",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/adapter_sources.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/adapter_sources.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::adapter_sources::source_ledger_tests::global_abort_and_all_refused_keep_prior_prices_without_valid_envelope",
-      "source_sha256": "70949021f7cb76b4b64e4480cfb8eb5eac77d0a5cfe9b210fe7124509cc03d1c",
+      "fqn": "quantum_pricing::adapter_sources::source_ledger_tests::global_abort_and_all_refused_keep_prior_prices_without_valid_envelope",
+      "source_sha256": "e49d18d558223413b9807f8de9c7358a70ede1628931927c9305c2d3dd1ca696",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/adapter_sources.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/adapter_sources.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::adapter_sources::source_ledger_tests::actual_legacy_listener_enabled_and_disabled_preserves_typed_causes",
-      "source_sha256": "70949021f7cb76b4b64e4480cfb8eb5eac77d0a5cfe9b210fe7124509cc03d1c",
+      "fqn": "quantum_pricing::adapter_sources::source_ledger_tests::actual_legacy_listener_enabled_and_disabled_preserves_typed_causes",
+      "source_sha256": "e49d18d558223413b9807f8de9c7358a70ede1628931927c9305c2d3dd1ca696",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 2,
       "expected_logical_targets": 1,
@@ -2206,12 +2230,12 @@
         "parent_checks_actual_b_ok_after_status_success": true,
         "no_Device_Array_model_counter_calls": true
       },
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/adapter_sources.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/adapter_sources.rs"
     },
     {
       "binary_binding": "mlx_gen_ios_catalog",
       "fqn": "sampling::z_pid_work_token_tests::actual_utf8_basis_roundtrips_without_treating_recipe_projection_as_real_prompt",
-      "source_sha256": "65720c316d578338e6ccb35b21d5672c398873728213ef6d163d649a7af7893b",
+      "source_sha256": "d5bb8f02221219bcf3a525eb9b761b49aa5a0e72017eeca4d18ebf4f1c3e3db0",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -2223,7 +2247,7 @@
     {
       "binary_binding": "mlx_gen_ios_catalog",
       "fqn": "sampling::z_pid_work_token_tests::strict_apply_checks_real_bytes_and_full_work_binding_still_checks_content",
-      "source_sha256": "65720c316d578338e6ccb35b21d5672c398873728213ef6d163d649a7af7893b",
+      "source_sha256": "d5bb8f02221219bcf3a525eb9b761b49aa5a0e72017eeca4d18ebf4f1c3e3db0",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -2235,7 +2259,7 @@
     {
       "binary_binding": "mlx_gen_ios_catalog",
       "fqn": "sampling::z_pid_work_token_tests::representative_mints_its_actual_work_basis_but_legacy_replay_does_not_invent_one",
-      "source_sha256": "65720c316d578338e6ccb35b21d5672c398873728213ef6d163d649a7af7893b",
+      "source_sha256": "d5bb8f02221219bcf3a525eb9b761b49aa5a0e72017eeca4d18ebf4f1c3e3db0",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -2247,7 +2271,7 @@
     {
       "binary_binding": "mlx_gen_ios_catalog",
       "fqn": "sampling::z_pid_work_token_tests::non_pid_control_and_existing_flow_semantics_keep_exact_old_tokens",
-      "source_sha256": "65720c316d578338e6ccb35b21d5672c398873728213ef6d163d649a7af7893b",
+      "source_sha256": "d5bb8f02221219bcf3a525eb9b761b49aa5a0e72017eeca4d18ebf4f1c3e3db0",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -2259,7 +2283,7 @@
     {
       "binary_binding": "mlx_gen_ios_catalog",
       "fqn": "sampling::z_pid_work_token_tests::private_wire_is_canonical_bounded_and_does_not_cap_the_prompt_dimension",
-      "source_sha256": "65720c316d578338e6ccb35b21d5672c398873728213ef6d163d649a7af7893b",
+      "source_sha256": "d5bb8f02221219bcf3a525eb9b761b49aa5a0e72017eeca4d18ebf4f1c3e3db0",
       "scope": "sourceHOSTmetadata/codec/control/visitor/DAGonly; notnative/physicalqualification",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
@@ -2270,27 +2294,27 @@
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::pid_sources::source_tests::gemma_gathered_affine_preserves_actual_batch_rank_layout_and_single_output_source",
-      "source_sha256": "de6a9ab871078c042827c88bef54d06f1b7bd438d7a87a5dc8261e2b23796f9d",
+      "fqn": "quantum_pricing::pid_sources::source_tests::gemma_gathered_affine_preserves_actual_batch_rank_layout_and_single_output_source",
+      "source_sha256": "7dc5200e0e194cdd2db2c224af720102a3844a5dbcf37290654a780d24f48fc4",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
       "scope": "pure source exactrank/layout/storage regression; no nativebackendquery",
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/pid_sources.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/pid_sources.rs"
     },
     {
       "binary_binding": "mlx_gen_z_image",
-      "fqn": "ios_pricing::pid_sources::source_tests::gemma_affine_shape_only_or_wrong_slot_provenance_is_not_a_layout_certificate",
-      "source_sha256": "de6a9ab871078c042827c88bef54d06f1b7bd438d7a87a5dc8261e2b23796f9d",
+      "fqn": "quantum_pricing::pid_sources::source_tests::gemma_affine_shape_only_or_wrong_slot_provenance_is_not_a_layout_certificate",
+      "source_sha256": "7dc5200e0e194cdd2db2c224af720102a3844a5dbcf37290654a780d24f48fc4",
       "expected_Rust_rows": 1,
       "expected_logical_targets": 1,
       "expected_each_passed": 1,
       "expected_each_failed": 0,
       "expected_each_ignored": 0,
       "scope": "pure source exactrank/layout/storage regression; no nativebackendquery",
-      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing/pid_sources.rs"
+      "source_path": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing/pid_sources.rs"
     }
   ],
   "logical_HOST_count": 37,

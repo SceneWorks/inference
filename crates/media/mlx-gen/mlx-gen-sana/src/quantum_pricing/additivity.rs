@@ -81,7 +81,7 @@ fn in_cpu_child(name: &str) -> bool {
             .args([
                 "--exact",
                 "--include-ignored",
-                &format!("ios_pricing::additivity::{name}"),
+                &format!("quantum_pricing::additivity::{name}"),
                 "--nocapture",
                 "--test-threads=1",
             ])
@@ -1391,7 +1391,7 @@ fn joined_native_sprint_matches_ordinary_pixels_and_completes_receipts() {
     )
     .expect("real configured invocation must complete every captured-prefix receipt");
 
-    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED ios_pricing::additivity::joined_native_sprint_matches_ordinary_pixels_and_completes_receipts");
+    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED quantum_pricing::additivity::joined_native_sprint_matches_ordinary_pixels_and_completes_receipts");
 }
 
 /// Literal resident TEXT uses the production warm callback's encoder superset, independent of
@@ -1495,7 +1495,7 @@ fn resident_text_keeps_and_prices_the_production_encoder_superset() {
         }
     }
     if std::env::var_os("IOS_CAPTURE_IN_CHILD").is_some() {
-        eprintln!("\nIOS_CAPTURE_BODY_COMPLETED ios_pricing::additivity::resident_text_keeps_and_prices_the_production_encoder_superset");
+        eprintln!("\nIOS_CAPTURE_BODY_COMPLETED quantum_pricing::additivity::resident_text_keeps_and_prices_the_production_encoder_superset");
     }
 }
 
@@ -1513,7 +1513,7 @@ fn every_mode_is_derivable_from_the_text_anchor() {
     let failures = prove_all(|_, _| {}, TIERS.len());
     assert!(failures.is_empty(), "not additive: {failures:#?}");
     if std::env::var_os("IOS_CAPTURE_IN_CHILD").is_some() {
-        eprintln!("\nIOS_CAPTURE_BODY_COMPLETED ios_pricing::additivity::every_mode_is_derivable_from_the_text_anchor");
+        eprintln!("\nIOS_CAPTURE_BODY_COMPLETED quantum_pricing::additivity::every_mode_is_derivable_from_the_text_anchor");
     }
 }
 
@@ -1555,6 +1555,6 @@ fn dropping_the_carried_sampler_state_breaks_the_proof() {
         );
     }
     if std::env::var_os("IOS_CAPTURE_IN_CHILD").is_some() {
-        eprintln!("\nIOS_CAPTURE_BODY_COMPLETED ios_pricing::additivity::dropping_the_carried_sampler_state_breaks_the_proof");
+        eprintln!("\nIOS_CAPTURE_BODY_COMPLETED quantum_pricing::additivity::dropping_the_carried_sampler_state_breaks_the_proof");
     }
 }

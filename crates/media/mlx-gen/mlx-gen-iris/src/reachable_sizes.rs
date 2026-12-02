@@ -1,7 +1,7 @@
 //! Reachable-sizes PREDICTION for the iOS phone (epic 16774): per route, mode, tier and edge, every
 //! phase's counted peak — resident bytes + its largest quantum + the engineering reserve — against
 //! the entitled launch headroom, priced by the crate's own iOS pricing
-//! ([`crate::ios_pricing`], the formulas the device guards check) from the real snapshot's configs
+//! ([`crate::quantum_pricing`], the formulas the device guards check) from the real snapshot's configs
 //! and tensor HEADERS (no payload is read, nothing runs). These are predictions, never evidence.
 //!
 //! `cargo test -p mlx-gen-iris --lib reachable_sizes -- --ignored --nocapture`, with
@@ -33,7 +33,7 @@ use mlx_gen::gen_core::{
 use mlx_gen::ios_pricing::{IosPhase, IosPricing, IosPricingRequest};
 use mlx_gen::{LoadSpec, Quant, WeightsSource};
 
-use crate::ios_pricing::{price, Pricing};
+use crate::quantum_pricing::{price, Pricing};
 
 /// The entitled launch headroom of the target phone (MiB).
 const ENTITLED_MIB: u64 = 6142;

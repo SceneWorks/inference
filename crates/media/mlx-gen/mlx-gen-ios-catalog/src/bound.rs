@@ -38,6 +38,7 @@ pub struct GeneratorAdmissionInfo {
     pub(crate) margin_bytes: u64,
     pub(crate) required_bytes: u64,
     pub(crate) basis: crate::ios_admission::AdmissionBasis,
+    pub(crate) request_plan: Option<RequestLiveSetPlan>,
 }
 impl GeneratorAdmissionInfo {
     pub fn index(&self) -> usize {
@@ -57,6 +58,16 @@ impl GeneratorAdmissionInfo {
     }
     pub fn basis(&self) -> crate::ios_admission::AdmissionBasis {
         self.basis
+    }
+    /// Projected unified live-set plan in [`MemoryBudgetDomain::UnifiedMemory`], when built.
+    pub fn request_plan(&self) -> Option<&RequestLiveSetPlan> {
+        self.request_plan.as_ref()
+    }
+    /// Plan-byte peak across all operations and transitions in `UnifiedMemory`.
+    pub fn plan_peak_bytes(&self) -> Option<u64> {
+        self.request_plan
+            .as_ref()
+            .and_then(|plan| plan.unified_peak_bytes().ok())
     }
 }
 

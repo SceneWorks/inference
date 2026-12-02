@@ -38,7 +38,7 @@ use mlx_gen::gen_core::{
     GenerationMemory, GenerationRequest, LoadSpec, MemoryBehaviorRoute, MemoryBudget,
     MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryProviderContract, MemoryRunContext,
     MemorySafetyDecision, MemorySelection, MemoryStrategySupport, Precision, ProviderRegistry,
-    Quant, Result, SourceInventory, TransformRequest,
+    Quant, RequestLiveSetPlan, Result, SourceInventory, TransformRequest,
 };
 use mlx_gen::ios_pricing::{
     IosBoundRequest, IosCertificatePremise, IosCertifiedBounds, IosExecutionFacts, IosHostGrowth,
@@ -175,7 +175,7 @@ pub fn work_mode(provider: &str, spec: &LoadSpec, work: &IosWork) -> AdmissionRe
                 )));
             }
             if crate::zimage::is_z_image(provider) {
-                mlx_gen_z_image::ios_pricing::validate_pricing_roles(
+                mlx_gen_z_image::quantum_pricing::validate_pricing_roles(
                     provider,
                     req.memory_reference_count(),
                     partitioned,
@@ -494,7 +494,7 @@ pub fn bind_sana_retirement_key(
     if key.provider != candidate.provider {
         return Err(mismatch("retirement key provider"));
     }
-    let suffix = mlx_gen_sana::ios_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX;
+    let suffix = mlx_gen_sana::quantum_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX;
     let joined = requirement
         == mlx_gen::ios_pricing::IosNativeRetirementExecution::ProviderLifecycle
         && matches!(&candidate.work,IosWork::Generate(request) if request.memory.is_some());
@@ -751,7 +751,7 @@ pub fn sana_capture_observation_plan(
     key: &EvidenceKey,
     page_bytes: u64,
     analysis_budget: u64,
-) -> AdmissionResult<mlx_gen_sana::ios_pricing::CaptureObservationPlan> {
+) -> AdmissionResult<mlx_gen_sana::quantum_pricing::CaptureObservationPlan> {
     let IosWork::Generate(actual) = &candidate.work else {
         return Err(mismatch("SANA capture work kind"));
     };
@@ -775,7 +775,7 @@ pub fn sana_capture_observation_plan(
         transform: None,
         depth: None,
     };
-    mlx_gen_sana::ios_pricing::capture_observation_plan(&pricing, page_bytes, analysis_budget)
+    mlx_gen_sana::quantum_pricing::capture_observation_plan(&pricing, page_bytes, analysis_budget)
         .map_err(pricing_error)
 }
 
@@ -993,6 +993,8 @@ pub struct Admission {
     /// Required SOURCE execution, carried into the bound generator. This is
     /// never satisfied merely by the caller stating an execution-fact enum.
     pub(crate) native_retirement: mlx_gen::ios_pricing::IosNativeRetirementExecution,
+    /// Unified live-set plan in [`MemoryBudgetDomain::UnifiedMemory`] projected from pricing/envelope.
+    pub(crate) request_plan: Option<RequestLiveSetPlan>,
 }
 
 fn bound_domain(bound: &IosWindowBound) -> IosMemoryDomain {
@@ -1216,6 +1218,16 @@ impl Admission {
     /// Whether this is an evidence-collection capture permit rather than a product admission.
     pub fn is_capture(&self) -> bool {
         self.basis == AdmissionBasis::CapturePermit
+    }
+    /// Projected unified live-set plan in [`MemoryBudgetDomain::UnifiedMemory`], when constructed.
+    pub fn request_plan(&self) -> Option<&RequestLiveSetPlan> {
+        self.request_plan.as_ref()
+    }
+    /// Whole-request peak bytes computed from [`Self::request_plan`] in `UnifiedMemory`.
+    pub fn plan_peak_bytes(&self) -> Option<u64> {
+        self.request_plan
+            .as_ref()
+            .and_then(|plan| plan.unified_peak_bytes().ok())
     }
 }
 
@@ -1445,7 +1457,7 @@ fn price_anchor_using_estimated_preparation<'row>(
     pricing_spec: &LoadSpec,
     row: &'row AnchorRow,
     mut next: Option<KeyCapacity<'_>>,
-    estimate: Option<mlx_gen_iris::ios_pricing::EstimatedSourcePreparation>,
+    estimate: Option<mlx_gen_iris::quantum_pricing::EstimatedSourcePreparation>,
 ) -> AdmissionResult<(AnchorContext<'row>, IosPricing)> {
     let context = match next.as_mut() {
         Some(next) => {
@@ -1479,16 +1491,16 @@ fn price_anchor_using_estimated_preparation<'row>(
         && row
             .key
             .execution
-            .ends_with(mlx_gen_sana::ios_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX)
-        && mlx_gen_sana::ios_pricing::observed_pricing_regime(&pricing)
-            == mlx_gen_sana::ios_pricing::SanaPricingRegime::RetiredLifecycle
+            .ends_with(mlx_gen_sana::quantum_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX)
+        && mlx_gen_sana::quantum_pricing::observed_pricing_regime(&pricing)
+            == mlx_gen_sana::quantum_pricing::SanaPricingRegime::RetiredLifecycle
     {
         // Ordinary replay above retains original source/error chronology.
         // Only complete actual observations select the reachable split windows.
         let mut joined = crate::sampling::price_sana_metadata_in_regime(
             &context.request(),
             context.token,
-            mlx_gen_sana::ios_pricing::SanaPricingRegime::RetiredLifecycle,
+            mlx_gen_sana::quantum_pricing::SanaPricingRegime::RetiredLifecycle,
         )
         .map_err(pricing_error)?;
         joined.observations = pricing.observations;
@@ -1721,6 +1733,8 @@ pub(crate) struct AdmissionEvidence<'a> {
     premise_policy: &'a PremisePolicy,
 }
 
+use crate::pricing::route_lifetimes;
+
 /// Step 3: the request's demand and margin from the anchor table (see the module docs).
 fn anchored_demand(
     registry: &ProviderRegistry,
@@ -1735,6 +1749,7 @@ fn anchored_demand(
     AdmissionBasis,
     Calibration,
     Vec<IosCertificatePremise>,
+    RequestLiveSetPlan,
 )> {
     anchored_demand_using_source_capacity(
         registry,
@@ -1761,6 +1776,7 @@ fn anchored_demand_using_source_capacity(
     AdmissionBasis,
     Calibration,
     Vec<IosCertificatePremise>,
+    RequestLiveSetPlan,
 )> {
     let (candidate, pricing_spec) = priced_candidate;
     let AdmissionEvidence {
@@ -1796,12 +1812,26 @@ fn anchored_demand_using_source_capacity(
                             "exact measured key lacks accurate SDK-coordinate peaks: {error}"
                         ))
                     })?;
+                let lifetimes = route_lifetimes(registry, &candidate.provider);
+                let plan = mlx_gen::gen_core::build_ios_stage_envelope_plan(
+                    &candidate.provider,
+                    contract,
+                    &lifetimes,
+                    candidate.context.geometry,
+                    key.mask_count > 0
+                        || key.control_count > 0
+                        || key.reference_count > 0
+                        || matches!(key.mode.as_str(), "restoration" | "depth"),
+                    demand,
+                )
+                .map_err(|error| no_evidence(error.to_string()))?;
                 Ok((
                     demand,
                     margin,
                     AdmissionBasis::Measured(row.anchor_kind),
                     row.quantum_calibration(),
                     Vec::new(),
+                    plan,
                 ))
             }
             evidence::AnchorOutcome::Refused {
@@ -1872,8 +1902,8 @@ fn anchored_demand_using_source_capacity(
         if let Some(next) = source_metadata_capacity.as_mut() {
             with_source_metadata_capacity(&mut **next, |next| next(bytes))?;
         }
-        Some(mlx_gen_iris::ios_pricing::EstimatedSourcePreparation::new(bytes,
-            mlx_gen_iris::ios_pricing::SourcePreparationEstimateProvenance::BeforeRequestConstructionPeakWithMargin).map_err(pricing_error)?)
+        Some(mlx_gen_iris::quantum_pricing::EstimatedSourcePreparation::new(bytes,
+            mlx_gen_iris::quantum_pricing::SourcePreparationEstimateProvenance::BeforeRequestConstructionPeakWithMargin).map_err(pricing_error)?)
     } else {
         None
     };
@@ -1914,9 +1944,9 @@ fn anchored_demand_using_source_capacity(
     #[cfg(test)]
     let sana_joined = sana_joined && !crate::pricing::test_pricing_active();
     let mut request = if sana_joined {
-        mlx_gen_sana::ios_pricing::ios_pricing_in_regime(
+        mlx_gen_sana::quantum_pricing::ios_pricing_in_regime(
             &request_context,
-            mlx_gen_sana::ios_pricing::SanaPricingRegime::RetiredLifecycle,
+            mlx_gen_sana::quantum_pricing::SanaPricingRegime::RetiredLifecycle,
         )
         .map_err(pricing_error)?
     } else {
@@ -1924,14 +1954,14 @@ fn anchored_demand_using_source_capacity(
             (true, Some(next)) => with_source_metadata_capacity(&mut **next, |next| {
                 match engineering_preparation {
                     Some(estimate) => {
-                        mlx_gen_iris::ios_pricing::pricing_facts_with_estimated_preparation(
+                        mlx_gen_iris::quantum_pricing::pricing_facts_with_estimated_preparation(
                             &request_context,
                             None,
                             estimate,
                             next,
                         )
                     }
-                    None => mlx_gen_iris::ios_pricing::pricing_facts_with_source_capacity(
+                    None => mlx_gen_iris::quantum_pricing::pricing_facts_with_source_capacity(
                         &request_context,
                         None,
                         next,
@@ -2063,6 +2093,22 @@ fn anchored_demand_using_source_capacity(
             None => anchor_context(registry, candidate, resident, None)?,
         };
         validate_engineering_inventory(candidate, key, resident, &resident_context)?;
+        let lifetimes = route_lifetimes(registry, &candidate.provider);
+        let plan = request
+            .to_live_set_plan(
+                &candidate.provider,
+                candidate.context.geometry,
+                Some(&lifetimes),
+            )
+            .map_err(pricing_error)?;
+        let plan_peak = plan.unified_peak_bytes().map_err(pricing_error)?;
+        if plan_peak != request.peak_bytes() {
+            return Err(no_evidence(format!(
+                "{}: RequestLiveSetPlan peak ({plan_peak} B) diverges from request pricing ({} B)",
+                candidate.provider,
+                request.peak_bytes()
+            )));
+        }
         premises.sort();
         premises.dedup();
         return Ok((
@@ -2071,6 +2117,7 @@ fn anchored_demand_using_source_capacity(
             AdmissionBasis::EngineeringEstimate,
             optimized.quantum_calibration(),
             premises,
+            plan,
         ));
     }
     // A provider's premise-mode bounder is selected ONLY when the policy approves its exact
@@ -2255,6 +2302,22 @@ fn anchored_demand_using_source_capacity(
     let margin = base
         .margin_bytes()
         .ok_or_else(|| no_evidence("no capture".into()))?;
+    let lifetimes = route_lifetimes(registry, &candidate.provider);
+    let plan = request
+        .to_live_set_plan(
+            &candidate.provider,
+            candidate.context.geometry,
+            Some(&lifetimes),
+        )
+        .map_err(pricing_error)?;
+    let plan_peak = plan.unified_peak_bytes().map_err(pricing_error)?;
+    if plan_peak != request.peak_bytes() {
+        return Err(no_evidence(format!(
+            "{}: RequestLiveSetPlan peak ({plan_peak} B) diverges from request pricing ({} B)",
+            candidate.provider,
+            request.peak_bytes()
+        )));
+    }
     Ok((
         derived.demand,
         margin,
@@ -2267,6 +2330,7 @@ fn anchored_demand_using_source_capacity(
             premises.dedup();
             premises
         },
+        plan,
     ))
 }
 
@@ -2524,26 +2588,30 @@ fn admit_one_with_retirement(
                 "actual execution does not implement the selected ladder",
             ));
         }
-        let (demand_bytes, margin_bytes, basis, calibration, premises) = match rows {
+        let (demand_bytes, margin_bytes, basis, calibration, premises, request_plan) = match rows {
             None => (
                 0,
                 0,
                 AdmissionBasis::CapturePermit,
                 Calibration::new(),
                 Vec::new(),
+                None,
             ),
-            Some(rows) => match next.as_mut() {
-                Some(next) => anchored_demand_using_source_capacity(
-                    registry,
-                    (candidate, &spec),
-                    &contract,
-                    &key,
-                    rows,
-                    evidence,
-                    Some(&mut **next),
-                )?,
-                None => anchored_demand(registry, candidate, &contract, &key, rows, evidence)?,
-            },
+            Some(rows) => {
+                let (demand, margin, basis, cal, prems, plan) = match next.as_mut() {
+                    Some(next) => anchored_demand_using_source_capacity(
+                        registry,
+                        (candidate, &spec),
+                        &contract,
+                        &key,
+                        rows,
+                        evidence,
+                        Some(&mut **next),
+                    )?,
+                    None => anchored_demand(registry, candidate, &contract, &key, rows, evidence)?,
+                };
+                (demand, margin, basis, cal, prems, Some(plan))
+            }
         };
         let required_bytes = anchor::with_margin(demand_bytes, margin_bytes).map_err(|error| {
             no_evidence(format!("complete admitted envelope arithmetic: {error}"))
@@ -2573,6 +2641,30 @@ fn admit_one_with_retirement(
                 };
                 return Err(AdmissionError::refused(kind, reason));
             }
+            if let Some(plan) = request_plan.as_ref() {
+                let lifetimes = route_lifetimes(registry, &candidate.provider);
+                let reading = mlx_gen::gen_core::IosProcessMemoryReading {
+                    footprint_bytes: Some(budget.committed_bytes),
+                    available_bytes: Some(budget.effective_bytes()),
+                };
+                let receipt = mlx_gen::gen_core::admit_ios_request_live_set_plan(
+                    mlx_gen::gen_core::IosPlanAdmissionInput {
+                        contract: &contract,
+                        lifetimes: &lifetimes,
+                        selection: &context.selection,
+                        plan,
+                        margin_bytes,
+                        anchor_demand_bytes: Some(demand_bytes),
+                        now: reading,
+                        at_admission: reading,
+                        cap_bytes: budget.total_bytes.saturating_add(budget.reclaimable_bytes),
+                    },
+                )
+                .map_err(|error| {
+                    AdmissionError::refused(RefusalKind::Capacity, error.to_string())
+                })?;
+                debug_assert_eq!(receipt.demand_bytes, demand_bytes);
+            }
         } else {
             context.evidence_revision = match next.as_mut() {
                 Some(next) => {
@@ -2598,6 +2690,7 @@ fn admit_one_with_retirement(
             key,
             premises,
             native_retirement,
+            request_plan,
         })
     };
     match next {
@@ -3107,7 +3200,7 @@ impl Admission {
                 != self
                     .key
                     .execution
-                    .ends_with(mlx_gen_sana::ios_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX)
+                    .ends_with(mlx_gen_sana::quantum_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX)
         {
             return Err(Error::Unsupported(
                 "sealed SANA execution requirement disagrees with its key".into(),
@@ -3208,6 +3301,7 @@ impl Admission {
                     margin_bytes: self.margin_bytes,
                     required_bytes: required,
                     basis: self.basis,
+                    request_plan: self.request_plan,
                 },
                 envelope,
                 native_retirement: self.native_retirement,
@@ -3398,43 +3492,7 @@ mod guarded_clone_tests {
 mod tests;
 
 #[cfg(test)]
-#[path = "anchor_admission_tests.rs"]
-mod anchor_tests;
-
-#[cfg(all(test, target_os = "macos"))]
-mod original_z_execution_sidecar_tests {
-    use super::*;
-    use crate::evidence::AnchorKind;
-    use mlx_gen::gen_core::{ControlKind, Image, MemoryStrategy, Quant, WeightsSource};
-    use sha2::{Digest, Sha256};
-    mod shared {
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../mlx-gen-z-image/tests/common/original_z_execution_sidecar.rs"
-        ));
-    }
-    use shared::{Inputs, ManualMode, Position};
-
-    fn image() -> Image {
-        Image {
-            width: 32,
-            height: 32,
-            pixels: vec![19; 32 * 32 * 3],
-        }
-    }
-
-    fn private_execution_binding(core: [u8; 32], program: &serde_json::Value) -> [u8; 32] {
-        let mut hash = Sha256::new();
-        hash.update(b"z-image-original-private-execution-sidecar-v1\0");
-        hash.update(core);
-        hash.update(serde_json::to_vec(program).unwrap());
-        hash.finalize().into()
-    }
-
-    /// Full canonical constructor inventory for this PUBLIC metadata-only fixture. No Array,
-    /// coefficient payload, model load or native query is created. FF=2*dim and the VAE channel
-    /// ladder deliberately follow the existing original fixture's valid topology; this is not a
-    /// claim that sparse zero payload can execute or that it is the historical private program.
+pub(crate) fn write_z_image_public_fixture(root: &std::path::Path, control: &std::path::Path) {
     struct PublicHeaders(std::collections::BTreeMap<String, (&'static str, Vec<usize>)>);
     impl PublicHeaders {
         fn new() -> Self {
@@ -3587,6 +3645,187 @@ mod original_z_execution_sidecar_tests {
         }
     }
 
+    crate::zimage::tests::snapshot(root, Some(8));
+    let cfg = mlx_gen_z_image::ZImageTransformerConfig::turbo();
+    let dim = usize::try_from(cfg.dim).unwrap();
+    let heads = usize::try_from(cfg.n_heads).unwrap();
+    let patch = usize::try_from(cfg.patch_size * cfg.patch_size * cfg.in_channels).unwrap();
+    let mut base = PublicHeaders::new();
+    base.linear("all_x_embedder.2-1", dim, patch, true, true);
+    base.linear(
+        "t_embedder.mlp.0",
+        1024,
+        usize::try_from(cfg.frequency_embedding_size).unwrap(),
+        true,
+        true,
+    );
+    base.linear("t_embedder.mlp.2", dim, 1024, true, true);
+    base.put(
+        "cap_embedder.0.weight",
+        "BF16",
+        &[usize::try_from(cfg.cap_feat_dim).unwrap()],
+    );
+    base.linear(
+        "cap_embedder.1",
+        dim,
+        usize::try_from(cfg.cap_feat_dim).unwrap(),
+        true,
+        true,
+    );
+    base.put("x_pad_token", "BF16", &[1, dim]);
+    base.put("cap_pad_token", "BF16", &[1, dim]);
+    base.linear("all_final_layer.2-1.linear", patch, dim, true, true);
+    base.linear(
+        "all_final_layer.2-1.adaLN_modulation.1",
+        dim,
+        dim,
+        true,
+        true,
+    );
+    for i in 0..cfg.n_layers {
+        base.block(&format!("layers.{i}"), dim, heads, true, true);
+    }
+    for i in 0..cfg.n_refiner_layers {
+        base.block(&format!("noise_refiner.{i}"), dim, heads, true, true);
+        base.block(&format!("context_refiner.{i}"), dim, heads, false, true);
+    }
+    base.save(&root.join("transformer/model.safetensors"));
+    std::fs::write(
+        root.join("transformer/config.json"),
+        serde_json::json!({
+            "_class_name": "ZImageTransformer2DModel",
+            "dim": cfg.dim,
+            "n_layers": cfg.n_layers,
+            "n_refiner_layers": cfg.n_refiner_layers,
+            "n_heads": cfg.n_heads,
+            "patch_size": cfg.patch_size,
+            "f_patch_size": cfg.f_patch_size,
+            "in_channels": cfg.in_channels,
+            "cap_feat_dim": cfg.cap_feat_dim,
+            "fixture_ff_hidden": 2 * cfg.dim,
+            "quantization": {"bits": 8, "group_size": 64}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut c = PublicHeaders::new();
+    c.linear(
+        "control_all_x_embedder.2-1",
+        dim,
+        usize::try_from(
+            cfg.patch_size * cfg.patch_size * mlx_gen_z_image::control_transformer::CONTROL_IN_DIM,
+        )
+        .unwrap(),
+        false,
+        true,
+    );
+    for (stack, count) in [("control_layers", 15), ("control_noise_refiner", 2)] {
+        for i in 0..count {
+            let p = format!("{stack}.{i}");
+            c.block(&p, dim, heads, true, false);
+            c.linear(&format!("{p}.after_proj"), dim, dim, false, true);
+            if i == 0 {
+                c.linear(&format!("{p}.before_proj"), dim, dim, false, true);
+            }
+        }
+    }
+    c.save(control);
+    let channels = [32usize, 32, 64, 64];
+    let mut vae = PublicHeaders::new();
+    vae.conv("encoder.conv_in", channels[0], 3, 3);
+    let mut previous = channels[0];
+    for (i, &out) in channels.iter().enumerate() {
+        for r in 0..2 {
+            vae.resnet(
+                &format!("encoder.down_blocks.{i}.resnets.{r}"),
+                if r == 0 { previous } else { out },
+                out,
+            );
+        }
+        if i < 3 {
+            vae.conv(
+                &format!("encoder.down_blocks.{i}.downsamplers.0.conv"),
+                out,
+                out,
+                3,
+            );
+        }
+        previous = out;
+    }
+    vae.mid("encoder.mid_block", previous);
+    vae.norm("encoder.conv_norm_out", previous);
+    vae.conv("encoder.conv_out", 32, previous, 3);
+    vae.conv("decoder.conv_in", previous, 16, 3);
+    vae.mid("decoder.mid_block", previous);
+    for (i, &out) in channels.iter().rev().enumerate() {
+        for r in 0..3 {
+            vae.resnet(
+                &format!("decoder.up_blocks.{i}.resnets.{r}"),
+                if r == 0 { previous } else { out },
+                out,
+            );
+        }
+        if i < 3 {
+            vae.conv(
+                &format!("decoder.up_blocks.{i}.upsamplers.0.conv"),
+                out,
+                out,
+                3,
+            );
+        }
+        previous = out;
+    }
+    vae.norm("decoder.conv_norm_out", previous);
+    vae.conv("decoder.conv_out", 3, previous, 3);
+    vae.save(&root.join("vae/model.safetensors"));
+    std::fs::write(
+        root.join("vae/config.json"),
+        serde_json::json!({
+            "_class_name": "AutoencoderKL",
+            "block_out_channels": channels,
+            "layers_per_block": 2,
+            "latent_channels": 16,
+            "quantization": {"bits": 8, "group_size": 64}
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+#[path = "anchor_admission_tests.rs"]
+mod anchor_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod original_z_execution_sidecar_tests {
+    use super::*;
+    use crate::evidence::AnchorKind;
+    use mlx_gen::gen_core::{ControlKind, Image, MemoryStrategy, Quant, WeightsSource};
+    use sha2::{Digest, Sha256};
+    mod shared {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../mlx-gen-z-image/tests/common/original_z_execution_sidecar.rs"
+        ));
+    }
+    use shared::{Inputs, ManualMode, Position};
+
+    fn image() -> Image {
+        Image {
+            width: 32,
+            height: 32,
+            pixels: vec![19; 32 * 32 * 3],
+        }
+    }
+
+    fn private_execution_binding(core: [u8; 32], program: &serde_json::Value) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"z-image-original-private-execution-sidecar-v1\0");
+        hash.update(core);
+        hash.update(serde_json::to_vec(program).unwrap());
+        hash.finalize().into()
+    }
+
     fn public_te_epoch(root: &std::path::Path) -> (u64, u64, std::time::SystemTime) {
         use std::os::unix::fs::MetadataExt;
         let metadata = std::fs::metadata(root.join("text_encoder/model.safetensors")).unwrap();
@@ -3594,139 +3833,7 @@ mod original_z_execution_sidecar_tests {
     }
 
     fn complete_public_metadata_fixture(root: &std::path::Path, control: &std::path::Path) {
-        // Retain the exact existing production TE contract/tokenizer sparse writer. Replace BOTH
-        // placeholder component files and Control's placeholder with complete actual schemas.
-        crate::zimage::tests::snapshot(root, Some(8));
-        let cfg = mlx_gen_z_image::ZImageTransformerConfig::turbo();
-        let dim = usize::try_from(cfg.dim).unwrap();
-        let heads = usize::try_from(cfg.n_heads).unwrap();
-        let patch = usize::try_from(cfg.patch_size * cfg.patch_size * cfg.in_channels).unwrap();
-        let mut base = PublicHeaders::new();
-        base.linear("all_x_embedder.2-1", dim, patch, true, true);
-        base.linear(
-            "t_embedder.mlp.0",
-            1024,
-            usize::try_from(cfg.frequency_embedding_size).unwrap(),
-            true,
-            true,
-        );
-        base.linear("t_embedder.mlp.2", dim, 1024, true, true);
-        base.put(
-            "cap_embedder.0.weight",
-            "BF16",
-            &[usize::try_from(cfg.cap_feat_dim).unwrap()],
-        );
-        base.linear(
-            "cap_embedder.1",
-            dim,
-            usize::try_from(cfg.cap_feat_dim).unwrap(),
-            true,
-            true,
-        );
-        base.put("x_pad_token", "BF16", &[1, dim]);
-        base.put("cap_pad_token", "BF16", &[1, dim]);
-        base.linear("all_final_layer.2-1.linear", patch, dim, true, true);
-        base.linear(
-            "all_final_layer.2-1.adaLN_modulation.1",
-            dim,
-            dim,
-            true,
-            true,
-        );
-        for i in 0..cfg.n_layers {
-            base.block(&format!("layers.{i}"), dim, heads, true, true);
-        }
-        for i in 0..cfg.n_refiner_layers {
-            base.block(&format!("noise_refiner.{i}"), dim, heads, true, true);
-            base.block(&format!("context_refiner.{i}"), dim, heads, false, true);
-        }
-        base.save(&root.join("transformer/model.safetensors"));
-        std::fs::write(root.join("transformer/config.json"), serde_json::json!({"_class_name":"ZImageTransformer2DModel",
-            "dim":cfg.dim,"n_layers":cfg.n_layers,"n_refiner_layers":cfg.n_refiner_layers,"n_heads":cfg.n_heads,
-            "patch_size":cfg.patch_size,"f_patch_size":cfg.f_patch_size,"in_channels":cfg.in_channels,
-            "cap_feat_dim":cfg.cap_feat_dim,"fixture_ff_hidden":2*cfg.dim,
-            "quantization":{"bits":8,"group_size":64}}).to_string()).unwrap();
-        let mut c = PublicHeaders::new();
-        c.linear(
-            "control_all_x_embedder.2-1",
-            dim,
-            usize::try_from(
-                cfg.patch_size
-                    * cfg.patch_size
-                    * mlx_gen_z_image::control_transformer::CONTROL_IN_DIM,
-            )
-            .unwrap(),
-            false,
-            true,
-        );
-        // The production Control topology in control_transformer.rs: places0,2,...,28 and0,1.
-        for (stack, count) in [("control_layers", 15), ("control_noise_refiner", 2)] {
-            for i in 0..count {
-                let p = format!("{stack}.{i}");
-                c.block(&p, dim, heads, true, false);
-                c.linear(&format!("{p}.after_proj"), dim, dim, false, true);
-                if i == 0 {
-                    c.linear(&format!("{p}.before_proj"), dim, dim, false, true);
-                }
-            }
-        }
-        c.save(control);
-        let channels = [32usize, 32, 64, 64];
-        let mut vae = PublicHeaders::new();
-        vae.conv("encoder.conv_in", channels[0], 3, 3);
-        let mut previous = channels[0];
-        for (i, &out) in channels.iter().enumerate() {
-            for r in 0..2 {
-                vae.resnet(
-                    &format!("encoder.down_blocks.{i}.resnets.{r}"),
-                    if r == 0 { previous } else { out },
-                    out,
-                );
-            }
-            if i < 3 {
-                vae.conv(
-                    &format!("encoder.down_blocks.{i}.downsamplers.0.conv"),
-                    out,
-                    out,
-                    3,
-                );
-            }
-            previous = out;
-        }
-        vae.mid("encoder.mid_block", previous);
-        vae.norm("encoder.conv_norm_out", previous);
-        vae.conv("encoder.conv_out", 32, previous, 3);
-        vae.conv("decoder.conv_in", previous, 16, 3);
-        vae.mid("decoder.mid_block", previous);
-        for (i, &out) in channels.iter().rev().enumerate() {
-            for r in 0..3 {
-                vae.resnet(
-                    &format!("decoder.up_blocks.{i}.resnets.{r}"),
-                    if r == 0 { previous } else { out },
-                    out,
-                );
-            }
-            if i < 3 {
-                vae.conv(
-                    &format!("decoder.up_blocks.{i}.upsamplers.0.conv"),
-                    out,
-                    out,
-                    3,
-                );
-            }
-            previous = out;
-        }
-        vae.norm("decoder.conv_norm_out", previous);
-        vae.conv("decoder.conv_out", 3, previous, 3);
-        vae.save(&root.join("vae/model.safetensors"));
-        std::fs::write(
-            root.join("vae/config.json"),
-            serde_json::json!({"_class_name":"AutoencoderKL",
-            "block_out_channels":channels,"layers_per_block":2,"latent_channels":16,
-            "quantization":{"bits":8,"group_size":64}})
-            .to_string(),
-        )
-        .unwrap();
+        super::write_z_image_public_fixture(root, control);
 
         // Real source_for_load acquires an ArtifactSeal: it may sequentially SHA256 the whole
         // sparse TE once per acquisition without its identity memo. This is CPU/IO test-integrity
@@ -4077,7 +4184,7 @@ mod original_z_execution_sidecar_tests {
                     .then(|| WeightsSource::File(control.to_owned())),
             );
             spec.quantize = Some(Quant::Q8);
-            match mlx_gen_z_image::ios_pricing::configured_overlay_semantic_facts_for(
+            match mlx_gen_z_image::quantum_pricing::configured_overlay_semantic_facts_for(
                 provider, &spec,
             ) {
                 Err(error) => failures.push(format!("constructor-view {provider}: {error}")),
@@ -4234,7 +4341,7 @@ mod original_z_execution_sidecar_tests {
             }),
             original_factory_source: include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../mlx-gen-z-image/src/ios_pricing_tests.rs"
+                "/../mlx-gen-z-image/src/quantum_pricing_tests.rs"
             )),
             actual_vocab_size: i32::try_from(mlx_gen_z_image::ENCODER_CONTRACT.vocab_size).unwrap(),
             te_explicit_window: execution
@@ -4314,7 +4421,7 @@ mod original_z_execution_sidecar_tests {
         // Resolve EVERY actual production target/schema before the positive EvidenceKey. This
         // is metadata validation only; it loads no model and is not catalog execution coverage.
         let _configured_graph =
-            mlx_gen_z_image::ios_pricing::configured_overlay_semantic_facts_for(
+            mlx_gen_z_image::quantum_pricing::configured_overlay_semantic_facts_for(
                 provider,
                 &candidate.spec,
             )
@@ -4456,7 +4563,7 @@ mod original_z_execution_sidecar_tests {
             // is NOT claimed by these private digest-discrimination assertions.
             let source = include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../mlx-gen-z-image/src/ios_pricing_tests.rs"
+                "/../mlx-gen-z-image/src/quantum_pricing_tests.rs"
             ));
             let window = i32::try_from(program["tokens"]["window"].as_i64().unwrap()).unwrap();
             let valid = i32::try_from(program["tokens"]["valid_tokens"].as_i64().unwrap()).unwrap();

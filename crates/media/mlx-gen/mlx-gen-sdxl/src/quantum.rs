@@ -72,7 +72,7 @@ thread_local! {
 
 /// The backend every counted SDXL quantum is priced for: the running device's
 /// ([`Backend::current`]), except inside [`with_backend`], where header-only pricing
-/// ([`crate::ios_pricing`]) prices the device's Metal kernels from any host.
+/// ([`crate::quantum_pricing`]) prices the device's Metal kernels from any host.
 pub(crate) fn backend() -> Backend {
     PRICING_BACKEND
         .with(std::cell::Cell::get)
@@ -291,7 +291,7 @@ pub(crate) const VAE_TILE: &str = "SDXL VAE tile";
 /// The assembled output of one tiled VAE layer (resnet / upsample / output convolution).
 pub(crate) const VAE_TILED_STAGE: &str = "SDXL VAE tiled stage";
 /// One VAE ENCODER (temb-free) resnet — the encode twin of [`VAE_RESNET`], labelled apart so a
-/// device capture attributes it to the encode phase ([`crate::ios_pricing::ios_quantum_phase`]).
+/// device capture attributes it to the encode phase ([`crate::quantum_pricing::ios_quantum_phase`]).
 pub(crate) const VAE_ENCODE_RESNET: &str = "SDXL VAE encode resnet";
 /// The VAE ENCODER mid-block attention (the encode twin of [`VAE_ATTENTION`]).
 pub(crate) const VAE_ENCODE_ATTENTION: &str = "SDXL VAE encode attention";

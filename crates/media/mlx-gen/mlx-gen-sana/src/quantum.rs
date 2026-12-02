@@ -25,7 +25,7 @@ use mlx_gen::ios_quantum::{
 pub const MAX_RATIO: f64 = 1.5;
 
 /// Every iOS quantum label this crate's guards pass, one string per quantum. A device capture
-/// attributes its kernel peak to a phase by label ([`crate::ios_pricing::ios_quantum_phase`]), so no
+/// attributes its kernel peak to a phase by label ([`crate::quantum_pricing::ios_quantum_phase`]), so no
 /// label may be shared between two phases (the DC-AE encoder's blocks are labelled apart from the
 /// decoder's for exactly that reason).
 pub mod labels {
@@ -660,7 +660,7 @@ pub fn tile_finalize_bytes(out_h: u64, out_w: u64) -> u64 {
 /// counted quantum and `resident + scratch + 512 MiB reserve` against the 6142 MiB entitled launch
 /// headroom, at (A) the FULLY OPTIMIZED selection — the deepest rung the contract `Implemented`s on
 /// that load, at the last (cheapest) selection of its `selection_space` — and (B) rung 0 Resident.
-/// Every number comes from [`crate::ios_pricing::ios_pricing`] (the library the device prices
+/// Every number comes from [`crate::quantum_pricing::ios_pricing`] (the library the device prices
 /// with), and every (A) cell must fit. Snapshot roots are caller-provided (`SANA_SNAPSHOT`,
 /// `SANA_SPRINT_SNAPSHOT`).
 ///
@@ -754,7 +754,7 @@ mod reachable_sizes {
                                 transform: None,
                                 depth: None,
                             };
-                            let pricing = crate::ios_pricing::ios_pricing(&req).unwrap();
+                            let pricing = crate::quantum_pricing::ios_pricing(&req).unwrap();
                             for p in &pricing.phases {
                                 let peak = p.peak_bytes() + PROCESS_RESERVE_BYTES;
                                 let fits = peak <= ENTITLED_MIB * MIB;

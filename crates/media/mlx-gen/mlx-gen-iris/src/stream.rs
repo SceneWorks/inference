@@ -24,7 +24,7 @@
 //! (`refuse_stream_requantization`).
 //!
 //! `window_read_bytes` prices a window from the checkpoint's HEADERS with the rule
-//! `materialize` executes; the runtime guard and the iOS pricing ([`crate::ios_pricing`]) both
+//! `materialize` executes; the runtime guard and the iOS pricing ([`crate::quantum_pricing`]) both
 //! call it, and `crate::quantum_proofs` proves it against MLX's measured peak of a real read.
 
 use std::collections::{BTreeMap, HashSet};
@@ -464,7 +464,7 @@ pub(crate) fn block_read(headers: &[&SafetensorsTensorHeader], policy: CastPolic
 
 /// The read quantum's price for a window of `blocks`: every block as held, plus the largest
 /// source tensor beside its cast. The runtime guard checks it before the window is read, and
-/// [`crate::ios_pricing`] prices it, through this one function.
+/// [`crate::quantum_pricing`] prices it, through this one function.
 pub(crate) fn window_read_bytes(blocks: &[BlockRead]) -> u64 {
     let held = blocks.iter().fold(0u64, |a, b| a.saturating_add(b.held));
     let transient = blocks.iter().map(|b| b.transient).max().unwrap_or(0);

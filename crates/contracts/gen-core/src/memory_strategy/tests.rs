@@ -1,5 +1,5 @@
 use super::*;
-use crate::{FeatureClass, LoadSpec, RenderPlan, WeightsSource};
+use crate::{FeatureClass, LoadSpec, RenderPlan, StagedWeightSchedule, WeightsSource};
 
 #[test]
 fn bounded_decode_params_require_a_published_edge_and_the_exact_overlap() {
@@ -4285,4 +4285,202 @@ fn prepared_memory_execution_separates_request_reference_count_from_exact_hook_g
     assert!(observer
         .on_enter_phase(MemoryPhase::Denoise, &wrong_id)
         .is_err());
+}
+
+#[test]
+fn ios_incremental_capacity_preserves_m9_and_exact_byte_boundaries() {
+    const MIB: u64 = 1 << 20;
+    let required = 600 * MIB;
+    let read = |footprint_bytes: u64, available_bytes: u64| IosProcessMemoryReading {
+        footprint_bytes: Some(footprint_bytes),
+        available_bytes: Some(available_bytes),
+    };
+
+    // Cold admission: realized = 0, requires full 600 MiB.
+    let cold = read(1_000 * MIB, 600 * MIB);
+    let cold_ok =
+        evaluate_ios_incremental_capacity(required, cold, cold, IOS_APP_MEMORY_CAP_BYTES).unwrap();
+    assert_eq!(cold_ok.realized_bytes, 0);
+    assert_eq!(cold_ok.remaining_bytes, required);
+    assert!(evaluate_ios_incremental_capacity(
+        required,
+        read(1_000 * MIB, 600 * MIB - 1),
+        read(1_000 * MIB, 600 * MIB - 1),
+        IOS_APP_MEMORY_CAP_BYTES
+    )
+    .is_err());
+
+    // M9 witness: 600 MiB required, 200 MiB realized since admission -> 400 MiB remaining fits at
+    // 400 MiB (and 399 MiB refuses, as does 400 MiB - 1 B).
+    let at_admission = read(1_000 * MIB, 2_000 * MIB);
+    let warm_fit = evaluate_ios_incremental_capacity(
+        required,
+        read(1_200 * MIB, 400 * MIB),
+        at_admission,
+        IOS_APP_MEMORY_CAP_BYTES,
+    )
+    .unwrap();
+    assert_eq!(warm_fit.realized_bytes, 200 * MIB);
+    assert_eq!(warm_fit.remaining_bytes, 400 * MIB);
+    assert!(evaluate_ios_incremental_capacity(
+        required,
+        read(1_200 * MIB, 400 * MIB - 1),
+        at_admission,
+        IOS_APP_MEMORY_CAP_BYTES,
+    )
+    .is_err());
+    assert!(evaluate_ios_incremental_capacity(
+        required,
+        read(1_200 * MIB, 399 * MIB),
+        at_admission,
+        IOS_APP_MEMORY_CAP_BYTES,
+    )
+    .is_err());
+
+    // Unrelated pre-existing resident at admission is never credited.
+    let unrelated = read(2_000 * MIB, 599 * MIB);
+    assert!(evaluate_ios_incremental_capacity(
+        required,
+        unrelated,
+        unrelated,
+        IOS_APP_MEMORY_CAP_BYTES
+    )
+    .is_err());
+
+    // Exact byte ceiling (6,442,450,944 B): fits at cap, refuses at cap + 1 B.
+    let retained = 128;
+    let next = 64;
+    let at_cap = IosProcessMemoryReading {
+        footprint_bytes: Some(IOS_APP_MEMORY_CAP_BYTES - next),
+        available_bytes: Some(next),
+    };
+    let cap_fit =
+        evaluate_ios_incremental_capacity(next, at_cap, at_cap, IOS_APP_MEMORY_CAP_BYTES).unwrap();
+    assert_eq!(cap_fit.projected_bytes, IOS_APP_MEMORY_CAP_BYTES);
+    assert!(
+        evaluate_ios_incremental_capacity(next + 1, at_cap, at_cap, IOS_APP_MEMORY_CAP_BYTES)
+            .is_err()
+    );
+
+    // Headroom-delta fallback when footprint is unavailable.
+    let blind = IosProcessMemoryReading {
+        footprint_bytes: None,
+        available_bytes: Some(400 * MIB),
+    };
+    let at_adm_headroom = IosProcessMemoryReading {
+        footprint_bytes: None,
+        available_bytes: Some(600 * MIB),
+    };
+    let blind_fit = evaluate_ios_incremental_capacity(
+        required,
+        blind,
+        at_adm_headroom,
+        IOS_APP_MEMORY_CAP_BYTES,
+    )
+    .unwrap();
+    assert_eq!(blind_fit.realized_bytes, 200 * MIB);
+    assert_eq!(blind_fit.remaining_bytes, 400 * MIB);
+
+    // Integer overflow fails closed.
+    let overflow = read(retained, u64::MAX);
+    assert!(evaluate_ios_incremental_capacity(
+        u64::MAX,
+        overflow,
+        overflow,
+        IOS_APP_MEMORY_CAP_BYTES
+    )
+    .is_err());
+}
+
+#[test]
+fn component_lifetimes_and_ios_plan_admission_price_unified_live_set() {
+    use crate::{
+        ComponentLifetimeEdge, ComponentLifetimes, ComponentResidencyPolicy, ResidencyPhaseKind,
+    };
+
+    let lifetimes = ComponentLifetimes {
+        edges: vec![
+            ComponentLifetimeEdge {
+                component_id: "text_encoder".into(),
+                phase: ResidencyPhaseKind::PromptEncode,
+                policy: ComponentResidencyPolicy::DropAfterPhase(ResidencyPhaseKind::PromptEncode),
+            },
+            ComponentLifetimeEdge {
+                component_id: "transformer".into(),
+                phase: ResidencyPhaseKind::Denoise,
+                policy: ComponentResidencyPolicy::DropAfterPhase(ResidencyPhaseKind::Denoise),
+            },
+            ComponentLifetimeEdge {
+                component_id: "vae".into(),
+                phase: ResidencyPhaseKind::Decode,
+                policy: ComponentResidencyPolicy::KeepResident,
+            },
+        ],
+    };
+    assert_eq!(
+        lifetimes.components_live_in_phase(ResidencyPhaseKind::PromptEncode),
+        vec!["text_encoder".to_string()]
+    );
+    assert_eq!(
+        lifetimes.components_live_in_phase(ResidencyPhaseKind::Denoise),
+        vec!["transformer".to_string()]
+    );
+    assert_eq!(
+        lifetimes.components_live_in_phase(ResidencyPhaseKind::Decode),
+        vec!["vae".to_string()]
+    );
+
+    let contract = adopted_contract();
+    let geometry = MemoryGeometry {
+        width: 1024,
+        height: 1024,
+        batch: 1,
+        frames: 1,
+        reference_count: 0,
+    };
+    let demand = 500 * 1024 * 1024;
+    let margin = 100 * 1024 * 1024;
+    let plan = build_ios_stage_envelope_plan(
+        &contract.provider_id,
+        &contract,
+        &lifetimes,
+        geometry,
+        false,
+        demand,
+    )
+    .unwrap();
+    assert_eq!(plan.unified_peak_bytes().unwrap(), demand);
+    let summaries = plan.unified_phase_summaries().unwrap();
+    assert_eq!(summaries[&MemoryPhase::Denoise].peak_bytes, demand);
+
+    let selection = contract
+        .representative_selection(MemoryStrategy::StagedResidency, bf16(), false)
+        .unwrap();
+    let at_admission = IosProcessMemoryReading {
+        footprint_bytes: Some(1_000 * 1024 * 1024),
+        available_bytes: Some(2_000 * 1024 * 1024),
+    };
+    let warm_now = IosProcessMemoryReading {
+        footprint_bytes: Some(1_200 * 1024 * 1024),
+        available_bytes: Some(400 * 1024 * 1024),
+    };
+    let receipt = admit_ios_request_live_set_plan(IosPlanAdmissionInput {
+        contract: &contract,
+        lifetimes: &lifetimes,
+        selection: &selection,
+        plan: &plan,
+        margin_bytes: margin,
+        anchor_demand_bytes: None,
+        now: warm_now,
+        at_admission,
+        cap_bytes: IOS_APP_MEMORY_CAP_BYTES,
+    })
+    .unwrap();
+    assert_eq!(receipt.plan_peak_bytes, demand);
+    assert_eq!(receipt.capacity.realized_bytes, 200 * 1024 * 1024);
+    assert_eq!(receipt.capacity.remaining_bytes, 400 * 1024 * 1024);
+    assert_eq!(
+        receipt.staged_schedule,
+        Some(StagedWeightSchedule::ThreeStage)
+    );
 }

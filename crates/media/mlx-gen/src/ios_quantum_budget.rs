@@ -19,7 +19,7 @@
 //! No blanket multipliers. These remain floors for one materialized quantum, not a process or
 //! Metal-driver bound, and they never authorize production admission.
 
-pub const PROCESS_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+pub const PROCESS_RESERVE_BYTES: u64 = crate::gen_core::IOS_PROCESS_RESERVE_BYTES;
 
 fn product(values: &[u64]) -> u64 {
     values.iter().fold(1u64, |a, b| a.saturating_mul(*b))

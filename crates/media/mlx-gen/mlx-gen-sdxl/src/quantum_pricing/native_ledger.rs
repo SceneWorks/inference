@@ -22,11 +22,12 @@
 
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NativeBackend {
-    Cpu,
-    Metal,
-}
+#[cfg(test)]
+use mlx_gen::ios_pricing::native_ledger::backing_upper as shared_backing_upper;
+pub(super) use mlx_gen::ios_pricing::native_ledger::NativeBackend;
+use mlx_gen::ios_pricing::native_ledger::{
+    checked_ceil_div, checked_product, checked_sum, NativeLedger as SharedNativeLedger,
+};
 
 fn overflow() -> Error {
     Error::Unsupported("SDXL cumulative native allocation arithmetic overflow".into())
@@ -35,17 +36,13 @@ fn invalid(what: &str) -> Error {
     Error::Unsupported(format!("SDXL native ledger: {what}"))
 }
 fn product(dims: &[u64]) -> Result<u64> {
-    dims.iter()
-        .try_fold(1u64, |a, &b| a.checked_mul(b).ok_or_else(overflow))
+    checked_product(dims, "SDXL")
 }
 fn plus(a: u64, b: u64) -> Result<u64> {
-    a.checked_add(b).ok_or_else(overflow)
+    checked_sum(a, b, "SDXL")
 }
 fn ceil(n: u64, d: u64) -> Result<u64> {
-    if d == 0 {
-        return Err(overflow());
-    }
-    plus(n / d, u64::from(!n.is_multiple_of(d)))
+    checked_ceil_div(n, d, "SDXL")
 }
 macro_rules! p {
     ($($d:expr),+ $(,)?) => {
@@ -54,29 +51,29 @@ macro_rules! p {
 }
 
 /// U(0)=0; otherwise r + min(r,2*page), with r=n at/below one page and
-/// r=ceil(n/page)*page above it. Cache reuse is operand-local, not a universal
-/// round of the final cumulative sum. Every intermediate overflow fails closed.
+/// r=ceil(n/page)*page above it (shared in `mlx_gen::ios_pricing::native_ledger`).
+#[cfg(test)]
 fn backing_upper(n: u64, page: u64) -> Result<u64> {
-    if !page.is_power_of_two() {
-        return Err(invalid("invalid Metal VM page"));
-    }
-    if n == 0 {
-        return Ok(0);
-    }
-    let r = if n <= page {
-        n
-    } else {
-        p!(ceil(n, page)?, page)
-    };
-    let slack = product(&[2, page])?;
-    plus(r, r.min(slack))
+    shared_backing_upper(n, page, "SDXL")
 }
 
-pub(super) struct NativeLedger {
-    pub(super) page: u64,
-    pub(super) backend: NativeBackend,
-    pub(super) total: u64,
+#[derive(Clone, Debug)]
+pub(super) struct NativeLedger(SharedNativeLedger);
+
+impl std::ops::Deref for NativeLedger {
+    type Target = SharedNativeLedger;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
+
+impl std::ops::DerefMut for NativeLedger {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 impl NativeLedger {
     pub(super) fn new(page: u64, backend: NativeBackend) -> Result<Self> {
         // Reject even empty/non-numeric/non-positive values: no execution witness
@@ -84,568 +81,16 @@ impl NativeLedger {
         if backend == NativeBackend::Metal && std::env::var_os("MLX_SDPA_BLOCKS").is_some() {
             return Err(Error::Unsupported("SDXL native certificate: MLX_SDPA_BLOCKS override is not bound by any execution witness".into()));
         }
-        backing_upper(0, page)?;
-        Ok(Self {
-            page,
-            backend,
-            total: 0,
-        })
-    }
-    pub(super) fn bytes(&mut self, bytes: u64) -> Result<()> {
-        self.total = plus(self.total, backing_upper(bytes, self.page)?)?;
-        Ok(())
-    }
-    pub(super) fn array(&mut self, width: u64, elements: u64) -> Result<()> {
-        self.bytes(p!(width, elements))
-    }
-    pub(super) fn repeated(&mut self, width: u64, elements: u64, count: u64) -> Result<()> {
-        let one = backing_upper(p!(width, elements), self.page)?;
-        self.total = plus(self.total, p!(one, count))?;
-        Ok(())
-    }
-    pub(super) fn scalar(&mut self, width: u64) -> Result<()> {
-        self.array(width, 1)
-    }
-    /// Dtype equality, not merely width equality, is the caller's responsibility:
-    /// an F16<->BF16 same-width conversion must instead call array(2,n).
-    pub(super) fn cast(&mut self, n: u64, from: u64, to: u64) -> Result<()> {
-        if from != to {
-            self.array(to, n)?;
-        }
-        Ok(())
-    }
-    /// Non-donated output; broadcasts/views themselves allocate nothing.
-    pub(super) fn op(&mut self, width: u64, n: u64) -> Result<()> {
-        self.array(width, n)
-    }
-    /// common/common.cpp:190-199: possible logical-shape copy, not a retirement.
-    pub(super) fn reshape_copy(&mut self, width: u64, n: u64) -> Result<()> {
-        self.array(width, n)
-    }
-    pub(super) fn concat(&mut self, width: u64, n: u64, parts: u64) -> Result<()> {
-        if parts == 0 {
-            return Err(invalid("concatenate has no inputs"));
-        }
-        // ops.cpp concatenate returns its sole input verbatim.
-        if parts > 1 {
-            self.array(width, n)?;
-        }
-        Ok(())
+        SharedNativeLedger::new(page, backend, "SDXL").map(Self)
     }
 
-    /// Dense floating Matmul / AddMM A,B work; caller charges C/bias repair and
-    /// eager bias epilogue. `width` is 2 or 4, not complex64. For rank-2 weights
-    /// ops.cpp:3363-3366 folds all input rows into M; callers must reflect that.
-    /// CPU matmul.cpp:69-162; Metal matmul.cpp:25-40,1248-1318,1359-1420.
-    pub(super) fn matmul(&mut self, width: u64, batch: u64, m: u64, n: u64, k: u64) -> Result<()> {
-        float_width(width)?;
-        self.array(width, p!(batch, m, n))?;
-        if batch == 0 || m == 0 || n == 0 || k == 0 {
-            // Metal's empty-input path creates a typed zero before fill_gpu.
-            if self.backend == NativeBackend::Metal {
-                self.scalar(width)?;
-            }
-            return Ok(());
-        }
-        self.array(width, p!(batch, m, k))?; // possible exact-shape A repair
-        self.array(width, p!(batch, k, n))?; // possible exact-shape B repair
-        if self.backend == NativeBackend::Metal {
-            // With batch>1 the noncollapsed branch has no Split-K. Conditional
-            // broadcast-batch collapse may still route to a single GEMM.
-            self.metal_mm_workspace(p!(batch, m), n, k)?;
-        }
-        Ok(())
-    }
-    fn metal_mm_workspace(&mut self, m: u64, n: u64, k: u64) -> Result<()> {
-        // Matmul::eval_gpu takes GEMV before calling steel_matmul for vector shapes.
-        if m <= 1 || n <= 1 {
-            return Ok(());
-        }
-        self.metal_steel_workspace(m, n, k)
-    }
-    fn metal_steel_workspace(&mut self, m: u64, n: u64, k: u64) -> Result<()> {
-        // Convolution's direct steel_matmul call does NOT take the Matmul GEMV
-        // shortcut, so even M=1 or N=1 must retain applicable Split-K scratch.
-        if m == 0 || n == 0 || k == 0 {
-            return Ok(());
-        }
-        // SIMD Split-K, matmul.cpp:501-543,911-942. Architecture threshold max=2048.
-        let tiles16 = p!(ceil(m, 16)?, ceil(n, 16)?);
-        if tiles16 <= 2048 && k / 16 >= 8 && k >= m.max(n) {
-            let tiles32 = p!(ceil(m, 32)?, ceil(n, 32)?);
-            let split = (k / 16 / tiles32)
-                .checked_next_power_of_two()
-                .ok_or_else(overflow)?
-                .clamp(2, 32);
-            self.array(4, p!(split, m, n))?;
-        }
-        // NAX Split-K, matmul.cpp:658-703,946-949. Distinct possible hardware path.
-        let edge = m.max(n);
-        if k >= p!(3, edge) || (edge <= 1024 && k > p!(2, edge)) {
-            let step = if k <= 1024 {
-                k / 2
-            } else if k <= 2048 {
-                1024
-            } else if k <= 4096 {
-                2048
-            } else {
-                4096
-            };
-            self.array(4, p!(ceil(k, step)?, m, n))?;
-        }
-        Ok(())
+    pub(super) fn random_normal(&mut self, elements: u64) -> Result<()> {
+        self.0.random_normal(elements)
     }
 
-    /// Affine, transpose=true Q4/Q8 linear (not arbitrary QVM/QQMatmul). `codes`
-    /// counts stored U32 words; `scales` counts each of the two affine parameters.
-    /// Caller owns dtype casts/padding and any separate output-bias epilogue.
-    /// CPU quantized.cpp:924-970; Metal quantized.cpp:53-125,891-923,1501-1585.
-    pub(super) fn qmm(
-        &mut self,
-        width: u64,
-        rows: u64,
-        input: u64,
-        out: u64,
-        packed: [u64; 3],
-    ) -> Result<()> {
-        let [codes, scales, group] = packed;
-        float_width(width)?;
-        if input == 0 || out == 0 || group == 0 || !input.is_multiple_of(group) {
-            return Err(invalid("invalid affine QMM geometry"));
-        }
-        self.array(width, p!(rows, out))?;
-        self.array(width, p!(rows, input))?;
-        self.array(4, codes)?;
-        self.repeated(width, scales, 2)?;
-        if self.backend == NativeBackend::Metal && rows >= 6 {
-            // Every architecture's transposed QMV threshold is >=6. Include
-            // QMM splitk whenever it can be selected; no scratch for QMV itself.
-            let denom = p!(ceil(out, 32)?, ceil(rows, 32)?);
-            let mut parts = (512 / denom).max(1).min(input / group);
-            while parts > 1 && !input.is_multiple_of(p!(parts, group)) {
-                parts -= 1;
-            }
-            if parts > 1 {
-                self.array(width, p!(parts, rows, out))?;
-            }
-        }
-        Ok(())
+    pub(super) fn cumprod(&mut self, width: u64, elements: u64) -> Result<()> {
+        self.0.cumprod(width, elements)
     }
-
-    /// Native affine Quantize: one possible input repair and three distinct sibling
-    /// outputs. CPU quantized.cpp:1233-1285, Metal quantized.cpp:1801-1827. No eager
-    /// fallback graph is selected on these two backends. SDXL AdaptableLinear first
-    /// casts weight/bias to BF16 (mlx-gen/src/adapters.rs:842-874); caller charges it.
-    pub(super) fn quantize(
-        &mut self,
-        width: u64,
-        rows: u64,
-        input: u64,
-        group: u64,
-        bits: u64,
-    ) -> Result<()> {
-        float_width(width)?;
-        let (n, words, groups) = quant_grid(rows, input, group, bits)?;
-        self.array(width, n)?;
-        self.array(4, words)?;
-        self.repeated(width, groups, 2)
-    }
-    /// Last-axis softmax: CPU softmax.cpp:117-145, Metal softmax.cpp:24-44.
-    /// Non-donated output OR layout repair shared by output, not both. Floating
-    /// inputs only; caller handles non-last-axis explicit softmax graphs.
-    pub(super) fn softmax(&mut self, width: u64, n: u64) -> Result<()> {
-        float_width(width)?;
-        self.array(width, n)
-    }
-    /// Same-dtype floating or 32-bit reduction. `last_axis=true` promises a
-    /// row-contiguous last-axis input, not merely an axis index. Width-changing
-    /// integer reductions must be represented with explicit input/output widths
-    /// by the caller, not fed here as a same-dtype operation.
-    /// CPU reduce.cpp:452; Metal reduce.cpp:328-361,640-655,818-826,931-1045.
-    pub(super) fn reduce(
-        &mut self,
-        width: u64,
-        input: u64,
-        output: u64,
-        extent: u64,
-        last_axis: bool,
-    ) -> Result<()> {
-        float_width(width)?;
-        if output == 0 || extent == 0 || p!(output, extent) != input {
-            return Err(invalid("invalid reduction geometry"));
-        }
-        if self.backend == NativeBackend::Cpu {
-            return self.array(width, output);
-        }
-        self.bytes(p!(width, output).max(4))?;
-        if output == 1 && input > 4096 {
-            let rows = if p!(width, input) <= (1 << 26) {
-                128
-            } else {
-                4096
-            };
-            self.array(width, rows)?;
-        }
-        if !last_axis {
-            self.array(width, input)?; // possible GeneralReduce layout repair
-            if extent >= 1024 {
-                let outer = if extent >= 32768 { 128 } else { 32 };
-                self.array(width, p!(outer, output))?;
-            }
-            if extent > 256 && output / 32 < 1024 {
-                self.array(width, p!(32, output))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Mixed-affine fast::LayerNorm. Width 0 denotes absent gain/bias. Caller
-    /// computes promoted output dtype (F16 + BF16 is F32 despite equal widths).
-    /// fast.cpp:200-285, Metal normalization.cpp:209-300. CPU fallback never uses
-    /// the Metal fused norm's buffer law: its moments and arithmetic are explicit.
-    pub(super) fn layernorm(
-        &mut self,
-        n: u64,
-        rows: u64,
-        input_width: u64,
-        output_width: u64,
-        gain_width: u64,
-        bias_width: u64,
-    ) -> Result<()> {
-        float_width(input_width)?;
-        float_width(output_width)?;
-        if rows == 0 || n == 0 || !n.is_multiple_of(rows) {
-            return Err(invalid("invalid LayerNorm rows"));
-        }
-        let dim = n / rows;
-        for w in [gain_width, bias_width] {
-            if w == 0 {
-                self.scalar(output_width)?;
-            } else {
-                float_width(w)?;
-                self.cast(dim, w, output_width)?;
-            }
-        }
-        match self.backend {
-            NativeBackend::Metal => {
-                self.cast(n, input_width, output_width)?;
-                self.array(output_width, n)?; // output OR shared layout repair
-            }
-            NativeBackend::Cpu => {
-                self.cast(n, input_width, 4)?;
-                self.mean(4, n, rows, dim, true)?;
-                self.op(4, n)?; // centered x
-                self.op(4, n)?; // square
-                self.mean(4, n, rows, dim, true)?;
-                self.scalar(4)?; // epsilon
-                self.repeated(4, rows, 2)?; // epsilon add, rsqrt
-                self.op(4, n)?; // normalized product
-                self.cast(n, 4, output_width)?;
-                if gain_width != 0 {
-                    self.op(output_width, n)?;
-                }
-                if bias_width != 0 {
-                    self.op(output_width, n)?;
-                }
-            }
-        }
-        Ok(())
-    }
-    fn mean(
-        &mut self,
-        width: u64,
-        input: u64,
-        output: u64,
-        extent: u64,
-        last_axis: bool,
-    ) -> Result<()> {
-        self.reduce(width, input, output, extent, last_axis)?;
-        self.scalar(width)?; // ops.cpp:2201-2218 number_of_elements normalizer
-        self.op(width, output)
-    }
-    /// NHWC shared nn::group_norm, not a hypothetical native CPU GroupNorm.
-    /// mlx-gen/src/nn.rs:1031-1095 transposes/reshapes to [B,G,H*W*C/G], calls
-    /// unaffined fast::LayerNorm, reshapes back, multiplies gain and adds bias.
-    /// Both conditional input/output reshape materializations count independently.
-    /// Caller supplies actual affine widths and owns dtype promotion. Equal
-    /// widths must denote the same floating dtype; for an F16/BF16 mixture the
-    /// caller first charges/converts affine leaves to F32 so max-width promotion
-    /// below represents the real graph. This is the same width-only contract as cast.
-    pub(super) fn groupnorm(
-        &mut self,
-        width: u64,
-        shape: [u64; 4],
-        groups: u64,
-        affine: [u64; 2],
-    ) -> Result<()> {
-        let [b, h, w, channels] = shape;
-        let [gain_width, bias_width] = affine;
-        float_width(width)?;
-        float_width(gain_width)?;
-        float_width(bias_width)?;
-        if groups == 0 || channels == 0 || !channels.is_multiple_of(groups) {
-            return Err(invalid("invalid GroupNorm channel groups"));
-        }
-        let n = p!(b, h, w, channels);
-        self.reshape_copy(width, n)?; // x->[B,HW,G,C/G]
-        self.reshape_copy(width, n)?; // transposed->[B,G,-1]
-        self.layernorm(n, p!(b, groups), width, width, 0, 0)?;
-        self.reshape_copy(width, n)?; // normalized transpose back to NHWC
-        let mul_width = width.max(gain_width);
-        self.cast(n, width, mul_width)?;
-        self.cast(channels, gain_width, mul_width)?;
-        self.op(mul_width, n)?;
-        let out_width = mul_width.max(bias_width);
-        self.cast(n, mul_width, out_width)?;
-        self.cast(channels, bias_width, out_width)?;
-        self.op(out_width, n)?;
-        if self.backend == NativeBackend::Metal {
-            // Optional exact epilogue is a different native path. Source:
-            // fast.cpp:368-449; normalization.cpp:302-405. Even when the
-            // composed path is not selected, its sum above cannot underprice it.
-            // Include wrapper contiguous repair, kernel repairs for x/gain/bias,
-            // and non-donated result separately (safe overcount of shared copies).
-            self.repeated(width, n, 3)?;
-            self.array(gain_width, channels)?;
-            self.array(bias_width, channels)?;
-        }
-        Ok(())
-    }
-    /// mlx-rs nn/activation.rs:876-880; pre-fusion sigmoid + multiply envelope.
-    pub(super) fn silu(&mut self, width: u64, n: u64) -> Result<()> {
-        self.repeated(width, n, 2)
-    }
-    /// fast::SDPA inference, equal Q/K/V head dimension, no sinks/logsumexp.
-    /// Metal support predicate and workspaces: scaled_dot_product_attention.cpp:
-    /// 440-504,591-641,658-786. CPU always uses fast.cpp:880-954's fallback;
-    /// unsupported Metal geometry uses that graph with METAL primitive laws.
-    /// `mask` denotes an additive floating array in the same dtype as Q/K/V;
-    /// caller owns its cast/upload. Boolean masks require a scalar minimum in
-    /// the fallback; this bound charges that scalar even for additive masks.
-    pub(super) fn sdpa(&mut self, shape: [u64; 7], mask: bool, causal: bool) -> Result<()> {
-        let [width, b, heads, kv_heads, q, k, dim] = shape;
-        float_width(width)?;
-        if b == 0
-            || heads == 0
-            || kv_heads == 0
-            || !heads.is_multiple_of(kv_heads)
-            || q == 0
-            || k == 0
-            || dim == 0
-        {
-            return Err(invalid("invalid SDPA head geometry"));
-        }
-        let qn = p!(b, heads, q, dim);
-        let kn = p!(b, kv_heads, k, dim);
-        let scores = p!(b, heads, q, k);
-        let full_mask = !causal || mask || q <= k;
-        let fused = self.backend == NativeBackend::Metal
-            && ((q > 8 && matches!(dim, 64 | 80 | 128) && full_mask)
-                || (q <= 8
-                    && q <= k
-                    && matches!(dim, 64 | 96 | 128 | 256)
-                    && p!(q, heads / kv_heads) <= 32));
-        if fused {
-            self.array(width, qn)?; // possible Q copy
-            self.repeated(width, kn, 2)?; // separate K/V copies, no GQA expansion
-            if mask {
-                self.array(width, scores)?;
-            } // wrapper-broadcast mask repair
-            self.array(width, qn)?; // non-donated result
-            if q <= 8 && k >= 1024 {
-                let simds = p!(heads / kv_heads, q);
-                let s_blocks: u64 = if k > 1024 && simds > 4 {
-                    if k <= 8192 {
-                        128
-                    } else if k <= 32768 {
-                        256
-                    } else if k <= 65536 {
-                        512
-                    } else {
-                        1024
-                    }
-                } else {
-                    64
-                };
-                let d_blocks = if simds <= 2 && k > 8192 {
-                    256
-                } else if simds >= 6 && k >= 65536 {
-                    1024
-                } else if simds >= 6 && k >= 16384 {
-                    512
-                } else {
-                    128
-                };
-                let blocks = s_blocks.max(d_blocks).max(if simds >= 4 { 64 } else { 32 });
-                let partial = p!(b, heads, q, blocks);
-                self.array(width, p!(partial, dim))?;
-                self.repeated(4, partial, 2)?; // distinct sums/maxs
-            }
-            return Ok(());
-        }
-        self.scalar(width)?;
-        self.op(width, qn)?; // scale Q
-        self.matmul(width, p!(b, heads), q, k, dim)?;
-        if causal {
-            self.array(4, k)?;
-            self.array(4, q)?;
-            self.op(1, p!(q, k))?;
-            self.scalar(width)?;
-            self.op(width, scores)?; // where
-        } else if mask {
-            self.scalar(width)?; // covers a bool mask's min scalar as well
-            self.op(width, scores)?;
-        }
-        self.softmax(width, scores)?;
-        self.matmul(width, p!(b, heads), q, dim, k)
-    }
-
-    /// NHWC/OHWI, symmetric padding, input dilation=1, flip=false, no bias.
-    /// Caller owns type promotion and bias (including possible fused bias copy).
-    /// CPU conv.cpp:1004-1175,1218-1253,1298-1358; Metal conv.cpp:25-190,
-    /// 766-960,1024-1103,1239-1284. Kernel-local/threadgroup storage is excluded.
-    pub(super) fn conv2d(
-        &mut self,
-        shape: [u64; 10],
-        stride: [u64; 2],
-        pad: [u64; 2],
-        dilation: [u64; 2],
-        groups: u64,
-    ) -> Result<()> {
-        let [width, b, ih, iw, cin, cout, kh, kw, oh, ow] = shape;
-        let [stride_h, stride_w] = stride;
-        let [pad_h, pad_w] = pad;
-        let [dilation_h, dilation_w] = dilation;
-        float_width(width)?;
-        if b == 0
-            || ih == 0
-            || iw == 0
-            || cin == 0
-            || cout == 0
-            || kh == 0
-            || kw == 0
-            || stride_h == 0
-            || stride_w == 0
-            || dilation_h == 0
-            || dilation_w == 0
-            || groups == 0
-            || !cin.is_multiple_of(groups)
-            || !cout.is_multiple_of(groups)
-        {
-            return Err(invalid("invalid conv2d geometry"));
-        }
-        let ph = plus(ih, p!(2, pad_h))?;
-        let pw = plus(iw, p!(2, pad_w))?;
-        let effective_h = plus(p!(kh - 1, dilation_h), 1)?;
-        let effective_w = plus(p!(kw - 1, dilation_w), 1)?;
-        let eh = ph
-            .checked_sub(effective_h)
-            .ok_or_else(|| invalid("conv2d kernel exceeds padded input"))?;
-        let ew = pw
-            .checked_sub(effective_w)
-            .ok_or_else(|| invalid("conv2d kernel exceeds padded input"))?;
-        if oh != plus(eh / stride_h, 1)? || ow != plus(ew / stride_w, 1)? {
-            return Err(invalid("conv2d output geometry mismatch"));
-        }
-        let output = p!(b, oh, ow, cout);
-        let weight = p!(cout, kh, kw, cin / groups);
-        self.array(width, output)?;
-        if self.backend == NativeBackend::Cpu {
-            // Dilation/grouped path is slow_conv_2D: no MLX scratch Arrays.
-            if dilation_h == 1 && dilation_w == 1 && groups == 1 {
-                self.scalar(4)?;
-                self.array(4, p!(b, ph, pw, cin))?; // padded F32 input
-                self.array(4, p!(b, oh, ow, kh, kw, cin))?; // materialized im2col
-                self.array(4, weight)?; // F32/layout weight conversion (conditional)
-                if width != 4 {
-                    self.array(4, output)?;
-                } // F32 gemm_out
-            }
-            return Ok(());
-        }
-        self.array(width, p!(b, ih, iw, cin))?; // possible input repair
-        self.array(width, weight)?; // possible weight repair
-        let cpg = cin / groups;
-        let opg = cout / groups;
-        let implicit_group =
-            (cpg <= 4 || cpg.is_multiple_of(16)) && (opg <= 16 || opg.is_multiple_of(16));
-        if groups > 1 {
-            // Row-contiguous weight makes depthwise predicate deterministic;
-            // depthwise/implicit kernels have no allocator-owned workspaces.
-            let depthwise = cpg == 1
-                && opg == 1
-                && dilation_h == 1
-                && dilation_w == 1
-                && kh <= 7
-                && kw <= 7
-                && stride_h <= 2
-                && stride_w <= 2
-                && cin.is_multiple_of(16)
-                && cin == cout;
-            if !depthwise && !implicit_group {
-                self.array(width, p!(b, oh, ow, kh, kw, cin))?; // unfold all groups
-                self.array(width, weight)?; // grouped weight transpose
-                                            // steel_matmul_regular has batch_size=groups>1: no Split-K.
-            }
-            return Ok(());
-        }
-        let winograd = stride_h == 1
-            && stride_w == 1
-            && dilation_h == 1
-            && dilation_w == 1
-            && kh == 3
-            && kw == 3
-            && cin.is_multiple_of(32)
-            && cout.is_multiple_of(32)
-            && p!(b, ih, iw) >= 4096
-            && plus(cin, cout)? >= 256;
-        if winograd {
-            // conv.cpp:774-910, transformed 6x6 output tiles with 8x8 backing.
-            let padded_h = plus(p!(6, ceil(ph.checked_sub(2).ok_or_else(overflow)?, 6)?), 2)?;
-            let padded_w = plus(p!(6, ceil(pw.checked_sub(2).ok_or_else(overflow)?, 6)?), 2)?;
-            self.scalar(width)?;
-            self.array(width, p!(b, padded_h, padded_w, cin))?;
-            self.array(width, p!(64, cin, cout))?;
-            let tiles = p!(b, ceil(oh, 6)?, ceil(ow, 6)?);
-            self.array(width, p!(64, tiles, cin))?;
-            self.array(width, p!(64, tiles, cout))?;
-            // Batched steel_matmul uses batch=64: no Split-K allocation.
-            return Ok(());
-        }
-        let implicit =
-            (cin <= 4 || cin.is_multiple_of(16)) && (cout <= 16 || cout.is_multiple_of(16));
-        let general = (cin.is_multiple_of(16) && cout.is_multiple_of(16)) || p!(b, oh, ow) >= 256;
-        if !implicit && !general {
-            let m = p!(b, oh, ow);
-            let k = p!(kh, kw, cin);
-            self.array(width, p!(m, k))?; // explicit unfold
-                                          // Explicit GEMM's weight is a view, operands already normalized;
-                                          // only its actual hardware-dependent Split-K buffers remain.
-            self.metal_steel_workspace(m, cout, k)?;
-        }
-        Ok(())
-    }
-}
-
-fn float_width(width: u64) -> Result<()> {
-    if matches!(width, 2 | 4) {
-        Ok(())
-    } else {
-        Err(invalid("expected F16/BF16/F32 byte width"))
-    }
-}
-fn quant_grid(rows: u64, input: u64, group: u64, bits: u64) -> Result<(u64, u64, u64)> {
-    if rows == 0
-        || input == 0
-        || group == 0
-        || !input.is_multiple_of(group)
-        || !matches!(bits, 4 | 8)
-        || !input.is_multiple_of(32 / bits)
-    {
-        return Err(invalid("invalid Q4/Q8 affine pack grid"));
-    }
-    let n = p!(rows, input);
-    Ok((n, p!(rows, input / (32 / bits)), n / group))
 }
 
 #[cfg(test)]
@@ -667,16 +112,12 @@ mod primitive_tests {
             assert_eq!(backing_upper(n, 16_384).unwrap(), upper, "U({n})");
         }
         assert!(backing_upper(1, 1u64 << 63).is_err());
-        // Construct directly: these tests must not depend on or mutate process env.
-        let mut l = NativeLedger {
-            page: 16_384,
-            backend: NativeBackend::Cpu,
-            total: 0,
-        };
+        let mut l = NativeLedger::new(16_384, NativeBackend::Cpu).unwrap();
         l.repeated(1, 16_385, 2).unwrap();
         assert_eq!(l.total, 131_072);
         assert_eq!(backing_upper(2 * 16_385, 16_384).unwrap(), 81_920);
     }
+
     #[test]
     fn checked_arithmetic_and_ledger_overflow_fail_closed() {
         assert_eq!(product(&[]).unwrap(), 1);
@@ -690,11 +131,7 @@ mod primitive_tests {
         assert!(backing_upper(1, 3).is_err());
         assert!(backing_upper(u64::MAX, 16_384).is_err());
         assert!(backing_upper(1u64 << 63, 1u64 << 63).is_err());
-        let mut l = NativeLedger {
-            page: 16_384,
-            backend: NativeBackend::Cpu,
-            total: 0,
-        };
+        let mut l = NativeLedger::new(16_384, NativeBackend::Cpu).unwrap();
         assert!(l.array(4, u64::MAX).is_err());
         assert_eq!(l.total, 0);
         assert!(l.repeated(4, 1, u64::MAX).is_err());
@@ -703,6 +140,7 @@ mod primitive_tests {
         assert!(l.bytes(1).is_err());
         assert_eq!(l.total, u64::MAX);
     }
+
     #[test]
     fn checked_shape_macro_rejects_negative_dimensions() {
         fn dimensions(d: i32) -> Result<u64> {
@@ -710,36 +148,6 @@ mod primitive_tests {
         }
         assert_eq!(dimensions(3).unwrap(), 12);
         assert!(dimensions(-1).is_err());
-    }
-}
-
-impl NativeLedger {
-    /// Float32 random::normal with no loc/scale arguments. Source random.cpp:
-    /// 20-34,36-83,95-141,174-204. Includes a conservative fresh key upload and
-    /// default-KeySequence split; an explicit caller key can only remove those
-    /// requests. Split/reshape key views add no backing. Separate U32->F32
-    /// conversion is charged despite equal byte widths. RandomBits has only its
-    /// result allocation on CPU primitives.cpp:272-294 and Metal primitives.cpp:
-    /// 159-169; no RNG threadgroup storage is priced.
-    pub(super) fn random_normal(&mut self, elements: u64) -> Result<()> {
-        self.array(4, 2)?; // fresh seed/root key, never a retirement credit
-        self.array(4, 4)?; // KeySequence::next -> split(key,2)
-        self.repeated(4, 1, 6)?; // low, high, hi-low, upper, maxval, sqrt(2)
-        self.array(4, elements)?; // RandomBits U32
-        self.array(4, elements)?; // U32 -> F32 for divide
-        self.repeated(4, elements, 6) // divide, min, range product, low add, erfinv, scale
-    }
-    /// Same-dtype float cumulative product (also bounds a float cumulative sum).
-    /// CPU scan.cpp:245-265 allocates a possible input repair AND distinct output.
-    /// Metal scan.cpp:122-143 shares the possible repair with output, OR allocates
-    /// a non-donated output. Kernel-local scan scratch is not allocator backing.
-    pub(super) fn cumprod(&mut self, width: u64, elements: u64) -> Result<()> {
-        float_width(width)?;
-        self.array(width, elements)?;
-        if self.backend == NativeBackend::Cpu {
-            self.array(width, elements)?;
-        }
-        Ok(())
     }
 }
 
@@ -751,11 +159,7 @@ mod direct_steel_arithmetic_tests {
     /// whereas ordinary Matmul takes its vector shortcut before steel dispatch.
     #[test]
     fn direct_convolution_gemm_keeps_vector_shape_split_k_scratch() {
-        let mut l = NativeLedger {
-            page: 16_384,
-            backend: NativeBackend::Metal,
-            total: 0,
-        };
+        let mut l = NativeLedger::new(16_384, NativeBackend::Metal).unwrap();
         l.metal_mm_workspace(1, 1, 256).unwrap();
         assert_eq!(l.total, 0);
         l.metal_steel_workspace(1, 1, 256).unwrap();

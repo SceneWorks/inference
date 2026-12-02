@@ -3697,7 +3697,7 @@ fn base_context(
             f,
             IosPhase::Load,
             mlx_gen::adapters::loader::ADAPTER_LOAD_QUANTUM,
-            crate::ios_pricing::WindowPoint {
+            crate::quantum_pricing::WindowPoint {
                 point: 0,
                 structural,
                 staged,
@@ -3724,7 +3724,7 @@ fn base_context(
             f,
             q.window.phase,
             q.label,
-            crate::ios_pricing::WindowPoint {
+            crate::quantum_pricing::WindowPoint {
                 point: q.source_point,
                 structural: q.source_structural,
                 staged,
@@ -3739,7 +3739,7 @@ fn base_context(
             f,
             IosPhase::Decode,
             "PiD source decode",
-            crate::ios_pricing::WindowPoint {
+            crate::quantum_pricing::WindowPoint {
                 point: 0,
                 structural: if staged { 0 } else { structural },
                 staged,

@@ -4391,7 +4391,7 @@ mod adapters {
                 })
             });
             let mut unet = loaded.unwrap();
-            let ledger = crate::ios_pricing::AdapterLoadLedger::from_work(&work, 123);
+            let ledger = crate::quantum_pricing::AdapterLoadLedger::from_work(&work, 123);
             let raw =
                 mlx_gen::ios_quantum::load_floor_bytes(std::slice::from_ref(&adapter.path), |_| {
                     true

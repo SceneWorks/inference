@@ -41,12 +41,12 @@
 pub mod adapters;
 pub mod depth;
 pub mod dit;
-pub mod ios_pricing;
 pub mod memory_strategy;
 pub mod model;
 pub mod nn;
 pub mod packed;
 pub mod pipeline;
+pub mod quantum_pricing;
 pub mod restoration;
 pub(crate) mod retention;
 pub mod solver;

@@ -21,10 +21,10 @@ pub mod adapters;
 pub mod config;
 pub mod convert;
 pub mod inpaint;
-pub mod ios_pricing;
 pub mod ip_adapter;
 pub mod ldm;
 pub mod loader;
+pub mod quantum_pricing;
 pub(crate) mod residency;
 // Long-prompt chunk-and-concatenate for the CLIP encoders (sc-20528) — the A1111/compel "long
 // prompt weighting" shape, ported from `candle-gen-sdxl/src/long_prompt.rs` so the two lanes

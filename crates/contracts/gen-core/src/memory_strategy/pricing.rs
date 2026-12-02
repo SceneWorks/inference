@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     Error, EstimateSource, FeatureClass, MemoryBudget, MemoryDecodePolicyQuery, MemoryGeometry,
-    MemoryPhase, MemoryProviderContract, MemoryStrategy, MemoryStrategyCapability,
+    MemoryPhase, MemoryProviderContract, MemorySelection, MemoryStrategy, MemoryStrategyCapability,
     MemoryStrategyParameters, MemoryStrategySupport, PhaseObserver, RenderPlan, RenderRun,
     ResolvedLowResStartPlan, Result,
 };
@@ -615,6 +615,342 @@ impl RequestLiveSetPlan {
         }
         Ok(map)
     }
+
+    /// Summarize peak live-set bytes per [`MemoryPhase`] in [`MemoryBudgetDomain::UnifiedMemory`]
+    /// (`SW-7015`, `MEM-6`). Validates transition referential integrity via `price_domain`.
+    pub fn unified_phase_summaries(
+        &self,
+    ) -> Result<BTreeMap<MemoryPhase, UnifiedPhasePlanSummary>> {
+        let _ = self.price_domain(MemoryBudgetDomain::UnifiedMemory)?;
+        let mut by_phase: BTreeMap<MemoryPhase, UnifiedPhasePlanSummary> = BTreeMap::new();
+        for op in &self.operations {
+            let peak = op.operation_peak_bytes(MemoryBudgetDomain::UnifiedMemory)?;
+            let resident_weight_bytes = sum_deduplicated_live_bytes(
+                MemoryBudgetDomain::UnifiedMemory,
+                &op.resident_weights,
+            )?;
+            let resident_overlay_bytes = sum_deduplicated_live_bytes(
+                MemoryBudgetDomain::UnifiedMemory,
+                &op.resident_overlays,
+            )?;
+            let retained_state_bytes =
+                sum_deduplicated_live_bytes(MemoryBudgetDomain::UnifiedMemory, &op.retained_state)?;
+            let activation_peak_bytes = sum_deduplicated_live_bytes(
+                MemoryBudgetDomain::UnifiedMemory,
+                op.concurrent_stream_activations
+                    .iter()
+                    .chain(op.joint_workspaces.iter()),
+            )?;
+            let candidate = UnifiedPhasePlanSummary {
+                phase: op.phase,
+                peak_bytes: peak,
+                resident_weight_bytes,
+                resident_overlay_bytes,
+                retained_state_bytes,
+                activation_peak_bytes,
+                dominant_operation_id: op.operation_id.clone(),
+            };
+            match by_phase.get(&op.phase) {
+                Some(existing) if existing.peak_bytes >= candidate.peak_bytes => {}
+                _ => {
+                    by_phase.insert(op.phase, candidate);
+                }
+            }
+        }
+        Ok(by_phase)
+    }
+
+    /// Whole-request peak bytes in [`MemoryBudgetDomain::UnifiedMemory`] (`SW-7015`, `MEM-6`).
+    pub fn unified_peak_bytes(&self) -> Result<u64> {
+        Ok(self
+            .price_domain(MemoryBudgetDomain::UnifiedMemory)?
+            .request_peak_bytes)
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// SW-7015 / E3 / MEM-6 / M9: Shared iOS Unified Plan-Byte Pricing & Incremental Capacity Admission
+// -------------------------------------------------------------------------------------------------
+
+/// Observed entitled iOS process ceiling in MiB (`6144 MiB` = `6,442,450,944 B`), single source
+/// of truth shared by `gen-core`, `mlx-gen-ios-catalog`, and `runtime-ios` (`ios-media` and
+/// `ios-llm-only`).
+pub const IOS_APP_MEMORY_CAP_MIB: u32 = 6144;
+
+/// Observed entitled iOS process ceiling in exact byte units (`6,442,450,944 B`).
+pub const IOS_APP_MEMORY_CAP_BYTES: u64 = (IOS_APP_MEMORY_CAP_MIB as u64) << 20;
+
+/// Per-quantum OS safety reserve checked before constructing a bounded MLX quantum graph on iOS
+/// (`512 MiB` = `536,870,912 B`).
+pub const IOS_PROCESS_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Peak live-set breakdown for one [`MemoryPhase`] in [`MemoryBudgetDomain::UnifiedMemory`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnifiedPhasePlanSummary {
+    pub phase: MemoryPhase,
+    pub peak_bytes: u64,
+    pub resident_weight_bytes: u64,
+    pub resident_overlay_bytes: u64,
+    pub retained_state_bytes: u64,
+    pub activation_peak_bytes: u64,
+    pub dominant_operation_id: String,
+}
+
+/// Process footprint & live headroom snapshot in exact byte units (`None` when unavailable off-iOS).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IosProcessMemoryReading {
+    pub footprint_bytes: Option<u64>,
+    pub available_bytes: Option<u64>,
+}
+
+/// Detailed byte-unit decision produced by [`evaluate_ios_incremental_capacity`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IosIncrementalCapacityDecision {
+    pub required_bytes: u64,
+    pub realized_bytes: u64,
+    pub remaining_bytes: u64,
+    pub held_bytes: u64,
+    pub projected_bytes: u64,
+    pub cap_bytes: u64,
+    pub available_bytes: Option<u64>,
+}
+
+/// Evaluate exact byte-unit iOS incremental process capacity against the current reading `now`,
+/// the admission-time snapshot `at_admission`, and `cap_bytes` (`IOS_APP_MEMORY_CAP_BYTES`).
+///
+/// - Cold (`now == at_admission`): `realized = 0`, `remaining = required_bytes`.
+/// - Warm / already-resident (`now.footprint > at_admission.footprint`, or headroom fallback when
+///   kernel footprint is absent): credits ONLY growth realized *since* `at_admission` (`realized =
+///   F_now - F_admission`, or `A_admission - A_now` fallback). Unrelated resident memory held prior
+///   to `at_admission` is never credited.
+/// - Refuses when `projected = held + remaining > cap_bytes` (or integer range overflows), or when
+///   live headroom `available < remaining`.
+pub fn evaluate_ios_incremental_capacity(
+    required_bytes: u64,
+    now: IosProcessMemoryReading,
+    at_admission: IosProcessMemoryReading,
+    cap_bytes: u64,
+) -> Result<IosIncrementalCapacityDecision> {
+    let realized_bytes = match (now.footprint_bytes, at_admission.footprint_bytes) {
+        (Some(current), Some(admitted)) => current.saturating_sub(admitted),
+        _ => match (at_admission.available_bytes, now.available_bytes) {
+            (Some(then), Some(current)) => then.saturating_sub(current),
+            _ => 0,
+        },
+    };
+    let remaining_bytes = required_bytes.saturating_sub(realized_bytes);
+    let held_bytes = now
+        .footprint_bytes
+        .or_else(|| {
+            at_admission
+                .footprint_bytes
+                .map(|f| f.saturating_add(realized_bytes))
+        })
+        .unwrap_or(0);
+    let projected_bytes = held_bytes
+        .checked_add(remaining_bytes)
+        .ok_or_else(|| Error::Unsupported("iOS footprint exceeds runtime range".into()))?;
+    if projected_bytes > cap_bytes {
+        let projected_mib = projected_bytes.div_ceil(1 << 20);
+        let cap_mib = cap_bytes.div_ceil(1 << 20);
+        return Err(Error::Unsupported(format!(
+            "iOS admission: estimated footprint {projected_mib} MiB ({projected_bytes} B) exceeds \
+             the {cap_mib} MiB ({cap_bytes} B) per-app cap"
+        )));
+    }
+    if let Some(available) = now.available_bytes {
+        if remaining_bytes > available {
+            return Err(Error::Unsupported(format!(
+                "iOS admission: {} MiB ({remaining_bytes} B) still to come (demand + margin {} MiB \
+                 ({required_bytes} B), {} MiB ({realized_bytes} B) realized since admission) exceeds \
+                 the {} MiB ({available} B) of per-process headroom left",
+                remaining_bytes >> 20,
+                required_bytes >> 20,
+                realized_bytes >> 20,
+                available >> 20
+            )));
+        }
+    }
+    Ok(IosIncrementalCapacityDecision {
+        required_bytes,
+        realized_bytes,
+        remaining_bytes,
+        held_bytes,
+        projected_bytes,
+        cap_bytes,
+        available_bytes: now.available_bytes,
+    })
+}
+
+/// Construct a canonical [`RequestLiveSetPlan`] in [`MemoryBudgetDomain::UnifiedMemory`] from a
+/// route's [`MemoryProviderContract`], [`crate::ComponentLifetimes`], request [`MemoryGeometry`],
+/// and an explicit byte demand (used when measured/derived anchors supply an envelope directly
+/// without re-opening safetensors headers).
+pub fn build_ios_stage_envelope_plan(
+    provider_id: &str,
+    contract: &MemoryProviderContract,
+    lifetimes: &crate::ComponentLifetimes,
+    geometry: MemoryGeometry,
+    has_encode: bool,
+    demand_bytes: u64,
+) -> Result<RequestLiveSetPlan> {
+    let mut operations = Vec::new();
+    let stream_geo = StreamPhaseGeometry::image(
+        provider_id,
+        geometry.width,
+        geometry.height,
+        geometry.batch.max(1),
+    );
+    let resident_ids = |phase| -> Vec<PricedAllocation> {
+        let mut ids = lifetimes.components_live_in_phase(phase);
+        if ids.is_empty() {
+            if contract.asset_facts.conditioning_bytes > 0 {
+                ids.push("conditioning".to_owned());
+            }
+            if contract.asset_facts.transformer_bytes > 0 {
+                ids.push("transformer".to_owned());
+            }
+            if contract.asset_facts.decoder_bytes > 0 {
+                ids.push("decoder".to_owned());
+            }
+        }
+        ids.into_iter()
+            .map(|id| PricedAllocation::new(id, MemoryBudgetDomain::UnifiedMemory, 0))
+            .collect()
+    };
+    let mut cond_weights = resident_ids(crate::ResidencyPhaseKind::PromptEncode);
+    if cond_weights.is_empty() && demand_bytes > 0 {
+        cond_weights.push(PricedAllocation::new(
+            "conditioning",
+            MemoryBudgetDomain::UnifiedMemory,
+            0,
+        ));
+    }
+    operations.push(PhaseOperationLiveSet {
+        operation_id: format!("ios:conditioning:{provider_id}"),
+        phase: MemoryPhase::Conditioning,
+        pass_index: usize::from(has_encode),
+        phase_index: 0,
+        stream_geometries: vec![stream_geo.clone()],
+        resident_weights: cond_weights,
+        resident_overlays: Vec::new(),
+        concurrent_stream_activations: Vec::new(),
+        joint_workspaces: Vec::new(),
+        retained_state: Vec::new(),
+        evidence_peak: None,
+    });
+    let mut denoise_weights = resident_ids(crate::ResidencyPhaseKind::Denoise);
+    if let Some(first) = denoise_weights.first_mut() {
+        first.bytes = demand_bytes;
+    } else {
+        denoise_weights.push(PricedAllocation::new(
+            format!("{provider_id}_envelope"),
+            MemoryBudgetDomain::UnifiedMemory,
+            demand_bytes,
+        ));
+    }
+    operations.push(PhaseOperationLiveSet {
+        operation_id: format!("ios:denoise:{provider_id}"),
+        phase: MemoryPhase::Denoise,
+        pass_index: 2,
+        phase_index: 0,
+        stream_geometries: vec![stream_geo.clone()],
+        resident_weights: denoise_weights,
+        resident_overlays: Vec::new(),
+        concurrent_stream_activations: Vec::new(),
+        joint_workspaces: Vec::new(),
+        retained_state: Vec::new(),
+        evidence_peak: None,
+    });
+    operations.push(PhaseOperationLiveSet {
+        operation_id: format!("ios:decode:{provider_id}"),
+        phase: MemoryPhase::Decode,
+        pass_index: 3,
+        phase_index: 0,
+        stream_geometries: vec![stream_geo],
+        resident_weights: resident_ids(crate::ResidencyPhaseKind::Decode),
+        resident_overlays: Vec::new(),
+        concurrent_stream_activations: Vec::new(),
+        joint_workspaces: Vec::new(),
+        retained_state: Vec::new(),
+        evidence_peak: None,
+    });
+    Ok(RequestLiveSetPlan {
+        operations,
+        transitions: Vec::new(),
+    })
+}
+
+/// Inputs to [`admit_ios_request_live_set_plan`], unifying plan-byte pricing (`RequestLiveSetPlan`
+/// in [`MemoryBudgetDomain::UnifiedMemory`]), `MemoryProviderContract` validation, `ComponentLifetimes`
+/// staging consistency, and exact byte-unit incremental capacity admission (`SW-7015` / `MEM-6` / `M9`).
+#[derive(Clone, Copy, Debug)]
+pub struct IosPlanAdmissionInput<'a> {
+    pub contract: &'a MemoryProviderContract,
+    pub lifetimes: &'a crate::ComponentLifetimes,
+    pub selection: &'a MemorySelection,
+    pub plan: &'a RequestLiveSetPlan,
+    pub margin_bytes: u64,
+    /// Optional device-measured or anchor-derived `ProcessGrowth` demand override when admitted
+    /// from an external device evidence row rather than raw formula peak alone.
+    pub anchor_demand_bytes: Option<u64>,
+    pub now: IosProcessMemoryReading,
+    pub at_admission: IosProcessMemoryReading,
+    pub cap_bytes: u64,
+}
+
+/// Verified admission receipt from [`admit_ios_request_live_set_plan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IosPlanAdmissionReceipt {
+    pub plan_peak_bytes: u64,
+    pub dominant_stage_id: String,
+    pub demand_bytes: u64,
+    pub margin_bytes: u64,
+    pub capacity: IosIncrementalCapacityDecision,
+    pub staged_schedule: Option<crate::StagedWeightSchedule>,
+}
+
+/// Admit an iOS request from its [`RequestLiveSetPlan`] (`MemoryBudgetDomain::UnifiedMemory`),
+/// [`MemoryProviderContract`], and [`crate::ComponentLifetimes`] (`SW-7015`, `MEM-6`, `M9`).
+pub fn admit_ios_request_live_set_plan(
+    input: IosPlanAdmissionInput<'_>,
+) -> Result<IosPlanAdmissionReceipt> {
+    input.contract.validate_selection(input.selection)?;
+    let staged_schedule = input.lifetimes.staged_schedule();
+    if input.selection.strategy.is_optimized() {
+        let expects_staged = input.contract.strategies.iter().any(|cap| {
+            cap.strategy == MemoryStrategy::StagedResidency
+                && cap.support == MemoryStrategySupport::Implemented
+        });
+        if expects_staged && staged_schedule.is_none() && input.lifetimes.edges.is_empty() {
+            return Err(Error::Unsupported(
+                "iOS optimized staged admission requires non-empty ComponentLifetimes".into(),
+            ));
+        }
+    }
+    let unified = input.plan.price_domain(MemoryBudgetDomain::UnifiedMemory)?;
+    let demand_bytes = input
+        .anchor_demand_bytes
+        .unwrap_or(unified.request_peak_bytes);
+    let required_bytes = demand_bytes
+        .checked_add(input.margin_bytes)
+        .ok_or_else(|| {
+            Error::Unsupported("iOS plan admission envelope overflows u64 bytes".into())
+        })?;
+    let capacity = evaluate_ios_incremental_capacity(
+        required_bytes,
+        input.now,
+        input.at_admission,
+        input.cap_bytes,
+    )?;
+    Ok(IosPlanAdmissionReceipt {
+        plan_peak_bytes: unified.request_peak_bytes,
+        dominant_stage_id: unified.dominant_stage_id,
+        demand_bytes,
+        margin_bytes: input.margin_bytes,
+        capacity,
+        staged_schedule,
+    })
 }
 
 // -------------------------------------------------------------------------------------------------

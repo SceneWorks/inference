@@ -29,12 +29,12 @@ pub mod adapters;
 pub mod conditioner;
 pub mod config;
 pub mod convert;
-pub mod ios_pricing;
 pub mod loader;
 pub mod memory_strategy;
 pub mod model;
 pub mod pipeline;
 pub mod prompt_weight;
+pub mod quantum_pricing;
 #[cfg(all(test, target_os = "macos"))]
 mod quantum_tests;
 mod residency;

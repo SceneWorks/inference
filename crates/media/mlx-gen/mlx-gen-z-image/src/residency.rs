@@ -277,7 +277,7 @@ impl ZImageBlockStream {
 /// exactly the tensors it read, returning what the block's iOS quantum adds for having been
 /// materialized there: their stored bytes plus, replaying `quant_bits`, the packed copies the
 /// quantization builds. Does not quantize. Shared with the header-only iOS pricing
-/// (`crate::ios_pricing`).
+/// (`crate::quantum_pricing`).
 pub(crate) fn base_block_counted(
     view: &mut Weights,
     prefix: &str,

@@ -1,6 +1,6 @@
 //! Reachable-sizes PREDICTION for the iOS phone (epic 16774): per provider, mode, tier and square
 //! edge, the per-phase counted peak of a Z-Image Turbo request — `resident + largest quantum + the
-//! 512 MiB reserve` against the entitled launch headroom — priced by [`crate::ios_pricing`] (the
+//! 512 MiB reserve` against the entitled launch headroom — priced by [`crate::quantum_pricing`] (the
 //! header-only pricing the device admits with; one source of truth for the arithmetic) on the real
 //! snapshot's headers. Predictions, never evidence: the device campaign measures.
 //!
@@ -211,7 +211,7 @@ fn price(
                 None => "-".into(),
             }
         ),
-        pricing: crate::ios_pricing::ios_pricing_with_token(
+        pricing: crate::quantum_pricing::ios_pricing_with_token(
             &req,
             &token,
             1,

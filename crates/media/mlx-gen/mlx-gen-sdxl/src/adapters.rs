@@ -927,7 +927,7 @@ fn guarded_install(
     work: AdapterInstallWork,
     install: impl FnOnce() -> Result<Vec<Array>>,
 ) -> Result<()> {
-    let priced = crate::ios_pricing::adapter_install_quantum(&work, 0);
+    let priced = crate::quantum_pricing::adapter_install_quantum(&work, 0);
     mlx_gen::ios_quantum::before(priced.label, priced.scratch)?;
     let installed = install()?;
     let refs: Vec<&Array> = installed.iter().collect();

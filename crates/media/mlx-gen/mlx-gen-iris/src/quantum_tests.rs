@@ -895,7 +895,7 @@ fn generation_body() {
         .unwrap()
         .1;
     assert_eq!(
-        crate::ios_pricing::ios_quantum_phase(final_label),
+        crate::quantum_pricing::ios_quantum_phase(final_label),
         Some(mlx_gen::ios_pricing::IosPhase::Denoise)
     );
     assert!(events[final_position + 1..]
@@ -920,7 +920,7 @@ fn generation_body() {
                     label
                 }
             };
-            crate::ios_pricing::ios_quantum_phase(label)
+            crate::quantum_pricing::ios_quantum_phase(label)
                 != Some(mlx_gen::ios_pricing::IosPhase::Decode)
         }),
         "Decode must not be entered after a final-clamp refusal"

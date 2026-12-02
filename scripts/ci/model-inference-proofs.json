@@ -211850,8 +211850,8 @@
   {
     "package": "mlx-gen-sana",
     "target": "mlx_gen_sana",
-    "source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
-    "fqn": "ios_pricing::additivity::dropping_the_carried_sampler_state_breaks_the_proof",
+    "source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
+    "fqn": "quantum_pricing::additivity::dropping_the_carried_sampler_state_breaks_the_proof",
     "already_ignored": true,
     "legacy73_overlap": true,
     "protocol": "model-inference-cpu-child-v1",
@@ -211859,8 +211859,8 @@
     "asset_environment_names_in_source": [],
     "fixture_identity": {
       "kind": "committed-and-source-generated-miniature",
-      "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
-      "source_sha256": "8aaf5e5d67fb3fc6ec37f41ff0b89b9ddd75cf5689b62c2a85adc6eab07710a1"
+      "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
+      "source_sha256": "cd69ca697e35f447e55208689de228a2d8acc12fd9b014399a5fbb9601da7082"
     },
     "source_change": "none; preserve legacy markers/paths",
     "execution_role": "cpu_child",
@@ -211868,7 +211868,7 @@
     "expected_devices": [
       "mlx-cpu"
     ],
-    "body_completion_marker": "IOS_CAPTURE_BODY_COMPLETED ios_pricing::additivity::dropping_the_carried_sampler_state_breaks_the_proof",
+    "body_completion_marker": "IOS_CAPTURE_BODY_COMPLETED quantum_pricing::additivity::dropping_the_carried_sampler_state_breaks_the_proof",
     "expected_successful_summaries": 2,
     "summary_topology": "Exactly one clean-root exact-self child and one root libtest invocation; measurement repeats are in-process, not rank children",
     "child_environment": {
@@ -211913,7 +211913,7 @@
         "lib"
       ]
     },
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
     "forbidden_root_environment": [
       "IOS_CAPTURE_IN_CHILD",
       "SANA_IOS_ADDITIVITY_CPU_CHILD",
@@ -211928,9 +211928,9 @@
       "requirements": [
         {
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
-            "case_source_sha256": "8aaf5e5d67fb3fc6ec37f41ff0b89b9ddd75cf5689b62c2a85adc6eab07710a1",
-            "writer": "ios_pricing::additivity::dropping_the_carried_sampler_state_breaks_the_proof -> prove_all(source-fixed tier argument) -> fixture() -> write_snapshot for source base/Sprint variants -> production prequantize_turnkey(q4/q8) from those numeric dense snapshots; source numeric Gemma map / Builder.trunk+block map / dc_ae weight_map -> save -> Array::save_safetensors(selected root/component/file); Request text phase -> load_fixture_encoder -> Weights::from_file(SAME selected generated root/text_encoder/gemma-2-2b-it.safetensors)"
+            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
+            "case_source_sha256": "cd69ca697e35f447e55208689de228a2d8acc12fd9b014399a5fbb9601da7082",
+            "writer": "quantum_pricing::additivity::dropping_the_carried_sampler_state_breaks_the_proof -> prove_all(source-fixed tier argument) -> fixture() -> write_snapshot for source base/Sprint variants -> production prequantize_turnkey(q4/q8) from those numeric dense snapshots; source numeric Gemma map / Builder.trunk+block map / dc_ae weight_map -> save -> Array::save_safetensors(selected root/component/file); Request text phase -> load_fixture_encoder -> Weights::from_file(SAME selected generated root/text_encoder/gemma-2-2b-it.safetensors)"
           },
           "minimum_collections": 2,
           "minimum_items": 1,
@@ -211944,9 +211944,9 @@
         },
         {
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
-            "case_source_sha256": "8aaf5e5d67fb3fc6ec37f41ff0b89b9ddd75cf5689b62c2a85adc6eab07710a1",
-            "writer": "ios_pricing::additivity::dropping_the_carried_sampler_state_breaks_the_proof -> prove_all(source-fixed tier argument) -> fixture() -> write_snapshot for source base/Sprint variants -> production prequantize_turnkey(q4/q8) from those numeric dense snapshots; source numeric Gemma map / Builder.trunk+block map / dc_ae weight_map -> save -> Array::save_safetensors(selected root/component/file); prequantize_turnkey -> convert::load_map -> Weights::from_dir/from_paths(SAME numeric dense text_encoder/transformer); Request heavy phase -> load_heavy_with_config -> Weights::from_dir/from_paths(SAME selected generated transformer/vae roots)"
+            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
+            "case_source_sha256": "cd69ca697e35f447e55208689de228a2d8acc12fd9b014399a5fbb9601da7082",
+            "writer": "quantum_pricing::additivity::dropping_the_carried_sampler_state_breaks_the_proof -> prove_all(source-fixed tier argument) -> fixture() -> write_snapshot for source base/Sprint variants -> production prequantize_turnkey(q4/q8) from those numeric dense snapshots; source numeric Gemma map / Builder.trunk+block map / dc_ae weight_map -> save -> Array::save_safetensors(selected root/component/file); prequantize_turnkey -> convert::load_map -> Weights::from_dir/from_paths(SAME numeric dense text_encoder/transformer); Request heavy phase -> load_heavy_with_config -> Weights::from_dir/from_paths(SAME selected generated transformer/vae roots)"
           },
           "minimum_collections": 6,
           "minimum_items": 1,
@@ -211959,14 +211959,14 @@
           "slot": "generated-trunk-vae-and-converter-views"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs::ios_pricing::additivity::dropping_the_carried_sampler_state_breaks_the_proof@8aaf5e5d67fb3fc6ec37f41ff0b89b9ddd75cf5689b62c2a85adc6eab07710a1"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs::quantum_pricing::additivity::dropping_the_carried_sampler_state_breaks_the_proof@cd69ca697e35f447e55208689de228a2d8acc12fd9b014399a5fbb9601da7082"
     }
   },
   {
     "package": "mlx-gen-sana",
     "target": "mlx_gen_sana",
-    "source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
-    "fqn": "ios_pricing::additivity::every_mode_is_derivable_from_the_text_anchor",
+    "source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
+    "fqn": "quantum_pricing::additivity::every_mode_is_derivable_from_the_text_anchor",
     "already_ignored": true,
     "legacy73_overlap": true,
     "protocol": "model-inference-cpu-child-v1",
@@ -211974,8 +211974,8 @@
     "asset_environment_names_in_source": [],
     "fixture_identity": {
       "kind": "committed-and-source-generated-miniature",
-      "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
-      "source_sha256": "8aaf5e5d67fb3fc6ec37f41ff0b89b9ddd75cf5689b62c2a85adc6eab07710a1"
+      "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
+      "source_sha256": "cd69ca697e35f447e55208689de228a2d8acc12fd9b014399a5fbb9601da7082"
     },
     "source_change": "none; preserve legacy markers/paths",
     "execution_role": "cpu_child",
@@ -211983,7 +211983,7 @@
     "expected_devices": [
       "mlx-cpu"
     ],
-    "body_completion_marker": "IOS_CAPTURE_BODY_COMPLETED ios_pricing::additivity::every_mode_is_derivable_from_the_text_anchor",
+    "body_completion_marker": "IOS_CAPTURE_BODY_COMPLETED quantum_pricing::additivity::every_mode_is_derivable_from_the_text_anchor",
     "expected_successful_summaries": 2,
     "summary_topology": "Exactly one clean-root exact-self child and one root libtest invocation; measurement repeats are in-process, not rank children",
     "child_environment": {
@@ -212028,7 +212028,7 @@
         "lib"
       ]
     },
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
     "forbidden_root_environment": [
       "IOS_CAPTURE_IN_CHILD",
       "SANA_IOS_ADDITIVITY_CPU_CHILD",
@@ -212043,9 +212043,9 @@
       "requirements": [
         {
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
-            "case_source_sha256": "8aaf5e5d67fb3fc6ec37f41ff0b89b9ddd75cf5689b62c2a85adc6eab07710a1",
-            "writer": "ios_pricing::additivity::every_mode_is_derivable_from_the_text_anchor -> prove_all(source-fixed tier argument) -> fixture() -> write_snapshot for source base/Sprint variants -> production prequantize_turnkey(q4/q8) from those numeric dense snapshots; source numeric Gemma map / Builder.trunk+block map / dc_ae weight_map -> save -> Array::save_safetensors(selected root/component/file); Request text phase -> load_fixture_encoder -> Weights::from_file(SAME selected generated root/text_encoder/gemma-2-2b-it.safetensors)"
+            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
+            "case_source_sha256": "cd69ca697e35f447e55208689de228a2d8acc12fd9b014399a5fbb9601da7082",
+            "writer": "quantum_pricing::additivity::every_mode_is_derivable_from_the_text_anchor -> prove_all(source-fixed tier argument) -> fixture() -> write_snapshot for source base/Sprint variants -> production prequantize_turnkey(q4/q8) from those numeric dense snapshots; source numeric Gemma map / Builder.trunk+block map / dc_ae weight_map -> save -> Array::save_safetensors(selected root/component/file); Request text phase -> load_fixture_encoder -> Weights::from_file(SAME selected generated root/text_encoder/gemma-2-2b-it.safetensors)"
           },
           "minimum_collections": 6,
           "minimum_items": 1,
@@ -212059,9 +212059,9 @@
         },
         {
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
-            "case_source_sha256": "8aaf5e5d67fb3fc6ec37f41ff0b89b9ddd75cf5689b62c2a85adc6eab07710a1",
-            "writer": "ios_pricing::additivity::every_mode_is_derivable_from_the_text_anchor -> prove_all(source-fixed tier argument) -> fixture() -> write_snapshot for source base/Sprint variants -> production prequantize_turnkey(q4/q8) from those numeric dense snapshots; source numeric Gemma map / Builder.trunk+block map / dc_ae weight_map -> save -> Array::save_safetensors(selected root/component/file); prequantize_turnkey -> convert::load_map -> Weights::from_dir/from_paths(SAME numeric dense text_encoder/transformer); Request heavy phase -> load_heavy_with_config -> Weights::from_dir/from_paths(SAME selected generated transformer/vae roots)"
+            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
+            "case_source_sha256": "cd69ca697e35f447e55208689de228a2d8acc12fd9b014399a5fbb9601da7082",
+            "writer": "quantum_pricing::additivity::every_mode_is_derivable_from_the_text_anchor -> prove_all(source-fixed tier argument) -> fixture() -> write_snapshot for source base/Sprint variants -> production prequantize_turnkey(q4/q8) from those numeric dense snapshots; source numeric Gemma map / Builder.trunk+block map / dc_ae weight_map -> save -> Array::save_safetensors(selected root/component/file); prequantize_turnkey -> convert::load_map -> Weights::from_dir/from_paths(SAME numeric dense text_encoder/transformer); Request heavy phase -> load_heavy_with_config -> Weights::from_dir/from_paths(SAME selected generated transformer/vae roots)"
           },
           "minimum_collections": 14,
           "minimum_items": 1,
@@ -212074,29 +212074,29 @@
           "slot": "generated-trunk-vae-and-converter-views"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs::ios_pricing::additivity::every_mode_is_derivable_from_the_text_anchor@8aaf5e5d67fb3fc6ec37f41ff0b89b9ddd75cf5689b62c2a85adc6eab07710a1"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs::quantum_pricing::additivity::every_mode_is_derivable_from_the_text_anchor@cd69ca697e35f447e55208689de228a2d8acc12fd9b014399a5fbb9601da7082"
     }
   },
   {
     "package": "mlx-gen-sana",
     "target": "mlx_gen_sana",
-    "source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
-    "fqn": "ios_pricing::additivity::joined_native_sprint_matches_ordinary_pixels_and_completes_receipts",
+    "source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
+    "fqn": "quantum_pricing::additivity::joined_native_sprint_matches_ordinary_pixels_and_completes_receipts",
     "execution_role": "cpu_child",
     "backend": "cpu",
     "protocol": "model-inference-cpu-child-v1",
     "fixture_identity": {
       "kind": "committed-and-source-defined-miniature",
       "fixture_root": "crates/media/mlx-gen/mlx-gen-sana/tests/fixtures",
-      "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
+      "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
       "baseline_revision": "6ced335ad15b3d9ac16ed74df48b2d6852cead87"
     },
     "output_contract": {
       "kind": "existing-test-assertions-and-existing-metrics",
-      "fqn": "ios_pricing::additivity::joined_native_sprint_matches_ordinary_pixels_and_completes_receipts",
+      "fqn": "quantum_pricing::additivity::joined_native_sprint_matches_ordinary_pixels_and_completes_receipts",
       "extra_render_for_evidence": false
     },
-    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED ios_pricing::additivity::joined_native_sprint_matches_ordinary_pixels_and_completes_receipts",
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED quantum_pricing::additivity::joined_native_sprint_matches_ordinary_pixels_and_completes_receipts",
     "expected_devices": [
       "mlx-cpu"
     ],
@@ -212112,7 +212112,7 @@
         "lib"
       ]
     },
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
     "cargo_features": [
       "model-inference-proof"
     ],
@@ -212122,9 +212122,9 @@
       "requirements": [
         {
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
-            "case_source_sha256": "8aaf5e5d67fb3fc6ec37f41ff0b89b9ddd75cf5689b62c2a85adc6eab07710a1",
-            "writer": "ios_pricing::additivity::joined_native_sprint_matches_ordinary_pixels_and_completes_receipts -> direct write_snapshot(root,true); source numeric Gemma map / Builder.trunk+block map / dc_ae weight_map -> save -> Array::save_safetensors(selected root/component/file); Request text phase -> load_fixture_encoder -> Weights::from_file(SAME selected generated root/text_encoder/gemma-2-2b-it.safetensors)"
+            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
+            "case_source_sha256": "cd69ca697e35f447e55208689de228a2d8acc12fd9b014399a5fbb9601da7082",
+            "writer": "quantum_pricing::additivity::joined_native_sprint_matches_ordinary_pixels_and_completes_receipts -> direct write_snapshot(root,true); source numeric Gemma map / Builder.trunk+block map / dc_ae weight_map -> save -> Array::save_safetensors(selected root/component/file); Request text phase -> load_fixture_encoder -> Weights::from_file(SAME selected generated root/text_encoder/gemma-2-2b-it.safetensors)"
           },
           "minimum_collections": 1,
           "minimum_items": 1,
@@ -212138,9 +212138,9 @@
         },
         {
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
-            "case_source_sha256": "8aaf5e5d67fb3fc6ec37f41ff0b89b9ddd75cf5689b62c2a85adc6eab07710a1",
-            "writer": "ios_pricing::additivity::joined_native_sprint_matches_ordinary_pixels_and_completes_receipts -> direct write_snapshot(root,true); source numeric Gemma map / Builder.trunk+block map / dc_ae weight_map -> save -> Array::save_safetensors(selected root/component/file); Request heavy phase -> load_heavy_with_config -> Weights::from_dir/from_paths(SAME generated root/transformer and root/vae)"
+            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
+            "case_source_sha256": "cd69ca697e35f447e55208689de228a2d8acc12fd9b014399a5fbb9601da7082",
+            "writer": "quantum_pricing::additivity::joined_native_sprint_matches_ordinary_pixels_and_completes_receipts -> direct write_snapshot(root,true); source numeric Gemma map / Builder.trunk+block map / dc_ae weight_map -> save -> Array::save_safetensors(selected root/component/file); Request heavy phase -> load_heavy_with_config -> Weights::from_dir/from_paths(SAME generated root/transformer and root/vae)"
           },
           "minimum_collections": 2,
           "minimum_items": 1,
@@ -212153,14 +212153,14 @@
           "slot": "generated-trunk-vae-and-converter-views"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs::ios_pricing::additivity::joined_native_sprint_matches_ordinary_pixels_and_completes_receipts@8aaf5e5d67fb3fc6ec37f41ff0b89b9ddd75cf5689b62c2a85adc6eab07710a1"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs::quantum_pricing::additivity::joined_native_sprint_matches_ordinary_pixels_and_completes_receipts@cd69ca697e35f447e55208689de228a2d8acc12fd9b014399a5fbb9601da7082"
     }
   },
   {
     "package": "mlx-gen-sana",
     "target": "mlx_gen_sana",
-    "source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
-    "fqn": "ios_pricing::additivity::resident_text_keeps_and_prices_the_production_encoder_superset",
+    "source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
+    "fqn": "quantum_pricing::additivity::resident_text_keeps_and_prices_the_production_encoder_superset",
     "already_ignored": true,
     "legacy73_overlap": true,
     "protocol": "model-inference-cpu-child-v1",
@@ -212168,8 +212168,8 @@
     "asset_environment_names_in_source": [],
     "fixture_identity": {
       "kind": "committed-and-source-generated-miniature",
-      "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
-      "source_sha256": "8aaf5e5d67fb3fc6ec37f41ff0b89b9ddd75cf5689b62c2a85adc6eab07710a1"
+      "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
+      "source_sha256": "cd69ca697e35f447e55208689de228a2d8acc12fd9b014399a5fbb9601da7082"
     },
     "source_change": "none; preserve legacy markers/paths",
     "execution_role": "cpu_child",
@@ -212177,7 +212177,7 @@
     "expected_devices": [
       "mlx-cpu"
     ],
-    "body_completion_marker": "IOS_CAPTURE_BODY_COMPLETED ios_pricing::additivity::resident_text_keeps_and_prices_the_production_encoder_superset",
+    "body_completion_marker": "IOS_CAPTURE_BODY_COMPLETED quantum_pricing::additivity::resident_text_keeps_and_prices_the_production_encoder_superset",
     "expected_successful_summaries": 2,
     "summary_topology": "Exactly one clean-root exact-self child and one root libtest invocation; measurement repeats are in-process, not rank children",
     "child_environment": {
@@ -212222,7 +212222,7 @@
         "lib"
       ]
     },
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
     "forbidden_root_environment": [
       "IOS_CAPTURE_IN_CHILD",
       "SANA_IOS_ADDITIVITY_CPU_CHILD",
@@ -212237,9 +212237,9 @@
       "requirements": [
         {
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
-            "case_source_sha256": "8aaf5e5d67fb3fc6ec37f41ff0b89b9ddd75cf5689b62c2a85adc6eab07710a1",
-            "writer": "ios_pricing::additivity::resident_text_keeps_and_prices_the_production_encoder_superset -> fixture() -> write_snapshot for source base/Sprint variants -> production prequantize_turnkey(q4/q8) from those numeric dense snapshots; source numeric Gemma map / Builder.trunk+block map / dc_ae weight_map -> save -> Array::save_safetensors(selected root/component/file); Request text phase -> load_fixture_encoder -> Weights::from_file(SAME selected generated root/text_encoder/gemma-2-2b-it.safetensors)"
+            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
+            "case_source_sha256": "cd69ca697e35f447e55208689de228a2d8acc12fd9b014399a5fbb9601da7082",
+            "writer": "quantum_pricing::additivity::resident_text_keeps_and_prices_the_production_encoder_superset -> fixture() -> write_snapshot for source base/Sprint variants -> production prequantize_turnkey(q4/q8) from those numeric dense snapshots; source numeric Gemma map / Builder.trunk+block map / dc_ae weight_map -> save -> Array::save_safetensors(selected root/component/file); Request text phase -> load_fixture_encoder -> Weights::from_file(SAME selected generated root/text_encoder/gemma-2-2b-it.safetensors)"
           },
           "minimum_collections": 6,
           "minimum_items": 1,
@@ -212253,9 +212253,9 @@
         },
         {
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs",
-            "case_source_sha256": "8aaf5e5d67fb3fc6ec37f41ff0b89b9ddd75cf5689b62c2a85adc6eab07710a1",
-            "writer": "ios_pricing::additivity::resident_text_keeps_and_prices_the_production_encoder_superset -> fixture() -> write_snapshot for source base/Sprint variants -> production prequantize_turnkey(q4/q8) from those numeric dense snapshots; source numeric Gemma map / Builder.trunk+block map / dc_ae weight_map -> save -> Array::save_safetensors(selected root/component/file); prequantize_turnkey -> convert::load_map -> Weights::from_dir/from_paths(SAME numeric dense text_encoder/transformer); Request heavy phase -> load_heavy_with_config -> Weights::from_dir/from_paths(SAME selected generated transformer/vae roots)"
+            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs",
+            "case_source_sha256": "cd69ca697e35f447e55208689de228a2d8acc12fd9b014399a5fbb9601da7082",
+            "writer": "quantum_pricing::additivity::resident_text_keeps_and_prices_the_production_encoder_superset -> fixture() -> write_snapshot for source base/Sprint variants -> production prequantize_turnkey(q4/q8) from those numeric dense snapshots; source numeric Gemma map / Builder.trunk+block map / dc_ae weight_map -> save -> Array::save_safetensors(selected root/component/file); prequantize_turnkey -> convert::load_map -> Weights::from_dir/from_paths(SAME numeric dense text_encoder/transformer); Request heavy phase -> load_heavy_with_config -> Weights::from_dir/from_paths(SAME selected generated transformer/vae roots)"
           },
           "minimum_collections": 14,
           "minimum_items": 1,
@@ -212268,29 +212268,29 @@
           "slot": "generated-trunk-vae-and-converter-views"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/additivity.rs::ios_pricing::additivity::resident_text_keeps_and_prices_the_production_encoder_superset@8aaf5e5d67fb3fc6ec37f41ff0b89b9ddd75cf5689b62c2a85adc6eab07710a1"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/additivity.rs::quantum_pricing::additivity::resident_text_keeps_and_prices_the_production_encoder_superset@cd69ca697e35f447e55208689de228a2d8acc12fd9b014399a5fbb9601da7082"
     }
   },
   {
     "package": "mlx-gen-sana",
     "target": "mlx_gen_sana",
-    "source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/tests.rs",
-    "fqn": "ios_pricing::tests::observed_peak_quantum_per_phase_is_the_priced_one",
+    "source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/tests.rs",
+    "fqn": "quantum_pricing::tests::observed_peak_quantum_per_phase_is_the_priced_one",
     "execution_role": "cpu_child",
     "backend": "cpu",
     "protocol": "model-inference-cpu-child-v1",
     "fixture_identity": {
       "kind": "committed-and-source-defined-miniature",
       "fixture_root": "crates/media/mlx-gen/mlx-gen-sana/tests/fixtures",
-      "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/tests.rs",
+      "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/tests.rs",
       "baseline_revision": "6ced335ad15b3d9ac16ed74df48b2d6852cead87"
     },
     "output_contract": {
       "kind": "existing-test-assertions-and-existing-metrics",
-      "fqn": "ios_pricing::tests::observed_peak_quantum_per_phase_is_the_priced_one",
+      "fqn": "quantum_pricing::tests::observed_peak_quantum_per_phase_is_the_priced_one",
       "extra_render_for_evidence": false
     },
-    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED ios_pricing::tests::observed_peak_quantum_per_phase_is_the_priced_one",
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED quantum_pricing::tests::observed_peak_quantum_per_phase_is_the_priced_one",
     "expected_devices": [
       "mlx-cpu"
     ],
@@ -212306,7 +212306,7 @@
         "lib"
       ]
     },
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/tests.rs",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/tests.rs",
     "cargo_features": [
       "model-inference-proof"
     ],
@@ -212316,9 +212316,9 @@
       "requirements": [
         {
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/tests.rs",
-            "case_source_sha256": "5a8495bb01e9eee8bace84e5b9b7d487e34677d7a08b4c9b98437a019af52382",
-            "writer": "ios_pricing::tests::observed_peak_quantum_per_phase_is_the_priced_one -> observed_peak_quantum_per_phase_is_the_priced_one: root-local numeric gemma_map, quantum Builder.trunk/block map, dc_ae::quantum_proofs::weight_map -> save closures Array::save_safetensors root/{text_encoder,transformer,vae}; SAME root is passed to explicit Weights::from_file/from_dir reads and attempted shape-refused public loaders"
+            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/tests.rs",
+            "case_source_sha256": "498f506aea548dd2620bb0f5af71d8346596e5bf9745fde6acc98b963a8e9920",
+            "writer": "quantum_pricing::tests::observed_peak_quantum_per_phase_is_the_priced_one -> observed_peak_quantum_per_phase_is_the_priced_one: root-local numeric gemma_map, quantum Builder.trunk/block map, dc_ae::quantum_proofs::weight_map -> save closures Array::save_safetensors root/{text_encoder,transformer,vae}; SAME root is passed to explicit Weights::from_file/from_dir reads and attempted shape-refused public loaders"
           },
           "minimum_collections": 2,
           "minimum_items": 1,
@@ -212332,9 +212332,9 @@
         },
         {
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/tests.rs",
-            "case_source_sha256": "5a8495bb01e9eee8bace84e5b9b7d487e34677d7a08b4c9b98437a019af52382",
-            "writer": "ios_pricing::tests::observed_peak_quantum_per_phase_is_the_priced_one -> observed_peak_quantum_per_phase_is_the_priced_one: root-local numeric gemma_map, quantum Builder.trunk/block map, dc_ae::quantum_proofs::weight_map -> save closures Array::save_safetensors root/{text_encoder,transformer,vae}; SAME root is passed to explicit Weights::from_file/from_dir reads and attempted shape-refused public loaders"
+            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/tests.rs",
+            "case_source_sha256": "498f506aea548dd2620bb0f5af71d8346596e5bf9745fde6acc98b963a8e9920",
+            "writer": "quantum_pricing::tests::observed_peak_quantum_per_phase_is_the_priced_one -> observed_peak_quantum_per_phase_is_the_priced_one: root-local numeric gemma_map, quantum Builder.trunk/block map, dc_ae::quantum_proofs::weight_map -> save closures Array::save_safetensors root/{text_encoder,transformer,vae}; SAME root is passed to explicit Weights::from_file/from_dir reads and attempted shape-refused public loaders"
           },
           "minimum_collections": 4,
           "minimum_items": 1,
@@ -212347,7 +212347,7 @@
           "slot": "generated-trunk-vae-and-converter-views"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/src/ios_pricing/tests.rs::ios_pricing::tests::observed_peak_quantum_per_phase_is_the_priced_one@5a8495bb01e9eee8bace84e5b9b7d487e34677d7a08b4c9b98437a019af52382"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/src/quantum_pricing/tests.rs::quantum_pricing::tests::observed_peak_quantum_per_phase_is_the_priced_one@498f506aea548dd2620bb0f5af71d8346596e5bf9745fde6acc98b963a8e9920"
     }
   },
   {
@@ -250464,14 +250464,14 @@
   {
     "package": "mlx-gen-z-image",
     "target": "mlx_gen_z_image",
-    "fqn": "ios_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward",
-    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing.rs",
+    "fqn": "quantum_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward",
+    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing.rs",
     "execution_role": "cpu_child",
     "backend": "cpu",
-    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing.rs; configuration_baseline_source_sha256=c80b65b3513e5507c268c2a1f3abb10c54b2a5e722c7dc463a3445a570d15c43",
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing.rs :: ios_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward and its existing fixture/configuration helpers; defaults and assertions unchanged",
-    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED ios_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED ios_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
-    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED ios_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward",
+    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing.rs; configuration_baseline_source_sha256=c80b65b3513e5507c268c2a1f3abb10c54b2a5e722c7dc463a3445a570d15c43",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing.rs :: quantum_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward and its existing fixture/configuration helpers; defaults and assertions unchanged",
+    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED quantum_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED quantum_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
+    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED quantum_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward",
     "target_kind": "lib",
     "cargo_target_metadata": {
       "name": "mlx_gen_z_image",
@@ -250487,21 +250487,21 @@
     ],
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing.rs::ios_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward@1d1749c350cfca35ce112e3c2de04577b8e362ad34595bc87b1bc641e6b48471",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing.rs::quantum_pricing::load_quantization_header_tests::vae_histories_match_native_ordered_remap_conversion_and_forward@c8938c835664d682972b1a27ad6cbe6f80f2e05c455e0c2f24d1b3efc2859d09",
       "requirements": []
     }
   },
   {
     "package": "mlx-gen-z-image",
     "target": "mlx_gen_z_image",
-    "fqn": "ios_pricing_tests::a_deferred_control_load_packs_only_its_resident_blocks",
-    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
+    "fqn": "quantum_pricing_tests::a_deferred_control_load_packs_only_its_resident_blocks",
+    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
     "execution_role": "cpu_child",
     "backend": "cpu",
-    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs; configuration_baseline_source_sha256=7c74c6fbff9926cb876c8690292f0b3b265eec9070d49a5c6a9bce9c9dd1f191",
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs :: ios_pricing_tests::a_deferred_control_load_packs_only_its_resident_blocks and its existing fixture/configuration helpers; defaults and assertions unchanged",
-    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED ios_pricing_tests::a_deferred_control_load_packs_only_its_resident_blocks; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::a_deferred_control_load_packs_only_its_resident_blocks; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
-    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::a_deferred_control_load_packs_only_its_resident_blocks",
+    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs; configuration_baseline_source_sha256=7c74c6fbff9926cb876c8690292f0b3b265eec9070d49a5c6a9bce9c9dd1f191",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs :: quantum_pricing_tests::a_deferred_control_load_packs_only_its_resident_blocks and its existing fixture/configuration helpers; defaults and assertions unchanged",
+    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED quantum_pricing_tests::a_deferred_control_load_packs_only_its_resident_blocks; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::a_deferred_control_load_packs_only_its_resident_blocks; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
+    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::a_deferred_control_load_packs_only_its_resident_blocks",
     "target_kind": "lib",
     "cargo_target_metadata": {
       "name": "mlx_gen_z_image",
@@ -250517,7 +250517,7 @@
     ],
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs::ios_pricing_tests::a_deferred_control_load_packs_only_its_resident_blocks@2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs::quantum_pricing_tests::a_deferred_control_load_packs_only_its_resident_blocks@6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
       "requirements": [
         {
           "slot": "transformer-weight-collections",
@@ -250530,9 +250530,9 @@
           "required_grade": "reader-binding",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"transformer-weight-collections\", \"written_paths\": [\"<snapshot>/transformer/ (or the packed tier dir for the additivity rows)\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"transformer-weight-collections\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"transformer-weight-collections\", \"written_paths\": [\"<snapshot>/transformer/ (or the packed tier dir for the additivity rows)\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"transformer-weight-collections\"}"
           }
         },
         {
@@ -250546,9 +250546,9 @@
           "required_grade": "reader-binding",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_file\", \"role\": \"model-weights\", \"slot\": \"control-transformer-weights\", \"written_paths\": [\"<snapshot>/control.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"control-transformer-weights\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_file\", \"role\": \"model-weights\", \"slot\": \"control-transformer-weights\", \"written_paths\": [\"<snapshot>/control.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"control-transformer-weights\"}"
           }
         }
       ],
@@ -250562,14 +250562,14 @@
   {
     "package": "mlx-gen-z-image",
     "target": "mlx_gen_z_image",
-    "fqn": "ios_pricing_tests::control_pricing_equals_the_observed_quanta",
-    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
+    "fqn": "quantum_pricing_tests::control_pricing_equals_the_observed_quanta",
+    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
     "execution_role": "cpu_child",
     "backend": "cpu",
-    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs; configuration_baseline_source_sha256=7c74c6fbff9926cb876c8690292f0b3b265eec9070d49a5c6a9bce9c9dd1f191",
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs :: ios_pricing_tests::control_pricing_equals_the_observed_quanta and its existing fixture/configuration helpers; defaults and assertions unchanged",
-    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED ios_pricing_tests::control_pricing_equals_the_observed_quanta; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::control_pricing_equals_the_observed_quanta; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
-    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::control_pricing_equals_the_observed_quanta",
+    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs; configuration_baseline_source_sha256=7c74c6fbff9926cb876c8690292f0b3b265eec9070d49a5c6a9bce9c9dd1f191",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs :: quantum_pricing_tests::control_pricing_equals_the_observed_quanta and its existing fixture/configuration helpers; defaults and assertions unchanged",
+    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED quantum_pricing_tests::control_pricing_equals_the_observed_quanta; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::control_pricing_equals_the_observed_quanta; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
+    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::control_pricing_equals_the_observed_quanta",
     "target_kind": "lib",
     "cargo_target_metadata": {
       "name": "mlx_gen_z_image",
@@ -250585,7 +250585,7 @@
     ],
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs::ios_pricing_tests::control_pricing_equals_the_observed_quanta@2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs::quantum_pricing_tests::control_pricing_equals_the_observed_quanta@6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
       "requirements": [
         {
           "slot": "text-encoder-retained-source",
@@ -250598,9 +250598,9 @@
           "required_grade": "validated-content",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"validated-content\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"gen-core::ValidatedEncoderSource::read_unchanged\", \"role\": \"artifact-input\", \"slot\": \"text-encoder-retained-source\", \"written_paths\": [\"<snapshot>/text_encoder/model.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"text-encoder-retained-source\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"validated-content\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"gen-core::ValidatedEncoderSource::read_unchanged\", \"role\": \"artifact-input\", \"slot\": \"text-encoder-retained-source\", \"written_paths\": [\"<snapshot>/text_encoder/model.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"text-encoder-retained-source\"}"
           }
         },
         {
@@ -250614,9 +250614,9 @@
           "required_grade": "reader-binding",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"text-encoder-weight-collections\", \"written_paths\": [\"<snapshot>/text_encoder/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"text-encoder-weight-collections\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"text-encoder-weight-collections\", \"written_paths\": [\"<snapshot>/text_encoder/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"text-encoder-weight-collections\"}"
           }
         },
         {
@@ -250630,9 +250630,9 @@
           "required_grade": "reader-binding",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"transformer-weight-collections\", \"written_paths\": [\"<snapshot>/transformer/ (or the packed tier dir for the additivity rows)\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"transformer-weight-collections\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"transformer-weight-collections\", \"written_paths\": [\"<snapshot>/transformer/ (or the packed tier dir for the additivity rows)\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"transformer-weight-collections\"}"
           }
         },
         {
@@ -250646,9 +250646,9 @@
           "required_grade": "reader-binding",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"vae-weight-collections\", \"written_paths\": [\"<snapshot>/vae/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"vae-weight-collections\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"vae-weight-collections\", \"written_paths\": [\"<snapshot>/vae/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"vae-weight-collections\"}"
           }
         },
         {
@@ -250662,126 +250662,9 @@
           "required_grade": "reader-binding",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_file\", \"role\": \"model-weights\", \"slot\": \"control-transformer-weights\", \"written_paths\": [\"<snapshot>/control.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"control-transformer-weights\"}"
-          }
-        }
-      ],
-      "reader_roles": {
-        "gen-core::ValidatedEncoderSource::read_unchanged": "artifact-input",
-        "mlx-gen::Weights::from_file": "model-weights",
-        "mlx-gen::Weights::from_paths": "model-weights"
-      },
-      "case_generated_inputs": true
-    }
-  },
-  {
-    "package": "mlx-gen-z-image",
-    "target": "mlx_gen_z_image",
-    "fqn": "ios_pricing_tests::control_reference_pricing_equals_the_observed_quanta",
-    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-    "execution_role": "cpu_child",
-    "backend": "cpu",
-    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs; configuration_baseline_source_sha256=7c74c6fbff9926cb876c8690292f0b3b265eec9070d49a5c6a9bce9c9dd1f191",
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs :: ios_pricing_tests::control_reference_pricing_equals_the_observed_quanta and its existing fixture/configuration helpers; defaults and assertions unchanged",
-    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED ios_pricing_tests::control_reference_pricing_equals_the_observed_quanta; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::control_reference_pricing_equals_the_observed_quanta; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
-    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::control_reference_pricing_equals_the_observed_quanta",
-    "target_kind": "lib",
-    "cargo_target_metadata": {
-      "name": "mlx_gen_z_image",
-      "kind": [
-        "lib"
-      ],
-      "crate_types": [
-        "lib"
-      ]
-    },
-    "cargo_features": [
-      "model-inference-proof"
-    ],
-    "input_contract": {
-      "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs::ios_pricing_tests::control_reference_pricing_equals_the_observed_quanta@2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-      "requirements": [
-        {
-          "slot": "text-encoder-retained-source",
-          "role": "artifact-input",
-          "readers": [
-            "gen-core::ValidatedEncoderSource::read_unchanged"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "validated-content",
-          "scope": "case",
-          "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"validated-content\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"gen-core::ValidatedEncoderSource::read_unchanged\", \"role\": \"artifact-input\", \"slot\": \"text-encoder-retained-source\", \"written_paths\": [\"<snapshot>/text_encoder/model.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"text-encoder-retained-source\"}"
-          }
-        },
-        {
-          "slot": "text-encoder-weight-collections",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_paths"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case",
-          "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"text-encoder-weight-collections\", \"written_paths\": [\"<snapshot>/text_encoder/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"text-encoder-weight-collections\"}"
-          }
-        },
-        {
-          "slot": "transformer-weight-collections",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_paths"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case",
-          "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"transformer-weight-collections\", \"written_paths\": [\"<snapshot>/transformer/ (or the packed tier dir for the additivity rows)\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"transformer-weight-collections\"}"
-          }
-        },
-        {
-          "slot": "vae-weight-collections",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_paths"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case",
-          "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"vae-weight-collections\", \"written_paths\": [\"<snapshot>/vae/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"vae-weight-collections\"}"
-          }
-        },
-        {
-          "slot": "control-transformer-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case",
-          "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_file\", \"role\": \"model-weights\", \"slot\": \"control-transformer-weights\", \"written_paths\": [\"<snapshot>/control.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"control-transformer-weights\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_file\", \"role\": \"model-weights\", \"slot\": \"control-transformer-weights\", \"written_paths\": [\"<snapshot>/control.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"control-transformer-weights\"}"
           }
         }
       ],
@@ -250796,14 +250679,14 @@
   {
     "package": "mlx-gen-z-image",
     "target": "mlx_gen_z_image",
-    "fqn": "ios_pricing_tests::encoder_carry_matches_ordinary_and_streamed_run_finish_chronology",
-    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
+    "fqn": "quantum_pricing_tests::control_reference_pricing_equals_the_observed_quanta",
+    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
     "execution_role": "cpu_child",
     "backend": "cpu",
-    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs; configuration_baseline_source_sha256=7c74c6fbff9926cb876c8690292f0b3b265eec9070d49a5c6a9bce9c9dd1f191",
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs :: ios_pricing_tests::encoder_carry_matches_ordinary_and_streamed_run_finish_chronology and its existing fixture/configuration helpers; defaults and assertions unchanged",
-    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED ios_pricing_tests::encoder_carry_matches_ordinary_and_streamed_run_finish_chronology; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::encoder_carry_matches_ordinary_and_streamed_run_finish_chronology; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
-    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::encoder_carry_matches_ordinary_and_streamed_run_finish_chronology",
+    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs; configuration_baseline_source_sha256=7c74c6fbff9926cb876c8690292f0b3b265eec9070d49a5c6a9bce9c9dd1f191",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs :: quantum_pricing_tests::control_reference_pricing_equals_the_observed_quanta and its existing fixture/configuration helpers; defaults and assertions unchanged",
+    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED quantum_pricing_tests::control_reference_pricing_equals_the_observed_quanta; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::control_reference_pricing_equals_the_observed_quanta; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
+    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::control_reference_pricing_equals_the_observed_quanta",
     "target_kind": "lib",
     "cargo_target_metadata": {
       "name": "mlx_gen_z_image",
@@ -250819,7 +250702,7 @@
     ],
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs::ios_pricing_tests::encoder_carry_matches_ordinary_and_streamed_run_finish_chronology@2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs::quantum_pricing_tests::control_reference_pricing_equals_the_observed_quanta@6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
       "requirements": [
         {
           "slot": "text-encoder-retained-source",
@@ -250832,9 +250715,9 @@
           "required_grade": "validated-content",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"validated-content\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"gen-core::ValidatedEncoderSource::read_unchanged\", \"role\": \"artifact-input\", \"slot\": \"text-encoder-retained-source\", \"written_paths\": [\"<snapshot>/text_encoder/model.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"text-encoder-retained-source\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"validated-content\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"gen-core::ValidatedEncoderSource::read_unchanged\", \"role\": \"artifact-input\", \"slot\": \"text-encoder-retained-source\", \"written_paths\": [\"<snapshot>/text_encoder/model.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"text-encoder-retained-source\"}"
           }
         },
         {
@@ -250848,77 +250731,9 @@
           "required_grade": "reader-binding",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"text-encoder-weight-collections\", \"written_paths\": [\"<snapshot>/text_encoder/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"text-encoder-weight-collections\"}"
-          }
-        }
-      ],
-      "reader_roles": {
-        "gen-core::ValidatedEncoderSource::read_unchanged": "artifact-input",
-        "mlx-gen::Weights::from_paths": "model-weights"
-      },
-      "case_generated_inputs": true
-    }
-  },
-  {
-    "package": "mlx-gen-z-image",
-    "target": "mlx_gen_z_image",
-    "fqn": "ios_pricing_tests::reference_pricing_equals_the_observed_quanta",
-    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-    "execution_role": "cpu_child",
-    "backend": "cpu",
-    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs; configuration_baseline_source_sha256=7c74c6fbff9926cb876c8690292f0b3b265eec9070d49a5c6a9bce9c9dd1f191",
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs :: ios_pricing_tests::reference_pricing_equals_the_observed_quanta and its existing fixture/configuration helpers; defaults and assertions unchanged",
-    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED ios_pricing_tests::reference_pricing_equals_the_observed_quanta; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::reference_pricing_equals_the_observed_quanta; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
-    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::reference_pricing_equals_the_observed_quanta",
-    "target_kind": "lib",
-    "cargo_target_metadata": {
-      "name": "mlx_gen_z_image",
-      "kind": [
-        "lib"
-      ],
-      "crate_types": [
-        "lib"
-      ]
-    },
-    "cargo_features": [
-      "model-inference-proof"
-    ],
-    "input_contract": {
-      "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs::ios_pricing_tests::reference_pricing_equals_the_observed_quanta@2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-      "requirements": [
-        {
-          "slot": "text-encoder-retained-source",
-          "role": "artifact-input",
-          "readers": [
-            "gen-core::ValidatedEncoderSource::read_unchanged"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "validated-content",
-          "scope": "case",
-          "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"validated-content\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"gen-core::ValidatedEncoderSource::read_unchanged\", \"role\": \"artifact-input\", \"slot\": \"text-encoder-retained-source\", \"written_paths\": [\"<snapshot>/text_encoder/model.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"text-encoder-retained-source\"}"
-          }
-        },
-        {
-          "slot": "text-encoder-weight-collections",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_paths"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case",
-          "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"text-encoder-weight-collections\", \"written_paths\": [\"<snapshot>/text_encoder/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"text-encoder-weight-collections\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"text-encoder-weight-collections\", \"written_paths\": [\"<snapshot>/text_encoder/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"text-encoder-weight-collections\"}"
           }
         },
         {
@@ -250932,9 +250747,9 @@
           "required_grade": "reader-binding",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"transformer-weight-collections\", \"written_paths\": [\"<snapshot>/transformer/ (or the packed tier dir for the additivity rows)\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"transformer-weight-collections\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"transformer-weight-collections\", \"written_paths\": [\"<snapshot>/transformer/ (or the packed tier dir for the additivity rows)\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"transformer-weight-collections\"}"
           }
         },
         {
@@ -250948,14 +250763,31 @@
           "required_grade": "reader-binding",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"vae-weight-collections\", \"written_paths\": [\"<snapshot>/vae/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"vae-weight-collections\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"vae-weight-collections\", \"written_paths\": [\"<snapshot>/vae/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"vae-weight-collections\"}"
+          }
+        },
+        {
+          "slot": "control-transformer-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case",
+          "case_generated_write_read": {
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_file\", \"role\": \"model-weights\", \"slot\": \"control-transformer-weights\", \"written_paths\": [\"<snapshot>/control.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"control-transformer-weights\"}"
           }
         }
       ],
       "reader_roles": {
         "gen-core::ValidatedEncoderSource::read_unchanged": "artifact-input",
+        "mlx-gen::Weights::from_file": "model-weights",
         "mlx-gen::Weights::from_paths": "model-weights"
       },
       "case_generated_inputs": true
@@ -250964,14 +250796,14 @@
   {
     "package": "mlx-gen-z-image",
     "target": "mlx_gen_z_image",
-    "fqn": "ios_pricing_tests::text_pricing_equals_the_observed_quanta",
-    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
+    "fqn": "quantum_pricing_tests::encoder_carry_matches_ordinary_and_streamed_run_finish_chronology",
+    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
     "execution_role": "cpu_child",
     "backend": "cpu",
-    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs; configuration_baseline_source_sha256=7c74c6fbff9926cb876c8690292f0b3b265eec9070d49a5c6a9bce9c9dd1f191",
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs :: ios_pricing_tests::text_pricing_equals_the_observed_quanta and its existing fixture/configuration helpers; defaults and assertions unchanged",
-    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED ios_pricing_tests::text_pricing_equals_the_observed_quanta; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::text_pricing_equals_the_observed_quanta; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
-    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::text_pricing_equals_the_observed_quanta",
+    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs; configuration_baseline_source_sha256=7c74c6fbff9926cb876c8690292f0b3b265eec9070d49a5c6a9bce9c9dd1f191",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs :: quantum_pricing_tests::encoder_carry_matches_ordinary_and_streamed_run_finish_chronology and its existing fixture/configuration helpers; defaults and assertions unchanged",
+    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED quantum_pricing_tests::encoder_carry_matches_ordinary_and_streamed_run_finish_chronology; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::encoder_carry_matches_ordinary_and_streamed_run_finish_chronology; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
+    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::encoder_carry_matches_ordinary_and_streamed_run_finish_chronology",
     "target_kind": "lib",
     "cargo_target_metadata": {
       "name": "mlx_gen_z_image",
@@ -250987,7 +250819,7 @@
     ],
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs::ios_pricing_tests::text_pricing_equals_the_observed_quanta@2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs::quantum_pricing_tests::encoder_carry_matches_ordinary_and_streamed_run_finish_chronology@6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
       "requirements": [
         {
           "slot": "text-encoder-retained-source",
@@ -251000,9 +250832,9 @@
           "required_grade": "validated-content",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"validated-content\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"gen-core::ValidatedEncoderSource::read_unchanged\", \"role\": \"artifact-input\", \"slot\": \"text-encoder-retained-source\", \"written_paths\": [\"<snapshot>/text_encoder/model.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"text-encoder-retained-source\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"validated-content\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"gen-core::ValidatedEncoderSource::read_unchanged\", \"role\": \"artifact-input\", \"slot\": \"text-encoder-retained-source\", \"written_paths\": [\"<snapshot>/text_encoder/model.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"text-encoder-retained-source\"}"
           }
         },
         {
@@ -251016,41 +250848,9 @@
           "required_grade": "reader-binding",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"text-encoder-weight-collections\", \"written_paths\": [\"<snapshot>/text_encoder/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"text-encoder-weight-collections\"}"
-          }
-        },
-        {
-          "slot": "transformer-weight-collections",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_paths"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case",
-          "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"transformer-weight-collections\", \"written_paths\": [\"<snapshot>/transformer/ (or the packed tier dir for the additivity rows)\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"transformer-weight-collections\"}"
-          }
-        },
-        {
-          "slot": "vae-weight-collections",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_paths"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case",
-          "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"vae-weight-collections\", \"written_paths\": [\"<snapshot>/vae/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"vae-weight-collections\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"text-encoder-weight-collections\", \"written_paths\": [\"<snapshot>/text_encoder/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"text-encoder-weight-collections\"}"
           }
         }
       ],
@@ -251064,14 +250864,14 @@
   {
     "package": "mlx-gen-z-image",
     "target": "mlx_gen_z_image",
-    "fqn": "ios_pricing_tests::untiled_reference_pricing_equals_the_observed_quanta",
-    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
+    "fqn": "quantum_pricing_tests::reference_pricing_equals_the_observed_quanta",
+    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
     "execution_role": "cpu_child",
     "backend": "cpu",
-    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs; configuration_baseline_source_sha256=7c74c6fbff9926cb876c8690292f0b3b265eec9070d49a5c6a9bce9c9dd1f191",
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs :: ios_pricing_tests::untiled_reference_pricing_equals_the_observed_quanta and its existing fixture/configuration helpers; defaults and assertions unchanged",
-    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED ios_pricing_tests::untiled_reference_pricing_equals_the_observed_quanta; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::untiled_reference_pricing_equals_the_observed_quanta; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
-    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED ios_pricing_tests::untiled_reference_pricing_equals_the_observed_quanta",
+    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs; configuration_baseline_source_sha256=7c74c6fbff9926cb876c8690292f0b3b265eec9070d49a5c6a9bce9c9dd1f191",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs :: quantum_pricing_tests::reference_pricing_equals_the_observed_quanta and its existing fixture/configuration helpers; defaults and assertions unchanged",
+    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED quantum_pricing_tests::reference_pricing_equals_the_observed_quanta; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::reference_pricing_equals_the_observed_quanta; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
+    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::reference_pricing_equals_the_observed_quanta",
     "target_kind": "lib",
     "cargo_target_metadata": {
       "name": "mlx_gen_z_image",
@@ -251087,7 +250887,7 @@
     ],
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs::ios_pricing_tests::untiled_reference_pricing_equals_the_observed_quanta@2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs::quantum_pricing_tests::reference_pricing_equals_the_observed_quanta@6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
       "requirements": [
         {
           "slot": "text-encoder-retained-source",
@@ -251100,9 +250900,9 @@
           "required_grade": "validated-content",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"validated-content\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"gen-core::ValidatedEncoderSource::read_unchanged\", \"role\": \"artifact-input\", \"slot\": \"text-encoder-retained-source\", \"written_paths\": [\"<snapshot>/text_encoder/model.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"text-encoder-retained-source\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"validated-content\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"gen-core::ValidatedEncoderSource::read_unchanged\", \"role\": \"artifact-input\", \"slot\": \"text-encoder-retained-source\", \"written_paths\": [\"<snapshot>/text_encoder/model.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"text-encoder-retained-source\"}"
           }
         },
         {
@@ -251116,9 +250916,9 @@
           "required_grade": "reader-binding",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"text-encoder-weight-collections\", \"written_paths\": [\"<snapshot>/text_encoder/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"text-encoder-weight-collections\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"text-encoder-weight-collections\", \"written_paths\": [\"<snapshot>/text_encoder/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"text-encoder-weight-collections\"}"
           }
         },
         {
@@ -251132,9 +250932,9 @@
           "required_grade": "reader-binding",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"transformer-weight-collections\", \"written_paths\": [\"<snapshot>/transformer/ (or the packed tier dir for the additivity rows)\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"transformer-weight-collections\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"transformer-weight-collections\", \"written_paths\": [\"<snapshot>/transformer/ (or the packed tier dir for the additivity rows)\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"transformer-weight-collections\"}"
           }
         },
         {
@@ -251148,9 +250948,209 @@
           "required_grade": "reader-binding",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs",
-            "case_source_sha256": "2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"vae-weight-collections\", \"written_paths\": [\"<snapshot>/vae/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 284, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10170, 10241]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 288, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/ios_pricing_tests.rs\", \"source_sha256\": \"2b1a156d427aaf77c6fa70e9362d8f2e88f20681aff45353b2b0b450cf6928fa\", \"span_bytes\": [10333, 16665]}}, \"slot\": \"vae-weight-collections\"}"
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"vae-weight-collections\", \"written_paths\": [\"<snapshot>/vae/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"vae-weight-collections\"}"
+          }
+        }
+      ],
+      "reader_roles": {
+        "gen-core::ValidatedEncoderSource::read_unchanged": "artifact-input",
+        "mlx-gen::Weights::from_paths": "model-weights"
+      },
+      "case_generated_inputs": true
+    }
+  },
+  {
+    "package": "mlx-gen-z-image",
+    "target": "mlx_gen_z_image",
+    "fqn": "quantum_pricing_tests::text_pricing_equals_the_observed_quanta",
+    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+    "execution_role": "cpu_child",
+    "backend": "cpu",
+    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs; configuration_baseline_source_sha256=7c74c6fbff9926cb876c8690292f0b3b265eec9070d49a5c6a9bce9c9dd1f191",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs :: quantum_pricing_tests::text_pricing_equals_the_observed_quanta and its existing fixture/configuration helpers; defaults and assertions unchanged",
+    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED quantum_pricing_tests::text_pricing_equals_the_observed_quanta; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::text_pricing_equals_the_observed_quanta; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
+    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::text_pricing_equals_the_observed_quanta",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_gen_z_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs::quantum_pricing_tests::text_pricing_equals_the_observed_quanta@6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+      "requirements": [
+        {
+          "slot": "text-encoder-retained-source",
+          "role": "artifact-input",
+          "readers": [
+            "gen-core::ValidatedEncoderSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "validated-content",
+          "scope": "case",
+          "case_generated_write_read": {
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"validated-content\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"gen-core::ValidatedEncoderSource::read_unchanged\", \"role\": \"artifact-input\", \"slot\": \"text-encoder-retained-source\", \"written_paths\": [\"<snapshot>/text_encoder/model.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"text-encoder-retained-source\"}"
+          }
+        },
+        {
+          "slot": "text-encoder-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case",
+          "case_generated_write_read": {
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"text-encoder-weight-collections\", \"written_paths\": [\"<snapshot>/text_encoder/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"text-encoder-weight-collections\"}"
+          }
+        },
+        {
+          "slot": "transformer-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case",
+          "case_generated_write_read": {
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"transformer-weight-collections\", \"written_paths\": [\"<snapshot>/transformer/ (or the packed tier dir for the additivity rows)\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"transformer-weight-collections\"}"
+          }
+        },
+        {
+          "slot": "vae-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case",
+          "case_generated_write_read": {
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"vae-weight-collections\", \"written_paths\": [\"<snapshot>/vae/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"vae-weight-collections\"}"
+          }
+        }
+      ],
+      "reader_roles": {
+        "gen-core::ValidatedEncoderSource::read_unchanged": "artifact-input",
+        "mlx-gen::Weights::from_paths": "model-weights"
+      },
+      "case_generated_inputs": true
+    }
+  },
+  {
+    "package": "mlx-gen-z-image",
+    "target": "mlx_gen_z_image",
+    "fqn": "quantum_pricing_tests::untiled_reference_pricing_equals_the_observed_quanta",
+    "source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+    "execution_role": "cpu_child",
+    "backend": "cpu",
+    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs; configuration_baseline_source_sha256=7c74c6fbff9926cb876c8690292f0b3b265eec9070d49a5c6a9bce9c9dd1f191",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs :: quantum_pricing_tests::untiled_reference_pricing_equals_the_observed_quanta and its existing fixture/configuration helpers; defaults and assertions unchanged",
+    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED quantum_pricing_tests::untiled_reference_pricing_equals_the_observed_quanta; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::untiled_reference_pricing_equals_the_observed_quanta; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
+    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED quantum_pricing_tests::untiled_reference_pricing_equals_the_observed_quanta",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_gen_z_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs::quantum_pricing_tests::untiled_reference_pricing_equals_the_observed_quanta@6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+      "requirements": [
+        {
+          "slot": "text-encoder-retained-source",
+          "role": "artifact-input",
+          "readers": [
+            "gen-core::ValidatedEncoderSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "validated-content",
+          "scope": "case",
+          "case_generated_write_read": {
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"validated-content\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"gen-core::ValidatedEncoderSource::read_unchanged\", \"role\": \"artifact-input\", \"slot\": \"text-encoder-retained-source\", \"written_paths\": [\"<snapshot>/text_encoder/model.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"text-encoder-retained-source\"}"
+          }
+        },
+        {
+          "slot": "text-encoder-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case",
+          "case_generated_write_read": {
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"text-encoder-weight-collections\", \"written_paths\": [\"<snapshot>/text_encoder/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"text-encoder-weight-collections\"}"
+          }
+        },
+        {
+          "slot": "transformer-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case",
+          "case_generated_write_read": {
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"transformer-weight-collections\", \"written_paths\": [\"<snapshot>/transformer/ (or the packed tier dir for the additivity rows)\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"transformer-weight-collections\"}"
+          }
+        },
+        {
+          "slot": "vae-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case",
+          "case_generated_write_read": {
+            "case_source": "crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs",
+            "case_source_sha256": "6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321",
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"IOS_SNAP_ZIMAGE\", \"reader\": \"mlx-gen::Weights::from_paths\", \"role\": \"model-weights\", \"slot\": \"vae-weight-collections\", \"written_paths\": [\"<snapshot>/vae/\"]}, \"exact_mapper_writer_read_group\": {\"entry\": {\"function\": \"snapshot\", \"line\": 286, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10158, 10266]}, \"writer\": {\"function\": \"snapshot_with_control_storage\", \"line\": 290, \"source\": \"crates/media/mlx-gen/mlx-gen-z-image/src/quantum_pricing_tests.rs\", \"source_sha256\": \"6931fc26511beb64fd486cb9502b082910621156fd081358e0856c7f9f53f321\", \"span_bytes\": [10268, 16694]}}, \"slot\": \"vae-weight-collections\"}"
           }
         }
       ],

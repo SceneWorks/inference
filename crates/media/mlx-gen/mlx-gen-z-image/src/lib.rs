@@ -25,7 +25,7 @@ pub mod control_transformer_block;
 pub mod convert;
 pub mod feed_forward;
 pub mod final_layer;
-pub mod ios_pricing;
+pub mod quantum_pricing;
 mod residency;
 // Shared memory-strategy contract adoption (SC-15449) + the SC-15615 rung-3 finding.
 pub mod loader;
@@ -41,9 +41,9 @@ pub mod sampling;
 // iOS execution-quantum labels and counted prices (epic 16774, sc-26433).
 #[cfg(all(test, target_os = "macos"))]
 mod ios_additivity_tests;
-#[cfg(all(test, target_os = "macos"))]
-mod ios_pricing_tests;
 pub(crate) mod quantum;
+#[cfg(all(test, target_os = "macos"))]
+mod quantum_pricing_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod quantum_proofs;
 #[cfg(all(test, target_os = "macos"))]

@@ -219,6 +219,36 @@ mod tests {
         )
         self.assertEqual(guard.check(root), [])
 
+    def test_per_family_ios_pricing_paths_and_modules_are_rejected(self) -> None:
+        rejected_cases = (
+            ("crates/media/mlx-gen/mlx-gen-demo/src/ios_pricing.rs", "pub fn price() {}\n"),
+            ("crates/media/mlx-gen/mlx-gen-demo/src/ios_pricing/sub.rs", "pub fn sub() {}\n"),
+            ("crates/media/mlx-gen/mlx-gen-demo/src/ios_pricing_tests.rs", "#[test]\nfn t() {}\n"),
+            ("crates/media/mlx-gen/mlx-gen-demo/src/lib.rs", "pub mod ios_pricing;\n"),
+            ("crates/media/mlx-gen/mlx-gen-demo/src/lib.rs", "#[cfg(test)]\nmod ios_pricing {}\n"),
+        )
+        for rel, body in rejected_cases:
+            root = self.tree({**VALID_CANONICAL_FILES, rel: body})
+            violations = guard.check(root)
+            self.assertTrue(
+                violations and all("[per-family-ios-pricing]" in v for v in violations),
+                (rel, body, violations),
+            )
+
+        allowed = self.tree(
+            {
+                **VALID_CANONICAL_FILES,
+                "crates/media/mlx-gen/src/ios_pricing.rs": "pub struct IosPricing;\n",
+                "crates/media/mlx-gen/src/ios_pricing/plan.rs": "pub fn project() {}\n",
+                "crates/media/mlx-gen/mlx-gen-demo/src/quantum_pricing.rs": (
+                    "use mlx_gen::ios_pricing::IosPricing;\n"
+                    "// mod ios_pricing;\n"
+                    "const NOTE: &str = \"ios_pricing.rs\";\n"
+                ),
+            }
+        )
+        self.assertEqual(guard.check(allowed), [])
+
 
 if __name__ == "__main__":
     unittest.main()

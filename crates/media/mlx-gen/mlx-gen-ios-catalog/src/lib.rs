@@ -88,6 +88,7 @@ pub use layout::{
     architecture_digest, artifact_layout_digest, capture_artifact_stem, configured_variant_digest,
     hex,
 };
+pub use mlx_gen::gen_core::RequestLiveSetPlan;
 pub use mlx_gen::ios_pricing::{
     IosCallbackHost, IosExecutionFacts, IosExecutionStream, IosMemoryBaseline, IosMemoryCoordinate,
     IosMemoryDomain, IosNativeRetirementExecution,
@@ -95,7 +96,7 @@ pub use mlx_gen::ios_pricing::{
 /// The bounded-quantum mechanism (live headroom before every graph): a capture reads
 /// `take_refusal()` from it, and host fixtures use its CPU diagnostic headroom.
 pub use mlx_gen::ios_quantum;
-pub use mlx_gen_sana::ios_pricing::CaptureObservationPlan as SanaCaptureObservationPlan;
+pub use mlx_gen_sana::quantum_pricing::CaptureObservationPlan as SanaCaptureObservationPlan;
 pub use refusal::{AdmissionError, AdmissionResult, Refusal, RefusalKind};
 
 use mlx_gen::gen_core::{
@@ -162,7 +163,7 @@ pub const IOS_OFFLOAD_POLICY: OffloadPolicy = OffloadPolicy::Sequential;
 /// `docs/evidence/ios-process-limit-2026-10-26/`. Live headroom, reviewed measured demand plus
 /// margin, source/device/OS compatibility and quantum guards remain required; absent model
 /// evidence still refuses. Other devices/OS builds do not inherit a measured fit from this limit.
-pub const IOS_MEMORY_BUDGET_MIB: u32 = 6144;
+pub const IOS_MEMORY_BUDGET_MIB: u32 = mlx_gen::gen_core::IOS_APP_MEMORY_CAP_MIB;
 
 /// The square output edges (px) every iOS default must fit at.
 pub const IOS_IMAGE_EDGES: &[u32] = &[512, 1024];

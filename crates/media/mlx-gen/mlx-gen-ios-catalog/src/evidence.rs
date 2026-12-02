@@ -214,7 +214,7 @@ impl EvidenceKey {
         if matches!(self.provider.as_str(), "sana_1600m" | "sana_sprint_1600m")
             && self
                 .execution
-                .ends_with(mlx_gen_sana::ios_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX)
+                .ends_with(mlx_gen_sana::quantum_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX)
         {
             variant.push_str("/sana-native-retirement-v1");
         }
@@ -396,7 +396,8 @@ pub(crate) fn validate_sana_capture_program(
     if !matches!(provider, "sana_1600m" | "sana_sprint_1600m") {
         return Ok(());
     }
-    let tagged = execution.ends_with(mlx_gen_sana::ios_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX);
+    let tagged =
+        execution.ends_with(mlx_gen_sana::quantum_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX);
     let mut start = None;
     let mut end = None;
     for mark in &coverage.marks {
@@ -444,8 +445,8 @@ pub(crate) fn validate_sana_capture_program(
     let quantum = quantum.ok_or("successful native SANA claim lacks actual checked receipts")?;
     // Reuse the SAME source-owned receipt validator through borrowed views;
     // no metadata/media clone, duplicate protocol, invented epoch or unsafe cast.
-    use mlx_gen_sana::ios_pricing::{RetirementCheckView, RetirementMetadataView};
-    mlx_gen_sana::ios_pricing::validate_retirement_receipts(
+    use mlx_gen_sana::quantum_pricing::{RetirementCheckView, RetirementMetadataView};
+    mlx_gen_sana::quantum_pricing::validate_retirement_receipts(
         coverage.marks.len(),
         |index| {
             coverage
@@ -1841,7 +1842,7 @@ mod tests {
         let provider = "sana_1600m";
         let execution = format!(
             "ordinary{}",
-            mlx_gen_sana::ios_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX
+            mlx_gen_sana::quantum_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX
         );
         let mut metadata = SamplingCoverage::default();
         let cache = [
@@ -1875,7 +1876,7 @@ mod tests {
                 ],
             )
             .unwrap();
-        let label = mlx_gen_sana::ios_pricing::GEMMA_LABELS[0];
+        let label = mlx_gen_sana::quantum_pricing::GEMMA_LABELS[0];
         let label_id = mlx_gen::ios_quantum::retirement_label_id(label);
         let pre = metadata
             .record(

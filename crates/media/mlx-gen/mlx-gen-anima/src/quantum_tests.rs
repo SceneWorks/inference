@@ -1948,7 +1948,7 @@ fn phase_boundary_materializations_are_guarded() {
 /// through declares, is attributed to a phase.
 #[test]
 fn every_quantum_label_maps_to_a_phase() {
-    use crate::ios_pricing::ios_quantum_phase;
+    use crate::quantum_pricing::ios_quantum_phase;
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut sources: Vec<std::path::PathBuf> = std::fs::read_dir(manifest.join("src"))
         .unwrap()
@@ -2223,7 +2223,7 @@ fn ios_pricing_equals_the_checked_quanta_on_the_production_path() {
         eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED quantum_tests::ios_pricing_equals_the_checked_quanta_on_the_production_path");
         return;
     }
-    use crate::ios_pricing::{
+    use crate::quantum_pricing::{
         fold, ios_quantum_phase, price_quanta, snapshot_facts, AnimaPricingWork,
     };
     use mlx_gen::gen_core::MemoryStrategy;
@@ -2422,7 +2422,9 @@ fn reachable_sizes_prediction() {
     if !in_cpu_child("reachable_sizes_prediction") {
         return;
     }
-    use crate::ios_pricing::{fold, ios_pricing, price_quanta, snapshot_facts, AnimaPricingWork};
+    use crate::quantum_pricing::{
+        fold, ios_pricing, price_quanta, snapshot_facts, AnimaPricingWork,
+    };
     use mlx_gen::gen_core::{MemoryGeometry, MemoryMode, MemoryStrategy, MemoryStrategySupport};
     use mlx_gen::ios_pricing::IosPricingRequest;
     use mlx_gen::{LoadShape, LoadSpec, OffloadPolicy, Quant};

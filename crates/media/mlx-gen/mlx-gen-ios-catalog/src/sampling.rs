@@ -62,9 +62,9 @@ fn safe_token(prefix: &str, raw: &str) -> String {
 /// An Iris payload-free anchor's recorded native replay token, parsed exactly as
 /// [`price_metadata`] parses it for the same provider.
 pub(crate) enum IrisAnchorReplay {
-    Generation(mlx_gen_iris::ios_pricing::SamplingToken),
-    Restoration(mlx_gen_iris::ios_pricing::RestorationToken),
-    Depth(mlx_gen_iris::ios_pricing::DepthToken),
+    Generation(mlx_gen_iris::quantum_pricing::SamplingToken),
+    Restoration(mlx_gen_iris::quantum_pricing::RestorationToken),
+    Depth(mlx_gen_iris::quantum_pricing::DepthToken),
 }
 
 impl IrisAnchorReplay {
@@ -83,24 +83,26 @@ impl IrisAnchorReplay {
 
     fn from_native(provider: &str, token: &str) -> Result<Self> {
         Ok(match provider {
-            "iris_3b" => {
-                Self::Generation(mlx_gen_iris::ios_pricing::SamplingToken::from_token(token)?)
-            }
-            crate::ios_admission::IRIS_RESTORE_ID => Self::Restoration(
-                mlx_gen_iris::ios_pricing::RestorationToken::from_token(token)?,
+            "iris_3b" => Self::Generation(
+                mlx_gen_iris::quantum_pricing::SamplingToken::from_token(token)?,
             ),
-            crate::ios_admission::IRIS_DEPTH_ID => {
-                Self::Depth(mlx_gen_iris::ios_pricing::DepthToken::from_token(token)?)
-            }
+            crate::ios_admission::IRIS_RESTORE_ID => Self::Restoration(
+                mlx_gen_iris::quantum_pricing::RestorationToken::from_token(token)?,
+            ),
+            crate::ios_admission::IRIS_DEPTH_ID => Self::Depth(
+                mlx_gen_iris::quantum_pricing::DepthToken::from_token(token)?,
+            ),
             _ => return Err(unsupported(provider)),
         })
     }
 
-    pub(crate) fn as_replay(&self) -> mlx_gen_iris::ios_pricing::IrisReplay<'_> {
+    pub(crate) fn as_replay(&self) -> mlx_gen_iris::quantum_pricing::IrisReplay<'_> {
         match self {
-            Self::Generation(token) => mlx_gen_iris::ios_pricing::IrisReplay::Generation(token),
-            Self::Restoration(token) => mlx_gen_iris::ios_pricing::IrisReplay::Restoration(token),
-            Self::Depth(token) => mlx_gen_iris::ios_pricing::IrisReplay::Depth(token),
+            Self::Generation(token) => mlx_gen_iris::quantum_pricing::IrisReplay::Generation(token),
+            Self::Restoration(token) => {
+                mlx_gen_iris::quantum_pricing::IrisReplay::Restoration(token)
+            }
+            Self::Depth(token) => mlx_gen_iris::quantum_pricing::IrisReplay::Depth(token),
         }
     }
 }
@@ -125,7 +127,7 @@ fn native_token(prefix: &str, token: &str) -> Result<String> {
         .collect::<Result<Vec<_>>>()?;
     String::from_utf8(bytes).map_err(|e| Error::Msg(e.to_string()))
 }
-fn iris_identity(token: mlx_gen_iris::ios_pricing::SamplingToken) -> Result<SamplingIdentity> {
+fn iris_identity(token: mlx_gen_iris::quantum_pricing::SamplingToken) -> Result<SamplingIdentity> {
     let class = token.memory_class()?;
     Ok(SamplingIdentity {
         token: safe_token("iris1-", token.as_str()),
@@ -147,8 +149,8 @@ pub fn resolve_for_spec(
     request: &GenerationRequest,
 ) -> Result<SamplingIdentity> {
     if provider == "iris_3b" {
-        let config = mlx_gen_iris::ios_pricing::generation_metadata_config(spec)?;
-        return iris_identity(mlx_gen_iris::ios_pricing::canonical_token(
+        let config = mlx_gen_iris::quantum_pricing::generation_metadata_config(spec)?;
+        return iris_identity(mlx_gen_iris::quantum_pricing::canonical_token(
             &config, request,
         )?);
     }
@@ -163,7 +165,7 @@ pub fn resolve_transform(
     if provider != crate::ios_admission::IRIS_RESTORE_ID {
         return Err(unsupported(provider));
     }
-    let token = mlx_gen_iris::ios_pricing::canonical_restoration_token(spec, request)?;
+    let token = mlx_gen_iris::quantum_pricing::canonical_restoration_token(spec, request)?;
     from_token(provider, &safe_token("iris-restore1-", token.as_str()))
 }
 pub fn resolve_depth(
@@ -174,7 +176,7 @@ pub fn resolve_depth(
     if provider != crate::ios_admission::IRIS_DEPTH_ID {
         return Err(unsupported(provider));
     }
-    let token = mlx_gen_iris::ios_pricing::canonical_depth_token(spec, request)?;
+    let token = mlx_gen_iris::quantum_pricing::canonical_depth_token(spec, request)?;
     from_token(provider, &safe_token("iris-depth1-", token.as_str()))
 }
 
@@ -304,7 +306,9 @@ pub fn resolve(provider: &str, request: &GenerationRequest) -> Result<SamplingId
 pub fn from_token(provider: &str, token: &str) -> Result<SamplingIdentity> {
     if provider == "iris_3b" {
         let raw = native_token("iris1-", token)?;
-        let identity = iris_identity(mlx_gen_iris::ios_pricing::SamplingToken::from_token(&raw)?)?;
+        let identity = iris_identity(mlx_gen_iris::quantum_pricing::SamplingToken::from_token(
+            &raw,
+        )?)?;
         if identity.token() != token {
             return Err(Error::Unsupported("noncanonical SAFE Iris token".into()));
         }
@@ -312,7 +316,7 @@ pub fn from_token(provider: &str, token: &str) -> Result<SamplingIdentity> {
     }
     if provider == crate::ios_admission::IRIS_RESTORE_ID {
         let raw = native_token("iris-restore1-", token)?;
-        let native = mlx_gen_iris::ios_pricing::RestorationToken::from_token(&raw)?;
+        let native = mlx_gen_iris::quantum_pricing::RestorationToken::from_token(&raw)?;
         let class = native.memory_class()?;
         return Ok(SamplingIdentity {
             token: safe_token("iris-restore1-", native.as_str()),
@@ -327,7 +331,7 @@ pub fn from_token(provider: &str, token: &str) -> Result<SamplingIdentity> {
     }
     if provider == crate::ios_admission::IRIS_DEPTH_ID {
         let raw = native_token("iris-depth1-", token)?;
-        let native = mlx_gen_iris::ios_pricing::DepthToken::from_token(&raw)?;
+        let native = mlx_gen_iris::quantum_pricing::DepthToken::from_token(&raw)?;
         return Ok(SamplingIdentity {
             token: safe_token("iris-depth1-", native.as_str()),
             steps: 1,
@@ -601,7 +605,7 @@ mod tests {
 pub(crate) fn price_sana_metadata_in_regime(
     req: &mlx_gen::ios_pricing::IosPricingRequest<'_>,
     token: &str,
-    regime: mlx_gen_sana::ios_pricing::SanaPricingRegime,
+    regime: mlx_gen_sana::quantum_pricing::SanaPricingRegime,
 ) -> Result<mlx_gen::ios_pricing::IosPricing> {
     if !matches!(req.provider, "sana_1600m" | "sana_sprint_1600m")
         || req.generation.is_some()
@@ -612,7 +616,7 @@ pub(crate) fn price_sana_metadata_in_regime(
             "joined SANA replay requires its actual payload-free metadata context".into(),
         ));
     }
-    mlx_gen_sana::ios_pricing::ios_pricing_with_token_in_regime(
+    mlx_gen_sana::quantum_pricing::ios_pricing_with_token_in_regime(
         req,
         token,
         req.geometry.batch,
@@ -649,7 +653,7 @@ pub(crate) fn price_metadata_with_estimated_preparation(
     mask_count: u32,
     control_count: u32,
     source: Option<&mlx_gen_sdxl::sampling::SamplingSourceFacts>,
-    estimate: Option<mlx_gen_iris::ios_pricing::EstimatedSourcePreparation>,
+    estimate: Option<mlx_gen_iris::quantum_pricing::EstimatedSourcePreparation>,
     next: &mut dyn FnMut(u64) -> Result<()>,
 ) -> Result<mlx_gen::ios_pricing::IosPricing> {
     #[cfg(test)]
@@ -674,14 +678,14 @@ pub(crate) fn price_metadata_with_estimated_preparation(
         // decoding it, then preflight the native token before its typed JSON constructor.
         next(estimate.bytes())?;
         let native = native_token(IrisAnchorReplay::prefix(req.provider)?, token)?;
-        mlx_gen_iris::ios_pricing::check_replay_with_estimated_preparation(
+        mlx_gen_iris::quantum_pricing::check_replay_with_estimated_preparation(
             req.provider,
             &native,
             estimate,
             next,
         )?;
         let replay = IrisAnchorReplay::from_native(req.provider, &native)?;
-        return mlx_gen_iris::ios_pricing::pricing_facts_with_estimated_preparation(
+        return mlx_gen_iris::quantum_pricing::pricing_facts_with_estimated_preparation(
             req,
             Some(replay.as_replay()),
             estimate,
@@ -731,13 +735,13 @@ fn price_metadata_using_source_capacity(
         ),
         next,
     ) {
-        mlx_gen_iris::ios_pricing::check_replay_source_capacity_for_provider(
+        mlx_gen_iris::quantum_pricing::check_replay_source_capacity_for_provider(
             req.provider,
             token,
             next,
         )?;
         let replay = IrisAnchorReplay::parse(req.provider, token)?;
-        return mlx_gen_iris::ios_pricing::pricing_facts_with_source_capacity(
+        return mlx_gen_iris::quantum_pricing::pricing_facts_with_source_capacity(
             req,
             Some(replay.as_replay()),
             next,
@@ -777,10 +781,10 @@ fn price_metadata_using_source_capacity(
                 execution: &execution,
                 ..*req
             };
-            mlx_gen_sdxl::ios_pricing::ios_pricing_with_source(&replay, &recipe, source)
+            mlx_gen_sdxl::quantum_pricing::ios_pricing_with_source(&replay, &recipe, source)
         }
         crate::anima::ANIMA_TURBO_ID => {
-            mlx_gen_anima::ios_pricing::ios_pricing_with_token(req, token, req.geometry.batch)
+            mlx_gen_anima::quantum_pricing::ios_pricing_with_token(req, token, req.geometry.batch)
         }
         id if crate::zimage::is_z_image(id) => {
             let references = crate::pricing::reference_role_count(
@@ -788,7 +792,7 @@ fn price_metadata_using_source_capacity(
                 mask_count,
                 control_count,
             )?;
-            mlx_gen_z_image::ios_pricing::ios_pricing_with_token(
+            mlx_gen_z_image::quantum_pricing::ios_pricing_with_token(
                 req,
                 token,
                 req.geometry.batch,
@@ -798,25 +802,25 @@ fn price_metadata_using_source_capacity(
             )
         }
         "sana_1600m" | "sana_sprint_1600m" => {
-            mlx_gen_sana::ios_pricing::ios_pricing_with_token(req, token, req.geometry.batch)
+            mlx_gen_sana::quantum_pricing::ios_pricing_with_token(req, token, req.geometry.batch)
         }
         "iris_3b" => {
             let raw = native_token("iris1-", token)?;
-            let token = mlx_gen_iris::ios_pricing::SamplingToken::from_token(&raw)?;
-            mlx_gen_iris::ios_pricing::ios_pricing_with_token(req, &token)
+            let token = mlx_gen_iris::quantum_pricing::SamplingToken::from_token(&raw)?;
+            mlx_gen_iris::quantum_pricing::ios_pricing_with_token(req, &token)
         }
         crate::ios_admission::IRIS_RESTORE_ID => {
             let raw = native_token("iris-restore1-", token)?;
-            let token = mlx_gen_iris::ios_pricing::RestorationToken::from_token(&raw)?;
+            let token = mlx_gen_iris::quantum_pricing::RestorationToken::from_token(&raw)?;
             Ok(
-                mlx_gen_iris::ios_pricing::pricing_facts_with_restoration_token(req, &token)?
+                mlx_gen_iris::quantum_pricing::pricing_facts_with_restoration_token(req, &token)?
                     .pricing,
             )
         }
         crate::ios_admission::IRIS_DEPTH_ID => {
             let raw = native_token("iris-depth1-", token)?;
-            let token = mlx_gen_iris::ios_pricing::DepthToken::from_token(&raw)?;
-            Ok(mlx_gen_iris::ios_pricing::pricing_facts_with_depth_token(req, &token)?.pricing)
+            let token = mlx_gen_iris::quantum_pricing::DepthToken::from_token(&raw)?;
+            Ok(mlx_gen_iris::quantum_pricing::pricing_facts_with_depth_token(req, &token)?.pricing)
         }
         _ => Err(unsupported(req.provider)),
     }
@@ -825,7 +829,7 @@ fn price_metadata_using_source_capacity(
 /// Unresolved Iris controls are visible templates, never a guessed checkpoint/configuration or
 /// allocation class. Only `apply_for_spec` may turn one into the actual configured identity.
 pub fn iris_raw_templates(carrier: &GenerationRequest) -> Result<Vec<String>> {
-    mlx_gen_iris::ios_pricing::sampling_representative_templates(carrier)
+    mlx_gen_iris::quantum_pricing::sampling_representative_templates(carrier)
         .into_iter()
         .map(|template| {
             template
@@ -841,8 +845,8 @@ pub fn iris_configured_representatives(
     spec: &mlx_gen::LoadSpec,
     carrier: &mut GenerationRequest,
 ) -> Result<Vec<SamplingIdentity>> {
-    let config = mlx_gen_iris::ios_pricing::generation_metadata_config(spec)?;
-    mlx_gen_iris::ios_pricing::sampling_representatives_in_place(&config, carrier)?
+    let config = mlx_gen_iris::quantum_pricing::generation_metadata_config(spec)?;
+    mlx_gen_iris::quantum_pricing::sampling_representatives_in_place(&config, carrier)?
         .into_iter()
         .map(iris_identity)
         .collect()
@@ -860,16 +864,16 @@ pub fn apply_for_spec(
         apply(provider, token, request)?;
         return resolve_for_spec(provider, spec, request);
     }
-    let config = mlx_gen_iris::ios_pricing::generation_metadata_config(spec)?;
+    let config = mlx_gen_iris::quantum_pricing::generation_metadata_config(spec)?;
     if token.starts_with("iris-template1-") {
         let raw = native_token("iris-template1-", token)?;
-        let template = mlx_gen_iris::ios_pricing::SamplingTemplate::from_token(&raw)?;
+        let template = mlx_gen_iris::quantum_pricing::SamplingTemplate::from_token(&raw)?;
         return iris_identity(template.apply_to(&config, request)?);
     }
     let raw = native_token("iris1-", token)?;
-    let captured = mlx_gen_iris::ios_pricing::SamplingToken::from_token(&raw)?;
+    let captured = mlx_gen_iris::quantum_pricing::SamplingToken::from_token(&raw)?;
     captured.apply_runtime_to(&config, request)?;
-    iris_identity(mlx_gen_iris::ios_pricing::canonical_token(
+    iris_identity(mlx_gen_iris::quantum_pricing::canonical_token(
         &config, request,
     )?)
 }
@@ -879,7 +883,7 @@ pub fn restoration_configured_representatives(
     carrier: &mlx_gen::gen_core::TransformRequest,
 ) -> Result<Vec<Result<SamplingIdentity>>> {
     Ok(
-        mlx_gen_iris::ios_pricing::restoration_representatives(spec, carrier)?
+        mlx_gen_iris::quantum_pricing::restoration_representatives(spec, carrier)?
             .into_iter()
             .map(|token| {
                 let token = token?;
@@ -896,7 +900,7 @@ pub fn depth_configured_representatives(
     carrier: &gen_core_iris::depth::DepthRequest,
 ) -> Result<Vec<Result<SamplingIdentity>>> {
     Ok(
-        mlx_gen_iris::ios_pricing::depth_representatives(spec, carrier)?
+        mlx_gen_iris::quantum_pricing::depth_representatives(spec, carrier)?
             .into_iter()
             .map(|token| {
                 let token = token?;
@@ -914,7 +918,7 @@ pub fn apply_transform_for_spec(
     request: &mut mlx_gen::gen_core::TransformRequest,
 ) -> Result<SamplingIdentity> {
     let raw = native_token("iris-restore1-", token)?;
-    mlx_gen_iris::ios_pricing::RestorationToken::from_token(&raw)?
+    mlx_gen_iris::quantum_pricing::RestorationToken::from_token(&raw)?
         .apply_runtime_to(spec, request)?;
     resolve_transform(crate::ios_admission::IRIS_RESTORE_ID, spec, request)
 }
@@ -924,7 +928,7 @@ pub fn apply_depth_for_spec(
     request: &mut gen_core_iris::depth::DepthRequest,
 ) -> Result<SamplingIdentity> {
     let raw = native_token("iris-depth1-", token)?;
-    mlx_gen_iris::ios_pricing::DepthToken::from_token(&raw)?.apply_runtime_to(spec, request)?;
+    mlx_gen_iris::quantum_pricing::DepthToken::from_token(&raw)?.apply_runtime_to(spec, request)?;
     resolve_depth(crate::ios_admission::IRIS_DEPTH_ID, spec, request)
 }
 
@@ -1120,8 +1124,8 @@ mod estimated_replay_guard_tests {
             },
         };
         let execution = mlx_gen::gen_core::GenerationMemory::default();
-        let estimate = mlx_gen_iris::ios_pricing::EstimatedSourcePreparation::new(123_456_789,
-            mlx_gen_iris::ios_pricing::SourcePreparationEstimateProvenance::BeforeRequestConstructionPeakWithMargin).unwrap();
+        let estimate = mlx_gen_iris::quantum_pricing::EstimatedSourcePreparation::new(123_456_789,
+            mlx_gen_iris::quantum_pricing::SourcePreparationEstimateProvenance::BeforeRequestConstructionPeakWithMargin).unwrap();
         for (provider, prefix, native_prefix) in [
             ("iris_3b", "iris1-", "iris-sampling-v1:"),
             (

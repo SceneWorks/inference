@@ -234,7 +234,7 @@ pub fn same_pressure_family(
     a: &crate::evidence::EvidenceKey,
     b: &crate::evidence::EvidenceKey,
 ) -> bool {
-    let retirement = mlx_gen_sana::ios_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX;
+    let retirement = mlx_gen_sana::quantum_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX;
     a.machine == b.machine
         && a.provider == b.provider
         && a.route == b.route
@@ -283,28 +283,23 @@ pub(crate) fn pressure_family_anchors<'a>(
     Ok((resident, optimized))
 }
 
-fn pressure(pricing: &IosPricing, phase: IosPhase) -> Result<Option<u64>, String> {
-    let mut found = pricing.phases.iter().filter(|price| price.phase == phase);
-    let value = match found.next() {
-        Some(price) => Some(
-            price
-                .resident_bytes
-                .checked_add(price.scratch_bytes)
-                .filter(|p| *p > 0)
-                .ok_or("invalid/overflowing phase pressure")?,
-        ),
-        None if pricing.absent_phases.contains_key(&phase) => None,
-        None => {
-            return Err(format!(
-                "engineering estimate has an unaccounted {} phase",
-                phase.as_key()
-            ))
-        }
-    };
-    if found.next().is_some() {
-        return Err("engineering estimate has duplicate phase summaries".into());
-    }
-    Ok(value)
+fn plan_pressures(
+    pricing: &IosPricing,
+) -> Result<std::collections::BTreeMap<IosPhase, u64>, String> {
+    let plan = pricing
+        .to_live_set_plan(
+            "ios-engineering",
+            mlx_gen::gen_core::MemoryGeometry {
+                width: 1,
+                height: 1,
+                batch: 1,
+                frames: 1,
+                reference_count: 0,
+            },
+            None,
+        )
+        .map_err(|error| error.to_string())?;
+    mlx_gen::ios_pricing::ios_phase_pressures_from_plan(pricing, &plan)
 }
 
 fn pressure_estimate(
@@ -312,10 +307,12 @@ fn pressure_estimate(
     optimized: &IosPricing,
     request: &IosPricing,
 ) -> Result<u64, String> {
+    let optimized_pressures = plan_pressures(optimized)?;
+    let request_pressures = plan_pressures(request)?;
     let mut estimate = measured;
     for phase in IosPhase::ALL {
-        let base = pressure(optimized, phase)?;
-        let Some(next) = pressure(request, phase)? else {
+        let base = optimized_pressures.get(&phase).copied();
+        let Some(next) = request_pressures.get(&phase).copied() else {
             continue;
         };
         let base = base.ok_or_else(|| {

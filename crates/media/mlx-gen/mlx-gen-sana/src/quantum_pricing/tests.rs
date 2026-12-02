@@ -285,7 +285,7 @@ fn observed_peak_quantum_per_phase_is_the_priced_one() {
             .args([
                 "--include-ignored",
                 "--exact",
-                "ios_pricing::tests::observed_peak_quantum_per_phase_is_the_priced_one",
+                "quantum_pricing::tests::observed_peak_quantum_per_phase_is_the_priced_one",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -636,5 +636,5 @@ fn observed_peak_quantum_per_phase_is_the_priced_one() {
         );
     }
 
-    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED ios_pricing::tests::observed_peak_quantum_per_phase_is_the_priced_one");
+    eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED quantum_pricing::tests::observed_peak_quantum_per_phase_is_the_priced_one");
 }

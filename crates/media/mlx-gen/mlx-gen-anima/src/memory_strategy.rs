@@ -730,7 +730,7 @@ fn chunks_attention(memory: Option<RequestMemory>) -> bool {
 }
 
 /// [`attention_plan`]'s budget for a request's memory block, without the request's cancel flag —
-/// what the iOS pricing (`crate::ios_pricing`) prices a request's attention at.
+/// what the iOS quantum pricing (`crate::quantum_pricing`) prices a request's attention at.
 pub(crate) fn attention_plan_for(
     memory: Option<RequestMemory>,
 ) -> mlx_gen::attention::AttentionPlan<'static> {

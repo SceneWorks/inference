@@ -14,6 +14,14 @@
 
 use crate::gen_core::{GenerationMemory, LoadSpec, MemoryGeometry, MemoryMode, MemorySelection};
 
+pub mod inventory;
+pub mod native_ledger;
+mod plan;
+pub use plan::{
+    ios_phase_from_pass, ios_phase_pressures_from_plan, ios_phase_to_memory_phase,
+    ios_phase_to_residency_phase, project_ios_pricing_to_live_set_plan,
+};
+
 /// Reborrow an engine capacity check across a backend-neutral source-reader boundary.
 /// The original engine error stays owned here (never stringified or down-converted): a core
 /// consumer cannot swallow a denial by returning `Ok`. Ordinary core/work errors retain their
@@ -718,13 +726,24 @@ impl IosPricing {
         self.phases.iter().find(|p| p.phase == phase)
     }
 
-    /// The whole-run counted peak: phases run in sequence, so the worst phase.
+    /// Whole-run counted peak: phases run in sequence, so the worst phase.
     pub fn peak_bytes(&self) -> u64 {
         self.phases
             .iter()
             .map(IosPhasePrice::peak_bytes)
             .max()
             .unwrap_or(0)
+    }
+
+    /// Project this pricing summary onto a backend-neutral `gen-core` [`crate::gen_core::RequestLiveSetPlan`]
+    /// in [`crate::gen_core::MemoryBudgetDomain::UnifiedMemory`] (`MEM-6` / `SW-7015`).
+    pub fn to_live_set_plan(
+        &self,
+        provider_id: &str,
+        geometry: MemoryGeometry,
+        lifetimes: Option<&crate::gen_core::ComponentLifetimes>,
+    ) -> crate::gen_core::Result<crate::gen_core::RequestLiveSetPlan> {
+        project_ios_pricing_to_live_set_plan(self, provider_id, geometry, lifetimes)
     }
 
     /// Fold one quantum into its phase, keeping the phase's worst (largest resident + scratch)
@@ -1093,5 +1112,83 @@ mod source_capacity_bridge_tests {
         .unwrap();
         assert_eq!(value, 7);
         assert_eq!(calls, [3, 5]);
+    }
+}
+
+#[cfg(test)]
+mod shared_plan_and_ledger_tests {
+    use super::native_ledger::{backing_upper, NativeBackend, NativeLedger};
+    use super::*;
+    use crate::gen_core::{
+        ComponentLifetimeEdge, ComponentLifetimes, ComponentResidencyPolicy, MemoryPhase,
+        ResidencyPhaseKind,
+    };
+
+    #[test]
+    fn shared_plan_projection_matches_pricing_peaks_and_phase_pressures() {
+        let mut p = IosPricing::default();
+        p.take(IosPhase::Load, 10, 20, "load");
+        p.take(IosPhase::Conditioning, 100, 50, "cond");
+        p.take(IosPhase::Denoise, 300, 80, "denoise");
+        p.take(IosPhase::Decode, 150, 90, "decode");
+        p.phase_not_run(IosPhase::Encode, "txt2img");
+
+        let lifetimes = ComponentLifetimes {
+            edges: vec![
+                ComponentLifetimeEdge {
+                    component_id: "te".into(),
+                    phase: ResidencyPhaseKind::PromptEncode,
+                    policy: ComponentResidencyPolicy::DropAfterPhase(
+                        ResidencyPhaseKind::PromptEncode,
+                    ),
+                },
+                ComponentLifetimeEdge {
+                    component_id: "dit".into(),
+                    phase: ResidencyPhaseKind::Denoise,
+                    policy: ComponentResidencyPolicy::DropAfterPhase(ResidencyPhaseKind::Denoise),
+                },
+                ComponentLifetimeEdge {
+                    component_id: "vae".into(),
+                    phase: ResidencyPhaseKind::Decode,
+                    policy: ComponentResidencyPolicy::KeepResident,
+                },
+            ],
+        };
+        let geo = MemoryGeometry {
+            width: 512,
+            height: 512,
+            batch: 1,
+            frames: 1,
+            reference_count: 0,
+        };
+        let plan = p
+            .to_live_set_plan("sana_1600m", geo, Some(&lifetimes))
+            .unwrap();
+        assert_eq!(plan.unified_peak_bytes().unwrap(), p.peak_bytes());
+        assert_eq!(plan.unified_peak_bytes().unwrap(), 380);
+        let summaries = plan.unified_phase_summaries().unwrap();
+        assert_eq!(summaries[&MemoryPhase::Denoise].peak_bytes, 380);
+        assert_eq!(summaries[&MemoryPhase::Decode].peak_bytes, 240);
+
+        let pressures = ios_phase_pressures_from_plan(&p, &plan).unwrap();
+        assert_eq!(pressures[&IosPhase::Load], 30);
+        assert_eq!(pressures[&IosPhase::Conditioning], 150);
+        assert_eq!(pressures[&IosPhase::Denoise], 380);
+        assert_eq!(pressures[&IosPhase::Decode], 240);
+        assert!(!pressures.contains_key(&IosPhase::Encode));
+    }
+
+    #[test]
+    fn shared_native_ledger_preserves_page_rounding_and_conv_branches() {
+        assert_eq!(backing_upper(0, 16_384, "test").unwrap(), 0);
+        assert_eq!(backing_upper(16_384, 16_384, "test").unwrap(), 32_768);
+        assert_eq!(backing_upper(16_385, 16_384, "test").unwrap(), 65_536);
+        assert_eq!(backing_upper(32_769, 16_384, "test").unwrap(), 81_920);
+        let mut cpu = NativeLedger::new(16_384, NativeBackend::Cpu, "test").unwrap();
+        let mut metal = NativeLedger::new(16_384, NativeBackend::Metal, "test").unwrap();
+        let shape = [4, 1, 4, 4, 3, 8, 3, 3, 4, 4];
+        cpu.conv2d(shape, [1, 1], [1, 1], [1, 1], 1).unwrap();
+        metal.conv2d(shape, [1, 1], [1, 1], [1, 1], 1).unwrap();
+        assert!(cpu.total > metal.total);
     }
 }
