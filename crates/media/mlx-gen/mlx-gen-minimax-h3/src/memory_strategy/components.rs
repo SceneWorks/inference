@@ -4,6 +4,7 @@
 use super::*;
 
 /// The stage-ordered lifecycle every MiniMax-H3 render runs.
+#[cfg(test)]
 pub(super) fn phases() -> Vec<MemoryPhase> {
     vec![
         MemoryPhase::Conditioning,

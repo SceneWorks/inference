@@ -55,26 +55,30 @@
 //! 50 per-block byte counts), so a consumer's generic phase estimate sees the streamed DiT too.
 //! Every figure is derived from tensor headers and architecture; none is measured.
 
+#[cfg(test)]
+use mlx_gen::gen_core::MemoryStrategySupport;
 use mlx_gen::gen_core::{
     LoadShape, LoadSpec, MemoryAssetFacts, MemoryComponentKind, MemoryComponentResidency,
     MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
     MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategySupport, OffloadPolicy, ResidentRequestMemory, RouteAttentionMemorySpec,
-    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
-    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
-    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
-    RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteStaticComponentResidency,
-    RouteStaticResidentComponent, RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy,
-    StagedWeightSchedule, StreamedWeightFacts, TransformerComponent,
+    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, MemoryStrategy, OffloadPolicy,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RouteStagedResidencyMode,
+    RouteStaticArchitectureFacts, RouteStaticComponentResidency, RouteStaticResidentComponent,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, StagedWeightSchedule,
+    StreamedWeightFacts, TransformerComponent,
 };
 
 use mlx_gen::attention::{AttentionBudget, AttentionChunkAxis};
 
 use crate::h3_image::admission::ImageMemoryFacts;
 use crate::h3_image::model::IMAGE_MODEL_ID;
-use crate::image_vae::{bounded_decode_parameters, IMAGE_DECODE_OVERLAP, IMAGE_DECODE_TILE_EDGE};
+#[cfg(test)]
+use crate::image_vae::bounded_decode_parameters;
+use crate::image_vae::{IMAGE_DECODE_OVERLAP, IMAGE_DECODE_TILE_EDGE};
 
 /// Calibration identity of the weights-free registry conformance walk. Never published by a
 /// production load, which reads real bytes and has no measured anchor.

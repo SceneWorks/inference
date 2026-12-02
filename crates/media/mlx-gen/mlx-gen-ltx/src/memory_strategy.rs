@@ -1010,6 +1010,7 @@ pub fn memory_strategy_contract(spec: &LoadSpec) -> Result<MemoryProviderContrac
     Ok(contract)
 }
 
+#[cfg(test)]
 pub(crate) fn weights_free_memory_strategy_contract(
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {

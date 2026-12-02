@@ -3,12 +3,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[cfg(test)]
+use mlx_gen::gen_core::MemoryStrategySupport;
 use mlx_gen::gen_core::{
     self, AdapterKind, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
     MemoryCalibrationIdentity, MemoryFormulaVariable, MemoryNumericTier, MemoryPhase,
     MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, MemoryStructuralResidentEvidence,
-    Precision, Quant, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    MemorySafetyDecision, MemoryStrategy, MemoryStructuralResidentEvidence, Precision, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
     RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
     RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
     RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,

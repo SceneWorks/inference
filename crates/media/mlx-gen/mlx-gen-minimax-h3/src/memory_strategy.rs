@@ -192,17 +192,19 @@
 //! its selected task DiT; a mixed dense/pruned route compares both corrected task footprints and
 //! conservatively retains the dense companion's full floor. Pure dense/stock sizing is unchanged.
 
+#[cfg(test)]
+use mlx_gen::gen_core::MemoryParameterRanges;
 use mlx_gen::gen_core::{
     safetensors_path_bytes, standard_memory_behavior_context, AdapterResidencyMode,
     Error as CoreError, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture,
     MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
-    MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryParameterRanges,
-    MemoryPhase, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
-    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
-    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
-    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryPhase,
+    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
+    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
     RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
     RouteStaticArchitectureFacts, RouteStaticComponentResidency, RouteStaticResidentComponent,
     RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, TransformerComponent, WeightsSource,

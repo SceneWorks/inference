@@ -527,6 +527,7 @@ pub(crate) fn upsampler_charge(
 
 /// Charge the optional VLM exactly once, separate from the base encoder. It does NOT estimate
 /// upsampling activations or its KV cache: the LLM admits those at request time.
+#[cfg(test)]
 fn account_upsampler(
     contract: &mut MemoryProviderContract,
     bytes: u64,

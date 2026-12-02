@@ -51,10 +51,11 @@ use mlx_gen::asset_facts::{
 use mlx_gen::gen_core::{
     self, Error as CoreError, MemoryCalibrationIdentity, MemoryNumericTier, MemoryProviderContract,
     MemoryRequestScope, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    Result as CoreResult, RouteMemoryDerivationMode, RouteMemoryRuntimeFacts,
+    MemoryStrategySupport, Result as CoreResult, RouteMemoryDerivationMode,
+    RouteMemoryRuntimeFacts,
 };
 #[cfg(test)]
-use mlx_gen::gen_core::{MemoryGeometry, MemoryStrategySupport, TransformerComponent};
+use mlx_gen::gen_core::{MemoryGeometry, TransformerComponent};
 use mlx_gen::{LoadShape, LoadSpec, OffloadPolicy, Precision, WeightsSource};
 
 use crate::native_remap::DeclaredLogicalShapes;

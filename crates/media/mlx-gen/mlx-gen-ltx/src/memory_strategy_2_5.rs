@@ -28,13 +28,15 @@
 //! registry, loaded generator, shared request scope, and production transformer constructor all
 //! consume this same declaration; removing any one of those links makes the reachability tests fail.
 
+#[cfg(test)]
+use gen_core::LoadShape;
 use gen_core::{AdapterKind, AdapterResidencyMode};
 use gen_core::{
-    GenerationMemory, GenerationRequest, LoadShape, LoadSpec, MemoryBehaviorFixture,
-    MemoryBehaviorRoute, MemoryComponentKind, MemoryComponentResidency, MemoryMode,
-    MemoryNumericTier, MemoryParameterRanges, MemoryPrerequisiteScope, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory, RouteAttentionMemorySpec,
+    GenerationMemory, GenerationRequest, LoadSpec, MemoryBehaviorFixture, MemoryBehaviorRoute,
+    MemoryComponentKind, MemoryComponentResidency, MemoryMode, MemoryNumericTier,
+    MemoryParameterRanges, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope,
+    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
+    MemoryStrategySupport, ResidentRequestMemory, RouteAttentionMemorySpec,
     RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
     RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
     RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,

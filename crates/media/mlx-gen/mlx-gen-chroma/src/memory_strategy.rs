@@ -63,13 +63,15 @@ use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 use mlx_gen::gen_core::{
     self, adapter_stack_resident_bytes, standard_memory_strategy_safety_check,
     AdapterResidencyMode, Error as CoreError, LoadShape, LoadSpec, MemoryCalibrationIdentity,
-    MemoryComponentKind, MemoryMode, MemoryNumericTier, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategySupport, ResidentRequestMemory, RouteMemoryDerivationMode,
-    RouteMemoryRuntimeFacts, TransformerComponent,
+    MemoryComponentKind, MemoryMode, MemoryNumericTier, MemoryPhase, MemoryProviderContract,
+    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory, RouteMemoryRuntimeFacts,
+    TransformerComponent,
 };
 #[cfg(test)]
-use mlx_gen::gen_core::{MemoryPhase, MemoryPrerequisiteScope, MemoryStrategyPrerequisite};
+use mlx_gen::gen_core::{
+    MemoryPrerequisiteScope, MemoryStrategyPrerequisite, RouteMemoryDerivationMode,
+};
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::{GenerationRequest, OffloadPolicy, WeightsSource};
 

@@ -1244,6 +1244,7 @@ pub fn klein_contract(spec: &LoadSpec) -> mlx_gen::gen_core::Result<MemoryProvid
     klein_contract_for(crate::FLUX2_KLEIN_9B_ID, spec)
 }
 
+#[cfg(test)]
 pub(crate) fn weights_free_klein_contract(
     provider_id: &str,
     spec: &LoadSpec,

@@ -37,12 +37,11 @@ use mlx_gen::gen_core::{
     MemoryComponentKind, MemoryComponentResidency, MemoryFixtureMode, MemoryFixtureOverlay,
     MemoryFixtureRoute, MemoryNumericTier, MemoryPhase, MemoryProfileFixtures, MemoryProfileGates,
     MemoryProfileTier, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
-    ProviderMemoryProfile, Result as CoreResult, RouteMemoryDerivationMode,
-    RouteMemoryRuntimeFacts,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile,
+    Result as CoreResult, RouteMemoryDerivationMode, RouteMemoryRuntimeFacts,
 };
 #[cfg(test)]
-use mlx_gen::gen_core::{MemoryGeometry, TransformerComponent};
+use mlx_gen::gen_core::{MemoryGeometry, MemoryStrategySupport, TransformerComponent};
 
 pub const MEMORY_CALIBRATION_FINGERPRINT: &str =
     "krea-control-mlx-full-ladder-512-64-attn64m-window1-2026-08-03-v2";
