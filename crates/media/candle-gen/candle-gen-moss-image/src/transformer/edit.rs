@@ -27,6 +27,9 @@ pub(super) fn edit_situ(hidden: &Tensor, gate: &Tensor) -> Result<Tensor> {
     Ok(gated.mul(&(divide(hidden, 25.)?.tanh()? * 25.)?)?)
 }
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
+    if let Some(out) = fused_inference_attention(q, k, v)? {
+        return Ok(out);
+    }
     candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_bf16_rounded(q, k, v)
 }
 pub(super) fn text_attention(
@@ -37,11 +40,10 @@ pub(super) fn text_attention(
     heads: usize,
 ) -> Result<Tensor> {
     let (b, s, d) = q.dims3()?;
-    let (q, kt) = attention_qk_operands(q, k, v.dtype(), rope, heads)?;
+    let q = rotated_heads(q, v.dtype(), rope, heads)?;
+    let k = rotated_heads(k, v.dtype(), rope, heads)?;
     let v = v.reshape((b, s, heads, d / heads))?.transpose(1, 2)?;
-    Ok(attention(&q, &kt.transpose(2, 3)?, &v)?
-        .transpose(1, 2)?
-        .reshape((b, s, d))?)
+    Ok(attention(&q, &k, &v)?.transpose(1, 2)?.reshape((b, s, d))?)
 }
 pub(crate) fn edit_body_attention(
     q: &Tensor,

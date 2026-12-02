@@ -930,6 +930,8 @@ impl MossImage {
             renderer.custom_reports = custom_reports;
             assets.install(&mut renderer, cancel)?;
             let references = crate::edit::encode_references(sources, edit, cancel)?;
+            // Steps report on completion, so without this boundary a caller shows the whole first
+            // step as preparation.
             progress(Progress::ConditioningComplete);
             check(cancel)?;
             return Ok((Some(renderer), Some(references)));
@@ -946,6 +948,7 @@ impl MossImage {
             transformer.custom_reports = custom_reports;
             Ok(transformer)
         })?;
+        progress(Progress::ConditioningComplete);
         Ok((None, None))
     }
 
