@@ -230,9 +230,10 @@ fn frozen_reference_unmerged_fp32_projection_and_three_step_dmd() {
             Array::from_slice(&[value["alpha"].as_f64().unwrap() as f32], &[]),
         );
     }
+    let adapters = Weights::from_map(adapters);
     model
         .install_dmd(
-            &Weights::from_map(adapters),
+            &adapters,
             &weights(&f["replacement_tensors"], Dtype::Float32),
             3,
         )
@@ -303,4 +304,21 @@ fn frozen_reference_unmerged_fp32_projection_and_three_step_dmd() {
         let clean_error = delta(&clean, &expected["x0"]);
         assert!(clean_error < 1e-3, "DMD step={i} x0 max_abs={clean_error}");
     }
+    // The four-step author's loader returns the backbone dtype and replaces nothing else.
+    let mut turbo4 = Transformer::load(&w, g).unwrap();
+    turbo4
+        .install_distillation_lora(&adapters, 3, true)
+        .unwrap();
+    assert_eq!(turbo4.time1.dtype(), Dtype::Bfloat16);
+    assert_eq!(turbo4.modulation.dtype(), Dtype::Bfloat16);
+    let probe = turbo4.blocks[0].projections[3]
+        .forward(&array(&f["projection_probe"]["input"]))
+        .unwrap();
+    assert_eq!(probe.dtype(), Dtype::Bfloat16);
+    // One BF16 step at this magnitude separates it from the widened projection.
+    let step = delta(
+        &probe.as_dtype(Dtype::Float32).unwrap(),
+        &f["projection_probe"]["correct"],
+    );
+    assert!(step > 0. && step < 4e-3, "{step}");
 }

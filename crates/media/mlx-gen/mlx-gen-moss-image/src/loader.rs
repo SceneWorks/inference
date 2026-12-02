@@ -567,6 +567,7 @@ impl Sources {
                 DMD_DATASPACE_COMPONENT,
                 DMD_TRANSFORMER_COMPONENT,
                 TURBO4_TRANSFORMER_COMPONENT,
+                TURBO4_LORA_COMPONENT,
             ]
             .contains(&key.as_str())
             {
@@ -654,23 +655,25 @@ impl Sources {
             )?;
         }
         let mut optional = Vec::new();
-        for (id, file, role) in [
+        let lora = mode.unmerged_lora().map(|lora| {
             (
-                DMD_LORA_COMPONENT,
-                "lora.safetensors",
+                lora.component,
+                (lora.repository, lora.revision, lora.relative_path),
                 MossImageAssetRole::DmdLora,
-            ),
+            )
+        });
+        for (id, (repository, revision, file), role) in lora.into_iter().chain([
             (
                 DMD_TIME_COMPONENT,
-                "time_embedding.safetensors",
+                (DMD_REPO, DMD_REVISION, "time_embedding.safetensors"),
                 MossImageAssetRole::DmdTime,
             ),
             (
                 DMD_DATASPACE_COMPONENT,
-                "dataspace.safetensors",
+                (DMD_REPO, DMD_REVISION, "dataspace.safetensors"),
                 MossImageAssetRole::DmdDataspace,
             ),
-        ] {
+        ]) {
             if let Some(source) = spec
                 .components
                 .get(id)
@@ -681,13 +684,7 @@ impl Sources {
                     WeightsSource::Dir(p) => p.join(file),
                 };
                 optional.push(Asset::capture_with_check(
-                    spec,
-                    path,
-                    DMD_REPO,
-                    DMD_REVISION,
-                    file,
-                    role,
-                    check,
+                    spec, path, repository, revision, file, role, check,
                 )?);
             }
         }
@@ -836,7 +833,9 @@ impl Sources {
                 .optional
                 .iter()
                 .filter(|a| match *id {
-                    DMD_LORA_COMPONENT => a.role == MossImageAssetRole::DmdLora,
+                    DMD_LORA_COMPONENT | TURBO4_LORA_COMPONENT => {
+                        a.role == MossImageAssetRole::DmdLora
+                    }
                     DMD_TIME_COMPONENT => a.role == MossImageAssetRole::DmdTime,
                     DMD_DATASPACE_COMPONENT => a.role == MossImageAssetRole::DmdDataspace,
                     DMD_TRANSFORMER_COMPONENT | TURBO4_TRANSFORMER_COMPONENT => {
@@ -846,7 +845,9 @@ impl Sources {
                 })
                 .collect();
             if found.is_empty() {
-                return Err(Error::Unsupported(format!("MOSS requested mode needs {id}; provision exact {DMD_REPO}@{DMD_REVISION} assets")));
+                return Err(Error::Unsupported(format!(
+                    "MOSS requested mode needs {id}; provision its exact frozen assets"
+                )));
             }
             assets.extend(found);
         }
@@ -941,7 +942,7 @@ impl Sources {
         weights.materialize_accessed()?;
         weights.remove_accessed();
         let legacy_dmd = mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16);
-        if legacy_dmd || mode.is_turbo8() {
+        if mode.unmerged_lora().is_some() {
             let lora = read_weights(
                 assets
                     .iter()
@@ -952,7 +953,7 @@ impl Sources {
             )?;
             if lora.len() != 756 {
                 return Err(Error::Unsupported(
-                    "incomplete/extra MOSS eight-step LoRA tensors".into(),
+                    "incomplete/extra MOSS distillation LoRA tensors".into(),
                 ));
             }
             if legacy_dmd {
@@ -977,12 +978,16 @@ impl Sources {
                     ));
                 }
             } else {
-                model.install_eight_step_lora(&lora, 128)?;
+                model.install_distillation_lora(
+                    &lora,
+                    128,
+                    mode == MossImageAcceleration::Turbo4Bf16,
+                )?;
             }
             lora.materialize_accessed()?;
             if !lora.unused_keys().is_empty() {
                 return Err(Error::Unsupported(
-                    "unconsumed MOSS eight-step LoRA tensors".into(),
+                    "unconsumed MOSS distillation LoRA tensors".into(),
                 ));
             }
         }
@@ -1477,6 +1482,7 @@ mod cpu_tests {
         for mode in [
             MossImageAcceleration::Off,
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16),
+            MossImageAcceleration::Turbo4Bf16,
             MossImageAcceleration::Turbo8Bf16,
             MossImageAcceleration::Turbo8Fp32,
         ] {

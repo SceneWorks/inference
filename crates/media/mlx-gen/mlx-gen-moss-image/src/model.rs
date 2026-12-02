@@ -1135,31 +1135,17 @@ fn execution_receipts(
         ] {
             dtypes.insert(key.into(), MossImageDtype::F32);
         }
-        if resolved.acceleration.is_full_fp32() {
-            dtypes.insert("transformer".into(), MossImageDtype::F32);
-        } else {
-            dtypes.insert("lora_residual".into(), MossImageDtype::F32);
-            let path = assets
-                .iter()
-                .find(|a| a.role == MossImageAssetRole::DmdLora)
-                .ok_or_else(|| Error::Msg("adapter receipt source missing".into()))?
-                .pin
-                .loader_path()
-                .to_path_buf();
-            adapter_reports.push(gen_core::AdapterApplyReport {
-                adapter_path: path,
-                applied: 252,
-                skipped: vec![],
-            });
-        }
     }
-    if resolved.acceleration.is_turbo8() {
+    if resolved.acceleration.is_full_fp32() {
+        dtypes.insert("transformer".into(), MossImageDtype::F32);
+    }
+    if resolved.acceleration.unmerged_lora().is_some() {
         dtypes.insert("lora_residual".into(), MossImageDtype::F32);
         adapter_reports.push(gen_core::AdapterApplyReport {
             adapter_path: assets
                 .iter()
                 .find(|a| a.role == MossImageAssetRole::DmdLora)
-                .ok_or_else(|| Error::Msg("eight-step LoRA receipt source missing".into()))?
+                .ok_or_else(|| Error::Msg("distillation LoRA receipt source missing".into()))?
                 .pin
                 .loader_path()
                 .to_path_buf(),

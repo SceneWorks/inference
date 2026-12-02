@@ -82,6 +82,7 @@ pub enum MossImageAcceleration {
     Off,
     Dmd(MossDmdPrecision),
     Turbo4Fp32,
+    Turbo4Bf16,
     Turbo8Bf16,
     Turbo8Fp32,
 }
@@ -91,6 +92,7 @@ pub enum MossImageAcceleration {
 enum AccelerationWire {
     Off,
     Turbo4Fp32,
+    Turbo4Bf16,
     Turbo8Bf16,
     Turbo8Fp32,
     UnmergedBf16,
@@ -104,6 +106,7 @@ impl Serialize for MossImageAcceleration {
         match self {
             Self::Off => AccelerationWire::Off,
             Self::Turbo4Fp32 => AccelerationWire::Turbo4Fp32,
+            Self::Turbo4Bf16 => AccelerationWire::Turbo4Bf16,
             Self::Turbo8Bf16 => AccelerationWire::Turbo8Bf16,
             Self::Turbo8Fp32 => AccelerationWire::Turbo8Fp32,
             Self::Dmd(MossDmdPrecision::UnmergedBf16) => AccelerationWire::UnmergedBf16,
@@ -119,6 +122,7 @@ impl<'de> Deserialize<'de> for MossImageAcceleration {
         Ok(match AccelerationWire::deserialize(deserializer)? {
             AccelerationWire::Off => Self::Off,
             AccelerationWire::Turbo4Fp32 => Self::Turbo4Fp32,
+            AccelerationWire::Turbo4Bf16 => Self::Turbo4Bf16,
             AccelerationWire::Turbo8Bf16 => Self::Turbo8Bf16,
             AccelerationWire::Turbo8Fp32 => Self::Turbo8Fp32,
             AccelerationWire::UnmergedBf16 => Self::Dmd(MossDmdPrecision::UnmergedBf16),
@@ -526,7 +530,10 @@ impl MossImageResolved {
             "only published MOSS CFG/SLG guidance is supported",
         )?;
         let accelerated = matches!(options.acceleration, MossImageAcceleration::Dmd(_));
-        let turbo4 = options.acceleration == MossImageAcceleration::Turbo4Fp32;
+        let turbo4 = matches!(
+            options.acceleration,
+            MossImageAcceleration::Turbo4Bf16 | MossImageAcceleration::Turbo4Fp32
+        );
         let turbo8 = matches!(
             options.acceleration,
             MossImageAcceleration::Turbo8Bf16 | MossImageAcceleration::Turbo8Fp32

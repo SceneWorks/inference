@@ -240,7 +240,7 @@ impl Transformer {
                     up,
                     scale: 1.0,
                 });
-                p.edit_adapter = true;
+                p.low_rank_in_base_dtype = true;
             }
         }
         if weights.keys().any(|key| !consumed.contains(key)) {

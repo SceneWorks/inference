@@ -60,7 +60,7 @@ impl Renderer {
             }
         }
         let mixed = mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16);
-        let adapter = if mixed || mode.is_turbo8() {
+        let adapter = if mode.unmerged_lora().is_some() {
             Some(load_weights(
                 &assets,
                 MossImageAssetRole::DmdLora,
@@ -87,6 +87,9 @@ impl Renderer {
         };
         let mut transformer =
             Transformer::load(&base, Geometry::from(&sources.config), adapter.as_ref())?;
+        if mode == MossImageAcceleration::Turbo4Bf16 {
+            transformer.keep_low_rank_in_base_dtype();
+        }
         let dataspace = if matches!(mode, MossImageAcceleration::Dmd(_)) {
             let w = load_weights(
                 &assets,
@@ -102,7 +105,7 @@ impl Renderer {
         } else {
             None
         };
-        let dmd_report = if mixed || mode.is_turbo8() {
+        let dmd_report = if adapter.is_some() {
             Some(AdapterApplyReport {
                 adapter_path: assets
                     .iter()

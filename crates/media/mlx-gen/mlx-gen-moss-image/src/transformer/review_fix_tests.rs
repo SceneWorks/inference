@@ -238,7 +238,7 @@ fn routing_owner_tracks_widening_and_dmd_weight_replacement() {
         adapter: None,
         custom: AdaptableLinear::dense(original, None),
         lokr: Vec::new(),
-        edit_adapter: false,
+        low_rank_in_base_dtype: false,
         edit_fused_bias: false,
     };
     p.widen().unwrap();

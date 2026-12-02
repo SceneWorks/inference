@@ -934,8 +934,6 @@ fn component_dtypes(mode: MossImageAcceleration, cpu: bool) -> BTreeMap<String, 
         }
         if p == MossDmdPrecision::FullFp32 {
             d.insert("transformer".into(), MossImageDtype::F32);
-        } else {
-            d.insert("lora_residual".into(), MossImageDtype::F32);
         }
     }
     if matches!(
@@ -951,7 +949,7 @@ fn component_dtypes(mode: MossImageAcceleration, cpu: bool) -> BTreeMap<String, 
             d.insert(key.into(), MossImageDtype::F32);
         }
     }
-    if mode.is_turbo8() {
+    if mode.unmerged_lora().is_some() {
         d.insert("lora_residual".into(), MossImageDtype::F32);
     }
     d

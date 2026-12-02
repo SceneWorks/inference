@@ -93,7 +93,9 @@ struct Linear {
     low_rank: Option<LowRank>,
     residuals: Vec<crate::adapters::Residual>,
     residuals_frozen: bool,
-    edit_adapter: bool,
+    /// Round the low-rank delta to the base dtype and add it there, as the published edit and
+    /// four-step loaders do. The eight-step modes promote the sum to FP32 instead.
+    low_rank_in_base_dtype: bool,
     edit_fused_bias: bool,
 }
 impl Linear {
@@ -127,7 +129,7 @@ impl Linear {
             low_rank,
             residuals: Vec::new(),
             residuals_frozen: false,
-            edit_adapter: false,
+            low_rank_in_base_dtype: false,
             edit_fused_bias: false,
         })
     }
@@ -230,7 +232,7 @@ impl Linear {
     }
     fn forward_dmd(&self, x: &Tensor) -> Result<Tensor> {
         if let Some(a) = &self.low_rank {
-            if self.edit_adapter {
+            if self.low_rank_in_base_dtype {
                 let base = self.base_forward(&x.to_dtype(self.dtype())?)?;
                 let project = |input: &Tensor, weight: &Tensor| -> Result<Tensor> {
                     let dtype = weight.dtype();
@@ -1166,6 +1168,20 @@ impl Transformer {
         }
         Ok(())
     }
+    pub(crate) fn keep_low_rank_in_base_dtype(&mut self) {
+        for block in &mut self.layers {
+            for linear in [
+                &mut block.q,
+                &mut block.k,
+                &mut block.v,
+                &mut block.o,
+                &mut block.up_gate,
+                &mut block.down,
+            ] {
+                linear.low_rank_in_base_dtype = true;
+            }
+        }
+    }
     pub(crate) fn freeze_residuals(&mut self, freeze: bool) {
         for block in &mut self.layers {
             for linear in [
@@ -1634,9 +1650,12 @@ pub(crate) fn test_projection(
     name: &str,
     dim: usize,
     adapter: Option<&Weights>,
+    in_base_dtype: bool,
     input: &Tensor,
 ) -> Result<Tensor> {
-    Linear::load(w, name, dim, dim, false, adapter, &mut BTreeSet::new())?.forward(input)
+    let mut linear = Linear::load(w, name, dim, dim, false, adapter, &mut BTreeSet::new())?;
+    linear.low_rank_in_base_dtype = in_base_dtype;
+    linear.forward(input)
 }
 
 #[cfg(test)]

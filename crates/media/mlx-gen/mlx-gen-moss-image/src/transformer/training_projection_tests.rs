@@ -16,7 +16,7 @@ fn custom_stack_is_fp32_scaled_and_keeps_dmd_separate() {
             0.5,
         )),
         custom: AdaptableLinear::dense(weight, None),
-        edit_adapter: false,
+        low_rank_in_base_dtype: false,
         edit_fused_bias: false,
     };
     let x = Array::from_slice(&[2f32, 1.], &[1, 2]);
@@ -44,8 +44,16 @@ fn custom_stack_is_fp32_scaled_and_keeps_dmd_separate() {
         crate::pipeline::logical_f32_readback(&p.weight).unwrap(),
         vec![1., 0., 0., 1.]
     );
-    p.adapter = None;
     p.weight = p.weight.as_dtype(Dtype::Bfloat16).unwrap();
+    // The four-step LoRA keeps FP32 factors but returns the backbone's BF16.
+    p.low_rank_in_base_dtype = true;
+    let turbo4 = p.forward(&x).unwrap();
+    assert_eq!(turbo4.dtype(), Dtype::Bfloat16);
+    assert_eq!(
+        crate::pipeline::logical_f32_readback(&turbo4).unwrap(),
+        vec![8., 9.]
+    );
+    p.adapter = None;
     p.custom.set_adapters(vec![Adapter::Lora {
         a: Array::from_slice(&[2f32, -1.], &[2, 1]),
         b: Array::from_slice(&[1f32, 1.], &[1, 2]),

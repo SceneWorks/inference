@@ -678,6 +678,7 @@ mod cpu_tests {
         assert_eq!(full.base_bytes, 16 + 4 + 8);
         assert_eq!(full.overlay_bytes, 8); // Q/codes; no second LoRA or time replacement.
         for mode in [
+            MossImageAcceleration::Turbo4Bf16,
             MossImageAcceleration::Turbo8Bf16,
             MossImageAcceleration::Turbo8Fp32,
         ] {

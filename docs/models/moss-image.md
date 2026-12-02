@@ -201,7 +201,21 @@ is added to production. Shared SFT encoder/tokenizer/VAE/scheduler assets retain
 The model defaults to the release Euler schedule, guidance 1 and four steps (4-8 supported
 for the author's high-resolution recommendations), with no CFG, SLG, PAG or data-space
 recurrence. Its optional transformer component has independent source/cache identity;
-OFF never loads or inherits it. The selected FP32 weights and largest owned shard are
+OFF never loads or inherits it.
+
+`Turbo4Bf16` (wire `turbo4_bf16`) runs the same distillation from its published LoRA instead:
+the stock BF16 SFT transformer plus `moss_image_sft_4step_v2.0.safetensors` at the same pinned
+revision (component `moss-turbo4-lora`, FP32, rank 128/alpha 128, the shapes of
+`dmd_lora_shapes`). That frozen name and the repository's moving `lora.safetensors` hold the same
+bytes at this revision, and the merged transformer above equals the SFT weights plus this LoRA,
+computed in FP32. Defaults and sampler choices match `Turbo4Fp32`. As in the author's
+`apply_lora.py`, the FP32 residual is rounded to BF16 and added to the BF16 projection
+output; time embedding and modulation stay BF16, and no time replacement or data-space file is
+used. Do not merge this LoRA into BF16 weights: over 80% of its delta is below their rounding
+step. For every mode, the distillation LoRA to apply comes from
+`MossImageAcceleration::unmerged_lora`.
+
+The selected weights and largest owned shard are
 charged through the existing provider memory-estimation paths. Users may select Euler or
 ER-SDE with any supported SFT scheduler for four-step turbo; release recommendations
 remain defaults, not mandatory sampler choices. This does not change the custom
