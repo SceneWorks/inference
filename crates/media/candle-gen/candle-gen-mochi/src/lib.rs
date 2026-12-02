@@ -315,6 +315,19 @@ impl Generator for MochiGenerator {
         let observer = scope_observer
             .as_mut()
             .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
+        self.generate_with_memory_execution(req, None, observer, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         candle_gen::execution::capture_generation(self.descriptor(), req, on_progress, |progress| {
             self.generate_with_observer(req, observer, progress)
                 .map(gen_core::GenerationReport::from_output)

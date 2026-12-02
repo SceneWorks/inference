@@ -1,11 +1,12 @@
 //! Provider-owned Candle lifecycle for structurally admitted Wan2.2 I2V requests.
 
 use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::{
-    self, GenerationRequest, LoadSpec, MemoryRequestScope, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, OffloadPolicy,
+    self, GenerationRequest, LoadSpec, MemoryRequestScope, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, OffloadPolicy,
 };
 
 pub use gen_core_memory_wan::{PreparedWanI2vMemory, WanI2vBackend};
@@ -136,35 +137,6 @@ pub fn safety_check(
     MemorySafetyDecision::from_validation(gen_core_memory_wan::validate_context(prepared, context))
 }
 
-struct WanI2vRequestScope {
-    core: candle_gen::request_scope::CandleRequestScopeCore,
-    prepared: PreparedWanI2vMemory,
-    selection: gen_core::MemorySelection,
-    evidence_revision: String,
-    active: ActiveEvidenceGuard,
-}
-
-impl MemoryRequestScope for WanI2vRequestScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        let actual = gen_core_memory_wan::validate_request_evidence(
-            &self.prepared,
-            request,
-            &self.selection,
-            &self.evidence_revision,
-        )?;
-        self.core.configure_request(request)?;
-        self.active.arm(actual)?;
-        Ok(())
-    }
-
-    candle_gen::gen_core::delegate_memory_request_scope!(core);
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        let result = self.core.finish(outcome);
-        self.active.clear();
-        result
-    }
-}
-
 /// The trunk and autoencoder geometry each Wan I2V route actually runs (epic SC-22657, E2).
 ///
 /// `gen_core_memory_wan` builds one shared contract for all four routes and publishes
@@ -247,7 +219,7 @@ pub fn begin_request(
     let memory = request_contract.generation_memory(&context.selection);
     let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
         prepared.route.provider_id(),
-        device,
+        device.clone(),
         context.geometry,
         memory,
         false,
@@ -269,12 +241,110 @@ pub fn begin_request(
         },
     )?;
     config.default_frames = context.geometry.frames;
-    Ok(Some(Box::new(WanI2vRequestScope {
-        core: candle_gen::request_scope::CandleRequestScopeCore::new(config),
-        prepared: prepared.clone(),
-        selection: context.selection,
-        evidence_revision: context.evidence_revision.clone(),
-        active: ActiveEvidenceGuard::default(),
+    let active_guard = Arc::new(Mutex::new(ActiveEvidenceGuard::default()));
+    let pending_evidence = Arc::new(Mutex::new(None::<String>));
+    let prepared_for_validate = prepared.clone();
+    let selection_for_validate = context.selection;
+    let evidence_for_validate = context.evidence_revision.clone();
+    let pending_for_validate = Arc::clone(&pending_evidence);
+    config.set_request_validator(move |request| {
+        let actual = gen_core_memory_wan::validate_request_evidence(
+            &prepared_for_validate,
+            request,
+            &selection_for_validate,
+            &evidence_for_validate,
+        )?;
+        *candle_gen::lock_recover(&pending_for_validate) = Some(actual);
+        Ok(())
+    });
+    let guard_for_hook = Arc::clone(&active_guard);
+    config.set_post_configure_hook(move |_request| {
+        let actual = candle_gen::lock_recover(&pending_evidence)
+            .take()
+            .ok_or_else(|| {
+                gen_core::Error::Unsupported("Wan active evidence missing before arm".to_owned())
+            })?;
+        candle_gen::lock_recover(&guard_for_hook).arm(actual)
+    });
+    Ok(Some(Box::new(
+        candle_gen::request_scope::CandleRequestScopeCore::with_outcome_cleanup(
+            config,
+            move |_| {
+                let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+                )
+                .map_err(gen_core::Error::from);
+                candle_gen::lock_recover(&active_guard).clear();
+                sync
+            },
+        ),
+    )))
+}
+
+fn route_lifetimes_for_prepared(
+    route: gen_core_memory_wan::WanI2vRoute,
+) -> Option<gen_core::ComponentLifetimes> {
+    let residency = match route {
+        gen_core_memory_wan::WanI2vRoute::Ti2v5b => crate::route_ti2v().structure.residency,
+        gen_core_memory_wan::WanI2vRoute::T2v14b | gen_core_memory_wan::WanI2vRoute::I2v14b => {
+            crate::wan14b::route_for_id(route.provider_id())
+                .ok()?
+                .structure
+                .residency
+        }
+        gen_core_memory_wan::WanI2vRoute::Vace => crate::model_vace::route().structure.residency,
+        gen_core_memory_wan::WanI2vRoute::VaceFun => {
+            crate::model_vace_fun::route().structure.residency
+        }
+    };
+    Some(gen_core::ComponentLifetimes::from_residency_surface(
+        &residency,
+    ))
+}
+
+pub fn prepare_execution(
+    prepared: &PreparedWanI2vMemory,
+    device: Device,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    gen_core_memory_wan::validate_context(prepared, context)?;
+    let request_contract = request_contract_for_mode(prepared, context.mode.as_key())?;
+    let blocks = if prepared.route == gen_core_memory_wan::WanI2vRoute::Ti2v5b {
+        30
+    } else {
+        40
+    };
+    let sync_device = device.clone();
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        prepared.route.provider_id(),
+        device,
+        &request_contract,
+        context,
+    )?
+    .with_component_lifetimes(route_lifetimes_for_prepared(prepared.route))
+    .with_default_frames(context.geometry.frames)
+    .with_transformer_blocks(blocks)?;
+    let active_guard = Arc::new(Mutex::new(ActiveEvidenceGuard::default()));
+    let prepared_for_apply = prepared.clone();
+    let selection_for_apply = context.selection;
+    let evidence_for_apply = context.evidence_revision.clone();
+    let guard_for_apply = Arc::clone(&active_guard);
+    let plan = plan.with_on_apply(move |_execution, request| {
+        let actual = gen_core_memory_wan::validate_request_evidence(
+            &prepared_for_apply,
+            request,
+            &selection_for_apply,
+            &evidence_for_apply,
+        )?;
+        candle_gen::lock_recover(&guard_for_apply).arm(actual)
+    });
+    Ok(Some(plan.into_handle_with_action(move |_| {
+        let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
+        )
+        .map_err(gen_core::Error::from);
+        candle_gen::lock_recover(&active_guard).clear();
+        sync
     })))
 }
 
@@ -626,6 +696,50 @@ fn a14b_begin_request(
     )))
 }
 
+fn a14b_prepare_execution(
+    spec: &LoadSpec,
+    contract: &gen_core::MemoryProviderContract,
+    context: &MemoryRunContext,
+    provider_id: &'static str,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    if !weights_free(contract) {
+        let prepared = prepare(spec, provider_id)?;
+        return prepare_execution(&prepared, Device::Cpu, context);
+    }
+    gen_core_memory_wan::validate_weights_free_context(
+        provider_id,
+        WanI2vBackend::Candle,
+        spec,
+        contract,
+        context,
+    )?;
+    let route = a14b_route(provider_id)?;
+    let blocks = architecture_facts(route)
+        .transformer_blocks
+        .ok_or_else(|| {
+            gen_core::Error::Unsupported(format!("{provider_id}: undeclared trunk depth"))
+        })?
+        .try_into()
+        .map_err(|_| {
+            gen_core::Error::Unsupported(format!("{provider_id}: trunk depth exceeds usize"))
+        })?;
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        provider_id,
+        Device::Cpu,
+        contract,
+        context,
+    )?
+    .with_component_lifetimes(route_lifetimes_for_prepared(route))
+    .with_default_frames(context.geometry.frames)
+    .with_transformer_blocks(blocks)?;
+    Ok(Some(plan.into_handle_with_action(|_| {
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(Device::Cpu),
+        )
+        .map_err(gen_core::Error::from)
+    })))
+}
+
 macro_rules! a14b_registration {
     ($module:ident, $provider:path) => {
         /// Pre-load memory-strategy surface for one A14B route (sc-22736).
@@ -660,6 +774,14 @@ macro_rules! a14b_registration {
                 super::a14b_begin_request(spec, contract, context, $provider)
             }
 
+            fn prepare_exec(
+                spec: &LoadSpec,
+                contract: &gen_core::MemoryProviderContract,
+                context: &MemoryRunContext,
+            ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+                super::a14b_prepare_execution(spec, contract, context, $provider)
+            }
+
             pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration =
                 gen_core::MemoryRegistration {
                     provider_id: $provider,
@@ -673,6 +795,14 @@ macro_rules! a14b_registration {
                     valid_fixtures,
                     begin_request: begin,
                 };
+
+            pub const fn memory_execution() -> gen_core::MemoryExecutionRegistration {
+                gen_core::MemoryExecutionRegistration {
+                    provider_id: $provider,
+                    valid_fixtures,
+                    prepare_execution: prepare_exec,
+                }
+            }
         }
     };
 }
@@ -978,5 +1108,83 @@ mod tests {
             OffloadPolicy::Sequential,
             "a provider whose contract preserves load defaults must not inherit Wan I2V's override"
         );
+    }
+
+    #[test]
+    fn a14b_prepare_execution_checks_lifetimes_and_evidence_cleanup() {
+        use gen_core_memory_wan::WanI2vRoute;
+
+        ACTIVE_EVIDENCE.with(|active| *active.borrow_mut() = None);
+        let tmp = tempfile::tempdir().unwrap();
+        let spec =
+            gen_core_testkit::wan_i2v::write_candle_snapshot(tmp.path(), WanI2vRoute::T2v14b);
+        let prepared = prepare(&spec, WanI2vRoute::T2v14b.provider_id()).unwrap();
+        let make_fixture = || {
+            let mut fixture = a14b_valid_fixtures(
+                &spec,
+                &prepared.contract,
+                MemoryStrategy::BoundedDecode,
+                WanI2vRoute::T2v14b.provider_id(),
+            )
+            .unwrap()
+            .remove(0);
+            fixture.request.prompt = "hold the source motion".to_owned();
+            fixture.request.video_mode = Some("text_to_video".into());
+            fixture.request.fps = Some(gen_core_memory_wan::A14B_PUBLIC_FPS);
+            fixture.request.steps = Some(50);
+            fixture.request.seed = Some(29);
+            let mode_contract =
+                request_contract_for_mode(&prepared, fixture.context.mode.as_key()).unwrap();
+            fixture.request.memory = mode_contract.generation_memory(&fixture.context.selection);
+            fixture.context.overlay = Some(prepared.adapter_identity.clone());
+            fixture.context.evidence_revision =
+                request_evidence_revision(&prepared, &fixture.request).unwrap();
+            fixture
+        };
+        let mut fixture = make_fixture();
+        let mut handle = prepare_execution(&prepared, Device::Cpu, &fixture.context)
+            .unwrap()
+            .unwrap();
+        assert!(handle.execution().component_lifetimes.is_some());
+        handle.apply_to_request(&mut fixture.request).unwrap();
+        assert!(ACTIVE_EVIDENCE.with(|active| active.borrow().is_some()));
+        validate_active_request(&prepared, &fixture.request).unwrap();
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        assert!(ACTIVE_EVIDENCE.with(|active| active.borrow().is_none()));
+
+        // Drop cleanup clears ACTIVE_EVIDENCE if finish is skipped.
+        {
+            let mut fixture2 = make_fixture();
+            let mut drop_handle = prepare_execution(&prepared, Device::Cpu, &fixture2.context)
+                .unwrap()
+                .unwrap();
+            drop_handle.apply_to_request(&mut fixture2.request).unwrap();
+            assert!(ACTIVE_EVIDENCE.with(|active| active.borrow().is_some()));
+        }
+        assert!(ACTIVE_EVIDENCE.with(|active| active.borrow().is_none()));
+
+        // Weights-free A14B execution registrations validate cleanly.
+        let mut errors = Vec::new();
+        for (route, reg, exec_reg) in [
+            (
+                crate::wan14b::route_for_id(crate::config::MODEL_ID_T2V_14B).unwrap(),
+                t2v_14b::MEMORY_REGISTRATION,
+                t2v_14b::memory_execution(),
+            ),
+            (
+                crate::wan14b::route_for_id(crate::config::MODEL_ID_I2V_14B).unwrap(),
+                i2v_14b::MEMORY_REGISTRATION,
+                i2v_14b::memory_execution(),
+            ),
+        ] {
+            gen_core_testkit::check_memory_execution_registration(
+                &reg,
+                Some(&route),
+                Some(&exec_reg),
+                &spec,
+                &mut errors,
+            );
+        }
+        assert!(errors.is_empty(), "{errors:#?}");
     }
 }

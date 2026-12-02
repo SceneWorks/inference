@@ -13,7 +13,7 @@
 //! build, and the [`interpolate`]/[`downsample_half`] resizes.
 
 use candle_gen::gen_core::render::video::{run_video_steps, VideoDenoisePhase};
-use candle_gen::gen_core::{MemoryGeometry, MemoryRequestScope};
+use candle_gen::gen_core::{MemoryGeometry, MemoryRequestScope, PhaseObserver};
 
 use gen_core_family::scail2::{resolve_segments, Scail2Segment, SegmentTail};
 use std::ops::Deref;
@@ -311,7 +311,22 @@ pub(crate) fn generate_scoped<C: Deref<Target = Components>>(
     te_cfg: &TextEncoderConfig,
     job: &Scail2Job,
     cancel: &CancelFlag,
-    mut scope: Option<&mut dyn MemoryRequestScope>,
+    scope: Option<&mut dyn MemoryRequestScope>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> CResult<GenerationOutput> {
+    let mut scope_observer = scope.map(candle_gen::gen_core::LegacyScopePhaseObserver);
+    let observer = scope_observer
+        .as_mut()
+        .map(|obs| obs as &mut dyn PhaseObserver);
+    generate_with_observer(load, te_cfg, job, cancel, observer, on_progress)
+}
+
+pub(crate) fn generate_with_observer<C: Deref<Target = Components>>(
+    load: impl Fn() -> CResult<C>,
+    te_cfg: &TextEncoderConfig,
+    job: &Scail2Job,
+    cancel: &CancelFlag,
+    mut observer: Option<&mut dyn PhaseObserver>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> CResult<GenerationOutput> {
     if job.driving_frames.is_empty() {
@@ -361,11 +376,12 @@ pub(crate) fn generate_scoped<C: Deref<Target = Components>>(
             sched.sigmas().iter().map(|&sigma| sigma as f32).collect(),
             job.seed,
         );
-        let active = phase.enter(
+        let active = candle_gen::execution::enter_video_phase(
+            &phase,
             cancel,
-            scope
+            observer
                 .as_mut()
-                .map(|s| &mut **s as &mut dyn MemoryRequestScope),
+                .map(|obs| &mut **obs as &mut dyn PhaseObserver),
         )?;
         // This route loads all resident components together. Its first admitted segment owns
         // the load and conditioning. Later segments reuse the request's prepared inputs.

@@ -523,7 +523,8 @@ pub(crate) fn route_video() -> gen_core::RouteRecord {
     {
         bindings = bindings
             .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR);
+            .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR)
+            .with_memory_execution_registration(crate::memory_strategy::memory_execution());
     }
 
     gen_core::RouteRecord {
@@ -3054,6 +3055,16 @@ impl Generator for MiniMaxH3 {
     {
         candle_gen::request_scope::admit(self.memory_strategy_safety_check(context))?;
         crate::memory_strategy::begin_request(&self.contract, self.device.clone(), context)
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &candle_gen::gen_core::MemoryRunContext,
+        _plan: Option<&candle_gen::gen_core::RenderPlan>,
+    ) -> candle_gen::gen_core::Result<Option<candle_gen::gen_core::MemoryRunHandle<'_>>> {
+        candle_gen::request_scope::admit(self.memory_strategy_safety_check(context))?;
+        crate::memory_strategy::prepare_execution(&self.contract, self.device.clone(), context)
     }
 
     fn generate_with_report(

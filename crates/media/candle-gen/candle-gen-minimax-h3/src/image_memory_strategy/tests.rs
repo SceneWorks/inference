@@ -310,6 +310,42 @@ fn the_request_scope_applies_the_selected_chunk_and_window_and_cleans_up() {
         crate::nn::attention_budget().max_score_elements(),
         gen_core::veda::workspace::CUDA_DENSE_SCORE_ELEMENTS
     );
+
+    let mut handle = registered_prepare_execution(
+        None,
+        candle_gen::candle_core::Device::Cpu,
+        &load,
+        &c,
+        &context,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        crate::nn::attention_budget().max_score_elements(),
+        u64::from(chunk.unwrap())
+    );
+    assert!(registered_prepare_execution(
+        None,
+        candle_gen::candle_core::Device::Cpu,
+        &load,
+        &c,
+        &context
+    )
+    .is_err());
+    let mut exec_request = gen_core::GenerationRequest {
+        width: context.geometry.width,
+        height: context.geometry.height,
+        ..Default::default()
+    };
+    handle.apply_to_request(&mut exec_request).unwrap();
+    let memory = exec_request.memory.unwrap();
+    assert!(memory.stream_transformer_blocks && memory.chunk_attention);
+    drop(handle);
+    assert!(crate::memory_strategy::active_context().is_none());
+    assert_eq!(
+        crate::nn::attention_budget().max_score_elements(),
+        gen_core::veda::workspace::CUDA_DENSE_SCORE_ELEMENTS
+    );
 }
 
 /// Every implemented optimized rung has an executable behavior fixture.

@@ -248,6 +248,13 @@ mod explicit_registry_tests {
                 .collect();
             behaviors.sort_unstable();
             assert_eq!(behaviors, ["bernini", "bernini_renderer"]);
+
+            let mut executions: Vec<&str> = registry
+                .memory_execution_registrations()
+                .map(|registration| registration.provider_id)
+                .collect();
+            executions.sort_unstable();
+            assert_eq!(executions, ["bernini", "bernini_renderer"]);
         }
     }
 
