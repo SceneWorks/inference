@@ -849,6 +849,8 @@ fn frozen_edit_strict_f32_sampler_cpu() {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn frozen_edit_strict_f32_sampler_cuda() {
+    // A strict FP32 oracle: the fused kernel rounds its operands to BF16.
+    let _flash = FlashToggle::set(false);
     assert!(!candle_gen::candle_core::cuda_backend::gemm_reduced_precision_f32());
     assert!(!candle_gen::candle_core::cuda_backend::gemm_reduced_precision_bf16());
     sampler_precision(

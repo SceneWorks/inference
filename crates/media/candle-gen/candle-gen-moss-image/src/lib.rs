@@ -470,9 +470,6 @@ impl MossImageGenerator {
         let edit_references = edit
             .map(|e| edit::encode_references(&sources, e, &self.device, &req.cancel))
             .transpose()?;
-        if edit.is_some() {
-            on_progress(Progress::ConditioningComplete);
-        }
         if state
             .renderer
             .as_ref()
@@ -502,6 +499,9 @@ impl MossImageGenerator {
                 &req.cancel,
             )?;
         }
+        // Steps report on completion, so without this boundary a caller shows the whole first step
+        // as preparation.
+        on_progress(Progress::ConditioningComplete);
         let sampled = if let (Some(edit), Some((references, _))) = (edit, edit_references.as_ref())
         {
             pipeline::sample_edit(

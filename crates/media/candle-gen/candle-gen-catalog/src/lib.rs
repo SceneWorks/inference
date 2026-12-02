@@ -205,7 +205,8 @@ pub const SHARED_ATTENTION_ROUTING: &[(&str, SharedAttentionRouting)] = {
                  and neither the INT8 nor the Sol-Attn kernel takes an attention mask",
             ),
         ),
-        // MOSS-Image's DiT attention is its own explicit-f32 materialized path.
+        // MOSS-Image dispatches its own attention: FlashAttention on bf16 operands for inference, its
+        // explicit-f32 materialized path everywhere else. No lossy kernel is qualified for it.
         ("moss_image_base", BESPOKE),
         ("moss_image_sft", BESPOKE),
         ("qwen_image", ALL),
