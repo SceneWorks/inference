@@ -31,7 +31,7 @@ use candle_gen::gen_core::sampling::{
 use candle_gen::gen_core::{
     reject_unknown_components, require_component, AdapterSpec, ComponentLifetimes, DetectedFace,
     FaceEmbedder, Image, LoadSpec, MemoryGeometry, MemoryPhase, MemoryRunContext, MemoryRunHandle,
-    MemoryStrategy, PhaseObserver, PidWeights, PreparedMemoryExecution, Progress, WeightsSource,
+    MemoryStrategy, PhaseObserver, PidWeights, PreparedExecutionObserver, Progress, WeightsSource,
 };
 // Shared ancestral-step RNG salt (`seed + STEP_RNG_SALT`) — one home in `candle-gen` (sc-9043 / F-059).
 // `LatentDecoder` is the decode seam the optional PiD student implements (epic 7840, sc-8373).
@@ -450,81 +450,6 @@ struct SharedMemoryObserver {
     phase: Cell<Option<MemoryPhase>>,
 }
 
-struct ExecutionPhaseObserver {
-    execution: PreparedMemoryExecution,
-    active_phase: Option<MemoryPhase>,
-}
-
-impl ExecutionPhaseObserver {
-    fn new(execution: PreparedMemoryExecution) -> Self {
-        Self {
-            execution,
-            active_phase: None,
-        }
-    }
-}
-
-impl PhaseObserver for ExecutionPhaseObserver {
-    fn on_enter_phase(
-        &mut self,
-        phase: MemoryPhase,
-        identity: &RenderPhaseIdentity,
-    ) -> candle_gen::gen_core::Result<()> {
-        if let Some(active) = self.active_phase {
-            return Err(candle_gen::gen_core::Error::Unsupported(format!(
-                "{}: cannot enter phase {phase:?} while {active:?} is still active",
-                self.execution.provider_id()
-            )));
-        }
-        self.execution
-            .validate_phase_geometry(phase, identity.geometry)?;
-        self.active_phase = Some(phase);
-        Ok(())
-    }
-
-    fn on_leave_phase(&mut self, phase: MemoryPhase) -> candle_gen::gen_core::Result<()> {
-        match self.active_phase {
-            Some(active) if active == phase => {
-                self.active_phase = None;
-                Ok(())
-            }
-            Some(active) => Err(candle_gen::gen_core::Error::Unsupported(format!(
-                "{}: cannot leave phase {phase:?} while {active:?} is active",
-                self.execution.provider_id()
-            ))),
-            None => Err(candle_gen::gen_core::Error::Unsupported(format!(
-                "{}: cannot leave phase {phase:?} when no phase is active",
-                self.execution.provider_id()
-            ))),
-        }
-    }
-
-    fn on_configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        geometry: MemoryGeometry,
-    ) -> candle_gen::gen_core::Result<()> {
-        let _ = (tile_edge, overlap, geometry);
-        Err(candle_gen::gen_core::Error::Unsupported(
-            "instantid: bounded decode is Missing".into(),
-        ))
-    }
-
-    fn on_configure_attention(&mut self, chunk_size: u32) -> candle_gen::gen_core::Result<()> {
-        self.execution.validate_attention(chunk_size)
-    }
-
-    fn on_materialize_transformer_window(
-        &mut self,
-        first_block: u32,
-        block_count: u32,
-    ) -> candle_gen::gen_core::Result<()> {
-        self.execution
-            .validate_transformer_window(first_block, block_count)
-    }
-}
-
 fn drop_resident_component<T>(slot: &mut Option<T>) {
     drop(slot.take());
 }
@@ -918,9 +843,15 @@ impl InstantId {
         )?
         .with_component_lifetimes(Some(lifetimes));
         let shared = Rc::new(SharedMemoryObserver {
-            inner: RefCell::new(Box::new(ExecutionPhaseObserver::new(
-                plan.execution.clone(),
-            ))),
+            inner: RefCell::new(Box::new(
+                PreparedExecutionObserver::owned(plan.execution.clone()).with_decode_validator(
+                    |_, _, _| {
+                        Err(candle_gen::gen_core::Error::Unsupported(
+                            "instantid: bounded decode is Missing".into(),
+                        ))
+                    },
+                ),
+            )),
             geometry: context.geometry,
             active: Cell::new(true),
             phase: Cell::new(None),

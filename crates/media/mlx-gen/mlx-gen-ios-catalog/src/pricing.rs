@@ -31,18 +31,42 @@ pub(crate) fn build_program_live_set_plan(
     geometry: mlx_gen::gen_core::MemoryGeometry,
     program: &IosQuantumProgram,
 ) -> mlx_gen::Result<mlx_gen::gen_core::RequestLiveSetPlan> {
+    build_program_live_set_plan_with_capacity(registry, provider, spec, geometry, program, None)
+}
+
+pub(crate) fn build_program_live_set_plan_with_capacity(
+    registry: &crate::ProviderRegistry,
+    provider: &str,
+    spec: &mlx_gen::LoadSpec,
+    geometry: mlx_gen::gen_core::MemoryGeometry,
+    program: &IosQuantumProgram,
+    capacity: Option<&mut dyn FnMut(u64) -> mlx_gen::Result<()>>,
+) -> mlx_gen::Result<mlx_gen::gen_core::RequestLiveSetPlan> {
     let contract = registry
         .memory_strategy_contract(provider, spec)
         .map_err(|error| mlx_gen::Error::Unsupported(error.to_string()))?;
     let lifetimes = route_lifetimes(registry, provider);
-    mlx_gen::ios_pricing::build_request_live_set_plan(
-        program,
-        provider,
-        contract.as_ref(),
-        &lifetimes,
-        geometry,
-    )
-    .map_err(|error| mlx_gen::Error::Unsupported(error.to_string()))
+    match capacity {
+        Some(next) => mlx_gen::ios_pricing::with_core_source_capacity(next, |core_next| {
+            mlx_gen::ios_pricing::build_request_live_set_plan_with_capacity(
+                program,
+                provider,
+                contract.as_ref(),
+                &lifetimes,
+                geometry,
+                Some(core_next),
+            )
+            .map_err(|error| mlx_gen::Error::Unsupported(error.to_string()))
+        }),
+        None => mlx_gen::ios_pricing::build_request_live_set_plan(
+            program,
+            provider,
+            contract.as_ref(),
+            &lifetimes,
+            geometry,
+        )
+        .map_err(|error| mlx_gen::Error::Unsupported(error.to_string())),
+    }
 }
 
 /// Price one iOS request directly from the family [`IosQuantumProgram`],

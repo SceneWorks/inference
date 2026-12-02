@@ -1554,6 +1554,45 @@ fn with_source_metadata_capacity<T>(
     with_source_capacity_using(next, work, pricing_error)
 }
 
+/// Convert an [`mlx_gen::ios_pricing::IosQuantumProgram`] into a canonical [`RequestLiveSetPlan`]
+/// while billing `retained_plan_bytes + plan_bytes` through `source_metadata_capacity` BEFORE
+/// allocating operation vectors or strings (`MEM-6` / `SW-7015`).
+fn build_program_live_set_plan_guarded(
+    registry: &ProviderRegistry,
+    provider: &str,
+    spec: &LoadSpec,
+    geometry: MemoryGeometry,
+    program: &mlx_gen::ios_pricing::IosQuantumProgram,
+    source_metadata_capacity: Option<&mut KeyCapacity<'_>>,
+    retained_plan_bytes: u64,
+) -> AdmissionResult<(RequestLiveSetPlan, u64)> {
+    match source_metadata_capacity {
+        Some(next) => with_source_metadata_capacity(&mut **next, |same_next| {
+            let mut billed = 0_u64;
+            let mut check = |plan_bytes: u64| {
+                billed = plan_bytes;
+                same_next(retained_plan_bytes.saturating_add(plan_bytes))
+            };
+            let plan = crate::pricing::build_program_live_set_plan_with_capacity(
+                registry,
+                provider,
+                spec,
+                geometry,
+                program,
+                Some(&mut check),
+            )?;
+            Ok((plan, billed))
+        }),
+        None => {
+            let plan = crate::pricing::build_program_live_set_plan(
+                registry, provider, spec, geometry, program,
+            )
+            .map_err(pricing_error)?;
+            Ok((plan, 0))
+        }
+    }
+}
+
 fn with_source_inventory_capacity<T>(
     next: KeyCapacity<'_>,
     work: impl FnOnce(
@@ -2058,22 +2097,24 @@ fn anchored_demand_using_source_capacity(
                 engineering_preparation,
             )?,
         };
-        let optimized_plan = crate::pricing::build_program_live_set_plan(
+        let (optimized_plan, optimized_plan_bytes) = build_program_live_set_plan_guarded(
             registry,
             optimized_context.provider,
             &optimized_context.spec,
             optimized_context.geometry,
             &at_optimized,
-        )
-        .map_err(pricing_error)?;
-        let mut request_plan = crate::pricing::build_program_live_set_plan(
+            source_metadata_capacity.as_mut(),
+            0,
+        )?;
+        let (mut request_plan, request_plan_bytes) = build_program_live_set_plan_guarded(
             registry,
             &candidate.provider,
             pricing_spec,
             candidate.context.geometry,
             &request_program,
-        )
-        .map_err(pricing_error)?;
+            source_metadata_capacity.as_mut(),
+            optimized_plan_bytes,
+        )?;
         let logical_plan_peak = request_plan.unified_peak_bytes().map_err(pricing_error)?;
         let program_peak =
             mlx_gen::ios_pricing::assemble_ios_pricing(&request_program).peak_bytes();
@@ -2114,14 +2155,15 @@ fn anchored_demand_using_source_capacity(
                     engineering_preparation,
                 )?,
             };
-            let resident_plan = crate::pricing::build_program_live_set_plan(
+            let (resident_plan, _) = build_program_live_set_plan_guarded(
                 registry,
                 resident_context.provider,
                 &resident_context.spec,
                 resident_context.geometry,
                 &resident_program,
-            )
-            .map_err(pricing_error)?;
+                source_metadata_capacity.as_mut(),
+                optimized_plan_bytes.saturating_add(request_plan_bytes),
+            )?;
             Some((resident_plan, resident_program))
         } else {
             None
@@ -2342,14 +2384,15 @@ fn anchored_demand_using_source_capacity(
     let margin = base
         .margin_bytes()
         .ok_or_else(|| no_evidence("no capture".into()))?;
-    let mut plan = crate::pricing::build_program_live_set_plan(
+    let (mut plan, _) = build_program_live_set_plan_guarded(
         registry,
         &candidate.provider,
         pricing_spec,
         candidate.context.geometry,
         &request_program,
-    )
-    .map_err(pricing_error)?;
+        source_metadata_capacity.as_mut(),
+        0,
+    )?;
     let plan_peak = plan.unified_peak_bytes().map_err(pricing_error)?;
     if plan_peak != request.peak_bytes() {
         return Err(no_evidence(format!(
@@ -4922,5 +4965,77 @@ mod source_gap_classification_tests {
         assert!(
             matches!(mapped, AdmissionError::Refused(refusal) if refusal.kind == RefusalKind::Capacity)
         );
+    }
+
+    #[test]
+    fn guarded_live_set_plan_conversion_refuses_as_capacity_before_plan_allocation() {
+        let registry = crate::provider_registry().unwrap();
+        let spec = LoadSpec::new(mlx_gen::WeightsSource::Dir("/nonexistent/sana".into()));
+        let geometry = MemoryGeometry {
+            width: 512,
+            height: 512,
+            batch: 1,
+            frames: 1,
+            reference_count: 0,
+        };
+        let mut program = mlx_gen::ios_pricing::IosQuantumProgram::default();
+        for tile in 0..64_u32 {
+            program.take(
+                mlx_gen::ios_pricing::IosPhase::Decode,
+                100_000,
+                50_000,
+                format!("iris_decode_tile_{tile}"),
+            );
+        }
+        let mut seen_bytes = 0_u64;
+        let mut tight_capacity = |bytes: u64| {
+            seen_bytes = bytes;
+            Err(mlx_gen::Error::Unsupported(format!(
+                "capacity refused {bytes} B before RequestLiveSetPlan allocation"
+            )))
+        };
+        let mut capacity_ref: KeyCapacity<'_> = &mut tight_capacity;
+        let err = build_program_live_set_plan_guarded(
+            &registry,
+            mlx_gen_sana::MODEL_ID,
+            &spec,
+            geometry,
+            &program,
+            Some(&mut capacity_ref),
+            4096,
+        )
+        .expect_err("tight capacity callback must refuse before plan allocation");
+        assert!(
+            matches!(err, AdmissionError::Refused(ref refusal) if refusal.kind == RefusalKind::Capacity),
+            "expected typed RefusalKind::Capacity, got {err:?}"
+        );
+        let single_plan_est = seen_bytes - 4096;
+        assert!(
+            single_plan_est
+                >= 64 * (std::mem::size_of::<mlx_gen::gen_core::PhaseOperationLiveSet>() as u64),
+            "billed bytes ({single_plan_est}) must cover all 64 PhaseOperationLiveSet entries"
+        );
+
+        // Once headroom covers retained_plan_bytes + plan_bytes, guarded conversion succeeds.
+        let mut exact_budget = |bytes: u64| {
+            if bytes <= seen_bytes {
+                Ok(())
+            } else {
+                Err(mlx_gen::Error::Unsupported("over budget".into()))
+            }
+        };
+        let mut exact_ref: KeyCapacity<'_> = &mut exact_budget;
+        let (plan, billed) = build_program_live_set_plan_guarded(
+            &registry,
+            mlx_gen_sana::MODEL_ID,
+            &spec,
+            geometry,
+            &program,
+            Some(&mut exact_ref),
+            4096,
+        )
+        .expect("exact capacity budget must admit plan construction");
+        assert_eq!(plan.operations.len(), 64);
+        assert_eq!(billed, single_plan_est);
     }
 }

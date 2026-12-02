@@ -173,6 +173,91 @@ fn allocate_phase_resident_weights(
         .collect()
 }
 
+/// Conservative zero-allocation upper bound on the heap bytes owned by a [`RequestLiveSetPlan`]
+/// built from `program`, billed BEFORE allocating operation vectors or strings during guarded iOS
+/// admission (`MEM-6` / `SW-7015`).
+pub fn estimate_request_live_set_plan_bytes(
+    program: &IosQuantumProgram,
+    provider_id: &str,
+    contract: Option<&MemoryProviderContract>,
+    lifetimes: &ComponentLifetimes,
+) -> u64 {
+    let op_count = if program.windows.is_empty() {
+        program.conservative_phases.len()
+    } else {
+        program.windows.len()
+    };
+    let max_live_components = lifetimes
+        .edges
+        .len()
+        .max(contract.map_or(1, |c| c.resident_components().len()))
+        .max(1);
+    let max_component_id_len = lifetimes
+        .edges
+        .iter()
+        .map(|edge| edge.component_id.len())
+        .chain(
+            contract
+                .into_iter()
+                .flat_map(|c| c.resident_components().iter().map(|rc| rc.id.len())),
+        )
+        .max()
+        .unwrap_or(24);
+    let phase_op_size = std::mem::size_of::<PhaseOperationLiveSet>() as u64;
+    let stream_geo_size = (std::mem::size_of::<StreamPhaseGeometry>() + provider_id.len()) as u64;
+    let priced_alloc_size = std::mem::size_of::<PricedAllocation>() as u64;
+    let resident_weight_bytes_per_op = (max_live_components as u64).saturating_mul(
+        priced_alloc_size
+            .saturating_add(max_component_id_len as u64)
+            .saturating_add(24),
+    );
+    let mut total = (op_count as u64).saturating_mul(phase_op_size);
+    let mut add_op = |op_id_len: usize, has_held: bool, scratch_label_len: Option<usize>| {
+        total = total
+            .saturating_add(op_id_len as u64)
+            .saturating_add(stream_geo_size)
+            .saturating_add(resident_weight_bytes_per_op);
+        if has_held {
+            total = total.saturating_add(priced_alloc_size).saturating_add(40);
+        }
+        if let Some(label_len) = scratch_label_len {
+            total = total
+                .saturating_add(priced_alloc_size)
+                .saturating_add(40)
+                .saturating_add(label_len as u64);
+        }
+    };
+    if program.windows.is_empty() {
+        for (phase, cons) in &program.conservative_phases {
+            let op_id_len = 24 + phase.as_key().len() + provider_id.len() + cons.binding.len();
+            add_op(
+                op_id_len,
+                false,
+                (cons.scratch_bytes > 0).then_some(cons.binding.len()),
+            );
+        }
+    } else {
+        for w in &program.windows {
+            let op_id_len = w.class.as_ref().map_or_else(
+                || 24 + w.phase.as_key().len() + provider_id.len() + w.label.len(),
+                String::len,
+            );
+            add_op(
+                op_id_len,
+                w.held_bytes > 0,
+                (w.scratch_bytes > 0).then_some(w.label.len()),
+            );
+        }
+        for (phase, cons) in &program.conservative_phases {
+            let extra_id_len = 32 + phase.as_key().len() + cons.binding.len();
+            total = total
+                .saturating_add(priced_alloc_size)
+                .saturating_add(extra_id_len as u64);
+        }
+    }
+    total
+}
+
 /// Build a canonical [`RequestLiveSetPlan`] in [`MemoryBudgetDomain::UnifiedMemory`] directly from
 /// a family-declared [`IosQuantumProgram`], [`MemoryProviderContract`], [`ComponentLifetimes`], and
 /// actual request [`MemoryGeometry`] (`MEM-6` / `SW-7015`).
@@ -183,13 +268,49 @@ pub fn build_request_live_set_plan(
     lifetimes: &ComponentLifetimes,
     geometry: MemoryGeometry,
 ) -> Result<RequestLiveSetPlan> {
+    build_request_live_set_plan_with_capacity(
+        program,
+        provider_id,
+        contract,
+        lifetimes,
+        geometry,
+        None,
+    )
+}
+
+/// Guarded variant of [`build_request_live_set_plan`] that checks the estimated plan heap
+/// footprint against `check_capacity` BEFORE allocating operation vectors or strings (`MEM-6` /
+/// `SW-7015`).
+pub fn build_request_live_set_plan_with_capacity(
+    program: &IosQuantumProgram,
+    provider_id: &str,
+    contract: Option<&MemoryProviderContract>,
+    lifetimes: &ComponentLifetimes,
+    geometry: MemoryGeometry,
+    check_capacity: Option<&mut dyn FnMut(u64) -> Result<()>>,
+) -> Result<RequestLiveSetPlan> {
+    if let Some(check) = check_capacity {
+        let estimated =
+            estimate_request_live_set_plan_bytes(program, provider_id, contract, lifetimes);
+        check(estimated)?;
+    }
+    let op_capacity = if program.windows.is_empty() {
+        program.conservative_phases.len()
+    } else {
+        program.windows.len()
+    };
+    let mut operations: Vec<PhaseOperationLiveSet> = Vec::new();
+    operations.try_reserve_exact(op_capacity).map_err(|_| {
+        crate::gen_core::Error::Msg(format!(
+            "{provider_id}: failed to reserve RequestLiveSetPlan operations ({op_capacity} entries)"
+        ))
+    })?;
     let stream_geo = StreamPhaseGeometry::image(
         provider_id,
         geometry.width,
         geometry.height,
         geometry.batch.max(1),
     );
-    let mut operations: Vec<PhaseOperationLiveSet> = Vec::with_capacity(program.windows.len());
 
     let push_op = |idx: usize,
                    phase: IosPhase,

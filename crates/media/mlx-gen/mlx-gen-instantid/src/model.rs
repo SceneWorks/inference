@@ -24,7 +24,7 @@ use mlx_gen::gen_core::generator::{CompletedGeneration, ExecutionFact};
 use mlx_gen::gen_core::render::RenderPhaseIdentity;
 use mlx_gen::gen_core::{
     MemoryGeometry, MemoryNumericTier, MemoryPhase, MemoryRunContext, MemoryRunHandle,
-    MemoryStrategy, PhaseObserver, PreparedMemoryExecution,
+    MemoryStrategy, PhaseObserver, PreparedExecutionObserver,
 };
 use mlx_gen::media::Image;
 use mlx_gen::weights::Weights;
@@ -312,41 +312,6 @@ pub struct InstantId {
     memory_tier: Option<MemoryNumericTier>,
     memory_identity: Option<crate::memory_strategy::InstantIdMemoryIdentity>,
     active_phase_observer: RefCell<Option<Rc<SharedPhaseObserver>>>,
-}
-
-struct ExecutionPhaseObserver {
-    execution: PreparedMemoryExecution,
-    active_phase: Option<MemoryPhase>,
-}
-
-impl PhaseObserver for ExecutionPhaseObserver {
-    fn on_enter_phase(
-        &mut self,
-        phase: MemoryPhase,
-        identity: &RenderPhaseIdentity,
-    ) -> mlx_gen::gen_core::Result<()> {
-        if let Some(active) = self.active_phase {
-            return Err(mlx_gen::gen_core::Error::Unsupported(format!(
-                "{}: cannot enter phase {phase:?} while {active:?} is still active",
-                self.execution.provider_id
-            )));
-        }
-        self.execution
-            .validate_phase_geometry(phase, identity.geometry)?;
-        self.active_phase = Some(phase);
-        Ok(())
-    }
-
-    fn on_leave_phase(&mut self, phase: MemoryPhase) -> mlx_gen::gen_core::Result<()> {
-        if self.active_phase != Some(phase) {
-            return Err(mlx_gen::gen_core::Error::Unsupported(format!(
-                "{}: cannot leave inactive phase {phase:?}",
-                self.execution.provider_id
-            )));
-        }
-        self.active_phase = None;
-        Ok(())
-    }
 }
 
 struct SharedPhaseObserver {
@@ -859,10 +824,15 @@ impl InstantId {
             context,
         )?;
         let shared = Rc::new(SharedPhaseObserver {
-            observer: RefCell::new(Box::new(ExecutionPhaseObserver {
-                execution: plan.execution.clone(),
-                active_phase: None,
-            })),
+            observer: RefCell::new(Box::new(
+                PreparedExecutionObserver::owned(plan.execution.clone()).with_decode_validator(
+                    |_, _, _| {
+                        Err(mlx_gen::gen_core::Error::Unsupported(
+                            "instantid: bounded decode is Missing".into(),
+                        ))
+                    },
+                ),
+            )),
             geometry: context.geometry,
             active: Cell::new(true),
             phase: Cell::new(None),

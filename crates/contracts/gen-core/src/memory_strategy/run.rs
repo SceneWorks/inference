@@ -1035,7 +1035,7 @@ type DecodeRouteValidator<'a> = Box<dyn Fn(bool, u32, u32) -> Result<()> + 'a>;
 /// parameter conformance, while recording `(MemoryPhase, RenderPhaseIdentity)` entries and
 /// optionally forwarding to an inner observer.
 pub struct PreparedExecutionObserver<'a> {
-    execution: &'a PreparedMemoryExecution,
+    execution: std::borrow::Cow<'a, PreparedMemoryExecution>,
     decode_validator: Option<DecodeRouteValidator<'a>>,
     inner: Option<&'a mut dyn PhaseObserver>,
     active_phase: Option<(MemoryPhase, crate::render::RenderPhaseIdentity)>,
@@ -1045,7 +1045,20 @@ pub struct PreparedExecutionObserver<'a> {
 impl<'a> PreparedExecutionObserver<'a> {
     pub fn new(execution: &'a PreparedMemoryExecution) -> Self {
         Self {
-            execution,
+            execution: std::borrow::Cow::Borrowed(execution),
+            decode_validator: None,
+            inner: None,
+            active_phase: None,
+            recorded_render_phases: Vec::new(),
+        }
+    }
+
+    /// Construct a validating [`PhaseObserver`] that owns its [`PreparedMemoryExecution`] plan
+    /// (`SW-7014`), sharing the exact same phase and rung validation logic without duplicating
+    /// provider-local observer state machines.
+    pub fn owned(execution: PreparedMemoryExecution) -> PreparedExecutionObserver<'static> {
+        PreparedExecutionObserver {
+            execution: std::borrow::Cow::Owned(execution),
             decode_validator: None,
             inner: None,
             active_phase: None,
@@ -1067,7 +1080,7 @@ impl<'a> PreparedExecutionObserver<'a> {
     }
 
     pub fn execution(&self) -> &PreparedMemoryExecution {
-        self.execution
+        self.execution.as_ref()
     }
 
     pub fn recorded_render_phases(&self) -> &[(MemoryPhase, crate::render::RenderPhaseIdentity)] {

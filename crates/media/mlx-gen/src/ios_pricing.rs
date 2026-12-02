@@ -15,8 +15,9 @@ pub mod inventory;
 pub mod native_ledger;
 mod plan;
 pub use plan::{
-    assemble_ios_pricing, build_request_live_set_plan, ios_phase_from_pass,
-    ios_phase_pressures_from_plan, ios_phase_to_memory_phase, ios_phase_to_residency_phase,
+    assemble_ios_pricing, build_request_live_set_plan, build_request_live_set_plan_with_capacity,
+    estimate_request_live_set_plan_bytes, ios_phase_from_pass, ios_phase_pressures_from_plan,
+    ios_phase_to_memory_phase, ios_phase_to_residency_phase,
 };
 
 /// Reborrow an engine capacity check across a backend-neutral source-reader boundary.
@@ -1340,5 +1341,56 @@ mod shared_plan_and_ledger_tests {
         cpu.conv2d(shape, [1, 1], [1, 1], [1, 1], 1).unwrap();
         metal.conv2d(shape, [1, 1], [1, 1], [1, 1], 1).unwrap();
         assert!(cpu.total > metal.total);
+    }
+
+    #[test]
+    fn build_request_live_set_plan_with_capacity_refuses_before_plan_allocation() {
+        let mut program = IosQuantumProgram::default();
+        for i in 0..32_u32 {
+            program.take(IosPhase::Denoise, 4096, 2048, format!("window_{i}"));
+        }
+        let lifetimes = ComponentLifetimes::default();
+        let geo = MemoryGeometry {
+            width: 512,
+            height: 512,
+            batch: 1,
+            frames: 1,
+            reference_count: 0,
+        };
+        let est = estimate_request_live_set_plan_bytes(&program, "sana_1600m", None, &lifetimes);
+        assert!(est >= 32 * (std::mem::size_of::<crate::gen_core::PhaseOperationLiveSet>() as u64));
+        let mut requested = 0_u64;
+        let mut deny = |bytes: u64| {
+            requested = bytes;
+            Err(crate::gen_core::Error::Unsupported(
+                "insufficient headroom for RequestLiveSetPlan".into(),
+            ))
+        };
+        let err = build_request_live_set_plan_with_capacity(
+            &program,
+            "sana_1600m",
+            None,
+            &lifetimes,
+            geo,
+            Some(&mut deny),
+        )
+        .expect_err("capacity refusal must abort before allocating plan");
+        assert_eq!(requested, est);
+        assert!(err.to_string().contains("insufficient headroom"));
+
+        let mut allow = |bytes: u64| {
+            assert_eq!(bytes, est);
+            Ok(())
+        };
+        let plan = build_request_live_set_plan_with_capacity(
+            &program,
+            "sana_1600m",
+            None,
+            &lifetimes,
+            geo,
+            Some(&mut allow),
+        )
+        .unwrap();
+        assert_eq!(plan.operations.len(), 32);
     }
 }
