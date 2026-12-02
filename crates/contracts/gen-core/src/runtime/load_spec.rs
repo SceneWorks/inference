@@ -1508,8 +1508,15 @@ impl LoadSpec {
         }
         // This is a new composition, not a mutation of the old finalized receipt. All retained
         // base tokens and incoming adapter tokens are validated again when finalizing this copy.
+        result.source_inventory = None;
         result.prepared_file_pins = PreparedFilePins::default();
         result.prepare_with_file_pins(pins.into_values())?;
+        if let Some(inventory) = &self.source_inventory {
+            let mut base = self.clone();
+            base.adapters.clear();
+            result.bind_source_inventory(inventory.recompose_adapters(&base, &result)?)?;
+        }
+        result.validate_prepared_file_pins()?;
         Ok(result)
     }
 

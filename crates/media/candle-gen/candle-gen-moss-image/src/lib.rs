@@ -150,8 +150,8 @@ impl MossImageGenerator {
         inputs: MossImageAdvancedInputs<'_>,
         budget: MemoryBudget,
     ) -> gen_core::Result<u64> {
-        let state = candle_gen::lock_recover(&self.state);
         let peak = self.estimated_peak_bytes(request, inputs)?;
+        let state = candle_gen::lock_recover(&self.state);
         Ok(peak.saturating_sub(
             self.cached_resident_bytes(&state)?
                 .min(budget.committed_bytes),
@@ -756,7 +756,7 @@ impl Generator for MossImageGenerator {
         &self.descriptor
     }
     fn supports_adapter_reconfiguration(&self) -> bool {
-        true
+        self.sources.spec.prepared_file_pins().is_finalized()
     }
 
     fn try_reconfigure_adapters(
@@ -764,6 +764,9 @@ impl Generator for MossImageGenerator {
         spec: &LoadSpec,
         budget: MemoryBudget,
     ) -> gen_core::Result<bool> {
+        if !self.supports_adapter_reconfiguration() || !spec.prepared_file_pins().is_finalized() {
+            return Ok(false);
+        }
         let mut sources = self.sources.clone();
         sources.spec = self.sources.spec.reconfigured_adapters_from(spec)?;
         sources.adapter_pins = sources
@@ -815,9 +818,9 @@ impl Generator for MossImageGenerator {
                 Ok::<_, candle_gen::CandleError>(next)
             })
             .transpose()?;
-        self.device
-            .synchronize()
-            .map_err(candle_gen::CandleError::from)?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        )?;
         state.renderer = replacement;
         state.prepared_sources.clear();
         state.report = None;

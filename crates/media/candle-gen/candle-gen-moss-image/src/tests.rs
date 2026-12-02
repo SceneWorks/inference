@@ -897,6 +897,15 @@ fn renderer_off_on_off_never_reuses_modified_backbone() {
     let mut generator = synthetic_generator();
     generator.sources.spec = base_spec.clone();
     *generator.state.get_mut().unwrap() = state;
+    let base_residency = generator
+        .state
+        .get_mut()
+        .unwrap()
+        .renderer
+        .as_ref()
+        .unwrap()
+        .transformer
+        .resident_bytes();
     let token = generator
         .state
         .get_mut()
@@ -925,6 +934,15 @@ fn renderer_off_on_off_never_reuses_modified_backbone() {
             .immutable_base_tensor_id(),
         token
     );
+    assert_eq!(
+        current
+            .renderer
+            .as_ref()
+            .unwrap()
+            .transformer
+            .resident_bytes(),
+        base_residency + ((input + output) * 4) as u64
+    );
     let adapted = loader::tensor_f32(&run(current)).unwrap();
     assert_ne!(first, adapted);
     assert!(generator
@@ -939,6 +957,15 @@ fn renderer_off_on_off_never_reuses_modified_backbone() {
             .transformer
             .immutable_base_tensor_id(),
         token
+    );
+    assert_eq!(
+        current
+            .renderer
+            .as_ref()
+            .unwrap()
+            .transformer
+            .resident_bytes(),
+        base_residency
     );
     let restored = loader::tensor_f32(&run(current)).unwrap();
     assert_eq!(first, restored);
@@ -1775,4 +1802,21 @@ fn warm_prepared_sources_are_reused_across_geometry_and_sampling_changes() {
         .selected_sources(&mut state, resolved.acceleration, &cancel)
         .is_err());
     assert!(std::sync::Arc::ptr_eq(&first, &state.prepared_sources[0].1));
+}
+
+#[test]
+fn unprepared_native_loads_keep_the_ordinary_adapter_reload_fallback() {
+    let mut generator = synthetic_generator();
+    assert!(!generator.supports_adapter_reconfiguration());
+    let incoming = LoadSpec::new(WeightsSource::Dir("unprepared-native-caller".into()));
+    let budget = MemoryBudget {
+        total_bytes: 0,
+        committed_bytes: 0,
+        reclaimable_bytes: 0,
+        reserved_headroom_bytes: 0,
+    };
+    assert!(!generator
+        .try_reconfigure_adapters(&incoming, budget)
+        .unwrap());
+    assert!(generator.state.get_mut().unwrap().renderer.is_none());
 }

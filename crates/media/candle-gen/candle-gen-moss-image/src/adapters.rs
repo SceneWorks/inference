@@ -44,13 +44,6 @@ pub(crate) enum Factor {
     LowRank { a: Tensor, b: Tensor },
 }
 impl Factor {
-    fn resident_bytes(&self) -> u64 {
-        let bytes = |t: &Tensor| (t.elem_count() * t.dtype().size_in_bytes()) as u64;
-        match self {
-            Self::Full(w) => bytes(w),
-            Self::LowRank { a, b } => bytes(a).saturating_add(bytes(b)),
-        }
-    }
     pub(crate) fn from_group(group: &BTreeMap<String, Tensor>, name: &str) -> Result<Self> {
         match (
             group.get(name),
@@ -127,16 +120,6 @@ pub(crate) enum Residual {
     },
 }
 impl Residual {
-    pub(crate) fn resident_bytes(&self) -> u64 {
-        match self {
-            Self::Lora { down, up, .. } => ((down.elem_count() * down.dtype().size_in_bytes())
-                as u64)
-                .saturating_add((up.elem_count() * up.dtype().size_in_bytes()) as u64),
-            Self::Lokr { first, second, .. } => first
-                .resident_bytes()
-                .saturating_add(second.resident_bytes()),
-        }
-    }
     pub(crate) fn detached(&self) -> Self {
         match self {
             Self::Lora { down, up, scale } => Self::Lora {

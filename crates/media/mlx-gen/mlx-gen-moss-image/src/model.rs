@@ -1305,7 +1305,7 @@ impl Generator for MossImage {
         memory_strategy::safety(&self.spec, &self.memory, context)
     }
     fn supports_adapter_reconfiguration(&self) -> bool {
-        true
+        self.spec.prepared_file_pins().is_finalized()
     }
 
     fn try_reconfigure_adapters(
@@ -1313,6 +1313,9 @@ impl Generator for MossImage {
         spec: &LoadSpec,
         budget: gen_core::MemoryBudget,
     ) -> gen_core::Result<bool> {
+        if !self.supports_adapter_reconfiguration() || !spec.prepared_file_pins().is_finalized() {
+            return Ok(false);
+        }
         (|| -> Result<bool> {
             let next_spec = self.spec.reconfigured_adapters_from(spec)?;
             let pins = next_spec
