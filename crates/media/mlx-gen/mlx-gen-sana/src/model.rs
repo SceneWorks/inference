@@ -1674,7 +1674,8 @@ mod tests {
         }
         // The registered generator takes this schedule for Sequential img2img.
         let generate = braced_item(include_str!("model.rs"), "    fn generate_impl(");
-        assert!(generate.contains("if self.residency.is_sequential() && init_image.is_some() {"));
+        assert!(generate.contains("let stage_residency = driver.stage_residency();"));
+        assert!(generate.contains("if stage_residency && init_image.is_some() {"));
         assert!(generate.contains("run_staged_img2img("));
         assert!(generate
             .contains("|| load_heavy(load_components(spec, id)?, self.sprint, false, streamable)"));
