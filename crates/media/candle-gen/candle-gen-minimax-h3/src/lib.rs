@@ -330,10 +330,8 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(memory_strategy::MEMORY_CONTRACT_FIXTURE)
         .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR)
         .register_memory_strategy(image_memory_strategy::IMAGE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(image_memory_strategy::IMAGE_MEMORY_CONTRACT_FIXTURE)
         .register_memory_behavior(image_memory_strategy::IMAGE_MEMORY_BEHAVIOR)
 }
 

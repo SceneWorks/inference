@@ -244,6 +244,7 @@ fn validate_ip_spec(
 
 pub(crate) fn route_ip(variant: Variant) -> candle_gen::gen_core::RouteRecord {
     let mut route = crate::route_base(variant);
+    route.structure.memory_contract = None;
     route.route_id = if variant.is_dev() {
         "flux1_dev_ip_adapter"
     } else {

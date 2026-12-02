@@ -630,23 +630,17 @@ pub(crate) fn route_base(variant: Variant) -> gen_core::RouteRecord {
             .with_render_plan(compile_schnell_plan),
         Variant::Dev => gen_core::RouteBindings::generator(descriptor_dev, load_dev)
             .with_render_plan(compile_dev_plan),
-    };
+    }
+    .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+    .with_memory_runtime_facts(memory_strategy::runtime_facts);
     #[cfg(feature = "cuda")]
     {
         bindings = match variant {
             Variant::Schnell => bindings
                 .with_memory_registration(SCHNELL_MEMORY_REGISTRATION)
-                .with_memory_fixture(
-                    gen_core::candle_memory_contract_surface_specs,
-                    registered_schnell_memory_contract,
-                )
                 .with_memory_behavior_registration(SCHNELL_MEMORY_BEHAVIOR),
             Variant::Dev => bindings
                 .with_memory_registration(DEV_MEMORY_REGISTRATION)
-                .with_memory_fixture(
-                    gen_core::candle_memory_contract_surface_specs,
-                    registered_dev_memory_contract,
-                )
                 .with_memory_behavior_registration(DEV_MEMORY_BEHAVIOR),
         };
     }
@@ -748,6 +742,7 @@ pub(crate) fn route_base(variant: Variant) -> gen_core::RouteRecord {
                 })),
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::flux_memory_contract_spec()),
             output: gen_core::OutputSurface {
                 preview: gen_core::PreviewSupport::LatentProjection,
                 supports_hdr: false,
@@ -960,18 +955,8 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(SCHNELL_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            provider_id: FLUX1_SCHNELL_ID,
-            contract: registered_schnell_memory_contract,
-        })
         .register_memory_behavior(SCHNELL_MEMORY_BEHAVIOR)
         .register_memory_strategy(DEV_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            provider_id: FLUX1_DEV_ID,
-            contract: registered_dev_memory_contract,
-        })
         .register_memory_behavior(DEV_MEMORY_BEHAVIOR)
 }
 

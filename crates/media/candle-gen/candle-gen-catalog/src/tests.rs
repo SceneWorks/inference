@@ -2483,3 +2483,29 @@ fn sw6994_candle_catalog_adapter_routing_conformance_and_policy_enforcement() {
         );
     }
 }
+
+#[test]
+fn slice_a_exemplar_routes_derive_memory_contracts_without_legacy_fixtures() {
+    let registry = super::memory_contract_surface_registry().unwrap();
+    let legacy_fixtures: std::collections::BTreeSet<&str> = registry
+        .memory_contract_fixture_registrations()
+        .map(|registration| registration.provider_id)
+        .collect();
+    for id in [
+        "flux1_schnell",
+        "flux1_dev",
+        "minimax_h3",
+        "minimax_h3_image",
+    ] {
+        assert!(
+            registry
+                .route_record(id)
+                .is_some_and(|route| route.structure.memory_contract.is_some()),
+            "expected Candle exemplar route '{id}' to declare structure.memory_contract"
+        );
+        assert!(
+            !legacy_fixtures.contains(id),
+            "expected Candle exemplar route '{id}' not to register a legacy memory fixture"
+        );
+    }
+}
