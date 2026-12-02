@@ -33,7 +33,13 @@ impl gen_core::ResidencyRuntime for MlxResidencyRuntime {
 /// The one shared residency implementation, specialized only by MLX cleanup behavior.
 pub type Residency<Text, Heavy> = gen_core::Residency<Text, Heavy, MlxResidencyRuntime>;
 
-pub use gen_core::StagedHeavy;
+/// Stage driver executing R1 transitions declared by [`ComponentLifetimes`] (`SW-7014`).
+pub type ResidencyStageDriver<'a, Text, Heavy> =
+    gen_core::ResidencyStageDriver<'a, Text, Heavy, MlxResidencyRuntime>;
+
+pub use gen_core::{
+    ComponentLifetimeEdge, ComponentLifetimes, ComponentResidencyPolicy, StagedHeavy,
+};
 
 /// Warn when staged execution over a dense quantized snapshot would re-quantize every request.
 pub fn warn_sequential_requantize(model_id: &str, bits: i32) {

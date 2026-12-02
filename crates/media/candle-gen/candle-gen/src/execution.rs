@@ -378,6 +378,29 @@ pub fn capture_planned_with<G: Generator + ?Sized>(
     })
 }
 
+/// The admitted-runner counterpart backed by [`PreparedMemoryExecution`](gen_core::PreparedMemoryExecution)
+/// and [`PhaseObserver`](gen_core::PhaseObserver) (`SW-7014`).
+pub fn capture_planned_with_execution<G: Generator + ?Sized>(
+    generator: &G,
+    req: &GenerationRequest,
+    plan: &gen_core::RenderPlan,
+    execution: Option<&gen_core::PreparedMemoryExecution>,
+    observer: Option<&mut dyn gen_core::PhaseObserver>,
+    on_progress: &mut dyn FnMut(Progress),
+    loaded_policy: impl FnOnce(),
+) -> gen_core::Result<CompletedGeneration> {
+    capture_generation(generator.descriptor(), req, on_progress, |on_progress| {
+        loaded_policy();
+        generator.generate_planned_with_memory_execution(
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+        )
+    })
+}
+
 /// Capture one provider-owned execution body, including its already configured request
 /// scope. Progress callbacks run outside capture and cancellation precedes publication.
 pub fn capture_generation(

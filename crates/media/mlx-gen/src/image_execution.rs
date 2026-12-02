@@ -198,6 +198,30 @@ pub fn complete_planned_image_report<G: crate::gen_core::Generator + ?Sized>(
     })
 }
 
+/// The admitted-runner entry backed by [`PreparedMemoryExecution`](crate::gen_core::PreparedMemoryExecution)
+/// and [`PhaseObserver`](crate::gen_core::PhaseObserver) (`SW-7014`).
+pub fn complete_planned_image_report_with_execution<G: crate::gen_core::Generator + ?Sized>(
+    generator: &G,
+    request: &crate::gen_core::GenerationRequest,
+    plan: &crate::gen_core::RenderPlan,
+    execution: Option<&crate::gen_core::PreparedMemoryExecution>,
+    observer: Option<&mut dyn crate::gen_core::PhaseObserver>,
+    on_progress: &mut dyn FnMut(crate::gen_core::Progress),
+    loaded_policy: impl FnOnce(),
+) -> crate::gen_core::Result<CompletedGeneration> {
+    complete_image_report_attempt(generator.descriptor(), &request.cancel, || {
+        loaded_policy();
+        let mut progress = |event| without_capture(|| on_progress(event));
+        generator.generate_planned_with_memory_execution(
+            request,
+            plan,
+            execution,
+            observer,
+            &mut progress,
+        )
+    })
+}
+
 fn selected_stream_device() -> Option<&'static str> {
     match mlx_rs::Stream::task_local_or_default()
         .get_device()

@@ -33,7 +33,13 @@ impl gen_core::ResidencyRuntime for CandleResidencyRuntime {
 /// The one shared residency implementation, specialized only by Candle cleanup behavior.
 pub type Residency<Text, Heavy> = gen_core::Residency<Text, Heavy, CandleResidencyRuntime>;
 
-pub use gen_core::StagedHeavy;
+/// Stage driver executing R1 transitions declared by [`ComponentLifetimes`] (`SW-7014`).
+pub type ResidencyStageDriver<'a, Text, Heavy> =
+    gen_core::ResidencyStageDriver<'a, Text, Heavy, CandleResidencyRuntime>;
+
+pub use gen_core::{
+    ComponentLifetimeEdge, ComponentLifetimes, ComponentResidencyPolicy, StagedHeavy,
+};
 
 /// Return a typed cancellation error when the request flag is tripped.
 pub fn check_cancel(cancel: &CancelFlag) -> Result<()> {

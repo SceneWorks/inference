@@ -2,8 +2,9 @@
 
 use crate::candle_core::Device;
 use crate::gen_core::{
-    Error, GenerationMemory, GenerationRequest, MemoryGeometry, MemoryPhase, MemoryRequestScope,
-    MemoryRunOutcome, Result,
+    Error, GenerationMemory, GenerationRequest, MemoryGeometry, MemoryPhase,
+    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunHandle,
+    MemoryRunOutcome, MemorySafetyDecision, PreparedMemoryExecution, RequestExecutionGuard, Result,
 };
 
 /// The one place a provider's refused safety decision becomes a typed error, shared with every
@@ -158,6 +159,7 @@ pub fn requested_optional_decode_tiling_with_law(
 }
 
 type DecodeValidator = Box<dyn Fn(bool, u32, u32) -> Result<()> + 'static>;
+type RequestValidator = Box<dyn Fn(&GenerationRequest) -> Result<()> + 'static>;
 type CleanupAction = Box<dyn FnMut() -> Result<()> + 'static>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +185,7 @@ pub struct CandleRequestScopeConfig {
     /// The layer count read from the provider's model configuration.
     pub transformer_blocks: u32,
     pub decode_validator: DecodeValidator,
+    request_validator: Option<RequestValidator>,
 }
 
 impl CandleRequestScopeConfig {
@@ -211,7 +214,17 @@ impl CandleRequestScopeConfig {
             transformer_window: None,
             transformer_blocks,
             decode_validator: Box::new(decode_validator),
+            request_validator: None,
         })
+    }
+
+    /// Install an additional provider-owned request validator evaluated during
+    /// [`CandleRequestScopeCore::configure_request`] (`SW-7014`).
+    pub fn set_request_validator(
+        &mut self,
+        validator: impl Fn(&GenerationRequest) -> Result<()> + 'static,
+    ) {
+        self.request_validator = Some(Box::new(validator));
     }
 }
 
@@ -358,6 +371,9 @@ impl MemoryRequestScope for CandleRequestScopeCore {
                 self.config.geometry.reference_count
             )));
         }
+        if let Some(validator) = &self.config.request_validator {
+            validator(request)?;
+        }
         request.memory = self.config.memory;
         Ok(())
     }
@@ -449,6 +465,200 @@ impl Drop for CandleRequestScopeCore {
             let _ = self.cleanup_pending();
         }
     }
+}
+
+/// Shared Candle replacement plan producing [`PreparedMemoryExecution`] + [`CandleExecutionGuard`]
+/// inside [`MemoryRunHandle`] (`SW-7014`).
+pub struct CandleExecutionPlan {
+    provider_id: &'static str,
+    pub execution: PreparedMemoryExecution,
+    device: Device,
+    request_validator: Option<RequestValidator>,
+}
+
+impl CandleExecutionPlan {
+    /// Construct a Candle execution plan directly from the provider's [`MemoryProviderContract`]
+    /// and admitted [`MemoryRunContext`].
+    pub fn from_contract(
+        provider_id: &'static str,
+        device: Device,
+        contract: &MemoryProviderContract,
+        context: &MemoryRunContext,
+    ) -> Result<Self> {
+        let mut execution = PreparedMemoryExecution::from_contract(contract, context)?;
+        execution.provider_id = std::borrow::Cow::Borrowed(provider_id);
+        Ok(Self {
+            provider_id,
+            execution,
+            device,
+            request_validator: None,
+        })
+    }
+
+    pub fn with_component_lifetimes(
+        mut self,
+        lifetimes: Option<crate::gen_core::ComponentLifetimes>,
+    ) -> Self {
+        self.execution = self.execution.with_component_lifetimes(lifetimes);
+        self
+    }
+
+    pub fn with_default_frames(mut self, default_frames: u32) -> Self {
+        self.execution = self.execution.with_default_frames(default_frames);
+        self
+    }
+
+    pub fn with_transformer_blocks(mut self, transformer_blocks: usize) -> Result<Self> {
+        let blocks = u32::try_from(transformer_blocks).map_err(|_| {
+            Error::Unsupported(format!(
+                "{}: transformer layer count {transformer_blocks} exceeds u32",
+                self.provider_id
+            ))
+        })?;
+        self.execution.transformer_blocks = blocks;
+        Ok(self)
+    }
+
+    pub fn with_request_validator(
+        mut self,
+        validator: impl Fn(&GenerationRequest) -> Result<()> + 'static,
+    ) -> Self {
+        self.request_validator = Some(Box::new(validator));
+        self
+    }
+
+    pub fn into_handle(self) -> MemoryRunHandle<'static> {
+        let device = self.device.clone();
+        self.into_handle_with_action(move |_| device.synchronize().map_err(Error::backend))
+    }
+
+    pub fn into_handle_with_cleanup(
+        self,
+        mut after_sync: impl FnMut(MemoryRunOutcome) -> Result<()> + 'static,
+    ) -> MemoryRunHandle<'static> {
+        let device = self.device.clone();
+        self.into_handle_with_action(move |outcome| {
+            device.synchronize().map_err(Error::backend)?;
+            after_sync(outcome)
+        })
+    }
+
+    pub fn into_handle_with_action(
+        self,
+        cleanup: impl FnMut(MemoryRunOutcome) -> Result<()> + 'static,
+    ) -> MemoryRunHandle<'static> {
+        let guard = CandleExecutionGuard {
+            provider_id: self.provider_id,
+            request_validator: self.request_validator,
+            cleanup: Box::new(cleanup),
+            state: LifecycleState::Active,
+            pending_outcome: None,
+        };
+        MemoryRunHandle::new(self.execution, guard)
+    }
+}
+
+/// RAII execution guard managing custom request validators and Candle `Device::synchronize` cleanup
+/// (`SW-7014`).
+pub struct CandleExecutionGuard {
+    provider_id: &'static str,
+    request_validator: Option<RequestValidator>,
+    cleanup: Box<dyn FnMut(MemoryRunOutcome) -> Result<()> + 'static>,
+    state: LifecycleState,
+    pending_outcome: Option<MemoryRunOutcome>,
+}
+
+impl CandleExecutionGuard {
+    fn ensure_active(&self) -> Result<()> {
+        if self.state != LifecycleState::Active {
+            Err(Error::Msg(format!(
+                "{}: memory execution guard is already finished",
+                self.provider_id
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn run_cleanup(&mut self, outcome: MemoryRunOutcome) -> Result<()> {
+        debug_assert_eq!(self.state, LifecycleState::CleanupPending);
+        match (self.cleanup)(outcome) {
+            Ok(()) => {
+                self.pending_outcome = None;
+                self.state = LifecycleState::Complete;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl RequestExecutionGuard for CandleExecutionGuard {
+    fn on_apply(
+        &mut self,
+        _execution: &PreparedMemoryExecution,
+        request: &GenerationRequest,
+    ) -> Result<()> {
+        self.ensure_active()?;
+        if let Some(validator) = &self.request_validator {
+            validator(request)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, outcome: MemoryRunOutcome) -> Result<()> {
+        self.ensure_active()?;
+        self.pending_outcome = Some(outcome.clone());
+        self.state = LifecycleState::CleanupPending;
+        self.run_cleanup(outcome)
+    }
+}
+
+impl Drop for CandleExecutionGuard {
+    fn drop(&mut self) {
+        if self.state == LifecycleState::Active {
+            self.state = LifecycleState::CleanupPending;
+        }
+        if self.state == LifecycleState::CleanupPending {
+            let outcome = self
+                .pending_outcome
+                .take()
+                .unwrap_or(MemoryRunOutcome::Canceled);
+            let _ = self.run_cleanup(outcome);
+        }
+    }
+}
+
+/// Shared Candle admission + execution-plan entry point using `Device::synchronize` (`SW-7014`).
+pub fn prepare_candle_execution(
+    safety: MemorySafetyDecision,
+    provider_id: &'static str,
+    device: Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    configure: impl FnOnce(CandleExecutionPlan) -> Result<CandleExecutionPlan>,
+) -> Result<Option<MemoryRunHandle<'static>>> {
+    admit(safety)?;
+    let plan = CandleExecutionPlan::from_contract(provider_id, device, contract, context)?;
+    let plan = configure(plan)?;
+    Ok(Some(plan.into_handle()))
+}
+
+/// [`prepare_candle_execution`] with an explicit cleanup closure (for post-sync leases or
+/// weights-free probes) (`SW-7014`).
+pub fn prepare_candle_execution_with_cleanup(
+    safety: MemorySafetyDecision,
+    provider_id: &'static str,
+    device: Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    cleanup: impl FnMut(MemoryRunOutcome) -> Result<()> + 'static,
+    configure: impl FnOnce(CandleExecutionPlan) -> Result<CandleExecutionPlan>,
+) -> Result<Option<MemoryRunHandle<'static>>> {
+    admit(safety)?;
+    let plan = CandleExecutionPlan::from_contract(provider_id, device, contract, context)?;
+    let plan = configure(plan)?;
+    Ok(Some(plan.into_handle_with_action(cleanup)))
 }
 
 #[cfg(test)]
@@ -664,5 +874,181 @@ mod tests {
         ));
         assert!(!source.contains("struct ZImageMemoryScope"));
         assert!(!source.contains("const BLOCKS: u32 = 30"));
+    }
+
+    #[test]
+    fn candle_execution_plan_runs_validators_preserves_domains_and_retries_cleanup_on_drop() {
+        let mut contract = MemoryProviderContract::compatibility_default(
+            "fixture",
+            crate::gen_core::MemoryBackendRealization::CandleCuda {
+                device_residency: true,
+                host_backed_weights: false,
+                host_to_device_block_materialization: true,
+                block_materialization:
+                    crate::gen_core::MemoryWindowMaterialization::DeviceFormatTransfer,
+            },
+        );
+        for strategy in [
+            crate::gen_core::MemoryStrategy::StagedResidency,
+            crate::gen_core::MemoryStrategy::BoundedDecode,
+        ] {
+            contract
+                .strategies
+                .iter_mut()
+                .find(|c| c.strategy == strategy)
+                .unwrap()
+                .support = crate::gen_core::MemoryStrategySupport::Implemented;
+        }
+        contract
+            .strategies
+            .iter_mut()
+            .find(|c| c.strategy == crate::gen_core::MemoryStrategy::BoundedDecode)
+            .unwrap()
+            .parameters = crate::gen_core::MemoryParameterRanges {
+            decode_tile_edges: vec![32],
+            decode_overlaps: vec![4],
+            ..Default::default()
+        };
+        let tier = crate::gen_core::MemoryNumericTier {
+            precision: crate::gen_core::Precision::Bf16,
+            quant: None,
+            component_precision_floors: &[],
+        };
+        contract.calibration = Some(crate::gen_core::MemoryCalibrationIdentity {
+            abi: crate::gen_core::MEMORY_CALIBRATION_ABI,
+            fingerprint: "fixture-cal".to_owned(),
+            load_shape: contract.load_shape,
+        });
+        let geometry = MemoryGeometry {
+            width: 64,
+            height: 64,
+            batch: 2,
+            frames: 1,
+            reference_count: 0,
+        };
+        let context = MemoryRunContext {
+            selection: crate::gen_core::MemorySelection {
+                strategy: crate::gen_core::MemoryStrategy::BoundedDecode,
+                tier,
+                parameters: crate::gen_core::MemoryStrategyParameters {
+                    stage_residency: Some(true),
+                    decode_tile_edge: Some(32),
+                    decode_overlap: Some(4),
+                    attention_chunk_size: None,
+                    transformer_window_size: None,
+                    transformer_window_component: None,
+                },
+            },
+            optimization_authority: crate::gen_core::MemoryOptimizationAuthority::Calibrated,
+            calibration_abi: crate::gen_core::MEMORY_CALIBRATION_ABI,
+            calibration_fingerprint: "fixture-cal".to_owned(),
+            load_shape: contract.load_shape,
+            mode: crate::gen_core::MemoryMode::TextToImage,
+            has_reference: false,
+            use_pid: false,
+            has_phases: true,
+            geometry,
+            reference_resources: None,
+            overlay: None,
+            budget: crate::gen_core::MemoryBudget {
+                total_bytes: 4 * 1024 * 1024 * 1024,
+                committed_bytes: 0,
+                reclaimable_bytes: 0,
+                reserved_headroom_bytes: 0,
+            },
+            predicted_peak_bytes: 1024 * 1024 * 1024,
+            cache_state: crate::gen_core::MemoryCacheState::Cold,
+            evidence_revision: "rev".to_owned(),
+            low_res_start: None,
+        };
+
+        let cleanup_calls = Rc::new(Cell::new(0));
+        let cleanup_completed = Rc::new(Cell::new(false));
+        let calls_hook = Rc::clone(&cleanup_calls);
+        let completed_hook = Rc::clone(&cleanup_completed);
+        let mut handle = prepare_candle_execution_with_cleanup(
+            MemorySafetyDecision::Accept,
+            "fixture",
+            Device::Cpu,
+            &contract,
+            &context,
+            move |_| {
+                let call = calls_hook.get() + 1;
+                calls_hook.set(call);
+                if call == 1 {
+                    Err(Error::Msg("transient sync error".into()))
+                } else {
+                    completed_hook.set(true);
+                    Ok(())
+                }
+            },
+            |plan| {
+                Ok(plan.with_request_validator(|req| {
+                    if req.prompt == "bad" {
+                        Err(Error::Unsupported("bad prompt".into()))
+                    } else {
+                        Ok(())
+                    }
+                }))
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        let bad_req = GenerationRequest {
+            prompt: "bad".into(),
+            width: 64,
+            height: 64,
+            count: 1,
+            ..Default::default()
+        };
+        assert!(handle.validate_admitted_request(&bad_req).is_err());
+
+        let chunk = crate::gen_core::FfnChunk::new(2).unwrap();
+        let mut ok_req = GenerationRequest {
+            prompt: "ok".into(),
+            width: 64,
+            height: 64,
+            count: 2,
+            memory: Some(GenerationMemory {
+                cfg_batching: Some(crate::gen_core::CfgBatching::Sequential),
+                ffn_chunk: Some(chunk),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        handle.apply_to_request(&mut ok_req).unwrap();
+        let mem = ok_req.memory.unwrap();
+        assert!(mem.tile_vae_decode);
+        assert_eq!(mem.decode_tile_edge, Some(32));
+        assert_eq!(
+            mem.cfg_batching,
+            Some(crate::gen_core::CfgBatching::Sequential)
+        );
+        assert_eq!(mem.ffn_chunk, Some(chunk));
+
+        assert!(handle.finish(MemoryRunOutcome::Complete).is_err());
+        assert!(handle.apply_to_request(&mut ok_req).is_err());
+        drop(handle);
+        assert_eq!(cleanup_calls.get(), 2);
+        assert!(cleanup_completed.get());
+
+        let configured = Rc::new(Cell::new(false));
+        let configured_hook = Rc::clone(&configured);
+        let rejected = prepare_candle_execution(
+            MemorySafetyDecision::Reject {
+                reason: "fixture: refused".into(),
+            },
+            "fixture",
+            Device::Cpu,
+            &contract,
+            &context,
+            |plan| {
+                configured_hook.set(true);
+                Ok(plan)
+            },
+        );
+        assert!(matches!(rejected, Err(Error::Unsupported(ref r)) if r == "fixture: refused"));
+        assert!(!configured.get());
     }
 }

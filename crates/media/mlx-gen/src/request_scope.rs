@@ -9,7 +9,8 @@ use crate::gen_core::{
     Error, GenerationMemory, GenerationRequest, LoadShape, LoadSpec, MemoryDecodeArtifactIdentity,
     MemoryDecodeGeometryPolicy, MemoryDecodePolicyQuery, MemoryDecodeQualityDisposition,
     MemoryGeometry, MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryRequestScope,
-    MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy, Result,
+    MemoryRunContext, MemoryRunHandle, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
+    PreparedMemoryExecution, RequestExecutionGuard, Result,
 };
 use std::cell::RefCell;
 
@@ -75,6 +76,63 @@ pub struct MlxRequestScopeConfig {
     decode_authorization: Option<GeometryDecodeAuthorization>,
 }
 
+fn validate_and_build_geometry_decode_authorization(
+    provider_id: &'static str,
+    geometry: MemoryGeometry,
+    load_shape: LoadShape,
+    use_pid: bool,
+    memory: Option<GenerationMemory>,
+    policy: &MemoryDecodeGeometryPolicy,
+) -> Result<GeometryDecodeAuthorization> {
+    if !matches!(policy.disposition, MemoryDecodeQualityDisposition::Admitted) {
+        return Err(Error::Unsupported(format!(
+            "{provider_id}: cannot authorize a refused decode-quality row"
+        )));
+    }
+    if policy.artifact.repository.trim().is_empty()
+        || policy.artifact.revision.len() != 40
+        || !policy
+            .artifact
+            .revision
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        || policy.artifact.variant.trim().is_empty()
+        || policy.artifact.fingerprint.trim().is_empty()
+        || !is_quality_stamp(&policy.implementation_fingerprint)
+    {
+        return Err(Error::Unsupported(format!(
+            "{provider_id}: decode-quality authorization has an incomplete artifact/source identity"
+        )));
+    }
+    let memory = memory
+        .filter(|memory| memory.tile_vae_decode)
+        .ok_or_else(|| {
+            Error::Unsupported(format!(
+                "{provider_id}: decode-quality authorization requires bounded decode selected"
+            ))
+        })?;
+    if policy.geometry != geometry
+        || policy.load_shape != load_shape
+        || policy.use_pid != use_pid
+        || memory.decode_tile_edge != Some(policy.tile_edge)
+        || memory.decode_overlap != Some(policy.overlap)
+    {
+        return Err(Error::Unsupported(format!(
+            "{provider_id}: decode-quality authorization does not match the request geometry/parameters"
+        )));
+    }
+    Ok(GeometryDecodeAuthorization {
+        provider_id,
+        geometry: policy.geometry,
+        load_shape: policy.load_shape,
+        artifact: policy.artifact.clone(),
+        use_pid: policy.use_pid,
+        tile_edge: policy.tile_edge,
+        overlap: policy.overlap,
+        production_evidence_sha256: policy.production_evidence_sha256.clone(),
+    })
+}
+
 impl MlxRequestScopeConfig {
     pub fn new(
         provider_id: &'static str,
@@ -119,58 +177,15 @@ impl MlxRequestScopeConfig {
     /// production decoder consumes the request-local authorization; a hand-built
     /// `GenerationMemory` with no scope cannot replay the tile pair on another coordinate.
     pub fn authorize_geometry_decode(&mut self, policy: &MemoryDecodeGeometryPolicy) -> Result<()> {
-        if !matches!(policy.disposition, MemoryDecodeQualityDisposition::Admitted) {
-            return Err(Error::Unsupported(format!(
-                "{}: cannot authorize a refused decode-quality row",
-                self.provider_id
-            )));
-        }
-        if policy.artifact.repository.trim().is_empty()
-            || policy.artifact.revision.len() != 40
-            || !policy
-                .artifact
-                .revision
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            || policy.artifact.variant.trim().is_empty()
-            || policy.artifact.fingerprint.trim().is_empty()
-            || !is_quality_stamp(&policy.implementation_fingerprint)
-        {
-            return Err(Error::Unsupported(format!(
-                "{}: decode-quality authorization has an incomplete artifact/source identity",
-                self.provider_id
-            )));
-        }
-        let memory = self
-            .memory
-            .filter(|memory| memory.tile_vae_decode)
-            .ok_or_else(|| {
-                Error::Unsupported(format!(
-                    "{}: decode-quality authorization requires bounded decode selected",
-                    self.provider_id
-                ))
-            })?;
-        if policy.geometry != self.geometry
-            || policy.load_shape != self.load_shape
-            || policy.use_pid != self.use_pid
-            || memory.decode_tile_edge != Some(policy.tile_edge)
-            || memory.decode_overlap != Some(policy.overlap)
-        {
-            return Err(Error::Unsupported(format!(
-                "{}: decode-quality authorization does not match the request geometry/parameters",
-                self.provider_id
-            )));
-        }
-        self.decode_authorization = Some(GeometryDecodeAuthorization {
-            provider_id: self.provider_id,
-            geometry: policy.geometry,
-            load_shape: policy.load_shape,
-            artifact: policy.artifact.clone(),
-            use_pid: policy.use_pid,
-            tile_edge: policy.tile_edge,
-            overlap: policy.overlap,
-            production_evidence_sha256: policy.production_evidence_sha256.clone(),
-        });
+        let auth = validate_and_build_geometry_decode_authorization(
+            self.provider_id,
+            self.geometry,
+            self.load_shape,
+            self.use_pid,
+            self.memory,
+            policy,
+        )?;
+        self.decode_authorization = Some(auth);
         let expected_use_pid = policy.use_pid;
         let expected_edge = policy.tile_edge;
         let expected_overlap = policy.overlap;
@@ -266,10 +281,23 @@ pub fn validate_geometry_decode_authorization(
 }
 
 /// Terminal-cleanup policy. `None` is used only by weights-free behavior probes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MlxScopeCleanup {
     Device,
     None,
+}
+
+fn make_mlx_cleanup_action(cleanup: MlxScopeCleanup) -> CleanupAction {
+    match cleanup {
+        MlxScopeCleanup::Device => Box::new(|| {
+            let barrier = mlx_rs::Array::from(0.0_f32);
+            barrier.eval().map_err(crate::Error::from)?;
+            drop(barrier);
+            mlx_rs::memory::clear_cache();
+            Ok(())
+        }),
+        MlxScopeCleanup::None => Box::new(|| Ok(())),
+    }
 }
 
 /// The single MLX request-scope implementation shared by adopting provider families.
@@ -287,17 +315,7 @@ impl MlxRequestScopeCore {
     }
 
     pub fn with_cleanup(config: MlxRequestScopeConfig, cleanup: MlxScopeCleanup) -> Self {
-        let cleanup: CleanupAction = match cleanup {
-            MlxScopeCleanup::Device => Box::new(|| {
-                let barrier = mlx_rs::Array::from(0.0_f32);
-                barrier.eval().map_err(crate::Error::from)?;
-                drop(barrier);
-                mlx_rs::memory::clear_cache();
-                Ok(())
-            }),
-            MlxScopeCleanup::None => Box::new(|| Ok(())),
-        };
-        Self::with_cleanup_action(config, cleanup)
+        Self::with_cleanup_action(config, make_mlx_cleanup_action(cleanup))
     }
 
     fn with_cleanup_action(config: MlxRequestScopeConfig, cleanup: CleanupAction) -> Self {
@@ -1044,6 +1062,272 @@ pub fn begin_scope(
     )?)))
 }
 
+/// Shared MLX replacement plan producing [`PreparedMemoryExecution`] + [`MlxExecutionGuard`]
+/// inside [`MemoryRunHandle`] (`SW-7014`).
+pub struct MlxExecutionPlan {
+    provider_id: &'static str,
+    pub execution: PreparedMemoryExecution,
+    request_validator: Option<RequestValidator>,
+    decode_authorization: Option<GeometryDecodeAuthorization>,
+}
+
+impl MlxExecutionPlan {
+    /// Construct an MLX execution plan directly from the provider's [`MemoryProviderContract`]
+    /// and admitted [`MemoryRunContext`].
+    pub fn from_contract(
+        provider_id: &'static str,
+        contract: &MemoryProviderContract,
+        context: &MemoryRunContext,
+    ) -> Result<Self> {
+        let mut execution = PreparedMemoryExecution::from_contract(contract, context)?;
+        execution.provider_id = std::borrow::Cow::Borrowed(provider_id);
+        Ok(Self {
+            provider_id,
+            execution,
+            request_validator: None,
+            decode_authorization: None,
+        })
+    }
+
+    pub fn with_component_lifetimes(
+        mut self,
+        lifetimes: Option<crate::gen_core::ComponentLifetimes>,
+    ) -> Self {
+        self.execution = self.execution.with_component_lifetimes(lifetimes);
+        self
+    }
+
+    pub fn with_default_frames(mut self, default_frames: u32) -> Self {
+        self.execution = self.execution.with_default_frames(default_frames);
+        self
+    }
+
+    pub fn with_transformer_blocks(mut self, transformer_blocks: usize) -> Result<Self> {
+        let blocks = u32::try_from(transformer_blocks).map_err(|_| {
+            Error::Unsupported(format!(
+                "{}: transformer layer count {transformer_blocks} exceeds u32",
+                self.provider_id
+            ))
+        })?;
+        self.execution.transformer_blocks = blocks;
+        Ok(self)
+    }
+
+    pub fn with_request_validator(
+        mut self,
+        validator: impl Fn(&GenerationRequest) -> Result<()> + 'static,
+    ) -> Self {
+        self.request_validator = Some(Box::new(validator));
+        self
+    }
+
+    /// Bind an admitted [`MemoryDecodeGeometryPolicy`] row so [`MlxExecutionGuard`] arms and clears
+    /// request-scoped decode quality authorization around request execution.
+    pub fn authorize_geometry_decode(&mut self, policy: &MemoryDecodeGeometryPolicy) -> Result<()> {
+        let auth = validate_and_build_geometry_decode_authorization(
+            self.provider_id,
+            self.execution.geometry,
+            self.execution.load_shape,
+            self.execution.use_pid,
+            self.execution.memory,
+            policy,
+        )?;
+        self.decode_authorization = Some(auth);
+        Ok(())
+    }
+
+    /// Bind whichever [`MemoryDecodeGeometryPolicy`] row `contract` selects for `context`, when
+    /// bounded decode is engaged.
+    pub fn authorize_selected_geometry_decode(
+        &mut self,
+        contract: &MemoryProviderContract,
+        context: &MemoryRunContext,
+    ) -> Result<()> {
+        if !contract.engages_selection(&context.selection, MemoryStrategy::BoundedDecode) {
+            return Ok(());
+        }
+        if let Some(policy) = contract.decode_geometry_policy(
+            MemoryDecodePolicyQuery {
+                tier: context.selection.tier,
+                load_shape: context.load_shape,
+                mode_key: context.mode.as_key(),
+                overlay: context.overlay.as_deref(),
+                geometry: context.geometry,
+                use_pid: context.use_pid,
+            },
+            Some(context.selection.parameters),
+        )? {
+            self.authorize_geometry_decode(policy)?;
+        }
+        Ok(())
+    }
+
+    pub fn into_handle(self, cleanup: MlxScopeCleanup) -> MemoryRunHandle<'static> {
+        let mut action = make_mlx_cleanup_action(cleanup);
+        self.into_handle_with_action(move |_| action())
+    }
+
+    pub fn into_handle_with_extra_cleanup(
+        self,
+        cleanup: MlxScopeCleanup,
+        mut extra_cleanup: impl FnMut(MemoryRunOutcome) -> Result<()> + 'static,
+    ) -> MemoryRunHandle<'static> {
+        let mut device_cleanup = make_mlx_cleanup_action(cleanup);
+        self.into_handle_with_action(move |outcome| {
+            device_cleanup()?;
+            extra_cleanup(outcome)
+        })
+    }
+
+    pub fn into_handle_with_action(
+        self,
+        cleanup: impl FnMut(MemoryRunOutcome) -> Result<()> + 'static,
+    ) -> MemoryRunHandle<'static> {
+        let guard = MlxExecutionGuard {
+            provider_id: self.provider_id,
+            request_validator: self.request_validator,
+            decode_authorization: self.decode_authorization,
+            decode_authorization_armed: false,
+            cleanup: Box::new(cleanup),
+            state: LifecycleState::Active,
+            pending_outcome: None,
+        };
+        MemoryRunHandle::new(self.execution, guard)
+    }
+}
+
+/// RAII execution guard managing custom request validators, `GEOMETRY_DECODE_AUTHORIZATION` TLS,
+/// and MLX eval/cache cleanup (`SW-7014`).
+pub struct MlxExecutionGuard {
+    provider_id: &'static str,
+    request_validator: Option<RequestValidator>,
+    decode_authorization: Option<GeometryDecodeAuthorization>,
+    decode_authorization_armed: bool,
+    cleanup: Box<dyn FnMut(MemoryRunOutcome) -> Result<()> + 'static>,
+    state: LifecycleState,
+    pending_outcome: Option<MemoryRunOutcome>,
+}
+
+impl MlxExecutionGuard {
+    fn ensure_active(&self) -> Result<()> {
+        if self.state != LifecycleState::Active {
+            Err(Error::Msg(format!(
+                "{}: memory execution guard is already finished",
+                self.provider_id
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn disarm_tls(&mut self) {
+        if self.decode_authorization_armed {
+            GEOMETRY_DECODE_AUTHORIZATION.with(|slot| *slot.borrow_mut() = None);
+            self.decode_authorization_armed = false;
+        }
+    }
+
+    fn run_cleanup(&mut self, outcome: MemoryRunOutcome) -> Result<()> {
+        debug_assert_eq!(self.state, LifecycleState::CleanupPending);
+        match (self.cleanup)(outcome) {
+            Ok(()) => {
+                self.pending_outcome = None;
+                self.state = LifecycleState::Complete;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl RequestExecutionGuard for MlxExecutionGuard {
+    fn on_apply(
+        &mut self,
+        _execution: &PreparedMemoryExecution,
+        request: &GenerationRequest,
+    ) -> Result<()> {
+        self.ensure_active()?;
+        if let Some(validator) = &self.request_validator {
+            validator(request)?;
+        }
+        if let Some(authorization) = self.decode_authorization.clone() {
+            if !self.decode_authorization_armed {
+                GEOMETRY_DECODE_AUTHORIZATION.with(|slot| {
+                    let mut active = slot.borrow_mut();
+                    if active.is_some() {
+                        return Err(Error::Unsupported(format!(
+                            "{}: a geometry-decode authorization is already active on this thread",
+                            self.provider_id
+                        )));
+                    }
+                    *active = Some(authorization);
+                    Ok(())
+                })?;
+                self.decode_authorization_armed = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, outcome: MemoryRunOutcome) -> Result<()> {
+        self.ensure_active()?;
+        self.disarm_tls();
+        self.pending_outcome = Some(outcome.clone());
+        self.state = LifecycleState::CleanupPending;
+        self.run_cleanup(outcome)
+    }
+}
+
+impl Drop for MlxExecutionGuard {
+    fn drop(&mut self) {
+        self.disarm_tls();
+        if self.state == LifecycleState::Active {
+            self.state = LifecycleState::CleanupPending;
+        }
+        if self.state == LifecycleState::CleanupPending {
+            let outcome = self
+                .pending_outcome
+                .take()
+                .unwrap_or(MemoryRunOutcome::Canceled);
+            let _ = self.run_cleanup(outcome);
+        }
+    }
+}
+
+/// Shared MLX admission + execution-plan entry point replacing `begin_scope` (`SW-7014`).
+pub fn prepare_mlx_execution_with_cleanup(
+    safety: MemorySafetyDecision,
+    cleanup: MlxScopeCleanup,
+    provider_id: &'static str,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    configure: impl FnOnce(MlxExecutionPlan) -> Result<MlxExecutionPlan>,
+) -> Result<Option<MemoryRunHandle<'static>>> {
+    admit(safety)?;
+    let mut plan = MlxExecutionPlan::from_contract(provider_id, contract, context)?;
+    plan.authorize_selected_geometry_decode(contract, context)?;
+    let plan = configure(plan)?;
+    Ok(Some(plan.into_handle(cleanup)))
+}
+
+/// Production [`prepare_mlx_execution_with_cleanup`] using [`MlxScopeCleanup::Device`].
+pub fn prepare_mlx_execution(
+    safety: MemorySafetyDecision,
+    provider_id: &'static str,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    configure: impl FnOnce(MlxExecutionPlan) -> Result<MlxExecutionPlan>,
+) -> Result<Option<MemoryRunHandle<'static>>> {
+    prepare_mlx_execution_with_cleanup(
+        safety,
+        MlxScopeCleanup::Device,
+        provider_id,
+        contract,
+        context,
+        configure,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1713,5 +1997,163 @@ mod tests {
                 (MemoryPhase::Decode, 0, 0, 1024, 1024),
             ]
         );
+    }
+
+    #[test]
+    fn mlx_execution_plan_arms_decode_tls_preserves_domains_and_retries_cleanup_on_drop() {
+        let mut contract = MemoryProviderContract::compatibility_default(
+            "fixture",
+            crate::gen_core::MemoryBackendRealization::MlxMetal {
+                bounded_wired_residency: true,
+                lazy_or_mmap_materialization: true,
+                explicit_evaluation_and_synchronization: true,
+                cache_eviction: true,
+            },
+        );
+        for strategy in [
+            MemoryStrategy::StagedResidency,
+            MemoryStrategy::BoundedDecode,
+        ] {
+            contract
+                .strategies
+                .iter_mut()
+                .find(|c| c.strategy == strategy)
+                .unwrap()
+                .support = crate::gen_core::MemoryStrategySupport::Implemented;
+        }
+        contract
+            .strategies
+            .iter_mut()
+            .find(|c| c.strategy == MemoryStrategy::BoundedDecode)
+            .unwrap()
+            .parameters = crate::gen_core::MemoryParameterRanges {
+            decode_tile_edges: vec![32],
+            decode_overlaps: vec![4],
+            ..Default::default()
+        };
+        let tier = MemoryNumericTier {
+            precision: Precision::Bf16,
+            quant: Some(Quant::Q4),
+            component_precision_floors: &[],
+        };
+        contract.calibration = Some(crate::gen_core::MemoryCalibrationIdentity {
+            abi: crate::gen_core::MEMORY_CALIBRATION_ABI,
+            fingerprint: "fixture-cal".to_owned(),
+            load_shape: contract.load_shape,
+        });
+        let geometry = MemoryGeometry {
+            width: 64,
+            height: 64,
+            batch: 3,
+            frames: 1,
+            reference_count: 0,
+        };
+        let context = MemoryRunContext {
+            selection: crate::gen_core::MemorySelection {
+                strategy: MemoryStrategy::BoundedDecode,
+                tier,
+                parameters: crate::gen_core::MemoryStrategyParameters {
+                    stage_residency: Some(true),
+                    decode_tile_edge: Some(32),
+                    decode_overlap: Some(4),
+                    attention_chunk_size: None,
+                    transformer_window_size: None,
+                    transformer_window_component: None,
+                },
+            },
+            optimization_authority: crate::gen_core::MemoryOptimizationAuthority::Calibrated,
+            calibration_abi: crate::gen_core::MEMORY_CALIBRATION_ABI,
+            calibration_fingerprint: "fixture-cal".to_owned(),
+            load_shape: contract.load_shape,
+            mode: MemoryMode::TextToImage,
+            has_reference: false,
+            use_pid: false,
+            has_phases: true,
+            geometry,
+            reference_resources: None,
+            overlay: None,
+            budget: crate::gen_core::MemoryBudget {
+                total_bytes: 4 * 1024 * 1024 * 1024,
+                committed_bytes: 0,
+                reclaimable_bytes: 0,
+                reserved_headroom_bytes: 0,
+            },
+            predicted_peak_bytes: 1024 * 1024 * 1024,
+            cache_state: crate::gen_core::MemoryCacheState::Cold,
+            evidence_revision: "rev".to_owned(),
+            low_res_start: None,
+        };
+        let policy = quality_policy(geometry);
+        let evidence = policy.production_evidence_sha256.clone();
+
+        let mut plan = MlxExecutionPlan::from_contract("fixture", &contract, &context).unwrap();
+        plan.authorize_geometry_decode(&policy).unwrap();
+
+        let cleanup_calls = Rc::new(Cell::new(0));
+        let cleanup_completed = Rc::new(Cell::new(false));
+        let cleanup_calls_hook = Rc::clone(&cleanup_calls);
+        let cleanup_completed_hook = Rc::clone(&cleanup_completed);
+        let mut handle = plan.into_handle_with_action(move |_| {
+            let call = cleanup_calls_hook.get() + 1;
+            cleanup_calls_hook.set(call);
+            if call == 1 {
+                Err(Error::Msg("transient mlx cleanup".into()))
+            } else {
+                cleanup_completed_hook.set(true);
+                Ok(())
+            }
+        });
+
+        let cadence = crate::gen_core::GraphEvalCadence::new(2).unwrap();
+        let mut req = GenerationRequest {
+            width: 64,
+            height: 64,
+            count: 3,
+            memory: Some(GenerationMemory {
+                cfg_batching: Some(crate::gen_core::CfgBatching::Sequential),
+                graph_eval_cadence: Some(cadence),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        handle.apply_to_request(&mut req).unwrap();
+        let mem = req.memory.unwrap();
+        assert!(mem.tile_vae_decode);
+        assert_eq!(mem.decode_tile_edge, Some(32));
+        assert_eq!(mem.decode_overlap, Some(4));
+        assert_eq!(
+            mem.cfg_batching,
+            Some(crate::gen_core::CfgBatching::Sequential)
+        );
+        assert_eq!(mem.graph_eval_cadence, Some(cadence));
+        assert_eq!(
+            validate_geometry_decode_authorization("fixture", &req, 32, 4).unwrap(),
+            evidence
+        );
+
+        assert!(handle.finish(MemoryRunOutcome::Complete).is_err());
+        assert!(validate_geometry_decode_authorization("fixture", &req, 32, 4).is_err());
+        assert!(handle.apply_to_request(&mut req).is_err());
+        drop(handle);
+        assert_eq!(cleanup_calls.get(), 2);
+        assert!(cleanup_completed.get());
+
+        // Rejected safety check does not invoke `configure`.
+        let built = Cell::new(false);
+        let rejected = prepare_mlx_execution_with_cleanup(
+            MemorySafetyDecision::Reject {
+                reason: "fixture: refused".into(),
+            },
+            MlxScopeCleanup::None,
+            "fixture",
+            &contract,
+            &context,
+            |plan| {
+                built.set(true);
+                Ok(plan)
+            },
+        );
+        assert!(matches!(rejected, Err(Error::Unsupported(ref r)) if r == "fixture: refused"));
+        assert!(!built.get());
     }
 }
