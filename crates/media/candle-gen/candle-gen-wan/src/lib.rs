@@ -1824,12 +1824,10 @@ pub fn register_providers(
         t2v_14b.bindings = t2v_14b
             .bindings
             .with_memory_registration(i2v_memory_strategy::t2v_14b::MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(i2v_memory_strategy::t2v_14b::MEMORY_FIXTURE)
             .with_memory_behavior_registration(i2v_memory_strategy::t2v_14b::MEMORY_BEHAVIOR);
         i2v_14b.bindings = i2v_14b
             .bindings
             .with_memory_registration(i2v_memory_strategy::i2v_14b::MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(i2v_memory_strategy::i2v_14b::MEMORY_FIXTURE)
             .with_memory_behavior_registration(i2v_memory_strategy::i2v_14b::MEMORY_BEHAVIOR);
     }
     registry
@@ -1880,10 +1878,8 @@ pub fn register_memory_contract_surfaces(
         .register_memory_contract_fixture(memory_strategy::MEMORY_FIXTURE)
         .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR)
         .register_memory_strategy(i2v_memory_strategy::t2v_14b::MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(i2v_memory_strategy::t2v_14b::MEMORY_FIXTURE)
         .register_memory_behavior(i2v_memory_strategy::t2v_14b::MEMORY_BEHAVIOR)
         .register_memory_strategy(i2v_memory_strategy::i2v_14b::MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(i2v_memory_strategy::i2v_14b::MEMORY_FIXTURE)
         .register_memory_behavior(i2v_memory_strategy::i2v_14b::MEMORY_BEHAVIOR)
 }
 
@@ -1968,16 +1964,25 @@ mod explicit_registry_tests {
 
         let registry = super::provider_registry().unwrap();
         gen_core_testkit::memory_contract_surface_registry_conformance(&registry);
+        let all_surfaces = registry
+            .memory_contract_surfaces()
+            .expect("route-derived and legacy Wan surfaces build");
 
         for provider in [
             crate::config::MODEL_ID_T2V_14B,
             crate::config::MODEL_ID_I2V_14B,
         ] {
-            let fixture = registry
-                .memory_contract_fixture_registrations()
-                .find(|fixture| fixture.provider_id == provider)
-                .unwrap_or_else(|| panic!("{provider} registers a weights-free fixture"));
-            let surfaces = (fixture.surface_specs)();
+            assert!(
+                registry
+                    .memory_contract_fixture_registrations()
+                    .find(|fixture| fixture.provider_id == provider)
+                    .is_none(),
+                "{provider} should derive surfaces from its route instead of a legacy fixture"
+            );
+            let surfaces: Vec<_> = all_surfaces
+                .iter()
+                .filter(|surface| surface.contract.provider_id == provider)
+                .collect();
             // Every shipped tier under BOTH residency policies, eager only. The A14B lane has no
             // deferred block loader, but `wan_i2v_memory` reads `LoadSpec::offload_policy` nowhere,
             // so the residency axis is published whole rather than collapsed onto the render-time
@@ -2002,9 +2007,7 @@ mod explicit_registry_tests {
             // identity — which would mint six strings — fail here.
             let mut identities = std::collections::BTreeMap::<String, usize>::new();
             for surface in &surfaces {
-                let contract = (fixture.contract)(&surface.spec).unwrap_or_else(|error| {
-                    panic!("{provider} {:?}: {error}", surface.selector.id())
-                });
+                let contract = &surface.contract;
                 assert_eq!(contract.provider_id, provider);
                 let identity = contract
                     .calibration

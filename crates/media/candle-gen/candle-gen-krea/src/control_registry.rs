@@ -8,6 +8,7 @@ use candle_gen::gen_core::{
 pub(crate) fn route_control() -> gen_core::RouteRecord {
     let mut route = crate::route_turbo();
     route.route_id = "krea_2_turbo_control";
+    route.structure.memory_contract = None;
     route.structure.conditioning.kinds = vec![ConditioningKind::Control];
     route.structure.conditioning.control_kinds =
         Some(gen_core::control::AcceptedControlKinds::Only(vec![

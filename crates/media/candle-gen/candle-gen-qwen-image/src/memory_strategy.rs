@@ -8,15 +8,21 @@
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::{
     self, AdapterResidencyMode, GenerationMemory, GenerationRequest, LoadShape, LoadSpec,
-    MemoryAssetFacts, MemoryBackendRealization, MemoryCalibrationIdentity, MemoryFormulaKind,
-    MemoryFormulaVariable, MemoryGeometry, MemoryLifecycleCapabilities, MemoryMode,
-    MemoryNumericTier, MemoryParameterRanges, MemoryPhase, MemoryPrerequisiteScope,
+    MemoryAssetFacts, MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable,
+    MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryPhase, MemoryPrerequisiteScope,
     MemoryProfileGates, MemoryProfileTier, MemoryProviderContract, MemoryRequestScope,
-    MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategyCapability, MemoryStrategyPrerequisite, MemoryStrategySupport,
-    MemoryWindowMaterialization, PerComponentBytes, Precision, ProviderMemoryProfile, Quant,
-    TransformerComponent, WeightsSource,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision,
+    MemoryStrategy, PerComponentBytes, Precision, ProviderMemoryProfile, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, TransformerComponent, WeightsSource,
 };
+#[cfg(test)]
+use candle_gen::gen_core::{MemoryCalibrationIdentity, MemoryStrategySupport};
 
 pub(crate) const DECODE_TILE_EDGE: u32 = 512;
 pub(crate) const DECODE_TILE_EDGES: &[u32] = &[768, 640, 512, 448, 384, 320, 256];
@@ -195,10 +201,111 @@ fn conditioning_encoder_bytes(
         .ok_or_else(|| gen_core::Error::Msg("qwen-image conditioning byte sum overflow".into()))
 }
 
-pub(crate) fn provider_contract(
-    provider_id: &str,
+const QWEN_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const QWEN_ATTENTION_CHUNKS: &[u32] = &[ATTENTION_CHUNK_SIZE];
+const QWEN_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+const QWEN_PREREQUISITES: &[RoutePrerequisiteEdge] = &[
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedDecode,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedAttention,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedTransformerResidency,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+];
+const QWEN_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::OverlayBytes,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::AttentionChunkSize,
+    MemoryFormulaVariable::TransformerWindowSize,
+];
+
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        backend: RouteMemoryBackendSpec::CANDLE_STAGED,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: QWEN_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: QWEN_ATTENTION_CHUNKS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: QWEN_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: false,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+        },
+        additional_prerequisites: QWEN_PREREQUISITES,
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: QWEN_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(CALIBRATION_FINGERPRINT),
+            production_default: RouteCalibrationSource::Fixed(CALIBRATION_FINGERPRINT),
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+    }
+}
+
+pub(crate) fn snapshot_architecture_facts(
+    _provider_id: &str,
     spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
+) -> gen_core::MemoryArchitectureFacts {
+    architecture_facts(spec)
+}
+
+pub(crate) fn validate_load(provider_id: &'static str, spec: &LoadSpec) -> gen_core::Result<()> {
     if provider_id == crate::MODEL_ID {
         crate::validate_load_spec(spec)?;
     }
@@ -215,6 +322,13 @@ pub(crate) fn provider_contract(
             )));
         }
     }
+    Ok(())
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
     let streamable = streamable(spec);
     let base = gen_core::require_base_snapshot(spec, provider_id)?;
     let components = match &spec.weights {
@@ -266,13 +380,62 @@ pub(crate) fn provider_contract(
     } else {
         0
     };
-    Ok(build_provider_contract(
-        provider_id,
-        spec,
-        streamable,
-        components,
-        overlay_bytes,
-    ))
+    let resident_components = if overlay_bytes > 0 {
+        vec![MemoryResidentComponent {
+            id: "qwen_edit_adapter_stack".to_owned(),
+            kind: MemoryComponentKind::AdapterStack,
+            resident_bytes: overlay_bytes,
+            bounded_by: None,
+            residency: MemoryComponentResidency::WholeRender,
+        }]
+    } else {
+        Vec::new()
+    };
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
+            base_bytes: components
+                .text_encoder
+                .saturating_add(components.dit)
+                .saturating_add(components.vae),
+            conditioning_bytes: components.text_encoder,
+            transformer_bytes: components.dit,
+            decoder_bytes: components.vae,
+            overlay_bytes,
+        },
+        resident_components,
+        replace_resident_components: true,
+        include_overlay_variable: None,
+        calibration_override: None,
+        streamable_override: Some(streamable),
+        phase_facts_override: None,
+        architecture_facts_override: None,
+    })
+}
+
+pub(crate) fn provider_contract(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<MemoryProviderContract> {
+    if let Ok(route) = crate::route_for_id(provider_id) {
+        return route.memory_contract_for_route(spec);
+    }
+    if provider_id == "qwen_image_2512_fun_control" {
+        let mut route = crate::route_control();
+        route.route_id = "qwen_image_2512_fun_control";
+        route.structure.memory_contract = Some(memory_contract_spec());
+        route.bindings = route
+            .bindings
+            .with_snapshot_architecture(snapshot_architecture_facts)
+            .with_memory_load_validation(validate_load);
+        return route.derive_memory_contract_with_overrides(
+            spec,
+            RouteMemoryDerivationMode::Production,
+            runtime_facts("qwen_image_2512_fun_control", spec)?,
+        );
+    }
+    Err(gen_core::Error::Unsupported(format!(
+        "unknown Qwen-Image memory provider {provider_id}"
+    )))
 }
 
 fn adapter_overlay_bytes(spec: &LoadSpec, base: &std::path::Path) -> gen_core::Result<u64> {
@@ -309,24 +472,6 @@ fn adapter_overlay_bytes(spec: &LoadSpec, base: &std::path::Path) -> gen_core::R
                 .to_owned(),
         )
     })
-}
-
-/// Build the route-exact contract used by catalog conformance without opening model assets.
-///
-/// Production resolution continues through [`provider_contract`], including exact encoder and
-/// component admission. The explicit fixture preserves the executable route declaration while
-/// intentionally publishing zero asset facts, as required by `MemoryContractFixtureRegistration`.
-pub(crate) fn weights_free_memory_strategy_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    Ok(build_provider_contract(
-        provider_id,
-        spec,
-        streamable(spec),
-        PerComponentBytes::default(),
-        0,
-    ))
 }
 
 /// Activation dtype the loaded Qwen-Image denoise trunk computes in. `lib.rs` pins
@@ -385,138 +530,6 @@ fn architecture_facts(spec: &LoadSpec) -> gen_core::MemoryArchitectureFacts {
         // Structurally absent on the image path — see the doc comment above.
         vae_temporal_scale: None,
         activation_dtype_width: af::dtype_width(ACTIVATION_DTYPE),
-    }
-}
-
-fn build_provider_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-    streamable: bool,
-    components: PerComponentBytes,
-    overlay_bytes: u64,
-) -> MemoryProviderContract {
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let strategies = MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| MemoryStrategyCapability {
-            strategy,
-            support: if strategy == MemoryStrategy::BoundedTransformerResidency && !streamable {
-                MemoryStrategySupport::Missing
-            } else {
-                MemoryStrategySupport::Implemented
-            },
-            parameters: match strategy {
-                MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                    decode_tile_edges: DECODE_TILE_EDGES.to_vec(),
-                    decode_overlaps: vec![DECODE_OVERLAP],
-                    ..Default::default()
-                },
-                MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                    attention_chunk_sizes: vec![ATTENTION_CHUNK_SIZE],
-                    ..Default::default()
-                },
-                MemoryStrategy::BoundedTransformerResidency if streamable => {
-                    MemoryParameterRanges {
-                        transformer_window_sizes: TRANSFORMER_WINDOW_SIZES.to_vec(),
-                        transformer_window_components: vec![TransformerComponent::Dit],
-                        ..Default::default()
-                    }
-                }
-                _ => MemoryParameterRanges::default(),
-            },
-        })
-        .collect();
-
-    MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: architecture_facts(spec),
-        provider_id: provider_id.to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: true,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-        strategies,
-        decode_geometry_policy_authoritative: false,
-        // PiD owns a distinct decoder and tile domain. Until it accepts this explicit native-VAE
-        // plan, optimized selections are rejected instead of silently applying the wrong geometry.
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: [
-            MemoryStrategy::BoundedDecode,
-            MemoryStrategy::BoundedAttention,
-            MemoryStrategy::BoundedTransformerResidency,
-        ]
-        .into_iter()
-        .map(|strategy| {
-            (
-                strategy,
-                MemoryStrategyPrerequisite::Rung {
-                    rung: MemoryStrategy::StagedResidency,
-                    scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-                },
-            )
-        })
-        .collect(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            decode_tiling: true,
-            attention_chunking: true,
-            transformer_window_materialization: streamable,
-        },
-        formula: {
-            let variables = vec![
-                MemoryFormulaVariable::AssetBytes,
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::BatchCount,
-                MemoryFormulaVariable::ConditioningTokenCount,
-                MemoryFormulaVariable::OverlayBytes,
-                MemoryFormulaVariable::DecodeTileArea,
-                MemoryFormulaVariable::AttentionChunkSize,
-                MemoryFormulaVariable::TransformerWindowSize,
-            ];
-            if overlay_bytes == 0 {
-                MemoryFormulaKind::PhaseEnvelope { phases, variables }
-            } else {
-                MemoryFormulaKind::ComponentPhaseEnvelope {
-                    phases,
-                    variables,
-                    // Additive LoRA tensors remain resident beside the base transformer.
-                    // Their existing byte estimate is a separate contribution, never part
-                    // of base_bytes and never removed by a base-transformer window.
-                    resident_components: vec![gen_core::MemoryResidentComponent {
-                        id: "qwen_edit_adapter_stack".to_owned(),
-                        kind: gen_core::MemoryComponentKind::AdapterStack,
-                        resident_bytes: overlay_bytes,
-                        bounded_by: None,
-                        residency: gen_core::MemoryComponentResidency::WholeRender,
-                    }],
-                }
-            }
-        },
-        calibration: Some(MemoryCalibrationIdentity::new(
-            CALIBRATION_FINGERPRINT,
-            spec.load_shape,
-        )),
-        asset_facts: MemoryAssetFacts {
-            base_bytes: components
-                .text_encoder
-                .saturating_add(components.dit)
-                .saturating_add(components.vae),
-            conditioning_bytes: components.text_encoder,
-            transformer_bytes: components.dit,
-            decoder_bytes: components.vae,
-            overlay_bytes,
-        },
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
     }
 }
 
@@ -1025,7 +1038,9 @@ mod tests {
             "Z:\\nonexistent\\qwen-image-catalog-fixture".into(),
         ));
         for provider_id in [crate::MODEL_ID, "qwen_image_edit"] {
-            let contract = weights_free_memory_strategy_contract(provider_id, &spec)
+            let contract = crate::route_for_id(provider_id)
+                .unwrap()
+                .weights_free_memory_contract(&spec)
                 .expect("catalog fixture must not traverse the synthetic source");
             assert_eq!(contract.provider_id, provider_id);
             assert_eq!(contract.asset_facts, MemoryAssetFacts::default());
@@ -1050,7 +1065,14 @@ mod tests {
         let mut snapshot = LoadSpec::new(WeightsSource::Dir(tmp.path().to_path_buf()));
         snapshot.load_shape = LoadShape::DeferredMaterialization;
         for provider_id in [crate::MODEL_ID, "qwen_image_edit"] {
-            let contract = weights_free_memory_strategy_contract(provider_id, &snapshot).unwrap();
+            let route = crate::route_for_id(provider_id).unwrap();
+            let contract = route
+                .derive_memory_contract_with_overrides(
+                    &snapshot,
+                    RouteMemoryDerivationMode::Production,
+                    Default::default(),
+                )
+                .unwrap();
             assert_eq!(
                 contract.architecture_facts,
                 gen_core::MemoryArchitectureFacts {
@@ -1091,8 +1113,7 @@ mod tests {
             let weights_free = LoadSpec::new(WeightsSource::Dir(
                 "/__sceneworks_memory_contract_surface__".into(),
             ));
-            let contract =
-                weights_free_memory_strategy_contract(provider_id, &weights_free).unwrap();
+            let contract = route.weights_free_memory_contract(&weights_free).unwrap();
             assert!(
                 contract.architecture_facts.is_empty(),
                 "{provider_id} weights-free facts must be empty"
@@ -1517,7 +1538,9 @@ mod tests {
     fn plain_edit_admits_all_five_rungs_at_bf16_q4_and_q8() {
         let mut spec = LoadSpec::new(WeightsSource::Dir("/qwen-edit".into()));
         spec.load_shape = LoadShape::DeferredMaterialization;
-        let contract = weights_free_memory_strategy_contract("qwen_image_edit", &spec).unwrap();
+        let contract = crate::route_edit()
+            .weights_free_memory_contract(&spec)
+            .unwrap();
         for quant in [None, Some(Quant::Q4), Some(Quant::Q8)] {
             for strategy in MemoryStrategy::ALL {
                 contract
@@ -1530,7 +1553,9 @@ mod tests {
     #[test]
     fn edit_catalog_behavior_fixture_owns_an_exact_base_artifact_receipt() {
         let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
-        let contract = weights_free_memory_strategy_contract("qwen_image_edit", &spec).unwrap();
+        let contract = crate::route_edit()
+            .weights_free_memory_contract(&spec)
+            .unwrap();
         let fixture = registered_valid_fixture(&spec, &contract, MemoryStrategy::BoundedDecode)
             .unwrap()
             .into_iter()
@@ -1551,7 +1576,9 @@ mod tests {
     fn edit_context_rejects_crossed_mode_overlay_and_request_shape() {
         let mut spec = LoadSpec::new(WeightsSource::Dir("/qwen-edit".into()));
         spec.load_shape = LoadShape::DeferredMaterialization;
-        let contract = weights_free_memory_strategy_contract("qwen_image_edit", &spec).unwrap();
+        let contract = crate::route_edit()
+            .weights_free_memory_contract(&spec)
+            .unwrap();
         let mut context = gen_core::standard_memory_behavior_context(
             &contract,
             MemoryStrategy::BoundedAttention,

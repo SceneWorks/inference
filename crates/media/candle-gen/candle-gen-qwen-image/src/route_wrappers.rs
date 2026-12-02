@@ -472,6 +472,7 @@ fn route_edit_alias(
     route.structure.denoiser = gen_core::ModelBinding::family_model(
         gen_core::FamilyModelSpec::new("qwen_image_mmdit").with_pag(crate::pag_capability()),
     );
+    route.structure.memory_contract = None;
     if lightning {
         route.defaults.steps = Some(LIGHTNING_DEFAULT_STEPS as u32);
         route.defaults.guidance = Some(LIGHTNING_DEFAULT_GUIDANCE);

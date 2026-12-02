@@ -12,17 +12,23 @@ use candle_gen::gen_core::{
     ProviderMemoryProfile, Quant, WeightsSource,
 };
 use candle_gen::gen_core::{
-    LoadShape, MemoryAssetFacts, MemoryBackendRealization, MemoryCalibrationIdentity,
-    MemoryFormulaKind, MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryParameterRanges,
-    MemoryPrerequisiteScope, MemoryResidentComponent, MemoryStrategyCapability,
-    MemoryStrategyPrerequisite, MemoryStrategySupport, MemoryWindowMaterialization,
-    PerComponentBytes,
+    LoadShape, MemoryAssetFacts, MemoryCalibrationIdentity, MemoryFormulaKind,
+    MemoryFormulaVariable, MemoryPrerequisiteScope, MemoryResidentComponent, MemoryStrategySupport,
+    PerComponentBytes, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy,
 };
 use candle_transformers::models::z_image::transformer::Config as DitConfig;
-use gen_core::MemoryPhase;
 use gen_core::MemoryRequestScope;
 #[cfg(test)]
-use gen_core::{GenerationMemory, GenerationRequest, MemoryGeometry, MemoryRunOutcome};
+use gen_core::{
+    GenerationMemory, GenerationRequest, MemoryBackendRealization, MemoryGeometry, MemoryPhase,
+    MemoryRunOutcome, MemoryWindowMaterialization,
+};
 
 fn selected_encoder_discovery_roots(
     source: &WeightsSource,
@@ -199,14 +205,6 @@ fn normalized_surface_spec(
     let mut spec = surface.spec.clone();
     spec.quantize = None;
     Ok(spec)
-}
-
-pub(crate) fn weights_free_surface_contract(
-    provider_id: &str,
-    surface: &gen_core::MemoryContractSurfaceSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    let spec = normalized_surface_spec(surface)?;
-    provider_contract(provider_id, &spec)
 }
 
 pub(crate) fn weights_free_control_surface_contract(
@@ -832,28 +830,118 @@ fn imported_file_components(
     }
 }
 
-pub(crate) fn provider_contract(
+const Z_IMAGE_DECODE_TILE_EDGES: &[u32] = &[DECODE_TILE_EDGE];
+const Z_IMAGE_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const Z_IMAGE_ATTENTION_CHUNKS: &[u32] = &[ATTENTION_CHUNK_SIZE];
+const Z_IMAGE_PREREQUISITES: &[RoutePrerequisiteEdge] = &[
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedDecode,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedAttention,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedTransformerResidency,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+];
+const Z_IMAGE_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::OverlayBytes,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::AttentionChunkSize,
+    MemoryFormulaVariable::TransformerWindowSize,
+];
+
+pub(crate) fn z_image_memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        backend: RouteMemoryBackendSpec::CANDLE_STAGED,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: Z_IMAGE_DECODE_TILE_EDGES,
+            overlaps: Z_IMAGE_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: Z_IMAGE_ATTENTION_CHUNKS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: &[],
+            requires_deferred_materialization: true,
+            requires_sequential_offload: false,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+        },
+        additional_prerequisites: Z_IMAGE_PREREQUISITES,
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: Z_IMAGE_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(CALIBRATION_FINGERPRINT),
+            production_default: RouteCalibrationSource::Fixed(CALIBRATION_FINGERPRINT),
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+    }
+}
+
+pub(crate) fn snapshot_architecture_facts(
     provider_id: &str,
     spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    if provider_id == crate::base::MODEL_ID
-        && matches!(spec.weights, gen_core::WeightsSource::File(_))
-    {
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::standard_architecture_facts(&MEMORY_PROFILE, provider_id, spec)
+}
+
+pub(crate) fn validate_load(provider_id: &'static str, spec: &LoadSpec) -> gen_core::Result<()> {
+    if provider_id == crate::base::MODEL_ID && matches!(spec.weights, WeightsSource::File(_)) {
         return Err(gen_core::Error::Msg(
             "z_image expects a snapshot directory (tokenizer/ text_encoder/ transformer/ vae/), \
              not a single .safetensors file"
                 .into(),
         ));
     }
-    // This declaration seam must remain usable before model assets exist locally. Once an authored
-    // config or a contract-complete ComfyUI language signature is present, however, validate and
-    // price the exact materialized surface. Synthetic/catalog-only paths without that evidence keep
-    // the historical raw-inventory fallback and make no validation claim.
-    // File and Dir intentionally retain one provider/calibration identity: the executable provider,
-    // phase graph, and output semantics are the same. The promoted matrix has no load-source axis,
-    // however, so only Dir advertises rung 4 until the pinned/re-openable File path has its own real
-    // measurement. A Dir rung-4 cell must never be relabeled as File evidence.
-    let streamable = ordinary_streamable(spec);
     let explicit_text_encoder = spec.text_encoder.as_ref();
     let legacy_text_encoder = spec
         .components
@@ -864,6 +952,23 @@ pub(crate) fn provider_contract(
             gen_core::COMFYUI_TEXT_ENCODER_COMPONENT
         )));
     }
+    Ok(())
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    validate_load(provider_id, spec)?;
+    // File and Dir intentionally retain one provider/calibration identity: the executable provider,
+    // phase graph, and output semantics are the same. The promoted matrix has no load-source axis,
+    // however, so only Dir advertises rung 4 until the pinned/re-openable File path has its own real
+    // measurement. A Dir rung-4 cell must never be relabeled as File evidence.
+    let streamable = ordinary_streamable(spec);
+    let explicit_text_encoder = spec.text_encoder.as_ref();
+    let legacy_text_encoder = spec
+        .components
+        .get(gen_core::COMFYUI_TEXT_ENCODER_COMPONENT);
     let selected_text_encoder = explicit_text_encoder.or(legacy_text_encoder);
     let components = match &spec.weights {
         gen_core::WeightsSource::Dir(root) => {
@@ -902,115 +1007,7 @@ pub(crate) fn provider_contract(
         base: components,
         reference_encoder,
     } = components;
-    let formula = with_resident_components(
-        MemoryFormulaKind::PhaseEnvelope {
-            phases: vec![
-                MemoryPhase::Conditioning,
-                MemoryPhase::Denoise,
-                MemoryPhase::Decode,
-            ],
-            variables: vec![
-                MemoryFormulaVariable::AssetBytes,
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::BatchCount,
-                MemoryFormulaVariable::ConditioningTokenCount,
-                MemoryFormulaVariable::OverlayBytes,
-                MemoryFormulaVariable::DecodeTileArea,
-                MemoryFormulaVariable::AttentionChunkSize,
-                MemoryFormulaVariable::TransformerWindowSize,
-            ],
-        },
-        reference_encoder_component(reference_encoder)
-            .into_iter()
-            .collect(),
-        provider_id,
-    )?;
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let strategies = MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| MemoryStrategyCapability {
-            strategy,
-            support: if strategy == MemoryStrategy::BoundedTransformerResidency && !streamable {
-                MemoryStrategySupport::Missing
-            } else {
-                MemoryStrategySupport::Implemented
-            },
-            parameters: match strategy {
-                MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                    decode_tile_edges: vec![DECODE_TILE_EDGE],
-                    decode_overlaps: vec![DECODE_OVERLAP],
-                    ..Default::default()
-                },
-                MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                    attention_chunk_sizes: vec![ATTENTION_CHUNK_SIZE],
-                    ..Default::default()
-                },
-                MemoryStrategy::BoundedTransformerResidency if streamable => {
-                    MemoryParameterRanges {
-                        transformer_window_sizes: TRANSFORMER_WINDOW_SIZES.to_vec(),
-                        ..Default::default()
-                    }
-                }
-                _ => MemoryParameterRanges::default(),
-            },
-        })
-        .collect();
-
-    Ok(MemoryProviderContract {
-        provider_id: provider_id.to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: true,
-            // Packed q4/q8 `layers.N` projections are prepared once as content-addressed GGML
-            // sidecars; each window maps and transfers only those already-device-format bytes.
-            // Dense snapshots already transfer their stored tensor format directly.
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-        strategies,
-        decode_geometry_policy_authoritative: false,
-        // PiD replaces the native VAE with a separately planned decoder. Until that decoder accepts
-        // this provider's bounded host-decode route, the request safety gate rejects optimized PiD
-        // runs.
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: [
-            MemoryStrategy::BoundedDecode,
-            MemoryStrategy::BoundedAttention,
-            MemoryStrategy::BoundedTransformerResidency,
-        ]
-        .into_iter()
-        .map(|strategy| {
-            (
-                strategy,
-                MemoryStrategyPrerequisite::Rung {
-                    rung: MemoryStrategy::StagedResidency,
-                    scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-                },
-            )
-        })
-        .collect(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases,
-            synchronized_phase_release: true,
-            decode_tiling: true,
-            attention_chunking: true,
-            transformer_window_materialization: streamable,
-        },
-        formula,
-        calibration: Some(MemoryCalibrationIdentity::new(
-            CALIBRATION_FINGERPRINT,
-            spec.load_shape,
-        )),
-        // SC-22667 / E1: `base_bytes` is the text encoder + transformer + the render-resident
-        // autoencoder; the lazily built f32 reference encoder is the one auxiliary network a plain
-        // render never materializes, declared once in `overlay_bytes` with its typed component.
+    Ok(RouteMemoryRuntimeFacts {
         asset_facts: MemoryAssetFacts {
             base_bytes: components
                 .text_encoder
@@ -1021,14 +1018,37 @@ pub(crate) fn provider_contract(
             decoder_bytes: components.vae,
             overlay_bytes: reference_encoder,
         },
-        phase_facts: None,
-        architecture_facts: gen_core::standard_architecture_facts(
-            &MEMORY_PROFILE,
-            provider_id,
-            spec,
-        ),
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
+        resident_components: reference_encoder_component(reference_encoder)
+            .into_iter()
+            .collect(),
+        replace_resident_components: true,
+        include_overlay_variable: None,
+        calibration_override: None,
+        streamable_override: Some(streamable),
+        phase_facts_override: None,
+        architecture_facts_override: None,
     })
+}
+
+pub(crate) fn provider_contract(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<MemoryProviderContract> {
+    if matches!(provider_id, crate::MODEL_ID | crate::base::MODEL_ID) {
+        return crate::route_for_id(provider_id)?.memory_contract_for_route(spec);
+    }
+    let mut route = crate::route_turbo();
+    let control_id = if provider_id == "z_image_control" {
+        "z_image_control"
+    } else {
+        "z_image_turbo_control"
+    };
+    route.route_id = control_id;
+    route.derive_memory_contract_with_overrides(
+        spec,
+        RouteMemoryDerivationMode::Production,
+        runtime_facts(control_id, spec)?,
+    )
 }
 
 /// Explicit contract for the bespoke dual-network control routes. The control encoder, text encoder,
@@ -1525,7 +1545,15 @@ mod tests {
                     && surface.selector.load_shape == LoadShape::DeferredMaterialization
             })
             .expect("q4 resident deferred surface");
-        let plain = weights_free_surface_contract(crate::MODEL_ID, &q4).unwrap();
+        let normalized_q4 = normalized_surface_spec(&q4).expect("q4 normalized spec");
+        let plain = crate::route_turbo()
+            .derive_memory_contract(
+                &normalized_q4,
+                RouteMemoryDerivationMode::WeightsFree {
+                    resolved_tier: Some(q4.resolved_artifact_tier()),
+                },
+            )
+            .unwrap();
         assert_eq!(
             rung_four_support(&plain),
             MemoryStrategySupport::Implemented
@@ -1541,7 +1569,7 @@ mod tests {
 
         q4.spec.quantize = Some(Quant::Q8);
         assert!(
-            weights_free_surface_contract(crate::MODEL_ID, &q4).is_err(),
+            normalized_surface_spec(&q4).is_err(),
             "selector/quant mutation must fail closed"
         );
     }

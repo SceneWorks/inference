@@ -1452,15 +1452,14 @@ pub(crate) fn route_edit() -> gen_core::RouteRecord {
     let mut bindings =
         gen_core::RouteBindings::generator(edit_descriptor, route_wrappers::load_edit)
             .with_feature_route(Some(MODEL_ID), edit_descriptor)
-            .with_render_plan(compile_edit_render_plan);
+            .with_render_plan(compile_edit_render_plan)
+            .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+            .with_memory_runtime_facts(memory_strategy::runtime_facts)
+            .with_memory_load_validation(memory_strategy::validate_load);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
             .with_memory_registration(QWEN_EDIT_MEMORY_REGISTRATION)
-            .with_memory_fixture(
-                gen_core::candle_memory_contract_surface_specs,
-                weights_free_qwen_edit_memory_contract,
-            )
             .with_memory_behavior_registration(QWEN_EDIT_MEMORY_BEHAVIOR);
     }
     route.bindings = bindings;
@@ -1592,6 +1591,7 @@ pub(crate) fn route_control() -> gen_core::RouteRecord {
     );
     route.structure.weight_plan.requires_control_overlay = true;
     route.structure.weight_plan.plan = Some(crate::weight_plan::qwen_image_control_weight_plan());
+    route.structure.memory_contract = None;
     route.bindings =
         gen_core::RouteBindings::generator(control_descriptor, route_wrappers::load_control)
             .with_feature_route(Some(MODEL_ID), control_descriptor)
@@ -1701,16 +1701,15 @@ pub fn pag_capability() -> gen_core::PagCapability {
 /// Primary typed route declaration for Candle Qwen-Image (`REG-1`, `AP5`).
 pub(crate) fn route_base() -> gen_core::RouteRecord {
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
-    let mut bindings =
-        gen_core::RouteBindings::generator(descriptor, load).with_render_plan(compile_render_plan);
+    let mut bindings = gen_core::RouteBindings::generator(descriptor, load)
+        .with_render_plan(compile_render_plan)
+        .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+        .with_memory_runtime_facts(memory_strategy::runtime_facts)
+        .with_memory_load_validation(memory_strategy::validate_load);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
             .with_memory_registration(QWEN_IMAGE_MEMORY_REGISTRATION)
-            .with_memory_fixture(
-                gen_core::candle_memory_contract_surface_specs,
-                weights_free_qwen_image_memory_contract,
-            )
             .with_memory_behavior_registration(QWEN_IMAGE_MEMORY_BEHAVIOR);
     }
 
@@ -1811,6 +1810,7 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -1833,6 +1833,16 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
             ..Default::default()
         },
         bindings,
+    }
+}
+
+pub(crate) fn route_for_id(provider_id: &str) -> gen_core::Result<gen_core::RouteRecord> {
+    match provider_id {
+        MODEL_ID => Ok(route_base()),
+        "qwen_image_edit" => Ok(route_edit()),
+        _ => Err(gen_core::Error::Unsupported(format!(
+            "unknown Qwen-Image memory provider {provider_id}"
+        ))),
     }
 }
 
@@ -2046,24 +2056,14 @@ pub fn register_providers(
         })
 }
 
-/// Register the exhaustive weights-free memory-contract surface on every build platform.
+/// Register memory-strategy and lifecycle-behavior callbacks on non-CUDA builds.
 pub fn register_memory_contract_surfaces(
     registry: candle_gen::gen_core::ProviderRegistryBuilder,
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(QWEN_IMAGE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            provider_id: MODEL_ID,
-            contract: weights_free_qwen_image_memory_contract,
-        })
         .register_memory_behavior(QWEN_IMAGE_MEMORY_BEHAVIOR)
         .register_memory_strategy(QWEN_EDIT_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            provider_id: "qwen_image_edit",
-            contract: weights_free_qwen_edit_memory_contract,
-        })
         .register_memory_behavior(QWEN_EDIT_MEMORY_BEHAVIOR)
 }
 
@@ -2077,18 +2077,6 @@ fn registered_qwen_edit_memory_contract(
     spec: &LoadSpec,
 ) -> gen_core::Result<gen_core::MemoryProviderContract> {
     memory_strategy::provider_contract("qwen_image_edit", spec)
-}
-
-fn weights_free_qwen_image_memory_contract(
-    spec: &LoadSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec)
-}
-
-fn weights_free_qwen_edit_memory_contract(
-    spec: &LoadSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    memory_strategy::weights_free_memory_strategy_contract("qwen_image_edit", spec)
 }
 
 const QWEN_IMAGE_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
