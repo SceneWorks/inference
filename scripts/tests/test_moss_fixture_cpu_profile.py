@@ -613,6 +613,24 @@ class MossManualPolicyTests(unittest.TestCase):
                 text = path.read_text(encoding="utf-8")
                 for match in re.finditer(r'#\[ignore = "manual MOSS (CPU|Metal) model proof;[^"\n]+"\]\s*fn (\w+)\s*\(', text):
                     observed[(path, match[2])] = match[1]
+            # A fixture case promoted to the canonical proof registry keeps participating in
+            # this profile through --include-ignored, but uses the canonical ignore annotation.
+            # Require its exact package/source/FQN and CPU witness instead of a legacy label.
+            canonical = {
+                (row["package"], row["fqn"]): row
+                for row in json.loads((ROOT / "scripts/ci/model-inference-proofs.json").read_text(encoding="utf-8"))
+            }
+            for name in (*profile.CPU_MODEL_TESTS[backend], *fixture.CASES, fixture.TOKEN_TEST):
+                path = self.source(backend, name)
+                prelude = path.read_text(encoding="utf-8").split("fn " + name.split("::")[-1], 1)[0].rsplit("#[test]", 1)[1]
+                if '#[ignore = "model inference; explicit model-proof workflow"]' not in prelude:
+                    continue
+                row = canonical[(fixture.PACKAGES[backend], name)]
+                self.assertEqual(ROOT / row["source"], path)
+                self.assertEqual(row["backend"], f"{backend}-cpu")
+                self.assertEqual(row["expected_devices"], [f"{backend}-cpu"])
+                self.assertIn("model-inference-proof", row["cargo_features"])
+                observed[(path, name.split("::")[-1])] = "CPU"
             self.assertEqual(observed, expected)
             self.assertTrue(set(profile.CAUSAL_TESTS[backend]).issubset(profile.CPU_MODEL_TESTS[backend]))
             self.assertTrue(set(profile.CPU_MODEL_TESTS[backend]).isdisjoint(profile.METAL_MODEL_TESTS))
