@@ -1050,8 +1050,31 @@ mod tests {
         // 68/65.
         // SW-7090 adds `minimax_h3_image` (StagedResidency and BoundedDecode implemented, rungs 3
         // and 4 `Missing`), with a contract fixture — 68/65 -> 69/66.
+        // SW-7013 Slice A migrates the first canonical MLX exemplars (`flux1_schnell`,
+        // `flux1_dev`, `flux1_dev_control`, `sana_1600m`, `sana_sprint_1600m`) off manual contract
+        // fixtures onto declarative `RouteStructure::memory_contract` derivation — 58 -> 53
+        // legacy fixtures while keeping all 58 non-resident-only contracts and identical surfaces.
         assert_eq!(registry.memory_strategy_registrations().len(), 61);
-        assert_eq!(registry.memory_contract_fixture_registrations().len(), 58);
+        assert_eq!(registry.memory_contract_fixture_registrations().len(), 53);
+        let route_derived: Vec<_> = registry
+            .memory_strategy_registrations()
+            .filter(|registration| {
+                registry
+                    .route_record(registration.provider_id)
+                    .is_some_and(|route| route.structure.memory_contract.is_some())
+            })
+            .map(|registration| registration.provider_id)
+            .collect();
+        assert_eq!(
+            route_derived,
+            [
+                "flux1_schnell",
+                "flux1_dev",
+                "flux1_dev_control",
+                "sana_1600m",
+                "sana_sprint_1600m",
+            ]
+        );
         let resident_only: Vec<_> = registry
             .resident_only_memory_contract_registrations()
             .map(|registration| registration.provider_id)

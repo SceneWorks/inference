@@ -195,6 +195,12 @@ impl FluxVariant {
                     plan: Some(crate::weight_plan::flux_weight_plan()),
                     ..Default::default()
                 },
+                memory_contract: Some(crate::memory_strategy::flux_memory_contract_spec(
+                    match self {
+                        Self::Schnell => "schnell",
+                        Self::Dev => "dev",
+                    },
+                )),
                 output: OutputSurface {
                     preview: PreviewSupport::LatentProjection,
                     supports_hdr: false,

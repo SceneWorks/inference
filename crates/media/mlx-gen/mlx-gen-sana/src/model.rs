@@ -165,6 +165,9 @@ pub(crate) fn route_base() -> mlx_gen::gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::sana_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::sana_memory_contract_spec(
+                "base", true,
+            )),
             output: mlx_gen::gen_core::OutputSurface {
                 preview: mlx_gen::gen_core::PreviewSupport::LatentProjection,
                 supports_hdr: false,
@@ -200,10 +203,7 @@ pub(crate) fn route_base() -> mlx_gen::gen_core::RouteRecord {
         .with_footprint(component_footprint)
         .with_render_plan(compile_render_plan)
         .with_memory_registration(BASE_MEMORY_REGISTRATION)
-        .with_memory_fixture(
-            mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-            |spec| crate::memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec),
-        )
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
         .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR_REGISTRATION),
     }
 }
@@ -212,6 +212,9 @@ pub(crate) fn route_base() -> mlx_gen::gen_core::RouteRecord {
 pub(crate) fn route_sprint() -> mlx_gen::gen_core::RouteRecord {
     let mut route = route_base();
     route.route_id = SPRINT_MODEL_ID;
+    route.structure.memory_contract = Some(crate::memory_strategy::sana_memory_contract_spec(
+        "sprint", false,
+    ));
     route.structure.conditioning.supports_negative_prompt = false;
     route.structure.sampling = mlx_gen::gen_core::SamplingSurface {
         // The SCM/TrigFlow consistency loop is a dedicated few-step sampler, not a curated
@@ -244,10 +247,7 @@ pub(crate) fn route_sprint() -> mlx_gen::gen_core::RouteRecord {
     .with_footprint(component_footprint)
     .with_activation_memory(crate::SPRINT_ACTIVATION_MEMORY_REGISTRATION.anchor)
     .with_memory_registration(SPRINT_MEMORY_REGISTRATION)
-    .with_memory_fixture(
-        mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-        |spec| crate::memory_strategy::weights_free_memory_strategy_contract(SPRINT_MODEL_ID, spec),
-    )
+    .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
     .with_memory_behavior_registration(SPRINT_MEMORY_BEHAVIOR_REGISTRATION);
     route
 }
