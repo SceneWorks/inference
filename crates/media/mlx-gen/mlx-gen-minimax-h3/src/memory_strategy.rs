@@ -95,7 +95,7 @@
 //!
 //! Three scoping notes the next reader needs:
 //!
-//! * **MLX-scoped.** The contract carries a [`MemoryBackendRealization`], and
+//! * **MLX-scoped.** The contract carries a [`mlx_gen::gen_core::MemoryBackendRealization`], and
 //!   `candle-gen-minimax-h3` has no fused streaming SDPA — it materializes its scores, where this
 //!   rung is worth −32 % (`gen_core::attention_budget`). **Do not copy this verdict to candle.**
 //! * **The mechanism is retained, not reverted.** [`crate::dit::model::MiniMaxH3Dit::forward_packed_bounded`]
@@ -159,7 +159,7 @@
 //!
 //! # The AdaLN eviction is declared, and it is declared NET (sc-18665)
 //!
-//! The formula is [`MemoryFormulaKind::ComponentPhaseEnvelope`], carrying one
+//! The formula is [`mlx_gen::gen_core::MemoryFormulaKind::ComponentPhaseEnvelope`], carrying one
 //! [`MemoryComponentKind::TransformerSubStack`] component: the 50-block `adaln_proj` stack, at
 //! [`ADALN_EVICTED_BYTES`] resident and [`ADALN_MODULATION_TABLE_MAX_BYTES`] retained, with
 //! [`MemoryComponentResidency::PrecomputedThenEvicted`] naming [`MemoryPhase::Denoise`] as the

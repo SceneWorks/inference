@@ -26,7 +26,7 @@
 //! not on the shared `Residency` seam (`supports_sequential_offload: false`, F-176), so sequential
 //! offload is a no-op fallback for it and would be a fabricated precondition if declared as one.
 //! [`MemoryStrategy::StagedResidency`] and [`MemoryStrategy::BoundedDecode`] stay
-//! [`MemoryStrategySupport::StructurallyNotApplicable`] on every surface for the structural reasons
+//! [`mlx_gen::gen_core::MemoryStrategySupport::StructurallyNotApplicable`] on every surface for the structural reasons
 //! above — there is no separable conditioning component to stage and no decoder phase to tile.
 //! Bounded attention is request-scoped across both the understanding and generation paths, so it
 //! also covers VQA text, interleave text/source-image context, and think-token forwards. Transformer

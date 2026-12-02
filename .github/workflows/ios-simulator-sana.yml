@@ -72,6 +72,10 @@ jobs:
       - name: Provision the pinned job-local project generator after checkout
         shell: bash
         run: |
+          if [[ -d /opt/homebrew/bin ]]; then
+            echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+            export PATH="/opt/homebrew/bin:$PATH"
+          fi
           command -v python3.12
           python3.12 -I scripts/ci/provision_simulator_xcodegen.py
       - name: Select an available iPhone runtime on the claiming runner

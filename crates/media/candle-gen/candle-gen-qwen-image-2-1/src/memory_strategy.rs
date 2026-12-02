@@ -603,7 +603,7 @@ fn loaded_tier(spec: &LoadSpec) -> MemoryNumericTier {
     }
 }
 
-/// The executable contract for a real load — [`weights_free_memory_strategy_contract`] plus the on-disk inventory.
+/// The executable contract for a real load — the weights-free route contract plus the on-disk inventory.
 pub fn memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,

@@ -25,8 +25,8 @@
 //! |---|---|---|
 //! | 0 Resident | Implemented | Warm [`Residency`](mlx_gen::Residency) pair — ChatGLM3-6B + (U-Net + control/IP/VAE/PiD) held across requests |
 //! | 1 Staged residency | Implemented (request-scoped) | `GenerationMemory::stage_residency` drives encode → **drop ChatGLM3-6B** → load heavy → denoise + decode |
-//! | 2 Bounded decode | route-blind **Missing**; exact measured rows may be Implemented ([`DECODE_SUPPORT`]) | [`Autoencoder::decode_tiled`](mlx_gen_sdxl::Autoencoder) uses SC-19753 full-image GroupNorm statistics and sealed route/tier/mode/overlay/geometry admission; historical whole-tail memory was 16.041 → 9.998 GiB and must be recaptured for the new arithmetic |
-//! | 3 Bounded attention | **Missing** (measured — [`ATTENTION_SUPPORT`]) | [`mlx_gen::attention::sdpa_budgeted_bhsd`] reaches every site, moves the peak **0.00% at BOTH scopes** — the request and the U-Net seam — and is not bit-exact on its query-row axis |
+//! | 2 Bounded decode | route-blind **Missing**; exact measured rows may be Implemented (`DECODE_SUPPORT`) | [`Autoencoder::decode_tiled`](mlx_gen_sdxl::Autoencoder) uses SC-19753 full-image GroupNorm statistics and sealed route/tier/mode/overlay/geometry admission; historical whole-tail memory was 16.041 → 9.998 GiB and must be recaptured for the new arithmetic |
+//! | 3 Bounded attention | **Missing** (measured — `ATTENTION_SUPPORT`) | [`mlx_gen::attention::sdpa_budgeted_bhsd`] reaches every site, moves the peak **0.00% at BOTH scopes** — the request and the U-Net seam — and is not bit-exact on its query-row axis |
 //! | 4 Bounded transformer residency | Implemented (streamable loads), **two scopes** | [`mlx_gen::block_residency::run_windowed`] over the U-Net's eleven `Transformer2D` sub-stacks (70 blocks) **and** over ChatGLM3-6B's 28 `GlmBlock`s |
 //!
 //! The rung-2 row is the route-blind legacy default. A caller may now replace it for one exact
@@ -80,7 +80,7 @@ use mlx_gen::{GenerationRequest, LoadShape, LoadSpec, OffloadPolicy, WeightsSour
 
 /// The decode tile edge a rung-2 request would have defaulted to, kept as the sweep's anchor.
 ///
-/// Retained as evidence, not as a published domain — see [`DECODE_SUPPORT`].
+/// Retained as evidence, not as a published domain — see `DECODE_SUPPORT`.
 pub const DECODE_TILE_EDGE: u32 = 768;
 
 /// The decode overlap paired with every swept edge, in output pixels.
@@ -89,7 +89,7 @@ pub const DECODE_OVERLAP: u32 = 256;
 /// The decode tile edges the rung-2 sweep **measured** on Kolors' own VAE and latents, largest
 /// first.
 ///
-/// Retained as evidence rather than as a published domain — see [`DECODE_SUPPORT`], which declares
+/// Retained as evidence rather than as a published domain — see `DECODE_SUPPORT`, which declares
 /// rung 2 `Missing` on this family. `tests/memory_ladder_real_weights.rs::decode_tile_mechanism_sweep`
 /// drives every one of them through the real
 /// [`Autoencoder::decode_tiled`](mlx_gen_sdxl::Autoencoder) so a future story revisiting the
@@ -112,7 +112,7 @@ pub const DECODE_DRIFT_BAR: u32 = 48;
 /// tile domain across every output. SC-19753 changed the shared decoder to preserve global GroupNorm
 /// statistics and packages new production-latent results as exact sealed route/geometry policies.
 /// Those rows can adopt rung 2 without weakening this fail-closed fallback; coordinates absent from
-/// the table still see [`DECODE_SUPPORT`] `Missing`.
+/// the table still see `DECODE_SUPPORT` `Missing`.
 ///
 /// The original mechanism was implemented and bounded memory. Kolors decodes through [`mlx_gen_sdxl::Autoencoder`] —
 /// the same `sdxl-vae-fp16-fix` `AutoencoderKL` SDXL uses — so `decode_tiled` runs the globally-scoped
@@ -339,7 +339,7 @@ pub const ATTENTION_CHUNK_SIZE: u32 = mlx_gen::attention::CONSTRAINED_ATTN_SCORE
 /// transient stacks on, by the whole block set, and never touches the transient itself. Cadence is
 /// then invisible to the peak for the same reason the choice of denoise step count is.
 ///
-/// Two independent corroborations, both in this file. [`DECODE_SUPPORT`] measures that tiling **the
+/// Two independent corroborations, both in this file. `DECODE_SUPPORT` measures that tiling **the
 /// decode alone** moves the request peak −37.67% — no change confined to the forward could do that
 /// if the forward were peak-bearing. And [`TRANSFORMER_WINDOW_COMPONENTS`] measures the phase split
 /// directly.
@@ -364,7 +364,7 @@ pub const ATTENTION_CHUNK_SIZE: u32 = mlx_gen::attention::CONSTRAINED_ATTN_SCORE
 ///
 /// ### This is coupled to rung 2, and the coupling runs the wrong way
 ///
-/// Every row above was measured with [`DECODE_SUPPORT`] `Missing`, i.e. with the decode transient at
+/// Every row above was measured with `DECODE_SUPPORT` `Missing`, i.e. with the decode transient at
 /// **full size** — precisely the term keeping the forward off the peak. A story that ships a bounded
 /// decode *lowers that term deliberately*, shrinking the flat region toward the small-output end and
 /// potentially eliminating it. **"Widening the cadence is free" is not a property of this family; it
@@ -499,7 +499,7 @@ pub const TRANSFORMER_WINDOW_COMPONENT: TransformerComponent = TransformerCompon
 /// executable request parameter even where the measured request peak is identical.
 ///
 /// **This fingerprint is coupled to rung 2.** The cadence rows are all measured with
-/// [`DECODE_SUPPORT`] `Missing`, and the reason they are flat is that the *decode* carries the peak.
+/// `DECODE_SUPPORT` `Missing`, and the reason they are flat is that the *decode* carries the peak.
 /// A story that publishes a bounded decode changes which phase is peak-bearing, which invalidates
 /// every rung-4 row here — so it must bump this fingerprint and re-measure the cadence domain in the
 /// same change, not inherit these numbers.
@@ -566,7 +566,7 @@ fn static_behavior_identity(spec: &LoadSpec) -> MemoryCalibrationIdentity {
 /// anchor captured on q4 was indistinguishable from one captured on q8 or bf16 — three different
 /// resident sets, one key. The q4 cell **preserves** [`MEMORY_CALIBRATION_FINGERPRINT`]
 /// byte-for-byte because q4 is the tier the existing evidence was actually measured on: the module
-/// doc's measured table is labelled "q4 unless stated" (line 40), [`ATTENTION_SUPPORT`] states
+/// doc's measured table is labelled "q4 unless stated" (line 40), `ATTENTION_SUPPORT` states
 /// "Both are measured on the q4 tier at 1024²" (line 210), and [`TRANSFORMER_WINDOW_SIZE`] records
 /// that "Exactly one row is asserted — q4 / 1024², the sweep's default tier and geometry, which is
 /// also the catalog's default tier" (lines 298-303). Retiring that string would have retired a
@@ -1121,7 +1121,7 @@ pub fn weights_free_surface_contract(
 }
 
 /// Refuse a bounded-decode geometry under the route-blind default. Rung 2 is `Missing` when no
-/// sealed route/geometry table is packaged ([`DECODE_SUPPORT`]), so every geometry is then out of
+/// sealed route/geometry table is packaged (`DECODE_SUPPORT`), so every geometry is then out of
 /// domain.
 ///
 /// This is a *rejection* rather than an absence on purpose. The shared `validate_selection` already
@@ -1447,7 +1447,7 @@ fn decode_tiling_with_contract(
 }
 
 /// Rung 3: **always the unbounded plan.** Bounded attention is `Missing` on this provider
-/// ([`ATTENTION_SUPPORT`]), so a request that asks for it is refused rather than silently
+/// (`ATTENTION_SUPPORT`), so a request that asks for it is refused rather than silently
 /// unbounded — the same direction `decode_tiling` closes.
 pub(crate) fn attention_plan(
     req: &GenerationRequest,

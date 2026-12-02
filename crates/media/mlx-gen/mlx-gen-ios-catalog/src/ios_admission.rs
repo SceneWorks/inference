@@ -1219,7 +1219,7 @@ impl Admission {
     pub fn is_capture(&self) -> bool {
         self.basis == AdmissionBasis::CapturePermit
     }
-    /// Projected unified live-set plan in [`MemoryBudgetDomain::UnifiedMemory`], when constructed.
+    /// Projected unified live-set plan in [`mlx_gen::gen_core::MemoryBudgetDomain::UnifiedMemory`], when constructed.
     pub fn request_plan(&self) -> Option<&RequestLiveSetPlan> {
         self.request_plan.as_ref()
     }

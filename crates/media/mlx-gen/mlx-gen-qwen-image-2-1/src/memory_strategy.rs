@@ -194,7 +194,7 @@ use crate::pipeline::{DECODE_OVERLAP, DECODE_TILE_EDGE};
 use crate::quant::{Tier, GROUP_SIZE};
 
 /// Content fingerprint of this contract. Load shape is a separate typed axis on
-/// [`MemoryCalibrationIdentity`], so it is deliberately absent from the string.
+/// [`mlx_gen::gen_core::MemoryCalibrationIdentity`], so it is deliberately absent from the string.
 pub const MEMORY_CALIBRATION_FINGERPRINT: &str = "qwen-image-2-1-mlx-derived-2026-09-22-v1";
 /// The distilled Turbo id's own calibration identity (sc-25906). The derived model shares the base
 /// checkpoint's parameter counts and joint-token arithmetic, but it prices a different checkpoint —

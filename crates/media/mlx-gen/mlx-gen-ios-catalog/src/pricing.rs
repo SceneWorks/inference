@@ -45,8 +45,9 @@ pub(crate) fn build_program_live_set_plan(
     .map_err(|error| mlx_gen::Error::Unsupported(error.to_string()))
 }
 
-/// Price one iOS request directly from the family [`IosQuantumProgram`], [`MemoryProviderContract`],
-/// [`ComponentLifetimes`], and actual [`MemoryGeometry`] into a canonical
+/// Price one iOS request directly from the family [`IosQuantumProgram`],
+/// [`mlx_gen::gen_core::MemoryProviderContract`],
+/// [`mlx_gen::gen_core::ComponentLifetimes`], and actual [`mlx_gen::gen_core::MemoryGeometry`] into a canonical
 /// [`mlx_gen::gen_core::RequestLiveSetPlan`] in
 /// [`mlx_gen::gen_core::MemoryBudgetDomain::UnifiedMemory`] (`MEM-6` / `SW-7015`).
 pub fn price_request_live_set_plan(

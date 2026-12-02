@@ -4,7 +4,7 @@
 //! [`denoise_control_with_progress`]) that compose these with the transformer
 //! ([`crate::transformer`]), scheduler ([`mlx_gen::FlowMatchEuler`]) and VAE ([`crate::vae`]). The
 //! four generators drive them through the staged `denoise_batch` → `decode_batch` split (sc-13571):
-//! [`mlx_gen::Residency::run_staged`] frees the DiT between the two phases so the tiled decode fits a
+//! [`mlx_gen::gen_core::ResidencyStageDriver`] frees the DiT between the two phases so the tiled decode fits a
 //! small Mac.
 
 use mlx_gen::array::host_i32;

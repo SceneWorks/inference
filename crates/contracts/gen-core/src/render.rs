@@ -1564,7 +1564,7 @@ pub struct RenderRun<'p, 's> {
 }
 
 impl<'p, 's> RenderRun<'p, 's> {
-    /// Construct a runner bound to the [`PhaseObserver`](crate::PhaseObserver) seam
+    /// Construct a runner bound to the [`PhaseObserver`] seam
     /// (`SW-7014` / `MEM-5`).
     pub fn with_phase_observer(
         plan: &'p RenderPlan,
@@ -1665,7 +1665,7 @@ impl<'p, 's> RenderRun<'p, 's> {
         self.cancel
     }
 
-    /// Invoke a closure with the active [`PhaseObserver`](crate::PhaseObserver) when present
+    /// Invoke a closure with the active [`PhaseObserver`] when present
     /// (`SW-7014` / `MEM-5`).
     pub fn with_active_observer<T>(
         &self,

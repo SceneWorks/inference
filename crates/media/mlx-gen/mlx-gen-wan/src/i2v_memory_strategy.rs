@@ -352,7 +352,7 @@ fn prepare_execution_with_cleanup(
 }
 
 /// The execution handle owns a CLONE of the receipt and binds TLS request-evidence identity via
-/// [`MlxExecutionGuard`] (`SW-7014`).
+/// [`mlx_gen::request_scope::MlxExecutionGuard`] (`SW-7014`).
 pub fn prepare_execution(
     prepared: &PreparedWanI2vMemory,
     context: &MemoryRunContext,

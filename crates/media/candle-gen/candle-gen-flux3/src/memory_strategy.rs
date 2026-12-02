@@ -67,7 +67,7 @@ use gen_core_flux3::{resolve_checkpoint, Flux3Config, GenerationResources, TextE
 use crate::model::MODEL_ID;
 
 /// Content fingerprint of the contract. Load shape is a separate typed axis on
-/// [`MemoryCalibrationIdentity`], so it is deliberately absent from the string.
+/// [`candle_gen::gen_core::MemoryCalibrationIdentity`], so it is deliberately absent from the string.
 pub const MEMORY_CALIBRATION_FINGERPRINT: &str = "flux3-klein-candle-derived-2026-10-15-v1";
 
 /// Why rung 2 is declared `Missing` (applicable, not enabled): the autoencoder's decoder runs

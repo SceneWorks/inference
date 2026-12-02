@@ -320,7 +320,7 @@ pub(crate) fn runtime_facts(
     })
 }
 
-/// The weights-free contract — the registry conformance surface derived from [`crate::image_model::route_image`].
+/// The weights-free contract — the registry conformance surface derived from `crate::image_model::route_image`.
 pub fn weights_free_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
     crate::image_model::route_image().weights_free_memory_contract(spec)
 }

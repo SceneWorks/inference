@@ -108,7 +108,7 @@ class PluralQualification(unittest.TestCase):
             plan = runner.plan("candle-cuda", selected, "head")
             self.assertEqual(plan, dict(previous, request=selected, cuda_completion="supervisor-owned-windows-job",
                 fixture_module_sha256=hashlib.sha256(runner.source("candle-cuda", c.GPU0).encode()).hexdigest()))
-            self.assertEqual(previous["fixture_module_sha256"], "2231b181ad2f5a5a950c4380ddec75a38de3dc83df6394e9959f9ebe57ca846b")
+            self.assertEqual(previous["fixture_module_sha256"], "db970ce862d46021e1c5b181f0658c04d4155279ee57b5c2ced71d223d19a524")
             self.assertEqual(selected["policy"], dict(request["policy"], cudaDeviceUuid=c.GPU0))
             self.assertEqual(previous["request"]["policy"]["cudaDeviceUuid"], c.GPU)
             self.assertNotEqual(c.digest_json(plan), c.digest_json(previous))

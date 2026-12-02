@@ -12,7 +12,7 @@
 //! window), memoized per snapshot.
 //!
 //! [`price`] is the pure core over [`SanaPricingFacts`] (configs + header inventories) and a
-//! [`SanaPricingPlan`]; [`ios_pricing`] reads the facts of the request's snapshot, resolves the plan
+//! [`SanaPricingPlan`]; [`quantum_program`] builds the declarative quantum program from the request's
 //! from the request's execution levers exactly as the generator does on device, and prices it. The
 //! CPU proof (`tests::observed_peak_quantum_per_phase_is_the_priced_one`) runs the production
 //! modules on a tiny snapshot and asserts the largest checked quantum of every phase IS the price.

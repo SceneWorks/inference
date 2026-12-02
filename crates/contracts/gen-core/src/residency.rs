@@ -713,7 +713,7 @@ impl<'a, Text, Heavy, R: ResidencyRuntime> ResidencyStageDriver<'a, Text, Heavy,
         })
     }
 
-    /// Derive R1 stage execution parameters from an admitted [`PreparedMemoryExecution`] when
+    /// Derive R1 stage execution parameters from an admitted [`crate::PreparedMemoryExecution`] when
     /// supplied, falling back cleanly to explicit route defaults for standalone execution.
     pub fn from_execution(
         residency: &'a Residency<Text, Heavy, R>,

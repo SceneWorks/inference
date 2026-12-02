@@ -1,7 +1,7 @@
 //! Header-only iOS counted pricing of the three Iris routes (epic 16774): `iris_3b` (generation,
 //! including prompt batches), `iris_3b_restore` and `iris_3b_depth`.
 //!
-//! [`ios_pricing`] prices one request per phase — the component bytes resident under the request's
+//! [`quantum_program`] prices one request per phase — the component bytes resident under the request's
 //! regime (eager or streamed load, staged or warm, the rung-4 window and scope, the rung-3 pixel-row
 //! bound) plus the LARGEST counted quantum the phase checks — through the very formulas the runtime
 //! guards check ([`crate::dit`], [`crate::text_encoder`], [`crate::stream`], [`crate::solver`],

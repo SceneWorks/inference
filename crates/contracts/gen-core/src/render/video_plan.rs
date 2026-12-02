@@ -543,8 +543,8 @@ impl VideoRenderPlan {
         Ok(())
     }
 
-    /// Execute the admitted physical video layout using [`PreparedMemoryExecution`] and
-    /// [`PhaseObserver`] (`SW-7014` / `ENG-13`).
+    /// Execute the admitted physical video layout using [`crate::PreparedMemoryExecution`] and
+    /// [`crate::PhaseObserver`] (`SW-7014` / `ENG-13`).
     pub fn run_with_execution(
         &self,
         req: &GenerationRequest,

@@ -169,7 +169,7 @@ impl ActiveVideoPhaseObserver<'_, '_> {
     }
 }
 
-/// Scope a [`gen_core::VideoDenoisePhase`] under a [`gen_core::PhaseObserver`].
+/// Scope a [`gen_core::render::video::VideoDenoisePhase`] under a [`gen_core::PhaseObserver`].
 pub fn enter_video_phase_with_observer<'s, 'obj, S, P>(
     phase: &gen_core::render::video::VideoDenoisePhase<S, P>,
     cancel: &CancelFlag,

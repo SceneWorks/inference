@@ -288,7 +288,7 @@ impl CfgBatching {
 /// * **Write the selection after execution admission applies ladder controls.**
 ///   [`PreparedMemoryExecution::apply_to_request`](crate::PreparedMemoryExecution::apply_to_request)
 ///   and [`MemoryRunHandle::apply_to_request`](crate::MemoryRunHandle::apply_to_request) merge the
-///   admitted ladder selection non-destructively onto [`GenerationRequest::memory`], preserving
+///   admitted ladder selection non-destructively onto [`crate::GenerationRequest::memory`], preserving
 ///   caller `execution_domains`. Prior to `SW-7014`, callers had to re-apply `prefix_kv_cache` after
 ///   request configuration; setting it cleanly before or with execution handles preserves it.
 /// * **Admit the cached demand before selecting `Cached`.** A provider honours the field; it

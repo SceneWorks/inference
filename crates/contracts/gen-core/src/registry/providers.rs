@@ -733,7 +733,7 @@ impl ProviderRegistry {
     /// Construct every route-derived, weights-free contract witness without opening weights.
     ///
     /// Coverage is fail-closed: each memory-strategy registration must resolve to a registered
-    /// [`RouteRecord`] declaring `structure.memory_contract`. Every declaration must publish a
+    /// [`crate::RouteRecord`] declaring `structure.memory_contract`. Every declaration must publish a
     /// non-empty unique selector set and construct a contract for the paired provider id.
     /// `resident_only` declarations are checked across the same axes to confirm all non-resident
     /// strategies remain [`MemoryStrategySupport::Missing`] and omitted from the returned
@@ -1072,7 +1072,7 @@ impl ProviderRegistry {
         Ok(Some(contract))
     }
 
-    /// Derive a weights-free memory contract directly from the registered [`RouteRecord`] for
+    /// Derive a weights-free memory contract directly from the registered [`crate::RouteRecord`] for
     /// `id` when it declares `structure.memory_contract` (`SW-7013` / `ENG-13`).
     pub fn weights_free_memory_contract(
         &self,
@@ -1104,7 +1104,7 @@ impl ProviderRegistry {
         Ok(Some(contract))
     }
 
-    /// Derive a production memory contract directly from the registered [`RouteRecord`] for `id`
+    /// Derive a production memory contract directly from the registered [`crate::RouteRecord`] for `id`
     /// when it declares `structure.memory_contract`, invoking attached runtime hooks (`SW-7013`).
     pub fn memory_contract_for_route(
         &self,

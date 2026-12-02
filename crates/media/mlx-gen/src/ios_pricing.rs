@@ -3,7 +3,7 @@
 //!
 //! Every iOS provider crate emits a declarative [`IosQuantumProgram`] (`quantum_program`) built
 //! from the SAME `ios_quantum` formulas its per-quantum guards price, and `ios_quantum_phase(label)
-//! -> Option<IosPhase>`. Shared pricing in [`mlx_gen::ios_pricing`] and
+//! -> Option<IosPhase>`. Shared pricing in [`crate::ios_pricing`] and
 //! [`crate::gen_core::RequestLiveSetPlan`] owns request/phase envelope pricing over those
 //! declared quanta, `HeaderInventory`, `MemoryProviderContract`, and `ComponentLifetimes`. Pricing
 //! reads safetensors headers and small configs only: it never builds a graph or reads a tensor
