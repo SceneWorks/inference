@@ -778,7 +778,7 @@ impl CandleStarVectorProvider {
 pub const REGISTRATION: core_llm::TextLlmRegistration = core_llm::TextLlmRegistration {
     descriptor,
     load: |spec| Ok(Box::new(CandleStarVectorProvider::load(spec)?)),
-    can_load: |spec| can_load_path(&spec.source),
+    can_load: |spec| can_load_path(spec.source_path()),
     weightless_vision: None,
     weightless_audio: None,
 };

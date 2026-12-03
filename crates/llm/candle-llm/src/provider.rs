@@ -1177,7 +1177,7 @@ fn block_draft_load_estimate(
     spec: &LoadSpec,
     cuda: bool,
 ) -> Option<CoreResult<LoadMemoryEstimate>> {
-    let dir = Path::new(&spec.source);
+    let dir = spec.source_path();
     core_llm::BlockDraftFormat::of_dir(dir)?;
     let refused = |e: core_llm::BlockDraftRefusal| CoreError::Load(e.to_string());
     Some((|| {
@@ -1508,7 +1508,7 @@ fn is_frozen_qwen38_config(config: &Value) -> bool {
 }
 
 fn requires_accelerator(source: &Path) -> CoreResult<bool> {
-    if crate::gguf::is_gguf_path(&source.to_string_lossy()) {
+    if crate::gguf::is_gguf_file_path(source) {
         return crate::prism_checkpoint::PrismGgufCheckpoint::is_prism(source).map_err(to_core);
     }
     Ok(read_json(source, "config.json").is_some_and(|config| {
@@ -1560,7 +1560,8 @@ fn nvfp4_format_with(
 /// weights). The qwen3_5 hybrid (sc-24135) and every llama-family `CausalLm` architecture
 /// (sc-24140) are served. A missing or unreadable config is left to the loader's own error.
 pub(crate) fn nvfp4_model_gate(spec: &LoadSpec) -> CoreResult<()> {
-    if crate::gguf::is_gguf_path(&spec.source) {
+    let dir = spec.source_path();
+    if crate::gguf::is_gguf_file_path(dir) {
         return Err(CoreError::Unsupported(
             "nvfp4: NVFP4 projections are quantized from a dense safetensors snapshot; a GGUF \
              checkpoint is already block-quantized"
@@ -1570,7 +1571,6 @@ pub(crate) fn nvfp4_model_gate(spec: &LoadSpec) -> CoreResult<()> {
     // The family rule (sc-24140): the one place it lives, so every caller — the load path and the
     // capability probe alike — answers the same. A missing or unreadable config, or an
     // architecture the dispatch does not recognize, is left to the loader's own error.
-    let dir = Path::new(&spec.source);
     if let Some(config) = read_json(dir, "config.json") {
         if let Some(reason) =
             nvfp4_family_refusal(&config).or_else(|| packed_affine_refusal(dir, &config))
@@ -1879,7 +1879,8 @@ impl LlamaProvider {
     pub fn load(spec: &LoadSpec) -> CoreResult<Self> {
         let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
         spec.verify_source_pins()?;
-        if spec.projector_source.is_some() && !crate::gguf::is_gguf_path(&spec.source) {
+        let source_path = spec.source_path();
+        if spec.projector_source.is_some() && !crate::gguf::is_gguf_file_path(source_path) {
             return Err(CoreError::Load("an external projector is only valid with a GGUF language checkpoint; safetensors vision must be embedded".into()));
         }
         // Pre-allocation LoRA contract gate (SW-7292 / SW-F382): validate base family, density,
@@ -1900,7 +1901,7 @@ impl LlamaProvider {
         // admission or any weight read — so a CPU or sub-sm_120 device answers an NVFP4 request with
         // the typed refusal naming the capability, never a fallback to another representation.
         let nvfp4 = nvfp4_format(spec, &device)?;
-        ensure_supported_device(Path::new(&spec.source), &device)?;
+        ensure_supported_device(source_path, &device)?;
         let LoadMemoryEstimate {
             host_required_bytes: host_required,
             device_required_bytes: device_required,
@@ -1988,9 +1989,9 @@ impl LlamaProvider {
             Some(Quantize::Q8) => Some(ProjectionFormat::from(QuantSpec::q8())),
             Some(Quantize::Nvfp4) => nvfp4,
         };
-        let mut provider = if crate::gguf::is_gguf_path(&spec.source) {
+        let mut provider = if crate::gguf::is_gguf_file_path(source_path) {
             Self::load_gguf(
-                Path::new(&spec.source),
+                source_path,
                 spec.projector_source.as_deref().map(Path::new),
                 &device,
                 requested.as_ref().and_then(ProjectionFormat::ggml),
@@ -2001,7 +2002,7 @@ impl LlamaProvider {
                     "an external projector is only valid with a GGUF language checkpoint; safetensors vision must be embedded".into(),
                 ));
             }
-            Self::load_dir(Path::new(&spec.source), &device, requested.as_ref())?
+            Self::load_dir(source_path, &device, requested.as_ref())?
         };
         provider.load_record.requested = spec.quantize;
         provider.load_record.cuda_graphs = Some(cuda_graphs);
@@ -2056,8 +2057,11 @@ impl LlamaProvider {
             None => {}
             Some((draft_spec, Err(refusal))) => {
                 provider.draft_report = Some(
-                    DraftReport::refused(draft_spec.source, refusal)
-                        .named_in(&mut provider.load_record.fallbacks),
+                    DraftReport::refused(
+                        draft_spec.source_path().to_string_lossy().into_owned(),
+                        refusal,
+                    )
+                    .named_in(&mut provider.load_record.fallbacks),
                 );
             }
             Some((draft_spec, Ok(_))) => {
@@ -2135,7 +2139,8 @@ impl LlamaProvider {
     /// `block_draft` advertised — or refused with every typed reason named in the load report,
     /// the target unaffected either way (E1, AC2).
     fn attach_block_draft(&mut self, spec: &LoadSpec, format: core_llm::BlockDraftFormat) {
-        let source = spec.source.clone();
+        let source_path = spec.source_path();
+        let source = source_path.to_string_lossy().into_owned();
         let outcome = (|| -> std::result::Result<ResidentBlockDraft, String> {
             let refused = |e: core_llm::BlockDraftRefusal| e.to_string();
             let Decoder::Qwen35(target) = &self.model else {
@@ -2153,7 +2158,7 @@ impl LlamaProvider {
                 )
                 .to_string());
             }
-            let cfg = core_llm::BlockDraftConfig::read(Path::new(&source)).map_err(refused)?;
+            let cfg = core_llm::BlockDraftConfig::read(source_path).map_err(refused)?;
             let precision = core_llm::BlockDraftPrecision::from_request(spec.draft_quantize)
                 .map_err(refused)?;
             let tcfg = target.config();
@@ -2178,7 +2183,7 @@ impl LlamaProvider {
                 })?;
             }
             let model = crate::models::BlockDraft::load(
-                Path::new(&source),
+                source_path,
                 cfg,
                 precision,
                 target.device(),
@@ -2223,11 +2228,11 @@ impl LlamaProvider {
         device: &Device,
         requested: Option<&ProjectionFormat>,
     ) {
-        if let Some(format) = core_llm::BlockDraftFormat::of_dir(Path::new(&spec.source)) {
+        let path = spec.source_path();
+        if let Some(format) = core_llm::BlockDraftFormat::of_dir(path) {
             return self.attach_block_draft(spec, format);
         }
-        let source = spec.source.clone();
-        let path = Path::new(&source);
+        let source = path.to_string_lossy().into_owned();
         let target_logits = self.model.memory_geometry().vocab_size as usize;
         let early = core_llm::draft_tokenizer_refusal(&self.tokenizer, path).or_else(|| {
             ensure_supported_device(path, device)
@@ -2237,7 +2242,7 @@ impl LlamaProvider {
         let outcome = match early {
             Some(why) => Err(why),
             None => {
-                let loaded = if crate::gguf::is_gguf_path(&source) {
+                let loaded = if crate::gguf::is_gguf_file_path(path) {
                     Self::load_gguf(
                         path,
                         None,
@@ -2490,7 +2495,7 @@ impl LlamaProvider {
         device: Option<&Device>,
         validated_adapter: Option<&core_llm::ValidatedLlmAdapter>,
     ) -> CoreResult<LoadMemoryEstimate> {
-        let source = Path::new(&spec.source);
+        let source = spec.source_path();
         let config = source
             .is_dir()
             .then(|| read_json(source, "config.json"))
@@ -2535,7 +2540,7 @@ impl LlamaProvider {
                 .draft_source
                 .as_deref()
                 .is_some_and(|d| core_llm::BlockDraftFormat::of_dir(Path::new(d)).is_some());
-        let mut working = if crate::gguf::is_gguf_path(&spec.source) {
+        let mut working = if crate::gguf::is_gguf_file_path(source) {
             if crate::prism_checkpoint::PrismGgufCheckpoint::is_prism(source).map_err(to_core)? {
                 // Prism GGUF: packed blocks the loader wraps, never re-quantized.
                 LoadWorkingSet::resident_payload(payload, 0, 0, true)

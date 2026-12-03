@@ -65,13 +65,22 @@ Ok(())
    and `LoadSpec::prepared_pins`, with lossless conversion from `gen_core::ArtifactSeal` /
    `gen_core::PreparedFilePins`.
 
-### Consumer surface compatibility (`XL-4`)
+### Consumer surface compatibility & migration notes (`XL-4`)
 - **ChatWorks**: LLM-only (`--no-default-features`) and LLM+audio
   (`--no-default-features --features audio`) partitions on `runtime-{cpu,cuda,macos}` plus public
   `core_llm` / `candle_llm` / `mlx_llm` APIs remain additive and backward-compatible.
-- **SceneWorks-Art**: Existing `gen_core::*` and `core_llm::*` paths (`LoadSpec::dense`,
-  `LoadSpec { source, ..Default::default() }`, `CancelFlag::to_llm`, `ArtifactSeal`,
-  `PreparedFilePins`) compile unchanged and gain zero-copy LLM source-pin / cancel bridging.
+  `LoadSpec` intentionally omits `#[non_exhaustive]` so `LoadSpec { source, ..Default::default() }`
+  struct literals continue compiling unchanged; callers that construct `LoadSpec` with exhaustive
+  field lists (without `..Default::default()` or builder constructors like `LoadSpec::dense` /
+  `LoadSpec::from_weights_source`) must add the four additive optional fields (`weights_source`,
+  `cancel`, `source_seal`, `prepared_pins`) or switch to `..Default::default()`.
+- **SceneWorks-Art**: `gen_core::CancelFlag` is intentionally unified as `pub use core_llm::CancelFlag;`
+  (true `XL-2` single-type unification with zero duplicate wrapper types; `CancelFlag::to_llm` is
+  retained as a zero-cost clone helper). Downstream crates that previously held distinct conversions
+  or duplicate trait impls for both `gen_core::CancelFlag` and `core_llm::CancelFlag` (such as
+  `SceneWorks/crates/sceneworks-worker/src/progress.rs`) migrate to the single shared type in
+  `SW-7022`. Existing `LoadSpec::dense`, `LoadSpec { source, ..Default::default() }`, `ArtifactSeal`,
+  and `PreparedFilePins` paths gain zero-copy LLM source-pin / cancel bridging.
 - **SceneWorks-mobile (`runtime-ios`)**: Strict `XL-3` feature partitioning is preserved — default
   (`media`) and `--no-default-features` (LLM-only) pull zero Candle, audio, video, or training
   crates.

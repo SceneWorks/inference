@@ -98,12 +98,25 @@ pub(crate) struct RawGguf {
 
 impl RawGguf {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_phase(path, load_progress::LoadActivityPhase::Loading)
+    }
+
+    /// Inspect a Prism GGUF file's header/metadata without registering load bytes or emitting a
+    /// `Loading` activity phase (mirrors `mlx-llm`'s `GgufFile::open_metadata`).
+    pub fn open_metadata(path: &Path) -> Result<Self> {
+        Self::open_with_phase(path, load_progress::LoadActivityPhase::Checking)
+    }
+
+    fn open_with_phase(path: &Path, phase: load_progress::LoadActivityPhase) -> Result<Self> {
         core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
         let file = std::fs::File::open(path)?;
         let file_len = file.metadata()?.len();
-        load_progress::LoadActivityContext::capture()
-            .register_files([(path.to_path_buf(), file_len)]);
-        let progress = load_progress::reader::SourceProgress::new(path, Some(file_len));
+        if phase == load_progress::LoadActivityPhase::Loading {
+            load_progress::LoadActivityContext::capture()
+                .register_files([(path.to_path_buf(), file_len)]);
+        }
+        let progress =
+            load_progress::reader::SourceProgress::new_with_phase(path, Some(file_len), phase);
         let _operation = progress.operation();
         let mut file = progress.reader(file)?;
         if u32le(&mut file)? != 0x4655_4747 {
@@ -437,5 +450,73 @@ mod tests {
         ] {
             assert_eq!(value.exact_sign(), None);
         }
+    }
+
+    #[test]
+    fn is_prism_probe_uses_checking_phase_and_does_not_register_load_bytes() {
+        use std::sync::{Arc, Mutex};
+
+        let mut body = Vec::new();
+        // Metadata 0: general.architecture = "qwen35" (GGUF type 8 = string).
+        gguf_string(&mut body, "general.architecture");
+        body.extend_from_slice(&8u32.to_le_bytes());
+        gguf_string(&mut body, "qwen35");
+        // Tensor 0: blk.0.attn_q.weight with Prism packed type 142.
+        gguf_string(&mut body, "blk.0.attn_q.weight");
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(&128u64.to_le_bytes());
+        body.extend_from_slice(&1u64.to_le_bytes());
+        body.extend_from_slice(&142u32.to_le_bytes());
+        body.extend_from_slice(&0u64.to_le_bytes());
+        let mut bytes = header(1, 1, &body);
+        bytes.resize(bytes.len().div_ceil(32) * 32 + 34, 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prism.gguf");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let output = events.clone();
+        let _observer = load_progress::LoadActivityObserver::new(move |event| {
+            output.lock().unwrap().push(event);
+        });
+        assert!(crate::prism_checkpoint::PrismGgufCheckpoint::is_prism(&path).unwrap());
+
+        let probe_events: Vec<load_progress::LoadActivity> =
+            events.lock().unwrap().iter().flatten().cloned().collect();
+        assert!(
+            !probe_events.is_empty(),
+            "metadata probe should emit Checking activity"
+        );
+        assert!(
+            probe_events
+                .iter()
+                .all(|ev| ev.phase == load_progress::LoadActivityPhase::Checking),
+            "is_prism probe must never emit Loading phase: {probe_events:?}"
+        );
+        assert!(
+            probe_events
+                .iter()
+                .all(|ev| ev.component_total_bytes.is_none()),
+            "is_prism probe must not register load bytes: {probe_events:?}"
+        );
+
+        // Contrast: full RawGguf::open registers load bytes and emits Loading phase.
+        events.lock().unwrap().clear();
+        let _raw = RawGguf::open(&path).unwrap();
+        let load_events: Vec<load_progress::LoadActivity> =
+            events.lock().unwrap().iter().flatten().cloned().collect();
+        assert!(
+            load_events
+                .iter()
+                .any(|ev| ev.phase == load_progress::LoadActivityPhase::Loading),
+            "full RawGguf::open should emit Loading phase: {load_events:?}"
+        );
+        assert!(
+            load_events
+                .iter()
+                .any(|ev| ev.component_total_bytes == Some(bytes.len() as u64)),
+            "full RawGguf::open should register load file bytes: {load_events:?}"
+        );
     }
 }

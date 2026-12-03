@@ -676,7 +676,7 @@ fn load_registered(spec: &LoadSpec) -> CoreResult<Box<dyn TextLlm>> {
 /// signature — a nested `text_config` (the language decoder) plus a `vision_config` (the SigLIP
 /// tower) — which `JoyCaptionModel::from_dir` requires. Never opens a safetensors shard.
 pub fn can_load(spec: &LoadSpec) -> bool {
-    let dir = Path::new(&spec.source);
+    let dir = spec.source_path();
     let path = if dir.is_dir() {
         dir.join("config.json")
     } else {

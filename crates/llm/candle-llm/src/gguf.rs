@@ -274,7 +274,12 @@ impl GgufCheckpoint {
 /// Whether `source` should be loaded as a single GGUF file (vs an HF snapshot directory): a path
 /// whose extension is `gguf` (case-insensitive).
 pub fn is_gguf_path(source: &str) -> bool {
-    Path::new(source)
+    is_gguf_file_path(Path::new(source))
+}
+
+/// Path-based `.gguf` extension check (supports [`core_llm::LoadSpec::source_path`]).
+pub fn is_gguf_file_path(source: &Path) -> bool {
+    source
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("gguf"))

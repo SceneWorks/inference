@@ -500,7 +500,7 @@ fn load_registered(spec: &LoadSpec) -> CoreResult<Box<dyn TextLlm>> {
     Ok(Box::new(CandleStarVector8bProvider::load(spec)?))
 }
 pub fn can_load(spec: &LoadSpec) -> bool {
-    core_llm::starvector::starvector_8b::snapshot_matches(&spec.source)
+    core_llm::starvector::starvector_8b::snapshot_matches_path(spec.source_path())
 }
 
 fn validate_snapshot(dir: &Path) -> Result<()> {

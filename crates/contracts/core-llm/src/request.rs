@@ -1070,6 +1070,123 @@ mod tests {
             Err(crate::Error::Unsupported(_))
         ));
     }
+
+    #[test]
+    fn deleted_and_dangling_companion_files_fail_closed_in_prepared_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("model.gguf");
+        let projector = dir.path().join("mmproj.gguf");
+        let draft_dir = dir.path().join("draft_snapshot");
+        std::fs::write(&primary, b"primary-weights").unwrap();
+        std::fs::write(&projector, b"projector-weights").unwrap();
+        std::fs::create_dir(&draft_dir).unwrap();
+
+        let mut spec = LoadSpec::dense(primary.to_string_lossy())
+            .with_projector(projector.to_string_lossy())
+            .with_draft(draft_dir.to_string_lossy());
+        // Existing directory companion is excluded; single-file primary + projector are included.
+        assert_eq!(
+            spec.configured_file_sources(),
+            vec![primary.clone(), projector.clone()]
+        );
+
+        spec.prepare_file_sources().unwrap();
+        assert!(spec.verify_source_pins().is_ok());
+
+        // Deleting the companion file must keep it in `configured_file_sources()` and fail closed.
+        std::fs::remove_file(&projector).unwrap();
+        assert_eq!(
+            spec.configured_file_sources(),
+            vec![primary.clone(), projector.clone()]
+        );
+        assert!(
+            spec.verify_source_pins().is_err(),
+            "deleted companion file must fail closed instead of dropping out of required pins"
+        );
+
+        // A missing companion path added after pinning must also fail closed (not be ignored).
+        let missing_mtp = dir.path().join("missing-mtp.safetensors");
+        let mut with_missing = LoadSpec::dense(primary.to_string_lossy());
+        with_missing.prepare_file_sources().unwrap();
+        let with_missing = with_missing.with_mtp_head(missing_mtp.to_string_lossy());
+        assert!(
+            with_missing
+                .configured_file_sources()
+                .contains(&missing_mtp),
+            "missing companion file must stay in configured_file_sources"
+        );
+        assert!(matches!(
+            with_missing.verify_source_pins(),
+            Err(crate::Error::Unsupported(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let dangling = dir.path().join("dangling-adapter.safetensors");
+            std::os::unix::fs::symlink(dir.path().join("nonexistent-target"), &dangling).unwrap();
+            let mut dangling_spec =
+                LoadSpec::dense(primary.to_string_lossy()).with_adapter(dangling.to_string_lossy());
+            assert!(
+                dangling_spec.configured_file_sources().contains(&dangling),
+                "dangling symlink companion must stay in configured_file_sources"
+            );
+            assert!(
+                dangling_spec.prepare_file_sources().is_err(),
+                "dangling symlink companion must fail closed during prepare_file_sources"
+            );
+        }
+    }
+
+    #[test]
+    fn mid_prepare_error_and_cancellation_leave_sticky_unfinalized_fail_closed_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("model.gguf");
+        let missing_projector = dir.path().join("missing-mmproj.gguf");
+        std::fs::write(&primary, b"primary-weights").unwrap();
+
+        // Scenario 1: mid-prepare error (first file pins, second companion file is missing).
+        let mut errored = LoadSpec::dense(primary.to_string_lossy())
+            .with_projector(missing_projector.to_string_lossy());
+        assert!(errored.prepare_file_sources().is_err());
+        let pins = errored
+            .prepared_pins
+            .as_ref()
+            .expect("mid-prepare error must leave sticky unfinalized prepared_pins, never None");
+        assert!(pins.is_prepared());
+        assert!(!pins.is_finalized());
+        assert_eq!(pins.len(), 1, "first file pin should remain recorded");
+        assert!(
+            matches!(
+                errored.verify_source_pins(),
+                Err(crate::Error::Unsupported(_))
+            ),
+            "unfinalized sticky pins must fail closed in verify_source_pins"
+        );
+
+        // Scenario 2: cancellation during prepare leaves sticky unfinalized fail-closed state
+        // even if the cancel flag is later cleared.
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+        let mut canceled = LoadSpec::dense(primary.to_string_lossy()).with_cancel(cancel.clone());
+        assert!(matches!(
+            canceled.prepare_file_sources(),
+            Err(crate::Error::Canceled)
+        ));
+        let pins = canceled
+            .prepared_pins
+            .as_ref()
+            .expect("canceled prepare must leave sticky unfinalized prepared_pins, never None");
+        assert!(pins.is_prepared());
+        assert!(!pins.is_finalized());
+        cancel.reset();
+        assert!(
+            matches!(
+                canceled.verify_source_pins(),
+                Err(crate::Error::Unsupported(_))
+            ),
+            "clearing cancel after failed prepare must still fail closed until finalized"
+        );
+    }
 }
 
 /// How a provider should load a model. Backend-neutral: the provider interprets `source` (a
@@ -1279,7 +1396,7 @@ impl LoadSpec {
         .flatten()
         {
             let p = std::path::Path::new(opt);
-            if !opt.is_empty() && p.is_file() {
+            if !opt.is_empty() && !p.is_dir() {
                 files.push(p.to_path_buf());
             }
         }
@@ -1289,28 +1406,33 @@ impl LoadSpec {
     /// Pin every configured single-file source on this load spec and finalize
     /// [`prepared_pins`](Self::prepared_pins), polling [`cancel`](Self::cancel).
     pub fn prepare_file_sources(&mut self) -> crate::Result<()> {
-        self.check_canceled()?;
-        let mut pins = self
+        let required = self.configured_file_sources();
+        let cancel = self.cancel.clone();
+        // Enter prepared (unfinalized) state in place so any cancellation or mid-prepare error
+        // leaves `prepared = true, finalized = false` sticky instead of reverting to `None`.
+        let pins = self
             .prepared_pins
-            .take()
-            .unwrap_or_else(crate::seal::PreparedSourcePins::prepared);
+            .get_or_insert_with(crate::seal::PreparedSourcePins::prepared);
+        if !pins.is_prepared() {
+            *pins = crate::seal::PreparedSourcePins::prepared();
+        }
+        if let Some(flag) = &cancel {
+            flag.check()?;
+        }
         if pins.is_finalized() {
-            let required = self.configured_file_sources();
-            pins.validate_for_files(&required, self.cancel.as_ref())?;
-            self.prepared_pins = Some(pins);
+            pins.validate_for_files(&required, cancel.as_ref())?;
             return Ok(());
         }
-        for file in self.configured_file_sources() {
+        for file in required {
             let abs = std::path::absolute(&file)?;
             if let Some(existing) = pins.get(&abs) {
-                existing.verify_unchanged_with_cancel(self.cancel.as_ref())?;
+                existing.verify_unchanged_with_cancel(cancel.as_ref())?;
             } else {
-                let seal = crate::seal::SourceSeal::pin_with_cancel(&file, self.cancel.as_ref())?;
+                let seal = crate::seal::SourceSeal::pin_with_cancel(&file, cancel.as_ref())?;
                 pins.insert(seal)?;
             }
         }
         pins.finalize();
-        self.prepared_pins = Some(pins);
         Ok(())
     }
 
