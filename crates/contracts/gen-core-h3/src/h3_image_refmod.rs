@@ -13,14 +13,18 @@
 //! [`crate::h3_refmod`], exactly as on H3 video, with two differences:
 //!
 //! * a RefMod whose per-frame curve is zero on every frame is removed (H3 video keeps its blurred
-//!   copy), so a request whose RefMods contribute nothing renders exactly as without them;
+//!   copy), so a request whose RefMods contribute nothing renders exactly as without them. That
+//!   includes a one-frame RefMod, where H3 video ignores every curve: a curve that is zero at any
+//!   frame count removes it, and any other curve leaves it at its strength;
 //! * a non-flat denoising-step curve is refused.
 
 use gen_core::h3_image::{
     edit_reference_images, reference_noise_seed, H3ImageRefusal, MAX_REFERENCES,
     REFERENCE_AUG_STREAM,
 };
-use gen_core::refmod::{RefModBlockMix, RefModComposition, RefModLatentTensor};
+use gen_core::refmod::{
+    RefModBlockMix, RefModComposition, RefModEntryOptions, RefModFrameCurve, RefModLatentTensor,
+};
 use gen_core::{Conditioning, GenerationRequest, Result};
 
 use crate::h3_refmod::{
@@ -70,18 +74,16 @@ pub fn image_slots(
         return Err(H3ImageRefusal::RefModStepCurve.into());
     }
     let native = edit_reference_images(conditioning)?.len();
-    let latents: Vec<&RefModLatentTensor> = request_refmod_entries(conditioning)
-        .map(|(latent, _, _)| latent)
-        .collect();
+    let entries: Vec<_> = request_refmod_entries(conditioning).collect();
     let mut refmods = Vec::new();
     let mut blocks = Vec::new();
     for b in request_refmod_resolution(conditioning, composition)?.blocks {
-        let latent = latents[b.entry];
+        let (latent, _, options) = entries[b.entry];
         let strengths = match &b.mix {
             RefModBlockMix::Uniform(s) => vec![*s; latent.frames()],
             RefModBlockMix::PerFrame(s) => s.clone(),
         };
-        if strengths.iter().all(|&s| s == 0.0) {
+        if strengths.iter().all(|&s| s == 0.0) || curve_is_zero_everywhere(options) {
             continue;
         }
         let used = native + refmods.len();
@@ -115,6 +117,19 @@ pub fn image_slots(
         refmods,
         blocks,
     })
+}
+
+/// Whether the RefMod's frame curve is zero at every frame of a RefMod of any length. A ramp that
+/// only starts or ends at zero is not. Values below zero count as zero, as the strength clamp
+/// [`gen_core::refmod::resolve_composition`] applies makes them.
+fn curve_is_zero_everywhere(options: &RefModEntryOptions) -> bool {
+    match &options.frame_curve {
+        None => false,
+        // `value` scales every direction and shape.
+        Some(RefModFrameCurve::Envelope { value, .. }) => *value <= 0.0,
+        Some(RefModFrameCurve::ControlPoints { points }) => points.iter().all(|p| p[1] <= 0.0),
+        Some(RefModFrameCurve::PerFrame { values }) => values.iter().all(|&v| v <= 0.0),
+    }
 }
 
 impl H3ImageSlots {
@@ -195,8 +210,8 @@ impl H3ImageSlots {
 mod tests {
     use super::*;
     use gen_core::refmod::{
-        RefModAxis, RefModAxisMembership, RefModAxisSide, RefModCurveEnvelope, RefModEntryOptions,
-        RefModFrameCurve, RefModSourceDtype,
+        RefModAxis, RefModAxisMembership, RefModAxisSide, RefModCurveDirection,
+        RefModCurveEnvelope, RefModCurveShape, RefModSourceDtype,
     };
     use gen_core::Image;
 
@@ -347,16 +362,55 @@ mod tests {
         assert!(image_slots(&[refmod(1, 1.0, copies(10))], Some(&off))
             .unwrap()
             .is_empty());
-        // A single-frame RefMod has no frame curve to zero.
-        assert_eq!(
-            image_slots(&[refmod(1, 1.0, curve(vec![0.0]))], None)
-                .unwrap()
-                .len(),
-            1
-        );
         // Beside native references, the edit is the same edit without the RefMod.
         let s = image_slots(&[images(2), refmod(1, 0.0, copies(1))], None).unwrap();
         assert_eq!((s.native(), s.len()), (2, 2));
+    }
+
+    /// A one-frame RefMod has no timeline, so its curve is never evaluated: a curve that is zero at
+    /// every frame count removes it, and one that only starts or ends at zero leaves it at full
+    /// strength.
+    #[test]
+    fn a_one_frame_refmod_is_removed_only_by_a_curve_that_is_zero_everywhere() {
+        let envelope = |direction, shape, value| RefModFrameCurve::Envelope {
+            direction,
+            shape,
+            value,
+        };
+        let points = |points: &[[f32; 2]]| RefModFrameCurve::ControlPoints {
+            points: points.to_vec(),
+        };
+        let slots = |frame_curve: &RefModFrameCurve| {
+            let options = RefModEntryOptions {
+                frame_curve: Some(frame_curve.clone()),
+                ..Default::default()
+            };
+            let s = image_slots(&[refmod(1, 1.0, options)], None).unwrap();
+            s.refmods().iter().map(|s| s.strength).collect::<Vec<_>>()
+        };
+        let mut zero = vec![
+            RefModFrameCurve::PerFrame { values: vec![0.0] },
+            RefModFrameCurve::PerFrame { values: vec![-0.5] },
+            points(&[[0.0, 0.0]]),
+            points(&[[0.0, 0.0], [1.0, 0.0]]),
+        ];
+        let mut kept = vec![
+            RefModFrameCurve::PerFrame { values: vec![0.5] },
+            points(&[[0.0, 0.0], [1.0, 1.0]]),
+            points(&[[0.0, 1.0], [1.0, 0.0]]),
+        ];
+        for direction in RefModCurveDirection::ALL {
+            for shape in RefModCurveShape::ALL {
+                zero.push(envelope(direction, shape, 0.0));
+                kept.push(envelope(direction, shape, 1.0));
+            }
+        }
+        for c in &zero {
+            assert!(slots(c).is_empty(), "{c:?}");
+        }
+        for c in &kept {
+            assert_eq!(slots(c), [1.0], "{c:?}");
+        }
     }
 
     #[test]

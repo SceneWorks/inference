@@ -196,6 +196,7 @@ class MlxTrainingAssets(unittest.TestCase):
             with self.assertRaises(ValueError):
                 proofs.request(json.dumps({"selection": "x", "policy": policy, **bad}), "mlx")
         self.assertIn("rw-starvector", proofs.NAX_ROUTES["nax-primary"]["labels"])
+        self.assertIn("cv-validation", proofs.NAX_ROUTES["nax-cv-validation"]["labels"])
         # Routes are label sets; neither table names a machine.
         self.assertEqual(assets.NAX_ROUTES, set(proofs.NAX_ROUTES))
         self.assertTrue(all(set(route) == {"labels"} for route in proofs.NAX_ROUTES.values()))

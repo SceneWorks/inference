@@ -50,6 +50,7 @@ RUNNERS = {
 NAX_ROUTES = {
     'nax': {'labels': ['self-hosted', 'macOS', 'ARM64', 'rw-llm']},
     'nax-primary': {'labels': ['self-hosted', 'macOS', 'ARM64', 'rw-starvector']},
+    'nax-cv-validation': {'labels': ['self-hosted', 'macOS', 'ARM64', 'cv-validation']},
 }
 POLICY_BACKENDS = {'mlx': 'darwin-mlx', 'candle-metal': 'darwin-mlx',
                    'candle-cpu': 'linux-cpu', 'candle-cuda': 'windows-cuda'}

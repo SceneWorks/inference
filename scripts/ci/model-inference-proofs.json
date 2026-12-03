@@ -307347,7 +307347,7 @@
     "route_metadata": {
       "ignore_reason": "SW-7370: needs MINIMAX_H3_REFMOD_VIDEO_VAE (vae/) and MINIMAX_H3_REFMOD_IMAGE_VAE (vae_diffusers/); model inference; explicit model-proof workflow",
       "env_gates": [],
-      "route": "real-weights.yml profile model-inference-proofs; hub_snapshots stages both folders"
+      "route": "model-inference-proofs.yml; hub_snapshots stages both folders"
     },
     "cargo_target_metadata": {
       "name": "integration",
