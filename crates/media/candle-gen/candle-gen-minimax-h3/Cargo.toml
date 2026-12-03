@@ -74,6 +74,9 @@ candle-gen = { path = "../candle-gen", features = ["testkit"] }
 # `check_memory_strategy_contract` the registry path calls, so this crate's contract is held to the
 # catalog's standard even though it has no generator to register against yet.
 sceneworks-gen-core-testkit = { workspace = true }
+# The frozen DINOv2-base patch encoder that scores the H3-Image RefMod identity probe (SW-7366).
+candle-gen-iris = { path = "../candle-gen-iris" }
+sceneworks-gen-core-iris = { workspace = true }
 # The manual exact-trainer receipt hashes the supplied proprietary adapter instead of accepting an
 # unproven path/name as evidence (sc-21028).
 sha2 = { workspace = true }

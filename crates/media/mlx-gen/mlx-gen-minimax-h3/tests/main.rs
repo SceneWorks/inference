@@ -93,6 +93,9 @@ mod h3_image_lora_real;
 #[path = "h3_image_real.rs"]
 mod h3_image_real;
 
+#[path = "h3_image_refmod_real.rs"]
+mod h3_image_refmod_real;
+
 #[path = "h3_image_sampler_real.rs"]
 mod h3_image_sampler_real;
 

@@ -878,12 +878,14 @@ name = "candle-gen-minimax-h3"
 version = "0.0.0"
 dependencies = [
  "candle-gen",
+ "candle-gen-iris",
  "candle-llm",
  "half",
  "image",
  "rand",
  "safetensors 0.4.5",
  "sceneworks-gen-core-h3",
+ "sceneworks-gen-core-iris",
  "sceneworks-gen-core-telemetry",
  "sceneworks-gen-core-testkit",
  "sceneworks-gen-core-tokenizer",
@@ -2893,10 +2895,12 @@ version = "0.0.0"
 dependencies = [
  "image",
  "mlx-gen",
+ "mlx-gen-iris",
  "mlx-llm",
  "pmetal-mlx-rs",
  "pmetal-mlx-sys",
  "sceneworks-gen-core-h3",
+ "sceneworks-gen-core-iris",
  "sceneworks-gen-core-telemetry",
  "sceneworks-gen-core-testkit",
  "sceneworks-gen-core-train",

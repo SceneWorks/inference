@@ -14,7 +14,7 @@
 //! * `MINIMAX_H3_SNAPSHOT` (required) — the snapshot root holding `vae/`, `tokenizer/`, ….
 //! * `MINIMAX_H3_REFMOD_VIDEO_VAE` + `MINIMAX_H3_REFMOD_IMAGE_VAE` — the MiniMax-H3 `vae/` and the
 //!   MiniMax-H3-Image `vae_diffusers/` folder; read by the encoder-equality case (SW-7370) only, which
-//!   reads no other input. The `model-inference-proofs` profile downloads and binds both.
+//!   reads no other input. `model-inference-proofs.yml` downloads and binds both.
 //! * `MINIMAX_H3_REFMOD_DIT`, `MINIMAX_H3_REFMOD_TE` (optional) — staged tier components; the snapshot's own
 //!   `transformer/` and `text_encoder/` otherwise.
 //! * `MINIMAX_H3_REFMOD_ASSETS` + `MINIMAX_H3_REFMOD_SELECTION` (optional, together) — the

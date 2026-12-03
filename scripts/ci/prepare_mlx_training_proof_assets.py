@@ -35,7 +35,7 @@ from scripts.release.ensure_model_snapshot import runner_hub_cache  # noqa: E402
 PROVISIONED_HUB = Path("/Volumes/Models/huggingface/hub")
 # The provisioned Mac routes a request may select (model_inference_proofs.NAX_ROUTES); labels
 # choose the Mac, so a route never names one.
-NAX_ROUTES = frozenset({"nax", "nax-primary"})
+NAX_ROUTES = frozenset({"nax", "nax-primary", "nax-cv-validation"})
 LISTING_TIMEOUT_SECONDS = 20.0
 
 

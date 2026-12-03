@@ -229,6 +229,66 @@ fn the_exact_reference_geometry_is_repriced_against_the_admitted_budget() {
     assert!(e.contains("materializing attention row"), "{e}");
 }
 
+/// SW-7366: RefMods are not in the admitted reference count, so a RefMod-only request is admitted as
+/// text-to-image or as an edit of 0 references. The generator then prices every expanded slot: a
+/// budget that holds the request without them exactly refuses it with them.
+#[test]
+fn refmod_slots_are_priced_against_the_admitted_budget() {
+    use gen_core::refmod::{RefModEntryOptions, RefModLatentTensor, RefModSourceDtype};
+    let load = spec(LoadShape::DeferredMaterialization);
+    let c = weights_free_contract(&load).unwrap();
+    let facts = admission::shipped_scale_facts(0);
+    let mut context = fixture_context(&c, &load, MemoryStrategy::BoundedTransformerResidency);
+    let g = (context.geometry.width, context.geometry.height);
+    context.predicted_peak_bytes = 0;
+    let tier = MemoryNumericTier {
+        precision: gen_core::Precision::Bf16,
+        quant: None,
+        component_precision_floors: &[],
+    };
+    for mode in [MemoryMode::TextToImage, MemoryMode::Edit] {
+        context.mode = mode;
+        route_gate(&c, &context, tier).unwrap();
+    }
+    let request = |strength: f32| gen_core::GenerationRequest {
+        prompt: "p".into(),
+        width: g.0,
+        height: g.1,
+        conditioning: vec![gen_core::Conditioning::RefModLatent {
+            latent: RefModLatentTensor::new(
+                [24, 4, 128, 128],
+                vec![0.0; 24 * 4 * 128 * 128],
+                RefModSourceDtype::F16,
+            )
+            .unwrap(),
+            strength,
+            options: RefModEntryOptions {
+                copies: 4,
+                ..Default::default()
+            },
+        }],
+        ..Default::default()
+    };
+    let without = admission::estimate(
+        &c,
+        &facts,
+        &admission::ImageRequestShape::from_request(&request(0.0)).unwrap(),
+        &context.selection,
+    )
+    .unwrap();
+    context.budget = MemoryBudget {
+        total_bytes: without.peak_device_bytes(),
+        committed_bytes: 0,
+        reclaimable_bytes: 0,
+        reserved_headroom_bytes: 0,
+    };
+    admit_exact_request(Some(&facts), &c, &context, &request(0.0)).unwrap();
+    let e = admit_exact_request(Some(&facts), &c, &context, &request(1.0))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("GPU budget"), "{e}");
+}
+
 /// AC2's admission: given a simulated 40 GB of free device memory, the 16 MP request is refused at
 /// the staged rung — its estimate holds the whole DiT — and admitted at the streamed one, so the
 /// ladder lands on rung 4 instead of rejecting the request at the resident peak.
