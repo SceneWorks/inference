@@ -128,10 +128,15 @@ impl RouteRecord {
         let has_render_plan = self.bindings.render_plan.is_some();
         let compiles_single_and_multi_pass = has_render_plan
             && self.bindings.render_plan_scope == RenderPlanScope::SingleAndMultiPass;
-        let pixel_stride = s
-            .latent_codec
-            .effective_pixel_stride(self.limits.size_floor);
-        let token_width = s.latent_codec.effective_token_width();
+        let (pixel_stride, token_width) = if self.modality == Modality::Audio {
+            (None, None)
+        } else {
+            (
+                s.latent_codec
+                    .effective_pixel_stride(self.limits.size_floor),
+                s.latent_codec.effective_token_width(),
+            )
+        };
         let has_packed_image_trajectory = self.modality == Modality::Image
             && compiles_single_and_multi_pass
             && pixel_stride.is_some_and(|stride| stride > 0)
@@ -151,11 +156,13 @@ impl RouteRecord {
         let supports_expert_switching = s.denoiser.supports_expert_switching();
         let supports_pag = s.denoiser.pag().is_some();
         let min_size = (self.limits.min_size > 0).then_some(self.limits.min_size);
-        let supports_bounded_attention =
-            !matches!(s.denoiser, super::types::ModelBinding::NonDiffusion { .. })
-                || s.residency
-                    .request_memory_strategies
-                    .contains(&crate::MemoryStrategy::BoundedAttention);
+        let has_bounded_attention_strategy = s
+            .residency
+            .request_memory_strategies
+            .contains(&crate::MemoryStrategy::BoundedAttention);
+        let supports_bounded_attention = has_bounded_attention_strategy
+            || (!matches!(self.modality, Modality::Audio | Modality::Vector)
+                && !matches!(s.denoiser, super::types::ModelBinding::NonDiffusion { .. }));
         let streamable_block_count = s.weight_plan.plan.as_ref().and_then(|plan| {
             plan.components
                 .iter()
