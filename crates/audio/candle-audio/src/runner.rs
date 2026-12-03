@@ -359,6 +359,25 @@ pub fn record_audio_plan_execution(plan: &RenderPlan) {
     }
 }
 
+/// Validate an audio [`RenderPlan`] against the route descriptor, request, and loaded [`LoadSpec`]
+/// *before* triggering any lazy pipeline or snapshot weight load.
+pub fn validate_audio_plan_pre_load(
+    plan: &RenderPlan,
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    loaded_spec: &LoadSpec,
+) -> gen_core::Result<()> {
+    plan.check_request(descriptor, req)?;
+    plan.check_load(&RenderLoadBinding::from_spec(loaded_spec))?;
+    if !plan.is_audio() {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{}: run_audio_render_plan requires an audio RenderPlan",
+            descriptor.id
+        )));
+    }
+    Ok(())
+}
+
 /// Execute one diffusion/flow audio [`RenderPlan`] under [`RenderRun`] +
 /// [`gen_core::PreparedExecutionObserver`] + cooperative [`CancelFlag`] + [`Progress`].
 ///
@@ -387,14 +406,7 @@ where
     DenFn: FnOnce(u64, &EncOut, InitOut, &mut dyn FnMut(Progress)) -> Result<DenOut>,
     DecFn: FnOnce(u64, &EncOut, DenOut, &mut dyn FnMut(Progress)) -> Result<AudioTrack>,
 {
-    plan.check_request(descriptor, req)?;
-    plan.check_load(&RenderLoadBinding::from_spec(loaded_spec))?;
-    if !plan.is_audio() {
-        return Err(gen_core::Error::Unsupported(format!(
-            "{}: run_audio_render_plan requires an audio RenderPlan",
-            descriptor.id
-        )));
-    }
+    validate_audio_plan_pre_load(plan, descriptor, req, loaded_spec)?;
     if req.cancel.is_cancelled() {
         return Err(gen_core::Error::Canceled);
     }
@@ -574,7 +586,7 @@ mod tests {
             output_duration_secs: 4.0,
             denoised_duration_secs: 30.0,
         };
-        let pricing = AudioPassPricing::flow_euler(4, 2, &stream);
+        let pricing = AudioPassPricing::flow_euler(4, 2, &stream).unwrap();
         let plan = RenderPlan::audio(
             &desc,
             &req,
@@ -734,5 +746,66 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn validate_audio_plan_pre_load_rejects_mismatched_request_load_or_modality() {
+        let route = fixture_route();
+        let desc = route.compute_descriptor();
+        let spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from("/models/a")));
+        let other_spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from("/models/b")));
+        let req = GenerationRequest {
+            prompt: "rain on tin roof".into(),
+            steps: Some(4),
+            seed: Some(7),
+            ..Default::default()
+        };
+        let schedule = FlowMatchSchedule::descending(4, 0.0, 5.0, true, 1000);
+        let stream = AudioStream {
+            sample_rate: 48_000,
+            channels: 1,
+            latent_frames: 1500,
+            latent_channels: 128,
+            output_duration_secs: 4.0,
+            denoised_duration_secs: 30.0,
+        };
+        let pricing = AudioPassPricing::flow_euler(4, 2, &stream).unwrap();
+        let plan = RenderPlan::audio(
+            &desc,
+            &req,
+            AudioPassSpec {
+                sampler: "flow-match-euler",
+                scheduler: "flow-match-shifted",
+                direction: schedule.direction(),
+                sigmas: schedule.sigmas_f32(),
+                executed_steps: 4,
+                guidance: 4.0,
+                stream,
+                pricing,
+            },
+        )
+        .unwrap()
+        .bind_load(&spec);
+
+        assert!(validate_audio_plan_pre_load(&plan, &desc, &req, &spec).is_ok());
+
+        let mut other_req = req.clone();
+        other_req.prompt = "different prompt".into();
+        assert!(matches!(
+            validate_audio_plan_pre_load(&plan, &desc, &other_req, &spec),
+            Err(gen_core::Error::Unsupported(_))
+        ));
+
+        assert!(matches!(
+            validate_audio_plan_pre_load(&plan, &desc, &req, &other_spec),
+            Err(gen_core::Error::Unsupported(_))
+        ));
+
+        let non_audio_plan =
+            RenderPlan::decode_stage(&desc, 64, 64, 1, 7, "pid_sde", vec![0.999, 0.0], 1).unwrap();
+        assert!(matches!(
+            validate_audio_plan_pre_load(&non_audio_plan, &desc, &req, &spec),
+            Err(gen_core::Error::Unsupported(_))
+        ));
     }
 }

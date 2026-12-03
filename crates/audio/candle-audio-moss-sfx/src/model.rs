@@ -217,7 +217,7 @@ pub fn compile_render_plan(
         denoised_duration_secs: denoise_seconds as f32,
     };
     let cfg_branches = if cfg_scale != 1.0 { 2 } else { 1 };
-    let pricing = AudioPassPricing::flow_euler(steps, cfg_branches, &stream);
+    let pricing = AudioPassPricing::flow_euler(steps, cfg_branches, &stream)?;
     let plan = RenderPlan::audio(
         &desc,
         req,
@@ -380,6 +380,12 @@ impl Generator for MossSfxGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationReport> {
         self.validate(req)?;
+        candle_audio::runner::validate_audio_plan_pre_load(
+            plan,
+            &self.descriptor,
+            req,
+            &self.loaded_spec,
+        )?;
         if req.cancel.is_cancelled() {
             return Err(gen_core::Error::Canceled);
         }
@@ -553,13 +559,15 @@ mod tests {
         let mut r = audio_req(AudioParams::default());
         r.scheduler_shift = Some(0.0);
         assert!(validate_request(&d, &r).is_err());
-        // An explicit sampler name: no sampler surface is advertised → typed Unsupported.
+        // Unadvertised sampler name `"euler"` is rejected (accepted sampler surface is `"flow-match-euler"`).
         let mut r = audio_req(AudioParams::default());
         r.sampler = Some("euler".into());
         assert!(matches!(
             validate_request(&d, &r),
             Err(gen_core::Error::Unsupported(_))
         ));
+        r.sampler = Some("flow-match-euler".into());
+        assert!(validate_request(&d, &r).is_ok());
         // Empty prompt is rejected.
         let mut r = audio_req(AudioParams::default());
         r.prompt = "  ".into();
@@ -607,5 +615,47 @@ mod tests {
         };
         let err = g.generate(&req, &mut |_| {}).unwrap_err();
         assert!(!matches!(err, gen_core::Error::Canceled));
+    }
+
+    #[test]
+    fn planned_generate_rejects_mismatched_plan_or_load_spec_before_pipeline_load() {
+        let dir_tmp = tempfile::tempdir().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir(dir_tmp.path().to_path_buf()));
+        let other_spec = LoadSpec::new(WeightsSource::Dir(dir_tmp.path().join("other-snapshot")));
+        let g = load(&spec).unwrap();
+        let req = GenerationRequest {
+            prompt: "rain on tin roof".into(),
+            ..Default::default()
+        };
+        let other_req = GenerationRequest {
+            prompt: "thunder clap".into(),
+            ..Default::default()
+        };
+
+        // Plan compiled for a different request must fail with Unsupported before touching disk.
+        let mismatched_req_plan = compile_render_plan(&spec, &other_req).unwrap().unwrap();
+        let err = g
+            .generate_planned_with_memory_execution(
+                &req,
+                &mismatched_req_plan,
+                None,
+                None,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(err, gen_core::Error::Unsupported(_)));
+
+        // Plan bound to a different LoadSpec must fail with Unsupported before touching disk.
+        let mismatched_load_plan = compile_render_plan(&other_spec, &req).unwrap().unwrap();
+        let err = g
+            .generate_planned_with_memory_execution(
+                &req,
+                &mismatched_load_plan,
+                None,
+                None,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(err, gen_core::Error::Unsupported(_)));
     }
 }

@@ -62,12 +62,19 @@ impl AudioStream {
                 "audio render plan has invalid stream geometry or duration".into(),
             ));
         }
+        self.latent_elements()?;
         Ok(())
     }
 
-    pub fn latent_elements(&self) -> usize {
+    pub fn latent_elements(&self) -> Result<usize> {
+        let latent_channels = usize::try_from(self.latent_channels).map_err(|_| {
+            Error::Unsupported("audio render plan latent channel count overflows usize".into())
+        })?;
         self.latent_frames
-            .saturating_mul(self.latent_channels as usize)
+            .checked_mul(latent_channels)
+            .ok_or_else(|| {
+                Error::Unsupported("audio render plan latent element count overflows usize".into())
+            })
     }
 }
 
@@ -107,14 +114,31 @@ pub struct AudioPassPricing {
 
 impl AudioPassPricing {
     /// Standard single-evaluation-per-step flow-matching / ODE Euler pricing.
-    pub fn flow_euler(executed_steps: usize, cfg_branches: u8, stream: &AudioStream) -> Self {
-        let latent_elements = stream.latent_elements();
-        let branches = cfg_branches.max(1);
-        let schedule_device_elements = executed_steps.saturating_add(1);
-        Self {
+    pub fn flow_euler(
+        executed_steps: usize,
+        cfg_branches: u8,
+        stream: &AudioStream,
+    ) -> Result<Self> {
+        if cfg_branches == 0 {
+            return Err(Error::Unsupported(
+                "audio render plan pricing requires cfg_branches >= 1".into(),
+            ));
+        }
+        let latent_elements = stream.latent_elements()?;
+        let model_evaluations = executed_steps
+            .checked_mul(usize::from(cfg_branches))
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "audio render plan model evaluation count overflows usize".into(),
+                )
+            })?;
+        let schedule_device_elements = executed_steps.checked_add(1).ok_or_else(|| {
+            Error::Unsupported("audio render plan schedule element count overflows usize".into())
+        })?;
+        Ok(Self {
             executed_steps,
-            model_evaluations: executed_steps.saturating_mul(usize::from(branches)),
-            cfg_branches: branches,
+            model_evaluations,
+            cfg_branches,
             stochastic_noise_draws: 1,
             denoised_duration_secs: stream.denoised_duration_secs,
             output_duration_secs: stream.output_duration_secs,
@@ -124,7 +148,7 @@ impl AudioPassPricing {
             schedule_device_elements,
             seeded_noise_device_elements: 0,
             total_host_to_device_elements: schedule_device_elements,
-        }
+        })
     }
 
     /// Rectified-flow solver pricing reconciled with Stable Audio 3 `SamplerResourceEstimate`.
@@ -137,15 +161,38 @@ impl AudioPassPricing {
         schedule_device_elements: usize,
         seeded_noise_device_elements: usize,
         stream: &AudioStream,
-    ) -> Self {
-        let latent_elements = stream.latent_elements();
-        let branches = cfg_branches.max(1);
-        Self {
+    ) -> Result<Self> {
+        if cfg_branches == 0 {
+            return Err(Error::Unsupported(
+                "audio render plan pricing requires cfg_branches >= 1".into(),
+            ));
+        }
+        let latent_elements = stream.latent_elements()?;
+        let model_evaluations = solver_model_calls
+            .checked_mul(usize::from(cfg_branches))
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "audio render plan model evaluation count overflows usize".into(),
+                )
+            })?;
+        // One initial prior draw always occurs before source encode / sampling.
+        let stochastic_noise_draws = 1usize.checked_add(solver_noise_draws).ok_or_else(|| {
+            Error::Unsupported(
+                "audio render plan stochastic noise draw count overflows usize".into(),
+            )
+        })?;
+        let total_host_to_device_elements = schedule_device_elements
+            .checked_add(seeded_noise_device_elements)
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "audio render plan host-to-device element count overflows usize".into(),
+                )
+            })?;
+        Ok(Self {
             executed_steps,
-            model_evaluations: solver_model_calls.saturating_mul(usize::from(branches)),
-            cfg_branches: branches,
-            // One initial prior draw always occurs before source encode / sampling.
-            stochastic_noise_draws: 1usize.saturating_add(solver_noise_draws),
+            model_evaluations,
+            cfg_branches,
+            stochastic_noise_draws,
             denoised_duration_secs: stream.denoised_duration_secs,
             output_duration_secs: stream.output_duration_secs,
             latent_frames: stream.latent_frames,
@@ -153,25 +200,30 @@ impl AudioPassPricing {
             latent_elements,
             schedule_device_elements,
             seeded_noise_device_elements,
-            total_host_to_device_elements: schedule_device_elements
-                .saturating_add(seeded_noise_device_elements),
-        }
+            total_host_to_device_elements,
+        })
     }
 
     pub fn validate(&self, stream: &AudioStream, executed_steps: usize) -> Result<()> {
+        let expected_latent_elements = stream.latent_elements()?;
+        let expected_h2d_elements = self
+            .schedule_device_elements
+            .checked_add(self.seeded_noise_device_elements)
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "audio render plan host-to-device element count overflows usize".into(),
+                )
+            })?;
         if self.executed_steps != executed_steps
             || self.cfg_branches == 0
             || self.latent_frames != stream.latent_frames
             || self.latent_channels != stream.latent_channels
-            || self.latent_elements != stream.latent_elements()
+            || self.latent_elements != expected_latent_elements
             || !self.denoised_duration_secs.is_finite()
             || !self.output_duration_secs.is_finite()
             || self.denoised_duration_secs != stream.denoised_duration_secs
             || self.output_duration_secs != stream.output_duration_secs
-            || self.total_host_to_device_elements
-                != self
-                    .schedule_device_elements
-                    .saturating_add(self.seeded_noise_device_elements)
+            || self.total_host_to_device_elements != expected_h2d_elements
         {
             return Err(Error::Unsupported(
                 "audio render plan pricing does not match compiled stream or step budget".into(),
@@ -182,11 +234,20 @@ impl AudioPassPricing {
                 "zero-step audio render plan cannot price non-zero model evaluations".into(),
             ));
         }
-        if executed_steps > 0 && self.model_evaluations < executed_steps {
-            return Err(Error::Unsupported(
-                "audio render plan must price at least one model evaluation per executed step"
-                    .into(),
-            ));
+        if executed_steps > 0 {
+            let min_evaluations = executed_steps
+                .checked_mul(usize::from(self.cfg_branches))
+                .ok_or_else(|| {
+                    Error::Unsupported(
+                        "audio render plan model evaluation budget overflows usize".into(),
+                    )
+                })?;
+            if self.model_evaluations < min_evaluations {
+                return Err(Error::Unsupported(
+                    "audio render plan must price at least cfg_branches model evaluations per executed step"
+                        .into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -462,7 +523,9 @@ impl AudioPass {
         let schedule_ok = if executed_steps == 0 {
             sigmas.as_slice() == [0.0]
         } else {
-            sigmas.len() == executed_steps + 1
+            executed_steps
+                .checked_add(1)
+                .is_some_and(|expected_len| sigmas.len() == expected_len)
                 && sigmas.iter().all(|s| s.is_finite() && *s >= 0.0)
                 && match direction {
                     AudioScheduleDirection::Descending => {
@@ -490,5 +553,158 @@ impl AudioPass {
             stream,
             pricing,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_stream() -> AudioStream {
+        AudioStream {
+            sample_rate: 48_000,
+            channels: 2,
+            latent_frames: 100,
+            latent_channels: 64,
+            output_duration_secs: 4.0,
+            denoised_duration_secs: 4.0,
+        }
+    }
+
+    #[test]
+    fn audio_stream_rejects_latent_element_overflow() {
+        let overflow_stream = AudioStream {
+            latent_frames: usize::MAX,
+            latent_channels: 2,
+            ..valid_stream()
+        };
+        assert!(matches!(
+            overflow_stream.latent_elements(),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            overflow_stream.validate(),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            AudioPassPricing::flow_euler(4, 1, &overflow_stream),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            AudioPassPricing::rectified_flow(4, 4, 1, 0, 5, 0, &overflow_stream),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn audio_pass_compile_rejects_usize_max_steps_without_overflow() {
+        let stream = valid_stream();
+        // Manually construct a pricing payload with executed_steps == usize::MAX and
+        // cfg_branches == 1 so `pricing.validate` passes and `AudioPass::compile` reaches the
+        // schedule length check (`executed_steps.checked_add(1)`).
+        let pricing = AudioPassPricing {
+            executed_steps: usize::MAX,
+            model_evaluations: usize::MAX,
+            cfg_branches: 1,
+            stochastic_noise_draws: 1,
+            denoised_duration_secs: stream.denoised_duration_secs,
+            output_duration_secs: stream.output_duration_secs,
+            latent_frames: stream.latent_frames,
+            latent_channels: stream.latent_channels,
+            latent_elements: stream.latent_elements().unwrap(),
+            schedule_device_elements: usize::MAX,
+            seeded_noise_device_elements: 0,
+            total_host_to_device_elements: usize::MAX,
+        };
+        let err = AudioPass::compile(
+            "test_audio",
+            AudioPassSpec {
+                sampler: "flow-match-euler",
+                scheduler: "flow-match-shifted",
+                direction: AudioScheduleDirection::Descending,
+                sigmas: vec![],
+                executed_steps: usize::MAX,
+                guidance: 1.0,
+                stream: stream.clone(),
+                pricing,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+
+        // Constructor also rejects usize::MAX steps rather than saturating.
+        assert!(matches!(
+            AudioPassPricing::flow_euler(usize::MAX, 1, &stream),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn audio_pass_pricing_enforces_cfg_branches_and_checked_overflow() {
+        let stream = valid_stream();
+
+        // cfg_branches == 0 is rejected by constructors and validate.
+        assert!(matches!(
+            AudioPassPricing::flow_euler(4, 0, &stream),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            AudioPassPricing::rectified_flow(4, 4, 0, 0, 5, 0, &stream),
+            Err(Error::Unsupported(_))
+        ));
+
+        // cfg_branches > 1 requires model_evaluations >= executed_steps * cfg_branches.
+        let mut underpriced = AudioPassPricing::flow_euler(4, 2, &stream).unwrap();
+        assert_eq!(underpriced.model_evaluations, 8);
+        assert!(underpriced.validate(&stream, 4).is_ok());
+
+        underpriced.model_evaluations = 4;
+        assert!(matches!(
+            underpriced.validate(&stream, 4),
+            Err(Error::Unsupported(_))
+        ));
+        underpriced.model_evaluations = 7;
+        assert!(matches!(
+            underpriced.validate(&stream, 4),
+            Err(Error::Unsupported(_))
+        ));
+
+        // Overflow in executed_steps * cfg_branches is rejected instead of saturating.
+        let overflow_evals = AudioPassPricing {
+            executed_steps: usize::MAX,
+            model_evaluations: usize::MAX,
+            cfg_branches: 2,
+            stochastic_noise_draws: 1,
+            denoised_duration_secs: stream.denoised_duration_secs,
+            output_duration_secs: stream.output_duration_secs,
+            latent_frames: stream.latent_frames,
+            latent_channels: stream.latent_channels,
+            latent_elements: stream.latent_elements().unwrap(),
+            schedule_device_elements: 0,
+            seeded_noise_device_elements: 0,
+            total_host_to_device_elements: 0,
+        };
+        assert!(matches!(
+            overflow_evals.validate(&stream, usize::MAX),
+            Err(Error::Unsupported(_))
+        ));
+
+        // Overflow in host-to-device sum and stochastic draws is rejected instead of saturating.
+        assert!(matches!(
+            AudioPassPricing::rectified_flow(4, 4, 1, usize::MAX, 5, 0, &stream),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            AudioPassPricing::rectified_flow(4, 4, 1, 0, usize::MAX, 1, &stream),
+            Err(Error::Unsupported(_))
+        ));
+        let mut overflow_h2d = AudioPassPricing::flow_euler(4, 1, &stream).unwrap();
+        overflow_h2d.schedule_device_elements = usize::MAX;
+        overflow_h2d.seeded_noise_device_elements = 1;
+        overflow_h2d.total_host_to_device_elements = usize::MAX;
+        assert!(matches!(
+            overflow_h2d.validate(&stream, 4),
+            Err(Error::Unsupported(_))
+        ));
     }
 }

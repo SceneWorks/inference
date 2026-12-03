@@ -374,7 +374,7 @@ pub fn compile_render_plan(
         output_duration_secs,
         denoised_duration_secs,
     };
-    let pricing = AudioPassPricing::flow_euler(steps, 1, &stream);
+    let pricing = AudioPassPricing::flow_euler(steps, 1, &stream)?;
     let plan = RenderPlan::audio(
         &desc,
         req,
@@ -453,6 +453,13 @@ pub(crate) fn validate_request(
         if src.channels == 0 || src.samples.is_empty() {
             return Err(gen_core::Error::Msg(format!(
                 "{id}: audio edit source clip is empty"
+            )));
+        }
+        let src_ch = src.channels as usize;
+        if src.samples.len() < src_ch || !src.samples.len().is_multiple_of(src_ch) {
+            return Err(gen_core::Error::Msg(format!(
+                "{id}: audio edit source clip sample count ({}) must be a non-zero multiple of channel count ({src_ch})",
+                src.samples.len()
             )));
         }
         if src.sample_rate != SAMPLE_RATE {
@@ -635,6 +642,12 @@ impl Generator for AceStepGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationReport> {
         self.validate(req)?;
+        candle_audio::runner::validate_audio_plan_pre_load(
+            plan,
+            &self.descriptor,
+            req,
+            &self.loaded_spec,
+        )?;
         if req.cancel.is_cancelled() {
             return Err(gen_core::Error::Canceled);
         }
@@ -1138,5 +1151,108 @@ mod tests {
             }
             other => panic!("expected an actionable Msg naming the component, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn validate_and_compile_reject_sub_frame_and_unaligned_audio_edit_clips() {
+        let d = descriptor();
+        let dir_tmp = tempfile::tempdir().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir(dir_tmp.path().to_path_buf()));
+
+        for bad_samples in [vec![0.1], vec![0.1, 0.2, 0.3]] {
+            let req = GenerationRequest {
+                prompt: "energetic guitar solo".into(),
+                conditioning: vec![gen_core::Conditioning::AudioEdit {
+                    audio: AudioTrack {
+                        samples: bad_samples,
+                        sample_rate: SAMPLE_RATE,
+                        channels: CHANNELS,
+                        stems: Vec::new(),
+                    },
+                    mode: AudioEditMode::Cover,
+                    region: None,
+                    strength: None,
+                }],
+                ..Default::default()
+            };
+            assert!(
+                validate_request(&d, &req).is_err(),
+                "sub-frame/unaligned AudioEdit clip must be rejected in validate_request"
+            );
+            assert!(
+                compile_render_plan(&spec, &req).is_err(),
+                "sub-frame/unaligned AudioEdit clip must be rejected in compile_render_plan"
+            );
+        }
+    }
+
+    #[test]
+    fn planned_generate_rejects_mismatched_plan_or_load_spec_before_cover_or_pipeline_load() {
+        let dir_tmp = tempfile::tempdir().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir(dir_tmp.path().to_path_buf()));
+        let other_spec = LoadSpec::new(WeightsSource::Dir(dir_tmp.path().join("other-snapshot")));
+        let g = load(&spec).unwrap();
+
+        // 1. Standard text2music: mismatched request plan and mismatched LoadSpec fail with Unsupported
+        // before touching the empty snapshot dir.
+        let req = GenerationRequest {
+            prompt: "lofi beats".into(),
+            ..Default::default()
+        };
+        let other_req = GenerationRequest {
+            prompt: "synthwave arpeggio".into(),
+            ..Default::default()
+        };
+        let mismatched_req_plan = compile_render_plan(&spec, &other_req).unwrap().unwrap();
+        let err = g
+            .generate_planned_with_memory_execution(
+                &req,
+                &mismatched_req_plan,
+                None,
+                None,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(err, gen_core::Error::Unsupported(_)));
+
+        let mismatched_load_plan = compile_render_plan(&other_spec, &req).unwrap().unwrap();
+        let err = g
+            .generate_planned_with_memory_execution(
+                &req,
+                &mismatched_load_plan,
+                None,
+                None,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(err, gen_core::Error::Unsupported(_)));
+
+        // 2. Cover without `sft_cover` staged: mismatched plan/LoadSpec must fail with Unsupported
+        // BEFORE `cover_snapshot_root()` would fail with `Error::Msg`.
+        let cover_req = edit_req(AudioEditMode::Cover, None);
+        let mismatched_cover_load_plan = compile_render_plan(&other_spec, &cover_req)
+            .unwrap()
+            .unwrap();
+        let err = g
+            .generate_planned_with_memory_execution(
+                &cover_req,
+                &mismatched_cover_load_plan,
+                None,
+                None,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(err, gen_core::Error::Unsupported(_)));
+
+        let err = g
+            .generate_planned_with_memory_execution(
+                &cover_req,
+                &mismatched_req_plan,
+                None,
+                None,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(err, gen_core::Error::Unsupported(_)));
     }
 }

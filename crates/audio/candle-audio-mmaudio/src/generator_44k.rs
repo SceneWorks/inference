@@ -586,6 +586,12 @@ impl Generator for MmAudioLarge44kGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationReport> {
         self.validate(req)?;
+        candle_audio::runner::validate_audio_plan_pre_load(
+            plan,
+            &self.descriptor,
+            req,
+            &self.loaded_spec,
+        )?;
         if req.cancel.is_cancelled() {
             return Err(gen_core::Error::Canceled);
         }
@@ -835,5 +841,45 @@ mod tests {
         req.cancel = flag;
         let err = g.generate(&req, &mut |_| {}).unwrap_err();
         assert!(matches!(err, gen_core::Error::Canceled));
+    }
+
+    #[test]
+    fn planned_generate_rejects_mismatched_plan_or_load_spec_before_pipeline_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = staged_spec(&tmp);
+        let other_spec = staged_spec(&tmp).with_component(
+            "dit",
+            WeightsSource::File("/nonexistent/other-dit-44k.pth".into()),
+        );
+        let g = load(&spec).unwrap();
+        let req = foley_req(foley_frames(8, 16, 16, 0), 8);
+        let mut other_req = foley_req(foley_frames(8, 16, 16, 0), 8);
+        other_req.prompt = "ocean waves".into();
+
+        // Mismatched request plan must fail with Unsupported before touching disk/pipeline.
+        let mismatched_req_plan = compile_render_plan(&spec, &other_req).unwrap().unwrap();
+        let err = g
+            .generate_planned_with_memory_execution(
+                &req,
+                &mismatched_req_plan,
+                None,
+                None,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(err, gen_core::Error::Unsupported(_)));
+
+        // Mismatched LoadSpec binding must fail with Unsupported before touching disk/pipeline.
+        let mismatched_load_plan = compile_render_plan(&other_spec, &req).unwrap().unwrap();
+        let err = g
+            .generate_planned_with_memory_execution(
+                &req,
+                &mismatched_load_plan,
+                None,
+                None,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(err, gen_core::Error::Unsupported(_)));
     }
 }

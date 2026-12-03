@@ -38,8 +38,8 @@ use candle_audio::gen_core::{
     self, AdapterSpec, AudioEditMode, AudioPassPricing, AudioPassSpec, AudioScheduleDirection,
     AudioStream, AudioTrack, Conditioning, ConditioningKind, GenerationOutput, GenerationReport,
     GenerationRequest, Generator, LoadSpec, Modality, ModelDescriptor, OffloadPolicy,
-    PhaseObserver, Precision, PreparedMemoryExecution, Progress, RenderLoadBinding, RenderPlan,
-    StepSupport, WeightsSource,
+    PhaseObserver, Precision, PreparedMemoryExecution, Progress, RenderPlan, StepSupport,
+    WeightsSource,
 };
 use sha2::{Digest, Sha256};
 
@@ -1283,7 +1283,7 @@ pub fn compile_render_plan_for(
         (
             0usize,
             vec![0.0f32],
-            AudioPassPricing::rectified_flow(0, 0, cfg_branches, 0, 0, 0, &stream),
+            AudioPassPricing::rectified_flow(0, 0, cfg_branches, 0, 0, 0, &stream)?,
         )
     } else {
         let schedule = crate::sampler::build_schedule(
@@ -1316,7 +1316,7 @@ pub fn compile_render_plan_for(
                 est.schedule_device_elements,
                 est.seeded_noise_device_elements,
                 &stream,
-            ),
+            )?,
         )
     };
     let plan = RenderPlan::audio(
@@ -2453,8 +2453,12 @@ impl Generator for StableAudio3Generator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationReport> {
         self.validate(request)?;
-        plan.check_request(&self.descriptor, request)?;
-        plan.check_load(&RenderLoadBinding::from_spec(&self.loaded_spec))?;
+        candle_audio::runner::validate_audio_plan_pre_load(
+            plan,
+            &self.descriptor,
+            request,
+            &self.loaded_spec,
+        )?;
         if request.cancel.is_cancelled() {
             return Err(gen_core::Error::Canceled);
         }
