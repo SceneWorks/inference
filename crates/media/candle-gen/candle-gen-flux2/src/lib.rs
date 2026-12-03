@@ -3116,14 +3116,9 @@ mod tests {
             ..Default::default()
         };
         assert!(generator.generate(&manual, &mut |_| {}).is_err());
-        assert!(generator
-            .prepare_memory_execution(&manual, &context, None)
-            .is_err());
 
-        assert!(matches!(
-            generator.memory_strategy_safety_check(&context),
-            gen_core::MemorySafetyDecision::Accept
-        ));
+        // A caller holding a render plan prepares without a separate safety check, so preparing
+        // runs the same validation itself.
         let mut unconfigured = generator
             .prepare_memory_execution(&manual, &context, None)
             .unwrap()
@@ -3160,6 +3155,14 @@ mod tests {
         overlay.overlay = Some(memory_strategy::CONTROL_OVERLAY.to_owned());
         mutations.push(overlay);
         for mutated in mutations {
+            // A rejecting check leaves no approval on file, so this prepare stands on its own.
+            assert!(matches!(
+                generator.memory_strategy_safety_check(&mutated),
+                gen_core::MemorySafetyDecision::Reject { .. }
+            ));
+            assert!(generator
+                .prepare_memory_execution(&manual, &mutated, None)
+                .is_err());
             assert!(matches!(
                 generator.memory_strategy_safety_check(&context),
                 gen_core::MemorySafetyDecision::Accept
