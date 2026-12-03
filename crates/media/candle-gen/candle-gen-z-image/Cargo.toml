@@ -58,7 +58,9 @@ metal = ["candle-gen/metal", "candle-llm/metal", "candle-transformers/metal", "c
 cuda = ["candle-gen/cuda", "candle-llm/cuda", "candle-transformers/cuda", "candle-gen-pid/cuda", "candle-gen-perceptual/cuda"]
 # FlashAttention-2 through the shared candle-gen router (SW-6130): what the Z-Image DiT's unmasked
 # attention dispatches to on a flash build. Selected by the explicit key-padding model proof.
-flash-attn = ["cuda", "candle-gen/flash-attn", "candle-llm/flash-attn"]
+# Never forward `candle-llm/flash-attn`: it would unify into the bundle and turn CUDA graphs off
+# for every language model (see `runtime-cuda`).
+flash-attn = ["cuda", "candle-gen/flash-attn"]
 
 [dev-dependencies]
 # RAII fixture roots for the test helpers (sc-17791). A `TempDir` guard removes the tree on

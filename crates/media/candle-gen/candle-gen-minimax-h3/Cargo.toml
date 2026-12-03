@@ -52,7 +52,9 @@ cuda = ["candle-gen/cuda", "candle-llm/cuda"]
 # FlashAttention-2 for the DiT joint attention and the video VAE decoder's attention (sc-26691):
 # forwards `candle-gen/flash-attn`, whose shared attention router takes the fused kernel for unmasked
 # bf16/f16 CUDA attention. Implies `cuda`; needs the CUDA toolkit and `CUDA_COMPUTE_CAP`.
-flash-attn = ["cuda", "candle-gen/flash-attn", "candle-llm/flash-attn"]
+# Never forward `candle-llm/flash-attn`: it would unify into the bundle and turn CUDA graphs off
+# for every language model (see `runtime-cuda`).
+flash-attn = ["cuda", "candle-gen/flash-attn"]
 
 [dev-dependencies]
 # RAII fixture roots for the real-weight helpers (sc-17791). A `TempDir` guard removes the tree on

@@ -493,6 +493,9 @@ pub enum FlashRefusal {
     NotCuda,
     /// The CUDA device's compute capability is below sm_8.0 or not served by the compiled fatbin.
     UnsupportedArch(Option<u32>),
+    /// The tensors' device runs on its own CUDA stream. The kernel launches on stream 0, which does
+    /// not synchronize with it, so a fused call would race the rest of the model.
+    OwnStream,
     /// The dtype has no fused kernel (only bf16 / f16 do).
     Dtype(DType),
     /// The call carries an additive mask.
@@ -602,6 +605,8 @@ impl AttentionKernel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlashDevice {
     NotCuda,
+    /// A CUDA device on its own stream ([`FlashRefusal::OwnStream`]).
+    OwnStream,
     Cuda {
         compute_cap: Option<u32>,
         supported: bool,
@@ -635,6 +640,7 @@ pub fn flash_eligibility(
     }
     match device {
         FlashDevice::NotCuda => return Budgeted(FlashRefusal::NotCuda),
+        FlashDevice::OwnStream => return Budgeted(FlashRefusal::OwnStream),
         FlashDevice::Cuda {
             compute_cap,
             supported: false,
@@ -695,6 +701,18 @@ pub fn select_attention_kernel(
     )
 }
 
+/// Whether `device` is a CUDA device whose work runs on its own stream rather than on stream 0,
+/// where `candle-flash-attn` launches. `candle-llm` gives a model its own stream to capture CUDA
+/// graphs, and it shares these helpers with the media lane that compiles the kernel in.
+fn on_own_stream(device: &Device) -> bool {
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(dev) = device {
+        return !dev.cuda_stream().cu_stream().is_null();
+    }
+    let _ = device;
+    false
+}
+
 /// Classify a real device for [`flash_eligibility`].
 pub fn flash_device(device: &Device) -> FlashDevice {
     if !device.is_cuda() {
@@ -705,6 +723,9 @@ pub fn flash_device(device: &Device) -> FlashDevice {
             compute_cap: None,
             supported: false,
         };
+    }
+    if on_own_stream(device) {
+        return FlashDevice::OwnStream;
     }
     static LADDER: std::sync::OnceLock<crate::cuda_arch::FatbinLadder> = std::sync::OnceLock::new();
     let ladder = LADDER.get_or_init(crate::cuda_arch::FatbinLadder::flash_from_build);
@@ -1666,6 +1687,7 @@ pub struct AttentionPathCounts {
     pub disabled: u64,
     pub grad_tracked: u64,
     pub materialized: u64,
+    pub own_stream: u64,
     pub int8_refusals: Int8RefusalCounts,
     pub sol: u64,
     pub sol_refusals: SolRefusalCounts,
@@ -1756,6 +1778,7 @@ impl AttentionPathCounts {
             + self.disabled
             + self.grad_tracked
             + self.materialized
+            + self.own_stream
     }
 
     pub fn total(&self) -> u64 {
@@ -1781,6 +1804,7 @@ impl AttentionPathCounts {
             disabled: d(self.disabled, earlier.disabled),
             grad_tracked: d(self.grad_tracked, earlier.grad_tracked),
             materialized: d(self.materialized, earlier.materialized),
+            own_stream: d(self.own_stream, earlier.own_stream),
             int8_refusals: Int8RefusalCounts {
                 not_compiled: d(r.not_compiled, e.not_compiled),
                 not_cuda: d(r.not_cuda, e.not_cuda),
@@ -1817,7 +1841,8 @@ impl AttentionPathCounts {
     }
 }
 
-const PATH_SLOTS: usize = 40;
+const PATH_SLOTS: usize = 41;
+const OWN_STREAM_SLOT: usize = 40;
 const LOSSY_ADAPT_SLOT: usize = 38;
 const INT8_REFUSAL_SLOT: usize = 14;
 const SOL_PATH_SLOT: usize = 24;
@@ -1898,6 +1923,7 @@ fn path_slot(kernel: AttentionKernel) -> usize {
             R::Disabled => 10,
             R::GradTracked => 11,
             R::Materialized => 12,
+            R::OwnStream => OWN_STREAM_SLOT,
         },
     }
 }
@@ -1922,6 +1948,7 @@ fn counts_from(read: impl Fn(&AtomicU64) -> u64) -> AttentionPathCounts {
         disabled: c[10],
         grad_tracked: c[11],
         materialized: c[12],
+        own_stream: c[OWN_STREAM_SLOT],
         int8: c[13],
         int8_refusals: Int8RefusalCounts {
             not_compiled: c[14],
@@ -3179,7 +3206,7 @@ impl AttentionOp {
             | AttnMask::AdditiveSliding { .. }
             | AttnMask::SlidingCausal { .. } => return Ok(None),
         };
-        if !queries.device().is_cuda() {
+        if !queries.device().is_cuda() || on_own_stream(queries.device()) {
             return Ok(None);
         }
         match queries.dtype() {
@@ -3225,6 +3252,7 @@ impl AttentionOp {
         if crate::op_mode::any_composable(&[q, k_ragged, v_ragged])
             || softcap.is_some()
             || !q.device().is_cuda()
+            || on_own_stream(q.device())
         {
             return Ok(None);
         }
