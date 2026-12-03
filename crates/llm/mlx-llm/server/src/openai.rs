@@ -278,6 +278,7 @@ pub fn x_decode(report: &DecodeReport) -> Value {
         })),
         "mean_accepted_length": report.mean_accepted_length(),
         "sampler": report.sampler,
+        "sampler_path": report.sampler_path(),
         "kv_cache": report.kv_cache,
         "attention": report.attention,
         "graph_path": report.graph_path,
@@ -329,6 +330,14 @@ pub fn x_decode(report: &DecodeReport) -> Value {
             "host_synchronized_calls": draft.host_synchronized_calls,
             "total_ms": draft.total.as_secs_f64() * 1e3,
         });
+    }
+    if let Some(draft_ms) = report.draft_ms() {
+        v["draft_ms"] = json!(draft_ms);
+    }
+    if let Some(timings) = report.phase_timings {
+        v["target_verify_ms"] = json!(timings.target_verify_ms());
+        v["decide_host_ms"] = json!(timings.decide_host_ms());
+        v["commit_ms"] = json!(timings.commit_ms());
     }
     if let Some(ref pc) = report.prefix_checkpoints {
         v["prefix_checkpoints"] = json!({

@@ -4374,16 +4374,18 @@ fn image_fixture_prompts() -> Vec<core_llm_testkit::BenchPrompt> {
     use core_llm::{Content, Message, Role};
     use core_llm_testkit::{BenchPrompt, PromptClass};
     let text = "t3 t7 t11 t2 t7 t11 t3 t7 t11 t2";
-    let prompt = |id: &str, content: Vec<Content>| BenchPrompt {
-        id: id.into(),
-        class: PromptClass::Predictable,
-        messages: vec![Message {
-            role: Role::User,
-            content,
-            thinking: None,
-            tool_calls: Vec::new(),
-        }],
-        prefix_checkpoints: None,
+    let prompt = |id: &str, content: Vec<Content>| {
+        BenchPrompt::conversation(
+            id,
+            PromptClass::Predictable,
+            vec![Message {
+                role: Role::User,
+                content,
+                thinking: None,
+                tool_calls: Vec::new(),
+            }],
+            None,
+        )
     };
     vec![
         prompt(
@@ -5240,6 +5242,8 @@ fn the_benchmark_harness_writes_a_baseline_document_for_the_fixture_model() {
         ],
         warmup: false,
         sampling: core_llm::Sampling::greedy(),
+        sampling_override: false,
+        constraint: None,
         repeats: 1,
         thinking: core_llm_testkit::BenchThinking::Default,
         prompt_set: core_llm_testkit::BenchPromptSet::Default,

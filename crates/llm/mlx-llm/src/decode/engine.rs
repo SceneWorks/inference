@@ -71,9 +71,10 @@ use core_llm::speculative::tree::{greedy_tree_step, sampled_tree_step, walk_tree
 use core_llm::speculative::{accept_token, greedy_commit, Acceptance};
 use core_llm::{
     ngram_peek_match_len, AdaptiveAction, AdaptiveSpeculativeController, AdaptiveSpeculativeReport,
-    AdaptiveStepInput, AutoSpeculativePlan, CudaGraphsReport, DecodeReport, HostSampleReason,
-    PathReport, PlainDecode, ProposerKind, SamplerPath, Speculative, StepCost,
-    MAX_DRAFT_CATCHUP_TOKENS, MAX_MTP_CATCHUP_TOKENS, NGRAM_PEEK_WINDOW_TOKENS,
+    AdaptiveStepInput, AutoSpeculativePlan, CudaGraphsReport, DecodeClock, DecodePhaseTimings,
+    DecodeReport, HostSampleReason, PathReport, PlainDecode, ProposerKind, SamplerPath,
+    Speculative, StepCost, MAX_DRAFT_CATCHUP_TOKENS, MAX_MTP_CATCHUP_TOKENS,
+    NGRAM_PEEK_WINDOW_TOKENS,
 };
 use core_llm::{DraftTree, TreeVerifyReport, TreeWalk};
 
@@ -1859,6 +1860,10 @@ where
     }
 
     // ---- First token: an ordinary draw from the prefill logits. ----
+    if clock.is_some() {
+        stats.phase_timings = Some(DecodePhaseTimings::default());
+    }
+    let first_clock = clock.as_ref().map(|c| c.now());
     let first = {
         let mask = constraint.as_mut().map(|c| c.allowed());
         sampler.sample(&logits, &history, mask)?
@@ -1867,6 +1872,12 @@ where
     // independent of the host. A run with no proposer pipelines from token 0; a speculative run
     // `auto` demotes hands its remaining plain steps to the same loop.
     if can_pipeline && kind == ProposerKind::None && !wants_hidden {
+        record_phase_step(
+            &mut stats.phase_timings,
+            0,
+            clock_elapsed_ns(clock.as_deref(), first_clock),
+            0,
+        );
         if let Some(warm) = warm.as_ref() {
             MlxExecPolicy::new().materialize(warm)?;
         }
@@ -1889,6 +1900,7 @@ where
             should_stop,
             delivered,
             cancel,
+            clock.as_deref(),
             on_event,
         )?;
         let mut run = finished(
@@ -1908,6 +1920,12 @@ where
     // the stop check, the history, the constraint and the event.
     let mut cur_input = first.input()?;
     let first = first.resolve()?;
+    record_phase_step(
+        &mut stats.phase_timings,
+        0,
+        clock_elapsed_ns(clock.as_deref(), first_clock),
+        0,
+    );
     // The draw evaluated the target prefill; force the proposer's warm-up graph and the last
     // hidden row (a gather that owns its buffer once evaluated), then retire every prompt-length
     // array. The buffer release rides the first `advance`, after step 0 retires its transients.
@@ -1957,11 +1975,8 @@ where
     let mut probed: Vec<(i32, Option<Array>)> = Vec::new();
     let mut probe_position = 0i32;
     let mut demoted = controller.is_demoted();
-    let elapsed_ns = |start: Option<std::time::Duration>| -> u64 {
-        start.zip(clock.as_ref()).map_or(0, |(s, c)| {
-            u64::try_from(c.now().saturating_sub(s).as_nanos()).unwrap_or(u64::MAX)
-        })
-    };
+    let elapsed_ns =
+        |start: Option<std::time::Duration>| -> u64 { clock_elapsed_ns(clock.as_deref(), start) };
     'outer: while generated.len() < config.max_new_tokens && finish != FinishReason::Stopped {
         if cancel.is_cancelled() {
             finish = FinishReason::Cancelled;
@@ -1979,8 +1994,8 @@ where
         let mut catchup_ns = 0u64;
         let mut proposal_ns = 0u64;
         let verify_ns;
-        let mut sync_ns = 0u64;
-        let mut rollback_ns = 0u64;
+        let sync_ns;
+        let rollback_ns;
         let mut step_host_syncs = 0u64;
         if use_primary && !probed.is_empty() {
             let cu_clock = clock.as_ref().map(|c| c.now());
@@ -2118,8 +2133,7 @@ where
                     finish = FinishReason::Cancelled;
                     break;
                 }
-                let ver_clock = clock.as_ref().map(|c| c.now());
-                let (walk, kept_hidden, workspace) = tree_step(
+                let step = tree_step(
                     target,
                     cache,
                     &tree,
@@ -2129,8 +2143,12 @@ where
                     config,
                     sampler,
                     constraint.as_deref_mut(),
+                    clock.as_deref(),
                 )?;
-                verify_ns = elapsed_ns(ver_clock);
+                verify_ns = step.forward_ns;
+                sync_ns = step.walk_ns;
+                rollback_ns = step.commit_ns;
+                let (walk, kept_hidden, workspace) = (step.walk, step.kept_hidden, step.workspace);
                 step_host_syncs += 1;
                 if let (Some(c), Some(checkpoint)) = (constraint.as_mut(), checkpoint) {
                     c.rewind(checkpoint);
@@ -2280,6 +2298,7 @@ where
             report.accepted_tokens += accepted as u64;
         }
         release.advance(committed.len());
+        let mut commit_extra_ns = 0u64;
         if !demoted {
             if record_catchup {
                 if probed.is_empty() {
@@ -2311,6 +2330,7 @@ where
                 || probing
                 || (use_lookup && kind != ProposerKind::Mtp && controller.can_switch_to(kind))
             {
+                let commit_clock = clock.as_ref().map(|c| c.now());
                 proposer.commit(
                     target,
                     cur,
@@ -2318,6 +2338,7 @@ where
                     kept_hidden.as_ref(),
                     position + 1,
                 )?;
+                commit_extra_ns = elapsed_ns(commit_clock);
             }
             if keep_primary_hidden {
                 previous_hidden = match kept_hidden.as_ref() {
@@ -2328,6 +2349,12 @@ where
                 previous_hidden = None;
             }
         }
+        record_phase_step(
+            &mut stats.phase_timings,
+            verify_ns,
+            sync_ns,
+            rollback_ns.saturating_add(commit_extra_ns),
+        );
         let total_ns = elapsed_ns(step_started);
         let lookup_peek_len = if controller.is_adaptive()
             && !demoted
@@ -2412,11 +2439,13 @@ where
                     finish = FinishReason::Cancelled;
                     break;
                 }
+                let handoff_clock = clock.as_ref().map(|c| c.now());
                 let position = target.cache_len(cache) + position_delta;
                 let out = target.forward(cache, &cur_input, position, LogitsScope::Last, false)?;
                 stats.forwards += 1;
                 stats.verify_steps += 1;
                 let next = sampler.sample(&out.logits, &history, None)?;
+                record_phase_step(&mut stats.phase_timings, elapsed_ns(handoff_clock), 0, 0);
                 drop(out);
                 finish = pipelined_steps(
                     target,
@@ -2435,6 +2464,7 @@ where
                     should_stop,
                     delivered,
                     cancel,
+                    clock.as_deref(),
                     on_event,
                 )?;
                 break;
@@ -2464,13 +2494,40 @@ where
     Ok(run)
 }
 
+fn clock_elapsed_ns(clock: Option<&dyn DecodeClock>, started: Option<std::time::Duration>) -> u64 {
+    started.zip(clock).map_or(0, |(s, c)| {
+        u64::try_from(c.now().saturating_sub(s).as_nanos()).unwrap_or(u64::MAX)
+    })
+}
+
+fn record_phase_step(
+    timings: &mut Option<DecodePhaseTimings>,
+    target_verify_ns: u64,
+    decide_host_ns: u64,
+    commit_ns: u64,
+) {
+    if let Some(timings) = timings.as_mut() {
+        timings.record_step(target_verify_ns, decide_host_ns, commit_ns);
+    }
+}
+
+struct TreeStepOutcome {
+    walk: TreeWalk,
+    kept_hidden: Option<Array>,
+    workspace: u64,
+    forward_ns: u64,
+    walk_ns: u64,
+    commit_ns: u64,
+}
+
 /// One branching tree verify step (feature SW-F328): the tree forward, the walk from the anchor
 /// with `core_llm`'s tree rules — the per-row argmax for a plain greedy run, per-row host draws
 /// with the running history and constraint for a penalized or constrained one, recursive
 /// rejection sampling over each row's children for a stochastic one — then the target keeps only
 /// the accepted branch. Any failure after the forward returns the cache to the step start. The
 /// constraint is advanced along the accepted branch (the caller rewinds it). Returns the walk,
-/// the kept hidden rows `[1, 1 + accepted, hidden]` when asked, and the step's workspace bytes.
+/// the kept hidden rows `[1, 1 + accepted, hidden]` when asked, the step's workspace bytes, and
+/// split phase timings.
 #[allow(clippy::too_many_arguments)]
 fn tree_step<T: SpeculativeTarget + ?Sized>(
     target: &T,
@@ -2482,7 +2539,9 @@ fn tree_step<T: SpeculativeTarget + ?Sized>(
     config: &GenerationConfig,
     sampler: &mut dyn TokenSampler,
     constraint: Option<&mut (dyn RewindableConstraintMask + '_)>,
-) -> Result<(TreeWalk, Option<Array>, u64)> {
+    clock: Option<&dyn DecodeClock>,
+) -> Result<TreeStepOutcome> {
+    let f_clock = clock.map(|c| c.now());
     let inputs = TreeInputs::new(tree, anchor, base, position, target.tree_mask_dtype())?;
     let out = match target.forward_tree(cache, &inputs, wants_hidden) {
         Ok(out) => out,
@@ -2491,16 +2550,22 @@ fn tree_step<T: SpeculativeTarget + ?Sized>(
             return Err(e);
         }
     };
+    let forward_ns = clock_elapsed_ns(clock, f_clock);
     let workspace = inputs.mask.nbytes() as u64 + target.tree_workspace_bytes(cache);
-    let walk = tree_walk(&out.logits, tree, history, config, sampler, constraint)
-        .and_then(|walk| target.commit_tree(cache, base, &walk.path).map(|()| walk));
-    let walk = match walk {
+    let w_clock = clock.map(|c| c.now());
+    let walk = match tree_walk(&out.logits, tree, history, config, sampler, constraint) {
         Ok(walk) => walk,
         Err(e) => {
             target.abort_tree(cache, base)?;
             return Err(e);
         }
     };
+    let walk_ns = clock_elapsed_ns(clock, w_clock);
+    let c_clock = clock.map(|c| c.now());
+    if let Err(e) = target.commit_tree(cache, base, &walk.path) {
+        target.abort_tree(cache, base)?;
+        return Err(e);
+    }
     let kept_hidden = match out.hidden {
         Some(h) => {
             let rows = path_rows(&walk.path);
@@ -2508,7 +2573,15 @@ fn tree_step<T: SpeculativeTarget + ?Sized>(
         }
         None => None,
     };
-    Ok((walk, kept_hidden, workspace))
+    let commit_ns = clock_elapsed_ns(clock, c_clock);
+    Ok(TreeStepOutcome {
+        walk,
+        kept_hidden,
+        workspace,
+        forward_ns,
+        walk_ns,
+        commit_ns,
+    })
 }
 
 /// The tree decision over every row's logits `[1, rows, vocab]` (see [`tree_step`]).
@@ -2668,6 +2741,7 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized>(
     should_stop: Option<&dyn Fn() -> bool>,
     delivered: Option<&dyn Fn() -> bool>,
     cancel: &CancelFlag,
+    clock: Option<&dyn DecodeClock>,
     on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<FinishReason> {
     let PlainState {
@@ -2677,7 +2751,9 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized>(
         release,
     } = state;
     if let SampledToken::Device(id) = &pending {
+        let t0 = clock.map(|c| c.now());
         dispatch_token(id)?;
+        record_phase_step(&mut stats.phase_timings, clock_elapsed_ns(clock, t0), 0, 0);
     }
     // Until the caller has delivered its first token, every token is read back and emitted
     // before anything is enqueued behind it: the look-ahead's graph build and dispatch are host
@@ -2699,6 +2775,7 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized>(
             && pending.is_device()
             && generated.len() + 1 < config.max_new_tokens
         {
+            let t0 = clock.map(|c| c.now());
             let position = target.cache_len(cache) + position_delta;
             let out =
                 target.forward(cache, &pending.input()?, position, LogitsScope::Last, false)?;
@@ -2706,13 +2783,21 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized>(
             if let SampledToken::Device(id) = &next {
                 dispatch_token(id)?;
             }
+            record_phase_step(&mut stats.phase_timings, clock_elapsed_ns(clock, t0), 0, 0);
             stats.forwards += 1;
             stats.pipelined += 1;
             Some(next)
         } else {
             None
         };
+        let decide_clock = clock.map(|c| c.now());
         let token = pending.resolve()?;
+        record_phase_step(
+            &mut stats.phase_timings,
+            0,
+            clock_elapsed_ns(clock, decide_clock),
+            0,
+        );
         // The first read-back evaluated the prefill: its prompt-length logits retire here and
         // the post-prefill buffer release rides the first `advance` below.
         drop(retire_on_first_read.take());
@@ -2744,7 +2829,9 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized>(
                 // next request's prefill (sc-24446); the cache row it wrote is past
                 // `committed_cache_len`.
                 stats.discarded += 1;
+                let t0 = clock.map(|c| c.now());
                 drain_token(&ahead)?;
+                record_phase_step(&mut stats.phase_timings, clock_elapsed_ns(clock, t0), 0, 0);
             }
             return Ok(end);
         }
@@ -2753,6 +2840,7 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized>(
         pending = match ahead {
             Some(next) => next,
             None => {
+                let t0 = clock.map(|c| c.now());
                 let position = target.cache_len(cache) + position_delta;
                 let out = target.forward(
                     cache,
@@ -2768,6 +2856,7 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized>(
                 if let SampledToken::Device(id) = &next {
                     dispatch_token(id)?;
                 }
+                record_phase_step(&mut stats.phase_timings, clock_elapsed_ns(clock, t0), 0, 0);
                 next
             }
         };
@@ -2835,6 +2924,7 @@ fn report<T: SpeculativeTarget + ?Sized>(
         fallbacks: Vec::new(),
         tree_verify: stats.tree,
         draft_time: stats.draft_time,
+        phase_timings: stats.phase_timings,
     }
 }
 

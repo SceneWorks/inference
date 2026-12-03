@@ -2913,3 +2913,230 @@ class PrefixCheckpointsCampaignTests(unittest.TestCase):
             self.assertIn("### Adaptive speculative — candidate auto vs baseline auto", md)
             self.assertIn("140.0 vs 220.0", md)
             self.assertIn("mtp -> prompt_lookup", md)
+
+
+class Bf16AndProductionShapeCampaignTests(unittest.TestCase):
+    """SW-7352: BF16 + Q8 matrix planning and phase timing / sampler breakdown reporting."""
+
+    def setUp(self) -> None:
+        self.hub = Path(self.enterContext(tempfile.TemporaryDirectory())) / "hub"
+
+    def test_bf16_q8_and_production_shape_matrices_plan_and_refuse_invalid_rows(self) -> None:
+        bf16_pin = "hub:huihui-ai/Huihui-Qwen3.8-27B-abliterated@739e3c5b89849f6c238ce1e5b70008612ae42cdd"
+        mlx_q8_pin = "hub:SceneWorks/qwen3.8-27b-abliterated-mlx@310a42a672353c6465a69a243a2b8339320ec991/q8-full"
+        cuda_q8_pin = "hub:SceneWorks/qwen3.8-27b-abliterated-candle@f76e0088020724953fd129a0004fa78bd9fee8cc/q8-full"
+        h3_mlx_pin = "hub:SceneWorks/minimax-h3-image-pe@b0efd86df40968dcdcaebfbf4267ae1bce9431b5/q8-full"
+        dflash_pin = "hub:SceneWorks/qwen3.8-27b-dflash2@9030fabfb5e3ca0c5c180f84927af86aa9f9a2e9"
+        env = {campaign.HUB_ROOT_ENV: str(self.hub)}
+
+        mlx_matrix = {
+            "runner": "rw-starvector",
+            "rows": [
+                {
+                    "id": "mlx-bf16-prod",
+                    "snapshot": bf16_pin,
+                    "format": "bf16",
+                    "runs": ["epic"],
+                    "prompt_set": "qwen38_production",
+                    "options": ["off", "auto", REC_MTP],
+                    "memory_cap_gib": 96,
+                },
+                {
+                    "id": "mlx-q8-describer",
+                    "snapshot": mlx_q8_pin,
+                    "draft": dflash_pin,
+                    "format": "bf16",
+                    "runs": ["epic"],
+                    "prompt_set": "describer_json",
+                    "constraint": "json",
+                    "sampling": {"temperature": 0.4, "top_p": 0.9},
+                    "thinking": "off",
+                    "options": ["off", "auto", REC_BLOCK],
+                    "memory_cap_gib": 48,
+                },
+                {
+                    "id": "mlx-q8-h3",
+                    "snapshot": h3_mlx_pin,
+                    "format": "bf16",
+                    "runs": ["epic"],
+                    "prompt_set": "h3_expand",
+                    "constraint": "h3_expand_schema",
+                    "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+                    "thinking": "on",
+                    "options": ["off", "auto"],
+                    "memory_cap_gib": 48,
+                },
+            ],
+        }
+        mlx_plan = plan(mlx_matrix, env, "mlx")
+        self.assertEqual([r["id"] for r in mlx_plan["rows"]], ["mlx-bf16-prod", "mlx-q8-describer", "mlx-q8-h3"])
+        self.assertEqual(mlx_plan["rows"][0]["env"]["SPECULATIVE_BENCH_PROMPT_SET"], "qwen38_production")
+        self.assertEqual(mlx_plan["rows"][1]["env"]["SPECULATIVE_BENCH_CONSTRAINT"], "json")
+        self.assertEqual(mlx_plan["rows"][2]["env"]["SPECULATIVE_BENCH_CONSTRAINT"], "h3_expand_schema")
+        self.assertEqual(mlx_plan["asset_setup"], "hub-snapshots")
+        self.assertEqual(len(mlx_plan["hub_snapshots"]), 4)
+
+        cuda_matrix = {
+            "rows": [
+                {
+                    "id": "cuda-q8-prod",
+                    "snapshot": cuda_q8_pin,
+                    "draft": dflash_pin,
+                    "format": "bf16",
+                    "runs": ["epic"],
+                    "prompt_set": "qwen38_production",
+                    "options": ["off", "auto", REC_MTP, REC_BLOCK],
+                },
+                {
+                    "id": "cuda-bf16-condense",
+                    "snapshot": bf16_pin,
+                    "format": "bf16",
+                    "runs": ["epic"],
+                    "prompt_set": "condense",
+                    "constraint": "none",
+                    "sampling": {"temperature": 0.4, "top_p": 0.9},
+                    "thinking": "off",
+                    "options": ["off", "auto"],
+                },
+            ]
+        }
+        cuda_plan = plan(cuda_matrix, env, "cuda")
+        self.assertEqual(cuda_plan["rows"][0]["env"]["SPECULATIVE_BENCH_PROMPT_SET"], "qwen38_production")
+        self.assertEqual(cuda_plan["rows"][1]["env"]["SPECULATIVE_BENCH_PROMPT_SET"], "condense")
+        self.assertEqual(cuda_plan["rows"][1]["env"]["SPECULATIVE_BENCH_CONSTRAINT"], "none")
+
+        for bad in (
+            {"id": "bad-c", "snapshot": bf16_pin, "runs": ["epic"], "constraint": "yaml"},
+            {"id": "bad-base-ps", "snapshot": bf16_pin, "prompt_set": "describer_json"},
+            {"id": "bad-base-c", "snapshot": bf16_pin, "constraint": "json"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(campaign.MatrixError):
+                plan({"rows": [bad]}, env, "mlx")
+
+    def test_paths_and_compare_surface_phase_timings_and_sampler_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            def prod_row(prompt, prompt_class, requested, *, tok_s, wall, verify_ms, host_ms,
+                         commit_ms, draft_ms, sampler_path, constraint, proposer="none"):
+                row = path_row(
+                    prompt,
+                    prompt_class,
+                    requested,
+                    tok_s=tok_s,
+                    wall=wall,
+                    proposer=proposer,
+                    draft_ms=draft_ms,
+                )
+                for s in row["samples"]:
+                    s["target_verify_ms"] = verify_ms
+                    s["decide_host_ms"] = host_ms
+                    s["commit_ms"] = commit_ms
+                row["target_verify_ms"] = {"n": 2, "mean": verify_ms}
+                row["decide_host_ms"] = {"n": 2, "mean": host_ms}
+                row["commit_ms"] = {"n": 2, "mean": commit_ms}
+                row["draft_ms"] = None if draft_ms is None else {"n": 2, "mean": draft_ms}
+                row["sampler_path"] = sampler_path
+                row["sampler"] = sampler_path
+                row["constraint"] = constraint
+                row["adaptive_speculative"] = {
+                    "adaptive": requested == "auto",
+                    "candidates": ["mtp", "none"],
+                    "initial_proposer": "mtp" if requested == "auto" else "none",
+                    "initial_depth": 3 if requested == "auto" else 0,
+                    "final_proposer": "mtp" if requested == "auto" else "none",
+                    "final_depth": 3 if requested == "auto" else 0,
+                    "depth_changes": 0,
+                    "proposer_switches": 0,
+                    "plain_reason": None,
+                    "events": [],
+                    "cost": None,
+                }
+                return row
+
+            def make_doc(run, k):
+                doc = paths_document([
+                    prod_row("describer_json", "open_ended", "off",
+                             tok_s=38.0 + k, wall=410.0, verify_ms=340.0, host_ms=42.0,
+                             commit_ms=1.0, draft_ms=None, sampler_path="host:constraint",
+                             constraint="json"),
+                    prod_row("describer_json", "open_ended", "auto",
+                             tok_s=52.0 + k, wall=290.0, verify_ms=210.0, host_ms=38.0,
+                             commit_ms=6.0, draft_ms=22.0, sampler_path="host:constraint",
+                             constraint="json", proposer="mtp"),
+                ])
+                doc["sampling"] = {"temperature": 0.4, "top_p": 0.9}
+                doc["prompt_set"] = "describer_json"
+                doc["constraint"] = "json"
+                return doc
+
+            directory = write_campaign(
+                Path(td) / "prod-campaign",
+                [
+                    {
+                        "id": "bf16-describer",
+                        "runs": ["epic"],
+                        "process_repeats": 2,
+                        "document": make_doc,
+                        "snapshot": "/hub/models--huihui-ai--Huihui-Qwen3.8-27B-abliterated/snapshots/r",
+                        "env": {
+                            "SPECULATIVE_BENCH_PROMPT_SET": "describer_json",
+                            "SPECULATIVE_BENCH_CONSTRAINT": "json",
+                        },
+                    }
+                ],
+                lane="mlx",
+            )
+
+            pr = campaign.paths_report([directory])
+            self.assertEqual(pr["refusals"], [])
+            by_path = {s["path"]: s for s in pr["summary"]}
+            self.assertAlmostEqual(by_path["auto"]["target_verify_ms"], 210.0)
+            self.assertAlmostEqual(by_path["auto"]["decide_host_ms"], 38.0)
+            self.assertAlmostEqual(by_path["auto"]["commit_ms"], 6.0)
+            self.assertAlmostEqual(by_path["auto"]["draft_ms"], 22.0)
+            self.assertEqual(by_path["auto"]["sampler_paths"], ["host:constraint"])
+            self.assertEqual(by_path["off"]["draft_ms"], None)
+            self.assertAlmostEqual(by_path["off"]["target_verify_ms"], 340.0)
+            pmd = campaign.paths_markdown(pr)
+            self.assertIn("### Decode phase timings", pmd)
+            self.assertIn("host:constraint", pmd)
+            self.assertIn("prompt_set describer_json", pmd)
+
+            cmp_report = campaign.compare_campaigns([directory], LIVE_DEFAULTS)
+            self.assertEqual(len(cmp_report["phase_timings"]), 2)
+            auto_phase = next(p for p in cmp_report["phase_timings"] if p["option"] == "auto")
+            self.assertAlmostEqual(auto_phase["draft_ms"], 22.0)
+            self.assertAlmostEqual(auto_phase["target_verify_ms"], 210.0)
+            self.assertAlmostEqual(auto_phase["decide_host_ms"], 38.0)
+            self.assertAlmostEqual(auto_phase["commit_ms"], 6.0)
+            self.assertEqual(auto_phase["sampler_paths"], ["host:constraint"])
+            self.assertEqual(auto_phase["constraint"], "json")
+
+            ad = cmp_report["adaptive_speculative"][0]
+            self.assertAlmostEqual(ad["phase_timings"]["auto"]["target_verify_ms"], 210.0)
+            self.assertAlmostEqual(ad["phase_timings"]["off"]["decide_host_ms"], 42.0)
+            md = campaign.markdown_report(cmp_report)
+            self.assertIn("## Decode phase timings (SW-7352)", md)
+            self.assertIn("host:constraint", md)
+
+    def test_row_tier_normalizes_full_and_candle_tier_leaf_folders(self) -> None:
+        for path, fmt, expected in (
+            ("/hub/models--SceneWorks--qwen3.8-27b-abliterated-mlx/snapshots/r/q8-full", "bf16", "q8"),
+            ("/hub/models--SceneWorks--minimax-h3-image-pe/snapshots/r/candle-q8-full", "bf16", "q8"),
+            ("/hub/models--SceneWorks--qwen3.8-27b-abliterated-mlx/snapshots/r/q4-full", "bf16", "q4"),
+            ("/hub/models--SceneWorks--minimax-h3-image-pe/snapshots/r/candle-q4-full", "bf16", "q4"),
+            ("/hub/models--SceneWorks--minimax-h3-image-pe/snapshots/r/bf16", "bf16", "bf16"),
+            ("/hub/models--huihui-ai--Huihui-Qwen3.8-27B-abliterated/snapshots/r", "bf16", "bf16"),
+            ("/hub/models--huihui-ai--Huihui-Qwen3.8-27B-abliterated/snapshots/r", "q8", "q8"),
+        ):
+            proc = campaign.Process(
+                "c",
+                "r",
+                "epic",
+                0,
+                {},
+                {},
+                {"format": fmt, "snapshot": {"path": path}},
+            )
+            self.assertEqual(campaign.row_tier(proc), expected, (path, fmt))
+
+

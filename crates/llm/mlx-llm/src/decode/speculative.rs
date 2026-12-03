@@ -87,6 +87,8 @@ pub struct SpeculativeStats {
     pub tree: Option<core_llm::TreeVerifyReport>,
     /// The proposer's wall time (SW-7200); `None` when no proposer call ran.
     pub draft_time: Option<core_llm::DraftTime>,
+    /// Aggregated decode-loop phase wall times (SW-7352); `None` when untimed.
+    pub phase_timings: Option<core_llm::DecodePhaseTimings>,
 }
 
 /// Generate from `prompt_ids` with prompt-lookup speculative decoding, returning the output and

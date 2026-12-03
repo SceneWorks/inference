@@ -69,4 +69,6 @@ pub struct SpeculativeStats {
     pub tree_fallback: Option<&'static str>,
     /// The proposer's wall time (SW-7200); `None` when no proposer call ran.
     pub draft_time: Option<core_llm::DraftTime>,
+    /// Aggregated decode-loop phase wall times (SW-7352); `None` when untimed.
+    pub phase_timings: Option<core_llm::DecodePhaseTimings>,
 }
