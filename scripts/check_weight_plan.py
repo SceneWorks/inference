@@ -2,17 +2,17 @@
 """SW-6993 / WGT-1 / REG-1 / DEC-6 structural guard: declarative WeightPlan coverage & remap hygiene.
 
 Pure source/structural check (zero model execution, zero GPU, zero builds, zero measurement gates):
-1. Every active media provider crate registered in `mlx-gen-catalog` or `candle-gen-catalog`
-   (excluding documented embedder-only crates that register no `RouteRecord`) must own and wire a
-   declarative `src/weight_plan.rs` (or `src/weight_plan/mod.rs`) module referencing `WeightPlan`
-   and `ComponentPlan` in non-comment production code.
+1. Every active media/audio provider crate registered in `mlx-gen-catalog`, `candle-gen-catalog`,
+   or `candle-audio-catalog` (excluding documented embedder-only crates that register no
+   `RouteRecord`) must own and wire a declarative `src/weight_plan.rs` (or `src/weight_plan/mod.rs`)
+   module referencing `WeightPlan` and `ComponentPlan` in non-comment production code.
 2. No standalone ad-hoc family remap file (`comfyui.rs`, `ldm.rs`, `native_remap.rs`, `gguf.rs`)
-   under `crates/media/**` may bypass declarative `weight_plan`:
+   under `crates/media/**` or `crates/audio/**` may bypass declarative `weight_plan`:
    - its owning crate must carry a valid declarative `weight_plan` module, and
    - its non-comment production code must reference `weight_plan` / `KeyRules` /
-     `execute_*_weight_lifecycle` (the three caller-driven retained facades whose sibling
-     `loader.rs` / `pipeline.rs` drives `execute_*_weight_lifecycle` are explicitly verified
-     against their caller).
+     `execute_*_weight_lifecycle` / `execute_audio_*_lifecycle` / `compile_*_component_source`
+     (the three caller-driven retained facades whose sibling `loader.rs` / `pipeline.rs` drives
+     `execute_*_weight_lifecycle` are explicitly verified against their caller).
 """
 
 from __future__ import annotations
@@ -65,7 +65,11 @@ REMAP_FILENAMES = frozenset({"comfyui.rs", "ldm.rs", "native_remap.rs", "gguf.rs
 # Production-code markers proving a compatibility facade routes through declarative WeightPlan.
 WEIGHT_PLAN_FACADE_RE = re.compile(
     r"\b(?:weight_plan|KeyRules|execute_mlx_weight_lifecycle|execute_candle_weight_lifecycle"
-    r"|compile_mlx_component_source|compile_candle_component_source)\b"
+    r"|execute_audio_weight_lifecycle|execute_audio_weight_lifecycle_for_paths"
+    r"|execute_audio_weight_lifecycle_tracked|execute_audio_checkpoint_lifecycle"
+    r"|execute_audio_pth_weight_lifecycle|execute_yue2_safetensors_lifecycle"
+    r"|compile_mlx_component_source|compile_candle_component_source"
+    r"|compile_audio_component_source)\b"
 )
 
 # Existing retained facades whose crate's sibling loader/pipeline wraps them inside
@@ -200,10 +204,11 @@ def check(root: Path = ROOT) -> list[str]:
             violations.extend(_check_crate_weight_plan(crate_dir, crate_name, root))
 
     # 2. No standalone ad-hoc family remap file (`comfyui.rs`, `ldm.rs`, `native_remap.rs`,
-    #    `gguf.rs`) may bypass declarative `weight_plan`.
-    media_root = root / "crates" / "media"
-    if media_root.is_dir():
-        for path in sorted(media_root.rglob("*.rs")):
+    #    `gguf.rs`) under `crates/media` or `crates/audio` may bypass declarative `weight_plan`.
+    for scan_root in (root / "crates" / "media", root / "crates" / "audio"):
+        if not scan_root.is_dir():
+            continue
+        for path in sorted(scan_root.rglob("*.rs")):
             rel_parts = path.relative_to(root).parts
             if any(part in EXCLUDED_DIR_PARTS for part in rel_parts):
                 continue

@@ -156,8 +156,23 @@ fn text_encoder_shards(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn mmap_text_encoder_shards(shards: &[PathBuf], device: &Device) -> Result<VarBuilder<'static>> {
-    candle_audio::weights::mmap_var_builder(shards, DType::F32, device)
-        .map_err(|e| AudioError::Msg(format!("mmap text encoder shards: {e}")))
+    let plan = crate::weight_plan::moss_sfx_weight_plan();
+    let cancel = candle_audio::gen_core::CancelFlag::new();
+    let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+    let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+        &plan,
+        "text_encoder",
+        shards,
+        None,
+        &cancel,
+        &mut hooks,
+        || {
+            candle_audio::weights::mmap_var_builder(shards, DType::F32, device)
+                .map_err(AudioError::from)
+        },
+    )
+    .map_err(|e| AudioError::Msg(format!("mmap text encoder shards: {e}")))?;
+    Ok(vb)
 }
 
 impl MossSfxPipeline {

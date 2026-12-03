@@ -210,10 +210,10 @@ pub fn prepared_audio_execution_observer(
     let lifetimes = component_lifetimes_for_route(route);
     let strategy = match request_memory {
         Some(mem)
-            if mem.stage_residency
-                && contract_implements(&contract, MemoryStrategy::StagedResidency) =>
+            if mem.chunk_attention
+                && contract_implements(&contract, MemoryStrategy::BoundedAttention) =>
         {
-            MemoryStrategy::StagedResidency
+            MemoryStrategy::BoundedAttention
         }
         Some(mem)
             if mem.tile_vae_decode
@@ -222,17 +222,19 @@ pub fn prepared_audio_execution_observer(
             MemoryStrategy::BoundedDecode
         }
         Some(mem)
-            if mem.chunk_attention
-                && contract_implements(&contract, MemoryStrategy::BoundedAttention) =>
+            if mem.stage_residency
+                && contract_implements(&contract, MemoryStrategy::StagedResidency) =>
         {
-            MemoryStrategy::BoundedAttention
+            MemoryStrategy::StagedResidency
         }
         _ => MemoryStrategy::Resident,
     };
-    let effective_lifetimes = if strategy == MemoryStrategy::Resident {
-        lifetimes.as_resident()
-    } else {
+    let effective_lifetimes = if request_memory.is_some_and(|mem| mem.stage_residency)
+        && contract_implements(&contract, MemoryStrategy::StagedResidency)
+    {
         lifetimes
+    } else {
+        lifetimes.as_resident()
     };
     let tier = MemoryNumericTier {
         precision: spec.precision,

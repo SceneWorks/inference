@@ -101,9 +101,16 @@ pub fn execute_yue2_safetensors_lifecycle<T>(
     )
 }
 
+const YUE2_3B_ATTENTION_HEADS: u32 = 16;
+const YUE2_MIN_ATTENTION_SCORE_ELEMENTS: u32 =
+    YUE2_3B_ATTENTION_HEADS * (crate::protocol::CONTEXT as u32);
 const YUE2_DECODE_TILE_EDGES: &[u32] = &[256, 512, 1024];
-const YUE2_DECODE_OVERLAPS: &[u32] = &[16];
-const YUE2_ATTENTION_CHUNK_SIZES: &[u32] = &[256, 512, 1024];
+const YUE2_DECODE_OVERLAPS: &[u32] = &[crate::vae::DEFAULT_HALO_FRAMES as u32];
+const YUE2_ATTENTION_CHUNK_SIZES: &[u32] = &[
+    YUE2_MIN_ATTENTION_SCORE_ELEMENTS * 64,
+    YUE2_MIN_ATTENTION_SCORE_ELEMENTS * 128,
+    YUE2_MIN_ATTENTION_SCORE_ELEMENTS * (crate::nar::UPSTREAM_QUERY_TILE as u32),
+];
 const YUE2_LIFECYCLE_PHASES: &[MemoryPhase] = &[
     MemoryPhase::Conditioning,
     MemoryPhase::Denoise,
@@ -271,6 +278,89 @@ mod tests {
         assert_eq!(
             obs.execution().selection.strategy,
             MemoryStrategy::StagedResidency
+        );
+
+        let obs_r2 = candle_audio::residency::prepared_audio_execution_observer(
+            &r,
+            &spec,
+            Some(&candle_audio::residency::GenerationMemory {
+                stage_residency: true,
+                tile_vae_decode: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            obs_r2.execution().selection.strategy,
+            MemoryStrategy::BoundedDecode
+        );
+
+        let obs_r3 = candle_audio::residency::prepared_audio_execution_observer(
+            &r,
+            &spec,
+            Some(&candle_audio::residency::GenerationMemory {
+                stage_residency: true,
+                tile_vae_decode: true,
+                chunk_attention: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            obs_r3.execution().selection.strategy,
+            MemoryStrategy::BoundedAttention
+        );
+    }
+
+    #[test]
+    fn yue2_contract_representative_selections_are_accepted_by_provider_memory_options() {
+        let r = route();
+        let mut spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from("/nonexistent-yue2")));
+        spec.offload_policy = OffloadPolicy::Sequential;
+        let contract = r.memory_contract_for_route(&spec).unwrap();
+        let tier = candle_audio::residency::MemoryNumericTier {
+            precision: spec.precision,
+            quant: spec.quantize,
+            component_precision_floors: &[],
+        };
+        let base = crate::provider::engine_options(&spec);
+        let attention = (YUE2_3B_ATTENTION_HEADS as usize, crate::protocol::CONTEXT);
+
+        // R1: StagedResidency
+        let sel_r1 = contract
+            .representative_selection(MemoryStrategy::StagedResidency, tier, false)
+            .unwrap();
+        let mem_r1 = contract.generation_memory(&sel_r1);
+        let opts_r1 = crate::provider::memory_options(mem_r1.as_ref(), &base, attention)
+            .unwrap()
+            .expect("R1 yields EngineOptions");
+        assert!(opts_r1.nar.offload_ar);
+
+        // R2: BoundedDecode
+        let sel_r2 = contract
+            .representative_selection(MemoryStrategy::BoundedDecode, tier, false)
+            .unwrap();
+        let mem_r2 = contract.generation_memory(&sel_r2);
+        let opts_r2 = crate::provider::memory_options(mem_r2.as_ref(), &base, attention)
+            .unwrap()
+            .expect("R2 yields EngineOptions");
+        assert_eq!(opts_r2.decode.halo_frames, crate::vae::DEFAULT_HALO_FRAMES);
+        assert_eq!(
+            opts_r2.decode.core_frames(),
+            Some(YUE2_DECODE_TILE_EDGES[0] as usize)
+        );
+
+        // R3: BoundedAttention
+        let sel_r3 = contract
+            .representative_selection(MemoryStrategy::BoundedAttention, tier, false)
+            .unwrap();
+        let mem_r3 = contract.generation_memory(&sel_r3);
+        let opts_r3 = crate::provider::memory_options(mem_r3.as_ref(), &base, attention)
+            .unwrap()
+            .expect("R3 yields EngineOptions");
+        assert_eq!(
+            opts_r3.nar.query_tile,
+            crate::nar::QueryTile::ScoreElements(YUE2_ATTENTION_CHUNK_SIZES[0] as usize)
         );
     }
 }

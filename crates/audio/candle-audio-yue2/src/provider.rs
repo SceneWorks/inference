@@ -66,7 +66,8 @@
 //! | `attention_chunk_size` | with `chunk_attention` only: at most this many score elements (`heads × rows × keys`) per attention call ([`QueryTile::ScoreElements`]); it must hold a row at the model's full context, `heads × positions` ([`Yue2Engine::attention_bounds`]) |
 //! | `tile_vae_decode` | the halo/crop tiled decode (the production path) |
 //! | `decode_tile_edge` | with `tile_vae_decode` only: the tile core in **latent frames**, `1..=1024` (one frame is 1920 samples, 40 ms). [`DecodeOptions::for_memory_budget_gib`]`(b)`[`.core_frames()`](DecodeOptions::core_frames) is the core for a decode memory budget of `b` GiB |
-//! | anything else | `stream_transformer_blocks`, the transformer window, `decode_overlap` and calibration fault injection are refused as `Unsupported`; the execution domains are refused by the shared floor |
+//! | `decode_overlap` | with `tile_vae_decode` only: must equal [`crate::vae::DEFAULT_HALO_FRAMES`] (`16`); any other overlap value is refused as `Unsupported` |
+//! | anything else | `stream_transformer_blocks`, the transformer window and calibration fault injection are refused as `Unsupported`; the execution domains are refused by the shared floor |
 //!
 //! # Results and progress
 //!
@@ -616,7 +617,6 @@ pub fn memory_options(
             "memory.transformer_window_component",
             transformer_window_component.is_some(),
         ),
-        ("memory.decode_overlap", decode_overlap.is_some()),
         ("memory.graph_eval_cadence", graph_eval_cadence.is_some()),
         ("memory.ffn_chunk", ffn_chunk.is_some()),
         ("memory.cfg_batching", cfg_batching.is_some()),
@@ -630,7 +630,7 @@ pub fn memory_options(
             return Err(refuse(
                 field,
                 "YuE2 honours stage_residency, chunk_attention / attention_chunk_size and \
-                 tile_vae_decode / decode_tile_edge only",
+                 tile_vae_decode / decode_tile_edge (fixed 16-frame halo overlap) only",
             ));
         }
     }
@@ -643,6 +643,20 @@ pub fn memory_options(
         return Err(invalid(
             "memory.decode_tile_edge is read only with memory.tile_vae_decode",
         ));
+    }
+    if let Some(overlap) = decode_overlap {
+        if !tile_vae_decode {
+            return Err(invalid(
+                "memory.decode_overlap is read only with memory.tile_vae_decode",
+            ));
+        }
+        let fixed_halo = crate::vae::DEFAULT_HALO_FRAMES as u32;
+        if overlap != fixed_halo {
+            return Err(refuse(
+                "memory.decode_overlap",
+                &format!("YuE2 uses a fixed {fixed_halo}-frame VAE halo overlap (got {overlap})"),
+            ));
+        }
     }
     let query_tile = match (chunk_attention, attention_chunk_size) {
         (false, _) => base.nar.query_tile,

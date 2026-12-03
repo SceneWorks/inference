@@ -195,6 +195,54 @@ class WeightPlanGuardTests(unittest.TestCase):
         self.assertEqual(len(violations), 2, violations)
         self.assertTrue(all("[missing-weight-plan]" in v for v in violations))
 
+    def test_audio_adhoc_remap_files_fail_and_audio_lifecycle_helpers_pass(self) -> None:
+        for filename in ("comfyui.rs", "ldm.rs", "native_remap.rs", "gguf.rs"):
+            with self.subTest(filename=filename, mode="audio_no_weight_plan"):
+                root = self.tree(
+                    {
+                        f"crates/audio/candle-audio-rogue/src/{filename}": (
+                            "pub fn remap(k: &str) -> String { k.to_owned() }\n"
+                        ),
+                    }
+                )
+                violations = guard.check(root)
+                self.assertEqual(len(violations), 1, violations)
+                self.assertIn("[adhoc-remap-bypass]", violations[0])
+                self.assertIn("candle-audio-rogue", violations[0])
+
+            with self.subTest(filename=filename, mode="audio_unmigrated"):
+                root = self.tree(
+                    {
+                        "crates/audio/candle-audio-rogue/src/lib.rs": "pub mod weight_plan;\n",
+                        "crates/audio/candle-audio-rogue/src/weight_plan.rs": VALID_WEIGHT_PLAN_RS,
+                        f"crates/audio/candle-audio-rogue/src/{filename}": (
+                            "pub fn remap(k: &str) -> String { k.to_owned() }\n"
+                        ),
+                    }
+                )
+                violations = guard.check(root)
+                self.assertEqual(len(violations), 1, violations)
+                self.assertIn("[adhoc-remap-bypass]", violations[0])
+
+        for marker in (
+            "execute_audio_weight_lifecycle",
+            "execute_audio_checkpoint_lifecycle",
+            "execute_audio_pth_weight_lifecycle",
+            "execute_yue2_safetensors_lifecycle",
+            "compile_audio_component_source",
+        ):
+            with self.subTest(marker=marker):
+                root = self.tree(
+                    {
+                        "crates/audio/candle-audio-good/src/lib.rs": "pub mod weight_plan;\n",
+                        "crates/audio/candle-audio-good/src/weight_plan.rs": VALID_WEIGHT_PLAN_RS,
+                        "crates/audio/candle-audio-good/src/native_remap.rs": (
+                            f"pub fn load() {{ let _ = {marker}; }}\n"
+                        ),
+                    }
+                )
+                self.assertEqual(guard.check(root), [])
+
 
 if __name__ == "__main__":
     unittest.main()

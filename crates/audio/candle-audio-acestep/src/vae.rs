@@ -250,8 +250,23 @@ fn read_prefixed_tensors(
     device: &Device,
     prefix: &str,
 ) -> Result<HashMap<String, Tensor>> {
-    let source = candle_audio::weights::AudioCheckpoint::open(path, device)?;
-    let out = source.coefficients(DType::F32, device, |key| key.starts_with(prefix))?;
+    let plan = crate::weight_plan::acestep_weight_plan();
+    let cancel = candle_audio::gen_core::CancelFlag::new();
+    let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+    let paths = [path.to_path_buf()];
+    let (out, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+        &plan,
+        "vae",
+        &paths,
+        None,
+        &cancel,
+        &mut hooks,
+        || {
+            let source = candle_audio::weights::AudioCheckpoint::open(path, device)?;
+            let out = source.coefficients(DType::F32, device, |key| key.starts_with(prefix))?;
+            Ok(out)
+        },
+    )?;
     if out.is_empty() {
         return Err(AudioError::Msg(format!(
             "{}: no {prefix}* tensors — not an ACE-Step Oobleck VAE checkpoint",

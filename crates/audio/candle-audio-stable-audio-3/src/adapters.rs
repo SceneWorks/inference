@@ -852,17 +852,24 @@ pub fn apply_adapter_ops(base: &Tensor, ops: &[AdapterOp]) -> Result<Tensor> {
 }
 
 /// Fold a stack of ops into one [`AdaptLinear`] in strict request order via the shared
-/// [`AdaptLinear::fold_dense_ordered`] seam (`WGT-3`, `SW-7018`).
+/// [`fold_ordered_adapters`] seam (`WGT-3`, `SW-7018`). Accumulates the full stack in `F32`
+/// before casting back to the base weight's original dtype once so `BF16`/`F16` stacked adapters
+/// (including `-xs` SVD variants) remain bit-identical to [`apply_adapter_ops`] and PyTorch.
 pub fn apply_adapter_ops_to_linear(linear: &mut AdaptLinear, ops: &[AdapterOp]) -> Result<()> {
     if ops.is_empty() {
         return Ok(());
     }
+    let base_weight = linear.try_weight()?;
+    let original_dtype = base_weight.dtype();
+    let bias = linear.bias().cloned();
     let (out_features, in_features) = linear.base_shape();
+    let mut weight = base_weight.to_dtype(DType::F32)?;
     for op in ops {
-        let current = linear.try_weight()?.to_dtype(DType::F32)?;
-        let fold_op = build_ordered_fold_op(&current, op, out_features, in_features)?;
-        linear.fold_dense_ordered(&[fold_op])?;
+        let fold_op = build_ordered_fold_op(&weight, op, out_features, in_features)?;
+        weight = fold_ordered_adapters(&weight, &[fold_op])?;
     }
+    let folded = weight.to_dtype(original_dtype)?;
+    linear.replace_dense_base(candle_nn::Linear::new(folded, bias));
     Ok(())
 }
 
@@ -1803,5 +1810,127 @@ mod invocation_tests {
             w_ab,
             ab_again.try_weight().unwrap().to_vec2::<f32>().unwrap()
         );
+    }
+
+    #[test]
+    fn adapt_linear_bf16_multi_adapter_stack_matches_apply_adapter_ops_bit_for_bit() {
+        let dev = Device::Cpu;
+        let base_f32 = Tensor::from_vec(
+            vec![
+                1.13f32, -0.47, 0.29, 0.81, -0.63, 1.41, -0.17, 0.53, 0.37, -0.91, 1.27, -0.23,
+                -0.73, 0.19, 0.67, 1.09,
+            ],
+            (4, 4),
+            &dev,
+        )
+        .unwrap();
+        let base_bf16 = base_f32.to_dtype(DType::BF16).unwrap();
+        let bias_bf16 = Tensor::from_vec(vec![0.125f32, -0.375, 0.5, -0.25], (4,), &dev)
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap();
+
+        let dora = AdapterOp {
+            kind: AdapterType::DoraRows,
+            effective_scale: 0.75,
+            rank: 2,
+            module: AdapterModule {
+                a: Some(
+                    Tensor::from_vec(
+                        vec![0.21f32, -0.14, 0.33, 0.08, -0.19, 0.27, -0.05, 0.31],
+                        (2, 4),
+                        &dev,
+                    )
+                    .unwrap(),
+                ),
+                b: Some(
+                    Tensor::from_vec(
+                        vec![0.18f32, -0.22, 0.09, 0.35, -0.26, 0.11, 0.29, -0.17],
+                        (4, 2),
+                        &dev,
+                    )
+                    .unwrap(),
+                ),
+                m: None,
+                magnitude_r: Some(
+                    Tensor::from_vec(vec![1.73f32, 1.49, 1.61, 1.83], (4,), &dev).unwrap(),
+                ),
+                magnitude_c: None,
+            },
+            adapter_index: 0,
+        };
+        let dora_xs = AdapterOp {
+            kind: AdapterType::DoraColsXs,
+            effective_scale: 0.5,
+            rank: 2,
+            module: AdapterModule {
+                a: None,
+                b: None,
+                m: Some(Tensor::from_vec(vec![0.37f32, -0.29, 0.13, 0.41], (2, 2), &dev).unwrap()),
+                magnitude_r: None,
+                magnitude_c: Some(
+                    Tensor::from_vec(vec![1.55f32, 1.29, 1.71, 1.43], (4,), &dev).unwrap(),
+                ),
+            },
+            adapter_index: 1,
+        };
+        let bora = AdapterOp {
+            kind: AdapterType::Bora,
+            effective_scale: 0.65,
+            rank: 2,
+            module: AdapterModule {
+                a: Some(
+                    Tensor::from_vec(
+                        vec![-0.13f32, 0.25, -0.31, 0.17, 0.29, -0.07, 0.19, -0.23],
+                        (2, 4),
+                        &dev,
+                    )
+                    .unwrap(),
+                ),
+                b: Some(
+                    Tensor::from_vec(
+                        vec![-0.15f32, 0.31, 0.24, -0.18, 0.12, -0.27, -0.09, 0.22],
+                        (4, 2),
+                        &dev,
+                    )
+                    .unwrap(),
+                ),
+                m: None,
+                magnitude_r: Some(
+                    Tensor::from_vec(vec![1.33f32, 1.67, 1.41, 1.59], (4,), &dev).unwrap(),
+                ),
+                magnitude_c: Some(
+                    Tensor::from_vec(vec![1.21f32, 1.53, 1.37, 1.47], (4,), &dev).unwrap(),
+                ),
+            },
+            adapter_index: 2,
+        };
+        let stack = [dora, dora_xs, bora];
+
+        let expected = apply_adapter_ops(&base_bf16, &stack).unwrap();
+        let mut linear = AdaptLinear::new(base_bf16.clone(), Some(bias_bf16.clone()));
+        apply_adapter_ops_to_linear(&mut linear, &stack).unwrap();
+
+        let actual = linear.try_weight().unwrap();
+        assert_eq!(actual.dtype(), DType::BF16);
+        let to_bits = |t: &Tensor| -> Vec<u32> {
+            t.to_dtype(DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        };
+        assert_eq!(
+            to_bits(actual),
+            to_bits(&expected),
+            "BF16 stacked multi-adapter fold (DoRA + -xs + BoRA) must be bit-identical to apply_adapter_ops"
+        );
+        let preserved_bias = linear.bias().expect("bias must be preserved");
+        assert_eq!(preserved_bias.dtype(), DType::BF16);
+        assert_eq!(to_bits(preserved_bias), to_bits(&bias_bf16));
     }
 }

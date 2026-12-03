@@ -18,12 +18,12 @@ pub fn acestep_dit_component_plan() -> ComponentPlan {
     audio_component_plan(
         "dit",
         true,
-        None,
+        Some("transformer"),
         "acestep-v15-dit-candle-v1",
         PlannedDtype::Bf16,
         ComponentTier::dense_only(
             "acestep-dit-dense-floor",
-            "ACE-Step v1.5 turbo DiT + condition encoder load dense/native weights",
+            "ACE-Step v1.5 turbo DiT loads dense/native weights",
         ),
         BlockLayout::IndexedBlocks {
             prefix: "decoder.layers.".into(),
@@ -34,11 +34,27 @@ pub fn acestep_dit_component_plan() -> ComponentPlan {
     )
 }
 
+pub fn acestep_condition_encoder_component_plan() -> ComponentPlan {
+    audio_component_plan(
+        "condition_encoder",
+        true,
+        Some("condition_encoder"),
+        "acestep-condition-encoder-candle-v1",
+        PlannedDtype::Bf16,
+        ComponentTier::dense_only(
+            "acestep-condition-encoder-dense-floor",
+            "ACE-Step v1.5 condition encoder loads dense/native weights",
+        ),
+        BlockLayout::Monolithic,
+        &[],
+    )
+}
+
 pub fn acestep_text_encoder_component_plan() -> ComponentPlan {
     audio_component_plan(
         "text_encoder",
         true,
-        Some("Qwen3-Embedding-0.6B"),
+        Some("text_encoder"),
         "acestep-qwen3-0-6b-candle-v1",
         PlannedDtype::Bf16,
         ComponentTier::dense_only(
@@ -70,14 +86,49 @@ pub fn acestep_vae_component_plan() -> ComponentPlan {
     )
 }
 
+pub fn acestep_audio_tokenizer_component_plan() -> ComponentPlan {
+    audio_component_plan(
+        "audio_tokenizer",
+        false,
+        Some("audio_tokenizer"),
+        "acestep-audio-tokenizer-candle-v1",
+        PlannedDtype::F32,
+        ComponentTier::dense_only(
+            "acestep-audio-tokenizer-f32-floor",
+            "ACE-Step Cover FSQ audio tokenizer runs dense in F32",
+        ),
+        BlockLayout::Monolithic,
+        &[],
+    )
+}
+
+pub fn acestep_audio_token_detokenizer_component_plan() -> ComponentPlan {
+    audio_component_plan(
+        "audio_token_detokenizer",
+        false,
+        Some("audio_token_detokenizer"),
+        "acestep-audio-token-detokenizer-candle-v1",
+        PlannedDtype::F32,
+        ComponentTier::dense_only(
+            "acestep-audio-token-detokenizer-f32-floor",
+            "ACE-Step Cover FSQ audio token detokenizer runs dense in F32",
+        ),
+        BlockLayout::Monolithic,
+        &[],
+    )
+}
+
 /// Complete declarative [`WeightPlan`] for ACE-Step v1.5 turbo.
 pub fn acestep_weight_plan() -> WeightPlan {
     WeightPlan::new(
         "acestep_v15_turbo_candle",
         vec![
             acestep_dit_component_plan(),
+            acestep_condition_encoder_component_plan(),
             acestep_text_encoder_component_plan(),
             acestep_vae_component_plan(),
+            acestep_audio_tokenizer_component_plan(),
+            acestep_audio_token_detokenizer_component_plan(),
         ],
     )
 }
@@ -116,14 +167,30 @@ mod tests {
     #[test]
     fn acestep_route_carries_valid_weight_plan_and_memory_contract() {
         let r = route();
-        r.structure
-            .weight_plan
-            .plan
-            .as_ref()
-            .unwrap()
-            .validate_definition()
-            .unwrap();
+        let plan = r.structure.weight_plan.plan.as_ref().unwrap();
+        plan.validate_definition().unwrap();
         assert!(r.structure.memory_contract.is_some());
         candle_audio::gen_core::verify_route_conformance(&r).unwrap();
+
+        let expected = [
+            ("dit", Some("transformer"), true),
+            ("condition_encoder", Some("condition_encoder"), true),
+            ("text_encoder", Some("text_encoder"), true),
+            ("vae", Some("vae"), true),
+            ("audio_tokenizer", Some("audio_tokenizer"), false),
+            (
+                "audio_token_detokenizer",
+                Some("audio_token_detokenizer"),
+                false,
+            ),
+        ];
+        assert_eq!(plan.components.len(), expected.len());
+        for (id, subdir, required) in expected {
+            let comp = plan
+                .component(id)
+                .unwrap_or_else(|| panic!("missing ACE-Step component '{id}'"));
+            assert_eq!(comp.subdir.as_deref(), subdir, "subdir mismatch for '{id}'");
+            assert_eq!(comp.required, required, "required mismatch for '{id}'");
+        }
     }
 }

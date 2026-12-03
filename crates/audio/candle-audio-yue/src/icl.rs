@@ -250,7 +250,22 @@ impl XcodecEncoder {
     /// (HuBERT — the checkpoint's copy, which upstream's `load_state_dict` puts over the
     /// `semantic_ckpts` one) and quantizer 0's codebook. The decoder half is never paged in.
     pub fn load(checkpoint: &Path, device: &Device) -> Result<Self, AudioError> {
-        let source = candle_audio::weights::AudioCheckpoint::open(checkpoint, device)?;
+        let plan = crate::weight_plan::yue_weight_plan();
+        let cancel = candle_audio::gen_core::CancelFlag::new();
+        let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+        let paths = [checkpoint.to_path_buf()];
+        let (source, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+            &plan,
+            "xcodec_vocos",
+            &paths,
+            None,
+            &cancel,
+            &mut hooks,
+            || {
+                candle_audio::weights::AudioCheckpoint::open(checkpoint, device)
+                    .map_err(AudioError::from)
+            },
+        )?;
         let names = source.names();
         let vb = source.builder(candle_audio::candle_core::DType::F32, device);
         let load = |name: &str| {

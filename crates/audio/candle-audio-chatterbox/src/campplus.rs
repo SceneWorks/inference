@@ -650,10 +650,24 @@ impl Campplus {
             )));
         }
         let device = candle_audio::default_device()?;
-        let vb = candle_audio::weights::mmap_var_builder(
+        let plan = crate::weight_plan::chatterbox_weight_plan();
+        let cancel = candle_audio::gen_core::CancelFlag::new();
+        let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+            &plan,
+            "s3gen",
             std::slice::from_ref(&path),
-            DType::F32,
-            &device,
+            None,
+            &cancel,
+            &mut hooks,
+            || {
+                candle_audio::weights::mmap_var_builder(
+                    std::slice::from_ref(&path),
+                    DType::F32,
+                    &device,
+                )
+                .map_err(AudioError::from)
+            },
         )?;
         Ok(Self::new(vb, device)?)
     }

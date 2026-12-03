@@ -245,10 +245,19 @@ pub(crate) fn open_verified(
         config_path,
         |__model_input_path| std::fs::read_to_string(__model_input_path)
     )?;
-    // The snapshot's verified weights file; the mapping lives only for the duration of the
-    // caller's load (every tensor is copied out in `dtype`).
-    let vb = candle_audio::weights::mmap_var_builder(&[weights], dtype, device)
-        .map_err(backend("open weights"))?;
+    // The snapshot's verified weights file; routed through the shared WeightPlan 10-stage
+    // lifecycle driver (`SW-7018`). The mapping lives only for the duration of the caller's load
+    // (every tensor is copied out in `dtype`).
+    let (vb, _receipt) = crate::weight_plan::execute_yue2_safetensors_lifecycle(
+        "mot_backbone",
+        weights.to_path_buf(),
+        None,
+        || {
+            candle_audio::weights::mmap_var_builder(&[weights], dtype, device)
+                .map_err(candle_audio::AudioError::from)
+        },
+    )
+    .map_err(|e| gen_core::Error::Msg(format!("open weights: {e}")))?;
     Ok(VerifiedLmFiles {
         config_json,
         loader: Loader::new(vb, None),

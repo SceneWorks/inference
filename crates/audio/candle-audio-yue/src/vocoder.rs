@@ -178,8 +178,23 @@ impl VocosUpsampler {
 /// widths read from the tensors and the hop fixed at [`SAMPLES_PER_FRAME`].
 pub fn load_decoder(checkpoint: &Path, device: &Device) -> Result<Vocos, AudioError> {
     let err = |m: String| AudioError::Msg(format!("vocos {}: {m}", checkpoint.display()));
-    let source = candle_audio::weights::AudioCheckpoint::open(checkpoint, device)
-        .map_err(|e| err(e.to_string()))?;
+    let plan = crate::weight_plan::yue_weight_plan();
+    let cancel = candle_audio::gen_core::CancelFlag::new();
+    let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+    let paths = [checkpoint.to_path_buf()];
+    let (source, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+        &plan,
+        "xcodec_vocos",
+        &paths,
+        None,
+        &cancel,
+        &mut hooks,
+        || {
+            candle_audio::weights::AudioCheckpoint::open(checkpoint, device)
+                .map_err(AudioError::from)
+        },
+    )
+    .map_err(|e| err(e.to_string()))?;
     let [dim, input_channels, _]: [usize; 3] = source
         .shape("backbone.embed.weight")?
         .try_into()

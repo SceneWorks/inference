@@ -504,21 +504,38 @@ impl XyTokenizerCodec {
     pub fn load(ckpt: &Path) -> Result<Self> {
         let device = candle_audio::default_device()?;
         let resolved = candle_audio::weights::checkpoint_file(ckpt.to_owned());
-        if candle_audio::weights::is_safetensors(&resolved) {
-            let vb =
-                candle_audio::weights::normalized_state_builder(&resolved, DType::F32, &device)?;
-            let vb = if vb.contains_tensor("generator.quantizer.quantizers.0.codebook") {
-                vb.pp("generator")
-            } else {
-                vb
-            };
-            return Self::from_var_builder(vb, device);
-        }
-        let tensors = load_decode_tensors(ckpt)?
-            .into_iter()
-            .map(|(k, v)| Ok((k, v.to_device(&device)?)))
-            .collect::<Result<HashMap<_, _>>>()?;
-        let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
+        let plan = crate::weight_plan::moss_tts_weight_plan();
+        let cancel = candle_audio::gen_core::CancelFlag::new();
+        let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+            &plan,
+            "codec",
+            std::slice::from_ref(&resolved),
+            None,
+            &cancel,
+            &mut hooks,
+            || {
+                if candle_audio::weights::is_safetensors(&resolved) {
+                    let vb = candle_audio::weights::normalized_state_builder(
+                        &resolved,
+                        DType::F32,
+                        &device,
+                    )?;
+                    let vb = if vb.contains_tensor("generator.quantizer.quantizers.0.codebook") {
+                        vb.pp("generator")
+                    } else {
+                        vb
+                    };
+                    Ok(vb)
+                } else {
+                    let tensors = load_decode_tensors(ckpt)?
+                        .into_iter()
+                        .map(|(k, v)| Ok((k, v.to_device(&device)?)))
+                        .collect::<Result<HashMap<_, _>>>()?;
+                    Ok(VarBuilder::from_tensors(tensors, DType::F32, &device))
+                }
+            },
+        )?;
         Self::from_var_builder(vb, device)
     }
 

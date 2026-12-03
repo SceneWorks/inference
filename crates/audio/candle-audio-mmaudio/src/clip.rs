@@ -833,8 +833,22 @@ pub fn load_from_pth(weights: &Path, device: &Device) -> Result<DfnClipEncoder> 
             weights.display()
         )));
     }
-    let vb = candle_audio::weights::state_builder(weights, None, DType::F32, device)
-        .map_err(AudioError::from)?;
+    let plan = crate::weight_plan::mmaudio_weight_plan();
+    let cancel = candle_audio::gen_core::CancelFlag::new();
+    let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+    let paths = [weights.to_path_buf()];
+    let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+        &plan,
+        "clip",
+        &paths,
+        None,
+        &cancel,
+        &mut hooks,
+        || {
+            candle_audio::weights::state_builder(weights, None, DType::F32, device)
+                .map_err(AudioError::from)
+        },
+    )?;
     DfnClipEncoder::load(vb, device.clone()).map_err(AudioError::from)
 }
 
