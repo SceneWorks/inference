@@ -2528,6 +2528,21 @@ pub enum Pass0ConditioningRequirement {
     RequiresEdit,
 }
 
+/// Structural classification of a `Modality::Audio` route row between newly adopted
+/// diffusion/flow runner routes retained for `ENG-16` (`FEAT-2` chained denoise) acceptance
+/// and non-diffusion/AR rows (`SW-7021`, `ENG-14`, `E4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioRecipeRowClassification {
+    /// Audio diffusion/flow route backed by a pre-load `RenderPlan` runner and
+    /// `trajectory_observer`, structurally retained for `ENG-16` (`FEAT-2`) chained-denoise
+    /// qualification once multi-pass audio chaining ships (`has_render_plan == true`).
+    DiffusionFlowRunnerRetainedForEng16,
+    /// Non-diffusion / AR synthesis driver (`has_render_plan == false`), explicitly kept outside
+    /// diffusion recipe and `FEAT-2` chained-denoise acceptance.
+    NonDiffusionTokenDriver,
+}
+
 /// Structural facts of a route derived weights-free from [`ModelDescriptor`] and its optional
 /// [`RenderPlanRegistration`] (HOOK-2 / HOOK-4).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2569,10 +2584,43 @@ impl FeatureRouteStructure {
         self.supports_bounded_attention
     }
 
+    /// Whether this route is a diffusion/flow audio route backed by a pre-load `RenderPlan`
+    /// runner (`SW-7019` / `SW-7021`).
+    pub const fn supports_audio_denoise_runner(&self) -> bool {
+        matches!(self.modality, Modality::Audio) && self.has_render_plan
+    }
+
+    /// Whether this audio route is structurally retained for `ENG-16` (`FEAT-2` chained denoise)
+    /// acceptance under the `IMPLEMENTATION_PLAN.md` sequencing rule (`SW-7021` / `ENG-14`).
+    pub const fn is_retained_for_eng16_audio_chain_acceptance(&self) -> bool {
+        self.supports_audio_denoise_runner()
+    }
+
+    /// Classify an audio route between diffusion/flow runner rows retained for `ENG-16`
+    /// (`FEAT-2`) and non-diffusion/AR rows, returning `None` for non-audio routes (`SW-7021`).
+    pub const fn audio_recipe_row_classification(&self) -> Option<AudioRecipeRowClassification> {
+        if !matches!(self.modality, Modality::Audio) {
+            return None;
+        }
+        Some(if self.has_render_plan {
+            AudioRecipeRowClassification::DiffusionFlowRunnerRetainedForEng16
+        } else {
+            AudioRecipeRowClassification::NonDiffusionTokenDriver
+        })
+    }
+
     /// Derive structural route facts purely from a primary [`crate::RouteRecord`] declaration
     /// without any hardcoded model-ID table or string-matching heuristics (`HOOK-4`, `AP5`, `REG-2`).
     pub fn from_route_record(record: &crate::RouteRecord) -> Self {
-        record.to_feature_route_structure()
+        let mut structure = record.to_feature_route_structure();
+        if matches!(record.modality, Modality::Audio | Modality::Vector) {
+            structure.supports_bounded_attention = record
+                .structure
+                .residency
+                .request_memory_strategies
+                .contains(&crate::MemoryStrategy::BoundedAttention);
+        }
+        structure
     }
 
     /// Derive structural route facts from a [`ModelDescriptor`] and its optional pre-load
@@ -2581,27 +2629,32 @@ impl FeatureRouteStructure {
         descriptor: &ModelDescriptor,
         render_plan: Option<&RenderPlanRegistration>,
     ) -> Self {
+        let is_audio_route = descriptor.modality == Modality::Audio;
         let mut has_render_plan = render_plan.is_some();
         let mut has_packed_image_trajectory = false;
         let mut pass0_conditioning = classify_descriptor_pass0_conditioning(descriptor);
         let mut default_executed_steps = None;
-        let mut pixel_stride = descriptor
-            .capabilities
-            .size_floor
-            .explicit_size_multiple()
-            .or_else(|| {
-                descriptor
-                    .denoiser_output_latent_space
-                    .map(|space| match space.patch_layout {
-                        LatentPatchLayout::Packed { patch_width, .. } => {
-                            u32::from(space.spatial_compression.width)
-                                * u32::from(patch_width.max(1))
-                        }
-                        LatentPatchLayout::Unpacked => {
-                            u32::from(space.spatial_compression.width) * 2
-                        }
-                    })
-            });
+        let mut pixel_stride = if is_audio_route {
+            None
+        } else {
+            descriptor
+                .capabilities
+                .size_floor
+                .explicit_size_multiple()
+                .or_else(|| {
+                    descriptor
+                        .denoiser_output_latent_space
+                        .map(|space| match space.patch_layout {
+                            LatentPatchLayout::Packed { patch_width, .. } => {
+                                u32::from(space.spatial_compression.width)
+                                    * u32::from(patch_width.max(1))
+                            }
+                            LatentPatchLayout::Unpacked => {
+                                u32::from(space.spatial_compression.width) * 2
+                            }
+                        })
+                })
+        };
         let mut token_width = None;
 
         if let Some(planner) = render_plan {
@@ -2620,14 +2673,47 @@ impl FeatureRouteStructure {
             match (planner.compile)(&base_spec, &noise_req) {
                 Ok(Some(plan)) => {
                     has_render_plan = true;
-                    has_packed_image_trajectory = true;
                     pass0_conditioning = Pass0ConditioningRequirement::NoiseStartSupported;
                     default_executed_steps = u32::try_from(plan.executed_steps()).ok();
-                    pixel_stride = Some(plan.pixel_stride());
-                    token_width = Some(plan.token_width());
+                    if plan.is_audio() || is_audio_route {
+                        has_packed_image_trajectory = false;
+                        pixel_stride = None;
+                        token_width = None;
+                    } else {
+                        has_packed_image_trajectory = true;
+                        pixel_stride = Some(plan.pixel_stride());
+                        token_width = Some(plan.token_width());
+                    }
                 }
                 Ok(None) => {
                     has_render_plan = false;
+                }
+                Err(_) if is_audio_route => {
+                    // Probe VideoSync audio routes (e.g. MMAudio 16k/44k) with >= 18 frames @ 25 fps
+                    // (0.72 s >= 0.68 s Synchformer window floor) without fabricating image geometry.
+                    if descriptor.capabilities.accepts(ConditioningKind::VideoSync) {
+                        let sync_req = GenerationRequest {
+                            fps: Some(25),
+                            conditioning: vec![Conditioning::VideoSync {
+                                frames: vec![
+                                    Image {
+                                        width: 2,
+                                        height: 2,
+                                        pixels: vec![0; 12],
+                                    };
+                                    18
+                                ],
+                            }],
+                            ..noise_req
+                        };
+                        if let Ok(Some(plan)) = (planner.compile)(&base_spec, &sync_req) {
+                            has_render_plan = true;
+                            has_packed_image_trajectory = false;
+                            default_executed_steps = u32::try_from(plan.executed_steps()).ok();
+                            pixel_stride = None;
+                            token_width = None;
+                        }
+                    }
                 }
                 Err(_) => {
                     // Probe conditioned trajectories (Control, then Reference/Identity/Edit) to derive
@@ -2650,7 +2736,7 @@ impl FeatureRouteStructure {
                     };
                     if let Ok(Some(plan)) = (planner.compile)(&control_spec, &control_req) {
                         has_render_plan = true;
-                        has_packed_image_trajectory = true;
+                        has_packed_image_trajectory = !plan.is_audio();
                         pass0_conditioning = Pass0ConditioningRequirement::RequiresControl;
                         default_executed_steps = u32::try_from(plan.executed_steps()).ok();
                         pixel_stride = Some(plan.pixel_stride());
@@ -2687,7 +2773,7 @@ impl FeatureRouteStructure {
                             .or_else(|| (planner.compile)(&ref_spec, &ref_req).ok().flatten());
                         if let Some(plan) = compiled_ref {
                             has_render_plan = true;
-                            has_packed_image_trajectory = true;
+                            has_packed_image_trajectory = !plan.is_audio();
                             pass0_conditioning =
                                 match classify_descriptor_pass0_conditioning(descriptor) {
                                     Pass0ConditioningRequirement::RequiresEdit => {
@@ -2810,6 +2896,21 @@ fn classify_descriptor_pass0_conditioning(
     } else {
         Pass0ConditioningRequirement::NoiseStartSupported
     }
+}
+
+fn non_visual_modality_refusal(
+    route: &FeatureRouteStructure,
+    feature_id: &str,
+) -> Option<Vec<FeatureInapplicabilityReason>> {
+    matches!(route.modality, Modality::Audio | Modality::Vector).then(|| {
+        vec![FeatureInapplicabilityReason {
+            code: FeatureInapplicabilityCode::UnsupportedModality,
+            message: format!(
+                "route '{}' has modality {:?}; {feature_id} applies only to visual routes",
+                route.route_id, route.modality
+            ),
+        }]
+    })
 }
 
 /// Typed machine-readable code explaining why a [`FeatureSpec`] does not apply to a route (HOOK-4).
@@ -3571,6 +3672,7 @@ impl FeatureSpec for LowResStartFeature {
                     route.route_id, route.modality
                 ),
             });
+            return reasons;
         }
         if !route.has_render_plan {
             reasons.push(FeatureInapplicabilityReason {
@@ -3843,6 +3945,9 @@ impl FeatureSpec for HiresFixFeature {
         &self,
         route: &FeatureRouteStructure,
     ) -> Vec<FeatureInapplicabilityReason> {
+        if let Some(reasons) = non_visual_modality_refusal(route, Self::ID) {
+            return reasons;
+        }
         let mut reasons = Vec::new();
         if !route.has_render_plan {
             reasons.push(FeatureInapplicabilityReason {
@@ -4014,6 +4119,9 @@ impl FeatureSpec for KreaMultiphaseFeature {
         &self,
         route: &FeatureRouteStructure,
     ) -> Vec<FeatureInapplicabilityReason> {
+        if let Some(reasons) = non_visual_modality_refusal(route, Self::ID) {
+            return reasons;
+        }
         let mut reasons = Vec::new();
         if !route.has_render_plan {
             reasons.push(FeatureInapplicabilityReason {
@@ -4217,6 +4325,9 @@ impl FeatureSpec for WanExpertSwitchFeature {
         &self,
         route: &FeatureRouteStructure,
     ) -> Vec<FeatureInapplicabilityReason> {
+        if let Some(reasons) = non_visual_modality_refusal(route, Self::ID) {
+            return reasons;
+        }
         let mut reasons = Vec::new();
         if !route.supports_expert_switching {
             reasons.push(FeatureInapplicabilityReason {
@@ -4349,6 +4460,9 @@ impl FeatureSpec for PagFeature {
         &self,
         route: &FeatureRouteStructure,
     ) -> Vec<FeatureInapplicabilityReason> {
+        if let Some(reasons) = non_visual_modality_refusal(route, Self::ID) {
+            return reasons;
+        }
         let mut reasons = Vec::new();
         if !route.supports_pag {
             reasons.push(FeatureInapplicabilityReason {
@@ -4471,6 +4585,9 @@ impl FeatureSpec for InertPhaseSplitFeature {
         &self,
         route: &FeatureRouteStructure,
     ) -> Vec<FeatureInapplicabilityReason> {
+        if let Some(reasons) = non_visual_modality_refusal(route, Self::ID) {
+            return reasons;
+        }
         let mut reasons = Vec::new();
         if !route.has_render_plan {
             reasons.push(FeatureInapplicabilityReason {
@@ -8222,5 +8339,263 @@ mod tests {
             ),
             Err(Error::Unsupported(_))
         ));
+    }
+
+    /// SW-7021 (`ENG-14`, `E4`): Audio routes evaluate cleanly across all 11 features without
+    /// stale `missing_render_plan` or false image-trajectory flags, compile `VideoSync`
+    /// probes when needed, restrict `bounded_attention` on audio to declared `BoundedAttention`
+    /// routes, and classify diffusion/flow runner rows for `ENG-16` retention vs non-diffusion AR.
+    #[test]
+    fn sw7021_audio_recipe_classification_and_feature_applicability() {
+        use crate::render::{AudioPassPricing, AudioPassSpec, AudioScheduleDirection, AudioStream};
+        use crate::route::{
+            AdapterSurface, AudioSurface, LatentCodecDeclaration, ModelBinding, ProductLimits,
+            ResidencySurface, RouteBindings, RouteDefaults, RouteRecord, RouteStructure,
+            SamplingSurface, SeedAndBatchSemantics, SeedScheme, WeightPlanDeclaration,
+            WeightSourceKind,
+        };
+        use crate::{MemoryStrategy, StepSupport};
+
+        fn stub_audio_plan(
+            desc: &ModelDescriptor,
+            req: &GenerationRequest,
+            steps: usize,
+        ) -> RenderPlan {
+            let stream = AudioStream {
+                sample_rate: 44_100,
+                channels: 2,
+                latent_frames: 64,
+                latent_channels: 64,
+                output_duration_secs: 3.0,
+                denoised_duration_secs: 3.0,
+            };
+            let pricing = AudioPassPricing::flow_euler(steps, 1, &stream).expect("valid pricing");
+            RenderPlan::audio(
+                desc,
+                req,
+                AudioPassSpec {
+                    sampler: "flow-match-euler",
+                    scheduler: "rf-linear",
+                    direction: AudioScheduleDirection::Descending,
+                    sigmas: (0..=steps)
+                        .map(|i| 1.0 - (i as f32 / steps as f32))
+                        .collect(),
+                    executed_steps: steps,
+                    guidance: 1.0,
+                    stream,
+                    pricing,
+                },
+            )
+            .expect("valid stub audio plan")
+        }
+
+        fn dummy_audio_load(_spec: &LoadSpec) -> Result<Box<dyn crate::Generator>> {
+            Err(Error::Unsupported("stub load".into()))
+        }
+
+        fn t2a_desc() -> ModelDescriptor {
+            t2a_route().compute_descriptor()
+        }
+
+        fn t2a_compile(spec: &LoadSpec, req: &GenerationRequest) -> Result<Option<RenderPlan>> {
+            Ok(Some(stub_audio_plan(&t2a_desc(), req, 8).bind_load(spec)))
+        }
+
+        fn t2a_route() -> RouteRecord {
+            RouteRecord {
+                route_id: "sample_audio_flow",
+                family: "sample_audio",
+                backend: "candle",
+                modality: Modality::Audio,
+                mac_only: false,
+                structure: RouteStructure {
+                    sampling: SamplingSurface {
+                        samplers: vec!["flow-match-euler"],
+                        ..Default::default()
+                    },
+                    denoiser: ModelBinding::family_model(crate::FamilyModelSpec::new(
+                        "sample_audio_dit",
+                    )),
+                    latent_codec: LatentCodecDeclaration {
+                        codec_id: Some("sample_audio_vae"),
+                        ..Default::default()
+                    }
+                    .with_tiling_law(&crate::latent_codec::AUDIO_CODEC_TILING_LAW),
+                    adapters: AdapterSurface::unsupported(),
+                    residency: ResidencySurface::default(),
+                    weight_plan: WeightPlanDeclaration {
+                        source_kind: WeightSourceKind::SnapshotDirectory,
+                        ..Default::default()
+                    },
+                    audio: AudioSurface {
+                        sample_rates: vec![44_100],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                limits: ProductLimits {
+                    min_size: 0,
+                    max_size: 0,
+                    supported_steps: StepSupport::Range { min: 1, max: 50 },
+                    ..Default::default()
+                },
+                seed_and_batch: SeedAndBatchSemantics {
+                    seed_scheme: SeedScheme::DeterministicOffset,
+                    max_count: 1,
+                    supports_prompt_batch: false,
+                },
+                defaults: RouteDefaults {
+                    steps: Some(8),
+                    sampler: Some("flow-match-euler"),
+                    audio_sample_rate: Some(44_100),
+                    ..Default::default()
+                },
+                bindings: RouteBindings::generator(t2a_desc, dummy_audio_load)
+                    .with_render_plan(t2a_compile),
+            }
+        }
+
+        fn vsync_desc() -> ModelDescriptor {
+            vsync_route().compute_descriptor()
+        }
+
+        fn vsync_compile(spec: &LoadSpec, req: &GenerationRequest) -> Result<Option<RenderPlan>> {
+            let Some(Conditioning::VideoSync { frames }) = req.conditioning.first() else {
+                return Err(Error::Unsupported("VideoSync required".into()));
+            };
+            if frames.len() < 18 {
+                return Err(Error::Unsupported("clip too short".into()));
+            }
+            Ok(Some(
+                stub_audio_plan(&vsync_desc(), req, 25).bind_load(spec),
+            ))
+        }
+
+        fn vsync_route() -> RouteRecord {
+            let mut r = t2a_route();
+            r.route_id = "sample_audio_vsync";
+            r.structure.conditioning.kinds = vec![ConditioningKind::VideoSync];
+            r.defaults.steps = Some(25);
+            r.bindings = RouteBindings::generator(vsync_desc, dummy_audio_load)
+                .with_render_plan(vsync_compile);
+            r
+        }
+
+        let registry = FeatureRegistry::standard();
+
+        // 1. Both text-to-audio and VideoSync routes match between from_route_record and from_descriptor_and_plan.
+        for (route, compile_fn) in [
+            (
+                t2a_route(),
+                t2a_compile as fn(&LoadSpec, &GenerationRequest) -> Result<Option<RenderPlan>>,
+            ),
+            (
+                vsync_route(),
+                vsync_compile as fn(&LoadSpec, &GenerationRequest) -> Result<Option<RenderPlan>>,
+            ),
+        ] {
+            let desc = route.compute_descriptor();
+            let planner = RenderPlanRegistration {
+                provider_id: route.route_id,
+                compile: compile_fn,
+            };
+            let from_record = FeatureRouteStructure::from_route_record(&route);
+            let from_desc = FeatureRouteStructure::from_descriptor_and_plan(&desc, Some(&planner));
+
+            assert!(from_record.has_render_plan);
+            assert!(from_desc.has_render_plan);
+            assert!(!from_record.has_packed_image_trajectory);
+            assert!(!from_desc.has_packed_image_trajectory);
+            assert_eq!(from_record.pixel_stride, None);
+            assert_eq!(from_desc.pixel_stride, None);
+            assert_eq!(from_record.token_width, None);
+            assert_eq!(from_desc.token_width, None);
+            assert!(!from_record.supports_bounded_attention);
+            assert!(!from_desc.supports_bounded_attention);
+            assert_eq!(
+                from_record.default_executed_steps,
+                from_desc.default_executed_steps
+            );
+            assert!(from_record.supports_audio_denoise_runner());
+            assert!(from_record.is_retained_for_eng16_audio_chain_acceptance());
+            assert_eq!(
+                from_record.audio_recipe_row_classification(),
+                Some(AudioRecipeRowClassification::DiffusionFlowRunnerRetainedForEng16)
+            );
+
+            let apps = registry.evaluate_route(&from_record);
+            assert!(apps["trajectory_observer"].applicable);
+            for visual_id in [
+                LowResStartFeature::ID,
+                HiresFixFeature::ID,
+                KreaMultiphaseFeature::ID,
+                WanExpertSwitchFeature::ID,
+                PagFeature::ID,
+                InertPhaseSplitFeature::ID,
+            ] {
+                assert!(!apps[visual_id].applicable, "{visual_id} must refuse audio");
+                assert_eq!(
+                    apps[visual_id]
+                        .reasons
+                        .iter()
+                        .map(|r| r.code)
+                        .collect::<Vec<_>>(),
+                    vec![FeatureInapplicabilityCode::UnsupportedModality],
+                    "{visual_id} must report only UnsupportedModality on audio"
+                );
+            }
+            assert!(!apps[BoundedDecodeFeature::ID].applicable);
+            assert_eq!(
+                apps[BoundedDecodeFeature::ID].reasons[0].code,
+                FeatureInapplicabilityCode::SinglePassDecodeOnly
+            );
+            assert!(!apps[BoundedAttentionFeature::ID].applicable);
+            assert_eq!(
+                apps[BoundedAttentionFeature::ID].reasons[0].code,
+                FeatureInapplicabilityCode::MissingBoundedAttentionSupport
+            );
+            assert!(!apps[HeadChunkedAttentionFeature::ID].applicable);
+            assert_eq!(
+                apps[HeadChunkedAttentionFeature::ID].reasons[0].code,
+                FeatureInapplicabilityCode::MissingBoundedAttentionSupport
+            );
+            assert!(!apps[BlockResidencyFeature::ID].applicable);
+            assert_eq!(
+                apps[BlockResidencyFeature::ID].reasons[0].code,
+                FeatureInapplicabilityCode::MissingStreamableBlockLayout
+            );
+        }
+
+        // 2. Non-diffusion audio route without vs with BoundedAttention (`yue2` pattern).
+        let mut ar_route = t2a_route();
+        ar_route.route_id = "sample_audio_ar";
+        ar_route.structure.denoiser = ModelBinding::non_diffusion("ar_tts");
+        ar_route.bindings.render_plan = None;
+        let ar_struct = FeatureRouteStructure::from_route_record(&ar_route);
+        assert!(!ar_struct.supports_audio_denoise_runner());
+        assert!(!ar_struct.is_retained_for_eng16_audio_chain_acceptance());
+        assert_eq!(
+            ar_struct.audio_recipe_row_classification(),
+            Some(AudioRecipeRowClassification::NonDiffusionTokenDriver)
+        );
+        let ar_apps = registry.evaluate_route(&ar_struct);
+        assert!(!ar_apps[TrajectoryObserverFeature::ID].applicable);
+        assert_eq!(
+            ar_apps[TrajectoryObserverFeature::ID].reasons[0].code,
+            FeatureInapplicabilityCode::MissingRenderPlan
+        );
+        assert!(!ar_apps[BoundedAttentionFeature::ID].applicable);
+
+        ar_route.structure.residency.request_memory_strategies =
+            &[MemoryStrategy::BoundedAttention];
+        let ar_r3_apps = registry.evaluate_route_record(&ar_route);
+        assert!(ar_r3_apps[BoundedAttentionFeature::ID].applicable);
+        assert!(ar_r3_apps[HeadChunkedAttentionFeature::ID].applicable);
+
+        // 3. Non-audio route returns None from audio_recipe_row_classification.
+        assert_eq!(
+            synthetic_full_route().audio_recipe_row_classification(),
+            None
+        );
     }
 }
