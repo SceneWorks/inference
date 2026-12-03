@@ -30,7 +30,9 @@ pub use runtime_catalog::{
 // A `candle-llm` flash build never captures CUDA graphs, for any model (SenseNova-Loop-9B decodes ~6x
 // slower). Cargo unifies features, so one media crate forwarding `candle-llm/flash-attn` does that to
 // the whole bundle. Checked at compile time because pull requests compile this lane but do not run it.
-#[cfg(not(feature = "flash-attn"))]
+// `model-inference-proof` is exempt: CI lints every proof recipe in one graph, and one of them selects
+// `candle-llm/flash-attn` itself to prove the refusal.
+#[cfg(not(any(feature = "flash-attn", feature = "model-inference-proof")))]
 const _: () = assert!(
     !candle_llm::FLASH_ATTN_COMPILED,
     "a dependency enables `candle-llm/flash-attn`, which turns CUDA graphs off for every language model"
