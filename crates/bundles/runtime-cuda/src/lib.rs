@@ -622,6 +622,18 @@ mod tests {
         );
     }
 
+    /// The media lane's flash kernels must not reach the language models' build: a `candle-llm` flash
+    /// build refuses CUDA graphs, silently, for every model (SenseNova-Loop-9B decodes ~6x slower).
+    /// Any crate in the bundle that forwards `candle-llm/flash-attn` unifies it in and fails here.
+    #[cfg(not(feature = "flash-attn"))]
+    #[test]
+    fn media_flash_attention_leaves_cuda_graphs_on_for_language_models() {
+        assert_eq!(
+            candle_llm::device::CudaStreamKind::resolve(None, true),
+            candle_llm::device::CudaStreamKind::Own
+        );
+    }
+
     /// The CUDA bundle surfaces the NVFP4 FP4 tier (epic 11037, sc-11042 Option A). Pins the
     /// platform difference vs. the CPU/MLX runtimes, which do not (no FP4 hardware / no compute win).
     #[cfg(feature = "media")]

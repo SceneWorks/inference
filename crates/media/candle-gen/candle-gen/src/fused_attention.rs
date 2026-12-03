@@ -74,8 +74,10 @@
 //! candle-flash-attn launches on CUDA stream 0 (the legacy default stream). candle-gen's devices
 //! are built by `Device::new_cuda`, which uses the context's default stream, so the kernel is
 //! ordered against every other op the media lane issues. A device created on its *own*
-//! non-blocking stream (`Device::new_cuda_with_stream`, which only candle-llm's graph runner uses)
-//! would NOT be ordered against it; no media provider builds one.
+//! non-blocking stream (`Device::new_cuda_with_stream`) would NOT be ordered against it. No media
+//! provider builds one, but candle-llm's graph runner does and its vision towers call the same
+//! shared helpers, so such a device is refused ([`FlashRefusal::OwnStream`]) and takes the
+//! materialized path.
 //!
 //! # Cancellation
 //!
@@ -401,6 +403,39 @@ mod tests {
     }
 
     #[test]
+    fn a_device_on_its_own_stream_refuses_the_stream_zero_kernel() {
+        assert_eq!(
+            elig(
+                true,
+                FlashDevice::OwnStream,
+                DType::BF16,
+                &H3,
+                &H3,
+                &H3,
+                false
+            ),
+            AttentionKernel::Budgeted(FlashRefusal::OwnStream)
+        );
+        assert_eq!(
+            elig(true, SM120, DType::BF16, &H3, &H3, &H3, false),
+            AttentionKernel::Flash
+        );
+    }
+
+    /// The classification the rule above rests on, on real devices: `candle-llm` hands these shared
+    /// helpers tensors on a stream of its own whenever CUDA graphs are on.
+    #[cfg(feature = "flash-attn")]
+    #[test]
+    fn flash_device_tells_an_own_stream_device_from_the_legacy_one() {
+        let (Ok(legacy), Ok(own)) = (Device::new_cuda(0), Device::new_cuda_with_stream(0)) else {
+            eprintln!("skipped: no CUDA device");
+            return;
+        };
+        assert!(matches!(flash_device(&legacy), FlashDevice::Cuda { .. }));
+        assert_eq!(flash_device(&own), FlashDevice::OwnStream);
+    }
+
+    #[test]
     fn the_h3_dit_shape_takes_the_fused_kernel_in_bf16_and_f16() {
         assert_eq!(pick(DType::BF16, &H3, &H3, false), AttentionKernel::Flash);
         assert_eq!(pick(DType::F16, &H3, &H3, false), AttentionKernel::Flash);
@@ -652,7 +687,7 @@ mod tests {
         use AttentionKernel::Budgeted;
         use FlashRefusal as R;
         type Field = fn(&AttentionPathCounts) -> u64;
-        let cases: [(AttentionKernel, Field); 16] = [
+        let cases: [(AttentionKernel, Field); 17] = [
             (AttentionKernel::Flash, |c| c.flash),
             (Budgeted(R::NotCompiled), |c| c.not_compiled),
             (Budgeted(R::NotCuda), |c| c.not_cuda),
@@ -671,6 +706,7 @@ mod tests {
             (Budgeted(R::GradTracked), |c| c.grad_tracked),
             (Budgeted(R::Materialized), |c| c.materialized),
             (Budgeted(R::Materialized), |c| c.materialized),
+            (Budgeted(R::OwnStream), |c| c.own_stream),
         ];
         for (kernel, field) in cases {
             let before = attention_path_counts();
