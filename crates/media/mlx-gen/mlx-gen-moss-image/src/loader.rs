@@ -978,11 +978,7 @@ impl Sources {
                     ));
                 }
             } else {
-                model.install_distillation_lora(
-                    &lora,
-                    128,
-                    mode == MossImageAcceleration::Turbo4Bf16,
-                )?;
+                model.install_distillation_lora(&lora, 128, mode.rounds_lora_residual())?;
             }
             lora.materialize_accessed()?;
             if !lora.unused_keys().is_empty() {

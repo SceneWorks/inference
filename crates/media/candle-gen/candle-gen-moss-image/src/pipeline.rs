@@ -87,7 +87,7 @@ impl Renderer {
         };
         let mut transformer =
             Transformer::load(&base, Geometry::from(&sources.config), adapter.as_ref())?;
-        if mode == MossImageAcceleration::Turbo4Bf16 {
+        if mode.rounds_lora_residual() {
             transformer.keep_low_rank_in_base_dtype();
         }
         let dataspace = if matches!(mode, MossImageAcceleration::Dmd(_)) {
