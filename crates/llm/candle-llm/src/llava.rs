@@ -463,18 +463,21 @@ impl LlavaProvider {
     /// `spec.quantize` (or the snapshot's persisted `quantization` block) quantizes the language
     /// decoder's projections; the vision tower and projector stay dense.
     pub fn load(spec: &LoadSpec) -> CoreResult<Self> {
+        let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
+        spec.verify_source_pins()?;
         if spec.adapter.is_some() {
             return Err(CoreError::Unsupported(
                 "candle-llava does not support LoRA adapters (`LoadSpec::adapter`)".into(),
             ));
         }
         let requested = requested_quantization(spec)?;
-        let dir = Path::new(&spec.source);
+        let dir = spec.source_path();
         let device = select_eager_device().map_err(to_core)?;
         let model = LlavaModel::from_dir_with(dir, &device, requested).map_err(to_core)?;
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
         // `eos_token_ids` always returns a non-empty model-specific set or the Llama-3 fallback.
         let stop_tokens = crate::provider::eos_token_ids(dir);
+        spec.verify_source_pins()?;
         Ok(Self {
             descriptor: descriptor(),
             model,
@@ -788,7 +791,7 @@ fn load_registered(spec: &LoadSpec) -> CoreResult<Box<dyn TextLlm>> {
 /// signature — a nested `text_config` (the language decoder) plus a `vision_config` (the SigLIP
 /// tower) — which [`LlavaConfig::from_json`] requires. Never opens a safetensors shard.
 pub fn can_load(spec: &LoadSpec) -> bool {
-    can_load_with(Path::new(&spec.source), |path| {
+    can_load_with(spec.source_path(), |path| {
         std::fs::read_to_string(path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())

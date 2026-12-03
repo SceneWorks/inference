@@ -68,7 +68,16 @@ pub fn assemble_capabilities_export(
         .map(|audio| export_routes_from_registry(audio, &control_required))
         .unwrap_or_default();
 
-    let feature_routes = export_feature_routes(catalog.media());
+    let mut feature_routes = export_feature_routes(catalog.media());
+    if let Some(audio) = catalog.audio() {
+        for (id, route) in export_feature_routes(audio) {
+            let previous = feature_routes.insert(id, route);
+            debug_assert!(
+                previous.is_none(),
+                "validated RuntimeCatalog must enforce cross-lane feature_route uniqueness"
+            );
+        }
+    }
 
     let mut llm_models = BTreeMap::new();
     for reg in catalog.text().registrations() {
@@ -571,4 +580,196 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
         }
     }
     std::fs::write(path, bytes).map_err(|err| format!("failed to write {}: {err}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AudioLane;
+    use gen_core::{
+        AudioSurface, Capabilities, ConditioningKind, FeatureRouteRegistration, Generator,
+        LatentCodecDeclaration, LoadSpec, Modality, ModelBinding, ModelDescriptor, ProductLimits,
+        ProviderRegistryBuilder, RenderPlan, RouteBindings, RouteDefaults, RouteRecord,
+        RouteStructure, SamplingSurface, SeedAndBatchSemantics, SeedScheme, WeightPlanDeclaration,
+        WeightSourceKind,
+    };
+
+    fn candle_backend() -> &'static str {
+        "candle"
+    }
+
+    fn mlx_backend() -> &'static str {
+        "mlx"
+    }
+
+    fn cannot_prepare(_: &core_llm::PrepareSpec) -> bool {
+        false
+    }
+
+    fn never_prepare(_: &core_llm::PrepareSpec) -> core_llm::Result<core_llm::PrepareReport> {
+        Err(core_llm::Error::Msg("unused".into()))
+    }
+
+    fn empty_text() -> core_llm::Result<core_llm::TextLlmRegistry> {
+        core_llm::TextLlmRegistryBuilder::new().build()
+    }
+
+    fn preparers_for(
+        backend_fn: fn() -> &'static str,
+    ) -> core_llm::Result<core_llm::SnapshotPreparerRegistry> {
+        core_llm::SnapshotPreparerRegistryBuilder::new()
+            .register(core_llm::SnapshotPreparerRegistration {
+                backend: backend_fn,
+                can_prepare: cannot_prepare,
+                prepare: never_prepare,
+            })
+            .build()
+    }
+
+    fn dummy_load(_: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
+        Err(gen_core::Error::Unsupported("unused".into()))
+    }
+
+    fn dummy_compile(
+        _: &LoadSpec,
+        _: &gen_core::GenerationRequest,
+    ) -> gen_core::Result<Option<RenderPlan>> {
+        Ok(None)
+    }
+
+    fn audio_parent_desc() -> ModelDescriptor {
+        audio_parent_route().compute_descriptor()
+    }
+
+    fn audio_child_desc() -> ModelDescriptor {
+        ModelDescriptor {
+            encoder_contract: None,
+            denoiser_output_latent_space: None,
+            required_components: &[],
+            control_kinds: None,
+            id: "test_audio_flow_edit",
+            family: "test_audio",
+            backend: "candle",
+            modality: Modality::Audio,
+            capabilities: Capabilities {
+                conditioning: vec![ConditioningKind::AudioEdit],
+                samplers: vec!["flow-match-euler"],
+                ..Default::default()
+            },
+        }
+    }
+
+    fn audio_parent_route() -> RouteRecord {
+        RouteRecord {
+            route_id: "test_audio_flow",
+            family: "test_audio",
+            backend: "candle",
+            modality: Modality::Audio,
+            mac_only: false,
+            structure: RouteStructure {
+                sampling: SamplingSurface {
+                    samplers: vec!["flow-match-euler"],
+                    ..Default::default()
+                },
+                denoiser: ModelBinding::family_model(gen_core::FamilyModelSpec::new(
+                    "test_audio_dit",
+                )),
+                latent_codec: LatentCodecDeclaration {
+                    codec_id: Some("test_audio_vae"),
+                    ..Default::default()
+                }
+                .with_tiling_law(&gen_core::latent_codec::AUDIO_CODEC_TILING_LAW),
+                weight_plan: WeightPlanDeclaration {
+                    source_kind: WeightSourceKind::SnapshotDirectory,
+                    ..Default::default()
+                },
+                audio: AudioSurface {
+                    sample_rates: vec![44_100],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            limits: ProductLimits::default(),
+            seed_and_batch: SeedAndBatchSemantics {
+                seed_scheme: SeedScheme::DeterministicOffset,
+                max_count: 1,
+                supports_prompt_batch: false,
+            },
+            defaults: RouteDefaults {
+                steps: Some(8),
+                sampler: Some("flow-match-euler"),
+                audio_sample_rate: Some(44_100),
+                ..Default::default()
+            },
+            bindings: RouteBindings::generator(audio_parent_desc, dummy_load)
+                .with_render_plan(dummy_compile),
+        }
+    }
+
+    #[test]
+    fn assemble_capabilities_export_includes_audio_feature_routes_and_keeps_audioless_empty() {
+        let audio_registry = ProviderRegistryBuilder::new()
+            .register_route(audio_parent_route())
+            .register_feature_route(FeatureRouteRegistration {
+                route_id: "test_audio_flow_edit",
+                parent_provider_id: Some("test_audio_flow"),
+                descriptor: audio_child_desc,
+                render_plan: Some(gen_core::RenderPlanRegistration {
+                    provider_id: "test_audio_flow_edit",
+                    compile: dummy_compile,
+                }),
+            })
+            .build();
+
+        let catalog_with_audio = RuntimeCatalog::try_new_with_audio(
+            "cpu",
+            "candle",
+            ProviderRegistryBuilder::new().build(),
+            empty_text(),
+            preparers_for(candle_backend),
+            AudioLane {
+                backend: "candle",
+                generators: audio_registry,
+                preparers: preparers_for(candle_backend),
+            },
+        )
+        .expect("catalog with audio lane validates");
+
+        let opts = ExportAssemblyOptions::new("candle-cpu");
+        let export = assemble_capabilities_export(&catalog_with_audio, &opts);
+        assert!(export.audio_routes.contains_key("test_audio_flow"));
+        let sub = export
+            .feature_routes
+            .get("test_audio_flow_edit")
+            .expect("audio FeatureRouteRegistration must export into feature_routes");
+        assert_eq!(sub.modality, "audio");
+        assert!(sub.has_render_plan);
+        assert_eq!(sub.parent_provider_id.as_deref(), Some("test_audio_flow"));
+        for feat in &sub.features {
+            if feat.feature_id != gen_core::TrajectoryObserverFeature::ID {
+                assert!(
+                    !feat.reasons.iter().any(|r| r.code == "missing_render_plan"),
+                    "audio feature route {} must not emit missing_render_plan on {}",
+                    sub.route_id,
+                    feat.feature_id
+                );
+            }
+        }
+
+        // Catalog without audio lane (iOS partition pattern) leaves audio_routes and audio feature_routes empty.
+        let catalog_without_audio = RuntimeCatalog::try_new(
+            "ios",
+            "mlx",
+            ProviderRegistryBuilder::new().build(),
+            empty_text(),
+            preparers_for(mlx_backend),
+        )
+        .expect("audioless catalog validates");
+        let ios_export = assemble_capabilities_export(
+            &catalog_without_audio,
+            &ExportAssemblyOptions::new("ios-media"),
+        );
+        assert!(ios_export.audio_routes.is_empty());
+        assert!(ios_export.feature_routes.is_empty());
+    }
 }

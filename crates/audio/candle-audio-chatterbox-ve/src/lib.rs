@@ -49,6 +49,7 @@ pub mod config;
 pub mod encoder;
 pub mod frontend;
 pub mod model;
+pub mod weight_plan;
 
 pub use encoder::{cosine_similarity, l2_normalize};
 pub use model::{

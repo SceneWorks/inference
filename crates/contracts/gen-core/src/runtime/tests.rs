@@ -65,16 +65,14 @@ fn artifact_seal_progress_reports_actual_cold_memo_and_partial_cancel_bytes() {
             .path()
             .join(format!("observed-cancel-{chunks}.synthetic"));
         File::create(&path).unwrap().set_len(size).unwrap();
-        let start_bytes = THREAD_HASH_BYTES_READ.with(Cell::get);
+        let start_bytes = test_hash_bytes_read();
         let cancel = Cell::new(false);
         let mut events = Vec::new();
         let result = ArtifactSeal::pin_with_progress(
             &path,
             || {
                 if cancel.get()
-                    || (chunks == 2
-                        && THREAD_HASH_BYTES_READ.with(Cell::get) - start_bytes
-                            >= 2 * HASH_READ_BYTES)
+                    || (chunks == 2 && test_hash_bytes_read() - start_bytes >= 2 * HASH_READ_BYTES)
                 {
                     Err(crate::Error::Canceled)
                 } else {
@@ -93,7 +91,7 @@ fn artifact_seal_progress_reports_actual_cold_memo_and_partial_cancel_bytes() {
         );
         assert!(matches!(result, Err(crate::Error::Canceled)));
         assert_eq!(
-            THREAD_HASH_BYTES_READ.with(Cell::get) - start_bytes,
+            test_hash_bytes_read() - start_bytes,
             chunks * HASH_READ_BYTES
         );
         let last = events.last().unwrap();
@@ -205,7 +203,7 @@ fn artifact_seal_progress_metadata_cancel_does_not_claim_a_cold_read() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("never-opened.synthetic");
     let before = test_full_hash_work_count();
-    let bytes = THREAD_HASH_BYTES_READ.with(Cell::get);
+    let bytes = test_hash_bytes_read();
     let mut events = Vec::new();
     let result = ArtifactSeal::pin_with_progress(
         &path,
@@ -224,7 +222,7 @@ fn artifact_seal_progress_metadata_cancel_does_not_claim_a_cold_read() {
         )]
     );
     assert_eq!(test_full_hash_work_count(), before);
-    assert_eq!(THREAD_HASH_BYTES_READ.with(Cell::get), bytes);
+    assert_eq!(test_hash_bytes_read(), bytes);
 }
 
 #[test]
@@ -243,15 +241,12 @@ fn checked_artifact_pin_canceled_chunk_with_drift_never_runs_second_audit() {
         entry_fingerprint: stat_fingerprint(&path, false).unwrap(),
         target_fingerprint: stat_fingerprint(&path, true).unwrap(),
     };
-    let start_bytes = THREAD_HASH_BYTES_READ.with(Cell::get);
+    let start_bytes = test_hash_bytes_read();
     let start_reads = test_full_hash_work_count();
     let mut canceled = false;
     let result = ArtifactSeal::pin_with_check(&path, || {
-        if !canceled && THREAD_HASH_BYTES_READ.with(Cell::get) > start_bytes {
-            assert_eq!(
-                THREAD_HASH_BYTES_READ.with(Cell::get) - start_bytes,
-                HASH_READ_BYTES
-            );
+        if !canceled && test_hash_bytes_read() > start_bytes {
+            assert_eq!(test_hash_bytes_read() - start_bytes, HASH_READ_BYTES);
             // Change content AND a fingerprint field after the first real checked read.
             std::fs::OpenOptions::new()
                 .append(true)
@@ -273,7 +268,7 @@ fn checked_artifact_pin_canceled_chunk_with_drift_never_runs_second_audit() {
         "a canceled read must never start a second drift audit"
     );
     assert_eq!(
-        THREAD_HASH_BYTES_READ.with(Cell::get) - start_bytes,
+        test_hash_bytes_read() - start_bytes,
         HASH_READ_BYTES,
         "neither the rest of the acquisition nor an unchecked audit may read after cancel"
     );
@@ -305,13 +300,13 @@ fn checked_seal_pre_and_post_drift_audits_check_chunks_and_never_authorize() {
         if pre_drift {
             drift();
         }
-        let start_bytes = THREAD_HASH_BYTES_READ.with(Cell::get);
+        let start_bytes = test_hash_bytes_read();
         let start_audits = seal.full_hash_work_count();
         let read_called = Cell::new(false);
         let mut canceled = false;
         let result = seal.read_unchanged_with_check(
             &mut || {
-                if !canceled && THREAD_HASH_BYTES_READ.with(Cell::get) > start_bytes {
+                if !canceled && test_hash_bytes_read() > start_bytes {
                     canceled = true;
                     return Err(crate::Error::Canceled);
                 }
@@ -336,7 +331,7 @@ fn checked_seal_pre_and_post_drift_audits_check_chunks_and_never_authorize() {
         assert!(canceled);
         assert_eq!(seal.full_hash_work_count() - start_audits, 1);
         assert_eq!(
-            THREAD_HASH_BYTES_READ.with(Cell::get) - start_bytes,
+            test_hash_bytes_read() - start_bytes,
             HASH_READ_BYTES,
             "the actual pre/post drift audit must stop at its first checked chunk"
         );
@@ -585,26 +580,15 @@ fn a_waiter_does_not_seal_a_file_rewritten_while_it_waited() {
     let held = seal_flights()
         .claim(identity.clone(), || Ok(()))
         .expect("first claim");
-    let attempts_before = seal_claim_attempts()
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|path| **path == loader_path)
-        .count();
+    let probe = SealClaimProbeGuard::activate();
+    let attempts_before = probe.count_for(&loader_path);
     let waiter = {
         let file = file.clone();
         std::thread::spawn(move || {
             ArtifactSeal::pin(&file).map(|seal| *seal.content_sha256().unwrap())
         })
     };
-    while seal_claim_attempts()
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|path| **path == loader_path)
-        .count()
-        == attempts_before
-    {
+    while probe.count_for(&loader_path) == attempts_before {
         std::thread::yield_now();
     }
     // The first caller "finishes" with the old identity's digest, then the file changes before
@@ -700,13 +684,7 @@ fn a_persisted_entry_is_bound_to_its_volume() {
     let file = dir.path().join("transformer.safetensors");
     std::fs::write(&file, b"transformer weights").expect("write fixture");
     let pinned = ArtifactSeal::pin(&file).expect("pin regular file");
-    let identity = SealIdentity {
-        loader_path: pinned.loader_path.clone(),
-        canonical_target_path: pinned.canonical_target_path.clone(),
-        path_component_fingerprints: pinned.path_component_fingerprints.clone(),
-        entry_fingerprint: pinned.entry_fingerprint.clone(),
-        target_fingerprint: pinned.target_fingerprint.clone(),
-    };
+    let identity = pinned.seal_identity();
     let store = dir.path().join("seal-digests");
     assert_ne!(
         proven_digest_store_entry(&store, &identity, &[1; 16]),

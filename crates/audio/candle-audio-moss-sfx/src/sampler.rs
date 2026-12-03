@@ -12,15 +12,14 @@
 //! the last transition always takes it).
 
 use candle_audio::candle_core::{Result as CandleResult, Tensor};
+use candle_audio::runner::FlowMatchSchedule as SharedFlowMatchSchedule;
 
 use crate::config::SchedulerConfig;
 
-/// The precomputed σ ladder for one denoise run.
+/// The precomputed σ ladder for one denoise run, backed by [`candle_audio::runner::FlowMatchSchedule`].
 #[derive(Debug, Clone)]
 pub struct FlowMatchSchedule {
-    /// `steps + 1` sigmas: the `steps` shifted schedule points plus the terminal `0.0`.
-    sigmas: Vec<f64>,
-    num_train_timesteps: u32,
+    inner: SharedFlowMatchSchedule,
 }
 
 impl FlowMatchSchedule {
@@ -28,48 +27,39 @@ impl FlowMatchSchedule {
     /// when supplied (the request's `scheduler_shift` knob — the reference `sigma_shift`
     /// argument).
     pub fn new(cfg: &SchedulerConfig, steps: usize, shift: Option<f64>) -> Self {
-        let steps = steps.max(1);
         let shift = shift.unwrap_or(cfg.shift);
-        let (start, end) = (1.0f64, cfg.sigma_min);
-        // linspace(start, end, steps+1)[:steps] — the reference `extra_one_step=true` shape.
-        // (extra_one_step=false would be linspace(start, end, steps); the pinned scheduler
-        // config ships true, and `SchedulerConfig::extra_one_step` is honored here.)
-        let denom = if cfg.extra_one_step {
-            steps as f64
-        } else {
-            (steps as f64 - 1.0).max(1.0)
-        };
-        let mut sigmas: Vec<f64> = (0..steps)
-            .map(|k| {
-                let s = start + (end - start) * (k as f64) / denom;
-                shift * s / (1.0 + (shift - 1.0) * s)
-            })
-            .collect();
-        sigmas.push(0.0); // terminal boundary (`to_final`)
         Self {
-            sigmas,
-            num_train_timesteps: cfg.num_train_timesteps,
+            inner: SharedFlowMatchSchedule::descending(
+                steps,
+                cfg.sigma_min,
+                shift,
+                cfg.extra_one_step,
+                cfg.num_train_timesteps,
+            ),
         }
     }
 
+    pub fn as_shared(&self) -> &SharedFlowMatchSchedule {
+        &self.inner
+    }
+
     pub fn num_steps(&self) -> usize {
-        self.sigmas.len() - 1
+        self.inner.num_steps()
     }
 
     /// σ at step `k` (`k ≤ steps`; `σ_steps = 0`).
     pub fn sigma(&self, k: usize) -> f64 {
-        self.sigmas[k]
+        self.inner.sigma(k)
     }
 
     /// The DiT conditioning timestep at step `k` (`σ_k · num_train_timesteps`).
     pub fn timestep(&self, k: usize) -> f64 {
-        self.sigmas[k] * self.num_train_timesteps as f64
+        self.inner.timestep(k)
     }
 
     /// One Euler flow-match update: `x + v·(σ_{k+1} − σ_k)`.
     pub fn step(&self, v: &Tensor, sample: &Tensor, k: usize) -> CandleResult<Tensor> {
-        let dt = self.sigmas[k + 1] - self.sigmas[k];
-        sample + v.affine(dt, 0.0)?
+        self.inner.euler_step_affine(v, sample, k)
     }
 }
 

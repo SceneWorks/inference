@@ -12,7 +12,8 @@
 //! PRNG keeps the sampled decode reproducible (same seed ⇒ same frame — the gen-core determinism law).
 
 use candle_audio::candle_core::{Device, IndexOp, Result as CandleResult, Tensor};
-use candle_nn::{Embedding, Linear, Module, RmsNorm, VarBuilder};
+use candle_audio::{linear_no_bias, Linear};
+use candle_nn::{Embedding, Module, RmsNorm, VarBuilder};
 
 use crate::blocks::{causal_mask, rope_tables, BlockConfig, Layer};
 use crate::config::LocalConfig;
@@ -65,7 +66,7 @@ impl LocalTransformer {
         let vb_h = vb.pp("local_transformer.local_lm_heads");
         let mut heads = Vec::with_capacity(cfg.rvq);
         for i in 0..cfg.rvq {
-            heads.push(candle_nn::linear_no_bias(
+            heads.push(linear_no_bias(
                 cfg.hidden_size,
                 cfg.audio_vocab_size,
                 vb_h.pp(i),

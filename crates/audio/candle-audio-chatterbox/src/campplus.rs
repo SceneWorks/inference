@@ -53,11 +53,12 @@ use std::path::Path;
 
 use candle_audio::candle_core::{DType, Device, Result as CandleResult, Tensor, D};
 use candle_audio::dsp::DirectRdft;
+use candle_audio::{linear, Linear};
 use candle_audio::{AudioError, Result};
 use candle_nn::ops::sigmoid;
 use candle_nn::{
-    batch_norm, conv1d, conv1d_no_bias, conv2d_no_bias, linear, BatchNorm, BatchNormConfig, Conv1d,
-    Conv1dConfig, Conv2d, Conv2dConfig, Linear, Module, ModuleT, VarBuilder,
+    batch_norm, conv1d, conv1d_no_bias, conv2d_no_bias, BatchNorm, BatchNormConfig, Conv1d,
+    Conv1dConfig, Conv2d, Conv2dConfig, Module, ModuleT, VarBuilder,
 };
 
 use crate::config::S3_SR;
@@ -649,10 +650,24 @@ impl Campplus {
             )));
         }
         let device = candle_audio::default_device()?;
-        let vb = candle_audio::weights::mmap_var_builder(
+        let plan = crate::weight_plan::chatterbox_weight_plan();
+        let cancel = candle_audio::gen_core::CancelFlag::new();
+        let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+            &plan,
+            "s3gen",
             std::slice::from_ref(&path),
-            DType::F32,
-            &device,
+            None,
+            &cancel,
+            &mut hooks,
+            || {
+                candle_audio::weights::mmap_var_builder(
+                    std::slice::from_ref(&path),
+                    DType::F32,
+                    &device,
+                )
+                .map_err(AudioError::from)
+            },
         )?;
         Ok(Self::new(vb, device)?)
     }

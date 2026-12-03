@@ -18,8 +18,9 @@
 //! non-conditional (`LayerNorm`, no `AdaLayerNorm`) backbone with an `ISTFTHead` is ported — the
 //! only shape either checkpoint family uses.
 
+use crate::{linear as adapt_linear, Linear};
 use candle_core::{Device, IndexOp, Module, Result, Tensor};
-use candle_nn::{Conv1d, Conv1dConfig, LayerNorm, Linear, VarBuilder};
+use candle_nn::{Conv1d, Conv1dConfig, LayerNorm, VarBuilder};
 
 /// A Vocos instance's widths and transform (the `backbone` + `head` `init_args` of its config).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,7 +42,7 @@ pub struct VocosConfig {
 }
 
 fn linear(vb: &VarBuilder, name: &str, out: usize, inp: usize) -> Result<Linear> {
-    candle_nn::linear(inp, out, vb.pp(name))
+    adapt_linear(inp, out, vb.pp(name))
 }
 
 fn layer_norm(vb: &VarBuilder, name: &str, dim: usize, eps: f64) -> Result<LayerNorm> {

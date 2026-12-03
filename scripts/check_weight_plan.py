@@ -2,17 +2,17 @@
 """SW-6993 / WGT-1 / REG-1 / DEC-6 structural guard: declarative WeightPlan coverage & remap hygiene.
 
 Pure source/structural check (zero model execution, zero GPU, zero builds, zero measurement gates):
-1. Every active media provider crate registered in `mlx-gen-catalog` or `candle-gen-catalog`
-   (excluding documented embedder-only crates that register no `RouteRecord`) must own and wire a
-   declarative `src/weight_plan.rs` (or `src/weight_plan/mod.rs`) module referencing `WeightPlan`
-   and `ComponentPlan` in non-comment production code.
+1. Every active media/audio provider crate registered in `mlx-gen-catalog`, `candle-gen-catalog`,
+   or `candle-audio-catalog` (excluding documented embedder-only crates that register no
+   `RouteRecord`) must own and wire a declarative `src/weight_plan.rs` (or `src/weight_plan/mod.rs`)
+   module referencing `WeightPlan` and `ComponentPlan` in non-comment production code.
 2. No standalone ad-hoc family remap file (`comfyui.rs`, `ldm.rs`, `native_remap.rs`, `gguf.rs`)
-   under `crates/media/**` may bypass declarative `weight_plan`:
+   under `crates/media/**` or `crates/audio/**` may bypass declarative `weight_plan`:
    - its owning crate must carry a valid declarative `weight_plan` module, and
    - its non-comment production code must reference `weight_plan` / `KeyRules` /
-     `execute_*_weight_lifecycle` (the three caller-driven retained facades whose sibling
-     `loader.rs` / `pipeline.rs` drives `execute_*_weight_lifecycle` are explicitly verified
-     against their caller).
+     `execute_*_weight_lifecycle` / `execute_audio_*_lifecycle` / `compile_*_component_source`
+     (the three caller-driven retained facades whose sibling `loader.rs` / `pipeline.rs` drives
+     `execute_*_weight_lifecycle` are explicitly verified against their caller).
 """
 
 from __future__ import annotations
@@ -47,6 +47,11 @@ CATALOGS: tuple[tuple[str, str, str], ...] = (
         "candle_gen_",
         "crates/media/candle-gen",
     ),
+    (
+        "crates/audio/candle-audio-catalog/src/lib.rs",
+        "candle_audio_",
+        "crates/audio",
+    ),
 )
 
 # Embedder-only crates registered via `register_image_embedder` / `register_text_embedder` rather
@@ -60,7 +65,11 @@ REMAP_FILENAMES = frozenset({"comfyui.rs", "ldm.rs", "native_remap.rs", "gguf.rs
 # Production-code markers proving a compatibility facade routes through declarative WeightPlan.
 WEIGHT_PLAN_FACADE_RE = re.compile(
     r"\b(?:weight_plan|KeyRules|execute_mlx_weight_lifecycle|execute_candle_weight_lifecycle"
-    r"|compile_mlx_component_source|compile_candle_component_source)\b"
+    r"|execute_audio_weight_lifecycle|execute_audio_weight_lifecycle_for_paths"
+    r"|execute_audio_weight_lifecycle_tracked|execute_audio_checkpoint_lifecycle"
+    r"|execute_audio_pth_weight_lifecycle|execute_yue2_safetensors_lifecycle"
+    r"|compile_mlx_component_source|compile_candle_component_source"
+    r"|compile_audio_component_source)\b"
 )
 
 # Existing retained facades whose crate's sibling loader/pipeline wraps them inside
@@ -153,7 +162,7 @@ def _find_owning_crate_dir(path: Path, root: Path) -> Path | None:
         if parent == root:
             return None
         if (parent / "Cargo.toml").is_file() or (parent / "src").is_dir():
-            if parent.name.startswith(("mlx-gen-", "candle-gen-")):
+            if parent.name.startswith(("mlx-gen-", "candle-gen-", "candle-audio-")):
                 return parent
     return None
 
@@ -162,15 +171,21 @@ def check(root: Path = ROOT) -> list[str]:
     """Scan `root` for declarative WeightPlan coverage and ad-hoc remap regressions."""
     violations: list[str] = []
 
-    # 1. Every active provider crate registered in MLX / Candle catalogs must own a valid
-    #    declarative `weight_plan` module.
+    # 1. Every active provider crate registered in MLX / Candle media & audio catalogs (plus
+    #    crate-API audio providers listed in `CRATE_API_PROVIDERS`) must own a valid declarative
+    #    `weight_plan` module (`SW-6993`, `SW-7018`).
     for catalog_rel, crate_prefix, crates_base_rel in CATALOGS:
         catalog_path = root / catalog_rel
         if not catalog_path.is_file():
             continue
         prod = _prod_code(catalog_path.read_text(encoding="utf-8"))
         pattern = re.compile(rf"\b({crate_prefix}[a-z0-9_]+)(?:::[a-z0-9_]+)*::register_[a-z0-9_]+\s*\(")
-        registered_crates = sorted({m.group(1).replace("_", "-") for m in pattern.finditer(prod)})
+        discovered = {m.group(1).replace("_", "-") for m in pattern.finditer(prod)}
+        crate_api = re.search(r"\bpub\s+const\s+CRATE_API_PROVIDERS\b[^;]*;", prod)
+        if crate_api:
+            for m in re.finditer(rf"\b({crate_prefix}[a-z0-9_]+)::", crate_api.group(0)):
+                discovered.add(m.group(1).replace("_", "-"))
+        registered_crates = sorted(discovered)
         for crate_name in registered_crates:
             crate_dir = root / crates_base_rel / crate_name
             if not crate_dir.is_dir():
@@ -189,10 +204,11 @@ def check(root: Path = ROOT) -> list[str]:
             violations.extend(_check_crate_weight_plan(crate_dir, crate_name, root))
 
     # 2. No standalone ad-hoc family remap file (`comfyui.rs`, `ldm.rs`, `native_remap.rs`,
-    #    `gguf.rs`) may bypass declarative `weight_plan`.
-    media_root = root / "crates" / "media"
-    if media_root.is_dir():
-        for path in sorted(media_root.rglob("*.rs")):
+    #    `gguf.rs`) under `crates/media` or `crates/audio` may bypass declarative `weight_plan`.
+    for scan_root in (root / "crates" / "media", root / "crates" / "audio"):
+        if not scan_root.is_dir():
+            continue
+        for path in sorted(scan_root.rglob("*.rs")):
             rel_parts = path.relative_to(root).parts
             if any(part in EXCLUDED_DIR_PARTS for part in rel_parts):
                 continue
@@ -253,7 +269,7 @@ def main() -> int:
     if not violations:
         print(
             "WeightPlan structural guard OK "
-            "(all active MLX/Candle provider crates declare WeightPlan; "
+            "(all active MLX/Candle media and audio provider crates declare WeightPlan; "
             "0 unmigrated ad-hoc remap files)"
         )
     return 1 if violations else 0

@@ -1,10 +1,15 @@
 //! Weight-free execution contract and owner-local lifecycle for fixed image passes.
 
+pub mod audio;
 pub mod conditional;
 mod passes;
 pub mod video;
 pub mod video_plan;
 
+pub use audio::{
+    AudioConditioningBinding, AudioEditRegionBinding, AudioInputs, AudioPass, AudioPassPricing,
+    AudioPassSpec, AudioScheduleDirection, AudioStream,
+};
 pub use passes::{MultiPassRenderPlan, PlannedPassRequest, ProducedReference};
 
 use crate::phase::{ConditioningBranches, PhaseAdapterScale, PhaseArguments};
@@ -708,18 +713,32 @@ pub struct PackedImagePass<'a> {
     pub capture_sigma: f32,
 }
 
-/// Complete resolved base image pass. Tensor operations, callbacks and mutable trajectory
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+enum RenderPlanPayload {
+    Image {
+        inputs: ImageInputs,
+        pass: ImagePass,
+    },
+    Audio {
+        inputs: AudioInputs,
+        pass: AudioPass,
+    },
+}
+
+/// Complete resolved image or audio pass. Tensor operations, callbacks and mutable trajectory
 /// state stay with the executor. Only the plan can travel across the caller/owner boundary.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RenderPlan {
     backend: String,
     provider: String,
-    inputs: ImageInputs,
+    #[serde(flatten)]
+    payload: RenderPlanPayload,
     preparation: Option<RenderLoadBinding>,
     #[serde(skip)]
     exact_load: Option<ExactRenderLoad>,
     count: CountPlan,
-    pass: ImagePass,
     /// Position inside a [`MultiPassRenderPlan`]; 0 for a single-pass plan.
     #[serde(skip_serializing_if = "is_first_pass")]
     pass_index: usize,
@@ -734,6 +753,41 @@ fn is_first_pass(index: &usize) -> bool {
 }
 
 impl RenderPlan {
+    /// Compile a pre-load diffusion/flow audio render pass (`SW-7019`).
+    pub fn audio(
+        descriptor: &ModelDescriptor,
+        req: &GenerationRequest,
+        spec: AudioPassSpec<'_>,
+    ) -> Result<Self> {
+        if descriptor.modality != crate::Modality::Audio {
+            return Err(Error::Unsupported(format!(
+                "{}: audio render plan requires Modality::Audio",
+                descriptor.id
+            )));
+        }
+        if req.count == 0 {
+            return Err(Error::Unsupported(format!(
+                "{}: audio render plan requires count >= 1",
+                descriptor.id
+            )));
+        }
+        let inputs = AudioInputs::try_from(req)?;
+        let pass = AudioPass::compile(descriptor.id, spec)?;
+        Ok(Self {
+            backend: descriptor.backend.to_owned(),
+            provider: descriptor.id.to_owned(),
+            payload: RenderPlanPayload::Audio { inputs, pass },
+            preparation: None,
+            exact_load: None,
+            count: CountPlan::SequentialWrappingSeeds {
+                count: req.count,
+                base_seed: req.seed.unwrap_or_else(default_seed),
+            },
+            pass_index: 0,
+            decode_only: false,
+        })
+    }
+
     pub fn base_image(
         descriptor: &ModelDescriptor,
         req: &GenerationRequest,
@@ -778,7 +832,9 @@ impl RenderPlan {
             ));
         }
         let mut plan = Self::packed_image_trajectory(descriptor, req, pass)?;
-        plan.inputs.exact_controls = Some(req.into());
+        if let RenderPlanPayload::Image { inputs, .. } = &mut plan.payload {
+            inputs.exact_controls = Some(req.into());
+        }
         plan.seal_load(spec);
         Ok(plan)
     }
@@ -862,16 +918,19 @@ impl RenderPlan {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        plan.pass.phase.end_step = lowered.executed_steps;
-        plan.pass.capture_sigma = plan.pass.sigmas[lowered.executed_steps];
-        plan.pass.adapter_phases = Some(AdapterPhasePlan {
-            phases,
-            need_negative: authored
-                .iter()
-                .any(|phase| phase.guidance.unwrap_or(plan.guidance()) != 0.0),
-            sampling: AdapterPhaseSampling::ResetSolverAndReuseImageSeed,
-            installation: AdapterPhaseInstallation::ImmutableResiduals,
-        });
+        let plan_guidance = plan.guidance();
+        if let RenderPlanPayload::Image { pass, .. } = &mut plan.payload {
+            pass.phase.end_step = lowered.executed_steps;
+            pass.capture_sigma = pass.sigmas[lowered.executed_steps];
+            pass.adapter_phases = Some(AdapterPhasePlan {
+                phases,
+                need_negative: authored
+                    .iter()
+                    .any(|phase| phase.guidance.unwrap_or(plan_guidance) != 0.0),
+                sampling: AdapterPhaseSampling::ResetSolverAndReuseImageSeed,
+                installation: AdapterPhaseInstallation::ImmutableResiduals,
+            });
+        }
         plan.seal_load(spec);
         Ok(plan)
     }
@@ -960,44 +1019,46 @@ impl RenderPlan {
         Ok(Self {
             backend: descriptor.backend.to_owned(),
             provider: descriptor.id.to_owned(),
-            inputs,
+            payload: RenderPlanPayload::Image {
+                inputs,
+                pass: ImagePass {
+                    stages: [
+                        Stage::Schedule,
+                        Stage::PromptPrep,
+                        Stage::Encode,
+                        Stage::Init,
+                        Stage::Enter,
+                        Stage::Denoise,
+                        Stage::Exit,
+                        Stage::PostLatent,
+                        Stage::Decode,
+                        Stage::Output,
+                    ],
+                    sigmas,
+                    capture_sigma,
+                    phase: ImagePhase {
+                        first_step: 0,
+                        end_step: executed_steps,
+                        sampler: sampler.to_owned(),
+                        guidance,
+                        stream: PackedImageStream {
+                            width: req.width,
+                            height: req.height,
+                            patch_stride: pixel_stride,
+                            tokens,
+                            token_width,
+                        },
+                    },
+                    low_res_start,
+                    inert_splits: Vec::new(),
+                    adapter_phases: None,
+                },
+            },
             preparation: None,
             exact_load: None,
             count: CountPlan::SequentialWrappingSeeds {
                 count: req.count,
                 base_seed: req.seed.unwrap_or_else(default_seed),
-            },
-            pass: ImagePass {
-                stages: [
-                    Stage::Schedule,
-                    Stage::PromptPrep,
-                    Stage::Encode,
-                    Stage::Init,
-                    Stage::Enter,
-                    Stage::Denoise,
-                    Stage::Exit,
-                    Stage::PostLatent,
-                    Stage::Decode,
-                    Stage::Output,
-                ],
-                sigmas,
-                capture_sigma,
-                phase: ImagePhase {
-                    first_step: 0,
-                    end_step: executed_steps,
-                    sampler: sampler.to_owned(),
-                    guidance,
-                    stream: PackedImageStream {
-                        width: req.width,
-                        height: req.height,
-                        patch_stride: pixel_stride,
-                        tokens,
-                        token_width,
-                    },
-                },
-                low_res_start,
-                inert_splits: Vec::new(),
-                adapter_phases: None,
             },
             pass_index: 0,
             decode_only: false,
@@ -1042,73 +1103,75 @@ impl RenderPlan {
         Ok(Self {
             backend: descriptor.backend.to_owned(),
             provider: descriptor.id.to_owned(),
-            inputs: ImageInputs {
-                prompt_sha256: Sha256::digest(b"").into(),
-                negative_prompt: None,
-                nag: None,
-                width,
-                height,
-                count,
-                requested_seed: Some(seed),
-                frames: 1,
-                references: 0,
-                conditioning: PackedImageConditioning::None,
-                source_image: None,
-                low_res_start: None,
-                adapter_phases: None,
-                exact_controls: None,
-                steps: u32::try_from(executed_steps).ok(),
-                sampler: Some(sampler.to_owned()),
-                scheduler: None,
-                scheduler_shift: None,
-                guidance: None,
-                guidance_method: None,
-                true_cfg_bits: None,
-                image_guidance_bits: None,
-                timestep_to_start_cfg: None,
-                use_pid: false,
-                pid_capture_sigma: None,
-                enhance_prompt: false,
-                enhance_temperature_bits: None,
-                enhance_max_tokens: None,
+            payload: RenderPlanPayload::Image {
+                inputs: ImageInputs {
+                    prompt_sha256: Sha256::digest(b"").into(),
+                    negative_prompt: None,
+                    nag: None,
+                    width,
+                    height,
+                    count,
+                    requested_seed: Some(seed),
+                    frames: 1,
+                    references: 0,
+                    conditioning: PackedImageConditioning::None,
+                    source_image: None,
+                    low_res_start: None,
+                    adapter_phases: None,
+                    exact_controls: None,
+                    steps: u32::try_from(executed_steps).ok(),
+                    sampler: Some(sampler.to_owned()),
+                    scheduler: None,
+                    scheduler_shift: None,
+                    guidance: None,
+                    guidance_method: None,
+                    true_cfg_bits: None,
+                    image_guidance_bits: None,
+                    timestep_to_start_cfg: None,
+                    use_pid: false,
+                    pid_capture_sigma: None,
+                    enhance_prompt: false,
+                    enhance_temperature_bits: None,
+                    enhance_max_tokens: None,
+                },
+                pass: ImagePass {
+                    stages: [
+                        Stage::Schedule,
+                        Stage::PromptPrep,
+                        Stage::Encode,
+                        Stage::Init,
+                        Stage::Enter,
+                        Stage::Denoise,
+                        Stage::Exit,
+                        Stage::PostLatent,
+                        Stage::Decode,
+                        Stage::Output,
+                    ],
+                    sigmas,
+                    capture_sigma,
+                    phase: ImagePhase {
+                        first_step: 0,
+                        end_step: executed_steps,
+                        sampler: sampler.to_owned(),
+                        guidance: 0.0,
+                        stream: PackedImageStream {
+                            width,
+                            height,
+                            patch_stride: 1,
+                            tokens,
+                            token_width: 3,
+                        },
+                    },
+                    low_res_start: None,
+                    inert_splits: Vec::new(),
+                    adapter_phases: None,
+                },
             },
             preparation: None,
             exact_load: None,
             count: CountPlan::SequentialWrappingSeeds {
                 count,
                 base_seed: seed,
-            },
-            pass: ImagePass {
-                stages: [
-                    Stage::Schedule,
-                    Stage::PromptPrep,
-                    Stage::Encode,
-                    Stage::Init,
-                    Stage::Enter,
-                    Stage::Denoise,
-                    Stage::Exit,
-                    Stage::PostLatent,
-                    Stage::Decode,
-                    Stage::Output,
-                ],
-                sigmas,
-                capture_sigma,
-                phase: ImagePhase {
-                    first_step: 0,
-                    end_step: executed_steps,
-                    sampler: sampler.to_owned(),
-                    guidance: 0.0,
-                    stream: PackedImageStream {
-                        width,
-                        height,
-                        patch_stride: 1,
-                        tokens,
-                        token_width: 3,
-                    },
-                },
-                low_res_start: None,
-                inert_splits: Vec::new(),
-                adapter_phases: None,
             },
             pass_index: 0,
             decode_only: true,
@@ -1119,6 +1182,47 @@ impl RenderPlan {
     /// inner-driver execution via [`Self::decode_stage`].
     pub fn is_decode_stage(&self) -> bool {
         self.decode_only
+    }
+
+    /// True when this plan represents a diffusion/flow audio pass (`SW-7019`).
+    pub fn is_audio(&self) -> bool {
+        matches!(self.payload, RenderPlanPayload::Audio { .. })
+    }
+
+    /// Provider id that compiled this plan.
+    pub fn provider_id(&self) -> &str {
+        &self.provider
+    }
+
+    /// Backend id that compiled this plan.
+    pub fn backend_id(&self) -> &str {
+        &self.backend
+    }
+
+    /// Compiled audio pass metadata, if this is an audio render plan.
+    pub fn audio_pass(&self) -> Option<&AudioPass> {
+        match &self.payload {
+            RenderPlanPayload::Audio { pass, .. } => Some(pass),
+            RenderPlanPayload::Image { .. } => None,
+        }
+    }
+
+    /// Pre-load pricing metadata for an audio render plan.
+    pub fn audio_pricing(&self) -> Option<&AudioPassPricing> {
+        self.audio_pass().map(|pass| &pass.pricing)
+    }
+
+    /// Output and latent stream geometry for an audio render plan.
+    pub fn audio_stream(&self) -> Option<&AudioStream> {
+        self.audio_pass().map(|pass| &pass.stream)
+    }
+
+    /// Bound audio conditioning digest for an audio render plan.
+    pub fn audio_conditioning(&self) -> Option<&AudioConditioningBinding> {
+        match &self.payload {
+            RenderPlanPayload::Audio { inputs, .. } => Some(&inputs.conditioning),
+            RenderPlanPayload::Image { .. } => None,
+        }
     }
 
     /// Admission may configure memory controls, preview and cancellation after compilation.
@@ -1134,49 +1238,68 @@ impl RenderPlan {
                     .into(),
             ));
         }
-        let mut live = ImageInputs::try_from(req)?;
-        if self.inputs.exact_controls.is_some() {
-            live.exact_controls = Some(req.into());
-        }
-        if self.pass_index > 0 {
-            live.low_res_start = None;
-        }
-        if let PackedImageConditioning::ProducedReference {
-            from_pass,
-            width,
-            height,
-            strength_bits,
-        } = &self.inputs.conditioning
-        {
-            // The produced image is bound by shape and strength: its bytes come from the earlier
-            // pass and cannot be digested before load.
-            match &live.conditioning {
-                PackedImageConditioning::Reference {
-                    width: live_width,
-                    height: live_height,
-                    strength_bits: live_strength,
-                    ..
-                } if (live_width, live_height, live_strength) == (width, height, strength_bits) => {
-                    live.conditioning = self.inputs.conditioning.clone();
+        match &self.payload {
+            RenderPlanPayload::Audio { inputs, .. } => {
+                let live = AudioInputs::try_from(req)?;
+                if descriptor.id != self.provider
+                    || descriptor.backend != self.backend
+                    || descriptor.modality != crate::Modality::Audio
+                    || inputs != &live
+                {
+                    return Err(Error::Unsupported(
+                        "compiled audio render plan does not match this request/provider".into(),
+                    ));
                 }
-                _ => {
-                    return Err(Error::Unsupported(format!(
-                        "pass {} reference must be the {width}x{height} output of pass {from_pass} \
-                         at its declared strength",
-                        self.pass_index
-                    )))
+                Ok(())
+            }
+            RenderPlanPayload::Image { inputs, .. } => {
+                let mut live = ImageInputs::try_from(req)?;
+                if inputs.exact_controls.is_some() {
+                    live.exact_controls = Some(req.into());
                 }
+                if self.pass_index > 0 {
+                    live.low_res_start = None;
+                }
+                if let PackedImageConditioning::ProducedReference {
+                    from_pass,
+                    width,
+                    height,
+                    strength_bits,
+                } = &inputs.conditioning
+                {
+                    // The produced image is bound by shape and strength: its bytes come from the earlier
+                    // pass and cannot be digested before load.
+                    match &live.conditioning {
+                        PackedImageConditioning::Reference {
+                            width: live_width,
+                            height: live_height,
+                            strength_bits: live_strength,
+                            ..
+                        } if (live_width, live_height, live_strength)
+                            == (width, height, strength_bits) =>
+                        {
+                            live.conditioning = inputs.conditioning.clone();
+                        }
+                        _ => {
+                            return Err(Error::Unsupported(format!(
+                                "pass {} reference must be the {width}x{height} output of pass {from_pass} \
+                                 at its declared strength",
+                                self.pass_index
+                            )))
+                        }
+                    }
+                }
+                if descriptor.id != self.provider
+                    || descriptor.backend != self.backend
+                    || inputs != &live
+                {
+                    return Err(Error::Unsupported(
+                        "compiled render plan does not match this request/provider".into(),
+                    ));
+                }
+                Ok(())
             }
         }
-        if descriptor.id != self.provider
-            || descriptor.backend != self.backend
-            || self.inputs != live
-        {
-            return Err(Error::Unsupported(
-                "compiled render plan does not match this request/provider".into(),
-            ));
-        }
-        Ok(())
     }
 
     /// The pass position inside a [`MultiPassRenderPlan`] (0 for a single-pass plan).
@@ -1186,7 +1309,10 @@ impl RenderPlan {
 
     /// The earlier-pass output this pass consumes as its reference, when it declares one.
     pub fn produced_reference(&self) -> Option<ProducedReference> {
-        match self.inputs.conditioning {
+        let RenderPlanPayload::Image { inputs, .. } = &self.payload else {
+            return None;
+        };
+        match inputs.conditioning {
             PackedImageConditioning::ProducedReference {
                 from_pass,
                 width,
@@ -1210,48 +1336,80 @@ impl RenderPlan {
 
     /// Executed denoise steps of this pass (the progress total its sampler reports).
     pub fn executed_steps(&self) -> usize {
-        self.pass.phase.end_step - self.pass.phase.first_step
+        match &self.payload {
+            RenderPlanPayload::Image { pass, .. } => pass.phase.end_step - pass.phase.first_step,
+            RenderPlanPayload::Audio { pass, .. } => pass.pricing.executed_steps,
+        }
     }
 
-    /// The (width, height) of this pass's output image.
+    /// The (width, height) of this pass's output image (returns `(1, 1)` for audio passes).
     pub fn output_size(&self) -> (u32, u32) {
-        (self.pass.phase.stream.width, self.pass.phase.stream.height)
+        match &self.payload {
+            RenderPlanPayload::Image { pass, .. } => {
+                (pass.phase.stream.width, pass.phase.stream.height)
+            }
+            RenderPlanPayload::Audio { .. } => (1, 1),
+        }
     }
 
-    /// Packed image spatial pixel stride (e.g., 16 for 2x2-packed /8 VAE latents).
+    /// Packed image spatial pixel stride (e.g., 16 for 2x2-packed /8 VAE latents; `0` for audio).
     pub fn pixel_stride(&self) -> u32 {
-        self.pass.phase.stream.patch_stride
+        match &self.payload {
+            RenderPlanPayload::Image { pass, .. } => pass.phase.stream.patch_stride,
+            RenderPlanPayload::Audio { .. } => 0,
+        }
     }
 
-    /// Packed token channel width (e.g., 64 for FLUX.1).
+    /// Packed token channel width (e.g., 64 for FLUX.1; latent channels for audio).
     pub fn token_width(&self) -> u32 {
-        self.pass.phase.stream.token_width
+        match &self.payload {
+            RenderPlanPayload::Image { pass, .. } => pass.phase.stream.token_width,
+            RenderPlanPayload::Audio { pass, .. } => pass.stream.latent_channels,
+        }
     }
 
     /// Declared stage execution order for this pass.
     pub fn stages(&self) -> &[RenderStage; 10] {
-        &self.pass.stages
+        match &self.payload {
+            RenderPlanPayload::Image { pass, .. } => &pass.stages,
+            RenderPlanPayload::Audio { pass, .. } => &pass.stages,
+        }
     }
 
-    /// Whether this pass carries reference or control conditioning.
+    /// Whether this pass carries reference, control, audio edit, or VideoSync conditioning.
     pub fn has_conditioning(&self) -> bool {
-        !matches!(self.inputs.conditioning, PackedImageConditioning::None)
+        match &self.payload {
+            RenderPlanPayload::Image { inputs, .. } => {
+                !matches!(inputs.conditioning, PackedImageConditioning::None)
+            }
+            RenderPlanPayload::Audio { inputs, .. } => {
+                !matches!(inputs.conditioning, AudioConditioningBinding::None)
+            }
+        }
     }
 
     /// Number of image references used to admit this pass, including its produced reference.
     pub fn reference_count(&self) -> u32 {
-        self.inputs.references
+        match &self.payload {
+            RenderPlanPayload::Image { inputs, .. } => inputs.references,
+            RenderPlanPayload::Audio { .. } => 0,
+        }
     }
 
     /// Replace a compiled single-reference input with a declaration that an earlier pass
     /// produces it, keeping the compiled geometry and strength.
     fn into_produced_reference(mut self, produced: ProducedReference) -> Result<Self> {
+        let RenderPlanPayload::Image { inputs, .. } = &mut self.payload else {
+            return Err(Error::Unsupported(
+                "a produced reference needs an image single-reference pass".into(),
+            ));
+        };
         let PackedImageConditioning::Reference {
             width,
             height,
             strength_bits,
             ..
-        } = self.inputs.conditioning
+        } = inputs.conditioning
         else {
             return Err(Error::Unsupported(
                 "a produced reference needs a single-reference pass".into(),
@@ -1268,7 +1426,7 @@ impl RenderPlan {
                 "the compiled reference differs from the produced reference declaration".into(),
             ));
         }
-        self.inputs.conditioning = PackedImageConditioning::ProducedReference {
+        inputs.conditioning = PackedImageConditioning::ProducedReference {
             from_pass: produced.from_pass,
             width,
             height,
@@ -1357,24 +1515,42 @@ impl RenderPlan {
         self.count.base_seed()
     }
     pub fn guidance(&self) -> f32 {
-        self.pass.phase.guidance
+        match &self.payload {
+            RenderPlanPayload::Image { pass, .. } => pass.phase.guidance,
+            RenderPlanPayload::Audio { pass, .. } => pass.guidance,
+        }
     }
     pub fn sampler(&self) -> &str {
-        &self.pass.phase.sampler
+        match &self.payload {
+            RenderPlanPayload::Image { pass, .. } => &pass.phase.sampler,
+            RenderPlanPayload::Audio { pass, .. } => &pass.sampler,
+        }
     }
     pub fn capture_sigma(&self) -> f32 {
-        self.pass.capture_sigma
+        match &self.payload {
+            RenderPlanPayload::Image { pass, .. } => pass.capture_sigma,
+            RenderPlanPayload::Audio { pass, .. } => pass.sigmas.last().copied().unwrap_or(0.0),
+        }
     }
     pub fn sigmas(&self) -> &[f32] {
-        &self.pass.sigmas
+        match &self.payload {
+            RenderPlanPayload::Image { pass, .. } => &pass.sigmas,
+            RenderPlanPayload::Audio { pass, .. } => &pass.sigmas,
+        }
     }
     pub fn packed_tokens(&self) -> usize {
-        self.pass.phase.stream.tokens as usize
+        match &self.payload {
+            RenderPlanPayload::Image { pass, .. } => pass.phase.stream.tokens as usize,
+            RenderPlanPayload::Audio { pass, .. } => pass.stream.latent_frames,
+        }
     }
 
     /// Resolved two-phase low-resolution start plan when active on this pass (`pass_index == 0`).
     pub fn low_res_start(&self) -> Option<&crate::ResolvedLowResStartPlan> {
-        self.pass.low_res_start.as_ref()
+        match &self.payload {
+            RenderPlanPayload::Image { pass, .. } => pass.low_res_start.as_ref(),
+            RenderPlanPayload::Audio { .. } => None,
+        }
     }
 
     /// Build the persisted [`crate::LowResStartExecutionReport`] receipt when `low_res_start` is active
@@ -1385,17 +1561,20 @@ impl RenderPlan {
         dtype_bytes: u64,
         slot_configuration: &str,
     ) -> Result<Option<crate::LowResStartExecutionReport>> {
-        let Some(low_res) = &self.pass.low_res_start else {
+        let RenderPlanPayload::Image { inputs, pass } = &self.payload else {
+            return Ok(None);
+        };
+        let Some(low_res) = &pass.low_res_start else {
             return Ok(None);
         };
         let solver = low_res.estimate_source.validate_sampler_name(
             &self.provider,
             Some(self.sampler()),
-            self.inputs.guidance_method.as_deref(),
+            inputs.guidance_method.as_deref(),
         )?;
-        let guidance_mode = if let Some(method) = &self.inputs.guidance_method {
+        let guidance_mode = if let Some(method) = &inputs.guidance_method {
             method.as_str()
-        } else if self.inputs.true_cfg_bits.is_some() {
+        } else if inputs.true_cfg_bits.is_some() {
             "true_cfg"
         } else if self.guidance() > 0.0 {
             "embedded_guidance"
@@ -1420,91 +1599,123 @@ impl RenderPlan {
 
     /// Spatial `(width, height)` for denoise `phase` (`0..denoise_spans().len()`).
     pub fn phase_output_size(&self, phase: usize) -> (u32, u32) {
-        if let Some(low_res) = &self.pass.low_res_start {
+        let RenderPlanPayload::Image { pass, .. } = &self.payload else {
+            return (1, 1);
+        };
+        if let Some(low_res) = &pass.low_res_start {
             let spans = self.denoise_spans();
             if spans.get(phase).is_some_and(|span| span.end <= low_res.k) {
                 return (low_res.low_width, low_res.low_height);
             }
         }
-        (self.pass.phase.stream.width, self.pass.phase.stream.height)
+        (pass.phase.stream.width, pass.phase.stream.height)
     }
 
     /// Packed token count for denoise `phase` (`0..denoise_spans().len()`).
     pub fn phase_packed_tokens(&self, phase: usize) -> usize {
+        if let RenderPlanPayload::Audio { pass, .. } = &self.payload {
+            return pass.stream.latent_frames;
+        }
         let (w, h) = self.phase_output_size(phase);
         let stride = self.pixel_stride().max(1);
         ((w / stride) * (h / stride)) as usize
     }
 
     pub fn denoise_sigmas(&self) -> &[f32] {
-        &self.pass.sigmas[self.pass.phase.first_step..=self.pass.phase.end_step]
+        match &self.payload {
+            RenderPlanPayload::Image { pass, .. } => {
+                &pass.sigmas[pass.phase.first_step..=pass.phase.end_step]
+            }
+            RenderPlanPayload::Audio { pass, .. } => &pass.sigmas,
+        }
     }
 
     /// Compiled request-local adapter and guidance arguments in execution order.
     pub fn adapter_phases(&self) -> &[AdapterDenoisePhase] {
-        self.pass
-            .adapter_phases
-            .as_ref()
-            .map_or(&[], |plan| &plan.phases)
+        match &self.payload {
+            RenderPlanPayload::Image { pass, .. } => pass
+                .adapter_phases
+                .as_ref()
+                .map_or(&[], |plan| &plan.phases),
+            RenderPlanPayload::Audio { .. } => &[],
+        }
     }
 
     /// Preserve Krea's negative prompt encoding when any authored phase uses CFG, even
     /// when a shorter resolved schedule leaves the last authored phase with no evaluations.
     pub fn adapter_phases_need_negative(&self) -> bool {
-        self.pass
-            .adapter_phases
-            .as_ref()
-            .is_some_and(|plan| plan.need_negative)
+        match &self.payload {
+            RenderPlanPayload::Image { pass, .. } => pass
+                .adapter_phases
+                .as_ref()
+                .is_some_and(|plan| plan.need_negative),
+            RenderPlanPayload::Audio { .. } => false,
+        }
     }
 
     /// A proof-only phase boundary with no changes to geometry, model, guidance or schedule.
     /// It is compiled before load; product Feature controls introduce their own validated phases.
     #[doc(hidden)]
     pub fn with_inert_split_at(mut self, step: usize) -> Result<Self> {
-        if self.pass.adapter_phases.is_some() {
+        let RenderPlanPayload::Image { pass, .. } = &mut self.payload else {
+            return Err(Error::Unsupported(
+                "inert split is only supported on image render plans".into(),
+            ));
+        };
+        if pass.adapter_phases.is_some() {
             return Err(Error::Unsupported(
                 "inert split cannot be combined with Krea multi-phase denoise".into(),
             ));
         }
-        if step <= self.pass.phase.first_step || step >= self.pass.phase.end_step {
+        if step <= pass.phase.first_step || step >= pass.phase.end_step {
             return Err(Error::Unsupported(
                 "inert split must lie inside the executed pass steps".into(),
             ));
         }
-        if self.pass.inert_splits.binary_search(&step).is_err() {
-            self.pass.inert_splits.push(step);
-            self.pass.inert_splits.sort_unstable();
+        if pass.inert_splits.binary_search(&step).is_err() {
+            pass.inert_splits.push(step);
+            pass.inert_splits.sort_unstable();
         }
         Ok(self)
     }
 
     /// Half-open absolute steps in the executed pass-local schedule.
     pub fn denoise_spans(&self) -> Vec<Range<usize>> {
-        if let Some(plan) = &self.pass.adapter_phases {
-            return plan.phases.iter().map(AdapterDenoisePhase::span).collect();
-        }
-        let mut splits = self.pass.inert_splits.clone();
-        if let Some(low_res) = &self.pass.low_res_start {
-            if splits.binary_search(&low_res.k).is_err() {
-                splits.push(low_res.k);
-                splits.sort_unstable();
+        match &self.payload {
+            RenderPlanPayload::Audio { pass, .. } => {
+                std::iter::once(0..pass.pricing.executed_steps).collect()
+            }
+            RenderPlanPayload::Image { pass, .. } => {
+                if let Some(plan) = &pass.adapter_phases {
+                    return plan.phases.iter().map(AdapterDenoisePhase::span).collect();
+                }
+                let mut splits = pass.inert_splits.clone();
+                if let Some(low_res) = &pass.low_res_start {
+                    if splits.binary_search(&low_res.k).is_err() {
+                        splits.push(low_res.k);
+                        splits.sort_unstable();
+                    }
+                }
+                let mut first = pass.phase.first_step;
+                let mut spans = Vec::with_capacity(splits.len() + 1);
+                for split in splits {
+                    spans.push(first..split);
+                    first = split;
+                }
+                spans.push(first..pass.phase.end_step);
+                spans
             }
         }
-        let mut first = self.pass.phase.first_step;
-        let mut spans = Vec::with_capacity(splits.len() + 1);
-        for split in splits {
-            spans.push(first..split);
-            first = split;
-        }
-        spans.push(first..self.pass.phase.end_step);
-        spans
     }
 
     fn denoise_phase_count(&self) -> usize {
-        self.pass
-            .adapter_phases
-            .as_ref()
-            .map_or_else(|| self.denoise_spans().len(), |plan| plan.phases.len())
+        match &self.payload {
+            RenderPlanPayload::Audio { .. } => 1,
+            RenderPlanPayload::Image { pass, .. } => pass
+                .adapter_phases
+                .as_ref()
+                .map_or_else(|| self.denoise_spans().len(), |plan| plan.phases.len()),
+        }
     }
 }
 
@@ -1589,22 +1800,38 @@ impl<'p, 's> RenderRun<'p, 's> {
     }
 
     fn target_phase_identity(&self) -> RenderPhaseIdentity {
-        let stream = &self.plan.pass.phase.stream;
+        let geometry = match &self.plan.payload {
+            RenderPlanPayload::Image { inputs, pass } => {
+                let stream = &pass.phase.stream;
+                crate::MemoryGeometry {
+                    width: stream.width,
+                    height: stream.height,
+                    batch: 1,
+                    frames: inputs.frames,
+                    reference_count: inputs.references,
+                }
+            }
+            RenderPlanPayload::Audio { .. } => crate::MemoryGeometry {
+                width: 1,
+                height: 1,
+                batch: 1,
+                frames: 1,
+                reference_count: 0,
+            },
+        };
         RenderPhaseIdentity {
             pass: self.plan.pass_index,
             phase: 0,
-            geometry: crate::MemoryGeometry {
-                width: stream.width,
-                height: stream.height,
-                batch: 1,
-                frames: self.plan.inputs.frames,
-                reference_count: self.plan.inputs.references,
-            },
+            geometry,
         }
     }
 
     fn denoise_phase_identity(&self, phase: usize) -> RenderPhaseIdentity {
         let (width, height) = self.plan.phase_output_size(phase);
+        let (frames, reference_count) = match &self.plan.payload {
+            RenderPlanPayload::Image { inputs, .. } => (inputs.frames, inputs.references),
+            RenderPlanPayload::Audio { .. } => (1, 0),
+        };
         RenderPhaseIdentity {
             pass: self.plan.pass_index,
             phase,
@@ -1612,8 +1839,8 @@ impl<'p, 's> RenderRun<'p, 's> {
                 width,
                 height,
                 batch: 1,
-                frames: self.plan.inputs.frames,
-                reference_count: self.plan.inputs.references,
+                frames,
+                reference_count,
             },
         }
     }
@@ -1729,7 +1956,13 @@ impl<'p, 's> RenderRun<'p, 's> {
         initial: T,
         mut body: impl FnMut(&AdapterDenoisePhase, &[f32], u64, T) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
-        let plan = self.plan.pass.adapter_phases.as_ref().ok_or_else(|| {
+        let RenderPlanPayload::Image { pass, .. } = &self.plan.payload else {
+            return Err(Error::Unsupported(
+                "audio render plan does not contain image adapter phases".into(),
+            )
+            .into());
+        };
+        let plan = pass.adapter_phases.as_ref().ok_or_else(|| {
             Error::Unsupported("render plan does not contain adapter phases".into())
         })?;
         match plan.sampling {
@@ -1801,7 +2034,7 @@ impl<'p, 's> RenderRun<'p, 's> {
         mut denoise: impl FnMut(u64, I, &mut dyn FnMut(Progress)) -> std::result::Result<D, E>,
         mut decode: impl FnMut(u64, D, &mut dyn FnMut(Progress)) -> std::result::Result<O, E>,
     ) -> std::result::Result<Vec<O>, E> {
-        if self.plan.pass.adapter_phases.is_some() {
+        if !self.plan.adapter_phases().is_empty() {
             return Err(
                 Error::Unsupported("Krea requires phase-aware denoise execution".into()).into(),
             );
@@ -1832,6 +2065,49 @@ impl<'p, 's> RenderRun<'p, 's> {
             .collect();
         self.state.set(RunState::Finished);
         images
+    }
+
+    /// Execute one diffusion/flow audio trajectory through the compiled [`RenderPlan`],
+    /// observing `MemoryPhase::Denoise` (when `executed_steps > 0`) and `MemoryPhase::Decode`,
+    /// enforcing cooperative cancellation at every stage boundary (`SW-7019`).
+    pub fn audio<I, D, O, E: From<Error>>(
+        &self,
+        progress: &mut dyn FnMut(Progress),
+        init: impl FnOnce(u64) -> std::result::Result<I, E>,
+        denoise: impl FnOnce(u64, I, &mut dyn FnMut(Progress)) -> std::result::Result<D, E>,
+        decode: impl FnOnce(u64, D, &mut dyn FnMut(Progress)) -> std::result::Result<O, E>,
+    ) -> std::result::Result<O, E> {
+        if !self.plan.is_audio() {
+            return Err(
+                Error::Unsupported("RenderRun::audio requires an audio RenderPlan".into()).into(),
+            );
+        }
+        self.begin(RunState::Encoded, RunState::Rendering)?;
+        let result = (|| -> std::result::Result<O, E> {
+            if self.cancel.is_cancelled() {
+                return Err(Error::Canceled.into());
+            }
+            let seed = self.plan.base_seed();
+            let initial = init(seed)?;
+            let denoised = if self.plan.executed_steps() == 0 {
+                // Zero-step short circuit (e.g. SA3 reference retention strength == 1.0):
+                // no DiT evaluations run, so bypass MemoryPhase::Denoise cleanly.
+                denoise(seed, initial, progress)?
+            } else {
+                self.phase(MemoryPhase::Denoise, || denoise(seed, initial, progress))?
+            };
+            if self.cancel.is_cancelled() {
+                return Err(Error::Canceled.into());
+            }
+            self.phase(MemoryPhase::Decode, || decode(seed, denoised, progress))
+        })();
+        match result {
+            Ok(output) => self.finish_output(output),
+            Err(err) => {
+                self.state.set(RunState::Finished);
+                Err(err)
+            }
+        }
     }
 
     /// The phase-aware FLUX path keeps one image trajectory while each declared denoise span

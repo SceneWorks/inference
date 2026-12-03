@@ -38,6 +38,11 @@ impl PrismVisionGguf {
     }
 
     pub fn open(path: &Path, device: &Device, language_hidden_size: usize) -> Result<Self> {
+        core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
+        if let Ok(meta) = std::fs::metadata(path) {
+            load_progress::LoadActivityContext::capture()
+                .register_files([(path.to_path_buf(), meta.len())]);
+        }
         let mut file = File::open(path)?;
         let content = Content::read_with_path(&mut file, path)?;
         let cfg = validate_metadata(&content, language_hidden_size)?;
@@ -71,6 +76,7 @@ impl PrismVisionGguf {
         let mut dense = HashMap::new();
         let mut packed = HashMap::new();
         for (source, spec) in &expected {
+            core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
             if source.starts_with("v.patch_embd.weight") {
                 continue;
             }

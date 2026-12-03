@@ -1038,9 +1038,18 @@ config_path,
                 identity.release()
             )));
         }
-        // The production path passes a just-verified snapshot file that is only read.
-        let st = candle_audio::weights::mmap_safetensors(weights_path)
-            .map_err(|e| VaeError::Weights(format!("{}: {e}", weights_path.display())))?;
+        // The production path passes a just-verified snapshot file routed through the shared
+        // WeightPlan 10-stage lifecycle driver (`SW-7018`).
+        let (st, _receipt) = crate::weight_plan::execute_yue2_safetensors_lifecycle(
+            "vae",
+            weights_path.to_path_buf(),
+            None,
+            || {
+                candle_audio::weights::mmap_safetensors(weights_path)
+                    .map_err(candle_audio::AudioError::from)
+            },
+        )
+        .map_err(|e| VaeError::Weights(format!("{}: {e}", weights_path.display())))?;
         let load_prefix = |prefix: &str| -> Result<Weights> {
             let mut map = BTreeMap::new();
             for (name, _) in st.tensors() {

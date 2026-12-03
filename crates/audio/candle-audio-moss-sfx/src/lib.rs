@@ -55,6 +55,7 @@ pub mod qwen3;
 pub mod sampler;
 pub mod text;
 pub mod vae;
+pub mod weight_plan;
 
 pub use model::{
     descriptor, load, HUB_REPO, HUB_REVISION, LANGUAGES, MAX_DURATION_SECS, MODEL_ID, REGISTRATION,

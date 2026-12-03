@@ -39,7 +39,7 @@ struct GgufTokenizer {
 
 impl PrismGgufCheckpoint {
     pub fn is_prism(path: &Path) -> Result<bool> {
-        let raw = RawGguf::open(path)?;
+        let raw = RawGguf::open_metadata(path)?;
         Ok(raw
             .metadata
             .get("general.architecture")

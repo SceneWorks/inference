@@ -29,6 +29,7 @@ pub(crate) fn load(file: &GgufFile) -> Result<LoadedPrismVisionGguf> {
     let mut patch = [None, None];
 
     for info in &file.tensors {
+        core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
         if !seen.insert(info.name.as_str()) {
             return Err(Error::Config(format!(
                 "Prism projector has duplicate tensor `{}`",

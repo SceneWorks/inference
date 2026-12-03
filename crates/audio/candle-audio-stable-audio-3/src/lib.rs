@@ -121,6 +121,7 @@ pub mod svd;
 pub mod t5gemma;
 pub mod transformer;
 pub mod weight_norm;
+pub mod weight_plan;
 pub mod weights;
 
 pub use model::{

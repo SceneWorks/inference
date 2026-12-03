@@ -20,10 +20,10 @@
 
 use candle_audio::candle_core::{Device, IndexOp, Tensor};
 use candle_audio::ops::nearest_upsample1d;
-use candle_audio::Result;
+use candle_audio::{linear, Linear, Result};
 use candle_nn::{
-    conv1d, conv1d_no_bias, conv_transpose1d, linear, lstm, ops, Conv1d, Conv1dConfig,
-    ConvTranspose1d, ConvTranspose1dConfig, LSTMConfig, Linear, Module, LSTM, RNN,
+    conv1d, conv1d_no_bias, conv_transpose1d, lstm, ops, Conv1d, Conv1dConfig, ConvTranspose1d,
+    ConvTranspose1dConfig, LSTMConfig, Module, LSTM, RNN,
 };
 
 /// LeakyReLU slope used across StyleTTS2 blocks (`nn.LeakyReLU(0.2)`).

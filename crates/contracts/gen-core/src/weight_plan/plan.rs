@@ -623,6 +623,11 @@ impl ComponentTier {
             }),
         }
     }
+
+    /// Pin this component to the dense precision floor with an explicit documented exception.
+    pub fn dense_only(exception_id: impl Into<String>, rationale: impl Into<String>) -> Self {
+        Self::with_floor(PlannedQuantTier::Dense, exception_id, rationale)
+    }
 }
 
 /// Plan-wide tier-integrity enforcement policy backed by [`crate::tier_integrity`] (`WGT-1`).

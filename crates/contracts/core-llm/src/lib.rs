@@ -68,6 +68,10 @@ pub mod error;
 pub mod execution_identity;
 pub mod json_schema;
 pub mod kv_compression;
+/// Shared request-local I/O progress contract (`sceneworks-load-progress`, XL-2 axis 3).
+pub mod load_activity {
+    pub use load_progress::*;
+}
 pub mod message;
 pub mod minimax_h3_image_pe;
 pub mod model_config;
@@ -85,7 +89,9 @@ pub mod request;
 pub mod resource;
 pub mod rope_config;
 pub mod schedule;
+pub mod seal;
 pub mod sensenova_loop;
+pub mod source;
 pub mod speculative;
 pub mod starvector;
 pub mod stop;
@@ -114,7 +120,9 @@ pub use block_draft::{
     BlockDraftHead, BlockDraftLoadGroup, BlockDraftPrecision, BlockDraftRefusal, BlockDraftTarget,
     BLOCK_DRAFT_GROUP_SIZE, BLOCK_DRAFT_RECOMMENDED_DEPTH, DFLASH2_CONVS,
 };
-pub use cancel::CancelFlag;
+pub use cancel::{
+    active_load_cancel, check_load_canceled, install_load_cancel, CancelFlag, LoadCancelGuard,
+};
 pub use capabilities::{
     ModelSamplingDefaults, MtpCapabilities, PrefixCheckpointCapabilities, ProposerCapabilities,
     TextLlmCapabilities, TextLlmDescriptor, TreeVerifyCapabilities,
@@ -138,6 +146,10 @@ pub use kv_compression::{
     KvCacheShape, KvCompressionFormat, KvCompressionPolicy, KvModelArchitecture, KvModelFamily,
     KvQualification, KV_CACHE_FORMAT_VERSION, KV_COMPRESSION_QUALIFICATIONS,
     KV_FUSED_READER_HEAD_DIMS, LLAMA_3_2_3B_ARCHITECTURE, QWEN3_1_7B_ARCHITECTURE,
+};
+pub use load_activity::{
+    LoadActivity, LoadActivityContext, LoadActivityFile, LoadActivityObserver, LoadActivityPhase,
+    LoadActivityScope,
 };
 pub use message::{AudioRef, Content, ImageRef, Message, Role, VideoRef};
 pub use mtp_head::{
@@ -179,7 +191,7 @@ pub use prism::{
 pub use progress::{
     install_generation_batch_progress, report_generation_phase, report_generation_phase_for,
     GenerationBatchProgressGuard, GenerationPhase, GenerationProgressGuard,
-    GenerationProgressObserver, GenerationProgressScope,
+    GenerationProgressObserver, GenerationProgressScope, LoadPhase,
 };
 pub use registry::{
     ModelRequirements, TextLlmRegistration, TextLlmRegistry, TextLlmRegistryBuilder,
@@ -205,6 +217,12 @@ pub use resource::{
     tiled_prefill_activation_bytes, LlmMemoryGeometry, AVAILABLE_MEMORY_OVERRIDE,
 };
 pub use schedule::{Scheduler, SeqId, SeqSpec};
+pub use seal::{
+    ArtifactDigestAttestation, ArtifactIdentityAttestation, ArtifactSeal, ArtifactSealAcquisition,
+    ArtifactSealProgress, ArtifactSealProgressState, PreparedFilePins, PreparedSourcePins,
+    SingleFlight, SingleFlightGuard, SourceSeal,
+};
+pub use source::{FileStatFingerprint, OffloadPolicy, ResolvedFileIdentity, WeightsSource};
 pub use speculative::tree::{
     build_lattice_tree, ngram_propose_tree, resolve_tree_verify, resolve_tree_verify_with,
     tree_workspace_rows, DraftLattice, DraftTree, LatticeSampler, LatticeTreeError, TreePlan,

@@ -143,7 +143,9 @@ impl Weights {
 
     /// Load every tensor from a single `.safetensors` file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
         let path = path.as_ref();
+        crate::load_progress::register_files(&[path.to_path_buf()]);
         let (mut tensors, metadata) = crate::load_progress::load_with_metadata(path)
             .map_err(|e| Error::Msg(format!("load_safetensors {}: {e}", path.display())))?;
         #[cfg(feature = "model-inference-proof")]
@@ -192,6 +194,24 @@ impl Weights {
         Self::from_selected_shards(&shards, |_| true)
     }
 
+    /// Cooperative-cancel counterpart to [`Self::from_file`].
+    pub fn from_file_with_cancel(
+        path: impl AsRef<Path>,
+        cancel: Option<&core_llm::CancelFlag>,
+    ) -> Result<Self> {
+        let _guard = core_llm::install_load_cancel(cancel.cloned());
+        Self::from_file(path)
+    }
+
+    /// Cooperative-cancel counterpart to [`Self::from_dir`].
+    pub fn from_dir_with_cancel(
+        dir: impl AsRef<Path>,
+        cancel: Option<&core_llm::CancelFlag>,
+    ) -> Result<Self> {
+        let _guard = core_llm::install_load_cancel(cancel.cloned());
+        Self::from_dir(dir)
+    }
+
     /// Open the caller's validated shards in order and bind only its component. The selector
     /// includes companion keys, so a media tower can skip a neighboring vision tower or
     /// deferred decoder layers before allocating their decoded operands.
@@ -199,10 +219,12 @@ impl Weights {
         shards: &[std::path::PathBuf],
         selected: impl Fn(&str) -> bool,
     ) -> Result<Self> {
+        core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
         crate::load_progress::register_files(shards);
         let mut tensors = HashMap::new();
         let mut declarations = Vec::new();
         for shard in shards {
+            core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
             let (part, meta) = crate::load_progress::load_with_metadata(shard)
                 .map_err(|e| Error::Msg(format!("load_safetensors {}: {e}", shard.display())))?;
             declarations.extend(meta.get("_quantization_metadata").cloned());
@@ -833,5 +855,81 @@ mod tests {
         w.remove_accessed();
         assert_eq!(w.keys().collect::<Vec<_>>(), ["model.layers.0.never_read"]);
         assert_eq!(w.unused_keys(), ["model.layers.0.never_read"]);
+    }
+
+    #[test]
+    fn xl2_lifecycle_cancel_load_activity_source_pins_and_residency_identity() {
+        // Axis 4: EncoderResidency IS core_llm::OffloadPolicy (== gen_core::OffloadPolicy).
+        assert_eq!(
+            std::any::TypeId::of::<crate::residency::EncoderResidency>(),
+            std::any::TypeId::of::<core_llm::OffloadPolicy>()
+        );
+        assert_eq!(
+            std::any::TypeId::of::<crate::residency::EncoderResidency>(),
+            std::any::TypeId::of::<mlx_layers::gen_core::OffloadPolicy>()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        let header = br#"{"w":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}"#;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header);
+        for v in [1.0f32, 2.0, 3.0, 4.0] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let file_len = bytes.len() as u64;
+
+        let shared_ws = core_llm::WeightsSource::File(path.clone());
+        let streamed_ws = crate::residency::StreamedWeightsSource::from(&shared_ws);
+        assert_eq!(streamed_ws.to_weights_source(), shared_ws);
+
+        // Axis 3: LoadActivity emitted on single-file load with component total registered.
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let _observer = load_progress::LoadActivityObserver::new(move |ev| {
+            sink.lock().unwrap().push(ev);
+        });
+        let w = Weights::from_file(&path).unwrap();
+        let arr = w.require("w").unwrap();
+        mlx_rs::transforms::eval([arr]).unwrap();
+        let recorded = events.lock().unwrap();
+        assert!(
+            recorded.iter().flatten().any(|a| {
+                a.phase == load_progress::LoadActivityPhase::Loading
+                    && a.bytes_read > 0
+                    && a.component_total_bytes == Some(file_len)
+            }),
+            "expected Loading activity with component_total_bytes={file_len}, got {recorded:?}"
+        );
+        drop(recorded);
+
+        // Axis 1: Cooperative load cancellation aborts before reading weights.
+        let cancel = core_llm::CancelFlag::new();
+        cancel.cancel();
+        assert!(matches!(
+            Weights::from_file_with_cancel(&path, Some(&cancel)),
+            Err(Error::Canceled)
+        ));
+        assert!(matches!(
+            Weights::from_dir_with_cancel(dir.path(), Some(&cancel)),
+            Err(Error::Canceled)
+        ));
+        let cancelled_spec =
+            core_llm::LoadSpec::from_weights_source(shared_ws.clone()).with_cancel(cancel);
+        assert!(matches!(
+            crate::LlamaProvider::load(&cancelled_spec),
+            Err(core_llm::Error::Canceled)
+        ));
+
+        // Axis 5: Tampered source seal refused by LlamaProvider::load before reading weights.
+        let seal = core_llm::SourceSeal::pin(&path).unwrap();
+        std::fs::write(&path, b"tampered-safetensors-payload").unwrap();
+        let tampered_spec =
+            core_llm::LoadSpec::from_weights_source(shared_ws).with_source_seal(seal);
+        assert!(matches!(
+            crate::LlamaProvider::load(&tampered_spec),
+            Err(core_llm::Error::Unsupported(_))
+        ));
     }
 }

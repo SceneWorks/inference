@@ -490,8 +490,9 @@ impl RuntimeCatalog {
     /// - the audio registry admits only audio-shaped kinds — generators, voice embedders,
     ///   audio transforms, and transcribers (audio→text ASR, sc-12850), each on the audio backend;
     ///   the image/text/trainer/captioner kinds may not ride in through the audio seam;
-    /// - audio generator ids do not collide with media generator ids (consumers key loads by id
-    ///   across both registries);
+    /// - audio generator ids and feature-route ids do not collide with media generator or
+    ///   feature-route ids (consumers key loads by id across both registries, and
+    ///   `sga.capabilities/2` merges media and audio `feature_routes` into one map);
     /// - the audio registry passes the same weights-free descriptor conformance sweep as media,
     ///   with every message prefixed `audio:` so a sweep failure names its registry;
     /// - the lane carries at least one snapshot preparer, and every one is on the **audio**
@@ -532,6 +533,20 @@ impl RuntimeCatalog {
                 errors.push(format!(
                     "audio generator '{}' collides with a media generator id",
                     descriptor.id
+                ));
+            }
+        }
+
+        let media_feature_route_ids: std::collections::BTreeSet<&str> = self
+            .media
+            .feature_route_registrations()
+            .map(|registration| registration.route_id)
+            .collect();
+        for registration in audio.registry.feature_route_registrations() {
+            if media_feature_route_ids.contains(registration.route_id) {
+                errors.push(format!(
+                    "audio feature route '{}' collides with a media feature route id",
+                    registration.route_id
                 ));
             }
         }
@@ -1835,6 +1850,72 @@ mod tests {
         assert!(error
             .to_string()
             .contains("audio generator 'stub-audio' collides with a media generator id"));
+    }
+
+    /// `sga.capabilities/2` merges media and audio `feature_route_registrations()` into one
+    /// `feature_routes` map keyed by `route_id`, so cross-lane collisions are rejected.
+    #[test]
+    fn rejects_audio_feature_route_id_colliding_with_media() {
+        fn mlx_media_feature_descriptor() -> gen_core::ModelDescriptor {
+            gen_core::ModelDescriptor {
+                encoder_contract: None,
+                denoiser_output_latent_space: None,
+                control_kinds: None,
+                required_components: &[],
+                id: "shared_feature_route",
+                family: "test-media",
+                backend: "mlx",
+                modality: gen_core::Modality::Image,
+                capabilities: stub_audio_caps(),
+            }
+        }
+        fn candle_audio_feature_descriptor() -> gen_core::ModelDescriptor {
+            gen_core::ModelDescriptor {
+                encoder_contract: None,
+                denoiser_output_latent_space: None,
+                control_kinds: None,
+                required_components: &[],
+                id: "shared_feature_route",
+                family: "test-audio",
+                backend: "candle",
+                modality: gen_core::Modality::Audio,
+                capabilities: stub_audio_caps(),
+            }
+        }
+
+        let media = gen_core::ProviderRegistryBuilder::new()
+            .register_feature_route(gen_core::FeatureRouteRegistration {
+                route_id: "shared_feature_route",
+                parent_provider_id: None,
+                descriptor: mlx_media_feature_descriptor,
+                render_plan: None,
+            })
+            .build();
+        let audio = gen_core::ProviderRegistryBuilder::new()
+            .register_feature_route(gen_core::FeatureRouteRegistration {
+                route_id: "shared_feature_route",
+                parent_provider_id: None,
+                descriptor: candle_audio_feature_descriptor,
+                render_plan: None,
+            })
+            .build();
+
+        let error = RuntimeCatalog::try_new_with_audio(
+            "test",
+            "mlx",
+            media,
+            empty_text(),
+            mlx_preparers(),
+            candle_audio_lane(audio),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error.to_string().contains(
+                "audio feature route 'shared_feature_route' collides with a media feature route id"
+            ),
+            "unexpected error message: {error}"
+        );
     }
 
     /// An empty declared audio backend is a composition error, not a silent no-audio lane.

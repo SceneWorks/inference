@@ -45,6 +45,7 @@ pub mod decode;
 pub mod mel;
 pub mod model;
 pub mod prepare;
+pub mod weight_plan;
 
 pub use model::{descriptor, load, HUB_REPO, HUB_REVISION, MODEL_ID, REGISTRATION};
 pub use model::{COMPONENT_KEY, COMPONENT_LICENSE};

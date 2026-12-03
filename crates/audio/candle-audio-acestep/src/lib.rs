@@ -70,6 +70,7 @@ pub mod scheduler;
 pub mod text;
 pub mod tokenizer;
 pub mod vae;
+pub mod weight_plan;
 
 pub use model::{
     cover_module_paths, descriptor, load, CHANNELS, COVER_COMPONENT_ID, HUB_REPO, HUB_REVISION,

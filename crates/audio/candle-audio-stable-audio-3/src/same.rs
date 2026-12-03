@@ -8,7 +8,8 @@ use candle_audio::candle_core::{bail, DType, Device, Result, Tensor};
 use candle_audio::codec::{
     AudioCodecDescriptor, AudioCodecKind, AudioLatentCodec, CancelFlag, AUDIO_BOUNDED_TILING_LAW,
 };
-use candle_nn::{linear_b, Conv1d, Conv1dConfig, Linear, Module, VarBuilder};
+use candle_audio::{linear_b, Linear};
+use candle_nn::{Conv1d, Conv1dConfig, Module, VarBuilder};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use rand_distr::StandardNormal;
 

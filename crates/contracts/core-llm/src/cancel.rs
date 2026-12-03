@@ -7,6 +7,9 @@
 //! a partial [`TextLlmOutput`](crate::TextLlmOutput) marked
 //! [`FinishReason::Cancelled`](crate::FinishReason::Cancelled).
 
+use std::cell::RefCell;
+use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -68,6 +71,68 @@ impl CancelFlag {
     pub fn reset(&self) {
         self.0.store(false, Ordering::SeqCst);
     }
+
+    /// Share this cancellation token with an LLM request or load spec (zero allocation, same
+    /// atomic). Retained for source compatibility with callers migrating from the former
+    /// `gen_core::CancelFlag` wrapper, which is now this same type.
+    pub fn to_llm(&self) -> Self {
+        self.clone()
+    }
+}
+
+impl From<&CancelFlag> for CancelFlag {
+    fn from(flag: &CancelFlag) -> Self {
+        flag.clone()
+    }
+}
+
+thread_local! {
+    static ACTIVE_LOAD_CANCEL: RefCell<Option<CancelFlag>> = const { RefCell::new(None) };
+}
+
+/// Thread-bound installation guard for load-time cooperative cancellation (`XL-2` axis 1).
+///
+/// Installing `None` isolates a nested load from any enclosing request's flag; dropping restores
+/// the previous flag even during unwinding.
+#[must_use]
+pub struct LoadCancelGuard {
+    previous: Option<CancelFlag>,
+    _thread_bound: PhantomData<Rc<()>>,
+}
+
+impl Drop for LoadCancelGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        ACTIVE_LOAD_CANCEL.with(|slot| {
+            slot.replace(previous);
+        });
+    }
+}
+
+/// Install an optional [`CancelFlag`] for synchronous weight-loading work on the current thread.
+pub fn install_load_cancel(cancel: Option<CancelFlag>) -> LoadCancelGuard {
+    let previous = ACTIVE_LOAD_CANCEL.with(|slot| slot.replace(cancel));
+    LoadCancelGuard {
+        previous,
+        _thread_bound: PhantomData,
+    }
+}
+
+/// Return the currently installed thread-local load cancellation flag, if any.
+pub fn active_load_cancel() -> Option<CancelFlag> {
+    ACTIVE_LOAD_CANCEL.with(|slot| slot.borrow().clone())
+}
+
+/// Return `Err(crate::Error::Canceled)` when the currently installed load cancellation flag is set.
+#[inline]
+pub fn check_load_canceled() -> crate::Result<()> {
+    ACTIVE_LOAD_CANCEL.with(|slot| {
+        if let Some(flag) = slot.borrow().as_ref() {
+            flag.check()
+        } else {
+            Ok(())
+        }
+    })
 }
 
 #[cfg(test)]

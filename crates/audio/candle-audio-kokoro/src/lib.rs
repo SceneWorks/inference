@@ -55,6 +55,7 @@ pub mod pipeline;
 pub mod predictor;
 pub mod prepare;
 pub mod text_encoder;
+pub mod weight_plan;
 pub mod weights;
 
 pub use config::KokoroConfig;

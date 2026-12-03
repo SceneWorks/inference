@@ -207,8 +207,10 @@ pub fn route() -> gen_core::RouteRecord {
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 required_components: REQUIRED_COMPONENTS,
+                plan: Some(crate::weight_plan::chatterbox_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::weight_plan::chatterbox_memory_contract_spec()),
             audio: gen_core::AudioSurface {
                 sample_rates: vec![S3GEN_SR],
                 voices: vec![],
@@ -233,7 +235,8 @@ pub fn route() -> gen_core::RouteRecord {
             audio_language: Some("en"),
             ..Default::default()
         },
-        bindings: gen_core::RouteBindings::generator(descriptor, load),
+        bindings: gen_core::RouteBindings::generator(descriptor, load)
+            .with_memory_registration(crate::weight_plan::MEMORY_REGISTRATION),
     }
 }
 
@@ -461,10 +464,24 @@ impl ChatterboxGenerator {
                 )));
             }
             let device = candle_audio::default_device()?;
-            let vb = candle_audio::weights::mmap_var_builder(
+            let plan = crate::weight_plan::chatterbox_weight_plan();
+            let cancel = gen_core::CancelFlag::new();
+            let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+            let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+                &plan,
+                "t3_llama",
                 std::slice::from_ref(&path),
-                DType::F32,
-                &device,
+                None,
+                &cancel,
+                &mut hooks,
+                || {
+                    candle_audio::weights::mmap_var_builder(
+                        std::slice::from_ref(&path),
+                        DType::F32,
+                        &device,
+                    )
+                    .map_err(candle_audio::AudioError::from)
+                },
             )
             .map_err(|e| {
                 gen_core::Error::Msg(format!("{MODEL_ID}: load {T3_WEIGHTS_FILE}: {e}"))
@@ -696,6 +713,7 @@ impl Generator for ChatterboxGenerator {
 /// (so callers — e.g. the conformance test — can reach [`ChatterboxGenerator::speech_tokens`]).
 /// [`load`] wraps this behind the `dyn Generator` trait object.
 pub fn load_generator(spec: &LoadSpec) -> gen_core::Result<ChatterboxGenerator> {
+    spec.validate_prepared_file_pins()?;
     let root = match &spec.weights {
         WeightsSource::Dir(p) => p.clone(),
         WeightsSource::File(_) => {

@@ -142,8 +142,21 @@ impl Stage1Lm {
     /// snapshot's stored GGML blocks. `tier` asserts Q8/Q4 (quantizing a dense snapshot on load,
     /// refusing a snapshot stored at a different tier); `None` loads whatever tier is staged.
     pub fn load(root: &std::path::Path, tier: Option<Tier>) -> gen_core::Result<Self> {
+        Self::load_with_cancel(root, tier, candle_llm::core_llm::active_load_cancel())
+    }
+
+    /// Cooperative-cancel counterpart to [`Self::load`], threading `cancel` straight into
+    /// `candle-llm`'s `LoadSpec` so an in-flight cancel aborts before or during weight reads.
+    pub fn load_with_cancel(
+        root: &std::path::Path,
+        tier: Option<Tier>,
+        cancel: Option<gen_core::CancelFlag>,
+    ) -> gen_core::Result<Self> {
+        if let Some(flag) = &cancel {
+            flag.check()?;
+        }
         let (dir, _stored) = crate::snapshot::resolve_tier_dir(root, tier, "stage-1")?;
-        let spec = crate::snapshot::lm_load_spec(&dir, tier);
+        let spec = crate::snapshot::lm_load_spec_with_cancel(&dir, tier, cancel);
         let provider = LlamaProvider::load(&spec).map_err(crate::snapshot::lm_load_error)?;
         let model = provider.into_causal_lm().ok_or_else(|| {
             gen_core::Error::Unsupported(format!(

@@ -855,6 +855,48 @@ struct ReceiptDigestPayload<'a> {
 }
 
 impl WeightPlanReceipt {
+    /// Construct a finalized [`WeightPlanReceipt`] with deterministic canonical SHA-256 digest
+    /// from compiled or non-safetensors component receipts (`WGT-1`, `AP13`).
+    pub fn from_components(
+        plan_id: impl Into<String>,
+        backend: WeightPlanBackend,
+        selected_tier: PlannedQuantTier,
+        components: Vec<ComponentReceipt>,
+    ) -> Result<Self, WeightPlanError> {
+        let plan_id = plan_id.into();
+        let mut total_source_bytes = 0u64;
+        let mut total_planned_resident_bytes = 0u64;
+        for component in &components {
+            total_source_bytes = total_source_bytes.saturating_add(component.source_bytes);
+            total_planned_resident_bytes =
+                total_planned_resident_bytes.saturating_add(component.planned_resident_bytes);
+        }
+        let digest_payload = ReceiptDigestPayload {
+            schema_version: WEIGHT_PLAN_SCHEMA_VERSION,
+            plan_id: &plan_id,
+            backend,
+            selected_tier,
+            total_source_bytes,
+            total_planned_resident_bytes,
+            components: &components,
+        };
+        let canonical_bytes =
+            serde_json::to_vec(&digest_payload).map_err(|err| WeightPlanError::Serialization {
+                detail: err.to_string(),
+            })?;
+        let digest: [u8; 32] = Sha256::digest(&canonical_bytes).into();
+        Ok(Self {
+            schema_version: WEIGHT_PLAN_SCHEMA_VERSION,
+            plan_id,
+            backend,
+            selected_tier,
+            total_source_bytes,
+            total_planned_resident_bytes,
+            components,
+            plan_digest_sha256: hex_digest(&digest),
+        })
+    }
+
     /// Deterministic, sorted-key canonical JSON suitable for Tier 0 snapshot tests.
     pub fn canonical_json(&self) -> Result<String, WeightPlanError> {
         serde_json::to_string_pretty(self).map_err(|err| WeightPlanError::Serialization {
@@ -1077,8 +1119,6 @@ pub fn compile_weight_plan(
     let selected_tier = PlannedQuantTier::from_option_quant(target.selected_tier);
     let mut compiled_components = Vec::new();
     let mut component_receipts = Vec::new();
-    let mut total_source_bytes = 0_u64;
-    let mut total_planned_resident_bytes = 0_u64;
 
     // Sort components by component_id for deterministic compilation & receipt ordering.
     let mut ordered_plans: Vec<&ComponentPlan> = plan.components.iter().collect();
@@ -1105,37 +1145,16 @@ pub fn compile_weight_plan(
             plan.tier_integrity.enforce_strict,
             target.cancel,
         )?;
-        total_source_bytes = total_source_bytes.saturating_add(receipt.source_bytes);
-        total_planned_resident_bytes =
-            total_planned_resident_bytes.saturating_add(receipt.planned_resident_bytes);
         compiled_components.push(compiled);
         component_receipts.push(receipt);
     }
 
-    let digest_payload = ReceiptDigestPayload {
-        schema_version: WEIGHT_PLAN_SCHEMA_VERSION,
-        plan_id: &plan.plan_id,
-        backend: target.backend,
+    let receipt = WeightPlanReceipt::from_components(
+        plan.plan_id.clone(),
+        target.backend,
         selected_tier,
-        total_source_bytes,
-        total_planned_resident_bytes,
-        components: &component_receipts,
-    };
-    let canonical_bytes =
-        serde_json::to_vec(&digest_payload).map_err(|err| WeightPlanError::Serialization {
-            detail: err.to_string(),
-        })?;
-    let digest: [u8; 32] = Sha256::digest(&canonical_bytes).into();
-    let receipt = WeightPlanReceipt {
-        schema_version: WEIGHT_PLAN_SCHEMA_VERSION,
-        plan_id: plan.plan_id.clone(),
-        backend: target.backend,
-        selected_tier,
-        total_source_bytes,
-        total_planned_resident_bytes,
-        components: component_receipts,
-        plan_digest_sha256: hex_digest(&digest),
-    };
+        component_receipts,
+    )?;
 
     Ok(CompiledWeightPlan {
         plan_id: plan.plan_id.clone(),

@@ -11,10 +11,10 @@
 //! `y.transpose(1,2)` (i.e. `[1, T, spec_channels]`), matched here.
 
 use candle_audio::candle_core::{Device, Tensor};
-use candle_audio::Result;
+use candle_audio::{linear, Linear, Result};
 use candle_nn::{
-    conv2d, gru, layer_norm, linear, Conv2d, Conv2dConfig, GRUConfig, LayerNorm, LayerNormConfig,
-    Linear, Module, VarBuilder, GRU, RNN,
+    conv2d, gru, layer_norm, Conv2d, Conv2dConfig, GRUConfig, LayerNorm, LayerNormConfig, Module,
+    VarBuilder, GRU, RNN,
 };
 
 use crate::config;

@@ -364,7 +364,7 @@ fn summary(regs: &[&TextLlmRegistration]) -> String {
 /// `text_config.model_type` (`qwen3_5_text`). Surfacing the nested type means an unknown-architecture
 /// error names the real decoder a provider would dispatch on, not just the multimodal wrapper.
 fn raw_arch_hint(spec: &LoadSpec) -> Option<String> {
-    let p = std::path::Path::new(&spec.source);
+    let p = spec.source_path();
     let cfg = if p.is_dir() {
         p.join("config.json")
     } else {
@@ -399,7 +399,7 @@ fn no_provider_msg(spec: &LoadSpec, all: &[&TextLlmRegistration]) -> String {
         .unwrap_or_default();
     format!(
         "no registered provider can serve model '{}'{arch}; available providers: {}",
-        spec.source,
+        spec.source_path().display(),
         summary(all),
     )
 }
@@ -413,7 +413,7 @@ fn unmet_caps_msg(
     format!(
         "model '{}' is loadable, but no available provider meets the requested capabilities \
          (vision={}, audio={}, lora_adapter={needs_lora}, constraints={:?}); providers that match the architecture: {}",
-        spec.source,
+        spec.source_path().display(),
         reqs.vision,
         reqs.audio,
         reqs.constraints,
@@ -1282,5 +1282,79 @@ mod tests {
             .load_textllm("lora-capable", &adapted_spec)
             .expect("LoRA-capable provider should load unquantized adapter");
         assert_eq!(loaded.descriptor().id, "lora-capable");
+    }
+
+    #[test]
+    fn weights_source_only_load_spec_routes_through_registry_and_error_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"architectures":["LlamaForCausalLM"],"model_type":"llama"}"#,
+        )
+        .unwrap();
+
+        let spec = LoadSpec {
+            weights_source: Some(crate::WeightsSource::Dir(dir.path().to_path_buf())),
+            ..LoadSpec::default()
+        };
+        assert!(spec.source.is_empty());
+        assert!(spec.verify_source_pins().is_ok());
+
+        fn panic_if_loaded(_spec: &LoadSpec) -> Result<Box<dyn TextLlm>> {
+            panic!("test should not invoke provider load");
+        }
+        fn probe_dir(spec: &LoadSpec) -> bool {
+            spec.source_path().join("config.json").is_file()
+        }
+
+        // No accepting provider -> error names the weights_source path and raw arch hint from config.json.
+        let declining = TextLlmRegistryBuilder::new()
+            .register(TextLlmRegistration {
+                descriptor: text_desc,
+                load: panic_if_loaded,
+                can_load: no,
+                weightless_vision: None,
+                weightless_audio: None,
+            })
+            .build()
+            .unwrap();
+        let err = declining
+            .select_for_model(&spec)
+            .err()
+            .expect("declining provider must fail selection")
+            .to_string();
+        assert!(
+            err.contains(&dir.path().display().to_string()),
+            "error should cite weights_source path, not empty source: {err}"
+        );
+        assert!(
+            err.contains("model_type=llama"),
+            "raw_arch_hint should read config.json via spec.source_path(): {err}"
+        );
+
+        // Accepting provider -> resolves cleanly and reports weights_source path on unmet caps.
+        let accepting = TextLlmRegistryBuilder::new()
+            .register(TextLlmRegistration {
+                descriptor: text_desc,
+                load: panic_if_loaded,
+                can_load: probe_dir,
+                weightless_vision: None,
+                weightless_audio: None,
+            })
+            .build()
+            .unwrap();
+        assert_eq!(
+            (accepting.select_for_model(&spec).unwrap().descriptor)().id,
+            "text"
+        );
+        let caps_err = accepting
+            .load_for_model_with(&spec, &ModelRequirements::default().with_vision())
+            .err()
+            .expect("text-only provider must decline vision requirement")
+            .to_string();
+        assert!(
+            caps_err.contains(&dir.path().display().to_string()),
+            "unmet_caps_msg should cite weights_source path: {caps_err}"
+        );
     }
 }

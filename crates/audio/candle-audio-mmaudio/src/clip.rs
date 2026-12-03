@@ -57,9 +57,10 @@
 //! encoder math itself is exact.
 
 use candle_audio::candle_core::{DType, Device, IndexOp, Result as CResult, Tensor, D};
+use candle_audio::Linear;
 use candle_nn::{
     conv2d_no_bias, layer_norm, ops::softmax_last_dim, Conv2d, Conv2dConfig, Embedding, LayerNorm,
-    Linear, Module, VarBuilder,
+    Module, VarBuilder,
 };
 
 // ---- config (open_clip_config.json, ViT-H-14 quickgelu) --------------------------------------
@@ -137,7 +138,7 @@ impl MultiheadAttention {
     fn load(vb: VarBuilder, width: usize, num_heads: usize) -> CResult<Self> {
         let head_dim = width / num_heads;
         let in_proj = crate::agg::attention_in_projection(&vb, width)?;
-        let out_proj = candle_nn::linear(width, width, vb.pp("out_proj"))?;
+        let out_proj = candle_audio::linear(width, width, vb.pp("out_proj"))?;
         Ok(Self {
             in_proj,
             out_proj,
@@ -212,9 +213,9 @@ impl ResidualAttentionBlock {
     }
 }
 
-/// A `candle_nn::Linear` with explicit `weight`/`bias` tensors (open_clip stores both).
+/// A `candle_audio::Linear` (`AdaptLinear`) with explicit `weight`/`bias` tensors (open_clip stores both).
 fn linear(in_dim: usize, out_dim: usize, vb: VarBuilder) -> CResult<Linear> {
-    candle_nn::linear(in_dim, out_dim, vb)
+    candle_audio::linear(in_dim, out_dim, vb)
 }
 
 // ---- towers ----------------------------------------------------------------------------------
@@ -252,7 +253,7 @@ impl VisionTower {
         }
         let ln_post = layer_norm(VISION_WIDTH, LN_EPS, vb.pp("ln_post"))?;
         let proj = if vb.contains_tensor("proj.weight") {
-            candle_nn::linear_no_bias(VISION_WIDTH, EMBED_DIM, vb.pp("proj"))?
+            candle_audio::linear_no_bias(VISION_WIDTH, EMBED_DIM, vb.pp("proj"))?
         } else if let Some(op) =
             vb.native_linear_weight_transposed("proj", (EMBED_DIM, VISION_WIDTH))?
         {
@@ -832,8 +833,22 @@ pub fn load_from_pth(weights: &Path, device: &Device) -> Result<DfnClipEncoder> 
             weights.display()
         )));
     }
-    let vb = candle_audio::weights::state_builder(weights, None, DType::F32, device)
-        .map_err(AudioError::from)?;
+    let plan = crate::weight_plan::mmaudio_weight_plan();
+    let cancel = candle_audio::gen_core::CancelFlag::new();
+    let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+    let paths = [weights.to_path_buf()];
+    let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+        &plan,
+        "clip",
+        &paths,
+        None,
+        &cancel,
+        &mut hooks,
+        || {
+            candle_audio::weights::state_builder(weights, None, DType::F32, device)
+                .map_err(AudioError::from)
+        },
+    )?;
     DfnClipEncoder::load(vb, device.clone()).map_err(AudioError::from)
 }
 

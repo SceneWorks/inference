@@ -383,15 +383,18 @@ pub(crate) fn nvfp4_gate(spec: &core_llm::LoadSpec) -> core_llm::Result<()> {
 
 impl CandleStarVectorProvider {
     pub fn load(spec: &core_llm::LoadSpec) -> core_llm::Result<Self> {
+        let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
+        spec.verify_source_pins()?;
         if spec.adapter.is_some() {
             return Err(core_llm::Error::Unsupported(
                 "candle-starvector-1b does not support LoRA adapters (`LoadSpec::adapter`)".into(),
             ));
         }
         nvfp4_gate(spec)?;
-        read_config(&spec.source).map_err(to_core)?;
+        let dir = spec.source_path();
+        read_config(dir).map_err(to_core)?;
         let device = crate::device::select_eager_device().map_err(to_core)?;
-        let weights = Weights::from_dir(&spec.source, &device).map_err(to_core)?;
+        let weights = Weights::from_dir(dir, &device).map_err(to_core)?;
         for key in REQUIRED_WEIGHT_KEYS {
             if !weights.contains(key) {
                 return Err(core_llm::Error::Load(format!(
@@ -399,8 +402,7 @@ impl CandleStarVectorProvider {
                 )));
             }
         }
-        let tokenizer =
-            core_llm::Tokenizer::from_file(Path::new(&spec.source).join("tokenizer.json"))?;
+        let tokenizer = core_llm::Tokenizer::from_file(dir.join("tokenizer.json"))?;
         let prompt: Vec<i32> = tokenizer
             .encode(SVG_PROMPT, false)?
             .into_iter()
@@ -409,6 +411,7 @@ impl CandleStarVectorProvider {
         let descriptor = descriptor();
         let svg = svg_descriptor();
         validate_loaded_svg_context_cap("StarVector-1B", &descriptor, &svg, prompt.len())?;
+        spec.verify_source_pins()?;
         Ok(Self {
             descriptor,
             svg,
@@ -775,7 +778,7 @@ impl CandleStarVectorProvider {
 pub const REGISTRATION: core_llm::TextLlmRegistration = core_llm::TextLlmRegistration {
     descriptor,
     load: |spec| Ok(Box::new(CandleStarVectorProvider::load(spec)?)),
-    can_load: |spec| can_load_path(&spec.source),
+    can_load: |spec| can_load_path(spec.source_path()),
     weightless_vision: None,
     weightless_audio: None,
 };

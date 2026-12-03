@@ -234,11 +234,17 @@ impl SnapshotLayout {
             ));
         }
         let metal = matches!(device, Device::Metal(_));
-        let root_backend = if metal {
-            packed_metal_backend(&self.weights_path, root_dtype, device, None)?
-        } else {
-            mmap_backend(&self.weights_path, device)?
-        };
+        let (root_backend, _root_receipt) = crate::weight_plan::execute_sa3_safetensors_lifecycle(
+            "transformer",
+            self.weights_path.clone(),
+            || {
+                if metal {
+                    packed_metal_backend(&self.weights_path, root_dtype, device, None)
+                } else {
+                    mmap_backend(&self.weights_path, device)
+                }
+            },
+        )?;
         let root_backend = match adapters {
             Some(plan) if !plan.is_empty() => Box::new(crate::adapters::AdapterBackend::new(
                 root_backend,
@@ -252,15 +258,26 @@ impl SnapshotLayout {
             .text_weights_path
             .as_deref()
             .ok_or_else(|| AudioError::Msg("full snapshot has no text weights".into()))?;
-        let text_encoder = if metal {
-            VarBuilder::from_backend(
-                packed_metal_backend(text_path, text_dtype, device, Some("model.encoder."))?,
-                text_dtype,
-                device.clone(),
-            )
-        } else {
-            mmap_builder(text_path, text_dtype, device, false)?
-        };
+        let (text_encoder, _text_receipt) = crate::weight_plan::execute_sa3_safetensors_lifecycle(
+            "text_encoder",
+            text_path.to_path_buf(),
+            || {
+                if metal {
+                    Ok(VarBuilder::from_backend(
+                        packed_metal_backend(
+                            text_path,
+                            text_dtype,
+                            device,
+                            Some("model.encoder."),
+                        )?,
+                        text_dtype,
+                        device.clone(),
+                    ))
+                } else {
+                    mmap_builder(text_path, text_dtype, device, false)
+                }
+            },
+        )?;
         Ok(StableAudioVarBuilders {
             encoder: root.pp("pretransform.model.encoder"),
             decoder: root.pp("pretransform.model.decoder"),

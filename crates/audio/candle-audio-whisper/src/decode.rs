@@ -31,7 +31,7 @@ pub struct DecodeOutput {
 /// token mask (which depends on the request's timestamp mode) is rebuilt each call.
 pub struct WhisperDecoder<'a> {
     model: &'a mut Whisper,
-    tied_head: Option<&'a candle_nn::Linear>,
+    tied_head: Option<&'a candle_audio::Linear>,
     tokenizer: &'a Tokenizer,
     suppress_tokens: Tensor,
     sot_token: u32,
@@ -86,13 +86,12 @@ impl<'a> WhisperDecoder<'a> {
         })
     }
 
-    pub(crate) fn with_tied_head(mut self, head: Option<&'a candle_nn::Linear>) -> Self {
+    pub(crate) fn with_tied_head(mut self, head: Option<&'a candle_audio::Linear>) -> Self {
         self.tied_head = head;
         self
     }
 
     fn final_linear(&self, hidden: &Tensor) -> candle::Result<Tensor> {
-        use candle::Module;
         match self.tied_head {
             Some(head) => head.forward(hidden),
             None => self.model.decoder.final_linear(hidden),
