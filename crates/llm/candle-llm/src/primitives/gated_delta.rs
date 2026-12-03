@@ -510,6 +510,13 @@ pub(crate) fn plan_fused_prep(x: &Tensor) -> std::result::Result<(), GdnRefusal>
 /// The plan for the fused recurrence kernel on this step: a CUDA device whose kernel compiles,
 /// `F32` operands and ring, and a key head it fits. Anything else takes the op-chain reference.
 fn plan_fused_step(q: &Tensor, ssm: &Tensor, g: &Tensor) -> std::result::Result<(), GdnRefusal> {
+    plan_fused_step_dtypes(
+        q,
+        q.dtype() == DType::F32 && g.dtype() == DType::F32 && ssm.dtype() == DType::F32,
+    )
+}
+
+fn plan_fused_step_dtypes(q: &Tensor, dtypes_ok: bool) -> std::result::Result<(), GdnRefusal> {
     #[cfg(test)]
     if FORCE_PER_TOKEN.with(std::cell::Cell::get) {
         return Err(GdnRefusal::Disabled);
@@ -518,15 +525,67 @@ fn plan_fused_step(q: &Tensor, ssm: &Tensor, g: &Tensor) -> std::result::Result<
         GdnFacts {
             enabled: crate::primitives::fused::fused_kernels_enabled(),
             cuda: q.device().is_cuda(),
-            dtypes_ok: q.dtype() == DType::F32
-                && g.dtype() == DType::F32
-                && ssm.dtype() == DType::F32,
+            dtypes_ok,
             key_dim_ok: q
                 .dim(3)
                 .is_ok_and(candle_quant_kernels::gated_delta_serves_key_dim),
         },
         || candle_quant_kernels::gated_delta_unavailable_label(q.device()),
     )
+}
+
+/// Batched `B >= 1` Gated DeltaNet recurrence without a checkpoint ring (for continuous batching).
+/// On CUDA (`F32` operands/state, `Dk` in `{32, 64, 128, 256}`, fused kernels enabled, and short
+/// step `< CHUNKED_PREFILL_MIN_TOKENS`), runs [`candle_quant_kernels::gated_delta_step`] into a
+/// 1-slot scratch ring `[1, B, Hv, Dv, Dk]`, returning `(y [B, T, Hv, Dv], final_state [B, Hv, Dv, Dk])`.
+/// Falls back to [`gated_delta_recurrence`] off CUDA, when fused kernels are off, for unsupported `Dk`,
+/// or for chunked lengths.
+pub(crate) fn gated_delta_step_batched(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    state: Option<&Tensor>,
+) -> Result<(Tensor, Tensor)> {
+    let (b, t, _hk, dk) = q.dims4()?;
+    let (_, _, hv, dv) = v.dims4()?;
+    let chunked = runs_chunked(t, q.device());
+    if t > 0 && !chunked {
+        let dtypes_ok = q.dtype() == DType::F32
+            && k.dtype() == DType::F32
+            && v.dtype() == DType::F32
+            && g.dtype() == DType::F32
+            && beta.dtype() == DType::F32
+            && state.is_none_or(|s| s.dtype() == DType::F32 && s.is_contiguous());
+        let plan = plan_fused_step_dtypes(q, dtypes_ok);
+        note_gdn(plan);
+        if plan.is_ok() {
+            let dev = q.device();
+            let scratch = Tensor::zeros((1, b, hv, dv, dk), DType::F32, dev)?;
+            let write = Tensor::zeros((t,), DType::U32, dev)?;
+            let state_ref = match state {
+                Some(s) => candle_quant_kernels::GatedDeltaState::Tensor(s),
+                None => candle_quant_kernels::GatedDeltaState::Zero,
+            };
+            let y = candle_quant_kernels::gated_delta_step(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                state_ref,
+                candle_quant_kernels::GatedDeltaRing {
+                    ssm: &scratch,
+                    write: &write,
+                    first_write: t - 1,
+                },
+            )?;
+            let next = scratch.narrow(0, 0, 1)?.squeeze(0)?;
+            return Ok((y, next));
+        }
+    }
+    gated_delta_recurrence(q, k, v, g, beta, state)
 }
 
 /// The shortest run of un-checkpointed tokens the recurrence computes chunkwise (one full

@@ -20,6 +20,9 @@
 //! `(1 + weight)` convention; the recurrence accumulates in f32 (matching the reference GPU kernel)
 //! while the rest of the decoder runs in the device compute dtype (bf16 on GPU, f32 on CPU).
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use candle_core::{DType, Device, Tensor};
 use candle_nn::ops::sigmoid;
 use serde_json::Value;
@@ -36,17 +39,18 @@ use crate::primitives::attention::{
 use crate::primitives::decode_cache::{tensor_bytes, CacheMemory, DecodeCache};
 use crate::primitives::device_positions::{DevicePositions, DeviceRope, MAX_DEVICE_STEP_TOKENS};
 use crate::primitives::gated_delta::{
-    causal_depthwise_conv_traced, compute_g, rms_norm_gated, tree_conv_windows,
-    tree_depthwise_conv, DeltaNetCache, RingSpec, TreePlan,
+    causal_depthwise_conv_traced, compute_g, gated_delta_step_batched, rms_norm_gated,
+    tree_conv_windows, tree_depthwise_conv, DeltaNetCache, RingSpec, TreePlan,
 };
 mod mhc;
 use crate::primitives::kv_cache::{KvCacheKind, StaticKvCache};
 use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu};
 use crate::primitives::nn::{embed, rms_norm, rms_norm_residual, swiglu};
+use crate::primitives::paged_kv_cache::ThroughputGather;
 use crate::primitives::projection::{Projection, ProjectionFormat, QuantSpec, WeightCensus};
 use crate::primitives::quant::is_ggml_block_tensor;
 use crate::primitives::rope::{rms_norm_rope, Rope};
-use crate::primitives::{KvCache, PrismRegistry, Weights};
+use crate::primitives::{BlockPool, KvCache, PagedKvCache, PrismRegistry, Weights};
 use core_llm::adapter::{QwenLoraProjection, ValidatedLlmAdapter};
 use core_llm::sensenova_loop::SenseNovaLoop;
 
@@ -525,16 +529,7 @@ impl GatedDeltaNet {
         tree: Option<&TreePlan>,
     ) -> Result<Tensor> {
         let (b, s, _) = x.dims3()?;
-
-        // Four independent in-projections (dtype follows the projection weights).
-        let mixed = self.in_proj_qkv.forward(x)?; // [b,s,conv_dim] = q‖k‖v channels
-        let dt = mixed.dtype();
-        let z = self
-            .in_proj_z
-            .forward(x)?
-            .reshape((b, s, self.num_v_heads, self.head_v_dim))?; // output gate
-        let a_in = self.in_proj_a.forward(x)?; // [b,s,Hv] decay input
-        let b_in = self.in_proj_b.forward(x)?; // [b,s,Hv] delta-strength input
+        let (mixed, dt, z, a_in, b_in) = self.project_conv_inputs(x)?;
 
         // Short conv over the q‖k‖v channels (only these are convolved), seeded by the cache tail,
         // then a *contiguous* split into q [key_dim] ‖ k [key_dim] ‖ v [value_dim] and reshape to heads.
@@ -564,10 +559,153 @@ impl GatedDeltaNet {
                 (out, Err((cat, windows)))
             }
         };
+        let (q, k, v, g, beta) =
+            self.prepare_recurrence_inputs(&conv_out, &a_in, &b_in, b, s, dt)?;
+
+        // The gated delta recurrence, accumulated in f32 (matching the reference kernel), run by
+        // the cache so every token's post-step state (conv tail + SSM state) lands in its
+        // checkpoint ring (sc-24131) — except in a prompt prefill, whose positions are never
+        // rolled back to: it runs final-state-only and rings just its last state (sc-24446).
+        // GQA (q/k from Hk key heads → Hv value heads) is handled inside the recurrence
+        // primitive. A tree forward recurs along each row's branch and keeps the per-row states
+        // aside (SW-F328).
+        let y = match conv {
+            Err((cat, windows)) => {
+                let plan = tree.expect("a tree conv implies a plan");
+                cache.advance_tree(plan, cat, windows, &q, &k, &v, &g, &beta)?
+            }
+            Ok(trace) if crate::primitives::in_prefill() => {
+                cache.advance_prefill(&trace, &q, &k, &v, &g, &beta)?
+            }
+            Ok(trace) => cache.advance_at(&trace, &q, &k, &v, &g, &beta, positions)?,
+        };
+
+        self.finish_output(&y, &z, b, s, dt)
+    }
+
+    fn forward_per_seq(&self, x: &Tensor, caches: &mut [&mut DeltaNetCache]) -> Result<Tensor> {
+        let (b, s, _) = x.dims3()?;
+        if caches.len() != b {
+            return Err(Error::Msg(format!(
+                "GatedDeltaNet::forward_per_seq: {} caches for batch {b}",
+                caches.len()
+            )));
+        }
+        let (mixed, dt, z, a_in, b_in) = self.project_conv_inputs(x)?;
+
+        let mut zero_conv: Option<Tensor> = None;
+        let mut zero_ssm: Option<Tensor> = None;
+        let mut conv_parts = Vec::with_capacity(caches.len());
+        let mut ssm_parts = Vec::with_capacity(caches.len());
+        let mut any_ssm = false;
+        for c in caches.iter() {
+            let cs = match c.conv_state() {
+                Some(cs) => cs.clone(),
+                None => match &zero_conv {
+                    Some(z0) => z0.clone(),
+                    None => {
+                        let z0 = Tensor::zeros(
+                            (1, self.conv_kernel - 1, self.conv_dim),
+                            dt,
+                            x.device(),
+                        )?;
+                        zero_conv = Some(z0.clone());
+                        z0
+                    }
+                },
+            };
+            conv_parts.push(cs);
+            let ss = match c.ssm_state() {
+                Some(ss) => {
+                    any_ssm = true;
+                    ss.clone()
+                }
+                None => match &zero_ssm {
+                    Some(z0) => z0.clone(),
+                    None => {
+                        let z0 = Tensor::zeros(
+                            (1, self.num_v_heads, self.head_v_dim, self.head_k_dim),
+                            DType::F32,
+                            x.device(),
+                        )?;
+                        zero_ssm = Some(z0.clone());
+                        z0
+                    }
+                },
+            };
+            ssm_parts.push(ss);
+        }
+        let conv_state = if conv_parts.len() == 1 {
+            conv_parts.pop().expect("len 1")
+        } else {
+            let refs: Vec<&Tensor> = conv_parts.iter().collect();
+            Tensor::cat(&refs, 0)?
+        };
+        let ssm_state = if !any_ssm {
+            None
+        } else if ssm_parts.len() == 1 {
+            Some(ssm_parts.pop().expect("len 1").contiguous()?)
+        } else {
+            let refs: Vec<&Tensor> = ssm_parts.iter().collect();
+            Some(Tensor::cat(&refs, 0)?.contiguous()?)
+        };
+
+        let causal = if self.sensenova {
+            crate::primitives::gated_delta::sensenova_depthwise_conv
+        } else {
+            causal_depthwise_conv_traced
+        };
+        let (conv_out, trace) = causal(&mixed, &self.conv_weight, &conv_state)?;
+        let (q, k, v, g, beta) =
+            self.prepare_recurrence_inputs(&conv_out, &a_in, &b_in, b, s, dt)?;
+        let (y, next_ssm) = gated_delta_step_batched(&q, &k, &v, &g, &beta, ssm_state.as_ref())?;
+        let next_conv = trace.tail_after(s - 1)?;
+        let step = i32::try_from(s).map_err(|_| {
+            Error::Msg("GatedDeltaNet::forward_per_seq: step length overflow".into())
+        })?;
+        for (bi, c) in caches.iter_mut().enumerate() {
+            let tail_i = if b == 1 {
+                next_conv.force_contiguous()?
+            } else {
+                next_conv.narrow(0, bi, 1)?.force_contiguous()?
+            };
+            let ssm_i = if b == 1 {
+                next_ssm.force_contiguous()?
+            } else {
+                next_ssm.narrow(0, bi, 1)?.force_contiguous()?
+            };
+            c.update(tail_i, ssm_i, step)?;
+        }
+        self.finish_output(&y, &z, b, s, dt)
+    }
+
+    fn project_conv_inputs(&self, x: &Tensor) -> Result<(Tensor, DType, Tensor, Tensor, Tensor)> {
+        let (b, s, _) = x.dims3()?;
+        // Four independent in-projections (dtype follows the projection weights).
+        let mixed = self.in_proj_qkv.forward(x)?; // [b,s,conv_dim] = q‖k‖v channels
+        let dt = mixed.dtype();
+        let z = self
+            .in_proj_z
+            .forward(x)?
+            .reshape((b, s, self.num_v_heads, self.head_v_dim))?; // output gate
+        let a_in = self.in_proj_a.forward(x)?; // [b,s,Hv] decay input
+        let b_in = self.in_proj_b.forward(x)?; // [b,s,Hv] delta-strength input
+        Ok((mixed, dt, z, a_in, b_in))
+    }
+
+    fn prepare_recurrence_inputs(
+        &self,
+        conv_out: &Tensor,
+        a_in: &Tensor,
+        b_in: &Tensor,
+        b: usize,
+        s: usize,
+        dt: DType,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor, Tensor)> {
         // Fused preparation (bit-identical to the chains below) when it serves this layer.
         let q_scale = (self.head_k_dim as f64).powf(-0.5);
-        let (q, k, v, g, beta) = match self.fused_prep(&conv_out, &a_in, &b_in, q_scale)? {
-            Some(prepared) => prepared,
+        match self.fused_prep(conv_out, a_in, b_in, q_scale)? {
+            Some(prepared) => Ok(prepared),
             None => {
                 let qc = conv_out
                     .narrow(2, 0, self.key_dim)?
@@ -588,37 +726,28 @@ impl GatedDeltaNet {
                 let prep_dtype = if self.sensenova { DType::F32 } else { dt };
                 let qn = l2norm(&qc.to_dtype(prep_dtype)?, 1e-6)?.affine(inv, 0.0)?;
                 let kn = l2norm(&kc.to_dtype(prep_dtype)?, 1e-6)?;
-                let beta = sigmoid(&b_in)?;
+                let beta = sigmoid(b_in)?;
                 let g = compute_g(&a_in.to_dtype(prep_dtype)?, &self.a_log, &self.dt_bias)?;
                 let f = DType::F32;
-                (
+                Ok((
                     qn.to_dtype(f)?,
                     kn.to_dtype(f)?,
                     vc.to_dtype(f)?,
                     g.to_dtype(f)?,
                     beta.to_dtype(f)?,
-                )
+                ))
             }
-        };
+        }
+    }
 
-        // The gated delta recurrence, accumulated in f32 (matching the reference kernel), run by
-        // the cache so every token's post-step state (conv tail + SSM state) lands in its
-        // checkpoint ring (sc-24131) — except in a prompt prefill, whose positions are never
-        // rolled back to: it runs final-state-only and rings just its last state (sc-24446).
-        // GQA (q/k from Hk key heads → Hv value heads) is handled inside the recurrence
-        // primitive. A tree forward recurs along each row's branch and keeps the per-row states
-        // aside (SW-F328).
-        let y = match conv {
-            Err((cat, windows)) => {
-                let plan = tree.expect("a tree conv implies a plan");
-                cache.advance_tree(plan, cat, windows, &q, &k, &v, &g, &beta)?
-            }
-            Ok(trace) if crate::primitives::in_prefill() => {
-                cache.advance_prefill(&trace, &q, &k, &v, &g, &beta)?
-            }
-            Ok(trace) => cache.advance_at(&trace, &q, &k, &v, &g, &beta, positions)?,
-        };
-
+    fn finish_output(
+        &self,
+        y: &Tensor,
+        z: &Tensor,
+        b: usize,
+        s: usize,
+        dt: DType,
+    ) -> Result<Tensor> {
         // Gated RMS-norm with z (back in the layer dtype), then the output projection. The fused
         // preparation never serves a SenseNova layer, so only the chains above reach its norm.
         let out = if self.sensenova {
@@ -631,7 +760,7 @@ impl GatedDeltaNet {
                 .broadcast_mul(&crate::primitives::nn::silu(&z.to_dtype(DType::F32)?)?)?
                 .to_dtype(dt)?
         } else {
-            rms_norm_gated(&y.to_dtype(dt)?, &self.norm_weight, &z, self.eps)?
+            rms_norm_gated(&y.to_dtype(dt)?, &self.norm_weight, z, self.eps)?
         };
         self.out_proj.forward(&out.reshape((b, s, self.value_dim))?)
     }
@@ -720,17 +849,17 @@ enum KvSlot<'a> {
     GrowingTree(&'a mut AttnKv, &'a Tensor),
     /// A tree verify forward on the static slot, written at its host offset.
     StaticTree(&'a mut StaticKvCache, &'a Tensor),
+    /// A pooled continuous-batching full-attention slot (`attn_idx` in `0..full_attention_layers`).
+    Paged(&'a mut PagedKvCache, usize),
 }
 
 impl Qwen35Attention {
-    fn forward(
+    fn project_qkv_gate(
         &self,
         x: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
-        cache: KvSlot<'_>,
-        formulation: AttnFormulation,
-    ) -> Result<Tensor> {
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
         let (b, s, _) = x.dims3()?;
         let (nh, nkv, hd) = (self.num_heads, self.num_kv_heads, self.head_dim);
 
@@ -753,6 +882,29 @@ impl Qwen35Attention {
             .transpose(1, 2)?
             .contiguous()?;
         let v = v.transpose(1, 2)?.contiguous()?;
+        Ok((q, gate, k, v))
+    }
+
+    fn finish_output(&self, out: &Tensor, gate: &Tensor, b: usize, s: usize) -> Result<Tensor> {
+        let merged =
+            out.transpose(1, 2)?
+                .contiguous()?
+                .reshape((b, s, self.num_heads * self.head_dim))?;
+        // Output gate: multiply by sigmoid(gate) before the output projection.
+        let gated = merged.broadcast_mul(&sigmoid(gate)?)?;
+        self.o_proj.forward(&gated)
+    }
+
+    fn forward(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        cache: KvSlot<'_>,
+        formulation: AttnFormulation,
+    ) -> Result<Tensor> {
+        let (b, s, _) = x.dims3()?;
+        let (q, gate, k, v) = self.project_qkv_gate(x, cos, sin)?;
 
         let decode = |q: &Tensor, k_all: &Tensor, v_all: &Tensor, start: &Tensor| {
             candle_layers::attention::AttentionOp::attend_decode_cuda(
@@ -815,6 +967,10 @@ impl Qwen35Attention {
                 let (k_all, v_all) = fixed.update(0, &k, &v)?;
                 sdpa_gqa_causal(&q, &k_all, &v_all, self.scale)? // [b,H,s,hd]
             }
+            (KvSlot::Paged(paged, attn_idx), _) => {
+                let (k_all, v_all) = paged.update(attn_idx, &k, &v)?;
+                sdpa_gqa_causal(&q, &k_all, &v_all, self.scale)?
+            }
             // The device-positions step: the same write and causal grouped-query attention, with
             // the position read on the device so the step replays as a CUDA graph.
             (KvSlot::Indexed(fixed, positions), _) => {
@@ -833,13 +989,69 @@ impl Qwen35Attention {
                 )? // [b,H,s,hd]
             }
         };
-        let merged = out
+        self.finish_output(&out, &gate, b, s)
+    }
+
+    fn forward_per_seq(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        caches: &[&mut PagedKvCache],
+        gather: &ThroughputGather,
+        attn_idx: usize,
+    ) -> Result<Tensor> {
+        let (q, gate, k, v) = self.project_qkv_gate(x, cos, sin)?;
+        let (b, _h, s, _hd) = q.dims4()?;
+        let (kvh, hd) = (self.num_kv_heads, self.head_dim);
+
+        let total_new = b * s;
+        let k_tm = k
             .transpose(1, 2)?
             .contiguous()?
-            .reshape((b, s, nh * hd))?;
-        // Output gate: multiply by sigmoid(gate) before the output projection.
-        let gated = merged.broadcast_mul(&sigmoid(&gate)?)?;
-        self.o_proj.forward(&gated)
+            .reshape((total_new, kvh, hd))?;
+        let v_tm = v
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((total_new, kvh, hd))?;
+        caches[0]
+            .pool()
+            .borrow()
+            .scatter_write(attn_idx, &gather.write_index, &k_tm, &v_tm)?;
+
+        let (k_rag, v_rag) = caches[0].pool().borrow().gather(attn_idx, &gather.index)?;
+
+        #[cfg(feature = "flash-attn")]
+        if let Some(out) = crate::primitives::attention::try_flash_attn_varlen(
+            &q,
+            &k_rag,
+            &v_rag,
+            &gather.cu_k,
+            gather.max_k,
+            self.scale,
+            None,
+        )? {
+            return self.finish_output(&out, &gate, b, s);
+        }
+
+        let mut outs = Vec::with_capacity(b);
+        for i in 0..b {
+            let start = gather.cu_k[i] as usize;
+            let li = gather.cu_k[i + 1] as usize - start;
+            let to_hm = |t: &Tensor| -> Result<Tensor> {
+                Ok(t.narrow(0, start, li)?
+                    .reshape((1, li, kvh, hd))?
+                    .transpose(1, 2)?
+                    .contiguous()?)
+            };
+            let k_all = to_hm(&k_rag)?;
+            let v_all = to_hm(&v_rag)?;
+            let qi = q.narrow(0, i, 1)?;
+            outs.push(sdpa_gqa_causal(&qi, &k_all, &v_all, self.scale)?);
+        }
+        let refs: Vec<&Tensor> = outs.iter().collect();
+        let out = Tensor::cat(&refs, 0)?;
+        self.finish_output(&out, &gate, b, s)
     }
 }
 
@@ -951,11 +1163,64 @@ impl DecoderLayer {
         positions: Option<&DevicePositions>,
         decode_start: Option<&Tensor>,
     ) -> Result<Tensor> {
+        self.forward_with_slot(
+            x,
+            cos,
+            sin,
+            cache,
+            formulation,
+            positions,
+            decode_start,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_paged(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        cache: &mut Qwen35LayerCache,
+        formulation: AttnFormulation,
+        positions: Option<&DevicePositions>,
+        decode_start: Option<&Tensor>,
+        paged: Option<(&mut PagedKvCache, usize)>,
+    ) -> Result<Tensor> {
+        self.forward_with_slot(
+            x,
+            cos,
+            sin,
+            cache,
+            formulation,
+            positions,
+            decode_start,
+            paged,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_slot(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        cache: &mut Qwen35LayerCache,
+        formulation: AttnFormulation,
+        positions: Option<&DevicePositions>,
+        decode_start: Option<&Tensor>,
+        paged: Option<(&mut PagedKvCache, usize)>,
+    ) -> Result<Tensor> {
+        let mut paged = paged;
         let attention = |x: &Tensor| -> Result<Tensor> {
             let normed = rms_norm(x, &self.input_ln, self.eps)?;
             Ok(match (&self.mixer, cache) {
                 (Mixer::Delta(d), Qwen35LayerCache::Delta(c)) => {
                     d.forward_at(&normed, c, positions)?
+                }
+                (Mixer::Attn(a), Qwen35LayerCache::Attn(_)) if paged.is_some() => {
+                    let (pkv, attn_idx) = paged.take().expect("checked is_some");
+                    a.forward(&normed, cos, sin, KvSlot::Paged(pkv, attn_idx), formulation)?
                 }
                 (Mixer::Attn(a), Qwen35LayerCache::Attn(c)) => a.forward(
                     &normed,
@@ -981,6 +1246,46 @@ impl DecoderLayer {
             });
         }
         let r = attention(x)?;
+        self.finish(x, &r)
+    }
+
+    fn forward_per_seq_delta(
+        &self,
+        x: &Tensor,
+        caches: &mut [&mut DeltaNetCache],
+    ) -> Result<Tensor> {
+        if self.routers.is_some() {
+            return Err(Error::Unsupported(
+                "SenseNova-Loop: continuous batching is not supported".into(),
+            ));
+        }
+        let normed = rms_norm(x, &self.input_ln, self.eps)?;
+        let Mixer::Delta(d) = &self.mixer else {
+            return Err(Error::Msg("qwen3_5: expected GatedDeltaNet mixer".into()));
+        };
+        let r = d.forward_per_seq(&normed, caches)?;
+        self.finish(x, &r)
+    }
+
+    fn forward_per_seq_attn(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        caches: &[&mut PagedKvCache],
+        gather: &ThroughputGather,
+        attn_idx: usize,
+    ) -> Result<Tensor> {
+        if self.routers.is_some() {
+            return Err(Error::Unsupported(
+                "SenseNova-Loop: continuous batching is not supported".into(),
+            ));
+        }
+        let normed = rms_norm(x, &self.input_ln, self.eps)?;
+        let Mixer::Attn(a) = &self.mixer else {
+            return Err(Error::Msg("qwen3_5: expected Qwen35Attention mixer".into()));
+        };
+        let r = a.forward_per_seq(&normed, cos, sin, caches, gather, attn_idx)?;
         self.finish(x, &r)
     }
 
@@ -1193,6 +1498,9 @@ pub struct Qwen35Cache {
     /// The device-staged step positions of a static cache built with them (sc-24441; see
     /// [`Qwen35Model::set_device_positions`]); `None` otherwise.
     positions: Option<DevicePositions>,
+    /// Shared paged KV cache for full-attention layers during continuous batching; `None`
+    /// otherwise.
+    paged_kv: Option<PagedKvCache>,
 }
 
 impl Qwen35Cache {
@@ -1201,6 +1509,11 @@ impl Qwen35Cache {
     /// For a static cache the copy is a full device copy of every attention buffer (and of every
     /// ring), and a failed copy is returned as the device's error rather than panicking.
     pub fn try_clone(&self) -> Result<Self> {
+        if self.paged_kv.is_some() {
+            return Err(Error::Unsupported(
+                "Qwen35Cache: paged continuous-batching caches cannot be cloned".into(),
+            ));
+        }
         Ok(Self {
             owner: self.owner.clone(),
             layers: self
@@ -1217,6 +1530,7 @@ impl Qwen35Cache {
                 .as_ref()
                 .map(|p| DevicePositions::new(p.device()))
                 .transpose()?,
+            paged_kv: None,
         })
     }
 
@@ -1252,6 +1566,15 @@ impl Qwen35Cache {
     /// layer, or the first linear layer when the schedule has no full-attention layer; all layers
     /// advance in lockstep).
     pub fn offset(&self) -> i32 {
+        if let Some(paged) = &self.paged_kv {
+            if self
+                .layers
+                .iter()
+                .any(|l| !matches!(l, Qwen35LayerCache::Delta(_)))
+            {
+                return paged.offset();
+            }
+        }
         self.layers
             .iter()
             .find_map(|l| match l {
@@ -1271,6 +1594,9 @@ impl Qwen35Cache {
     /// Drop all cached state. A static cache keeps its buffers, and so does every checkpoint ring
     /// (offsets go to zero; the bytes are overwritten by the next prefill).
     pub fn reset(&mut self) {
+        if let Some(paged) = &mut self.paged_kv {
+            paged.reset();
+        }
         for l in &mut self.layers {
             match l {
                 Qwen35LayerCache::Delta(c) => c.reset(),
@@ -1459,6 +1785,12 @@ impl Qwen35Cache {
             self.reset();
             return Ok(());
         }
+        if self.paged_kv.is_some() {
+            return Err(Error::RollbackUnavailable {
+                n,
+                have: Vec::new(),
+            });
+        }
         // Every linear layer advances in lockstep, so one refusal means all refuse: check before
         // touching anything.
         for l in &self.layers {
@@ -1497,6 +1829,11 @@ impl Qwen35Cache {
                     Qwen35LayerCache::Attn(a) => (live.saturating_add(a.bytes()), checkpoint),
                     Qwen35LayerCache::StaticAttn(s) => (live.saturating_add(s.bytes()), checkpoint),
                 });
+        let live_bytes = live_bytes.saturating_add(
+            self.paged_kv
+                .as_ref()
+                .map_or(0, PagedKvCache::reserved_bytes),
+        );
         CacheMemory {
             live_bytes,
             checkpoint_bytes,
@@ -1624,6 +1961,11 @@ impl Qwen35Cache {
     /// ([`capture_boundary`](Self::capture_boundary)) — the state a prefill that stopped at `len`
     /// would have left. A linear layer holding no state at `len` is an error.
     pub fn prefix_snapshot_at(&self, len: usize) -> Result<Qwen35PrefixState> {
+        if self.paged_kv.is_some() {
+            return Err(Error::Unsupported(
+                "Qwen35Cache: paged continuous cache cannot snapshot prefix".into(),
+            ));
+        }
         let offset = self.offset().max(0) as usize;
         if len > offset {
             return Err(Error::Msg(format!(
@@ -1689,6 +2031,11 @@ impl Qwen35Cache {
     /// one, so `len` is the ring's oldest restorable position and a verify step's rollback never
     /// reaches below it. The stored tensors are never written.
     pub fn restore_prefix(&mut self, state: &Qwen35PrefixState) -> Result<()> {
+        if self.paged_kv.is_some() {
+            return Err(Error::Unsupported(
+                "Qwen35Cache: paged continuous cache cannot restore prefix".into(),
+            ));
+        }
         if !std::sync::Arc::ptr_eq(&state.owner, &self.owner) {
             return Err(Error::Config(
                 "Qwen35Cache: prefix state belongs to another decoder".into(),
@@ -1817,6 +2164,9 @@ impl DecodeCache for Qwen35Cache {
     /// offset, the attention length, the RoPE positions and the ring slots are staged there;
     /// without them they are Rust-side scalars (`positions_host_scalar`).
     fn graph_support(&self) -> std::result::Result<(), &'static str> {
+        if self.paged_kv.is_some() {
+            return Err("paged_kv");
+        }
         for layer in &self.layers {
             match layer {
                 Qwen35LayerCache::Delta(c) if c.ring_spec().is_none() => {
@@ -1908,6 +2258,11 @@ impl Qwen35Cache {
     /// commits the branch's per-row conv tails and recurrent states as one-token steps — the
     /// cache a linear decode of the branch would have left.
     pub fn commit_tree(&mut self, base: i32, path: &[usize]) -> Result<()> {
+        if self.paged_kv.is_some() {
+            return Err(Error::Unsupported(
+                "Qwen35Cache: paged cache does not support tree verify".into(),
+            ));
+        }
         // The attention layers hold every tree row (a schedule without one has no rows to check).
         let len = self
             .layers
@@ -1948,6 +2303,11 @@ impl Qwen35Cache {
     /// forward or decision, a cancel; feature SW-F328): the attention KV truncates back to `base`
     /// and the DeltaNet layers drop their per-row states, their live state and ring untouched.
     pub fn abort_tree(&mut self, base: i32) -> Result<()> {
+        if self.paged_kv.is_some() {
+            return Err(Error::Unsupported(
+                "Qwen35Cache: paged cache does not support tree verify".into(),
+            ));
+        }
         for l in &mut self.layers {
             match l {
                 Qwen35LayerCache::Delta(c) => {
@@ -3127,6 +3487,57 @@ impl Qwen35Model {
             .saturating_mul(linear_layers)
     }
 
+    /// Number of full-attention decoder visits per pass.
+    pub fn full_attention_layers(&self) -> usize {
+        self.visits
+            .iter()
+            .copied()
+            .filter(|&i| !self.cfg.is_linear(i))
+            .count()
+    }
+
+    /// Number of linear (Gated DeltaNet) decoder visits per pass.
+    pub fn linear_layers(&self) -> usize {
+        self.visits
+            .iter()
+            .copied()
+            .filter(|&i| self.cfg.is_linear(i))
+            .count()
+    }
+
+    /// Whether this hybrid decoder supports continuous batched decoding across `B >= 1` slots.
+    pub fn is_continuous_capable(&self) -> bool {
+        self.cfg.sensenova_loop.is_none() && self.lm_head.is_some()
+    }
+
+    /// A fresh cache for continuous batching whose linear layers keep no checkpoint ring and
+    /// whose full-attention layers draw pooled KV blocks from `pool`.
+    pub fn new_paged_cache(&self, pool: Rc<RefCell<BlockPool>>) -> Qwen35Cache {
+        let shape = self.recurrent_shape();
+        let full_layers = self.full_attention_layers();
+        let layers = self
+            .visits
+            .iter()
+            .copied()
+            .map(|i| {
+                if self.cfg.is_linear(i) {
+                    Qwen35LayerCache::Delta(Box::new(DeltaNetCache::new()))
+                } else {
+                    Qwen35LayerCache::Attn(AttnKv::default())
+                }
+            })
+            .collect();
+        Qwen35Cache {
+            owner: self.visits.clone(),
+            layers,
+            max_checkpoints: REFERENCE_MAX_CHECKPOINTS,
+            recurrent_shape: shape,
+            rope_delta: 0,
+            positions: None,
+            paged_kv: Some(PagedKvCache::with_pool(pool, full_layers)),
+        }
+    }
+
     /// A fresh cache whose linear layers can roll back `max_checkpoints` positions (see
     /// [`Qwen35Cache::rollback_to`]): each keeps a ring of `max_checkpoints + 1` recurrent states
     /// (`0`: no ring). The rings are allocated by the first forward, or eagerly by
@@ -3152,6 +3563,7 @@ impl Qwen35Model {
             recurrent_shape: shape,
             rope_delta: 0,
             positions: None,
+            paged_kv: None,
         }
     }
 
@@ -3218,6 +3630,7 @@ impl Qwen35Model {
             recurrent_shape: shape,
             rope_delta: 0,
             positions,
+            paged_kv: None,
         })
     }
 
@@ -3354,6 +3767,13 @@ impl Qwen35Model {
                 "Qwen35Cache: cache belongs to another decoder or has the wrong visit count".into(),
             ));
         }
+        if let Some(paged) = &cache.paged_kv {
+            if paged.num_layers() != self.full_attention_layers() {
+                return Err(Error::Config(
+                    "Qwen35Cache: paged KV layer count differs from the decoder schedule".into(),
+                ));
+            }
+        }
         if self
             .visits
             .iter()
@@ -3449,7 +3869,8 @@ impl Qwen35Model {
     /// this model's static caches stage device positions, the growing slots attend un-expanded
     /// ([`AttnFormulation::Gqa`]) and the step is a cached decode / verify step (sc-24441).
     fn decode_start(&self, cache: &Qwen35Cache, s: usize) -> Result<Option<Tensor>> {
-        if s > MAX_DEVICE_STEP_TOKENS
+        if cache.paged_kv.is_some()
+            || s > MAX_DEVICE_STEP_TOKENS
             || cache.offset() <= 0
             || crate::primitives::in_prefill()
             || self.attn_formulation != AttnFormulation::Gqa
@@ -3494,10 +3915,21 @@ impl Qwen35Model {
         let decode_start = self.decode_start(cache, embeds.dim(1)?)?;
         cache.begin_forward(embeds.dim(1)?)?;
         let mut h = embeds.clone();
-        for (i, (&physical, slot)) in self.visits.iter().zip(cache.layers.iter_mut()).enumerate() {
+        let Qwen35Cache {
+            layers, paged_kv, ..
+        } = cache;
+        let mut attn_idx = 0usize;
+        for (i, (&physical, slot)) in self.visits.iter().zip(layers.iter_mut()).enumerate() {
             let layer = &self.layers[physical];
+            let paged = if !self.cfg.is_linear(physical) {
+                let idx = attn_idx;
+                attn_idx += 1;
+                paged_kv.as_mut().map(|p| (p, idx))
+            } else {
+                None
+            };
             check(&h)?;
-            h = layer.forward_with(
+            h = layer.forward_with_paged(
                 &h,
                 cos,
                 sin,
@@ -3505,6 +3937,7 @@ impl Qwen35Model {
                 self.attn_formulation,
                 None,
                 decode_start.as_ref(),
+                paged,
             )?;
             check(&h)?;
             tap(i, &h)?;
@@ -3631,6 +4064,103 @@ impl Qwen35Model {
         offset: i32,
     ) -> Result<Tensor> {
         let h = self.hidden(input_ids, cache, offset)?;
+        self.project_last(&h)
+    }
+
+    /// Batched forward for continuous batching (`Throughput` mode): embeddings, layer projections,
+    /// MLPs, Gated DeltaNet conv/recurrences, and `lm_head` run batched over `input_ids` `[b, s]`
+    /// while each sequence keeps its own `DeltaNetCache` and `PagedKvCache` inside `caches`.
+    pub fn decode_logits_per_seq(
+        &self,
+        input_ids: &Tensor,
+        caches: &mut [&mut Qwen35Cache],
+        positions: &[i32],
+    ) -> Result<Tensor> {
+        if !self.is_continuous_capable() {
+            return Err(Error::Unsupported(
+                "Qwen35Model::decode_logits_per_seq requires a continuous-capable decoder".into(),
+            ));
+        }
+        let (b, s) = input_ids.dims2()?;
+        if b == 0 || s == 0 {
+            return Err(Error::Msg(format!(
+                "decode_logits_per_seq: expected non-empty [b, s], got [{b}, {s}]"
+            )));
+        }
+        if caches.len() != b {
+            return Err(Error::Msg(format!(
+                "decode_logits_per_seq: {} caches for a batch of {b}",
+                caches.len()
+            )));
+        }
+        if positions.len() != b * s {
+            return Err(Error::Msg(format!(
+                "decode_logits_per_seq: {} positions for a {b}x{s} step",
+                positions.len()
+            )));
+        }
+        for c in caches.iter() {
+            self.validate_cache(c)?;
+            if self.full_attention_layers() > 0 && c.paged_kv.is_none() {
+                return Err(Error::Config(
+                    "Qwen35Model::decode_logits_per_seq requires paged caches built with \
+                     new_paged_cache"
+                        .into(),
+                ));
+            }
+        }
+        let plan = {
+            let mut paged: Vec<&mut PagedKvCache> = caches
+                .iter_mut()
+                .filter_map(|c| c.paged_kv.as_mut())
+                .collect();
+            if !paged.is_empty() {
+                let nkv = self.cfg.num_kv_heads.max(0) as usize;
+                let hd = self.cfg.head_dim.max(0) as usize;
+                paged[0].ensure_pool_store(nkv, hd, self.dtype, &self.device)?;
+                for p in paged.iter_mut() {
+                    p.reserve_step(s)?;
+                }
+                Some(ThroughputGather::build(&paged, nkv, hd, &self.device)?)
+            } else {
+                None
+            }
+        };
+
+        let (cos, sin) = self.rope.cos_sin_at(positions, self.dtype, &self.device)?;
+        let rd = self.rope.dim();
+        let cos = cos.reshape((b, s, rd))?;
+        let sin = sin.reshape((b, s, rd))?;
+        let mut h = self.embed_tokens.forward(input_ids)?.to_dtype(self.dtype)?;
+        let mut attn_idx = 0usize;
+        for (i, &physical) in self.visits.iter().enumerate() {
+            let layer = &self.layers[physical];
+            if self.cfg.is_linear(physical) {
+                let mut deltas: Vec<&mut DeltaNetCache> = caches
+                    .iter_mut()
+                    .map(|c| match &mut c.layers[i] {
+                        Qwen35LayerCache::Delta(dc) => Ok(&mut **dc),
+                        _ => Err(Error::Msg("qwen3_5: expected DeltaNetCache slot".into())),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                h = layer.forward_per_seq_delta(&h, &mut deltas)?;
+            } else {
+                let idx = attn_idx;
+                attn_idx += 1;
+                let paged: Vec<&mut PagedKvCache> = caches
+                    .iter_mut()
+                    .map(|c| {
+                        c.paged_kv
+                            .as_mut()
+                            .ok_or_else(|| Error::Msg("qwen3_5: expected paged_kv".into()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let gather = plan
+                    .as_ref()
+                    .ok_or_else(|| Error::Msg("qwen3_5: missing ThroughputGather".into()))?;
+                h = layer.forward_per_seq_attn(&h, &cos, &sin, &paged, gather, idx)?;
+            }
+        }
         self.project_last(&h)
     }
 
@@ -4036,18 +4566,33 @@ impl Qwen35Model {
         )?;
         let h0 = embeds.to_dtype(self.dtype)?;
         cache.begin_forward(h0.dim(1)?)?;
+        let Qwen35Cache {
+            layers, paged_kv, ..
+        } = cache;
+        let mut attn_idx = 0usize;
         let h = deepstack_fused_decoder_layers(
             &h0,
             visual_pos_mask,
             deepstack,
             self.visits.len(),
             |i, h| {
-                self.layers[self.visits[i]].forward(
+                let physical = self.visits[i];
+                let paged = if !self.cfg.is_linear(physical) {
+                    let idx = attn_idx;
+                    attn_idx += 1;
+                    paged_kv.as_mut().map(|p| (p, idx))
+                } else {
+                    None
+                };
+                self.layers[physical].forward_with_paged(
                     h,
                     &cos,
                     &sin,
-                    &mut cache.layers[i],
+                    &mut layers[i],
                     self.attn_formulation,
+                    None,
+                    None,
+                    paged,
                 )
             },
         )?;
@@ -4486,6 +5031,9 @@ impl KvCache for Qwen35Cache {
     }
 
     fn batch_size(&self) -> i32 {
+        if let Some(paged) = &self.paged_kv {
+            return i32::from(paged.offset() > 0);
+        }
         self.layers
             .iter()
             .find_map(|l| match l {

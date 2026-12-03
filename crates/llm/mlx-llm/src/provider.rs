@@ -3553,15 +3553,18 @@ impl TextLlm for LlamaProvider {
         self.generate_inner(req, on_event, None, None, None)
     }
 
-    /// Continuous batching of the requests the batched decode serves (sc-20681): plain text
-    /// generations on the causal decoder (no media, JSON constraint, tools or stop strings),
-    /// decoded together by [`crate::decode::generate_continuous_kv`] — each with its own
-    /// compressed-KV opt-in and report and its own cancellation. The compressed KV cache is
-    /// qualified for single-sequence decodes only, so every request decoding beside another runs
-    /// dense and reports [`core_llm::KvCacheFallbackReason::BatchedDecode`], exactly as the
-    /// single-request plan reports a batch (sc-20688 review). Every other request, and any request
-    /// the batch's memory admission does not fit, runs on its own through [`TextLlm::generate`]
-    /// afterwards.
+    /// Continuous batching of eligible requests across both [`CausalLm`] and hybrid [`Qwen35Model`]
+    /// decoders:
+    /// - On [`CausalLm`], plain non-speculative text generations run through
+    ///   [`crate::decode::generate_continuous_kv`] with dense paged KV (`BatchedDecode`).
+    /// - On [`Qwen35Model`] (`is_continuous_capable()`), text and multimodal image/video requests
+    ///   (with JSON constraints, stop strings, tools, thinking, and `Speculative::Off | Auto`)
+    ///   run through [`crate::decode::continuous::generate_continuous_qwen35_slots`] up to the
+    ///   per-slot hybrid memory admission ceiling (clamping cleanly down to `B = 1` under tight
+    ///   memory without refusal).
+    ///
+    /// Non-batchable requests, explicit proposer requests, and requests clamped to `B = 1` fall
+    /// back cleanly to [`TextLlm::generate`].
     fn generate_batch(
         &self,
         reqs: &[TextLlmRequest],
@@ -3573,8 +3576,8 @@ impl TextLlm for LlamaProvider {
             .filter(|&i| self.batchable(&reqs[i]))
             .collect::<Vec<_>>();
         if batchable.len() >= 2 {
-            for (i, result) in self.generate_text_batch(reqs, &batchable, on_event) {
-                results[i] = Some(result);
+            for (i, result) in self.generate_batch_with_meta(reqs, &batchable, on_event) {
+                results[i] = Some(result.map(|(out, _)| out));
             }
         }
         results
@@ -3585,39 +3588,317 @@ impl TextLlm for LlamaProvider {
             })
             .collect()
     }
+
+    fn generate_batch_with_execution_report(
+        &self,
+        reqs: &[TextLlmRequest],
+        on_event: &mut dyn FnMut(usize, CoreEvent),
+    ) -> Vec<CoreResult<core_llm::CompletedTextLlm>> {
+        let mut results: Vec<Option<CoreResult<core_llm::CompletedTextLlm>>> =
+            (0..reqs.len()).map(|_| None).collect();
+        let batchable = (0..reqs.len())
+            .filter(|&i| self.batchable(&reqs[i]))
+            .collect::<Vec<_>>();
+        if batchable.len() >= 2 {
+            let batch_outcomes = core_llm::token_execution::without_observations(|| {
+                self.generate_batch_with_meta(reqs, &batchable, on_event)
+            });
+            for (i, res) in batch_outcomes {
+                let completed = res.and_then(|(output, meta)| {
+                    if reqs[i].cancel.is_cancelled()
+                        || output.finish_reason == Some(CoreFinish::Cancelled)
+                    {
+                        return Err(CoreError::Canceled);
+                    }
+                    let scope = core_llm::token_execution::TokenExecutionScope::new();
+                    scope.observe_numeric_policy(numeric_policy(
+                        &self.load_report,
+                        self.is_quantized(),
+                    ));
+                    if let Some(identity) = self.adapter_identity.as_ref() {
+                        scope.observe_adapter_digest(&identity.adapter_digest);
+                    }
+                    core_llm::token_execution::observe_token_seed(
+                        reqs[i].sampling,
+                        meta.resolved_seed,
+                        reqs[i].max_new_tokens as usize,
+                        &self.stop_tokens,
+                    );
+                    core_llm::token_execution::observe_token_prompt_boundary(meta.prompt_len);
+                    scope.finish_text(output, self.descriptor())
+                });
+                results[i] = Some(completed);
+            }
+        }
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(i, result)| {
+                result.unwrap_or_else(|| {
+                    self.generate_with_execution_report(&reqs[i], &mut |event| on_event(i, event))
+                })
+            })
+            .collect()
+    }
 }
 
 /// Tokens per compressed page of the provider's batched decode.
 const BATCH_PAGE_TOKENS: usize = 64;
 
+#[derive(Clone, Copy, Debug)]
+struct BatchExecutionMeta {
+    resolved_seed: u64,
+    prompt_len: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Qwen35BatchGeometry {
+    pub recurrent_bytes_per_slot: u64,
+    pub full_attn_layers: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+    pub kv_element_bytes: u64,
+    pub hidden_size: u64,
+    pub intermediate_size: u64,
+    pub vocab_size: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Qwen35BatchSlotGeom {
+    pub admitted_prompt: usize,
+    pub max_new_tokens: u32,
+    pub single_prefill_workspace: u64,
+}
+
+pub(crate) fn qwen35_batch_persistent_slot_bytes(
+    geom: Qwen35BatchGeometry,
+    slot: Qwen35BatchSlotGeom,
+) -> Option<u64> {
+    let total = u64::try_from(slot.admitted_prompt)
+        .ok()?
+        .checked_add(u64::from(slot.max_new_tokens))?;
+    let kv_shape = core_llm::KvCacheShape {
+        layers: geom.full_attn_layers,
+        kv_heads: geom.kv_heads,
+        head_dim: geom.head_dim,
+        element_bytes: geom.kv_element_bytes,
+    };
+    let full_kv = crate::kv_policy::dense_final_kv_bytes(kv_shape, total)?;
+    geom.recurrent_bytes_per_slot.checked_add(full_kv)
+}
+
+pub(crate) fn qwen35_batch_step_workspace_bytes(
+    geom: Qwen35BatchGeometry,
+    k: usize,
+) -> Option<u64> {
+    let k = u64::try_from(k.max(1)).ok()?;
+    let per_token_act = geom
+        .intermediate_size
+        .checked_mul(3)?
+        .checked_add(geom.hidden_size.checked_mul(8)?)?
+        .checked_add(geom.kv_heads.checked_mul(geom.head_dim)?.checked_mul(2)?)?
+        .checked_mul(geom.kv_element_bytes)?;
+    let logits = k.checked_mul(geom.vocab_size)?.checked_mul(4)?;
+    k.checked_mul(per_token_act)?.checked_add(logits)
+}
+
+pub(crate) fn qwen35_batch_peak_bytes(
+    geom: Qwen35BatchGeometry,
+    slots: &[Qwen35BatchSlotGeom],
+    k: usize,
+) -> Option<u64> {
+    if k == 0 || k > slots.len() {
+        return None;
+    }
+    let mut persistent = slots
+        .iter()
+        .map(|&s| qwen35_batch_persistent_slot_bytes(geom, s))
+        .collect::<Option<Vec<_>>>()?;
+    persistent.sort_unstable_by(|a, b| b.cmp(a));
+    let sum_persistent = checked_sum(persistent.into_iter().take(k))?;
+    let max_prefill_ws = slots
+        .iter()
+        .map(|s| s.single_prefill_workspace)
+        .max()
+        .unwrap_or(0);
+    let step_ws = qwen35_batch_step_workspace_bytes(geom, k)?;
+    sum_persistent.checked_add(max_prefill_ws.max(step_ws))
+}
+
+/// Choose the highest concurrency `k` in `2..=slots.len()` whose peak memory fits `available`,
+/// clamping cleanly down to `1` when only single-request execution fits (zero refusal/OOM).
+pub(crate) fn select_qwen35_batch_concurrency(
+    geom: Qwen35BatchGeometry,
+    slots: &[Qwen35BatchSlotGeom],
+    available: u64,
+) -> usize {
+    for k in (2..=slots.len()).rev() {
+        if let Some(peak) = qwen35_batch_peak_bytes(geom, slots, k) {
+            if peak <= available {
+                return k;
+            }
+        }
+    }
+    1
+}
+
+fn core_to_mlx_error(error: CoreError) -> crate::Error {
+    match error {
+        CoreError::Canceled => crate::Error::Canceled,
+        other => crate::Error::Msg(other.to_string()),
+    }
+}
+
+struct PreparedQwen35Slot {
+    orig_index: usize,
+    prompt: String,
+    prompt_ids: Vec<i32>,
+    admitted_prompt: usize,
+    multimodal: bool,
+    single_prefill_workspace: u64,
+}
+
+struct ContinuousReportSpec {
+    constrained: bool,
+    prompt_len: usize,
+    generated_tokens: usize,
+    target_forwards: u64,
+    prefill_forwards: u64,
+    multimodal: bool,
+    fused_path: core_llm::PathReport,
+}
+
 impl LlamaProvider {
-    /// Whether `req` is a plain, non-speculative text generation the batched decode serves exactly
-    /// as [`TextLlm::generate`] would (sc-20681).
+    /// Whether `req` is eligible for continuous batched execution on the active decoder.
     fn batchable(&self, req: &TextLlmRequest) -> bool {
-        matches!(self.model, Decoder::Causal(_))
-            && collect_images(&req.messages).is_empty()
-            && collect_videos(&req.messages).is_empty()
-            && collect_audio(&req.messages).is_empty()
-            && req.constraint.is_none()
-            && req.tools.is_empty()
-            && req.stop.is_empty()
-            // The batched decode has no proposer: a request that resolves to speculation runs on
-            // its own through the engine, never a silent plain decode (epic sc-24432 E2).
-            && req.speculative_or(self.speculative_default) == core_llm::Speculative::Off
+        if !collect_audio(&req.messages).is_empty() {
+            return false;
+        }
+        match &self.model {
+            Decoder::Causal(_) => {
+                collect_images(&req.messages).is_empty()
+                    && collect_videos(&req.messages).is_empty()
+                    && req.constraint.is_none()
+                    && req.tools.is_empty()
+                    && req.stop.is_empty()
+                    // The batched decode has no proposer: a request that resolves to speculation runs on
+                    // its own through the engine, never a silent plain decode (epic sc-24432 E2).
+                    && req.speculative_or(self.speculative_default) == core_llm::Speculative::Off
+            }
+            Decoder::Qwen35(model) => {
+                model.is_continuous_capable()
+                    && self.gemma4.is_none()
+                    && (self.vision.is_some()
+                        || (collect_images(&req.messages).is_empty()
+                            && collect_videos(&req.messages).is_empty()))
+                    && !matches!(
+                        req.speculative_or(self.speculative_default),
+                        core_llm::Speculative::Proposer { .. }
+                    )
+            }
+        }
     }
 
-    /// Decode the requests `indices` of `reqs` together; their results (a request rejected
-    /// before decoding included). Requests left out — memory admission did not fit them, or only
-    /// one was left to decode — get no result here and run on their own.
-    fn generate_text_batch(
+    fn continuous_decode_report(
+        &self,
+        req: &TextLlmRequest,
+        spec: ContinuousReportSpec,
+    ) -> core_llm::DecodeReport {
+        let requested_speculative = req.speculative_or(self.speculative_default);
+        let sampler_path = if spec.generated_tokens == 0 {
+            "none".to_string()
+        } else {
+            let params = SamplingParams::from(&req.sampling).for_prompt(spec.prompt_len);
+            crate::primitives::sampler::sampler_path(&params, spec.constrained).to_string()
+        };
+        let (prefix_path, prefix_reason) = prefix_path_for(
+            self.prefix.borrow().budget_bytes() > 0,
+            spec.multimodal,
+            false,
+        );
+        let mut fallbacks = Vec::new();
+        let adaptive_speculative = if requested_speculative == core_llm::Speculative::Auto {
+            let reason =
+                "batched continuous decode executes without per-step speculative proposers";
+            fallbacks.push(reason.to_string());
+            Some(core_llm::AdaptiveSpeculativeReport::auto_stayed_plain(
+                reason,
+                vec![ProposerKind::None],
+            ))
+        } else {
+            Some(core_llm::AdaptiveSpeculativeReport::explicit(
+                ProposerKind::None,
+                0,
+                None,
+                None,
+            ))
+        };
+        let kv_label = match &self.model {
+            Decoder::Causal(_) => "paged",
+            Decoder::Qwen35(_) => "growing",
+        };
+        core_llm::DecodeReport {
+            path: "continuous".into(),
+            proposer: ProposerKind::None,
+            draft_tokens: None,
+            draft: None,
+            sampler: sampler_path,
+            kv_cache: kv_label.into(),
+            attention: "gqa".into(),
+            cuda_graphs: core_llm::CudaGraphsReport {
+                enabled: false,
+                path: "none".into(),
+                ..core_llm::CudaGraphsReport::default()
+            },
+            graph_path: "none".into(),
+            nvfp4_projections: core_llm::PathReport {
+                path: "none".into(),
+                reason: None,
+            },
+            fused_primitives: spec.fused_path,
+            target_forwards: spec.target_forwards,
+            prefill_forwards: spec.prefill_forwards,
+            proposed_tokens: 0,
+            accepted_tokens: 0,
+            verify_steps: 0,
+            replay_forwards: 0,
+            discarded_forwards: 0,
+            speculative_demoted_at: None,
+            speculative_monitor: None,
+            prefix_hit_tokens: 0,
+            prefix_cache: core_llm::PathReport {
+                path: prefix_path.into(),
+                reason: prefix_reason.map(str::to_string),
+            },
+            prefix_checkpoints: None,
+            adaptive_speculative,
+            fallbacks,
+            tree_verify: None,
+            draft_time: Default::default(),
+            phase_timings: Default::default(),
+        }
+    }
+
+    /// Decode eligible `indices` of `reqs` together on the active decoder.
+    fn generate_batch_with_meta(
         &self,
         reqs: &[TextLlmRequest],
         indices: &[usize],
         on_event: &mut dyn FnMut(usize, CoreEvent),
-    ) -> Vec<(usize, CoreResult<TextLlmOutput>)> {
-        let Decoder::Causal(model) = &self.model else {
-            return Vec::new();
-        };
+    ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
+        match &self.model {
+            Decoder::Causal(model) => self.generate_causal_batch(model, reqs, indices, on_event),
+            Decoder::Qwen35(model) => self.generate_qwen35_batch(model, reqs, indices, on_event),
+        }
+    }
+
+    fn generate_causal_batch(
+        &self,
+        model: &CausalLm,
+        reqs: &[TextLlmRequest],
+        indices: &[usize],
+        on_event: &mut dyn FnMut(usize, CoreEvent),
+    ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
         let mut results = Vec::new();
         let mut admitted: Vec<(usize, String, Vec<i32>)> = Vec::new();
         let available = core_llm::operational_memory_override().and_then(|operational| {
@@ -3649,8 +3930,6 @@ impl LlamaProvider {
                 let available = available
                     .as_ref()
                     .map_err(|error| CoreError::InvalidRequest(error.to_string()))?;
-                // The batch is admitted request by request against the running total; one that
-                // does not fit beside the others runs alone later, under its own admission.
                 let total = required_total.saturating_add(required);
                 if core_llm::admit_request_memory_with_geometry(
                     prompt_ids.len(),
@@ -3672,10 +3951,6 @@ impl LlamaProvider {
                 Err(error) => results.push((i, Err(error))),
             }
         }
-        // A lone survivor (the others cancelled before start, rejected, or not admitted beside
-        // it) is not a batch: it gets no result here and runs on its own through
-        // `TextLlm::generate`, the measured single-request path — compressed on the contiguous
-        // cache where it qualifies, never on the paged cache (sc-20688 review).
         if admitted.len() < 2 {
             return results;
         }
@@ -3689,6 +3964,7 @@ impl LlamaProvider {
             return results;
         }
 
+        let fused_start = crate::primitives::fused::fused_tally();
         let thinking_active = self.descriptor.capabilities.supports_thinking;
         let halts = admitted
             .iter()
@@ -3711,14 +3987,23 @@ impl LlamaProvider {
                 )
             })
             .collect::<Vec<_>>();
+        let resolved_seeds = admitted
+            .iter()
+            .map(|(i, _, _)| {
+                reqs[*i]
+                    .seed
+                    .unwrap_or_else(crate::decode::stream::default_seed)
+            })
+            .collect::<Vec<_>>();
         let batch = admitted
             .iter()
-            .map(|(i, _, prompt_ids)| {
+            .zip(&resolved_seeds)
+            .map(|((i, _, prompt_ids), &seed)| {
                 let req = &reqs[*i];
                 crate::decode::BatchRequest {
                     prompt_ids: prompt_ids.clone(),
                     sampling: SamplingParams::from(&req.sampling),
-                    seed: req.seed,
+                    seed: Some(seed),
                     max_new_tokens: req.max_new_tokens as usize,
                     stop_tokens: self.stop_tokens.clone(),
                 }
@@ -3732,9 +4017,6 @@ impl LlamaProvider {
             .iter()
             .map(|(i, _, _)| reqs[*i].kv_compression)
             .collect::<Vec<_>>();
-        // The product's batched decode never arms the per-sequence paged compressed experiment
-        // (sc-20688 review), so it builds no fused reader, page pool or prefix store: every
-        // request decodes dense with its reason.
         let kv = crate::decode::ContinuousKv {
             policy: core_llm::KvCompressionPolicy::Off,
             family: self.kv_family,
@@ -3745,7 +4027,6 @@ impl LlamaProvider {
             model_identity: &self.kv_model_name,
             cancels: &cancels,
             policies: &policies,
-            // The product path never arms the per-sequence paged compressed experiment.
             #[cfg(test)]
             experimental_per_sequence_compression: false,
         };
@@ -3784,15 +4065,17 @@ impl LlamaProvider {
                 return results;
             }
         };
-        for (((index, _, prompt_ids), (pipeline, halt)), out) in admitted
+        let fused_path = crate::primitives::fused::fused_tally()
+            .since(&fused_start)
+            .path_report();
+        for ((((index, _, prompt_ids), (pipeline, halt)), out), &seed) in admitted
             .iter()
             .zip(pipelines.into_iter().zip(&halts))
             .zip(outputs)
+            .zip(&resolved_seeds)
         {
             let (streamed, thinking_buf, _) =
                 pipeline.finish(halt, false, &mut |e| on_event(*index, e));
-            // The single-request rule: the streamed answer when thinking is active, else the
-            // decode of every generated token.
             let text = if thinking_active {
                 Ok(streamed)
             } else {
@@ -3811,11 +4094,27 @@ impl LlamaProvider {
                     continue;
                 }
             };
-            let finish = map_finish(out.output.finish_reason);
+            let finish = if halt.get() {
+                CoreFinish::Stop
+            } else {
+                map_finish(out.output.finish_reason)
+            };
             let usage = Usage {
                 prompt_tokens: prompt_ids.len() as u32,
                 generated_tokens: out.output.tokens.len() as u32,
             };
+            let decode_report = self.continuous_decode_report(
+                &reqs[*index],
+                ContinuousReportSpec {
+                    constrained: false,
+                    prompt_len: prompt_ids.len(),
+                    generated_tokens: out.output.tokens.len(),
+                    target_forwards: 0,
+                    prefill_forwards: 0,
+                    multimodal: false,
+                    fused_path: fused_path.clone(),
+                },
+            );
             on_event(
                 *index,
                 CoreEvent::Done {
@@ -3825,17 +4124,451 @@ impl LlamaProvider {
             );
             results.push((
                 *index,
-                Ok(TextLlmOutput {
-                    text,
-                    thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
-                    tool_calls: Vec::new(),
+                Ok((
+                    TextLlmOutput {
+                        text,
+                        thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
+                        tool_calls: Vec::new(),
+                        usage,
+                        mtp: None,
+                        timings: None,
+                        decode: Some(decode_report),
+                        kv_cache: Some(out.kv_cache),
+                        finish_reason: Some(finish),
+                    },
+                    BatchExecutionMeta {
+                        resolved_seed: seed,
+                        prompt_len: prompt_ids.len(),
+                    },
+                )),
+            ));
+        }
+        results
+    }
+
+    fn qwen35_batch_geometry(&self, model: &Qwen35Model) -> Option<Qwen35BatchGeometry> {
+        let cfg = model.config();
+        let geom = self.model.memory_geometry();
+        Some(Qwen35BatchGeometry {
+            recurrent_bytes_per_slot: model.recurrent_state_bytes(1)?,
+            full_attn_layers: u64::try_from(model.full_attention_layers()).ok()?,
+            kv_heads: u64::try_from(cfg.num_kv_heads).ok()?,
+            head_dim: u64::try_from(cfg.head_dim).ok()?,
+            kv_element_bytes: geom.element_bytes,
+            hidden_size: geom.hidden_size,
+            intermediate_size: geom.intermediate_size,
+            vocab_size: geom.vocab_size,
+        })
+    }
+
+    fn generate_qwen35_batch(
+        &self,
+        model: &Qwen35Model,
+        reqs: &[TextLlmRequest],
+        indices: &[usize],
+        on_event: &mut dyn FnMut(usize, CoreEvent),
+    ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
+        let mut results = Vec::new();
+        let mut prepared = Vec::new();
+        let Some(batch_geom) = self.qwen35_batch_geometry(model) else {
+            return results;
+        };
+        let single_geom = self.model.memory_geometry();
+        let contract = self.model.workspace_contract();
+        let max_context = self.descriptor.capabilities.max_context_tokens;
+        let temporal_patch = self
+            .vision
+            .as_ref()
+            .map(|v| v.processor.temporal_patch_size)
+            .unwrap_or(2);
+
+        for &i in indices {
+            let req = &reqs[i];
+            let res = (|| -> CoreResult<PreparedQwen35Slot> {
+                self.validate(req)?;
+                if req.cancel.is_cancelled() {
+                    return Err(CoreError::Canceled);
+                }
+                let _progress = req.install_progress();
+                let (images, videos): (Vec<&ImageRef>, Vec<&VideoRef>) = match &self.vision {
+                    Some(_) => (collect_images(&req.messages), collect_videos(&req.messages)),
+                    None => (Vec::new(), Vec::new()),
+                };
+                let multimodal = !images.is_empty() || !videos.is_empty();
+                let substituted = if multimodal {
+                    Some(substitute_vision_placeholders(
+                        &req.messages,
+                        temporal_patch,
+                    )?)
+                } else {
+                    None
+                };
+                let msgs: &[Message] = substituted.as_deref().unwrap_or(&req.messages);
+                let (prompt, prompt_ids) = self.render_prompt(req, msgs)?;
+                let (visual_tokens, vision_ws) = match &self.vision {
+                    Some(vision) if multimodal => vision.estimate_workspace(&images, &videos)?,
+                    _ => (0, 0),
+                };
+                let vision_workspace = vision_ws
+                    .checked_add(request_media_workspace_bytes(&req.messages)?)
+                    .ok_or_else(|| CoreError::InvalidRequest("media workspace overflow".into()))?;
+                let replaced = self
+                    .vision
+                    .as_ref()
+                    .filter(|_| multimodal)
+                    .map_or(0, |vision| {
+                        prompt_ids
+                            .iter()
+                            .filter(|&&id| {
+                                id == vision.image_token_id || id == vision.video_token_id
+                            })
+                            .count()
+                    });
+                let admitted_prompt = prompt_ids
+                    .len()
+                    .checked_sub(replaced)
+                    .and_then(|n| n.checked_add(visual_tokens))
+                    .ok_or_else(|| {
+                        CoreError::InvalidRequest("expanded prompt geometry overflow".into())
+                    })?;
+                validate_context_window(max_context, admitted_prompt, req.max_new_tokens)?;
+                let single_total = estimate_mlx_request_bytes(
+                    admitted_prompt,
+                    req.max_new_tokens,
+                    single_geom,
+                    vision_workspace,
+                    0,
+                    contract,
+                )
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("request memory estimate overflow".into())
+                })?;
+                let single_slot = qwen35_batch_persistent_slot_bytes(
+                    batch_geom,
+                    Qwen35BatchSlotGeom {
+                        admitted_prompt,
+                        max_new_tokens: req.max_new_tokens,
+                        single_prefill_workspace: 0,
+                    },
+                )
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("request memory estimate overflow".into())
+                })?;
+                let single_prefill_workspace = single_total.saturating_sub(single_slot);
+                Ok(PreparedQwen35Slot {
+                    orig_index: i,
+                    prompt,
+                    prompt_ids,
+                    admitted_prompt,
+                    multimodal,
+                    single_prefill_workspace,
+                })
+            })();
+            match res {
+                Ok(slot) => prepared.push(slot),
+                Err(error) => results.push((i, Err(error))),
+            }
+        }
+        if prepared.len() < 2 {
+            return results;
+        }
+        let available = match core_llm::operational_memory_override().and_then(|op| {
+            core_llm::effective_memory_budget(core_llm::available_host_memory_bytes(), op)
+        }) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                for p in &prepared {
+                    results.push((
+                        p.orig_index,
+                        Err(CoreError::InvalidRequest(error.to_string())),
+                    ));
+                }
+                return results;
+            }
+        };
+        let slot_geoms: Vec<Qwen35BatchSlotGeom> = prepared
+            .iter()
+            .map(|p| Qwen35BatchSlotGeom {
+                admitted_prompt: p.admitted_prompt,
+                max_new_tokens: reqs[p.orig_index].max_new_tokens,
+                single_prefill_workspace: p.single_prefill_workspace,
+            })
+            .collect();
+        let potential_available = {
+            let prefix = self.prefix.borrow();
+            available.saturating_add(prefix.resident_bytes())
+        };
+        let mut max_batch =
+            select_qwen35_batch_concurrency(batch_geom, &slot_geoms, potential_available);
+        if max_batch >= 2 {
+            if let Some(peak) = qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch) {
+                let reclaimed_avail = self.prefix.borrow_mut().reclaim_for(peak, available);
+                max_batch =
+                    select_qwen35_batch_concurrency(batch_geom, &slot_geoms, reclaimed_avail);
+            }
+        }
+        // Tight memory: clamp cleanly down to B=1 and let `TextLlm::generate` run each slot individually.
+        if max_batch < 2 {
+            return results;
+        }
+
+        if let Err(error) = self.note_execution_stream() {
+            let message = error.to_string();
+            for p in &prepared {
+                results.push((
+                    p.orig_index,
+                    Err(to_core(crate::Error::Msg(message.clone()))),
+                ));
+            }
+            return results;
+        }
+
+        let fused_start = crate::primitives::fused::fused_tally();
+        let thinking_active = self.descriptor.capabilities.supports_thinking;
+        let halts: Vec<std::cell::Cell<bool>> = (0..prepared.len())
+            .map(|_| std::cell::Cell::new(false))
+            .collect();
+        let should_stop_closures: Vec<_> = halts.iter().map(|h| move || h.get()).collect();
+
+        let table = prepared
+            .iter()
+            .any(|p| reqs[p.orig_index].constraint.is_some())
+            .then(|| {
+                self.constraint_table
+                    .get_or_init(|| self.tokenizer.constraint_decode_table())
+            });
+
+        let mut json_masks: Vec<Option<JsonMask<'_>>> = prepared
+            .iter()
+            .map(|p| {
+                let req = &reqs[p.orig_index];
+                req.constraint.as_ref().map(|c| {
+                    let starts_in_reasoning = thinking_active && prompt_opens_thinking(&p.prompt);
+                    JsonMask::for_constraint(
+                        c,
+                        table.expect("initialized when any slot constrains"),
+                        self.stop_tokens.iter().map(|&t| t as u32),
+                        starts_in_reasoning,
+                    )
+                })
+            })
+            .collect();
+
+        let mut pipelines: Vec<TextPipeline<'_>> = prepared
+            .iter()
+            .map(|p| {
+                let req = &reqs[p.orig_index];
+                let mut segmenter = thinking_active.then(ThinkingSegmenter::default);
+                if let Some(seg) = segmenter.as_mut() {
+                    if prompt_opens_thinking(&p.prompt) {
+                        let _ = seg.push("<think>");
+                    }
+                }
+                let tools_active = self.tool_call_format.is_some() && !req.tools.is_empty();
+                let tool_seg = matches!(self.tool_call_format, Some(ToolCallFormat::Tagged))
+                    .then(|| ToolCallSegmenter::new(&req.tools));
+                let _ = tools_active;
+                let stop_matcher = StopMatcher::new(req.stop.iter().cloned());
+                TextPipeline::new(&self.tokenizer, segmenter, tool_seg, stop_matcher)
+            })
+            .collect();
+
+        let slots: Vec<crate::decode::continuous::HybridContinuousSlot<'_>> = prepared
+            .iter()
+            .zip(json_masks.iter_mut())
+            .enumerate()
+            .map(|(slot_idx, (p, mask_opt))| {
+                let req = &reqs[p.orig_index];
+                let stop_active = !req.stop.is_empty();
+                let prompt_ids = p.prompt_ids.clone();
+                let multimodal = p.multimodal;
+                let max_new_tokens = req.max_new_tokens;
+                let orig_messages = &req.messages;
+                let prefill: crate::decode::continuous::HybridPrefillFn<'_> = if multimodal {
+                    Box::new(move |m| {
+                        let mm = self
+                            .prepare_multimodal(&prompt_ids, orig_messages)
+                            .map_err(core_to_mlx_error)?;
+                        validate_context_window(max_context, mm.expanded_ids.len(), max_new_tokens)
+                            .map_err(core_to_mlx_error)?;
+                        let mut cache = m.new_cache();
+                        let (t, h, w, delta) = &mm.positions;
+                        let pos = [t.as_slice(), h.as_slice(), w.as_slice()];
+                        let logits = m.decode_logits_from_embeds_with_deepstack(
+                            &mm.embeds,
+                            pos,
+                            &mut cache,
+                            &mm.visual_pos_mask,
+                            &mm.deepstack,
+                        )?;
+                        Ok(crate::decode::continuous::PrefilledHybridSlot {
+                            cache,
+                            logits,
+                            history: mm.expanded_ids,
+                            position_delta: *delta,
+                        })
+                    })
+                } else {
+                    Box::new(move |m| {
+                        let mut cache = m.new_cache();
+                        let logits = m.decode_logits(&input_ids(&prompt_ids), &mut cache, 0)?;
+                        Ok(crate::decode::continuous::PrefilledHybridSlot {
+                            cache,
+                            logits,
+                            history: prompt_ids,
+                            position_delta: 0,
+                        })
+                    })
+                };
+                crate::decode::continuous::HybridContinuousSlot {
+                    request: crate::decode::BatchRequest {
+                        prompt_ids: p.prompt_ids.clone(),
+                        sampling: SamplingParams::from(&req.sampling),
+                        seed: req.seed,
+                        max_new_tokens: req.max_new_tokens as usize,
+                        stop_tokens: self.stop_tokens.clone(),
+                    },
+                    cancel: req.cancel.clone(),
+                    constraint: mask_opt
+                        .as_mut()
+                        .map(|m| m as &mut dyn crate::decode::ConstraintMask),
+                    should_stop: stop_active
+                        .then_some(&should_stop_closures[slot_idx] as &dyn Fn() -> bool),
+                    prefill,
+                }
+            })
+            .collect();
+
+        let config = crate::decode::ContinuousConfig {
+            max_batch,
+            block_size: 16,
+            exactness: crate::decode::BatchExactness::Throughput,
+        };
+        let _progress = core_llm::install_generation_batch_progress(
+            prepared.iter().map(|p| reqs[p.orig_index].progress.clone()),
+        );
+        let outputs = crate::decode::continuous::generate_continuous_qwen35_slots(
+            model,
+            slots,
+            &config,
+            &crate::decode::CancelFlag::new(),
+            &mut |b, event| {
+                if let StreamEvent::Token { id, .. } = event {
+                    let orig = prepared[b].orig_index;
+                    pipelines[b].push(id as u32, &halts[b], &mut |e| on_event(orig, e));
+                }
+            },
+        );
+        let outputs = match outputs {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                let message = error.to_string();
+                let mut error = Some(to_core(error));
+                for p in &prepared {
+                    let err = error
+                        .take()
+                        .unwrap_or_else(|| CoreError::Msg(message.clone()));
+                    results.push((p.orig_index, Err(err)));
+                }
+                return results;
+            }
+        };
+        let fused_path = crate::primitives::fused::fused_tally()
+            .since(&fused_start)
+            .path_report();
+
+        for ((p, (pipeline, halt)), out) in prepared
+            .iter()
+            .zip(pipelines.into_iter().zip(&halts))
+            .zip(outputs)
+        {
+            let req = &reqs[p.orig_index];
+            let stop_active = !req.stop.is_empty();
+            let tools_active = self.tool_call_format.is_some() && !req.tools.is_empty();
+            let (streamed, thinking_buf, tool_seg) =
+                pipeline.finish(halt, stop_active, &mut |e| on_event(p.orig_index, e));
+            let text_res = if stop_active || thinking_active || tools_active {
+                Ok(streamed)
+            } else {
+                let ids: Vec<u32> = out.output.tokens.iter().map(|&t| t as u32).collect();
+                self.tokenizer.decode(&ids, true)
+            };
+            let mut text = match text_res {
+                Ok(text) => text,
+                Err(error) => {
+                    results.push((p.orig_index, Err(error)));
+                    continue;
+                }
+            };
+            let mut tool_calls = tool_seg.map(|mut ts| ts.take_calls()).unwrap_or_default();
+            if matches!(self.tool_call_format, Some(ToolCallFormat::BareJson)) && tools_active {
+                let parsed = bare_json_tool_calls(&text, &req.tools);
+                if !parsed.is_empty() {
+                    tool_calls = parsed;
+                    text.clear();
+                }
+            }
+            let finish = if halt.get() {
+                CoreFinish::Stop
+            } else {
+                map_finish(out.output.finish_reason)
+            };
+            let usage = Usage {
+                prompt_tokens: out.prompt_len as u32,
+                generated_tokens: out.output.tokens.len() as u32,
+            };
+            let kv_report = match self.plan_kv_cache(
+                req.kv_compression,
+                out.prompt_len,
+                req.max_new_tokens,
+                max_batch as u64,
+                p.multimodal,
+            ) {
+                KvPlan::Dense(r) => Some(r),
+                KvPlan::Unreported | KvPlan::Compressed { .. } => None,
+            };
+            let mut decode_report = self.continuous_decode_report(
+                req,
+                ContinuousReportSpec {
+                    constrained: req.constraint.is_some(),
+                    prompt_len: out.prompt_len,
+                    generated_tokens: out.output.tokens.len(),
+                    target_forwards: out.target_forwards,
+                    prefill_forwards: out.prefill_forwards,
+                    multimodal: p.multimodal,
+                    fused_path: fused_path.clone(),
+                },
+            );
+            decode_report.verify_steps = out.decode_steps;
+            let resolved_seed = out
+                .resolved_seed
+                .unwrap_or_else(|| req.seed.unwrap_or_else(crate::decode::stream::default_seed));
+            on_event(
+                p.orig_index,
+                CoreEvent::Done {
+                    finish_reason: finish,
                     usage,
-                    mtp: None,
-                    timings: None,
-                    decode: None,
-                    kv_cache: Some(out.kv_cache),
-                    finish_reason: Some(finish),
-                }),
+                },
+            );
+            results.push((
+                p.orig_index,
+                Ok((
+                    TextLlmOutput {
+                        text,
+                        thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
+                        tool_calls,
+                        usage,
+                        mtp: None,
+                        timings: None,
+                        decode: Some(decode_report),
+                        kv_cache: kv_report,
+                        finish_reason: Some(finish),
+                    },
+                    BatchExecutionMeta {
+                        resolved_seed,
+                        prompt_len: out.prompt_len,
+                    },
+                )),
             ));
         }
         results
