@@ -16,6 +16,22 @@ use candle_core::{DType, Device, Tensor};
 use crate::error::{Error, Result};
 use crate::primitives::quant::ggml_block_storage;
 
+/// Register the exact selected checkpoint files on the active [`load_progress::LoadActivityContext`]
+/// so component-level byte totals and cumulative bytes are populated consistently across single-file
+/// and sharded safetensors loads (XL-2 axis 3).
+fn register_load_activity_files(files: &[PathBuf]) {
+    load_progress::LoadActivityContext::capture().register_files(files.iter().filter_map(|path| {
+        std::fs::metadata(path)
+            .ok()
+            .map(|metadata| (path.clone(), metadata.len()))
+    }));
+}
+
+#[inline]
+fn check_load_canceled() -> Result<()> {
+    core_llm::check_load_canceled().map_err(|_| Error::Canceled)
+}
+
 /// Whether `name` is part of a ModelOpt NVFP4 projection triple (SW-7099) that
 /// [`Weights::from_dir`] keeps on the host: a companion scale ([`core_llm::modelopt::is_companion`])
 /// or a rank-2 U8 `.weight` (packed E2M1 codes — a dense projection is never U8, and a stored GGML
@@ -121,12 +137,34 @@ impl Weights {
     /// through this (SW-7099).
     pub fn from_file_host_raw(path: impl AsRef<Path>) -> Result<Self> {
         // Snapshot conversion operates on physical bytes, without interpreting source metadata.
+        check_load_canceled()?;
         let path = path.as_ref();
+        register_load_activity_files(&[path.to_path_buf()]);
         let mapped = unsafe { MmapedSafetensors::new(path)? };
         Ok(Self::from_map(
             Self::plain_tensors(&mapped, &Device::Cpu, None, true, None)?,
             Device::Cpu,
         ))
+    }
+
+    /// Cooperative-cancel counterpart to [`Self::from_file`].
+    pub fn from_file_with_cancel(
+        path: impl AsRef<Path>,
+        device: &Device,
+        cancel: Option<&core_llm::CancelFlag>,
+    ) -> Result<Self> {
+        let _guard = core_llm::install_load_cancel(cancel.cloned());
+        Self::from_file(path, device)
+    }
+
+    /// Cooperative-cancel counterpart to [`Self::from_dir`].
+    pub fn from_dir_with_cancel(
+        dir: impl AsRef<Path>,
+        device: &Device,
+        cancel: Option<&core_llm::CancelFlag>,
+    ) -> Result<Self> {
+        let _guard = core_llm::install_load_cancel(cancel.cloned());
+        Self::from_dir(dir, device)
     }
 
     /// Load and merge every `*.safetensors` shard in a snapshot directory onto `device`.
@@ -243,6 +281,8 @@ impl Weights {
         place: Option<&dyn Fn(&str) -> Device>,
         host_packed: bool,
     ) -> Result<Self> {
+        check_load_canceled()?;
+        register_load_activity_files(files);
         match Self::checkpoint_source(files, device)? {
             Err(plain) => Ok(Self::from_map(
                 Self::plain_tensors(&plain, device, place, host_packed, None)?,
@@ -302,6 +342,7 @@ impl Weights {
     ) -> Result<HashMap<String, Tensor>> {
         let mut tensors = HashMap::new();
         for (name, view) in mapped.tensors() {
+            check_load_canceled()?;
             if claimed.is_some_and(|keys| keys.contains(name.as_str())) {
                 continue;
             }
@@ -741,5 +782,66 @@ mod tests {
 
         let w2 = Weights::from_dir(dir, &Device::Cpu).unwrap();
         assert!(w2.contains("w"));
+    }
+
+    #[test]
+    fn safetensors_load_emits_load_activity_and_honors_cancel_and_source_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        let tensor = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (2, 2), &Device::Cpu).unwrap();
+        let mut map = HashMap::new();
+        map.insert("w".to_string(), tensor);
+        candle_core::safetensors::save(&map, &path).unwrap();
+        let file_len = std::fs::metadata(&path).unwrap().len();
+
+        // 1. LoadActivity emission includes registered component total bytes.
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let _observer = load_progress::LoadActivityObserver::new(move |ev| {
+            sink.lock().unwrap().push(ev);
+        });
+        let w = Weights::from_dir(dir.path(), &Device::Cpu).unwrap();
+        assert!(w.contains("w"));
+        let recorded = events.lock().unwrap();
+        assert!(
+            recorded.iter().flatten().any(|a| {
+                a.phase == load_progress::LoadActivityPhase::Loading
+                    && a.bytes_read > 0
+                    && a.component_total_bytes == Some(file_len)
+            }),
+            "expected Loading activity with component_total_bytes={file_len}, got {recorded:?}"
+        );
+        drop(recorded);
+
+        // 2. Cooperative cancellation aborts weight loading before reading payloads.
+        let cancel = core_llm::CancelFlag::new();
+        cancel.cancel();
+        assert!(matches!(
+            Weights::from_file_with_cancel(&path, &Device::Cpu, Some(&cancel)),
+            Err(Error::Canceled)
+        ));
+        assert!(matches!(
+            Weights::from_dir_with_cancel(dir.path(), &Device::Cpu, Some(&cancel)),
+            Err(Error::Canceled)
+        ));
+
+        // 3. LlamaProvider::load refuses cancelled specs and tampered source pins before reading.
+        let cancelled_spec =
+            core_llm::LoadSpec::from_weights_source(core_llm::WeightsSource::File(path.clone()))
+                .with_cancel(cancel);
+        assert!(matches!(
+            crate::LlamaProvider::load(&cancelled_spec),
+            Err(core_llm::Error::Canceled)
+        ));
+
+        let seal = core_llm::SourceSeal::pin(&path).unwrap();
+        std::fs::write(&path, b"tampered-safetensors").unwrap();
+        let tampered_spec =
+            core_llm::LoadSpec::from_weights_source(core_llm::WeightsSource::File(path))
+                .with_source_seal(seal);
+        assert!(matches!(
+            crate::LlamaProvider::load(&tampered_spec),
+            Err(core_llm::Error::Unsupported(_))
+        ));
     }
 }

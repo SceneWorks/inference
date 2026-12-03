@@ -948,6 +948,7 @@ impl ConversationSession for MossConversationSession {
 /// Construct the (lazy) generator, returning the **concrete** type (so the conformance test can
 /// reach [`MossTtsRealtimeGenerator::rvq_frames`]). [`load`] wraps it behind `dyn Generator`.
 pub fn load_generator(spec: &LoadSpec) -> gen_core::Result<MossTtsRealtimeGenerator> {
+    spec.validate_prepared_file_pins()?;
     let root = match &spec.weights {
         WeightsSource::Dir(p) => p.clone(),
         WeightsSource::File(_) => {

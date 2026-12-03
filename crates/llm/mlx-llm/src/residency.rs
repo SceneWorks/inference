@@ -81,8 +81,12 @@ use crate::primitives::{AttnMask, KvCache, Weights};
 
 /// Where a sequential decoder stack re-reads layers from: a single `.safetensors` file, a sharded
 /// snapshot directory, or a directory paired with a pre-validated direct-shard inventory.
+///
+/// Unified with [`core_llm::WeightsSource`] via `From<core_llm::WeightsSource>` and
+/// [`Self::to_weights_source`] (XL-2 axis 4 / AP9); [`WeightsSource`] is retained as a type alias
+/// for existing `mlx-gen` callers that pass pre-validated shard inventories.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WeightsSource {
+pub enum StreamedWeightsSource {
     /// A single `.safetensors` file (`Weights::from_file`).
     File(PathBuf),
     /// A directory containing one or more `*.safetensors` shards (honoring
@@ -94,6 +98,27 @@ pub enum WeightsSource {
     /// opened; any `model.safetensors.index.json` entry outside `shards` or using path traversal
     /// is refused before payload loading.
     ValidatedDir { dir: PathBuf, shards: Vec<PathBuf> },
+}
+
+/// Source-compatibility alias for [`StreamedWeightsSource`].
+pub type WeightsSource = StreamedWeightsSource;
+
+impl From<core_llm::WeightsSource> for StreamedWeightsSource {
+    fn from(source: core_llm::WeightsSource) -> Self {
+        match source {
+            core_llm::WeightsSource::Dir(dir) => Self::Dir(dir),
+            core_llm::WeightsSource::File(file) => Self::File(file),
+        }
+    }
+}
+
+impl From<&core_llm::WeightsSource> for StreamedWeightsSource {
+    fn from(source: &core_llm::WeightsSource) -> Self {
+        match source {
+            core_llm::WeightsSource::Dir(dir) => Self::Dir(dir.clone()),
+            core_llm::WeightsSource::File(file) => Self::File(file.clone()),
+        }
+    }
 }
 
 /// Extract the 0-based decoder layer index from a checkpoint tensor key such as
@@ -151,14 +176,20 @@ fn validate_direct_shard_filename<'a>(index_path: &Path, raw: &'a str) -> Result
     Ok(name)
 }
 
-impl WeightsSource {
+impl StreamedWeightsSource {
     /// Classify `path` as [`Self::Dir`] when it is a directory, else [`Self::File`].
     pub fn from_path(path: impl AsRef<Path>) -> Self {
-        let path = path.as_ref().to_path_buf();
-        if path.is_dir() {
-            Self::Dir(path)
-        } else {
-            Self::File(path)
+        Self::from(core_llm::WeightsSource::from_path(path))
+    }
+
+    /// Convert to the canonical [`core_llm::WeightsSource`] (dropping any validated-shard subset
+    /// metadata on `ValidatedDir`).
+    pub fn to_weights_source(&self) -> core_llm::WeightsSource {
+        match self {
+            Self::File(path) => core_llm::WeightsSource::File(path.clone()),
+            Self::Dir(dir) | Self::ValidatedDir { dir, .. } => {
+                core_llm::WeightsSource::Dir(dir.clone())
+            }
         }
     }
 
@@ -310,25 +341,10 @@ impl WeightsSource {
 
 /// Where a decoder's layers live for the lifetime of the model.
 ///
-/// The names mirror `gen_core::OffloadPolicy`, which is the enum a SceneWorks provider receives on
-/// its `LoadSpec`. They are separate types on purpose: `mlx-gen` depends on `mlx-llm`, never the
-/// reverse, so this crate cannot name that one. A provider maps
-/// `OffloadPolicy::Sequential -> EncoderResidency::Sequential` at its own load seam.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum EncoderResidency {
-    /// Every layer built at load time and held — today's behaviour, and the default.
-    #[default]
-    Resident,
-    /// Materialize each layer from the source file when it runs, then drop it.
-    Sequential,
-}
-
-impl EncoderResidency {
-    /// Whether this policy streams the layer stack.
-    pub fn is_sequential(self) -> bool {
-        matches!(self, Self::Sequential)
-    }
-}
+/// Unified directly onto [`core_llm::OffloadPolicy`] (the same canonical enum as
+/// `gen_core::OffloadPolicy`, SW-7020 / AP9) so no duplicate residency enum exists across `mlx-llm`
+/// and `gen-core`.
+pub use core_llm::OffloadPolicy as EncoderResidency;
 
 /// What the streaming loader actually did — the loader-identity record.
 ///

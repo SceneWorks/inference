@@ -6,108 +6,9 @@ use super::*;
 /// model-slot swap drivers poll it cooperatively at lifecycle stages, component/slot swap
 /// boundaries, batch/tensor decode boundaries, and denoise step boundaries (`WGT-5`, `PIPE-15`).
 ///
-/// Cancellation is strictly **request-local**: cancelling one request releases partial staged
-/// resources and leaves pipelines, workers, and reusable model slots unpoisoned so a subsequent
-/// request with a fresh [`CancelFlag`] can run immediately. Cloneable — the caller keeps a handle
-/// to cancel an in-flight job.
-#[derive(Clone, Default)]
-pub struct CancelFlag(Arc<AtomicBool>);
-
-impl CancelFlag {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Request cancellation of the in-flight generation or weight load.
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-
-    /// Whether cancellation has been requested.
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-
-    /// Return `Err(crate::Error::Canceled)` when cancellation has been requested, or `Ok(())`.
-    #[inline]
-    pub fn check(&self) -> crate::Result<()> {
-        if self.is_cancelled() {
-            Err(crate::Error::Canceled)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Return `Err(err())` when cancellation has been requested, or `Ok(())`.
-    #[inline]
-    pub fn check_or<E>(&self, err: impl FnOnce() -> E) -> std::result::Result<(), E> {
-        if self.is_cancelled() {
-            Err(err())
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Adopt a caller-owned cancellation token, so a consumer's existing
-    /// `Arc<AtomicBool>` **is** the flag the engine polls rather than something a bridge has to
-    /// mirror into.
-    ///
-    /// Without this, a consumer that already has a cancellation token (a job queue, a request
-    /// scope) can only forward cancellation from inside the progress callback, which means a
-    /// cancel is not observed until the next progress event. Sharing the atomic removes that
-    /// hop. Cancellation stays cooperative: the engine polls at every stage of the 10-stage
-    /// weight lifecycle ([`crate::weight_plan::WeightLifecycleDriver`]), at component and
-    /// model-slot swap boundaries ([`crate::weight_plan::SlotSwapGuard`] /
-    /// [`crate::weight_plan::CancellableSlot`]), at batch/tensor decode boundaries
-    /// ([`crate::weight_plan::BatchCancelGuard`] / [`crate::weight_plan::LoadProgressTracker`]),
-    /// and at denoise step boundaries.
-    pub fn from_arc(flag: Arc<AtomicBool>) -> Self {
-        Self(flag)
-    }
-
-    /// The underlying token, so a consumer can observe (or set) the same atomic the engine polls.
-    /// The inverse of [`from_arc`](Self::from_arc).
-    pub fn as_arc(&self) -> &Arc<AtomicBool> {
-        &self.0
-    }
-
-    /// Share this cancellation token with a `core_llm::CancelFlag` (zero allocation, same atomic).
-    pub fn to_llm(&self) -> core_llm::CancelFlag {
-        core_llm::CancelFlag::from_arc(Arc::clone(&self.0))
-    }
-}
-
-impl From<&CancelFlag> for core_llm::CancelFlag {
-    fn from(flag: &CancelFlag) -> Self {
-        flag.to_llm()
-    }
-}
-
-impl From<CancelFlag> for core_llm::CancelFlag {
-    fn from(flag: CancelFlag) -> Self {
-        core_llm::CancelFlag::from_arc(flag.0)
-    }
-}
-
-impl From<&core_llm::CancelFlag> for CancelFlag {
-    fn from(flag: &core_llm::CancelFlag) -> Self {
-        Self::from_arc(Arc::clone(flag.as_arc()))
-    }
-}
-
-impl From<core_llm::CancelFlag> for CancelFlag {
-    fn from(flag: core_llm::CancelFlag) -> Self {
-        Self::from_arc(Arc::clone(flag.as_arc()))
-    }
-}
-
-impl std::fmt::Debug for CancelFlag {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("CancelFlag")
-            .field(&self.is_cancelled())
-            .finish()
-    }
-}
+/// Unified directly onto [`core_llm::CancelFlag`] (XL-2 axis 1 / AP9) so media, audio, and LLM
+/// requests and load specs share a single canonical cancellation token with zero bridging hops.
+pub use core_llm::CancelFlag;
 
 /// One frame of the developing image, handed to a [`PreviewSink`] during denoise.
 ///
@@ -407,18 +308,98 @@ pub enum Progress {
     PostProcessing,
 }
 
-/// Which component the residency seam is loading when it emits [`Progress::Loading`] (sc-11126). The
-/// `Sequential` lifecycle has two in-`generate` load phases: the phase-A text/vision encoder, then the
-/// heavy render bundle (transformer/U-Net + VAE + any control/PiD overlay).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LoadPhase {
-    /// Prompt/reference encoding is executing; emitted by the shared residency driver after I/O.
-    EncodingPrompt,
-    /// The phase-A prompt encoder (text or vision-language), loaded first and dropped before the
-    /// render bundle materializes.
-    TextEncoder,
-    /// The heavy render bundle — the transformer/U-Net, the VAE, and any control/PiD overlay.
-    Renderer,
+/// Which component the residency seam is loading when it emits [`Progress::Loading`] (sc-11126).
+/// Unified canonically with [`core_llm::LoadPhase`] (XL-2 axis 2).
+pub use core_llm::LoadPhase;
+
+/// Bridge a `gen_core::Progress` sink into a [`core_llm::GenerationProgressObserver`] (XL-2 axis 2).
+///
+/// Maps `EncodingPrompt` onto paired `Progress::Loading(LoadPhase::EncodingPrompt)` /
+/// `Progress::PromptEncodingComplete` boundaries (matching [`with_prompt_encoding`]) and maps
+/// `Generating` onto `Progress::Decoding` without breaking existing `GenerationProgressObserver`
+/// or `StreamEvent` callbacks.
+pub fn generation_progress_observer_for(
+    on_progress: impl Fn(Progress) + Send + Sync + 'static,
+) -> core_llm::GenerationProgressObserver {
+    let encoding_active = AtomicBool::new(false);
+    core_llm::GenerationProgressObserver::new(move |phase| {
+        if phase != Some(core_llm::GenerationPhase::EncodingPrompt)
+            && encoding_active.swap(false, Ordering::SeqCst)
+        {
+            on_progress(Progress::PromptEncodingComplete);
+        }
+        match phase {
+            Some(core_llm::GenerationPhase::EncodingPrompt) => {
+                if !encoding_active.swap(true, Ordering::SeqCst) {
+                    on_progress(Progress::Loading(LoadPhase::EncodingPrompt));
+                }
+            }
+            Some(core_llm::GenerationPhase::Prefilling) => {}
+            Some(core_llm::GenerationPhase::Generating) => {
+                on_progress(Progress::Decoding);
+            }
+            None => {}
+        }
+    })
+}
+
+/// Unified runtime progress event across media/audio execution, LLM generation phases, and shared
+/// file load activity (XL-2 axes 2 & 3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeProgress {
+    /// Media or audio generator/transform progress event.
+    Media(Progress),
+    /// LLM generation phase transition (`None` clears compute activity on completion/unwind).
+    LlmPhase(Option<core_llm::GenerationPhase>),
+    /// Shared file-reader load/verify/check activity (`None` clears I/O activity when idle).
+    LoadActivity(Option<crate::load_activity::LoadActivity>),
+}
+
+/// Single cloneable progress sink that fans out media/audio [`Progress`], LLM
+/// [`core_llm::GenerationProgressObserver`], and [`crate::load_activity::LoadActivityObserver`]
+/// observations into one callback (XL-2 axes 2 & 3).
+#[derive(Clone)]
+pub struct UnifiedProgressSink(Arc<dyn Fn(RuntimeProgress) + Send + Sync>);
+
+impl std::fmt::Debug for UnifiedProgressSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnifiedProgressSink")
+            .finish_non_exhaustive()
+    }
+}
+
+impl UnifiedProgressSink {
+    /// Build a unified sink over one non-blocking callback.
+    pub fn new(callback: impl Fn(RuntimeProgress) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(callback))
+    }
+
+    /// Emit one media/audio [`Progress`] event.
+    pub fn emit_media(&self, progress: Progress) {
+        (self.0)(RuntimeProgress::Media(progress));
+    }
+
+    /// Return a `FnMut(Progress)` closure suitable for `Generator::generate` / `AudioTransform::apply`.
+    pub fn media_callback(&self) -> impl FnMut(Progress) + '_ {
+        move |progress| self.emit_media(progress)
+    }
+
+    /// Build a [`core_llm::GenerationProgressObserver`] forwarding LLM phase updates into this sink.
+    pub fn llm_observer(&self) -> core_llm::GenerationProgressObserver {
+        let sink = Arc::clone(&self.0);
+        core_llm::GenerationProgressObserver::new(move |phase| {
+            sink(RuntimeProgress::LlmPhase(phase));
+        })
+    }
+
+    /// Install a thread-bound [`crate::load_activity::LoadActivityObserver`] forwarding file I/O
+    /// progress into this sink.
+    pub fn install_load_activity(&self) -> crate::load_activity::LoadActivityObserver {
+        let sink = Arc::clone(&self.0);
+        crate::load_activity::LoadActivityObserver::new(move |activity| {
+            sink(RuntimeProgress::LoadActivity(activity));
+        })
+    }
 }
 
 /// Bracket a logical prompt-encoding call without evaluating, synchronizing, or altering its result.
@@ -476,5 +457,120 @@ mod prompt_progress_tests {
                 other => panic!("result changed: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn xl2_runtime_types_are_identical_and_progress_bridge_preserves_phase_boundaries() {
+        // Type-identity checks across XL-2 axes 1, 2, and 4.
+        assert_eq!(
+            std::any::TypeId::of::<CancelFlag>(),
+            std::any::TypeId::of::<core_llm::CancelFlag>()
+        );
+        assert_eq!(
+            std::any::TypeId::of::<LoadPhase>(),
+            std::any::TypeId::of::<core_llm::LoadPhase>()
+        );
+        assert_eq!(
+            std::any::TypeId::of::<WeightsSource>(),
+            std::any::TypeId::of::<core_llm::WeightsSource>()
+        );
+        assert_eq!(
+            std::any::TypeId::of::<OffloadPolicy>(),
+            std::any::TypeId::of::<core_llm::OffloadPolicy>()
+        );
+
+        let bridged = Arc::new(Mutex::new(Vec::new()));
+        let out = Arc::clone(&bridged);
+        let observer = generation_progress_observer_for(move |ev| out.lock().unwrap().push(ev));
+        let req = core_llm::TextLlmRequest {
+            progress: Some(observer),
+            ..Default::default()
+        };
+        {
+            let _guard = req.install_progress();
+            {
+                let _enc = core_llm::GenerationProgressScope::enter(
+                    core_llm::GenerationPhase::EncodingPrompt,
+                );
+            }
+            core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
+            core_llm::report_generation_phase(core_llm::GenerationPhase::Generating);
+        }
+        assert_eq!(
+            *bridged.lock().unwrap(),
+            vec![
+                Progress::Loading(LoadPhase::EncodingPrompt),
+                Progress::PromptEncodingComplete,
+                Progress::Decoding,
+            ]
+        );
+
+        // UnifiedProgressSink receives media, LLM phase, and LoadActivity through one sink.
+        let unified_events = Arc::new(Mutex::new(Vec::new()));
+        let u_out = Arc::clone(&unified_events);
+        let sink = UnifiedProgressSink::new(move |ev| u_out.lock().unwrap().push(ev));
+        sink.emit_media(Progress::Step {
+            current: 1,
+            total: 4,
+        });
+        {
+            let _io = sink.install_load_activity();
+            let scope = crate::load_activity::LoadActivityScope::file(
+                crate::load_activity::LoadActivityPhase::Loading,
+                "model.safetensors",
+                Some(64),
+            );
+            scope.update(64);
+            scope.finish();
+        }
+        let llm_req = core_llm::TextLlmRequest {
+            progress: Some(sink.llm_observer()),
+            ..Default::default()
+        };
+        {
+            let _guard = llm_req.install_progress();
+            core_llm::report_generation_phase(core_llm::GenerationPhase::Generating);
+        }
+        let captured = unified_events.lock().unwrap();
+        assert!(captured.iter().any(|e| matches!(
+            e,
+            RuntimeProgress::Media(Progress::Step {
+                current: 1,
+                total: 4
+            })
+        )));
+        assert!(captured
+            .iter()
+            .any(|e| matches!(e, RuntimeProgress::LoadActivity(Some(a)) if a.bytes_read == 64)));
+        assert!(captured.iter().any(|e| matches!(
+            e,
+            RuntimeProgress::LlmPhase(Some(core_llm::GenerationPhase::Generating))
+        )));
+    }
+
+    #[test]
+    fn artifact_seal_and_prepared_file_pins_convert_to_core_llm_without_rehashing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("weights.safetensors");
+        std::fs::write(&file, b"sealed-llm-weights").unwrap();
+
+        let seal = ArtifactSeal::pin(&file).unwrap();
+        let llm_seal: core_llm::SourceSeal = (&seal).into();
+        assert_eq!(llm_seal.loader_path(), seal.loader_path());
+        assert_eq!(llm_seal.content_sha256(), seal.content_sha256());
+        assert!(llm_seal.verify_unchanged().is_ok());
+
+        let mut gen_spec = LoadSpec::new(WeightsSource::File(file.clone()));
+        gen_spec.prepare_file_sources().unwrap();
+        let llm_pins: core_llm::PreparedSourcePins = gen_spec.prepared_file_pins().into();
+        let llm_spec = core_llm::LoadSpec::from_weights_source(WeightsSource::File(file.clone()))
+            .with_prepared_pins(llm_pins);
+        assert!(llm_spec.verify_source_pins().is_ok());
+
+        std::fs::write(&file, b"tampered-weights-bytes").unwrap();
+        assert!(matches!(
+            llm_spec.verify_source_pins(),
+            Err(core_llm::Error::Unsupported(_))
+        ));
     }
 }

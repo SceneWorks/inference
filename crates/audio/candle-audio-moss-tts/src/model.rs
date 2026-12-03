@@ -464,6 +464,7 @@ impl Generator for MossTtsdGenerator {
 /// Construct the (lazy) generator, returning the **concrete** type (so the conformance test can reach
 /// [`MossTtsdGenerator::rvq_frames`]). [`load`] wraps it behind `dyn Generator`.
 pub fn load_generator(spec: &LoadSpec) -> gen_core::Result<MossTtsdGenerator> {
+    spec.validate_prepared_file_pins()?;
     let root = match &spec.weights {
         WeightsSource::Dir(p) => p.clone(),
         WeightsSource::File(_) => {

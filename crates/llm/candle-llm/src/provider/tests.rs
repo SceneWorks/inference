@@ -1480,14 +1480,8 @@ fn the_spliced_prompt_readmission_prices_the_graph_workspace_when_the_runner_is_
 fn nvfp4_spec(source: &str) -> core_llm::LoadSpec {
     core_llm::LoadSpec {
         source: source.into(),
-        projector_source: None,
         quantize: Some(core_llm::Quantize::Nvfp4),
-        cuda_graphs: None,
-        mtp_head_source: None,
-        prefix_cache_bytes: None,
-        draft_source: None,
-        draft_quantize: None,
-        adapter: None,
+        ..core_llm::LoadSpec::default()
     }
 }
 
@@ -7183,5 +7177,86 @@ fn sensenova_companion_headers_exclude_neighboring_target_shards() {
     assert_eq!(
         super::companion_head_bytes(dir.path(), Some(&Device::Cpu)).unwrap(),
         payload + 8 * 4
+    );
+}
+
+#[test]
+fn weights_source_only_load_spec_routes_through_can_load_estimate_and_load_entry() {
+    use candle_core::Device;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "vocab_size": 32
+        }"#,
+    )
+    .unwrap();
+    let mut dummy = HashMap::new();
+    dummy.insert(
+        "model.embed_tokens.weight".to_owned(),
+        Tensor::zeros((32, 16), candle_core::DType::F32, &Device::Cpu).unwrap(),
+    );
+    candle_core::safetensors::save(&dummy, dir.path().join("model.safetensors")).unwrap();
+
+    let spec = core_llm::LoadSpec {
+        weights_source: Some(core_llm::WeightsSource::Dir(dir.path().to_path_buf())),
+        ..core_llm::LoadSpec::default()
+    };
+    assert!(spec.source.is_empty());
+    assert!(spec.verify_source_pins().is_ok());
+
+    // 1. Weightless probes + registry resolve route through `spec.source_path()`.
+    assert!(
+        super::can_load(&spec),
+        "can_load must accept weights_source-only Dir spec"
+    );
+    let reg = core_llm::TextLlmRegistryBuilder::new()
+        .register(super::REGISTRATION)
+        .build()
+        .unwrap();
+    assert_eq!(
+        (reg.select_for_model(&spec).unwrap().descriptor)().id,
+        super::PROVIDER_ID
+    );
+
+    // 2. Load memory estimator reads the snapshot via `spec.source_path()`.
+    let est = super::LlamaProvider::load_memory_estimate(&spec, false)
+        .expect("load_memory_estimate must resolve weights_source-only spec");
+    assert!(est.host_required_bytes > 0);
+
+    // 3. Adapter validation checks GGUF refusal on `spec.source_path()` when `source` is empty.
+    let gguf_path = dir.path().join("tiny.gguf");
+    std::fs::write(&gguf_path, b"gguf").unwrap();
+    let gguf_adapter_spec = core_llm::LoadSpec {
+        weights_source: Some(core_llm::WeightsSource::File(gguf_path)),
+        adapter: Some(core_llm::LlmAdapterSpec::from_source(
+            dir.path().to_string_lossy().as_ref(),
+        )),
+        ..core_llm::LoadSpec::default()
+    };
+    let adapter_err = super::validated_adapter_for_load(&gguf_adapter_spec).unwrap_err();
+    assert!(
+        matches!(adapter_err, core_llm::Error::Unsupported(ref msg) if msg.contains("GGUF")),
+        "validated_adapter_for_load should hit GGUF refusal via weights_source: {adapter_err}"
+    );
+
+    // 4. LlamaProvider::load reaches load_dir(dir), reads config.json and model.safetensors
+    //    inside `dir`, and fails on the missing tensor `model.norm.weight` (proving it never
+    //    fell back to empty `spec.source == ""`).
+    let load_err = super::LlamaProvider::load(&spec)
+        .err()
+        .expect("synthetic snapshot without model.norm.weight must fail cleanly")
+        .to_string();
+    assert!(
+        load_err.contains("model.norm.weight"),
+        "LlamaProvider::load should resolve weights_source dir and open its safetensors shard: {load_err}"
     );
 }

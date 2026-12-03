@@ -167,6 +167,7 @@ fn to_mono(samples: &[f32], channels: u16) -> Cow<'_, [f32]> {
 /// single `ve.safetensors` file; quantization/adapters/control overlays are rejected — refusing
 /// is more honest than silently dropping.
 pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn VoiceEmbedder>> {
+    spec.validate_prepared_file_pins()?;
     let weights = match &spec.weights {
         WeightsSource::File(p) => p.clone(),
         WeightsSource::Dir(_) => {

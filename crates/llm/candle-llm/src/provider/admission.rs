@@ -1240,12 +1240,12 @@ pub(super) fn validated_adapter_for_load(
         return Ok(None);
     };
     core_llm::adapter::reject_quantized_adapter_load(spec.quantize)?;
-    if crate::gguf::is_gguf_path(&spec.source) {
+    let source = spec.source_path();
+    if crate::gguf::is_gguf_file_path(source) {
         return Err(CoreError::Unsupported(
             "LoRA adapter requires a dense safetensors Qwen3.5/3.8 checkpoint; GGUF checkpoints are unsupported".into(),
         ));
     }
-    let source = Path::new(&spec.source);
     if source.is_dir() {
         if let Some(cfg) = read_json(source, "config.json") {
             let root_model_type = cfg.get("model_type").and_then(Value::as_str).map(str::trim);

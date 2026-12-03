@@ -729,7 +729,12 @@ pub mod starvector_8b {
 
     /// The weightless structural probe: `source`'s `config.json` is the exact snapshot's.
     pub fn snapshot_matches(source: &str) -> bool {
-        std::fs::read_to_string(Path::new(source).join("config.json"))
+        snapshot_matches_path(Path::new(source))
+    }
+
+    /// Path-based weightless structural probe (supports [`crate::LoadSpec::source_path`]).
+    pub fn snapshot_matches_path(source: &Path) -> bool {
+        std::fs::read_to_string(source.join("config.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .is_some_and(|config| exact_config(&config))

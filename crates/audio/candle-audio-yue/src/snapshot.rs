@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use candle_audio::gen_core;
-use candle_llm::core_llm::{LoadSpec, Quantize};
+use candle_llm::core_llm::{CancelFlag, LoadSpec, Quantize, WeightsSource};
 
 use crate::config::Tier;
 
@@ -104,12 +104,23 @@ pub fn resolve_tier_dir(
 /// dense directory is quantized on load and a prepared one is checked against its stored tier;
 /// `None` / `Bf16` loads the directory as stored (its persisted `quantization` block, if any).
 pub fn lm_load_spec(dir: &Path, requested: Option<Tier>) -> LoadSpec {
-    let mut spec = LoadSpec::dense(dir.to_string_lossy().into_owned());
+    lm_load_spec_with_cancel(dir, requested, candle_llm::core_llm::active_load_cancel())
+}
+
+/// [`lm_load_spec`] carrying an explicit cooperative [`CancelFlag`] (unified with
+/// `gen_core::CancelFlag`) and structured [`WeightsSource::Dir`] into `candle-llm`.
+pub fn lm_load_spec_with_cancel(
+    dir: &Path,
+    requested: Option<Tier>,
+    cancel: Option<CancelFlag>,
+) -> LoadSpec {
+    let mut spec = LoadSpec::from_weights_source(WeightsSource::Dir(dir.to_path_buf()));
     spec.quantize = match requested {
         Some(Tier::Q8) => Some(Quantize::Q8),
         Some(Tier::Q4) => Some(Quantize::Q4),
         Some(Tier::Bf16) | None => None,
     };
+    spec.cancel = cancel;
     spec
 }
 

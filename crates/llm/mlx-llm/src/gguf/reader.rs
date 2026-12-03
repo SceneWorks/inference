@@ -205,7 +205,11 @@ impl GgufFile {
         path: impl AsRef<Path>,
         phase: load_progress::LoadActivityPhase,
     ) -> Result<Self> {
+        core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
         let path = path.as_ref();
+        if phase == load_progress::LoadActivityPhase::Loading {
+            crate::load_progress::register_files(&[path.to_path_buf()]);
+        }
         let file = std::fs::File::open(path)
             .map_err(|e| Error::Msg(format!("gguf: open {}: {e}", path.display())))?;
         // SAFETY: the mapping is read-only and owned for the lifetime of GgufFile; callers must not

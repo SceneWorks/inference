@@ -7887,3 +7887,113 @@ fn lora_adapter_descriptors_preallocation_admission_and_capabilities() {
         base_caps.prefix_checkpoints
     );
 }
+
+#[test]
+fn weights_source_only_load_spec_routes_through_can_load_memory_and_load_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "vocab_size": 32
+        }"#,
+    )
+    .unwrap();
+    // Write a minimal valid safetensors file (zero MLX/Metal calls).
+    let header =
+        br#"{"model.embed_tokens.weight":{"dtype":"F16","shape":[32,16],"data_offsets":[0,1024]}}"#;
+    let mut safetensors = Vec::with_capacity(8 + header.len() + 1024);
+    safetensors.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    safetensors.extend_from_slice(header);
+    safetensors.resize(safetensors.len() + 1024, 0);
+    std::fs::write(dir.path().join("model.safetensors"), &safetensors).unwrap();
+
+    let spec = LoadSpec {
+        weights_source: Some(core_llm::WeightsSource::Dir(dir.path().to_path_buf())),
+        ..LoadSpec::default()
+    };
+    assert!(spec.source.is_empty());
+    assert!(spec.verify_source_pins().is_ok());
+
+    // 1. Weightless probes + registry resolve route through `spec.source_path()`.
+    assert!(
+        can_load(&spec),
+        "can_load must accept weights_source-only Dir spec"
+    );
+    let reg = core_llm::TextLlmRegistryBuilder::new()
+        .register(REGISTRATION)
+        .build()
+        .unwrap();
+    assert_eq!(
+        (reg.select_for_model(&spec).unwrap().descriptor)().id,
+        PROVIDER_ID
+    );
+
+    // 2. Weightless audio probe routes through `spec.source_path()`.
+    let audio_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        audio_dir.path().join("config.json"),
+        r#"{
+            "architectures": ["Gemma4ForConditionalGeneration"],
+            "model_type": "gemma4",
+            "audio_config": {"hidden_size": 16},
+            "audio_token_id": 7,
+            "text_config": {
+                "model_type": "gemma4_text",
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "vocab_size": 32
+            }
+        }"#,
+    )
+    .unwrap();
+    let audio_spec = LoadSpec {
+        weights_source: Some(core_llm::WeightsSource::Dir(audio_dir.path().to_path_buf())),
+        ..LoadSpec::default()
+    };
+    assert!(
+        weightless_audio(&audio_spec),
+        "weightless_audio must resolve weights_source-only Dir spec"
+    );
+
+    // 3. Load memory estimator reads the snapshot via `spec.source_path()`.
+    let required = crate::load_memory::required_bytes(&spec)
+        .expect("load_memory::required_bytes must resolve weights_source-only spec");
+    assert!(required > 0);
+
+    // 4. LlamaProvider::load routes through `spec.source_path()` for adapter GGUF refusal and
+    //    memory admission (failing on budget for the real snapshot, never on empty `""`).
+    let gguf_path = dir.path().join("tiny.gguf");
+    std::fs::write(&gguf_path, b"gguf").unwrap();
+    let gguf_adapter_spec = LoadSpec {
+        weights_source: Some(core_llm::WeightsSource::File(gguf_path)),
+        adapter: Some(core_llm::LlmAdapterSpec::from_source(
+            dir.path().to_string_lossy().as_ref(),
+        )),
+        ..LoadSpec::default()
+    };
+    let adapter_err = LlamaProvider::load(&gguf_adapter_spec)
+        .err()
+        .expect("GGUF + adapter must be refused");
+    assert!(
+        matches!(adapter_err, CoreError::Unsupported(ref msg) if msg.contains("GGUF")),
+        "LlamaProvider::load should hit GGUF adapter refusal via weights_source: {adapter_err}"
+    );
+
+    let budget_err = with_load_budget(required - 1, || LlamaProvider::load(&spec))
+        .err()
+        .expect("tight budget must refuse admitted snapshot");
+    assert!(
+        matches!(budget_err, CoreError::InvalidRequest(ref msg) if msg.contains("load admission")),
+        "LlamaProvider::load should price weights_source snapshot and hit load admission: {budget_err}"
+    );
+}

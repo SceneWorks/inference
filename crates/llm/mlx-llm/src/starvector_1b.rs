@@ -116,12 +116,14 @@ pub struct StarVector1bProvider {
 impl StarVector1bProvider {
     /// Load one local, exact StarVector-1B snapshot. This never downloads or executes snapshot code.
     pub fn load(spec: &LoadSpec) -> CoreResult<Self> {
+        let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
+        spec.verify_source_pins()?;
         if spec.quantize.is_some() {
             return Err(CoreError::Unsupported(
                 "StarVector-1B MLX does not support load-time quantization".into(),
             ));
         }
-        let dir = Path::new(&spec.source);
+        let dir = spec.source_path();
         validate_snapshot(dir).map_err(to_core)?;
         let descriptor = descriptor();
         let starvector = starvector_descriptor();
@@ -132,11 +134,13 @@ impl StarVector1bProvider {
             &starvector,
             tokenizer.encode(SVG_PROMPT, false)?.len(),
         )?;
+        let model = StarVector1bModel::from_dir(dir).map_err(to_core)?;
+        spec.verify_source_pins()?;
         Ok(Self {
             speculative_default: core_llm::defaults::MLX.speculative,
             descriptor,
             starvector,
-            model: StarVector1bModel::from_dir(dir).map_err(to_core)?,
+            model,
             tokenizer,
         })
     }
@@ -487,7 +491,7 @@ fn load_registered(spec: &LoadSpec) -> CoreResult<Box<dyn TextLlm>> {
 
 /// Weightless structural probe used by the existing model-first registry selection.
 pub fn can_load(spec: &LoadSpec) -> bool {
-    let path = Path::new(&spec.source).join("config.json");
+    let path = spec.source_path().join("config.json");
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
