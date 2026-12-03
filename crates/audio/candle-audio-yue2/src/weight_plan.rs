@@ -188,9 +188,9 @@ pub fn yue2_memory_contract_spec() -> RouteMemoryContractSpec {
     }
 }
 
-/// Derive typed [`ComponentLifetimes`] for YuE2 from the route's [`gen_core::ResidencySurface`],
-/// toggling `"yue2_3b_ar"` between `DropAfterPhase(AudioSynthesize)` (staged `offload_ar`) and
-/// `KeepResident` (resident baseline).
+/// Derive typed [`ComponentLifetimes`] for YuE2 from the route's
+/// [`candle_audio::gen_core::ResidencySurface`], toggling `"yue2_3b_ar"` between
+/// `DropAfterPhase(AudioSynthesize)` (staged `offload_ar`) and `KeepResident` (resident baseline).
 pub fn yue2_component_lifetimes(stage_residency: bool) -> ComponentLifetimes {
     let base = component_lifetimes_for_route(&route());
     if stage_residency {
