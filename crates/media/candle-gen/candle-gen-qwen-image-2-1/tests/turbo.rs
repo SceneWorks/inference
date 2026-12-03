@@ -279,16 +279,19 @@ fn turbo_is_registered_beside_base_with_its_own_memory_surfaces_and_no_trainer()
         .map(|r| r.provider_id)
         .collect();
     assert_eq!(strategies, [BASE, TURBO]);
-    let fixtures: Vec<_> = registry
-        .memory_contract_fixture_registrations()
+    for id in [BASE, TURBO] {
+        assert!(
+            registry
+                .route_record(id)
+                .is_some_and(|r| r.structure.memory_contract.is_some()),
+            "expected route '{id}' to derive memory contract"
+        );
+    }
+    let executions: Vec<_> = registry
+        .memory_execution_registrations()
         .map(|r| r.provider_id)
         .collect();
-    assert_eq!(fixtures, [BASE, TURBO]);
-    let behaviors: Vec<_> = registry
-        .memory_behavior_registrations()
-        .map(|r| r.provider_id)
-        .collect();
-    assert_eq!(behaviors, [BASE, TURBO]);
+    assert_eq!(executions, [BASE, TURBO]);
     assert!(registry.descriptor_conformance_errors().is_empty());
 
     // The loaded generator publishes a contract under ITS id, priced from ITS snapshot, and the

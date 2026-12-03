@@ -179,15 +179,15 @@ pub fn pair_take_step_sample() -> Option<PairStepSample> {
         return Ok(());
     }
     let generator = registry.load(&model, &spec)?;
-    let report = generator.generate_planned(&request, &plan, None, &mut progress)?;
+    let report = generator.generate_planned_with_memory_execution(&request, &plan, None, None, &mut progress)?;
     let output = report.output.ok_or("missing planned output")?;"""
     if measured:
         generate = generate.replace(
-            "    let report = generator.generate_planned(&request, &plan, None, &mut progress)?;",
+            "    let report = generator.generate_planned_with_memory_execution(&request, &plan, None, None, &mut progress)?;",
             """    let measure = std::env::args().nth(1).as_deref() == Some("--measure");
     let warmed = if measure {
         let mut warm_steps = Vec::new();
-        let warm = generator.generate_planned(&request, &plan, None, &mut |event| {
+        let warm = generator.generate_planned_with_memory_execution(&request, &plan, None, None, &mut |event| {
             if let Progress::Step { current, total } = event {
                 warm_steps.push([current, total]);
             }
@@ -208,7 +208,7 @@ pub fn pair_take_step_sample() -> Option<PairStepSample> {
     };
     let mut decode_started = None;
     let started = std::time::Instant::now();
-    let report = generator.generate_planned(&request, &plan, None, &mut |event| {
+    let report = generator.generate_planned_with_memory_execution(&request, &plan, None, None, &mut |event| {
         if measure && matches!(&event, Progress::Decoding) {
             assert!(decode_started.replace(std::time::Instant::now()).is_none());
         }

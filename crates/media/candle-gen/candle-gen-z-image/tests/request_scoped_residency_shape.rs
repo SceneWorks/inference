@@ -3,7 +3,8 @@
 //! This exercises the production shared owner through Candle's backend adapter: one warm generator
 //! must serve warm → staged → warm requests, and mutating the request bit must change lifecycle.
 
-use candle_gen::gen_core::CancelFlag;
+use candle_gen::gen_core::{CancelFlag, StagedWeightSchedule};
+use candle_gen::residency::ComponentLifetimes;
 use candle_gen::Residency;
 use std::sync::{Arc, Mutex};
 
@@ -24,16 +25,22 @@ fn one_warm_candle_owner_serves_warm_staged_warm_requests() {
     );
 
     let run = |stage_residency| {
-        residency.run_request_scoped(
-            stage_residency,
-            false,
-            &CancelFlag::new(),
-            false,
-            &mut |_| {},
-            |text| Ok(*text),
-            |_| Ok(()),
-            |heavy, encoded, _| Ok(*heavy + encoded),
-        )
+        residency
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
+                stage_residency,
+                false,
+            )
+            .unwrap()
+            .run_two_phase(
+                &CancelFlag::new(),
+                false,
+                &mut |_| {},
+                |text| Ok(*text),
+                |_| Ok(()),
+                |heavy, encoded, _| Ok(*heavy + encoded),
+            )
     };
 
     assert_eq!(run(false).unwrap(), 5);
@@ -61,16 +68,22 @@ fn mutating_the_request_bit_changes_component_loads() {
         },
     );
     let run = |stage_residency| {
-        residency.run_request_scoped(
-            stage_residency,
-            false,
-            &CancelFlag::new(),
-            false,
-            &mut |_| {},
-            |_| Ok(()),
-            |_| Ok(()),
-            |_, _, _| Ok(()),
-        )
+        residency
+            .stage_driver(
+                None,
+                ComponentLifetimes::for_staged_schedule(StagedWeightSchedule::TwoStage),
+                stage_residency,
+                false,
+            )
+            .unwrap()
+            .run_two_phase(
+                &CancelFlag::new(),
+                false,
+                &mut |_| {},
+                |_| Ok(()),
+                |_| Ok(()),
+                |_, _, _| Ok(()),
+            )
     };
 
     run(false).unwrap();

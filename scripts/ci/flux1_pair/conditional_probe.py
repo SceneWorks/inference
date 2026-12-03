@@ -79,7 +79,7 @@ def mlx_generate(arm):
         return Ok(());
     }
     let generator = registry.load(&model, &spec)?;
-    let report = generator.generate_planned(&request, &plan, None, &mut progress)?;
+    let report = generator.generate_planned_with_memory_execution(&request, &plan, None, None, &mut progress)?;
     let rendered = report.output.ok_or("missing conditional output")?;'''
     else:
         prefix = '''let generator = registry.load(&model, &spec)?;

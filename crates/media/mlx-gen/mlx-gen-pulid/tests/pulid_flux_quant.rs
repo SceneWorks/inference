@@ -125,7 +125,7 @@ fn pulid_flux_quant_holds_identity() {
         let model = PulidFlux::new(flux, build_eva(), pulid_weights(), load_face()).unwrap();
         let t = Instant::now();
         let out = match model
-            .generate_planned(&req, &plan, None, &mut |_| {})
+            .generate_planned_with_memory_execution(&req, &plan, None, None, &mut |_| {})
             .unwrap()
             .output
             .expect("PuLID render produced no image")

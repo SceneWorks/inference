@@ -1,11 +1,12 @@
 //! Provider-owned Candle lifecycle for structurally admitted Wan2.2 I2V requests.
 
 use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::{
-    self, GenerationRequest, LoadSpec, MemoryRequestScope, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, OffloadPolicy,
+    self, GenerationRequest, LoadSpec, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
+    OffloadPolicy,
 };
 
 pub use gen_core_memory_wan::{PreparedWanI2vMemory, WanI2vBackend};
@@ -136,35 +137,6 @@ pub fn safety_check(
     MemorySafetyDecision::from_validation(gen_core_memory_wan::validate_context(prepared, context))
 }
 
-struct WanI2vRequestScope {
-    core: candle_gen::request_scope::CandleRequestScopeCore,
-    prepared: PreparedWanI2vMemory,
-    selection: gen_core::MemorySelection,
-    evidence_revision: String,
-    active: ActiveEvidenceGuard,
-}
-
-impl MemoryRequestScope for WanI2vRequestScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        let actual = gen_core_memory_wan::validate_request_evidence(
-            &self.prepared,
-            request,
-            &self.selection,
-            &self.evidence_revision,
-        )?;
-        self.core.configure_request(request)?;
-        self.active.arm(actual)?;
-        Ok(())
-    }
-
-    candle_gen::gen_core::delegate_memory_request_scope!(core);
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        let result = self.core.finish(outcome);
-        self.active.clear();
-        result
-    }
-}
-
 /// The trunk and autoencoder geometry each Wan I2V route actually runs (epic SC-22657, E2).
 ///
 /// `gen_core_memory_wan` builds one shared contract for all four routes and publishes
@@ -235,46 +207,70 @@ pub fn request_contract_for_mode(
     Ok(contract)
 }
 
-/// The request scope owns a CLONE of the receipt, so the returned box borrows nothing from
-/// `prepared` and the registry seam can build one from a receipt it prepared itself (sc-22736).
-pub fn begin_request(
+fn route_lifetimes_for_prepared(
+    route: gen_core_memory_wan::WanI2vRoute,
+) -> Option<gen_core::ComponentLifetimes> {
+    let residency = match route {
+        gen_core_memory_wan::WanI2vRoute::Ti2v5b => crate::route_ti2v().structure.residency,
+        gen_core_memory_wan::WanI2vRoute::T2v14b | gen_core_memory_wan::WanI2vRoute::I2v14b => {
+            crate::wan14b::route_for_id(route.provider_id())
+                .ok()?
+                .structure
+                .residency
+        }
+        gen_core_memory_wan::WanI2vRoute::Vace => crate::model_vace::route().structure.residency,
+        gen_core_memory_wan::WanI2vRoute::VaceFun => {
+            crate::model_vace_fun::route().structure.residency
+        }
+    };
+    Some(gen_core::ComponentLifetimes::from_residency_surface(
+        &residency,
+    ))
+}
+
+pub fn prepare_execution(
     prepared: &PreparedWanI2vMemory,
     device: Device,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     gen_core_memory_wan::validate_context(prepared, context)?;
     let request_contract = request_contract_for_mode(prepared, context.mode.as_key())?;
-    let memory = request_contract.generation_memory(&context.selection);
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+    let blocks = if prepared.route == gen_core_memory_wan::WanI2vRoute::Ti2v5b {
+        30
+    } else {
+        40
+    };
+    let sync_device = device.clone();
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
         prepared.route.provider_id(),
         device,
-        context.geometry,
-        memory,
-        false,
-        if prepared.route == gen_core_memory_wan::WanI2vRoute::Ti2v5b {
-            30
-        } else {
-            40
-        },
-        |_pid, edge, overlap| {
-            if gen_core_memory_wan::DECODE_TILE_EDGES.contains(&edge)
-                && gen_core_memory_wan::DECODE_OVERLAPS.contains(&overlap)
-            {
-                Ok(())
-            } else {
-                Err(gen_core::Error::Unsupported(
-                    "Wan decode parameters crossed the sealed domain".to_owned(),
-                ))
-            }
-        },
-    )?;
-    config.default_frames = context.geometry.frames;
-    Ok(Some(Box::new(WanI2vRequestScope {
-        core: candle_gen::request_scope::CandleRequestScopeCore::new(config),
-        prepared: prepared.clone(),
-        selection: context.selection,
-        evidence_revision: context.evidence_revision.clone(),
-        active: ActiveEvidenceGuard::default(),
+        &request_contract,
+        context,
+    )?
+    .with_component_lifetimes(route_lifetimes_for_prepared(prepared.route))
+    .with_default_frames(context.geometry.frames)
+    .with_transformer_blocks(blocks)?;
+    let active_guard = Arc::new(Mutex::new(ActiveEvidenceGuard::default()));
+    let prepared_for_apply = prepared.clone();
+    let selection_for_apply = context.selection;
+    let evidence_for_apply = context.evidence_revision.clone();
+    let guard_for_apply = Arc::clone(&active_guard);
+    let plan = plan.with_on_apply(move |_execution, request| {
+        let actual = gen_core_memory_wan::validate_request_evidence(
+            &prepared_for_apply,
+            request,
+            &selection_for_apply,
+            &evidence_for_apply,
+        )?;
+        candle_gen::lock_recover(&guard_for_apply).arm(actual)
+    });
+    Ok(Some(plan.into_handle_with_action(move |_| {
+        let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
+        )
+        .map_err(gen_core::Error::from);
+        candle_gen::lock_recover(&active_guard).clear();
+        sync
     })))
 }
 
@@ -308,20 +304,188 @@ fn a14b_route(provider_id: &str) -> gen_core::Result<gen_core_memory_wan::WanI2v
     Ok(route)
 }
 
+const A14B_SURFACE_SELECTORS: &[gen_core::MemoryContractSurfaceSelector] = &[
+    gen_core::MemoryContractSurfaceSelector {
+        tier: gen_core::MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: gen_core::LoadShape::EagerMaterialization,
+    },
+    gen_core::MemoryContractSurfaceSelector {
+        tier: gen_core::MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: gen_core::LoadShape::EagerMaterialization,
+    },
+    gen_core::MemoryContractSurfaceSelector {
+        tier: gen_core::MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: gen_core::LoadShape::EagerMaterialization,
+    },
+    gen_core::MemoryContractSurfaceSelector {
+        tier: gen_core::MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: gen_core::LoadShape::EagerMaterialization,
+    },
+    gen_core::MemoryContractSurfaceSelector {
+        tier: gen_core::MemoryContractSurfaceTier::Q8,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: gen_core::LoadShape::EagerMaterialization,
+    },
+    gen_core::MemoryContractSurfaceSelector {
+        tier: gen_core::MemoryContractSurfaceTier::Q8,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: gen_core::LoadShape::EagerMaterialization,
+    },
+];
+
+const A14B_FORMULA_VARIABLES: &[gen_core::MemoryFormulaVariable] = &[
+    gen_core::MemoryFormulaVariable::AssetBytes,
+    gen_core::MemoryFormulaVariable::OverlayBytes,
+    gen_core::MemoryFormulaVariable::PixelCount,
+    gen_core::MemoryFormulaVariable::FrameCount,
+    gen_core::MemoryFormulaVariable::BatchCount,
+];
+
+const T2V_14B_DENSE_WEIGHTS_FREE_PIN: &[(&str, &str)] = &[(
+    "bf16",
+    "sc-22736-wan2-2-t2v-a14b-candle-dense-weights-free-conformance-v1",
+)];
+
+const I2V_14B_DENSE_WEIGHTS_FREE_PIN: &[(&str, &str)] = &[(
+    "bf16",
+    "sc-22736-wan2-2-i2v-a14b-candle-dense-weights-free-conformance-v1",
+)];
+
+fn a14b_memory_contract_spec(
+    route_label: &'static str,
+    dense_weights_free_pin: &'static [(&'static str, &'static str)],
+) -> gen_core::RouteMemoryContractSpec {
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::Custom(A14B_SURFACE_SELECTORS),
+        backend: gen_core::RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: gen_core::RouteCudaCapabilityMode::Disabled,
+            host_to_device_block_materialization: gen_core::RouteCudaCapabilityMode::Disabled,
+            window_conformance: gen_core::RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: gen_core_memory_wan::DECODE_TILE_EDGES,
+            overlaps: gen_core_memory_wan::DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Missing,
+        block_stack: gen_core::RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        resident_request_memory: gen_core::ResidentRequestMemory::ExplicitResident,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: A14B_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Template {
+                template: "sc-22736-{route}-candle-{tier}-weights-free-conformance-v1",
+                route_label,
+                pins: dense_weights_free_pin,
+            },
+            production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: true,
+            required_precision: Some(gen_core::Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: true,
+            allow_control: gen_core::RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+pub(crate) fn t2v_14b_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
+    a14b_memory_contract_spec("wan2-2-t2v-a14b", T2V_14B_DENSE_WEIGHTS_FREE_PIN)
+}
+
+pub(crate) fn i2v_14b_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
+    a14b_memory_contract_spec("wan2-2-i2v-a14b", I2V_14B_DENSE_WEIGHTS_FREE_PIN)
+}
+
+pub(crate) fn a14b_snapshot_architecture(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::MemoryArchitectureFacts {
+    let Ok(route) = a14b_route(provider_id) else {
+        return gen_core::MemoryArchitectureFacts::default();
+    };
+    if candle_gen::architecture_facts::snapshot_root(spec).is_some() {
+        architecture_facts(route)
+    } else {
+        gen_core::MemoryArchitectureFacts::default()
+    }
+}
+
+pub(crate) fn a14b_validate_load(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::Result<()> {
+    a14b_route(provider_id)?;
+    if spec.resolved_route.as_deref() != Some(provider_id) {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{provider_id}: load left the exact Wan I2V surface"
+        )));
+    }
+    spec.validate_prepared_file_pins()?;
+    spec.validate_load_shape_declaration()?;
+    Ok(())
+}
+
+pub(crate) fn a14b_runtime_facts(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::Result<gen_core::RouteMemoryRuntimeFacts> {
+    a14b_route(provider_id)?;
+    let prepared = prepare(spec, provider_id)?;
+    Ok(gen_core::RouteMemoryRuntimeFacts {
+        asset_facts: prepared.contract.asset_facts,
+        resident_components: Vec::new(),
+        replace_resident_components: false,
+        include_overlay_variable: None,
+        calibration_override: Some(prepared.contract.calibration),
+        streamable_override: None,
+        phase_facts_override: None,
+        architecture_facts_override: Some(prepared.contract.architecture_facts),
+        resolved_quant_override: None,
+    })
+}
+
 fn a14b_contract(
     spec: &LoadSpec,
     provider_id: &'static str,
 ) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    a14b_route(provider_id)?;
-    Ok(prepare(spec, provider_id)?.contract)
-}
-
-fn a14b_weights_free_contract(
-    spec: &LoadSpec,
-    provider_id: &'static str,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    a14b_route(provider_id)?;
-    gen_core_memory_wan::weights_free_contract(provider_id, WanI2vBackend::Candle, spec)
+    crate::wan14b::route_for_id(provider_id)?.memory_contract_for_route(spec)
 }
 
 fn a14b_tier(
@@ -404,15 +568,15 @@ fn a14b_valid_fixtures(
     Ok(vec![fixture])
 }
 
-fn a14b_begin_request(
+fn a14b_prepare_execution(
     spec: &LoadSpec,
     contract: &gen_core::MemoryProviderContract,
     context: &MemoryRunContext,
     provider_id: &'static str,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     if !weights_free(contract) {
         let prepared = prepare(spec, provider_id)?;
-        return begin_request(&prepared, Device::Cpu, context);
+        return prepare_execution(&prepared, Device::Cpu, context);
     }
     gen_core_memory_wan::validate_weights_free_context(
         provider_id,
@@ -422,64 +586,30 @@ fn a14b_begin_request(
         context,
     )?;
     let route = a14b_route(provider_id)?;
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+    let blocks = architecture_facts(route)
+        .transformer_blocks
+        .ok_or_else(|| {
+            gen_core::Error::Unsupported(format!("{provider_id}: undeclared trunk depth"))
+        })?
+        .try_into()
+        .map_err(|_| {
+            gen_core::Error::Unsupported(format!("{provider_id}: trunk depth exceeds usize"))
+        })?;
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
         provider_id,
-        // The weights-free seam never touches an accelerator, exactly as the TI2V-5B registration's
-        // `registered_begin_request` does not.
         Device::Cpu,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        false,
-        // ONE expert's depth, read off the same preset `architecture_facts` publishes.
-        architecture_facts(route)
-            .transformer_blocks
-            .ok_or_else(|| {
-                gen_core::Error::Unsupported(format!("{provider_id}: undeclared trunk depth"))
-            })?
-            .try_into()
-            .map_err(|_| {
-                gen_core::Error::Unsupported(format!("{provider_id}: trunk depth exceeds usize"))
-            })?,
-        |_pid, edge, overlap| {
-            if gen_core_memory_wan::DECODE_TILE_EDGES.contains(&edge)
-                && gen_core_memory_wan::DECODE_OVERLAPS.contains(&overlap)
-            {
-                Ok(())
-            } else {
-                Err(gen_core::Error::Unsupported(
-                    "Wan decode parameters crossed the sealed domain".to_owned(),
-                ))
-            }
-        },
-    )?;
-    config.default_frames = context.geometry.frames;
-    Ok(Some(Box::new(
-        candle_gen::request_scope::CandleRequestScopeCore::new(config),
-    )))
-}
-
-/// The Candle A14B load surface, as a witness set.
-///
-/// Both routes ship `q4` and `q8` under `SceneWorks/wan2.2-*-a14b-candle` and their dense leg under
-/// the upstream `Wan-AI/Wan2.2-*-A14B-Diffusers` snapshot, so they witness the common Candle
-/// registry tiers.
-///
-/// Only the materialization axis is filtered, and only to its eager half: this lane declares no
-/// bounded-transformer-residency route, so publishing the deferred selectors would advertise a load
-/// surface no contract can be built for.
-///
-/// The residency axis is NOT filtered, even though `video_jobs/candle.rs`'s
-/// `candle_video_offload_policy` names both routes `Sequential` in production — that is the
-/// *render* default, not the load surface. `wan_i2v_memory` reads `LoadSpec::offload_policy`
-/// nowhere, so the contract genuinely does not vary on it, and
-/// `every_registered_memory_strategy_rejects_cross_route_decode_geometry` pins the residency axis
-/// to the whole `OffloadPolicy` enum precisely because a per-provider set lets a whole axis collapse
-/// unnoticed. Publishing one policy would have claimed a variation this route does not have.
-fn a14b_memory_contract_surface_specs() -> Vec<gen_core::MemoryContractSurfaceSpec> {
-    gen_core::candle_memory_contract_surface_specs()
-        .into_iter()
-        .filter(|surface| surface.selector.load_shape == gen_core::LoadShape::EagerMaterialization)
-        .collect()
+        contract,
+        context,
+    )?
+    .with_component_lifetimes(route_lifetimes_for_prepared(route))
+    .with_default_frames(context.geometry.frames)
+    .with_transformer_blocks(blocks)?;
+    Ok(Some(plan.into_handle_with_action(|_| {
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(Device::Cpu),
+        )
+        .map_err(gen_core::Error::from)
+    })))
 }
 
 macro_rules! a14b_registration {
@@ -490,12 +620,6 @@ macro_rules! a14b_registration {
 
             fn contract(spec: &LoadSpec) -> gen_core::Result<gen_core::MemoryProviderContract> {
                 super::a14b_contract(spec, $provider)
-            }
-
-            fn weights_free_contract(
-                spec: &LoadSpec,
-            ) -> gen_core::Result<gen_core::MemoryProviderContract> {
-                super::a14b_weights_free_contract(spec, $provider)
             }
 
             fn safety_check(
@@ -514,12 +638,12 @@ macro_rules! a14b_registration {
                 super::a14b_valid_fixtures(spec, contract, strategy, $provider)
             }
 
-            fn begin(
+            fn prepare_exec(
                 spec: &LoadSpec,
                 contract: &gen_core::MemoryProviderContract,
                 context: &MemoryRunContext,
-            ) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-                super::a14b_begin_request(spec, contract, context, $provider)
+            ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+                super::a14b_prepare_execution(spec, contract, context, $provider)
             }
 
             pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration =
@@ -529,19 +653,13 @@ macro_rules! a14b_registration {
                     safety_check,
                 };
 
-            pub const MEMORY_FIXTURE: gen_core::MemoryContractFixtureRegistration =
-                gen_core::MemoryContractFixtureRegistration {
-                    provider_id: $provider,
-                    contract: weights_free_contract,
-                    surface_specs: super::a14b_memory_contract_surface_specs,
-                };
-
-            pub const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-                gen_core::MemoryBehaviorRegistration {
+            pub const fn memory_execution() -> gen_core::MemoryExecutionRegistration {
+                gen_core::MemoryExecutionRegistration {
                     provider_id: $provider,
                     valid_fixtures,
-                    begin_request: begin,
-                };
+                    prepare_execution: prepare_exec,
+                }
+            }
         }
     };
 }
@@ -603,7 +721,10 @@ mod tests {
         let missing = tempfile::tempdir().unwrap();
         let spec = LoadSpec::new(gen_core::WeightsSource::Dir(missing.path().join("missing")));
         for route in [WanI2vRoute::T2v14b, WanI2vRoute::I2v14b] {
-            let surface = a14b_weights_free_contract(&spec, route.provider_id()).unwrap();
+            let surface = crate::wan14b::route_for_id(route.provider_id())
+                .unwrap()
+                .weights_free_memory_contract(&spec)
+                .unwrap();
             assert_eq!(
                 surface.architecture_facts,
                 gen_core::MemoryArchitectureFacts::default()
@@ -844,5 +965,83 @@ mod tests {
             OffloadPolicy::Sequential,
             "a provider whose contract preserves load defaults must not inherit Wan I2V's override"
         );
+    }
+
+    #[test]
+    fn a14b_prepare_execution_checks_lifetimes_and_evidence_cleanup() {
+        use gen_core_memory_wan::WanI2vRoute;
+
+        ACTIVE_EVIDENCE.with(|active| *active.borrow_mut() = None);
+        let tmp = tempfile::tempdir().unwrap();
+        let spec =
+            gen_core_testkit::wan_i2v::write_candle_snapshot(tmp.path(), WanI2vRoute::T2v14b);
+        let prepared = prepare(&spec, WanI2vRoute::T2v14b.provider_id()).unwrap();
+        let make_fixture = || {
+            let mut fixture = a14b_valid_fixtures(
+                &spec,
+                &prepared.contract,
+                MemoryStrategy::BoundedDecode,
+                WanI2vRoute::T2v14b.provider_id(),
+            )
+            .unwrap()
+            .remove(0);
+            fixture.request.prompt = "hold the source motion".to_owned();
+            fixture.request.video_mode = Some("text_to_video".into());
+            fixture.request.fps = Some(gen_core_memory_wan::A14B_PUBLIC_FPS);
+            fixture.request.steps = Some(50);
+            fixture.request.seed = Some(29);
+            let mode_contract =
+                request_contract_for_mode(&prepared, fixture.context.mode.as_key()).unwrap();
+            fixture.request.memory = mode_contract.generation_memory(&fixture.context.selection);
+            fixture.context.overlay = Some(prepared.adapter_identity.clone());
+            fixture.context.evidence_revision =
+                request_evidence_revision(&prepared, &fixture.request).unwrap();
+            fixture
+        };
+        let mut fixture = make_fixture();
+        let mut handle = prepare_execution(&prepared, Device::Cpu, &fixture.context)
+            .unwrap()
+            .unwrap();
+        assert!(handle.execution().component_lifetimes.is_some());
+        handle.apply_to_request(&mut fixture.request).unwrap();
+        assert!(ACTIVE_EVIDENCE.with(|active| active.borrow().is_some()));
+        validate_active_request(&prepared, &fixture.request).unwrap();
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        assert!(ACTIVE_EVIDENCE.with(|active| active.borrow().is_none()));
+
+        // Drop cleanup clears ACTIVE_EVIDENCE if finish is skipped.
+        {
+            let mut fixture2 = make_fixture();
+            let mut drop_handle = prepare_execution(&prepared, Device::Cpu, &fixture2.context)
+                .unwrap()
+                .unwrap();
+            drop_handle.apply_to_request(&mut fixture2.request).unwrap();
+            assert!(ACTIVE_EVIDENCE.with(|active| active.borrow().is_some()));
+        }
+        assert!(ACTIVE_EVIDENCE.with(|active| active.borrow().is_none()));
+
+        // Weights-free A14B execution registrations validate cleanly.
+        let mut errors = Vec::new();
+        for (route, reg, exec_reg) in [
+            (
+                crate::wan14b::route_for_id(crate::config::MODEL_ID_T2V_14B).unwrap(),
+                t2v_14b::MEMORY_REGISTRATION,
+                t2v_14b::memory_execution(),
+            ),
+            (
+                crate::wan14b::route_for_id(crate::config::MODEL_ID_I2V_14B).unwrap(),
+                i2v_14b::MEMORY_REGISTRATION,
+                i2v_14b::memory_execution(),
+            ),
+        ] {
+            gen_core_testkit::check_memory_execution_registration(
+                &reg,
+                Some(&route),
+                Some(&exec_reg),
+                &spec,
+                &mut errors,
+            );
+        }
+        assert!(errors.is_empty(), "{errors:#?}");
     }
 }

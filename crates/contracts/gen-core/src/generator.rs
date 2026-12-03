@@ -19,8 +19,8 @@ use crate::runtime::{
 use crate::voice_embed::VoiceEmbedding;
 use crate::{
     default_memory_strategy_safety_check, Error, MemoryPeakBreakdown, MemoryPhase,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, MemoryStructuralResidentEvidence, Result,
+    MemoryProviderContract, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
+    MemoryStructuralResidentEvidence, Result,
 };
 
 mod receipt;

@@ -79,10 +79,11 @@ pub use memory_strategy::{
     assert_memory_contract_asset_facts_conform, assert_memory_contract_facts_conform,
     check_memory_contract_asset_facts, check_memory_contract_facts,
     check_memory_contract_surface_registry, check_memory_contract_surface_registry_facts,
-    check_memory_strategy_contract, check_memory_strategy_registry,
-    memory_contract_surface_registry_conformance,
-    memory_contract_surface_registry_facts_conformance, memory_strategy_conformance,
-    memory_strategy_registry_conformance, MaterializedRootLookup,
+    check_memory_execution_fixture, check_memory_execution_registration,
+    check_memory_execution_registry, check_memory_strategy_contract,
+    check_memory_strategy_registry, memory_contract_surface_registry_conformance,
+    memory_contract_surface_registry_facts_conformance, memory_execution_registry_conformance,
+    memory_strategy_conformance, memory_strategy_registry_conformance, MaterializedRootLookup,
     MemoryContractSurfaceFactsCoverage,
 };
 pub use trainer::{

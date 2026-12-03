@@ -89,10 +89,8 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
             .with_footprint(crate::model::component_footprint)
             .with_render_plan(crate::model::compile_base)
             .with_memory_registration(MEMORY_REGISTRATION)
-            .with_memory_fixture(gen_core::mlx_memory_contract_surface_specs, |spec| {
-                crate::memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec)
-            })
-            .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION);
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
+            .with_memory_execution_registration(MEMORY_EXECUTION_REGISTRATION);
     route
 }
 
@@ -185,11 +183,11 @@ impl Generator for ZImage {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         let plan = crate::model::compile_base_trajectory(req)?;
-        self.generate_planned(req, &plan, None, on_progress)?
-            .output
-            .ok_or_else(|| {
-                gen_core::Error::Msg(format!("{MODEL_ID}: generator returned no output"))
-            })
+        mlx_gen::image_execution::without_capture(|| {
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
+        })?
+        .output
+        .ok_or_else(|| gen_core::Error::Msg(format!("{MODEL_ID}: generator returned no output")))
     }
 
     fn generate_with_report(
@@ -198,7 +196,9 @@ impl Generator for ZImage {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         let plan = crate::model::compile_base_trajectory(req)?;
-        self.generate_planned(req, &plan, None, on_progress)
+        mlx_gen::image_execution::without_capture(|| {
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
+        })
     }
 
     fn generate_with_execution_report(
@@ -206,42 +206,55 @@ impl Generator for ZImage {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        let plan = crate::model::compile_base_trajectory(req)?;
-        self.generate_planned_with_execution_report(req, &plan, None, on_progress)
+        self.generate_with_memory_execution(req, None, None, on_progress)
     }
 
-    fn generate_planned(
+    fn generate_with_memory_execution(
         &self,
         req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        mlx_gen::image_execution::without_capture(|| {
-            self.render_planned(req, plan, scope, on_progress)
-                .map_err(Into::into)
-        })
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        mlx_gen::image_execution::complete_image_report_attempt(
-            &self.descriptor,
-            &req.cancel,
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        let plan = crate::model::compile_base_trajectory(req)?;
+        self.generate_planned_with_execution(req, &plan, execution, observer, on_progress)
+    }
+
+    fn generate_planned_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        self.render_planned(req, plan, execution, observer, on_progress)
+            .map_err(Into::into)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        mlx_gen::image_execution::complete_planned_image_report_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
             || {
                 mlx_gen::image_execution::applied_adapter_controls(
                     "ZImage.applied_adapter_controls",
                     &self.adapters,
                 );
-                let mut progress =
-                    |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.render_planned(req, plan, scope, &mut progress)
-                    .map_err(Into::into)
             },
         )
     }
@@ -257,11 +270,13 @@ impl Generator for ZImage {
         crate::memory_strategy::safety_check(&self.memory_strategy, self.loaded_tier, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::begin_request(
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(
             MODEL_ID,
             &self.memory_strategy,
             self.loaded_tier,
@@ -271,25 +286,41 @@ impl Generator for ZImage {
 }
 
 impl ZImage {
-    /// The rich-`Result` body behind [`Generator::generate`] and [`Generator::generate_planned`].
+    /// The rich-`Result` body behind [`Generator::generate`] and
+    /// [`Generator::generate_planned_with_memory_execution`].
     ///
     /// The staged residency lifecycle (encode cond+uncond → drop the text encoder under `Sequential`
-    /// → load the DiT/VAE/PiD → denoise/decode → free the heavy bundle) is driven by the shared
-    /// [`Residency::run_staged_request_scoped`] seam (sc-11124) and [`gen_core::RenderRun`] (`SW-6947`).
+    /// → load the DiT/VAE/PiD → denoise/decode → free the heavy bundle) is driven by
+    /// [`ResidencyStageDriver`] (`SW-7014`) and [`gen_core::RenderRun`] (`SW-6947`).
     /// Base delta vs Turbo: real CFG (a negative-prompt uncond branch) and no bf16 cap cast.
     fn render_planned(
         &self,
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<gen_core::GenerationReport> {
         self.validate(req)?;
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         plan.check_request(&self.descriptor, req)?;
         plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
         let resolved_pag = self.descriptor.capabilities.resolve_pag(MODEL_ID, req)?;
 
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
+        let mut default_observer = if observer.is_none() {
+            execution.map(|exec| exec.observer())
+        } else {
+            None
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
         let steps = req.steps.unwrap_or(DEFAULT_STEPS) as usize;
         let base_seed = run.plan().base_seed();
         // Real CFG: the request's `guidance` is the classifier-free guidance scale; default 4.0. A
@@ -320,6 +351,12 @@ impl ZImage {
             block_window,
             encoder_window,
         } = pipeline::resolve_request_rungs(req, &self.memory_strategy, MODEL_ID)?;
+        let lifetimes = crate::memory_strategy::component_lifetimes(MODEL_ID)?;
+        let driver =
+            self.residency
+                .stage_driver(execution, lifetimes, stage_residency, streamable)?;
+        let stage_residency = driver.stage_residency();
+        let streamable = driver.streamable();
         mlx_gen::image_execution::policy_debug("stage_residency", &stage_residency);
         mlx_gen::image_execution::policy_debug("streamable", &streamable);
         mlx_gen::image_execution::policy_debug("decode_tiling", &tiling);
@@ -332,16 +369,16 @@ impl ZImage {
         if let Some(pag) = resolved_pag.as_ref() {
             mlx_gen::image_execution::policy_debug("pag", pag);
         }
-        let images = self.residency.run_staged_request_scoped(
-            stage_residency,
-            streamable,
+        let images = driver.run_three_phase_with_prepare(
             &req.cancel,
             req.use_pid(),
             on_progress,
+            None::<fn() -> Result<()>>,
+            |_| Ok(()),
             // ── Phase A: prompt → (cap, neg_cap). The base is undistilled and runs real CFG; unlike
             // Turbo there is no bf16 seed-parity golden to match, so keep the conditioning at the text
             // encoder's native precision and let the DiT promote per-op against the bf16 weights.
-            |text_encoder: &TextEncoder| {
+            |text_encoder: &TextEncoder, ()| {
                 run.encode(|| {
                     pipeline::calibration_fault(
                         req,
@@ -446,6 +483,9 @@ impl ZImage {
             },
             // Materialize the latents so the DiT is no longer held via the lazy graph, then it is shed.
             |mid| {
+                let Some(mid) = mid else {
+                    return Ok(());
+                };
                 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
                 mlx_gen::exec_policy::MlxExecPolicy::new().materialize_all(mid.0.iter())
             },
@@ -492,10 +532,10 @@ pub const MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration = mlx_gen::
     MODEL_ID,
     |spec| crate::memory_strategy::memory_strategy_contract(MODEL_ID, spec),
 );
-pub const MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistration = mlx_gen::gen_core::profile_memory_behavior_registration!(
+pub const MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration = mlx_gen::gen_core::profile_memory_execution_registration!(
     crate::memory_strategy::MEMORY_PROFILE,
     MODEL_ID,
-    crate::memory_strategy::registered_scope,
+    crate::memory_strategy::registered_execution,
 );
 
 #[cfg(test)]

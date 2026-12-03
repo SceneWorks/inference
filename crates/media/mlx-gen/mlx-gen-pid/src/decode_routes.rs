@@ -325,7 +325,8 @@ impl DecodeRoutes {
     /// The **route-aware admission gate**: accept or reject a bounded-decode selection's
     /// `(edge, overlap)` for the route the request will run.
     ///
-    /// Call this from the provider's `safety_check` and from its request scope's `configure_decode`,
+    /// Call this from the provider's `safety_check` and from its decode validator /
+    /// [`PhaseObserver::on_configure_decode`](mlx_gen::gen_core::PhaseObserver::on_configure_decode),
     /// on any selection that engages
     /// [`MemoryStrategy::BoundedDecode`](mlx_gen::gen_core::MemoryStrategy). It rejects — it never
     /// substitutes a different geometry, and it never falls back to the planner's auto-plan, because

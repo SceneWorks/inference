@@ -29,51 +29,34 @@ use std::collections::HashMap;
 #[path = "host_mutex.rs"]
 mod host_mutex;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NativeBackend {
-    Cpu,
-    Metal,
-}
+#[cfg(test)]
+use mlx_gen::ios_pricing::native_ledger::backing_upper as shared_backing_upper;
+pub(super) use mlx_gen::ios_pricing::native_ledger::NativeBackend;
+use mlx_gen::ios_pricing::native_ledger::{
+    checked_ceil_div, checked_product, checked_sum, NativeLedger as SharedNativeLedger,
+};
 
 fn overflow() -> Error {
     Error::Unsupported("Iris cumulative native allocation arithmetic overflow".into())
 }
 fn product(dims: &[u64]) -> Result<u64> {
-    dims.iter()
-        .try_fold(1u64, |a, &b| a.checked_mul(b).ok_or_else(overflow))
+    checked_product(dims, "Iris")
 }
 fn plus(a: u64, b: u64) -> Result<u64> {
-    a.checked_add(b).ok_or_else(overflow)
+    checked_sum(a, b, "Iris")
 }
 fn ceil(n: u64, d: u64) -> Result<u64> {
-    if d == 0 {
-        return Err(overflow());
-    }
-    (n / d)
-        .checked_add(u64::from(!n.is_multiple_of(d)))
-        .ok_or_else(overflow)
+    checked_ceil_div(n, d, "Iris")
 }
 macro_rules! p {
     ($($d:expr),+ $(,)?) => { product(&[$(($d) as u64),+])? };
 }
 
-/// The allocator's exact request/reuse upper, NOT a universal page round.
+/// The allocator's exact request/reuse upper, NOT a universal page round (shared in
+/// `mlx_gen::ios_pricing::native_ledger`).
+#[cfg(test)]
 fn backing_upper(n: u64, page: u64) -> Result<u64> {
-    if !page.is_power_of_two() {
-        return Err(Error::Unsupported("invalid Metal VM page".into()));
-    }
-    if n == 0 {
-        return Ok(0);
-    }
-    let r = if n <= page {
-        n
-    } else {
-        product(&[ceil(n, page)?, page])?
-    };
-    // Evaluate min without overflowing the branch that is not the minimum.
-    let slack = product(&[2, page])?;
-    let extra = r.min(slack);
-    plus(r, extra)
+    shared_backing_upper(n, page, "Iris")
 }
 
 /// A quantized projection's packed codes, scale count and affine group width.
@@ -143,103 +126,34 @@ struct ForwardMode {
     streamed: bool,
 }
 
-struct NativeLedger {
-    page: u64,
-    backend: NativeBackend,
-    total: u64,
+struct NativeLedger(SharedNativeLedger);
+
+impl std::ops::Deref for NativeLedger {
+    type Target = SharedNativeLedger;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
+
+impl std::ops::DerefMut for NativeLedger {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 impl NativeLedger {
     fn new(page: u64, backend: NativeBackend) -> Result<Self> {
-        backing_upper(0, page)?;
-        Ok(Self {
-            page,
-            backend,
-            total: 0,
-        })
+        SharedNativeLedger::new(page, backend, "Iris").map(Self)
     }
-    fn bytes(&mut self, bytes: u64) -> Result<()> {
-        self.total = plus(self.total, backing_upper(bytes, self.page)?)?;
-        Ok(())
-    }
-    fn array(&mut self, width: u64, elements: u64) -> Result<()> {
-        self.bytes(product(&[width, elements])?)
-    }
-    fn repeated(&mut self, width: u64, elements: u64, count: u64) -> Result<()> {
-        let one = backing_upper(product(&[width, elements])?, self.page)?;
-        self.total = plus(self.total, product(&[one, count])?)?;
-        Ok(())
-    }
-    fn scalar(&mut self, width: u64) -> Result<()> {
-        self.array(width, 1)
-    }
-    fn cast(&mut self, n: u64, from: u64, to: u64) -> Result<()> {
-        if from != to {
-            self.array(to, n)?;
-        }
-        Ok(())
-    }
-    /// Unary/binary node's non-donated output. Broadcasts/views themselves allocate nothing.
-    fn op(&mut self, width: u64, n: u64) -> Result<()> {
-        self.array(width, n)
-    }
-    /// A reshape can be a view or one logical-shape contiguous copy (common/common.cpp).
-    fn reshape_copy(&mut self, width: u64, n: u64) -> Result<()> {
-        self.array(width, n)
-    }
+
     fn concat(&mut self, width: u64, n: u64, parts: u64) -> Result<()> {
-        // ops.cpp concatenate returns its sole input verbatim.
         if parts > 1 {
-            self.array(width, n)?;
+            self.0.array(width, n)?;
         }
         Ok(())
     }
-    /// Dense Matmul/AddMM. Linear's 2-D weight folds ALL input rows into M (ops.cpp:3363-3366).
-    /// For an attention matmul, batches and broadcast-expanded operand requests are explicit.
-    fn matmul(&mut self, width: u64, batch: u64, m: u64, n: u64, k: u64) -> Result<()> {
-        self.array(width, p!(batch, m, n))?;
-        self.array(width, p!(batch, m, k))?; // conditional A exact-shape copy
-        self.array(width, p!(batch, k, n))?; // conditional B exact-shape copy
-        if self.backend == NativeBackend::Metal {
-            if batch == 1 {
-                self.metal_mm_workspace(m, n, k)?;
-            } else {
-                // matmul.cpp:1278-1287 (AddMM:1408-1419) may collapse broadcast batch into M
-                // before dispatch. Layout is conditional; include the possible collapsed branch
-                // separately. The ordinary multi-batch branch has no Split-K allocation.
-                self.metal_mm_workspace(p!(batch, m), n, k)?;
-            }
-        }
-        Ok(())
-    }
-    fn metal_mm_workspace(&mut self, m: u64, n: u64, k: u64) -> Result<()> {
-        if m > 1 && n > 1 {
-            // SIMD Split-K: hardware thresholds are <=2048; use largest applicable threshold.
-            let tiles16 = p!(ceil(m, 16)?, ceil(n, 16)?);
-            if tiles16 <= 2048 && k / 16 >= 8 && k >= m.max(n) {
-                let tiles32 = p!(ceil(m, 32)?, ceil(n, 32)?);
-                let split = (k / 16 / tiles32)
-                    .checked_next_power_of_two()
-                    .ok_or_else(overflow)?
-                    .clamp(2, 32);
-                self.array(4, p!(split, m, n))?;
-            }
-            // NAX Split-K is a distinct possible architecture branch, not the CPU lowering.
-            let edge = m.max(n);
-            if k >= p!(3, edge) || (edge <= 1024 && k > p!(2, edge)) {
-                let step = if k <= 1024 {
-                    k / 2
-                } else if k <= 2048 {
-                    1024
-                } else if k <= 4096 {
-                    2048
-                } else {
-                    4096
-                };
-                self.array(4, p!(ceil(k, step)?, m, n))?;
-            }
-        }
-        Ok(())
-    }
+
     fn qmm(
         &mut self,
         width: u64,
@@ -248,71 +162,15 @@ impl NativeLedger {
         out: u64,
         storage: QmmStorage,
     ) -> Result<()> {
-        let QmmStorage {
-            codes,
-            scales,
-            group,
-        } = storage;
-        self.array(width, p!(rows, out))?;
-        // CPU ensure_row_contiguous / Metal copy_unless_contiguous: at most one per operand.
-        self.array(width, p!(rows, input))?;
-        self.array(4, codes)?;
-        self.repeated(width, scales, 2)?;
-        if self.backend == NativeBackend::Metal && rows >= 6 {
-            // All transposed-Iris architecture vector thresholds are >=6. For 6..31 the QMM
-            // path is conditional on architecture; charging its actual split law is conservative.
-            let denom = p!(ceil(out, 32)?, ceil(rows, 32)?);
-            let mut parts = (512 / denom).max(1).min(input / group);
-            while parts > 1 && !input.is_multiple_of(p!(parts, group)) {
-                parts -= 1;
-            }
-            if parts > 1 {
-                self.array(width, p!(parts, rows, out))?;
-            }
-        }
-        // Iris always invokes transpose=true: nontransposed QVM/QQMatmul cannot be selected.
-        Ok(())
+        self.0.qmm(
+            width,
+            rows,
+            input,
+            out,
+            [storage.codes, storage.scales, storage.group],
+        )
     }
-    fn softmax(&mut self, width: u64, n: u64) -> Result<()> {
-        // Contiguous non-donated result OR conditional copy shared by result, never both.
-        self.array(width, n)
-    }
-    /// Reduction output plus every shape-compatible conditional Metal source workspace branch.
-    /// Row-contiguous last-axis calls can set `last_axis=true`; no layout repair then exists.
-    fn reduce(
-        &mut self,
-        width: u64,
-        input: u64,
-        output: u64,
-        extent: u64,
-        last_axis: bool,
-    ) -> Result<()> {
-        if self.backend == NativeBackend::Cpu {
-            return self.array(width, output);
-        }
-        self.bytes(p!(width, output).max(4))?;
-        // A rank-one last-axis reduction is also an all-reduce. Its two-pass scratch
-        // must not disappear merely because layout repair is impossible.
-        if output == 1 && input > 4096 {
-            let rows = if p!(width, input) <= (1 << 26) {
-                128
-            } else {
-                4096
-            };
-            self.array(width, rows)?;
-        }
-        if !last_axis {
-            self.array(width, input)?; // GeneralReduce contiguous repair
-            if extent >= 1024 {
-                let outer = if extent >= 32768 { 128 } else { 32 };
-                self.array(width, p!(outer, output))?;
-            }
-            if extent > 256 && output / 32 < 1024 {
-                self.array(width, p!(32, output))?;
-            }
-        }
-        Ok(())
-    }
+
     /// fast.cpp:91-121. Iris gains are already f32 (Loader::norm -> f32, charged at load);
     /// decoder gains/input/output are all bf16. Thus fast.cpp's learned-gain astype is identity.
     /// This primitive is source-specific, NOT a generic mixed-gain RMSNorm bound.
@@ -333,11 +191,7 @@ impl NativeLedger {
         self.cast(n, 4, output_width)?;
         self.op(output_width, n) // learned gain product; NEVER donation credit
     }
-    fn silu(&mut self, width: u64, n: u64) -> Result<()> {
-        // mlx-rs nn/activation.rs:876-880, pre-fusion graph envelope.
-        self.op(width, n)?; // sigmoid
-        self.op(width, n) // product
-    }
+
     fn gelu(&mut self, input_width: u64, n: u64) -> Result<()> {
         // mlx-rs nn/activation.rs:890-898: x * (1 + erf(x/sqrt(2))) / 2.
         self.scalar(4)?; // sqrt(2) float32
@@ -352,6 +206,7 @@ impl NativeLedger {
         self.scalar(4)?; // float32 two
         self.op(4, n)
     }
+
     fn modulate(&mut self, n: u64, modulation: u64, xw: u64, mw: u64) -> Result<u64> {
         // nn.rs:493-496. The one scalar is first f32 then cast to scale dtype.
         self.scalar(4)?;
@@ -364,6 +219,7 @@ impl NativeLedger {
         self.op(outw, n)?; // shift add
         Ok(outw)
     }
+
     fn rope(&mut self, n: u64, width: u64, neox: bool) -> Result<()> {
         if neox {
             // mlx_llm/primitives/rope.rs:416-455: -half, cat, two products, sum.
@@ -379,96 +235,30 @@ impl NativeLedger {
         }
         Ok(())
     }
+
     fn rope_tables(&mut self, positions: u64, dim: u64) -> Result<()> {
         self.repeated(4, p!(positions, dim / 2), 2)
     }
+
     /// Concrete fast::SDPA call, before the consumer's BHSD->BSHD reshape.
     fn sdpa(&mut self, width: u64, shape: SdpaShape, mask: bool, causal: bool) -> Result<()> {
-        let SdpaShape {
-            b,
-            heads,
-            kv_heads,
-            q,
-            k,
-            dim,
-        } = shape;
-        if heads == 0 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) || dim == 0 {
-            return Err(Error::Unsupported(
-                "Iris native SDPA has an invalid head geometry".into(),
-            ));
-        }
-        let qn = p!(b, heads, q, dim);
-        let kn = p!(b, kv_heads, k, dim);
-        let scores = p!(b, heads, q, k);
-        // Metal support is shape-specific (scaled_dot_product_attention.cpp:591-641).
-        // In particular head80 with <=8 query rows and tiny-fixture head widths use the shared
-        // unfused graph, but its primitive allocations still use the METAL backend below.
-        let fused = self.backend == NativeBackend::Metal
-            && ((q > 8 && matches!(dim, 64 | 80 | 128))
-                || (q <= 8
-                    && q <= k
-                    && matches!(dim, 64 | 96 | 128 | 256)
-                    && p!(q, heads / kv_heads) <= 32));
-        if fused {
-            // Each conditional copy has its original input shape, not a GQA expansion.
-            self.array(width, qn)?;
-            self.repeated(width, kn, 2)?;
-            if mask {
-                self.array(width, p!(b, heads, q, k))?;
-            } // native wrapper broadcasts first
-            self.array(width, qn)?; // fused result, no donation credit
-            if q <= 8 && k >= 1024 {
-                // Architecture-specific branches can select vector two-pass. Largest actual
-                // default is 1024; environment override is a source input, not a magic reserve.
-                // metal/scaled_dot_product_attention.cpp:440-479: take the maximum of
-                // the s/d/other architecture branches, evaluating each sequence-length predicate.
-                let simds = p!(heads / kv_heads, q);
-                let s_blocks = if k > 1024 && simds > 4 {
-                    if k <= 8192 {
-                        128
-                    } else if k <= 32768 {
-                        256
-                    } else if k <= 65536 {
-                        512
-                    } else {
-                        1024
-                    }
-                } else {
-                    64
-                };
-                let d_blocks = if simds <= 2 && k > 8192 {
-                    256
-                } else if simds >= 6 && k >= 65536 {
-                    1024
-                } else if simds >= 6 && k >= 16384 {
-                    512
-                } else {
-                    128
-                };
-                let blocks = s_blocks.max(d_blocks).max(if simds >= 4 { 64 } else { 32 });
-                let partial = p!(b, heads, q, blocks);
-                self.array(width, p!(partial, dim))?;
-                self.repeated(4, partial, 2)?; // sums, maxs distinct operands
-            }
-            return Ok(());
-        }
-        // fast.cpp:880-954 shared fallback graph. Each Matmul/softmax uses this ledger's
-        // actual backend; CPU layout laws are NEVER substituted for Metal primitive laws.
-        self.scalar(width)?;
-        self.op(width, qn)?;
-        // GQA broadcasting occurs before matmul_general; exact expanded operands have Hq heads.
-        self.matmul(width, p!(b, heads), q, k, dim)?;
-        if causal {
-            self.repeated(4, k, 1)?; // k_idx
-            self.repeated(4, q, 1)?; // q_idx
-            self.op(1, p!(q, k))?; // comparison
-            self.scalar(width)?; // masked min scalar
-            self.op(width, scores)?; // where
-        } else if mask {
-            self.op(width, scores)?;
-        }
-        self.softmax(width, scores)?;
-        self.matmul(width, p!(b, heads), q, dim, k)
+        self.0
+            .sdpa_with_options(
+                [
+                    width,
+                    shape.b,
+                    shape.heads,
+                    shape.kv_heads,
+                    shape.q,
+                    shape.k,
+                    shape.dim,
+                ],
+                mask,
+                causal,
+                false,
+                false,
+            )
+            .map_err(|_| Error::Unsupported("Iris native SDPA has an invalid head geometry".into()))
     }
     /// Iris nn::attention_budgeted. All chunks count, including evaluated chunks and tail.
     fn attention(
@@ -1612,7 +1402,7 @@ fn generation_upper(
         )
     };
     bb.facts.adapter_facts = adapter_inventory.projections.clone();
-    // Residency::from_policy(Resident) loads both initially; run_request_scoped(staged) evicts
+    // Residency::from_policy(Resident) loads both initially; a staged StageDriver run evicts
     // that pair and loads both again. Sequential starts cold and loads once inside the request.
     // Counting both pairs never credits their drops (gen-core/residency.rs:192-210,423-485).
     let loads = 1 + u64::from(staged && req.spec.offload_policy == OffloadPolicy::Resident);

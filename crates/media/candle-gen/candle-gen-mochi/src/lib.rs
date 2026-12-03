@@ -228,10 +228,10 @@ impl MochiGenerator {
         self.pipe.component_layout()
     }
 
-    fn generate_scoped(
+    fn generate_with_observer(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         self.validate(req)?;
@@ -239,7 +239,7 @@ impl MochiGenerator {
             return Err(gen_core::Error::Canceled);
         }
         let layout = self.component_layout()?;
-        let (frames, fps) = self.pipe.render_scoped(
+        let (frames, fps) = self.pipe.render_with_observer(
             req,
             &layout.vae_cfg,
             || {
@@ -257,7 +257,7 @@ impl MochiGenerator {
                 }
                 Ok(comps)
             },
-            scope,
+            observer,
             on_progress,
         )?;
         Ok(GenerationOutput::Video {
@@ -299,17 +299,24 @@ impl Generator for MochiGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        self.generate_with_scoped_execution_report(req, None, on_progress)
+        candle_gen::execution::capture_generation(self.descriptor(), req, on_progress, |progress| {
+            self.generate_with_observer(req, None, progress)
+                .map(gen_core::GenerationReport::from_output)
+        })
     }
 
-    fn generate_with_scoped_execution_report(
+    fn generate_with_memory_execution(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         candle_gen::execution::capture_generation(self.descriptor(), req, on_progress, |progress| {
-            self.generate_scoped(req, scope, progress)
+            self.generate_with_observer(req, observer, progress)
                 .map(gen_core::GenerationReport::from_output)
         })
     }
@@ -319,7 +326,7 @@ impl Generator for MochiGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        self.generate_scoped(req, None, on_progress)
+        self.generate_with_observer(req, None, on_progress)
     }
 }
 

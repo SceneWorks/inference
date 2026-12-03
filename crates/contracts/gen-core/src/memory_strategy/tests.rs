@@ -1,5 +1,5 @@
 use super::*;
-use crate::{FeatureClass, LoadSpec, RenderPlan, WeightsSource};
+use crate::{FeatureClass, LoadSpec, RenderPlan, StagedWeightSchedule, WeightsSource};
 
 #[test]
 fn bounded_decode_params_require_a_published_edge_and_the_exact_overlap() {
@@ -3328,7 +3328,40 @@ fn mem3_evidence_peak_basis_prevents_double_counting_whole_request_high_water_an
         CANDLE_FLUX1_DEV_Q4_1024_ORDINARY_PEAK_BYTES
     );
 
-    // An ambiguous evidence basis fails closed instead of being silently reinterpreted.
+    // Plan-level domain pricing (`RequestLiveSetPlan::price_domain`) also respects `TotalPeak`
+    // without double-counting weights/streams/joint workspace, while still charging explicitly
+    // unincluded retained state if added separately and still pricing distinct phase operations.
+    let steady_op = PhaseOperationLiveSet {
+        operation_id: "steady_decode".into(),
+        phase: MemoryPhase::Decode,
+        pass_index: 0,
+        phase_index: 1,
+        stream_geometries: vec![StreamPhaseGeometry::image("image", 1024, 1024, 1)],
+        resident_weights: vec![PricedAllocation::new(
+            "vae_dec",
+            MemoryBudgetDomain::DeviceVram,
+            320_000_000,
+        )],
+        resident_overlays: Vec::new(),
+        concurrent_stream_activations: Vec::new(),
+        joint_workspaces: Vec::new(),
+        retained_state: Vec::new(),
+        evidence_peak: None,
+    };
+    let plan = RequestLiveSetPlan {
+        operations: vec![op.clone(), steady_op],
+        transitions: Vec::new(),
+    };
+    let priced = plan
+        .price_domain(MemoryBudgetDomain::DeviceVram)
+        .expect("whole-request TotalPeak plan must price cleanly");
+    assert_eq!(
+        priced.request_peak_bytes,
+        CANDLE_FLUX1_DEV_Q4_1024_ORDINARY_PEAK_BYTES
+    );
+
+    // An ambiguous evidence basis fails closed at both operation and plan level instead of being
+    // silently reinterpreted.
     let mut ambiguous_op = op;
     ambiguous_op.evidence_peak = Some((
         MemoryBudgetDomain::DeviceVram,
@@ -3338,6 +3371,14 @@ fn mem3_evidence_peak_basis_prevents_double_counting_whole_request_high_water_an
     assert!(ambiguous_op
         .operation_peak_bytes(MemoryBudgetDomain::DeviceVram)
         .is_err());
+    let ambiguous_plan = RequestLiveSetPlan {
+        operations: vec![ambiguous_op],
+        transitions: Vec::new(),
+    };
+    assert!(ambiguous_plan
+        .price_domain(MemoryBudgetDomain::DeviceVram)
+        .is_err());
+    assert!(ambiguous_plan.price_all_domains().is_err());
 }
 
 #[test]
@@ -3619,8 +3660,8 @@ fn b4_six_buffer_ceiling_exact_fit_one_byte_under_and_fail_closed_real_evidence_
 }
 
 #[test]
-fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases() {
-    struct MockRungScope {
+fn mem5_phase_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases() {
+    struct MockRungObserver {
         admitted_geometry: MemoryGeometry,
         attention_chunk: u32,
         window_size: u32,
@@ -3629,14 +3670,8 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
         overlap: u32,
     }
 
-    impl MemoryRequestScope for MockRungScope {
-        fn configure_request(&mut self, _: &mut crate::GenerationRequest) -> Result<()> {
-            Ok(())
-        }
-        fn enter_phase(&mut self, _: MemoryPhase) -> Result<()> {
-            Ok(())
-        }
-        fn enter_render_phase(
+    impl PhaseObserver for MockRungObserver {
+        fn on_enter_phase(
             &mut self,
             phase: MemoryPhase,
             identity: &crate::render::RenderPhaseIdentity,
@@ -3650,10 +3685,10 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
             }
             Ok(())
         }
-        fn leave_phase(&mut self, _: MemoryPhase) -> Result<()> {
+        fn on_leave_phase(&mut self, _: MemoryPhase) -> Result<()> {
             Ok(())
         }
-        fn configure_decode(
+        fn on_configure_decode(
             &mut self,
             tile_edge: u32,
             overlap: u32,
@@ -3663,20 +3698,17 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
             assert_eq!(geometry, self.admitted_geometry);
             Ok(())
         }
-        fn configure_attention(&mut self, chunk_size: u32) -> Result<()> {
+        fn on_configure_attention(&mut self, chunk_size: u32) -> Result<()> {
             assert_eq!(chunk_size, self.attention_chunk);
             Ok(())
         }
-        fn materialize_transformer_window(
+        fn on_materialize_transformer_window(
             &mut self,
             first_block: u32,
             block_count: u32,
         ) -> Result<()> {
             assert!(first_block < self.total_blocks);
             assert_eq!(block_count, self.window_size);
-            Ok(())
-        }
-        fn finish(&mut self, _: MemoryRunOutcome) -> Result<()> {
             Ok(())
         }
     }
@@ -3697,7 +3729,7 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
         required_components: &[],
     };
     let req = crate::GenerationRequest {
-        prompt: "two-phase scope trace".into(),
+        prompt: "two-phase observer trace".into(),
         width: 1024,
         height: 1024,
         count: 1,
@@ -3727,7 +3759,7 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
     assert_eq!(plan.phase_output_size(0), (512, 512));
     assert_eq!(plan.phase_output_size(1), (1024, 1024));
 
-    let mut mock_scope = MockRungScope {
+    let mut mock_observer = MockRungObserver {
         admitted_geometry: MemoryGeometry {
             width: 1024,
             height: 1024,
@@ -3742,10 +3774,10 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
         overlap: 128,
     };
 
-    let events = trace_planned_low_res_scope_lifecycle(
+    let events = trace_planned_low_res_phase_lifecycle(
         &plan,
         &req.cancel,
-        &mut mock_scope,
+        &mut mock_observer,
         Some(256),
         Some((0, 1)),
         Some((512, 128)),
@@ -3755,7 +3787,7 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
     // Verify phase 0 and phase 1 have distinct RenderPhaseIdentity values and phase 0 never reuses
     // the final-phase (1024x1024, phase 1) identity.
     assert!(
-        events.contains(&RecordedScopeLifecycleEvent::EnterRenderPhase {
+        events.contains(&RecordedPhaseLifecycleEvent::EnterRenderPhase {
             phase: MemoryPhase::Denoise,
             pass_index: 0,
             phase_index: 0,
@@ -3769,7 +3801,7 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
         })
     );
     assert!(
-        events.contains(&RecordedScopeLifecycleEvent::EnterRenderPhase {
+        events.contains(&RecordedPhaseLifecycleEvent::EnterRenderPhase {
             phase: MemoryPhase::Denoise,
             pass_index: 0,
             phase_index: 1,
@@ -4034,4 +4066,494 @@ fn r3_and_r4_equivalent_admission_enforces_mem4_and_prices_windows_and_workspace
         err_r4,
         R4AdmissionRefusal::NonStreamableBlockStack { .. }
     ));
+}
+
+#[test]
+fn mem3_concurrent_streams_exceed_budget_together_even_when_each_fits_alone_across_plans() {
+    // Low-res start, multi-phase, video, and audio-video plans are priced by one mechanism
+    // (`RequestLiveSetPlan::price_all_domains`), and two streams that each fit alone fail admission
+    // when active simultaneously because their live sets are SUMMED, never maxed.
+    let stream_a = PricedAllocation::new("video_stream", MemoryBudgetDomain::DeviceVram, 700_000);
+    let stream_b = PricedAllocation::new("audio_stream", MemoryBudgetDomain::DeviceVram, 600_000);
+    let single_budget = MemoryBudget {
+        total_bytes: 1_000_000,
+        committed_bytes: 0,
+        reclaimable_bytes: 0,
+        reserved_headroom_bytes: 0,
+    };
+    assert!(single_budget.fits(stream_a.bytes));
+    assert!(single_budget.fits(stream_b.bytes));
+
+    let av_op = PhaseOperationLiveSet {
+        operation_id: "joint_av_denoise".into(),
+        phase: MemoryPhase::Denoise,
+        pass_index: 0,
+        phase_index: 0,
+        stream_geometries: vec![
+            StreamPhaseGeometry {
+                stream_id: "video".into(),
+                width: 1024,
+                height: 576,
+                latent_frames: 21,
+                audio_tokens: 0,
+                audio_duration_millis: 0,
+                batch: 1,
+                reference_count: 1,
+                reference_canvases: vec![(512, 512)],
+                output_mode: StreamOutputMode::Buffered,
+            },
+            StreamPhaseGeometry {
+                stream_id: "audio".into(),
+                width: 16,
+                height: 16,
+                latent_frames: 1,
+                audio_tokens: 1280,
+                audio_duration_millis: 5167,
+                batch: 1,
+                reference_count: 0,
+                reference_canvases: Vec::new(),
+                output_mode: StreamOutputMode::Streamed { chunk_bytes: 65536 },
+            },
+        ],
+        resident_weights: Vec::new(),
+        resident_overlays: Vec::new(),
+        concurrent_stream_activations: vec![stream_a, stream_b],
+        joint_workspaces: Vec::new(),
+        retained_state: Vec::new(),
+        evidence_peak: None,
+    };
+    let low_res_start_op = PhaseOperationLiveSet {
+        operation_id: "low_res_pass".into(),
+        phase: MemoryPhase::Denoise,
+        pass_index: 0,
+        phase_index: 0,
+        stream_geometries: vec![StreamPhaseGeometry::image("low_res", 512, 512, 2)],
+        resident_weights: Vec::new(),
+        resident_overlays: Vec::new(),
+        concurrent_stream_activations: vec![PricedAllocation::new(
+            "low_res_act",
+            MemoryBudgetDomain::UnifiedMemory,
+            250_000,
+        )],
+        joint_workspaces: Vec::new(),
+        retained_state: Vec::new(),
+        evidence_peak: None,
+    };
+    let plan = RequestLiveSetPlan {
+        operations: vec![low_res_start_op, av_op],
+        transitions: vec![TransitionOperationLiveSet {
+            transition_id: "low_to_full".into(),
+            from_operation_id: "low_res_pass".into(),
+            to_operation_id: "joint_av_denoise".into(),
+            mechanism: TransitionMechanismKind::LatentSpatialTransition,
+            resident_weights: vec![PricedAllocation::new(
+                "host_offload",
+                MemoryBudgetDomain::HostRam,
+                900_000,
+            )],
+            resident_overlays: Vec::new(),
+            transition_workspaces: Vec::new(),
+            live_handoff_buffers: vec![PricedAllocation::new(
+                "handoff",
+                MemoryBudgetDomain::DeviceVram,
+                128_000,
+            )],
+        }],
+    };
+    let domains = plan.price_all_domains().unwrap();
+    let vram_peak = domains[&MemoryBudgetDomain::DeviceVram].request_peak_bytes;
+    assert_eq!(vram_peak, 1_300_000);
+    assert!(
+        !single_budget.fits(vram_peak),
+        "concurrent streams (700k + 600k = 1.3M) must exceed 1M budget"
+    );
+    // Budget domains remain strictly separated (UnifiedMemory & HostRam not merged into VRAM).
+    assert_eq!(
+        domains[&MemoryBudgetDomain::UnifiedMemory].request_peak_bytes,
+        250_000
+    );
+    assert_eq!(
+        domains[&MemoryBudgetDomain::HostRam].request_peak_bytes,
+        900_000
+    );
+
+    // Ambiguous peak basis (`classify_phase_peaks(..., 0)`) fails closed instead of double-counting
+    // or guessing.
+    let ambiguous = EvidencePeakBasis::classify_phase_peaks(Some(100), Some(100), Some(100), 0);
+    assert_eq!(ambiguous, EvidencePeakBasis::Ambiguous);
+}
+
+#[test]
+fn prepared_memory_execution_separates_request_reference_count_from_exact_hook_geometry() {
+    let mut contract = MemoryProviderContract::compatibility_default(
+        "bernini",
+        crate::MemoryBackendRealization::MlxMetal {
+            bounded_wired_residency: true,
+            lazy_or_mmap_materialization: true,
+            explicit_evaluation_and_synchronization: true,
+            cache_eviction: true,
+        },
+    );
+    contract
+        .strategies
+        .iter_mut()
+        .find(|cap| cap.strategy == MemoryStrategy::StagedResidency)
+        .unwrap()
+        .support = MemoryStrategySupport::Implemented;
+    let clip_geometry = MemoryGeometry {
+        width: 1024,
+        height: 1024,
+        batch: 1,
+        frames: 1,
+        reference_count: 2,
+    };
+    let mut context = MemoryRunContext {
+        selection: contract
+            .representative_selection(MemoryStrategy::StagedResidency, bf16(), false)
+            .unwrap(),
+        optimization_authority: MemoryOptimizationAuthority::Calibrated,
+        calibration_abi: crate::MEMORY_CALIBRATION_ABI,
+        calibration_fingerprint: String::new(),
+        load_shape: contract.load_shape,
+        mode: MemoryMode::Other("clip_reference".into()),
+        has_reference: true,
+        use_pid: false,
+        has_phases: false,
+        geometry: clip_geometry,
+        reference_resources: None,
+        overlay: None,
+        budget: MemoryBudget {
+            total_bytes: 16 * 1024 * 1024 * 1024,
+            committed_bytes: 0,
+            reclaimable_bytes: 0,
+            reserved_headroom_bytes: 0,
+        },
+        predicted_peak_bytes: 1024 * 1024 * 1024,
+        cache_state: MemoryCacheState::Cold,
+        evidence_revision: "bernini-test".into(),
+        low_res_start: None,
+    };
+    context.calibration_fingerprint = contract
+        .calibration
+        .as_ref()
+        .map_or_else(String::new, |c| c.fingerprint.clone());
+    let execution = PreparedMemoryExecution::from_contract(&contract, &context)
+        .unwrap()
+        .with_request_reference_count(0);
+    assert_eq!(execution.geometry.reference_count, 2);
+    assert_eq!(execution.request_reference_count, Some(0));
+
+    let req = GenerationRequest {
+        width: 1024,
+        height: 1024,
+        ..Default::default()
+    };
+    execution
+        .validate_request(&req)
+        .expect("validate_request must enforce request_reference_count=0");
+
+    let mut wrong_req = req.clone();
+    wrong_req.conditioning.push(crate::Conditioning::Reference {
+        image: crate::Image {
+            width: 1,
+            height: 1,
+            pixels: vec![0, 0, 0],
+        },
+        strength: None,
+    });
+    assert!(execution.validate_request(&wrong_req).is_err());
+
+    let mut observer = execution.observer();
+    let id = crate::render::RenderPhaseIdentity {
+        pass: 0,
+        phase: 0,
+        geometry: clip_geometry,
+    };
+    observer
+        .on_enter_phase(MemoryPhase::Denoise, &id)
+        .expect("observer must validate against exact execution.geometry (reference_count=2)");
+    observer.on_leave_phase(MemoryPhase::Denoise).unwrap();
+
+    let wrong_id = crate::render::RenderPhaseIdentity {
+        pass: 0,
+        phase: 0,
+        geometry: MemoryGeometry {
+            reference_count: 0,
+            ..clip_geometry
+        },
+    };
+    assert!(observer
+        .on_enter_phase(MemoryPhase::Denoise, &wrong_id)
+        .is_err());
+}
+
+#[test]
+fn ios_incremental_capacity_preserves_m9_and_exact_byte_boundaries() {
+    const MIB: u64 = 1 << 20;
+    let required = 600 * MIB;
+    let read = |footprint_bytes: u64, available_bytes: u64| IosProcessMemoryReading {
+        footprint_bytes: Some(footprint_bytes),
+        available_bytes: Some(available_bytes),
+    };
+
+    // Cold admission: realized = 0, requires full 600 MiB.
+    let cold = read(1_000 * MIB, 600 * MIB);
+    let cold_ok =
+        evaluate_ios_incremental_capacity(required, cold, cold, IOS_APP_MEMORY_CAP_BYTES).unwrap();
+    assert_eq!(cold_ok.realized_bytes, 0);
+    assert_eq!(cold_ok.remaining_bytes, required);
+    assert!(evaluate_ios_incremental_capacity(
+        required,
+        read(1_000 * MIB, 600 * MIB - 1),
+        read(1_000 * MIB, 600 * MIB - 1),
+        IOS_APP_MEMORY_CAP_BYTES
+    )
+    .is_err());
+
+    // M9 witness: 600 MiB required, 200 MiB realized since admission -> 400 MiB remaining fits at
+    // 400 MiB (and 399 MiB refuses, as does 400 MiB - 1 B).
+    let at_admission = read(1_000 * MIB, 2_000 * MIB);
+    let warm_fit = evaluate_ios_incremental_capacity(
+        required,
+        read(1_200 * MIB, 400 * MIB),
+        at_admission,
+        IOS_APP_MEMORY_CAP_BYTES,
+    )
+    .unwrap();
+    assert_eq!(warm_fit.realized_bytes, 200 * MIB);
+    assert_eq!(warm_fit.remaining_bytes, 400 * MIB);
+    assert!(evaluate_ios_incremental_capacity(
+        required,
+        read(1_200 * MIB, 400 * MIB - 1),
+        at_admission,
+        IOS_APP_MEMORY_CAP_BYTES,
+    )
+    .is_err());
+    assert!(evaluate_ios_incremental_capacity(
+        required,
+        read(1_200 * MIB, 399 * MIB),
+        at_admission,
+        IOS_APP_MEMORY_CAP_BYTES,
+    )
+    .is_err());
+
+    // Unrelated pre-existing resident at admission is never credited.
+    let unrelated = read(2_000 * MIB, 599 * MIB);
+    assert!(evaluate_ios_incremental_capacity(
+        required,
+        unrelated,
+        unrelated,
+        IOS_APP_MEMORY_CAP_BYTES
+    )
+    .is_err());
+
+    // Exact byte ceiling (6,442,450,944 B): fits at cap, refuses at cap + 1 B.
+    let retained = 128;
+    let next = 64;
+    let at_cap = IosProcessMemoryReading {
+        footprint_bytes: Some(IOS_APP_MEMORY_CAP_BYTES - next),
+        available_bytes: Some(next),
+    };
+    let cap_fit =
+        evaluate_ios_incremental_capacity(next, at_cap, at_cap, IOS_APP_MEMORY_CAP_BYTES).unwrap();
+    assert_eq!(cap_fit.projected_bytes, IOS_APP_MEMORY_CAP_BYTES);
+    assert!(
+        evaluate_ios_incremental_capacity(next + 1, at_cap, at_cap, IOS_APP_MEMORY_CAP_BYTES)
+            .is_err()
+    );
+
+    // Headroom-delta fallback when footprint is unavailable.
+    let blind = IosProcessMemoryReading {
+        footprint_bytes: None,
+        available_bytes: Some(400 * MIB),
+    };
+    let at_adm_headroom = IosProcessMemoryReading {
+        footprint_bytes: None,
+        available_bytes: Some(600 * MIB),
+    };
+    let blind_fit = evaluate_ios_incremental_capacity(
+        required,
+        blind,
+        at_adm_headroom,
+        IOS_APP_MEMORY_CAP_BYTES,
+    )
+    .unwrap();
+    assert_eq!(blind_fit.realized_bytes, 200 * MIB);
+    assert_eq!(blind_fit.remaining_bytes, 400 * MIB);
+
+    // Integer overflow fails closed.
+    let overflow = read(retained, u64::MAX);
+    assert!(evaluate_ios_incremental_capacity(
+        u64::MAX,
+        overflow,
+        overflow,
+        IOS_APP_MEMORY_CAP_BYTES
+    )
+    .is_err());
+}
+
+#[test]
+fn component_lifetimes_and_ios_plan_admission_price_unified_live_set() {
+    use crate::{
+        ComponentLifetimeEdge, ComponentLifetimes, ComponentResidencyPolicy, ResidencyPhaseKind,
+    };
+
+    let lifetimes = ComponentLifetimes {
+        edges: vec![
+            ComponentLifetimeEdge {
+                component_id: "text_encoder".into(),
+                phase: ResidencyPhaseKind::PromptEncode,
+                policy: ComponentResidencyPolicy::DropAfterPhase(ResidencyPhaseKind::PromptEncode),
+            },
+            ComponentLifetimeEdge {
+                component_id: "transformer".into(),
+                phase: ResidencyPhaseKind::Denoise,
+                policy: ComponentResidencyPolicy::DropAfterPhase(ResidencyPhaseKind::Denoise),
+            },
+            ComponentLifetimeEdge {
+                component_id: "vae".into(),
+                phase: ResidencyPhaseKind::Decode,
+                policy: ComponentResidencyPolicy::KeepResident,
+            },
+        ],
+    };
+    assert_eq!(
+        lifetimes.components_live_in_phase(ResidencyPhaseKind::PromptEncode),
+        vec!["text_encoder".to_string()]
+    );
+    assert_eq!(
+        lifetimes.components_live_in_phase(ResidencyPhaseKind::Denoise),
+        vec!["transformer".to_string()]
+    );
+    assert_eq!(
+        lifetimes.components_live_in_phase(ResidencyPhaseKind::Decode),
+        vec!["vae".to_string()]
+    );
+
+    let mut contract = adopted_contract();
+    contract.asset_facts = MemoryAssetFacts {
+        base_bytes: 300 * 1024 * 1024,
+        conditioning_bytes: 100 * 1024 * 1024,
+        transformer_bytes: 150 * 1024 * 1024,
+        decoder_bytes: 50 * 1024 * 1024,
+        overlay_bytes: 0,
+    };
+    let geometry = MemoryGeometry {
+        width: 1024,
+        height: 1024,
+        batch: 1,
+        frames: 1,
+        reference_count: 0,
+    };
+    let demand = 500 * 1024 * 1024;
+    let margin = 100 * 1024 * 1024;
+    let plan = build_ios_stage_envelope_plan(
+        &contract.provider_id,
+        &contract,
+        &lifetimes,
+        geometry,
+        false,
+        demand,
+    )
+    .unwrap();
+    assert_eq!(plan.unified_peak_bytes().unwrap(), demand);
+    let summaries = plan.unified_phase_summaries().unwrap();
+    assert_eq!(
+        summaries[&MemoryPhase::Conditioning].resident_weight_bytes,
+        100 * 1024 * 1024
+    );
+    assert_eq!(
+        summaries[&MemoryPhase::Denoise].resident_weight_bytes,
+        150 * 1024 * 1024
+    );
+    assert_eq!(summaries[&MemoryPhase::Denoise].peak_bytes, demand);
+    assert_eq!(
+        summaries[&MemoryPhase::Decode].resident_weight_bytes,
+        50 * 1024 * 1024
+    );
+
+    let selection = contract
+        .representative_selection(MemoryStrategy::StagedResidency, bf16(), false)
+        .unwrap();
+    let at_admission = IosProcessMemoryReading {
+        footprint_bytes: Some(1_000 * 1024 * 1024),
+        available_bytes: Some(2_000 * 1024 * 1024),
+    };
+    let warm_now = IosProcessMemoryReading {
+        footprint_bytes: Some(1_200 * 1024 * 1024),
+        available_bytes: Some(400 * 1024 * 1024),
+    };
+    let receipt = admit_ios_request_live_set_plan(IosPlanAdmissionInput {
+        contract: &contract,
+        lifetimes: &lifetimes,
+        selection: &selection,
+        plan: &plan,
+        margin_bytes: margin,
+        now: warm_now,
+        at_admission,
+        cap_bytes: IOS_APP_MEMORY_CAP_BYTES,
+    })
+    .unwrap();
+    assert_eq!(receipt.plan_peak_bytes, demand);
+    assert_eq!(receipt.demand_bytes, demand);
+    assert_eq!(receipt.capacity.realized_bytes, 200 * 1024 * 1024);
+    assert_eq!(receipt.capacity.remaining_bytes, 400 * 1024 * 1024);
+    assert_eq!(
+        receipt.staged_schedule,
+        Some(StagedWeightSchedule::ThreeStage)
+    );
+
+    // Strategy/lifetime error returns `IosPlanAdmissionError::Strategy`, whereas tight headroom
+    // returns `IosPlanAdmissionError::Capacity`.
+    let bad_lifetimes = ComponentLifetimes::resident();
+    let strategy_err = admit_ios_request_live_set_plan(IosPlanAdmissionInput {
+        contract: &contract,
+        lifetimes: &bad_lifetimes,
+        selection: &selection,
+        plan: &plan,
+        margin_bytes: margin,
+        now: warm_now,
+        at_admission,
+        cap_bytes: IOS_APP_MEMORY_CAP_BYTES,
+    })
+    .unwrap_err();
+    assert!(matches!(strategy_err, IosPlanAdmissionError::Strategy(_)));
+
+    let cap_err = admit_ios_request_live_set_plan(IosPlanAdmissionInput {
+        contract: &contract,
+        lifetimes: &lifetimes,
+        selection: &selection,
+        plan: &plan,
+        margin_bytes: margin,
+        now: IosProcessMemoryReading {
+            footprint_bytes: Some(1_200 * 1024 * 1024),
+            available_bytes: Some(400 * 1024 * 1024 - 1),
+        },
+        at_admission,
+        cap_bytes: IOS_APP_MEMORY_CAP_BYTES,
+    })
+    .unwrap_err();
+    assert!(matches!(cap_err, IosPlanAdmissionError::Capacity { .. }));
+
+    // Smaller ProcessGrowth envelope caps logical peaks honestly without ignoring weights.
+    let small_demand = 80 * 1024 * 1024;
+    let small_plan = build_ios_stage_envelope_plan(
+        &contract.provider_id,
+        &contract,
+        &lifetimes,
+        geometry,
+        false,
+        small_demand,
+    )
+    .unwrap();
+    assert_eq!(small_plan.unified_peak_bytes().unwrap(), small_demand);
+    let small_summaries = small_plan.unified_phase_summaries().unwrap();
+    assert_eq!(
+        small_summaries[&MemoryPhase::Conditioning].resident_weight_bytes,
+        100 * 1024 * 1024
+    );
+    assert_eq!(
+        small_summaries[&MemoryPhase::Denoise].resident_weight_bytes,
+        150 * 1024 * 1024
+    );
 }

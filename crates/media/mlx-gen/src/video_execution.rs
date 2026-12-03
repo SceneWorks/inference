@@ -156,6 +156,35 @@ pub fn text_digest(stage: &str, text: &str) {
 pub fn unavailable(fact: &str) {
     observe(|state| state.missing.push(fact.into()));
 }
+/// Keeps a caller-owned video denoise [`gen_core::PhaseObserver`] reservation active across
+/// preparation, sampling, and release (`SW-7014`).
+pub struct ActiveVideoPhaseObserver<'s, 'obj>(Option<&'s mut (dyn gen_core::PhaseObserver + 'obj)>);
+
+impl ActiveVideoPhaseObserver<'_, '_> {
+    pub fn finish(self) -> gen_core::Result<()> {
+        if let Some(observer) = self.0 {
+            observer.on_leave_phase(gen_core::MemoryPhase::Denoise)?;
+        }
+        Ok(())
+    }
+}
+
+/// Scope a [`gen_core::render::video::VideoDenoisePhase`] under a [`gen_core::PhaseObserver`].
+pub fn enter_video_phase_with_observer<'s, 'obj, S, P>(
+    phase: &gen_core::render::video::VideoDenoisePhase<S, P>,
+    cancel: &CancelFlag,
+    mut observer: Option<&'s mut (dyn gen_core::PhaseObserver + 'obj)>,
+) -> gen_core::Result<ActiveVideoPhaseObserver<'s, 'obj>> {
+    if cancel.is_cancelled() {
+        return Err(gen_core::Error::Canceled);
+    }
+    phase.validate()?;
+    if let Some(observer) = observer.as_deref_mut() {
+        observer.on_enter_video_phase(&phase.identity, phase.latent_frames)?;
+    }
+    Ok(ActiveVideoPhaseObserver(observer))
+}
+
 /// Complete a provider invocation with only observations belonging to this successful attempt.
 pub fn complete(
     descriptor: &ModelDescriptor,

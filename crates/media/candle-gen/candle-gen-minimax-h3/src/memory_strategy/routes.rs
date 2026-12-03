@@ -2,7 +2,6 @@
 use super::*;
 use candle_gen::gen_core::{
     MemoryBehaviorFixture, MemoryMode, MemoryNumericTier, MemoryOptimizationAuthority,
-    MemoryRequestScope,
 };
 
 pub(super) fn validate_decode(edge: u32, overlap: u32) -> candle_gen::gen_core::Result<()> {
@@ -147,43 +146,38 @@ pub fn registered_fixture(
     .collect()
 }
 
-pub fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> candle_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    candle_gen::gen_core::standard_begin_request(
-        &super::MEMORY_PROFILE,
-        MODEL_ID,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
+fn registered_execution(
     _provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     _tier: MemoryNumericTier,
-) -> candle_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    super::begin_request(contract, candle_gen::candle_core::Device::Cpu, context)
+) -> candle_gen::gen_core::Result<Option<candle_gen::gen_core::MemoryRunHandle<'static>>> {
+    super::execution::prepare_execution(contract, candle_gen::candle_core::Device::Cpu, context)
 }
 
-pub const MEMORY_BEHAVIOR: candle_gen::gen_core::MemoryBehaviorRegistration =
-    candle_gen::gen_core::MemoryBehaviorRegistration {
+pub(crate) const fn memory_execution() -> candle_gen::gen_core::MemoryExecutionRegistration {
+    candle_gen::gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID,
         valid_fixtures: registered_fixture,
-        begin_request: registered_begin_request,
-    };
+        prepare_execution: |spec, contract, context| {
+            candle_gen::gen_core::standard_prepare_execution(
+                &super::MEMORY_PROFILE,
+                MODEL_ID,
+                spec,
+                contract,
+                context,
+                registered_execution,
+            )
+        },
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn request_scope_applies_parameters_and_cleans_up_on_failure() {
+    fn execution_handle_applies_parameters_and_cleans_up_on_failure() {
         let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()))
             .with_load_shape(LoadShape::DeferredMaterialization);
         let contract = super::super::weights_free_contract(&spec).unwrap();
@@ -194,17 +188,18 @@ mod tests {
         )
         .unwrap();
         let context = &fixtures[0].context;
-        let mut scope = registered_begin_request(&spec, &contract, context)
+
+        let mut handle = (memory_execution().prepare_execution)(&spec, &contract, context)
             .unwrap()
             .unwrap();
-        let mut request = candle_gen::gen_core::GenerationRequest {
+        let mut exec_request = candle_gen::gen_core::GenerationRequest {
             width: 1344,
             height: 768,
             frames: Some(124),
             ..Default::default()
         };
-        scope.configure_request(&mut request).unwrap();
-        let memory = request.memory.unwrap();
+        handle.apply_to_request(&mut exec_request).unwrap();
+        let memory = exec_request.memory.unwrap();
         assert!(memory.stream_transformer_blocks);
         assert_eq!(memory.transformer_window_size, Some(1));
         assert_eq!(
@@ -213,9 +208,10 @@ mod tests {
         );
         assert_eq!(super::super::active_context().as_ref(), Some(context));
         assert_eq!(crate::nn::attention_execution_report(), Default::default());
-        drop(scope); // error/unwind path must clear the request-local selected policy too
+        assert!((memory_execution().prepare_execution)(&spec, &contract, context).is_err());
+        drop(handle);
         assert!(super::super::active_context().is_none());
-        let next = registered_begin_request(&spec, &contract, context).unwrap();
+        let next = (memory_execution().prepare_execution)(&spec, &contract, context).unwrap();
         drop(next);
         assert!(super::super::active_context().is_none());
     }

@@ -20,7 +20,7 @@
 //!     zero null-noisy-mask over the latent length (`[28,1+T,lat_h,lat_w]`).
 
 use mlx_gen::gen_core::render::video::{run_video_steps, VideoDenoisePhase};
-use mlx_gen::gen_core::{MemoryGeometry, MemoryRequestScope};
+use mlx_gen::gen_core::{MemoryGeometry, PhaseObserver};
 
 use gen_core_family::scail2::{resolve_segments, Scail2Segment, SegmentTail};
 use std::path::Path;
@@ -294,18 +294,18 @@ pub fn generate(
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<GenerationOutput> {
-    generate_scoped(root, cfg, job, quant, adapters, cancel, None, on_progress)
+    generate_observed(root, cfg, job, quant, adapters, cancel, None, on_progress)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn generate_scoped(
+pub(crate) fn generate_observed(
     root: &Path,
     cfg: &Scail2Config,
     job: &Scail2Job,
     quant: Option<Quant>,
     adapters: &[AdapterSpec],
     cancel: &CancelFlag,
-    mut scope: Option<&mut dyn MemoryRequestScope>,
+    mut observer: Option<&mut dyn PhaseObserver>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<GenerationOutput> {
     // Validate before touching media, adapter files, or model weights. This is also the exact
@@ -562,20 +562,17 @@ pub(crate) fn generate_scoped(
         let phase = segment.denoise_phase(job.sampler, sched.sigmas().to_vec(), job.seed);
         // A direct Scail2Job can request zero updates and decode its initial noise.
         // The registered generator rejects zero steps before admission.
-        let active = if job.steps == 0 && scope.is_none() {
+        let active = if job.steps == 0 && observer.is_none() {
             if cancel.is_cancelled() {
                 return Err(Error::Canceled);
             }
             None
         } else {
-            Some(
-                phase.enter(
-                    cancel,
-                    scope
-                        .as_mut()
-                        .map(|s| &mut **s as &mut dyn MemoryRequestScope),
-                )?,
-            )
+            Some(mlx_gen::video_execution::enter_video_phase_with_observer(
+                &phase,
+                cancel,
+                observer.as_deref_mut(),
+            )?)
         };
         let dit = match &mut dit {
             Some(dit) => dit,

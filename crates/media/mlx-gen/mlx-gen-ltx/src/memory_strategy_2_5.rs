@@ -28,16 +28,21 @@
 //! registry, loaded generator, shared request scope, and production transformer constructor all
 //! consume this same declaration; removing any one of those links makes the reachability tests fail.
 
-use gen_core::{AdapterKind, AdapterResidencyMode, OffloadPolicy};
+#[cfg(test)]
+use gen_core::LoadShape;
+use gen_core::{AdapterKind, AdapterResidencyMode};
 use gen_core::{
-    GenerationMemory, GenerationRequest, LoadShape, LoadSpec, MemoryBackendRealization,
-    MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryComponentKind,
-    MemoryComponentResidency, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier, MemoryParameterRanges, MemoryPhase,
-    MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability,
-    MemoryStrategyPrerequisite, MemoryStrategySupport, ResidentRequestMemory, TransformerComponent,
-    WeightsSource,
+    GenerationMemory, GenerationRequest, LoadSpec, MemoryBehaviorFixture, MemoryBehaviorRoute,
+    MemoryComponentKind, MemoryComponentResidency, MemoryExecutionRegistration, MemoryMode,
+    MemoryNumericTier, MemoryPrerequisiteScope, MemoryProviderContract, MemoryResidentComponent,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePrerequisiteEdge,
+    RoutePrerequisiteEmission, RouteStagedResidencyMode, RouteSynchronizedPhaseRelease,
+    RouteWindowOverlayPolicy, RouteWindowSequentialOffload, TransformerComponent, WeightsSource,
 };
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 use mlx_gen::gen_core;
@@ -144,69 +149,131 @@ pub const ATTENTION_CHUNK_SIZE: u32 = 16_777_216;
 const CALIBRATION_FINGERPRINT: &str = "sc-18797-ltx-2-5-mlx-ladder-v1";
 const STATIC_CALIBRATION_FINGERPRINT: &str = "sc-18797-ltx-2-5-mlx-registry-v1";
 
-/// Whether this load can execute rung 4.
-///
-/// Three conditions, each of which is a real refusal in [`crate::residency::LtxBlockStream::new`]
-/// rather than a policy invented here — the declaration and the loader must agree, or the contract
-/// promises something the loader will reject at request time:
-///
-/// 1. **Deferred materialization.** Rung 4's shared prerequisite. A block window over an
-///    already-materialized trunk adds a copy and bounds nothing.
-/// 2. **No adapters.** LTX installs LoRA onto loaded block objects, so a per-window rebuild from the
-///    base component would silently carry none of them.
-/// 3. **A directory bundle.** The stream reopens the resolved *transformer component* file; a
-///    single-file spec is not a 2.5 split bundle.
-fn streamable(spec: &LoadSpec) -> bool {
-    spec.offload_policy == OffloadPolicy::Sequential
-        && spec.load_shape == LoadShape::DeferredMaterialization
-        && spec.adapters.is_empty()
-        && matches!(spec.weights, WeightsSource::Dir(_))
-}
-
 fn uses_diffusion_decoder(spec: &LoadSpec) -> bool {
     spec.components
         .contains_key(LtxComponent::DiffusionVideoVae.id())
 }
 
-fn strategies(spec: &LoadSpec) -> Vec<MemoryStrategyCapability> {
-    let windowed = streamable(spec);
-    let bounded_decode = !uses_diffusion_decoder(spec);
-    MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| MemoryStrategyCapability {
-            strategy,
-            support: match strategy {
-                MemoryStrategy::Resident
-                | MemoryStrategy::StagedResidency
-                | MemoryStrategy::BoundedAttention => MemoryStrategySupport::Implemented,
-                MemoryStrategy::BoundedDecode if bounded_decode => {
-                    MemoryStrategySupport::Implemented
-                }
-                MemoryStrategy::BoundedDecode => MemoryStrategySupport::Missing,
-                MemoryStrategy::BoundedTransformerResidency if windowed => {
-                    MemoryStrategySupport::Implemented
-                }
-                MemoryStrategy::BoundedTransformerResidency => MemoryStrategySupport::Missing,
-            },
-            parameters: match strategy {
-                MemoryStrategy::BoundedDecode if bounded_decode => MemoryParameterRanges {
-                    decode_tile_edges: decode_tile_edges(),
-                    decode_overlaps: vec![DECODE_OVERLAP],
-                    ..Default::default()
-                },
-                MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                    attention_chunk_sizes: ATTENTION_CHUNK_SIZES.to_vec(),
-                    ..Default::default()
-                },
-                MemoryStrategy::BoundedTransformerResidency if windowed => MemoryParameterRanges {
-                    transformer_window_sizes: TRANSFORMER_WINDOW_SIZES.to_vec(),
-                    transformer_window_components: vec![TRANSFORMER_WINDOW_COMPONENT],
-                    ..Default::default()
-                },
-                _ => MemoryParameterRanges::default(),
-            },
-        })
-        .collect()
+const LTX_2_5_WINDOW_COMPONENTS: &[TransformerComponent] = &[TRANSFORMER_WINDOW_COMPONENT];
+
+const LTX_2_5_PREREQUISITES: &[RoutePrerequisiteEdge] = &[
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedDecode,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::WhenStrategyImplemented,
+    },
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedAttention,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedTransformerResidency,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::WhenStrategyImplemented,
+    },
+];
+
+pub(crate) fn ltx_2_5_memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MLX_STANDARD,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: &crate::memory_strategy::LTX_DECODE_TILE_EDGES,
+            overlaps: crate::memory_strategy::LTX_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: Some(LtxComponent::DiffusionVideoVae.id()),
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: LTX_2_5_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::StagedSequential,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: LTX_2_5_PREREQUISITES,
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: crate::memory_strategy::LTX_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(STATIC_CALIBRATION_FINGERPRINT),
+            production_default: RouteCalibrationSource::Fixed(CALIBRATION_FINGERPRINT),
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::StaticDynamicWidth {
+            facts: crate::memory_strategy::ltx_static_architecture_facts(),
+            width: gen_core::RouteStaticActivationWidth::FromSpecPrecision { bf16: 2, fp32: 4 },
+        },
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+pub(crate) fn runtime_facts(
+    _route_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let assets = production_asset_declaration(spec)?;
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: assets.facts,
+        resident_components: assets.resident_components,
+        replace_resident_components: true,
+        architecture_facts_override: Some(architecture_facts(spec)),
+        ..Default::default()
+    })
+}
+
+/// Build the production LTX-2.5 memory contract from the exact files the loader resolves.
+pub fn memory_strategy_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
+    crate::model::route_25().memory_contract_for_route(spec)
+}
+
+pub(crate) fn weights_free_memory_strategy_contract(
+    spec: &LoadSpec,
+) -> gen_core::Result<MemoryProviderContract> {
+    crate::model::route_25().weights_free_memory_contract(spec)
 }
 
 struct AssetDeclaration {
@@ -448,151 +515,6 @@ fn production_asset_declaration(spec: &LoadSpec) -> gen_core::Result<AssetDeclar
         },
         resident_components,
     })
-}
-
-fn build_contract(
-    spec: &LoadSpec,
-    assets: AssetDeclaration,
-    calibration_fingerprint: &str,
-) -> gen_core::Result<MemoryProviderContract> {
-    let windowed = streamable(spec);
-    let bounded_decode = !uses_diffusion_decoder(spec);
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let mut additional_prerequisites = vec![
-        // Inherited from 2.3: LTX stages Gemma before the AvDiT on every render, so every selected
-        // optimized rung below co-engages rung 1 even though the shared cost-order default does
-        // not. Keep these edges on the provider: staging is LTX's shipped floor, not a universal
-        // prerequisite for the same shared scratch-bounding rungs on other families.
-        (
-            MemoryStrategy::BoundedDecode,
-            MemoryStrategyPrerequisite::Rung {
-                rung: MemoryStrategy::StagedResidency,
-                scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-            },
-        ),
-        (
-            MemoryStrategy::BoundedAttention,
-            MemoryStrategyPrerequisite::Rung {
-                rung: MemoryStrategy::StagedResidency,
-                scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-            },
-        ),
-    ];
-    if windowed {
-        // **Gate streaming to `OffloadPolicy::Sequential`** (the story's explicit design decision).
-        //
-        // Rung 4 bounds the 48-block trunk. Under a resident phase policy the Gemma-4 text encoder
-        // and the VAE stay co-resident for the whole request, so the request PEAK is set by them and
-        // bounding the trunk moves it by nothing — while the streamed stack still re-materializes
-        // every block once per step and pays roughly 2x the latency, for identical output. That is a
-        // pure loss, and the honest place to say so is the contract.
-        //
-        // `MemoryStrategy::engages` cannot supply this edge: rung 4 does NOT engage rung 1
-        // universally (SC-15998 removed exactly that assumption, because a resident phase policy can
-        // legitimately coexist with deferred block materialization on families whose other
-        // components are small). LTX's components are not small, which is why this is declared here
-        // as a provider-specific prerequisite — the sanctioned seam — rather than argued into the
-        // shared graph.
-        additional_prerequisites.push((
-            MemoryStrategy::BoundedTransformerResidency,
-            MemoryStrategyPrerequisite::Rung {
-                rung: MemoryStrategy::StagedResidency,
-                scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-            },
-        ));
-    }
-    Ok(MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: architecture_facts(spec),
-        provider_id: LTX_2_5_MODEL_ID.to_owned(),
-        backend: MemoryBackendRealization::MlxMetal {
-            bounded_wired_residency: true,
-            // Also what makes the MLX realization answer `DeviceFormatTransfer` for rung 4's
-            // per-window cost obligation: a window maps lazy safetensors handles and reads the
-            // block's own packed triples, with no host-side repack in the per-window path.
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
-        strategies: strategies(spec),
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites,
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            decode_tiling: bounded_decode,
-            // Rung 3 is wired through `Attention::attn_budget` on all six attentions of every block.
-            attention_chunking: true,
-            // Tracks the rung-4 support value exactly: conformance rejects an `Implemented` rung 4
-            // whose lifecycle does not claim the capability, and claiming it on a non-streamable
-            // load would be the inverse lie.
-            transformer_window_materialization: windowed,
-        },
-        formula: if assets.resident_components.is_empty() {
-            MemoryFormulaKind::PhaseEnvelope {
-                phases,
-                variables: vec![
-                    MemoryFormulaVariable::AssetBytes,
-                    MemoryFormulaVariable::PixelCount,
-                    MemoryFormulaVariable::FrameCount,
-                    MemoryFormulaVariable::BatchCount,
-                    MemoryFormulaVariable::ConditioningTokenCount,
-                    MemoryFormulaVariable::OverlayBytes,
-                    MemoryFormulaVariable::DecodeTileArea,
-                ],
-            }
-        } else {
-            MemoryFormulaKind::ComponentPhaseEnvelope {
-                phases,
-                variables: vec![
-                    MemoryFormulaVariable::AssetBytes,
-                    MemoryFormulaVariable::PixelCount,
-                    MemoryFormulaVariable::FrameCount,
-                    MemoryFormulaVariable::BatchCount,
-                    MemoryFormulaVariable::ConditioningTokenCount,
-                    MemoryFormulaVariable::OverlayBytes,
-                    MemoryFormulaVariable::DecodeTileArea,
-                ],
-                resident_components: assets.resident_components,
-            }
-        },
-        calibration: Some(MemoryCalibrationIdentity::new(
-            calibration_fingerprint,
-            spec.load_shape,
-        )),
-        asset_facts: assets.facts,
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
-    })
-}
-
-/// Build the production LTX-2.5 memory contract from the exact files the loader resolves.
-pub fn memory_strategy_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    build_contract(
-        spec,
-        production_asset_declaration(spec)?,
-        CALIBRATION_FINGERPRINT,
-    )
-}
-
-pub(crate) fn weights_free_memory_strategy_contract(
-    spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    build_contract(
-        spec,
-        AssetDeclaration {
-            facts: gen_core::MemoryAssetFacts::default(),
-            resident_components: Vec::new(),
-        },
-        STATIC_CALIBRATION_FINGERPRINT,
-    )
 }
 
 /// Resolve the load-exact numeric tier from the converted checkpoint's own packing manifest.
@@ -851,46 +773,33 @@ fn registered_safety_check(
     }
 }
 
-fn begin_with_cleanup(
+fn prepare_execution_with_cleanup(
     contract: &MemoryProviderContract,
     loaded_tier: MemoryNumericTier,
     context: &MemoryRunContext,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::request_scope::begin_scope(
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = crate::memory_strategy::ltx_component_lifetimes(LTX_2_5_MODEL_ID)?;
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
         safety_check(contract, loaded_tier, context),
         cleanup,
-        move || {
-            let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-                LTX_2_5_MODEL_ID,
-                context.geometry,
-                contract.generation_memory(&context.selection),
-                context.use_pid,
-                48,
-                |_use_pid, edge, overlap| validate_decode(Some(edge), Some(overlap)),
-            )?;
-            config.load_shape = context.load_shape;
-            config.default_frames = context.geometry.frames;
-            if contract.engages_selection(&context.selection, MemoryStrategy::BoundedAttention) {
-                config.attention_chunk_size = context.selection.parameters.attention_chunk_size;
-            }
-            if contract.engages_selection(
-                &context.selection,
-                MemoryStrategy::BoundedTransformerResidency,
-            ) {
-                config.transformer_window = context.selection.parameters.transformer_window_size;
-            }
-            Ok(config)
+        LTX_2_5_MODEL_ID,
+        contract,
+        context,
+        move |plan| {
+            plan.with_component_lifetimes(Some(lifetimes))
+                .with_default_frames(context.geometry.frames)
+                .with_transformer_blocks(48)
         },
     )
 }
 
-pub(crate) fn begin_request(
+pub(crate) fn prepare_execution(
     contract: &MemoryProviderContract,
     loaded_tier: MemoryNumericTier,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_cleanup(
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         contract,
         loaded_tier,
         context,
@@ -898,32 +807,32 @@ pub(crate) fn begin_request(
     )
 }
 
-fn registered_begin_request(
+fn registered_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     if !registered_contract_matches(spec, contract)? {
         return Err(gen_core::Error::Unsupported(CROSSED_CONTRACT.to_owned()));
     }
-    gen_core::standard_begin_request(
+    gen_core::standard_prepare_execution(
         &LTX_2_5_MEMORY_PROFILE,
         LTX_2_5_MODEL_ID,
         spec,
         contract,
         context,
-        registered_scope,
+        registered_execution,
     )
 }
 
-fn registered_scope(
+fn registered_execution(
     _provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_cleanup(
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         contract,
         loaded_tier,
         context,
@@ -980,24 +889,16 @@ pub const LTX_2_5_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
         safety_check: registered_safety_check,
     };
 
-pub const LTX_2_5_MEMORY_FIXTURE: gen_core::MemoryContractFixtureRegistration =
-    gen_core::MemoryContractFixtureRegistration {
-        provider_id: LTX_2_5_MODEL_ID,
-        contract: weights_free_memory_strategy_contract,
-        surface_specs: gen_core::mlx_memory_contract_surface_specs,
-    };
-
-pub const LTX_2_5_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: LTX_2_5_MODEL_ID,
-        valid_fixtures: registered_valid_fixtures,
-        begin_request: registered_begin_request,
-    };
+pub const LTX_2_5_MEMORY_EXECUTION: MemoryExecutionRegistration = MemoryExecutionRegistration {
+    provider_id: LTX_2_5_MODEL_ID,
+    valid_fixtures: registered_valid_fixtures,
+    prepare_execution: registered_prepare_execution,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gen_core::OffloadPolicy;
+    use gen_core::{MemoryFormulaKind, MemoryStrategyPrerequisite, OffloadPolicy};
     use std::path::Path;
 
     fn spec(load_shape: LoadShape) -> LoadSpec {
@@ -1567,11 +1468,11 @@ mod tests {
                 MemorySafetyDecision::Accept
             ));
             let mut request = fixture.request;
-            let mut scope = registered_begin_request(&spec, &contract, &fixture.context)
+            let mut handle = registered_prepare_execution(&spec, &contract, &fixture.context)
                 .unwrap()
-                .expect("MLX memory rung must open a request scope");
-            scope.configure_request(&mut request).unwrap();
-            let memory = request.memory.expect("scope installs generation memory");
+                .expect("MLX memory rung must open an execution handle");
+            handle.apply_to_request(&mut request).unwrap();
+            let memory = request.memory.expect("handle installs generation memory");
             match strategy {
                 MemoryStrategy::BoundedAttention => {
                     assert!(memory.chunk_attention);
@@ -1592,10 +1493,10 @@ mod tests {
         }
     }
 
-    /// sc-27307: `begin_request` refuses the crossed contract registry admission refuses. It used
-    /// to check no contract identity, so it opened a scope the safety check would not admit.
+    /// sc-27307: `prepare_execution` refuses the crossed contract registry
+    /// admission refuses.
     #[test]
-    fn registered_begin_request_rejects_a_contract_not_built_for_the_load() {
+    fn registered_prepare_execution_rejects_a_contract_not_built_for_the_load() {
         let spec = spec(LoadShape::DeferredMaterialization);
         let contract = weights_free_memory_strategy_contract(&spec).unwrap();
         let fixture = registered_valid_fixtures(
@@ -1607,16 +1508,18 @@ mod tests {
         .into_iter()
         .next()
         .unwrap();
-        assert!(registered_begin_request(&spec, &contract, &fixture.context)
-            .unwrap()
-            .is_some());
+        assert!(
+            registered_prepare_execution(&spec, &contract, &fixture.context)
+                .unwrap()
+                .is_some()
+        );
         let mut forged = contract.clone();
         forged.provider_id = crate::MODEL_ID.to_owned();
         assert!(matches!(
             registered_safety_check(&spec, &forged, &fixture.context),
             MemorySafetyDecision::Reject { .. }
         ));
-        assert!(registered_begin_request(&spec, &forged, &fixture.context).is_err());
+        assert!(registered_prepare_execution(&spec, &forged, &fixture.context).is_err());
     }
 
     #[test]

@@ -61,18 +61,28 @@ use gen_core_iris::{GenerationResources, IrisConfig, IrisTask};
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 #[cfg(test)]
 use mlx_gen::gen_core::MemoryBehaviorRoute;
+#[cfg(test)]
+use mlx_gen::gen_core::MemoryContractSurfaceTier;
+#[cfg(test)]
+use mlx_gen::gen_core::MemoryRunOutcome;
 use mlx_gen::gen_core::{
-    self, adapter_stack_resident_bytes, AdapterResidencyMode, Error as CoreError, LoadShape,
-    MemoryArchitectureFacts, MemoryAssetFacts, MemoryBackendRealization, MemoryBehaviorFixture,
-    MemoryCalibrationIdentity, MemoryComponentKind, MemoryContractSurfaceSpec,
-    MemoryContractSurfaceTier, MemoryFixtureMode, MemoryFixtureOverlay, MemoryFixturePhases,
-    MemoryFixtureRoute, MemoryFormulaKind, MemoryFormulaVariable, MemoryLifecycleCapabilities,
+    self, adapter_stack_resident_bytes, AdapterResidencyMode, ComponentLifetimes,
+    Error as CoreError, LoadShape, MemoryArchitectureFacts, MemoryAssetFacts,
+    MemoryBehaviorFixture, MemoryCalibrationIdentity, MemoryComponentKind,
+    MemoryContractSurfaceSpec, MemoryExecutionRegistration, MemoryFixtureMode,
+    MemoryFixtureOverlay, MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaVariable,
     MemoryMode, MemoryNumericTier, MemoryPhase, MemoryProfileFixtures, MemoryProfileGates,
-    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, Precision, ProviderMemoryProfile,
-    ResidentRequestMemory, Result as CoreResult,
+    MemoryProviderContract, MemoryResidentComponent, MemoryRunContext, MemoryRunHandle,
+    MemorySafetyDecision, MemoryStrategy, Precision, ProviderMemoryProfile, ResidentRequestMemory,
+    Result as CoreResult, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RouteStagedResidencyMode,
+    RouteStaticActivationWidth, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
+    RouteWindowOverlayPolicy, RouteWindowSequentialOffload, StagedWeightSchedule,
 };
-use mlx_gen::gen_core::{GenerationRequest, MemoryGeometry, MemoryRunOutcome};
+use mlx_gen::gen_core::{GenerationRequest, MemoryGeometry};
 use mlx_gen::LoadSpec;
 
 use crate::depth::DEPTH_MODEL_ID;
@@ -295,203 +305,223 @@ fn architecture_facts(
     }
 }
 
-/// The declaration every surface of `task` shares: route shape, calibration identity and strategy
-/// classification, with no asset facts.
-fn base_contract(
-    task: IrisTask,
-    precision: Precision,
-    quant: Option<gen_core::Quant>,
-    config: Option<&IrisConfig>,
-    load_shape: LoadShape,
-) -> MemoryProviderContract {
-    // Rung 4's one prerequisite: the deferred load that holds only the skeletons.
-    let streamable = load_shape == LoadShape::DeferredMaterialization;
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id(task),
-        MemoryBackendRealization::MlxMetal {
-            // Unified memory: a released phase returns to the wired-residency budget.
+const GENERATION_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+];
+
+const ENCODER_FREE_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+];
+
+const GENERATION_LIFECYCLE_PHASES: &[MemoryPhase] = &[
+    MemoryPhase::Conditioning,
+    MemoryPhase::Denoise,
+    MemoryPhase::Decode,
+];
+
+const IRIS_CALIBRATION_PINS: &[(&str, &str)] = &[
+    ("bf16", "{route}-mlx-derived-2026-10-12-v1"),
+    ("fp32", "{route}-fp32-mlx-derived-2026-10-12-v1"),
+    ("q8", "{route}-q8-mlx-derived-2026-10-12-v1"),
+    ("q4", "{route}-q4-mlx-derived-2026-10-12-v1"),
+];
+
+const IRIS_PERMISSIVE_LOAD_RULES: RouteMemoryLoadRules = RouteMemoryLoadRules {
+    require_dir_in_weights_free: false,
+    require_dir_in_production: false,
+    required_precision: None,
+    validate_supported_quants_from_weight_plan: false,
+    allow_adapters: true,
+    allow_control: RouteControlOverlayRule::AllowOptional,
+    allow_extra_controls: true,
+    allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+    allow_pid_when_clean_base: true,
+    allow_identity: true,
+    allow_external_text_encoder: true,
+    allow_named_components: true,
+};
+
+fn iris_static_architecture_spec() -> RouteMemoryArchitectureSpec {
+    RouteMemoryArchitectureSpec::StaticDynamicWidth {
+        facts: RouteStaticArchitectureFacts {
+            attention_heads: None,
+            head_dim: None,
+            transformer_blocks: None,
+            patch_size: mlx_gen::architecture_facts::axis(gen_core_iris::SIZE_MULTIPLE),
+            latent_channels: None,
+            vae_spatial_scale: None,
+            vae_temporal_scale: None,
+            activation_dtype_width: None,
+        },
+        width: RouteStaticActivationWidth::FromSpecPrecision {
+            bf16: mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH,
+            fp32: mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH,
+        },
+    }
+}
+
+/// Declarative [`RouteMemoryContractSpec`] for `iris_3b`.
+pub(crate) fn generation_memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MlxMetalDeferredMmap {
             bounded_wired_residency: true,
-            // An eager load casts each tensor to the compute dtype and evaluates it before
-            // returning, so its arrays are materialized copies; a deferred load reads its block
-            // stacks from the mapped checkpoint per window.
-            lazy_or_mmap_materialization: streamable,
-            // The conditioning is evaluated inside the encode and every solver step ends in an
-            // `eval`, so a phase drop frees what it names.
             explicit_evaluation_and_synchronization: true,
             cache_eviction: true,
         },
-    );
-    // Load shape is a typed axis of the calibration identity, never part of the fingerprint.
-    contract.load_shape = load_shape;
-    contract.architecture_facts = architecture_facts(config, precision);
-    contract.calibration = Some(MemoryCalibrationIdentity::new(
-        calibration_fingerprint_for(task, precision, quant),
-        load_shape,
-    ));
-    // A `Resident` selection leaves the request memory block absent, which keeps exactly the
-    // loaded policy: warm for a `Resident` load, staged for a `Sequential` one.
-    contract.resident_request_memory = ResidentRequestMemory::PreserveLoadDefaults;
-    let staged = task.uses_text_encoder();
-    if staged {
-        // After the conditioning release the backbone is the one heavy bundle, through the final
-        // pixel conversion.
-        contract.phase_facts = Some(gen_core::MemoryPhaseFacts::staged(
-            gen_core::StagedWeightSchedule::TwoStage,
-        ));
-        contract.lifecycle = MemoryLifecycleCapabilities {
-            phases: vec![
-                MemoryPhase::Conditioning,
-                MemoryPhase::Denoise,
-                MemoryPhase::Decode,
-            ],
-            synchronized_phase_release: true,
-            decode_tiling: false,
-            attention_chunking: true,
-            transformer_window_materialization: streamable,
-        };
-        // The text window is a fixed `text_len`, so the token count is not a request variable:
-        // the transient moves with the pixel count and with the rows one solve batches (the
-        // prompt batch, doubled under CFG) — and, streamed, with the window.
-        let mut variables = vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-        ];
-        if streamable {
-            variables.push(MemoryFormulaVariable::TransformerWindowSize);
-        }
-        contract.formula = MemoryFormulaKind::PhaseEnvelope {
-            phases: contract.lifecycle.phases.clone(),
-            variables,
-        };
-    } else {
-        // One forward (depth) or one forward per tile (restoration), no phases to separate. Depth
-        // scales with the model-input pixel count; restoration's accelerator transient is bounded
-        // by one tile while its host fusion canvas scales with the output pixel count.
-        let mut variables = vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-        ];
-        if streamable {
-            contract.lifecycle.transformer_window_materialization = true;
-            variables.push(MemoryFormulaVariable::TransformerWindowSize);
-        }
-        contract.formula = MemoryFormulaKind::Affine { variables };
-    }
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident => MemoryStrategySupport::Implemented,
-            MemoryStrategy::StagedResidency if staged => MemoryStrategySupport::Implemented,
-            MemoryStrategy::StagedResidency => MemoryStrategySupport::StructurallyNotApplicable {
-                reason: format!(
-                    "{} loads no text encoder: its conditioning is the export's shipped \
-                     empty-prompt states, read once at load, so the backbone is the only heavy \
-                     component and there is no phase to stage",
-                    provider_id(task)
-                ),
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::StructurallyNotApplicable(
+            "iris_3b runs in pixel space: the backbone's pixel head emits the output directly and no autoencoder exists on the route",
+        ),
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &[ATTENTION_CHUNK_SIZE],
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: crate::stream::TRANSFORMER_WINDOW_SIZES,
+            components: GENERATION_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: GENERATION_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: true,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: true,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Template {
+                template: "{route}-{tier}-mlx-derived-2026-10-12-v1",
+                route_label: "iris-3b",
+                pins: IRIS_CALIBRATION_PINS,
             },
-            MemoryStrategy::BoundedDecode => MemoryStrategySupport::StructurallyNotApplicable {
-                reason: match task {
-                    IrisTask::Restoration => format!(
-                        "{RESTORE_MODEL_ID} has no decoder (pixel space); its per-tile backbone \
-                         forward is the unconditional resident baseline, not a selectable rung"
-                    ),
-                    _ => format!(
-                        "{} runs in pixel space: the backbone's pixel head emits the output \
-                         directly and no autoencoder exists on the route",
-                        provider_id(task)
-                    ),
-                },
-            },
-            MemoryStrategy::BoundedAttention if staged => MemoryStrategySupport::Implemented,
-            MemoryStrategy::BoundedAttention => MemoryStrategySupport::Missing,
-            MemoryStrategy::BoundedTransformerResidency if streamable => {
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedTransformerResidency => MemoryStrategySupport::Missing,
-        };
-        if capability.strategy == MemoryStrategy::BoundedAttention && staged {
-            capability.parameters.attention_chunk_sizes = vec![ATTENTION_CHUNK_SIZE];
-        }
-        if capability.strategy == MemoryStrategy::BoundedTransformerResidency && streamable {
-            capability.parameters.transformer_window_sizes =
-                crate::stream::TRANSFORMER_WINDOW_SIZES.to_vec();
-            capability.parameters.transformer_window_components = if staged {
-                GENERATION_WINDOW_COMPONENTS.to_vec()
-            } else {
-                ENCODER_FREE_WINDOW_COMPONENTS.to_vec()
-            };
-        }
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: iris_static_architecture_spec(),
+        phase_facts: Some(RoutePhaseFactsSpec {
+            staged_weights: StagedWeightSchedule::TwoStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: IRIS_PERMISSIVE_LOAD_RULES,
+        pinned_load_shape: None,
+        lifecycle_phases_override: Some(GENERATION_LIFECYCLE_PHASES),
     }
-    contract
 }
 
-/// Declaration-equivalent contract with no asset facts — the registry conformance surface. It
-/// carries the same shape, calibration identity and strategy classification as the loaded
-/// contract.
-pub fn weights_free_memory_strategy_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-) -> CoreResult<MemoryProviderContract> {
-    let task = task_of(provider_id)?;
-    refuse_unloadable_spec(task, spec)?;
-    Ok(base_contract(
-        task,
-        spec.precision,
-        spec.quantize,
-        None,
-        spec.load_shape,
-    ))
+fn encoder_free_memory_contract_spec(
+    route_label: &'static str,
+    staged_reason: &'static str,
+    decode_reason: &'static str,
+) -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::Bf16Only,
+        backend: RouteMemoryBackendSpec::MlxMetalDeferredMmap {
+            bounded_wired_residency: true,
+            explicit_evaluation_and_synchronization: true,
+            cache_eviction: true,
+        },
+        staged_residency: RouteStagedResidencyMode::StructurallyNotApplicable(staged_reason),
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Never,
+        codec: RouteCodecMemorySpec::StructurallyNotApplicable(decode_reason),
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: crate::stream::TRANSFORMER_WINDOW_SIZES,
+            components: ENCODER_FREE_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowAllOverlays,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::Affine,
+            base_variables: ENCODER_FREE_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: true,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Template {
+                template: "{route}-{tier}-mlx-derived-2026-10-12-v1",
+                route_label,
+                pins: IRIS_CALIBRATION_PINS,
+            },
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: iris_static_architecture_spec(),
+        phase_facts: None,
+        load_rules: IRIS_PERMISSIVE_LOAD_RULES,
+        pinned_load_shape: None,
+        lifecycle_phases_override: Some(&[]),
+    }
 }
 
-/// The executable contract for a real load: the declaration plus the resident bytes of what the
-/// task's loader builds, read from the resources `spec` names.
-pub fn memory_strategy_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-) -> CoreResult<MemoryProviderContract> {
-    let task = task_of(provider_id)?;
-    refuse_unloadable_spec(task, spec)?;
+/// Declarative [`RouteMemoryContractSpec`] for `iris_3b_depth`.
+pub(crate) fn depth_memory_contract_spec() -> RouteMemoryContractSpec {
+    encoder_free_memory_contract_spec(
+        "iris-3b-depth",
+        "iris_3b_depth loads no text encoder: its conditioning is the export's shipped empty-prompt states, read once at load, so the backbone is the only heavy component and there is no phase to stage",
+        "iris_3b_depth runs in pixel space: the backbone's pixel head emits the output directly and no autoencoder exists on the route",
+    )
+}
+
+/// Declarative [`RouteMemoryContractSpec`] for `iris_3b_restore`.
+pub(crate) fn restore_memory_contract_spec() -> RouteMemoryContractSpec {
+    encoder_free_memory_contract_spec(
+        "iris-3b-restore",
+        "iris_3b_restore loads no text encoder: its conditioning is the export's shipped empty-prompt states, read once at load, so the backbone is the only heavy component and there is no phase to stage",
+        "iris_3b_restore has no decoder (pixel space); its per-tile backbone forward is the unconditional resident baseline, not a selectable rung",
+    )
+}
+
+fn route_for_task(task: IrisTask) -> gen_core::RouteRecord {
     match task {
-        IrisTask::Generation => {
-            let resources = GenerationResources::from_spec(spec, MODEL_ID)?;
-            let config = IrisConfig::from_dir(&resources.backbone_dir)?;
-            generation_contract(spec, &resources, &config)
-        }
-        IrisTask::Depth => {
-            let export = TaskExport::from_spec(spec, IrisTask::Depth, DEPTH_MODEL_ID)?;
-            export_contract(
-                IrisTask::Depth,
-                spec.precision,
-                spec.quantize,
-                &export,
-                spec.load_shape,
-            )
-        }
-        IrisTask::Restoration => {
-            let resources = RestorationResources::from_spec(spec, RESTORE_MODEL_ID)?;
-            export_contract(
-                IrisTask::Restoration,
-                spec.precision,
-                spec.quantize,
-                &resources.export,
-                spec.load_shape,
-            )
-        }
+        IrisTask::Generation => crate::model::route(),
+        IrisTask::Depth => crate::model::route_depth(),
+        IrisTask::Restoration => crate::model::route_restore(),
     }
 }
 
-/// The generation contract for already-resolved resources (what [`crate::model::load`] holds).
-pub(crate) fn generation_contract(
+pub(crate) fn validate_load(provider_id: &str, spec: &LoadSpec) -> CoreResult<()> {
+    refuse_unloadable_spec(task_of(provider_id)?, spec)
+}
+
+fn generation_runtime_facts(
     spec: &LoadSpec,
     resources: &GenerationResources,
     config: &IrisConfig,
-) -> CoreResult<MemoryProviderContract> {
-    refuse_unloadable_spec(IrisTask::Generation, spec)?;
+) -> CoreResult<RouteMemoryRuntimeFacts> {
     let precision = spec.precision;
-    // The whole pipeline runs one tier: both artifacts must store the tier the load asks for (a
-    // packed artifact asked for with no tier IS that tier). A dense release asked for at q8/q4 is a
-    // load-time requantization no capture measured, and publishes no identity.
     let backbone_tier = crate::packed::artifact_tier(
         &resources
             .backbone_dir
@@ -500,7 +530,6 @@ pub(crate) fn generation_contract(
     let text_tier = crate::packed::text_encoder_tier(&resources.text_encoder_dir)?;
     let requested = spec.quantize.or(backbone_tier).or(text_tier);
     if spec.load_shape == LoadShape::DeferredMaterialization {
-        // A streamed load reads each artifact at its own tier ([`crate::stream`]).
         let id = MODEL_ID;
         crate::stream::refuse_stream_requantization(
             id,
@@ -517,13 +546,6 @@ pub(crate) fn generation_contract(
         )
         .map_err(CoreError::from)?;
     }
-    let mut contract = base_contract(
-        IrisTask::Generation,
-        precision,
-        requested,
-        Some(config),
-        spec.load_shape,
-    );
     let quant = crate::nn::BackboneQuant::for_load(spec.quantize)?;
     let transformer = backbone_bytes(
         &resources
@@ -533,9 +555,13 @@ pub(crate) fn generation_contract(
         quant,
     )?;
     let conditioning = text_encoder_bytes(&resources.text_encoder_dir, spec.quantize)?;
-    if !production_calibration_identity(&[backbone_tier, text_tier], requested) {
-        contract.calibration = None;
-    }
+    let calibration =
+        production_calibration_identity(&[backbone_tier, text_tier], requested).then(|| {
+            MemoryCalibrationIdentity::new(
+                calibration_fingerprint_for(IrisTask::Generation, precision, requested),
+                spec.load_shape,
+            )
+        });
     let overlays = adapter_overlay_components(
         spec,
         precision,
@@ -549,38 +575,132 @@ pub(crate) fn generation_contract(
             total.checked_add(component.resident_bytes)
         })
         .ok_or_else(|| CoreError::Msg(format!("{MODEL_ID}: overlay byte sum overflow")))?;
-    contract.asset_facts = MemoryAssetFacts {
-        // The base model only: the shared validator requires `base_bytes` to equal the base
-        // components and to exclude `overlay_bytes`, which reaches the resident total through the
-        // typed auxiliary components below.
-        base_bytes: conditioning.checked_add(transformer).ok_or_else(|| {
-            CoreError::Msg(format!("{MODEL_ID}: base component byte sum overflow"))
-        })?,
-        conditioning_bytes: conditioning,
-        transformer_bytes: transformer,
-        decoder_bytes: 0,
-        overlay_bytes,
-    };
-    // An adapter load declares its overlay on the typed component axis; a clean load keeps the
-    // plain envelope, because an empty component vector would claim an axis it does not use.
-    if !overlays.is_empty() {
-        let MemoryFormulaKind::PhaseEnvelope {
-            phases,
-            mut variables,
-        } = contract.formula.clone()
-        else {
-            return Err(CoreError::Msg(format!(
-                "{MODEL_ID}: the generation contract no longer declares a PhaseEnvelope"
-            )));
-        };
-        variables.push(MemoryFormulaVariable::OverlayBytes);
-        contract.formula = MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases,
-            variables,
-            resident_components: overlays,
-        };
+    let base_bytes = conditioning
+        .checked_add(transformer)
+        .ok_or_else(|| CoreError::Msg(format!("{MODEL_ID}: base component byte sum overflow")))?;
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
+            base_bytes,
+            conditioning_bytes: conditioning,
+            transformer_bytes: transformer,
+            decoder_bytes: 0,
+            overlay_bytes,
+        },
+        resident_components: overlays,
+        replace_resident_components: true,
+        calibration_override: Some(calibration),
+        architecture_facts_override: Some(architecture_facts(Some(config), precision)),
+        ..Default::default()
+    })
+}
+
+fn export_runtime_facts(
+    task: IrisTask,
+    precision: Precision,
+    requested: Option<gen_core::Quant>,
+    export: &TaskExport,
+    load_shape: LoadShape,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    let tier = crate::packed::artifact_tier(&export.weights_path())?;
+    let effective = requested.or(tier);
+    let calibration = production_calibration_identity(&[tier], effective).then(|| {
+        MemoryCalibrationIdentity::new(
+            calibration_fingerprint_for(task, precision, effective),
+            load_shape,
+        )
+    });
+    let transformer = backbone_bytes(&export.weights_path(), precision, None)?;
+    let conditioning =
+        projected_safetensors_bytes(export.empty_prompt_path(), |_| ResidentProjection::Stored)?;
+    let base_bytes = conditioning.checked_add(transformer).ok_or_else(|| {
+        CoreError::Msg(format!(
+            "{}: base component byte sum overflow",
+            provider_id(task)
+        ))
+    })?;
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
+            base_bytes,
+            conditioning_bytes: conditioning,
+            transformer_bytes: transformer,
+            decoder_bytes: 0,
+            overlay_bytes: 0,
+        },
+        calibration_override: Some(calibration),
+        architecture_facts_override: Some(architecture_facts(Some(&export.config), precision)),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    let task = task_of(provider_id)?;
+    match task {
+        IrisTask::Generation => {
+            let resources = GenerationResources::from_spec(spec, MODEL_ID)?;
+            let config = IrisConfig::from_dir(&resources.backbone_dir)?;
+            generation_runtime_facts(spec, &resources, &config)
+        }
+        IrisTask::Depth => {
+            let export = TaskExport::from_spec(spec, IrisTask::Depth, DEPTH_MODEL_ID)?;
+            export_runtime_facts(
+                IrisTask::Depth,
+                spec.precision,
+                spec.quantize,
+                &export,
+                spec.load_shape,
+            )
+        }
+        IrisTask::Restoration => {
+            let resources = RestorationResources::from_spec(spec, RESTORE_MODEL_ID)?;
+            export_runtime_facts(
+                IrisTask::Restoration,
+                spec.precision,
+                spec.quantize,
+                &resources.export,
+                spec.load_shape,
+            )
+        }
     }
-    Ok(contract)
+}
+
+/// Declaration-equivalent contract with no asset facts — the registry conformance surface. It
+/// carries the same shape, calibration identity and strategy classification as the loaded
+/// contract.
+pub fn weights_free_memory_strategy_contract(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<MemoryProviderContract> {
+    let task = task_of(provider_id)?;
+    refuse_unloadable_spec(task, spec)?;
+    route_for_task(task).weights_free_memory_contract(spec)
+}
+
+/// The executable contract for a real load: the declaration plus the resident bytes of what the
+/// task's loader builds, read from the resources `spec` names.
+pub fn memory_strategy_contract(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<MemoryProviderContract> {
+    let task = task_of(provider_id)?;
+    route_for_task(task).memory_contract_for_route(spec)
+}
+
+/// The generation contract for already-resolved resources (what [`crate::model::load`] holds).
+pub(crate) fn generation_contract(
+    spec: &LoadSpec,
+    resources: &GenerationResources,
+    config: &IrisConfig,
+) -> CoreResult<MemoryProviderContract> {
+    refuse_unloadable_spec(IrisTask::Generation, spec)?;
+    let runtime = generation_runtime_facts(spec, resources, config)?;
+    crate::model::route().derive_memory_contract_with_overrides(
+        spec,
+        gen_core::RouteMemoryDerivationMode::Production,
+        runtime,
+    )
 }
 
 /// The depth or restoration contract for an already-resolved task export, at the precision its
@@ -592,37 +712,16 @@ pub(crate) fn export_contract(
     export: &TaskExport,
     load_shape: LoadShape,
 ) -> CoreResult<MemoryProviderContract> {
-    let tier = crate::packed::artifact_tier(&export.weights_path())?;
-    let mut contract = base_contract(
-        task,
-        precision,
-        requested.or(tier),
-        Some(&export.config),
-        load_shape,
-    );
-    if !production_calibration_identity(&[tier], requested.or(tier)) {
-        contract.calibration = None;
-    }
-    // The export's `model.safetensors`: the backbone (under `pixel.` plus the 1×1 reducer for
-    // depth), every matrix cast to the compute dtype.
-    let transformer = backbone_bytes(&export.weights_path(), precision, None)?;
-    // The shipped empty-prompt states are the whole conditioning of these tasks. They are read to
-    // the host and uploaded as stored (f32), so they price at their file width.
-    let conditioning =
-        projected_safetensors_bytes(export.empty_prompt_path(), |_| ResidentProjection::Stored)?;
-    contract.asset_facts = MemoryAssetFacts {
-        base_bytes: conditioning.checked_add(transformer).ok_or_else(|| {
-            CoreError::Msg(format!(
-                "{}: base component byte sum overflow",
-                provider_id(task)
-            ))
-        })?,
-        conditioning_bytes: conditioning,
-        transformer_bytes: transformer,
-        decoder_bytes: 0,
-        overlay_bytes: 0,
-    };
-    Ok(contract)
+    let mut spec =
+        LoadSpec::new(mlx_gen::WeightsSource::Dir(Default::default())).with_load_shape(load_shape);
+    spec.precision = precision;
+    spec.quantize = requested;
+    let runtime = export_runtime_facts(task, precision, requested, export, load_shape)?;
+    route_for_task(task).derive_memory_contract_with_overrides(
+        &spec,
+        gen_core::RouteMemoryDerivationMode::Production,
+        runtime,
+    )
 }
 
 /// Whether a load publishes its calibration identity: only when every artifact it reads stores the
@@ -1137,124 +1236,160 @@ pub fn request_images(request: &GenerationRequest) -> u64 {
     request.prompt_batch.len().max(1) as u64 * u64::from(request.count)
 }
 
-/// The generation request scope: the shared MLX lifecycle, plus the one axis the shared geometry
-/// check cannot see. A prompt batch denoises its rows **together** (one batched solve per `count`
-/// repetition) and every repetition's samples stay live until the final conversion, so the
-/// admitted `MemoryGeometry::batch` bounds the request's total images ([`request_images`]), not
-/// `count` alone — an admitted single-image request cannot be widened into an N-row batch at N
-/// times the activation.
-struct GenerationRequestScope {
-    core: mlx_gen::request_scope::MlxRequestScopeCore,
-    admitted_images: u32,
+/// R1 component lifetimes from the target Iris route's declared [`ResidencySurface`].
+pub(crate) fn iris_component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    let surface = match task_of(provider_id)? {
+        IrisTask::Generation => crate::model::route().structure.residency,
+        IrisTask::Depth => crate::model::route_depth().structure.residency,
+        IrisTask::Restoration => crate::model::route_restore().structure.residency,
+    };
+    Ok(ComponentLifetimes::from_residency_surface(&surface))
 }
 
-impl MemoryRequestScope for GenerationRequestScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> CoreResult<()> {
+/// Request-level image-count bound that the shared geometry check cannot see: a prompt batch
+/// denoises its rows **together** (one batched solve per `count` repetition) and every repetition's
+/// samples stay live until final conversion, so admitted `MemoryGeometry::batch` bounds
+/// [`request_images`].
+fn generation_request_validator(
+    admitted_images: u32,
+) -> impl Fn(&GenerationRequest) -> CoreResult<()> + 'static {
+    move |request| {
         let images = request_images(request);
-        if images > u64::from(self.admitted_images) {
+        if images > u64::from(admitted_images) {
             return Err(CoreError::Unsupported(format!(
                 "{MODEL_ID}: the request renders {images} images ({} prompts x count {}) but was \
-                 admitted for {}; a prompt batch denoises its rows together, so each one is a \
-                 batch row of the admitted geometry",
+                 admitted for {admitted_images}; a prompt batch denoises its rows together, so \
+                 each one is a batch row of the admitted geometry",
                 request.prompt_batch.len().max(1),
                 request.count,
-                self.admitted_images
             )));
         }
-        self.core.configure_request(request)
-    }
-    mlx_gen::gen_core::delegate_memory_request_scope!(core);
-
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> CoreResult<()> {
-        self.core.finish(outcome)
+        Ok(())
     }
 }
 
-/// The executable admission seam. Generation opens the shared MLX request scope, whose
-/// `configure_request` bounds the request's images by the admitted batch and writes the admitted
-/// `GenerationMemory` onto the request that [`crate::model::Iris3b`] then honours. Depth and restoration run their resident baseline only
-/// and take no `GenerationRequest`, so an admitted request needs no scope.
-pub(crate) fn registered_begin_request(
+/// The executable admission seam (`SW-7014`). Generation opens the shared MLX execution plan whose
+/// request validator bounds the request's images by the admitted batch and whose non-destructive
+/// merge writes the admitted `GenerationMemory` onto the request that [`crate::model::Iris3b`]
+/// honours. Depth and restoration run their resident baseline only (unless rung-4 windowed) and take
+/// no `GenerationRequest`, so an admitted resident request opens no execution handle.
+pub(crate) fn registered_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    // The requested tier names no route, and the scope derives its route from the contract, so the
-    // family id stands in for the three route ids here.
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        MODEL_ID,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         spec,
         contract,
         context,
-        admitted_scope,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
     )
 }
 
-fn admitted_scope(
+pub(crate) fn prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
+        spec,
+        contract,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+fn prepare_execution_with_cleanup(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let hook = match cleanup {
+        mlx_gen::request_scope::MlxScopeCleanup::None => admitted_execution_none,
+        mlx_gen::request_scope::MlxScopeCleanup::Device => admitted_execution_device,
+    };
+    gen_core::standard_prepare_execution(&MEMORY_PROFILE, MODEL_ID, spec, contract, context, hook)
+}
+
+fn admitted_execution_none(
+    family_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    loaded_tier: MemoryNumericTier,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    admitted_execution(
+        family_id,
+        spec,
+        contract,
+        context,
+        loaded_tier,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+fn admitted_execution_device(
+    family_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    loaded_tier: MemoryNumericTier,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    admitted_execution(
+        family_id,
+        spec,
+        contract,
+        context,
+        loaded_tier,
+        mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+fn admitted_execution(
     _family_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     _loaded_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
     let task = task_of(&contract.provider_id)?;
     let windowed = context.selection.strategy == MemoryStrategy::BoundedTransformerResidency;
-    // The encoder-free routes take no `GenerationRequest`: their only request-scoped lever is the
-    // rung-4 window their deferred load runs, whose window bookkeeping the shared scope owns.
     if !task.uses_text_encoder() && !windowed {
         return Ok(None);
     }
     let id = provider_id(task);
-    let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-        id,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        // The trunk depth when the contract knows the checkpoint; weights-free, the window
-        // bookkeeping is bounded by the loaded stacks themselves.
-        contract
-            .architecture_facts
-            .transformer_blocks
-            .map_or(u32::MAX as usize, |blocks| blocks as usize),
-        move |_use_pid, _edge, _overlap| {
-            Err(CoreError::Unsupported(format!(
-                "{id}: pixel space has no decoder to tile"
-            )))
-        },
-    )?;
-    config.attention_chunk_size = config.memory.and_then(|m| m.attention_chunk_size);
-    config.load_shape = contract.load_shape;
-    config.transformer_window = windowed
-        .then_some(())
-        .and(context.selection.parameters.transformer_window_size);
-    let core = mlx_gen::request_scope::MlxRequestScopeCore::with_cleanup(
-        config,
-        mlx_gen::request_scope::MlxScopeCleanup::Device,
-    );
-    if !task.uses_text_encoder() {
-        return Ok(Some(Box::new(core)));
+    let blocks = contract
+        .architecture_facts
+        .transformer_blocks
+        .map_or(u32::MAX as usize, |blocks| blocks as usize);
+    let lifetimes = iris_component_lifetimes(id)?;
+    let mut plan = mlx_gen::request_scope::MlxExecutionPlan::from_contract(id, contract, context)?
+        .with_component_lifetimes(Some(lifetimes))
+        .with_transformer_blocks(blocks)?;
+    plan.authorize_selected_geometry_decode(contract, context)?;
+    if task.uses_text_encoder() {
+        plan = plan.with_request_validator(generation_request_validator(context.geometry.batch));
     }
-    Ok(Some(Box::new(GenerationRequestScope {
-        core,
-        admitted_images: context.geometry.batch,
-    })))
+    Ok(Some(plan.into_handle(cleanup)))
 }
 
 /// The registry-load surface the two encoder-free routes witness: the one dense tier (their
 /// packed tiers are separate exports), eagerly materialized and deferred (rung 4), under both
 /// offload policies (advisory there: those tasks have one heavy component).
 pub fn memory_contract_surface_specs() -> Vec<MemoryContractSurfaceSpec> {
-    gen_core::mlx_memory_contract_surface_specs()
-        .into_iter()
-        .filter(|surface| surface.selector.tier == MemoryContractSurfaceTier::Bf16)
-        .collect()
+    crate::model::route_depth()
+        .memory_contract_surface_specs()
+        .expect("iris_3b_depth declares memory_contract")
 }
 
 /// The registry-load surface of generation (sc-26266): the dense tier and the two affine tiers
 /// the loader packs, eagerly materialized and deferred (rung 4), under both offload policies.
 pub fn generation_memory_contract_surface_specs() -> Vec<MemoryContractSurfaceSpec> {
-    gen_core::mlx_memory_contract_surface_specs()
+    crate::model::route()
+        .memory_contract_surface_specs()
+        .expect("iris_3b declares memory_contract")
 }
 
 /// Generation: the pre-load contract and admission check of `iris_3b`.
@@ -1277,48 +1412,26 @@ pub const RESTORE_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
         safety_check,
     };
 
-/// Generation: the weights-free contract fixture.
-pub const MEMORY_CONTRACT_FIXTURE: gen_core::MemoryContractFixtureRegistration =
-    gen_core::MemoryContractFixtureRegistration {
-        provider_id: MODEL_ID,
-        contract: |spec| weights_free_memory_strategy_contract(MODEL_ID, spec),
-        surface_specs: generation_memory_contract_surface_specs,
-    };
-/// Depth: the weights-free contract fixture.
-pub const DEPTH_MEMORY_CONTRACT_FIXTURE: gen_core::MemoryContractFixtureRegistration =
-    gen_core::MemoryContractFixtureRegistration {
-        provider_id: DEPTH_MODEL_ID,
-        contract: |spec| weights_free_memory_strategy_contract(DEPTH_MODEL_ID, spec),
-        surface_specs: memory_contract_surface_specs,
-    };
-/// Restoration: the weights-free contract fixture.
-pub const RESTORE_MEMORY_CONTRACT_FIXTURE: gen_core::MemoryContractFixtureRegistration =
-    gen_core::MemoryContractFixtureRegistration {
-        provider_id: RESTORE_MODEL_ID,
-        contract: |spec| weights_free_memory_strategy_contract(RESTORE_MODEL_ID, spec),
-        surface_specs: memory_contract_surface_specs,
-    };
-
-/// Generation: the provider-owned valid fixtures and the executable admission seam.
-pub const MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+/// Generation: the R1/execution admission registration (`SW-7014`).
+pub const MEMORY_EXECUTION_REGISTRATION: MemoryExecutionRegistration =
+    MemoryExecutionRegistration {
         provider_id: MODEL_ID,
         valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
+        prepare_execution: registered_prepare_execution,
     };
-/// Depth: the behavior seam (no optimized rung, so no fixtures and no request scope).
-pub const DEPTH_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+/// Depth: the R1/execution registration (`SW-7014`).
+pub const DEPTH_MEMORY_EXECUTION_REGISTRATION: MemoryExecutionRegistration =
+    MemoryExecutionRegistration {
         provider_id: DEPTH_MODEL_ID,
         valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
+        prepare_execution: registered_prepare_execution,
     };
-/// Restoration: the behavior seam (no optimized rung, so no fixtures and no request scope).
-pub const RESTORE_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+/// Restoration: the R1/execution registration (`SW-7014`).
+pub const RESTORE_MEMORY_EXECUTION_REGISTRATION: MemoryExecutionRegistration =
+    MemoryExecutionRegistration {
         provider_id: RESTORE_MODEL_ID,
         valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
+        prepare_execution: registered_prepare_execution,
     };
 
 #[cfg(test)]
@@ -1328,8 +1441,9 @@ mod tests {
     use mlx_gen::gen_core::weightsmeta::{
         safetensors_path_tensor_headers, SafetensorsTensorHeader,
     };
-    use mlx_gen::gen_core::GenerationMemory;
-    use mlx_gen::gen_core::InputSizing;
+    use mlx_gen::gen_core::{
+        GenerationMemory, InputSizing, MemoryFormulaKind, MemoryStrategySupport,
+    };
     use mlx_gen::{AdapterKind, AdapterSpec, Quant, WeightsSource};
     use std::path::PathBuf;
 
@@ -1855,7 +1969,7 @@ mod tests {
     /// A prompt batch denoises its rows together, so the admitted batch bounds
     /// `prompts x count`, not `count` alone.
     ///
-    /// *Mutation that reds this:* opening the bare `MlxRequestScopeCore` (it checks only
+    /// *Mutation that reds this:* opening the bare `MlxExecutionPlan` without the batch check (it checks only
     /// `count <= batch`, so a four-prompt request is admitted on a one-image admission).
     #[test]
     fn the_generation_scope_bounds_a_prompt_batch_by_the_admitted_batch() {
@@ -1875,11 +1989,11 @@ mod tests {
                 request_images(&request),
                 prompts.max(1) as u64 * u64::from(count)
             );
-            let mut scope = registered_begin_request(&spec, &contract, &context)
+            let mut handle = registered_prepare_execution(&spec, &contract, &context)
                 .unwrap()
                 .unwrap();
-            let result = scope.configure_request(&mut request);
-            scope.finish(MemoryRunOutcome::Complete).unwrap();
+            let result = handle.apply_to_request(&mut request);
+            handle.finish(MemoryRunOutcome::Complete).unwrap();
             result.map(|()| request.memory)
         };
         // No prompt batch is one row per `count`.
@@ -2116,11 +2230,11 @@ mod tests {
                 .unwrap()
                 .remove(0);
         assert_eq!(fixture.context.mode, MemoryMode::TextToImage);
-        let mut scope = registered_begin_request(&spec, &contract, &fixture.context)
+        let mut handle = registered_prepare_execution(&spec, &contract, &fixture.context)
             .unwrap()
-            .expect("generation opens a request scope");
+            .expect("generation opens a memory execution handle");
         assert_eq!(fixture.request.memory, None);
-        scope.configure_request(&mut fixture.request).unwrap();
+        handle.apply_to_request(&mut fixture.request).unwrap();
         assert_eq!(
             fixture.request.memory,
             Some(GenerationMemory {
@@ -2129,22 +2243,24 @@ mod tests {
             })
         );
         assert!(crate::model::stage_residency_for(&spec, &fixture.request));
-        // Pixel space: there is no decoder for a scope to tile.
-        assert!(scope
-            .configure_decode(1024, 64, fixture.context.geometry)
-            .is_err());
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        assert_eq!(handle.execution().decode_tile, None);
+        let mut bounded_decode = fixture.context.clone();
+        bounded_decode.selection.strategy = MemoryStrategy::BoundedDecode;
+        bounded_decode.selection.parameters.decode_tile_edge = Some(1024);
+        bounded_decode.selection.parameters.decode_overlap = Some(64);
+        assert!(registered_prepare_execution(&spec, &contract, &bounded_decode).is_err());
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
 
         // A resident selection leaves the request untouched: the load policy decides.
         let resident = context(IrisTask::Generation, &contract, MemoryStrategy::Resident);
         let mut request = MemoryBehaviorFixture::new(resident.clone()).request;
-        let mut scope = registered_begin_request(&spec, &contract, &resident)
+        let mut handle = registered_prepare_execution(&spec, &contract, &resident)
             .unwrap()
             .unwrap();
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
         assert_eq!(request.memory, None);
         assert!(!crate::model::stage_residency_for(&spec, &request));
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
 
         for task in [IrisTask::Depth, IrisTask::Restoration] {
             let contract = weights_free(task);
@@ -2154,12 +2270,12 @@ mod tests {
                     .is_empty());
             }
             let own = context(task, &contract, MemoryStrategy::Resident);
-            assert!(registered_begin_request(&spec, &contract, &own)
+            assert!(registered_prepare_execution(&spec, &contract, &own)
                 .unwrap()
                 .is_none());
             let mut foreign = own;
             foreign.mode = MemoryMode::TextToImage;
-            assert!(registered_begin_request(&spec, &contract, &foreign).is_err());
+            assert!(registered_prepare_execution(&spec, &contract, &foreign).is_err());
         }
     }
 
@@ -2184,14 +2300,14 @@ mod tests {
         .unwrap();
         at.selection.parameters.stage_residency = Some(true);
         let mut request = MemoryBehaviorFixture::new(at.clone()).request;
-        let mut scope = registered_begin_request(&spec, &contract, &at)
+        let mut handle = registered_prepare_execution(&spec, &contract, &at)
             .unwrap()
             .unwrap();
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
         let controls = request.memory.unwrap();
         assert!(controls.stage_residency && controls.chunk_attention);
         assert_eq!(controls.attention_chunk_size, Some(ATTENTION_CHUNK_SIZE));
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
         at.budget = gen_core::MemoryBudget {
             total_bytes: 4096 << 20,
             committed_bytes: 0,
@@ -2214,7 +2330,7 @@ mod tests {
                     safety_check(&spec, &contract, &at),
                     MemorySafetyDecision::Reject { .. }
                 ));
-                assert!(registered_begin_request(&spec, &contract, &at).is_err());
+                assert!(registered_prepare_execution(&spec, &contract, &at).is_err());
             }
         }
         assert_eq!(largest, Some(768));
@@ -2239,20 +2355,19 @@ mod tests {
             .map(|registration| registration.provider_id)
             .collect();
         assert_eq!(ids, ["iris_3b", "iris_3b_depth", "iris_3b_restore"]);
-        let fixtures: Vec<_> = registry
-            .memory_contract_fixture_registrations()
+        for id in &ids {
+            assert!(
+                registry
+                    .route_record(id)
+                    .is_some_and(|route| route.structure.memory_contract.is_some()),
+                "{id}: route must declare structure.memory_contract"
+            );
+        }
+        let executions: Vec<_> = registry
+            .memory_execution_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        assert_eq!(fixtures, ids);
-        let behaviors: Vec<_> = registry
-            .memory_behavior_registrations()
-            .map(|registration| registration.provider_id)
-            .collect();
-        assert_eq!(behaviors, ids);
-        assert_eq!(
-            registry.resident_only_memory_contract_registrations().len(),
-            0
-        );
+        assert_eq!(executions, ids);
 
         let surfaces = registry.memory_contract_surfaces().unwrap();
         // Generation: three tiers x two policies x two load shapes (sc-26266, rung 4); depth and
@@ -2282,10 +2397,9 @@ mod tests {
             LoadShape::EagerMaterialization,
             LoadShape::DeferredMaterialization,
         ] {
-            gen_core_testkit::memory_strategy_registry_conformance(
-                &registry,
-                &sentinel().with_load_shape(load_shape),
-            );
+            let spec = sentinel().with_load_shape(load_shape);
+            gen_core_testkit::memory_strategy_registry_conformance(&registry, &spec);
+            gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
         }
         // Measurement-only carrier: nothing derived is filed as an activation anchor.
         assert_eq!(

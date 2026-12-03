@@ -187,6 +187,13 @@ impl ChromaVariant {
                     supports_hdr: false,
                     supports_alpha_output: false,
                 },
+                memory_contract: Some(crate::memory_strategy::chroma_memory_contract_spec(
+                    match self {
+                        Self::Hd => "chroma1-hd",
+                        Self::Base => "chroma1-base",
+                        Self::Flash => "chroma1-flash",
+                    },
+                )),
                 ..Default::default()
             },
             limits: ProductLimits {

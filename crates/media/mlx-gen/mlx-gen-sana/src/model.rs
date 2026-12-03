@@ -143,7 +143,7 @@ pub(crate) fn route_base() -> mlx_gen::gen_core::RouteRecord {
                     mlx_gen::gen_core::ResidencyPhaseNode::new(
                         mlx_gen::gen_core::ResidencyPhaseKind::Denoise,
                         ["sana_linear_dit"],
-                        false,
+                        true,
                     ),
                     mlx_gen::gen_core::ResidencyPhaseNode::new(
                         mlx_gen::gen_core::ResidencyPhaseKind::Decode,
@@ -165,6 +165,9 @@ pub(crate) fn route_base() -> mlx_gen::gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::sana_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::sana_memory_contract_spec(
+                "base", true,
+            )),
             output: mlx_gen::gen_core::OutputSurface {
                 preview: mlx_gen::gen_core::PreviewSupport::LatentProjection,
                 supports_hdr: false,
@@ -200,11 +203,8 @@ pub(crate) fn route_base() -> mlx_gen::gen_core::RouteRecord {
         .with_footprint(component_footprint)
         .with_render_plan(compile_render_plan)
         .with_memory_registration(BASE_MEMORY_REGISTRATION)
-        .with_memory_fixture(
-            mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-            |spec| crate::memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec),
-        )
-        .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR_REGISTRATION),
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
+        .with_memory_execution_registration(BASE_MEMORY_EXECUTION_REGISTRATION),
     }
 }
 
@@ -212,6 +212,9 @@ pub(crate) fn route_base() -> mlx_gen::gen_core::RouteRecord {
 pub(crate) fn route_sprint() -> mlx_gen::gen_core::RouteRecord {
     let mut route = route_base();
     route.route_id = SPRINT_MODEL_ID;
+    route.structure.memory_contract = Some(crate::memory_strategy::sana_memory_contract_spec(
+        "sprint", false,
+    ));
     route.structure.conditioning.supports_negative_prompt = false;
     route.structure.sampling = mlx_gen::gen_core::SamplingSurface {
         // The SCM/TrigFlow consistency loop is a dedicated few-step sampler, not a curated
@@ -244,11 +247,8 @@ pub(crate) fn route_sprint() -> mlx_gen::gen_core::RouteRecord {
     .with_footprint(component_footprint)
     .with_activation_memory(crate::SPRINT_ACTIVATION_MEMORY_REGISTRATION.anchor)
     .with_memory_registration(SPRINT_MEMORY_REGISTRATION)
-    .with_memory_fixture(
-        mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-        |spec| crate::memory_strategy::weights_free_memory_strategy_contract(SPRINT_MODEL_ID, spec),
-    )
-    .with_memory_behavior_registration(SPRINT_MEMORY_BEHAVIOR_REGISTRATION);
+    .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
+    .with_memory_execution_registration(SPRINT_MEMORY_EXECUTION_REGISTRATION);
     route
 }
 
@@ -355,7 +355,7 @@ pub fn preflight_resident_request(
     )?;
     let tiling = crate::pipeline::resolved_decode_plan(request.memory, false)
         .map(|plan| (plan.edge, plan.overlap));
-    let future = crate::ios_pricing::planned_decode_upsample_guard(
+    let future = crate::quantum_pricing::planned_decode_upsample_guard(
         &DcAeConfig::sana_f32c32(),
         request.width,
         request.height,
@@ -770,7 +770,7 @@ impl Generator for Sana {
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
         if self.sprint {
             return mlx_gen::image_execution::without_capture(|| {
-                self.generate_impl(req, None, on_progress)
+                self.generate_impl(req, None, None, on_progress)
                     .map_err(Into::into)
             });
         }
@@ -786,20 +786,23 @@ impl Generator for Sana {
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
         if self.sprint {
             let output = mlx_gen::image_execution::without_capture(|| {
-                self.generate_impl(req, None, on_progress)
+                self.generate_impl(req, None, None, on_progress)
                     .map_err(mlx_gen::gen_core::Error::from)
             })?;
             return Ok(mlx_gen::gen_core::GenerationReport::from_output(output));
         }
         let plan = compile_trajectory_for(&self.descriptor, req)?;
-        self.generate_planned(req, &plan, None, on_progress)
+        mlx_gen::image_execution::without_capture(|| {
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
+        })
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
         if self.sprint {
@@ -809,15 +812,29 @@ impl Generator for Sana {
             )));
         }
         validate_request(&self.descriptor, req)?;
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         plan.check_request(&self.descriptor, req)?;
         plan.check_load(&mlx_gen::gen_core::RenderLoadBinding::from_spec(
             &self.loaded_spec,
         ))?;
-        let run = mlx_gen::gen_core::RenderRun::new(plan, &req.cancel, scope);
-        let output = mlx_gen::image_execution::without_capture(|| {
-            self.generate_impl(req, Some(&run), on_progress)
-                .map_err(mlx_gen::gen_core::Error::from)
-        })?;
+        let mut default_observer = if observer.is_none() {
+            execution.map(|exec| exec.observer())
+        } else {
+            None
+        };
+        let active_observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver),
+        };
+        let run =
+            mlx_gen::gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        let output = self
+            .generate_impl(req, execution, Some(&run), on_progress)
+            .map_err(mlx_gen::gen_core::Error::from)?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.low_res_start = plan.low_res_start_execution_report("f32", 4, "base_dit")?;
         Ok(report)
@@ -828,6 +845,19 @@ impl Generator for Sana {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         if self.sprint {
             return mlx_gen::image_execution::complete_image_attempt(
                 &self.descriptor,
@@ -835,20 +865,21 @@ impl Generator for Sana {
                 || {
                     let mut progress =
                         |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                    self.generate_impl(req, None, &mut progress)
+                    self.generate_impl(req, execution, None, &mut progress)
                         .map_err(Into::into)
                 },
             );
         }
         let plan = compile_trajectory_for(&self.descriptor, req)?;
-        self.generate_planned_with_execution_report(req, &plan, None, on_progress)
+        self.generate_planned_with_execution(req, &plan, execution, observer, on_progress)
     }
 
-    fn generate_planned_with_execution_report(
+    fn generate_planned_with_execution(
         &self,
         req: &GenerationRequest,
         plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
         if self.sprint {
@@ -858,24 +889,21 @@ impl Generator for Sana {
             )));
         }
         validate_request(&self.descriptor, req)?;
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         plan.check_request(&self.descriptor, req)?;
         plan.check_load(&mlx_gen::gen_core::RenderLoadBinding::from_spec(
             &self.loaded_spec,
         ))?;
-        let run = mlx_gen::gen_core::RenderRun::new(plan, &req.cancel, scope);
-        mlx_gen::image_execution::complete_image_report_attempt(
-            &self.descriptor,
-            &req.cancel,
-            || {
-                let mut progress =
-                    |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                let output = self
-                    .generate_impl(req, Some(&run), &mut progress)
-                    .map_err(mlx_gen::gen_core::Error::from)?;
-                let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
-                report.low_res_start = plan.low_res_start_execution_report("f32", 4, "base_dit")?;
-                Ok(report)
-            },
+        mlx_gen::image_execution::complete_planned_image_report_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || {},
         )
     }
 
@@ -890,12 +918,13 @@ impl Generator for Sana {
         crate::memory_strategy::safety_check(&self.loaded_spec, &self.memory_strategy, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        crate::memory_strategy::begin_request(
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(
             self.descriptor.id,
             &self.loaded_spec,
             &self.memory_strategy,
@@ -909,16 +938,20 @@ impl Sana {
     /// [`mlx_gen::Error`] so `?` lifts `mlx_rs` device exceptions transparently; the trait wrapper
     /// bridges the tail into [`gen_core::Error`]. The staged residency lifecycle (Gemma encode → **drop
     /// the Gemma encoder** under `Sequential` → load the trunk/DC-AE → denoise/decode per image → free
-    /// the heavy bundle) is driven by the shared [`Residency::run`] seam (sc-11125): the prompt is
+    /// the heavy bundle) is driven by [`ResidencyStageDriver`] (`SW-7014`): the prompt is
     /// encoded ONCE (seed-independent, so hoisting it above the per-image loop is byte-identical to the
     /// pre-seam per-image encode), then each image's seed is derived from the base seed so a `count > 1`
     /// batch is reproducible and distinct.
     fn generate_impl(
         &self,
         req: &GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
         run: Option<&mlx_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         // Only THIS original invocation carrier can inherit the joined program.
         // A direct ordinary generation launched by a callback (including legacy
         // None) must not inherit an unrelated thread-local native selector.
@@ -997,11 +1030,18 @@ impl Sana {
             Some(sampling) => sampling.guidance(),
             None => guidance_scale.unwrap_or(DEFAULT_GUIDANCE),
         };
-        let tiling =
-            crate::pipeline::resolve_decode_tiling(req.memory, self.residency.is_sequential());
+        let lifetimes = crate::memory_strategy::component_lifetimes(self.descriptor.id)?;
+        let driver = self.residency.stage_driver(
+            execution,
+            lifetimes,
+            self.residency.is_sequential(),
+            false,
+        )?;
+        let stage_residency = driver.stage_residency();
+        let tiling = crate::pipeline::resolve_decode_tiling(req.memory, stage_residency);
         // img2img's bounded DC-AE encode: iOS, or a request whose bounded-VAE rung asks for it.
         let encode_tile = crate::pipeline::resolved_encode_tile(req.memory);
-        mlx_gen::image_execution::policy_debug("stage_residency", &self.residency.is_sequential());
+        mlx_gen::image_execution::policy_debug("stage_residency", &stage_residency);
         mlx_gen::image_execution::policy_debug("decode_tiling", &tiling);
         mlx_gen::image_execution::policy_debug("encode_tile", &encode_tile);
         mlx_gen::image_execution::scalar("guidance", guidance);
@@ -1113,7 +1153,7 @@ impl Sana {
             Ok(GenerationOutput::Images(images))
         };
 
-        if self.residency.is_sequential() && init_image.is_some() {
+        if stage_residency && init_image.is_some() {
             // Sequential img2img: the reference DC-AE encode runs in its OWN phase with only the
             // VAE encoder resident — after the Gemma encoder is dropped and before the trunk loads —
             // so the encoder's deep attention stages never share memory with the DiT.
@@ -1153,17 +1193,22 @@ impl Sana {
             });
         }
 
-        self.residency.run_staged(
+        driver.run_three_phase_with_prepare(
             &req.cancel,
             // The generic flag is free on SANA and selects the optional DC-AE encoder for img2img.
             init_image.is_some(),
             on_progress,
-            encode,
+            None::<fn() -> Result<()>>,
+            |_| Ok(()),
+            |text_encoder: &SanaTextEncoder, ()| encode(text_encoder),
             materialize_encoded,
             |heavy: &SanaHeavy, cond, on_progress: &mut dyn FnMut(Progress)| {
                 denoise(heavy, cond, None, on_progress)
             },
-            |latents: &Vec<mlx_rs::Array>| materialize_latent_batch(latents),
+            |latents: Option<&Vec<mlx_rs::Array>>| match latents {
+                Some(latents) => materialize_latent_batch(latents),
+                None => Ok(()),
+            },
             decode,
         )
     }
@@ -1278,12 +1323,12 @@ pub const BASE_MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
         contract: |spec| crate::memory_strategy::memory_strategy_contract(MODEL_ID, spec),
         safety_check: crate::memory_strategy::safety_check,
     };
-pub const BASE_MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
+pub const BASE_MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID,
         valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(MODEL_ID, spec, contract, context)
+        prepare_execution: |spec, contract, context| {
+            crate::memory_strategy::registered_prepare_execution(MODEL_ID, spec, contract, context)
         },
     };
 pub const SPRINT_MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
@@ -1292,12 +1337,12 @@ pub const SPRINT_MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
         contract: |spec| crate::memory_strategy::memory_strategy_contract(SPRINT_MODEL_ID, spec),
         safety_check: crate::memory_strategy::safety_check,
     };
-pub const SPRINT_MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
+pub const SPRINT_MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
         provider_id: SPRINT_MODEL_ID,
         valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(
+        prepare_execution: |spec, contract, context| {
+            crate::memory_strategy::registered_prepare_execution(
                 SPRINT_MODEL_ID,
                 spec,
                 contract,
@@ -1389,7 +1434,7 @@ mod tests {
                     }),
                     ..Default::default()
                 };
-                let planned = crate::ios_pricing::planned_decode_upsample_guard(
+                let planned = crate::quantum_pricing::planned_decode_upsample_guard(
                     &DcAeConfig::sana_f32c32(),
                     1024,
                     1024,
@@ -1629,7 +1674,8 @@ mod tests {
         }
         // The registered generator takes this schedule for Sequential img2img.
         let generate = braced_item(include_str!("model.rs"), "    fn generate_impl(");
-        assert!(generate.contains("if self.residency.is_sequential() && init_image.is_some() {"));
+        assert!(generate.contains("let stage_residency = driver.stage_residency();"));
+        assert!(generate.contains("if stage_residency && init_image.is_some() {"));
         assert!(generate.contains("run_staged_img2img("));
         assert!(generate
             .contains("|| load_heavy(load_components(spec, id)?, self.sprint, false, streamable)"));

@@ -95,7 +95,7 @@
 //!
 //! Three scoping notes the next reader needs:
 //!
-//! * **MLX-scoped.** The contract carries a [`MemoryBackendRealization`], and
+//! * **MLX-scoped.** The contract carries a [`mlx_gen::gen_core::MemoryBackendRealization`], and
 //!   `candle-gen-minimax-h3` has no fused streaming SDPA — it materializes its scores, where this
 //!   rung is worth −32 % (`gen_core::attention_budget`). **Do not copy this verdict to candle.**
 //! * **The mechanism is retained, not reverted.** [`crate::dit::model::MiniMaxH3Dit::forward_packed_bounded`]
@@ -159,7 +159,7 @@
 //!
 //! # The AdaLN eviction is declared, and it is declared NET (sc-18665)
 //!
-//! The formula is [`MemoryFormulaKind::ComponentPhaseEnvelope`], carrying one
+//! The formula is [`mlx_gen::gen_core::MemoryFormulaKind::ComponentPhaseEnvelope`], carrying one
 //! [`MemoryComponentKind::TransformerSubStack`] component: the 50-block `adaln_proj` stack, at
 //! [`ADALN_EVICTED_BYTES`] resident and [`ADALN_MODULATION_TABLE_MAX_BYTES`] retained, with
 //! [`MemoryComponentResidency::PrecomputedThenEvicted`] naming [`MemoryPhase::Denoise`] as the
@@ -192,15 +192,22 @@
 //! its selected task DiT; a mixed dense/pruned route compares both corrected task footprints and
 //! conservatively retains the dense companion's full floor. Pure dense/stock sizing is unchanged.
 
+#[cfg(test)]
+use mlx_gen::gen_core::MemoryParameterRanges;
 use mlx_gen::gen_core::{
     safetensors_path_bytes, standard_memory_behavior_context, AdapterResidencyMode,
-    Error as CoreError, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBackendRealization,
-    MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryComponentKind,
-    MemoryComponentResidency, MemoryFormulaKind, MemoryFormulaVariable, MemoryGeometry,
-    MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier, MemoryParameterRanges, MemoryPhase,
-    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability, MemoryStrategySupport,
-    ResidentRequestMemory, TransformerComponent, WeightsSource,
+    Error as CoreError, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture,
+    MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
+    MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier, MemoryPhase,
+    MemoryProviderContract, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteStaticComponentResidency,
+    RouteStaticResidentComponent, RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy,
+    RouteWindowSequentialOffload, TransformerComponent, WeightsSource,
 };
 
 // sc-27342: the measured constants, component byte accounting, contract assembly and route
@@ -325,20 +332,12 @@ pub const MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
         safety_check,
     };
 
-/// The weights-free contract fixture catalog conformance resolves instead of [`contract_for`].
-pub const MEMORY_CONTRACT_FIXTURE: mlx_gen::gen_core::MemoryContractFixtureRegistration =
-    mlx_gen::gen_core::MemoryContractFixtureRegistration {
-        provider_id: MODEL_ID,
-        contract: weights_free_contract,
-        surface_specs: memory_contract_surface_specs,
-    };
-
-/// The executable behavior seam every optimized implemented rung must have.
-pub const MEMORY_BEHAVIOR: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
+/// The migrated `SW-7014` execution registration paired with the `minimax_h3` generator.
+pub const MEMORY_EXECUTION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID,
         valid_fixtures: registered_fixture,
-        begin_request: registered_begin_request,
+        prepare_execution: registered_prepare_execution,
     };
 
 #[cfg(test)]

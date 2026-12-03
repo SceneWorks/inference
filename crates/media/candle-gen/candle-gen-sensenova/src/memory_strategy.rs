@@ -11,14 +11,20 @@ use candle_gen::candle_core::Device;
 use candle_gen::gen_core::snapshot_source::{
     path_components, SceneWorksSnapshot, CANDLE_TWIN_TIERS,
 };
+#[cfg(test)]
+use candle_gen::gen_core::MemoryStrategySupport;
 use candle_gen::gen_core::{
-    self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBackendRealization,
-    MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryFormulaKind,
-    MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier,
-    MemoryParameterRanges, MemoryPhase, MemoryProviderContract, MemoryRequestScope,
-    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability,
-    MemoryStrategySupport, MemoryWindowMaterialization, Precision, Quant, TransformerComponent,
-    WeightsSource,
+    self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture,
+    MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryFormulaVariable, MemoryMode,
+    MemoryNumericTier, MemoryPhase, MemoryProviderContract, MemoryRunContext, MemoryRunHandle,
+    MemorySafetyDecision, MemoryStrategy, Precision, Quant, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    TransformerComponent, WeightsSource,
 };
 
 pub const ATTENTION_CHUNK_SIZE: u32 = 16_777_216;
@@ -713,33 +719,147 @@ pub(crate) fn validate_artifact_tier(spec: &LoadSpec) -> gen_core::Result<()> {
     CheckpointInventory::capture(root)?.validate_numeric_tier(spec)
 }
 
-/// The single production contract for a loaded spec, on every load shape and from every entry
-/// point (the registered generator, `load_understanding_with_spec`, and the registry
-/// `MemoryRegistration`). Component bytes always come from the on-disk inventory when the root
-/// exists, so an eager load can never advertise zero bytes for weights a deferred load prices at
-/// full size. Unlike the registry-only fixture seam it never grants a synthetic calibration
-/// identity: it publishes the artifact-bound [`production_calibration_fingerprint`], which lives in
-/// a namespace [`weights_free_contract`] can never reach. Load shape is expressed *inside* the
-/// contract, not by swapping contracts:
-/// `build_contract` declares `BoundedTransformerResidency` `Missing` on a non-streamable spec.
-pub(crate) fn provider_contract(
+const SENSENOVA_STAGED_REASON: &str =
+    "SenseNova is one fused dual-path transformer with no separable conditioning component";
+const SENSENOVA_DECODE_REASON: &str =
+    "SenseNova has no VAE decode phase; its FM head emits RGB patches";
+const SENSENOVA_ATTENTION_CHUNKS: &[u32] = &[ATTENTION_CHUNK_SIZE];
+const SENSENOVA_WINDOW_SIZES: &[u32] = &[TRANSFORMER_WINDOW_SIZE];
+const SENSENOVA_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+const SENSENOVA_FORMULA_PHASES: &[MemoryPhase] = &[MemoryPhase::Conditioning, MemoryPhase::Denoise];
+const SENSENOVA_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::AttentionChunkSize,
+    MemoryFormulaVariable::TransformerWindowSize,
+];
+const SENSENOVA_ROUTE_ALIASES: &[(&str, &str)] = &[
+    ("sensenova_u1_8b", "quality"),
+    ("sensenova_u1_8b_fast", "fast"),
+    ("sensenova_u1_8b_infographic_v2", "infographic2"),
+    ("sensenova_u1_8b_infographic_v2_fast", "infographic2-fast"),
+    ("sensenova_u1_8b_infographic_v3", "infographic3"),
+    ("sensenova_u1_8b_infographic_v3_fast", "infographic3-fast"),
+];
+
+pub(crate) fn memory_contract_spec(provider_id: &str) -> RouteMemoryContractSpec {
+    let is_fast = provider_id == crate::MODEL_ID_FAST;
+    let route_label = if is_fast { "fast" } else { "quality" };
+    let block_stack = if is_fast {
+        RouteBlockStackMemorySpec::StreamableWhenMarkerFile {
+            marker: crate::DISTILL_MERGED_MARKER,
+            window_sizes: SENSENOVA_WINDOW_SIZES,
+            components: SENSENOVA_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowAllOverlays,
+            dense_only: false,
+        }
+    } else {
+        RouteBlockStackMemorySpec::Streamable {
+            window_sizes: SENSENOVA_WINDOW_SIZES,
+            components: SENSENOVA_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowAllOverlays,
+            withheld_reason: None,
+            dense_only: false,
+        }
+    };
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        backend: RouteMemoryBackendSpec::CANDLE_STAGED,
+        staged_residency: RouteStagedResidencyMode::StructurallyNotApplicable(
+            SENSENOVA_STAGED_REASON,
+        ),
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Never,
+        codec: RouteCodecMemorySpec::StructurallyNotApplicable(SENSENOVA_DECODE_REASON),
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: SENSENOVA_ATTENTION_CHUNKS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack,
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: SENSENOVA_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: Some(SENSENOVA_FORMULA_PHASES),
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Template {
+                template: "sensenova-u1-{route}-{tier}-candle-weights-free-conformance-v1",
+                route_label,
+                pins: &[],
+            },
+            production_default: RouteCalibrationSource::None,
+            route_aliases: SENSENOVA_ROUTE_ALIASES,
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: true,
+            required_precision: Some(Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: false,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: is_fast,
+        },
+        pinned_load_shape: None,
+        lifecycle_phases_override: Some(&[]),
+    }
+}
+
+fn route_for_provider(provider_id: &str) -> gen_core::Result<gen_core::RouteRecord> {
+    match provider_id {
+        id if id == crate::MODEL_ID => Ok(crate::route_for(crate::MODEL_ID)),
+        id if id == crate::MODEL_ID_FAST => Ok(crate::route_for(crate::MODEL_ID_FAST)),
+        _ => Err(gen_core::Error::Unsupported(format!(
+            "unknown SenseNova provider {provider_id}"
+        ))),
+    }
+}
+
+pub(crate) fn validate_route_load(provider_id: &str, spec: &LoadSpec) -> gen_core::Result<()> {
+    validate_load_spec(provider_id, spec)?;
+    validate_resolved_artifact_binding(spec)
+}
+
+pub(crate) fn snapshot_architecture_facts(
     provider_id: &str,
     spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    validate_load_spec(provider_id, spec)?;
-    validate_resolved_artifact_binding(spec)?;
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::standard_architecture_facts(&MEMORY_PROFILE, provider_id, spec)
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
     let inventory = match &spec.weights {
         WeightsSource::Dir(root) if root.is_dir() => Some(CheckpointInventory::capture(root)?),
         _ => None,
     };
-    // The identity is published ONLY on the `Some(inventory)` branch, and only after
-    // `validate_numeric_tier` has returned Ok. That call is the artifact binding: it compares
-    // `spec.quantize` against `detect_checkpoint_quantization`'s header-only `.scales` scan of the
-    // backbone Linears and ERRORS on any disagreement, so past it `spec.quantize` is not a request
-    // knob any more — it is the tier of the weights on disk. The no-root branch has proven nothing
-    // about any artifact and stays `None`: fail closed rather than publish an anchor key for a load
-    // whose tier was never read.
-    let (facts, calibration) = match &inventory {
+    let (asset_facts, calibration) = match &inventory {
         Some(inventory) => {
             inventory.validate_numeric_tier(spec)?;
             (
@@ -753,22 +873,36 @@ pub(crate) fn provider_contract(
         }
         None => (MemoryAssetFacts::default(), None),
     };
-    Ok(build_contract(provider_id, spec, facts, calibration))
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts,
+        calibration_override: Some(calibration),
+        ..Default::default()
+    })
 }
 
+/// The single production contract for a loaded spec, on every load shape and from every entry
+/// point (the registered generator, `load_understanding_with_spec`, and the registry
+/// `MemoryRegistration`). Component bytes always come from the on-disk inventory when the root
+/// exists, so an eager load can never advertise zero bytes for weights a deferred load prices at
+/// full size. Unlike the registry-only fixture seam it never grants a synthetic calibration
+/// identity: it publishes the artifact-bound [`production_calibration_fingerprint`], which lives in
+/// a namespace [`weights_free_contract`] can never reach. Load shape is expressed *inside* the
+/// contract, not by swapping contracts:
+/// `build_contract` declares `BoundedTransformerResidency` `Missing` on a non-streamable spec.
+pub(crate) fn provider_contract(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<MemoryProviderContract> {
+    route_for_provider(provider_id)?.memory_contract_for_route(spec)
+}
+
+#[cfg(test)]
 pub(crate) fn weights_free_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
     validate_load_spec(provider_id, spec)?;
-    let calibration = weights_free_calibration_fingerprint(provider_id, spec)
-        .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape));
-    Ok(build_contract(
-        provider_id,
-        spec,
-        MemoryAssetFacts::default(),
-        calibration,
-    ))
+    route_for_provider(provider_id)?.weights_free_memory_contract(spec)
 }
 
 /// The route slug the calibration identity strings carry, for each of the **six** public catalog
@@ -902,10 +1036,6 @@ pub fn weights_free_calibration_fingerprint(provider_id: &str, spec: &LoadSpec) 
 ///
 /// A weights-free contract — the registry's sentinel surface path, or a single-file import —
 /// publishes `MemoryArchitectureFacts::default()`: no config has been resolved to read.
-fn architecture_facts(spec: &LoadSpec) -> gen_core::MemoryArchitectureFacts {
-    gen_core::standard_architecture_facts(&MEMORY_PROFILE, crate::MODEL_ID, spec)
-}
-
 fn architecture_facts_from_snapshot(
     _provider_id: &str,
     root: &Path,
@@ -935,93 +1065,6 @@ fn architecture_facts_from_snapshot(
     }
 }
 
-fn build_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-    asset_facts: MemoryAssetFacts,
-    calibration: Option<MemoryCalibrationIdentity>,
-) -> MemoryProviderContract {
-    let streamable = streamable_spec(provider_id, spec);
-    let strategies = MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| {
-            let mut parameters = MemoryParameterRanges::default();
-            let support = match strategy {
-                MemoryStrategy::Resident => MemoryStrategySupport::Implemented,
-                MemoryStrategy::StagedResidency => {
-                    MemoryStrategySupport::StructurallyNotApplicable {
-                        reason: "SenseNova is one fused dual-path transformer with no separable conditioning component".into(),
-                    }
-                }
-                MemoryStrategy::BoundedDecode => {
-                    MemoryStrategySupport::StructurallyNotApplicable {
-                        reason: "SenseNova has no VAE decode phase; its FM head emits RGB patches".into(),
-                    }
-                }
-                MemoryStrategy::BoundedAttention => {
-                    parameters.attention_chunk_sizes = vec![ATTENTION_CHUNK_SIZE];
-                    MemoryStrategySupport::Implemented
-                }
-                MemoryStrategy::BoundedTransformerResidency if streamable => {
-                    parameters.transformer_window_sizes = vec![TRANSFORMER_WINDOW_SIZE];
-                    parameters.transformer_window_components = vec![TransformerComponent::Dit];
-                    MemoryStrategySupport::Implemented
-                }
-                MemoryStrategy::BoundedTransformerResidency => MemoryStrategySupport::Missing,
-            };
-            MemoryStrategyCapability {
-                strategy,
-                support,
-                parameters,
-            }
-        })
-        .collect();
-    // SenseNova has no independently releasable phase boundary: the same fused transformer owns
-    // conditioning/understanding and generation. Keep lifecycle phases empty so the contract does
-    // not falsely advertise the staged-residency hook. The formula may still describe the denoise
-    // envelope used for admission accounting.
-    let formula_phases = vec![MemoryPhase::Conditioning, MemoryPhase::Denoise];
-    MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: architecture_facts(spec),
-        provider_id: provider_id.to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: true,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-        strategies,
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: Vec::new(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: Vec::new(),
-            synchronized_phase_release: false,
-            decode_tiling: false,
-            attention_chunking: true,
-            transformer_window_materialization: streamable,
-        },
-        formula: MemoryFormulaKind::PhaseEnvelope {
-            phases: formula_phases,
-            variables: vec![
-                MemoryFormulaVariable::AssetBytes,
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::BatchCount,
-                MemoryFormulaVariable::ConditioningTokenCount,
-                MemoryFormulaVariable::AttentionChunkSize,
-                MemoryFormulaVariable::TransformerWindowSize,
-            ],
-        },
-        calibration,
-        asset_facts,
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
-    }
-}
-
 /// **Understanding scope (`vqa` / `interleave`) is single-provider by construction.**
 /// `crate::MODEL_ID_FAST` is the 8-step distilled *generation* variant: it has no understanding
 /// loader at all — `SenseNovaUnderstanding` is only reachable through
@@ -1032,9 +1075,9 @@ fn build_contract(
 /// provider id that no generator backs.
 ///
 /// The refusal below is nonetheless *reachable*: the fast id owns a registered
-/// `MemoryRegistration`/`MemoryBehaviorRegistration`, so a caller can present a `vqa`/`interleave`
-/// context to `registered_safety_check`/`registered_begin_request` for `MODEL_ID_FAST`. It must
-/// fail closed there, and `registered_valid_fixture` correspondingly emits no understanding
+/// `MemoryRegistration`/`MemoryExecutionRegistration`, so a caller can present a `vqa`/`interleave`
+/// context to `registered_safety_check`/`registered_prepare_execution` for `MODEL_ID_FAST`. It
+/// must fail closed there, and `registered_valid_fixture` correspondingly emits no understanding
 /// fixtures for that id. Both halves are pinned by
 /// `understanding_routes_are_admitted_only_on_the_quality_provider`.
 fn validate_route(provider_id: &str, context: &MemoryRunContext) -> gen_core::Result<()> {
@@ -1111,37 +1154,24 @@ pub(crate) fn safety_check(
     gen_core::standard_safety_check(&MEMORY_PROFILE, contract, context, bf16_tier(quant))
 }
 
-pub(crate) fn request_scope(
+pub(crate) fn prepare_execution(
     provider_id: &'static str,
     device: Device,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     transformer_blocks: usize,
-) -> gen_core::Result<candle_gen::request_scope::CandleRequestScopeCore> {
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    candle_gen::request_scope::prepare_candle_execution(
+        MemorySafetyDecision::Accept,
         provider_id,
         device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        false,
-        transformer_blocks,
-        move |_use_pid, _tile_edge, _overlap| {
-            Err(gen_core::Error::Unsupported(format!(
-                "{provider_id}: bounded decode is structurally not applicable"
-            )))
+        contract,
+        context,
+        move |mut plan| {
+            plan.execution.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
+            plan.with_transformer_blocks(transformer_blocks)
         },
-    )?;
-    config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-    config.transformer_window = contract
-        .engages(
-            context.selection.strategy,
-            MemoryStrategy::BoundedTransformerResidency,
-        )
-        .then_some(context.selection.parameters.transformer_window_size)
-        .flatten();
-    Ok(candle_gen::request_scope::CandleRequestScopeCore::new(
-        config,
-    ))
+    )
 }
 
 pub(crate) fn registered_safety_check(
@@ -1174,36 +1204,30 @@ pub(crate) fn validate_direct_operation_identity(
     )))
 }
 
-pub(crate) fn registered_begin_request(
+pub(crate) fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core::standard_begin_request(
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    gen_core::standard_prepare_execution(
         &MEMORY_PROFILE,
         provider_id,
         spec,
         contract,
         context,
-        registered_scope,
+        registered_execution_handle,
     )
 }
 
-fn registered_scope(
+fn registered_execution_handle(
     provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    Ok(Some(Box::new(request_scope(
-        provider_id,
-        Device::Cpu,
-        contract,
-        context,
-        42,
-    )?)))
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    prepare_execution(provider_id, Device::Cpu, contract, context, 42)
 }
 
 pub(crate) fn registered_valid_fixture(
@@ -2413,7 +2437,7 @@ mod tests {
                 .unwrap();
                 context.geometry.batch = count;
                 let admission =
-                    registered_begin_request(provider_id, &load_spec, &contract, &context);
+                    registered_prepare_execution(provider_id, &load_spec, &contract, &context);
                 if expected_admission {
                     assert!(
                         admission.is_ok(),
@@ -2436,7 +2460,7 @@ mod tests {
                         MemorySafetyDecision::Reject {
                             reason: format!("unsupported: {reason}"),
                         },
-                        "{provider_id}: registry admission and request scope must preserve the same refusal"
+                        "{provider_id}: registry admission and execution handle must preserve the same refusal"
                     );
                 }
             }
@@ -2533,15 +2557,15 @@ mod tests {
             };
 
             let (contract, context) = route(crate::MODEL_ID);
-            registered_begin_request(crate::MODEL_ID, &load_spec, &contract, &context)
+            registered_prepare_execution(crate::MODEL_ID, &load_spec, &contract, &context)
                 .unwrap_or_else(|error| {
                     panic!("{mode:?} must be admitted on the quality provider: {error}")
                 })
-                .expect("SenseNova always installs a request scope");
+                .expect("SenseNova always installs an execution handle");
 
             let (contract, context) = route(crate::MODEL_ID_FAST);
             let refusal =
-                registered_begin_request(crate::MODEL_ID_FAST, &load_spec, &contract, &context)
+                registered_prepare_execution(crate::MODEL_ID_FAST, &load_spec, &contract, &context)
                     .err()
                     .expect("understanding has no fast loader; the fast route must fail closed");
             let gen_core::Error::Unsupported(reason) = &refusal else {

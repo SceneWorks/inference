@@ -278,21 +278,28 @@ PID_DECODE_ROUTE_ADMISSION_CALL = re.compile(
     re.DOTALL,
 )
 
+# Evidence that a PiD-eligible provider crate registers a resolvable memory contract/execution surface.
+PID_CONTRACT_REGISTRATION_MARKERS = (
+    "register_memory_execution",
+    "with_memory_execution_registration",
+    "with_memory_registration",
+)
+
 # Any one of these in the crate's own sources means it implements rung 2 (bounded decode) and can
 # therefore reach the seam with a decode geometry.
 #
 # Broader than the `decode_tile_edges` field name alone, which the review defeated as attack (c): an
 # adopter that builds its `MemoryParameterRanges` through a shared helper never writes that literal.
-# What it cannot delegate is the executable half — its own `MemoryRequestScope::configure_decode`, the
-# hook the shared runtime drives to apply a bounded-decode selection — so that spelling is in the set
-# too. Deliberately fail-closed: over-triggering asks a provider for a three-line declaration, while
+# What it cannot delegate is its own `PhaseObserver::on_configure_decode` hook, the hook the
+# shared runtime drives when configuring bounded decode — so that spelling is in the set too.
+# Deliberately fail-closed: over-triggering asks a provider for a three-line declaration, while
 # under-triggering ships the defect.
 PID_RUNG_TWO_MARKERS = (
     "decode_tile_edges",
     "decode_overlaps",
     "MemoryParameterRanges",
     "BoundedDecode",
-    "configure_decode",
+    "on_configure_decode",
 )
 
 # --- Cross-backend geometry parity (sc-19419) -----------------------------------------------------
@@ -477,16 +484,6 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "and declare different rungs (bounded attention is Candle's only) — so the initializer "
         "expressions cannot be spelled alike."
     ),
-    ("iris", "MEMORY_CONTRACT_FIXTURE"): (
-        "the weights-free fixture registration of the generation contract (sc-25690): the same "
-        "aggregate as this family's MEMORY_REGISTRATION, wired to each backend's own "
-        "weights-free contract function. Not geometry."
-    ),
-    ("iris", "MEMORY_BEHAVIOR_REGISTRATION"): (
-        "the behavior registration of the generation contract (sc-25690): wired to each backend's "
-        "own fixture and begin-request functions, as this family's MEMORY_REGISTRATION is "
-        "to its contract. Not geometry."
-    ),
     ("iris", "DEPTH_MEMORY_CALIBRATION_FINGERPRINT"): (
         "a calibration identity, per-backend by construction (sc-25690, depth) — the same "
         "reason as qwen-image-2-1's entry above: both values name a DERIVED memory model, each "
@@ -499,16 +496,6 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "and declare different rungs (bounded attention is Candle's only) — so the initializer "
         "expressions cannot be spelled alike."
     ),
-    ("iris", "DEPTH_MEMORY_CONTRACT_FIXTURE"): (
-        "the weights-free fixture registration of the depth contract (sc-25690): the same "
-        "aggregate as this family's DEPTH_MEMORY_REGISTRATION, wired to each backend's own "
-        "weights-free contract function. Not geometry."
-    ),
-    ("iris", "DEPTH_MEMORY_BEHAVIOR_REGISTRATION"): (
-        "the behavior registration of the depth contract (sc-25690): wired to each backend's "
-        "own fixture and begin-request functions, as this family's DEPTH_MEMORY_REGISTRATION is "
-        "to its contract. Not geometry."
-    ),
     ("iris", "RESTORE_MEMORY_CALIBRATION_FINGERPRINT"): (
         "a calibration identity, per-backend by construction (sc-25690, restoration) — the same "
         "reason as qwen-image-2-1's entry above: both values name a DERIVED memory model, each "
@@ -520,16 +507,6 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "contract and safety-check functions — the two memory contracts were written per backend "
         "and declare different rungs (bounded attention is Candle's only) — so the initializer "
         "expressions cannot be spelled alike."
-    ),
-    ("iris", "RESTORE_MEMORY_CONTRACT_FIXTURE"): (
-        "the weights-free fixture registration of the restoration contract (sc-25690): the same "
-        "aggregate as this family's RESTORE_MEMORY_REGISTRATION, wired to each backend's own "
-        "weights-free contract function. Not geometry."
-    ),
-    ("iris", "RESTORE_MEMORY_BEHAVIOR_REGISTRATION"): (
-        "the behavior registration of the restoration contract (sc-25690): wired to each backend's "
-        "own fixture and begin-request functions, as this family's RESTORE_MEMORY_REGISTRATION is "
-        "to its contract. Not geometry."
     ),
     ("iris", "QUANT_GROUP_SIZE"): (
         "the same number spelled through each backend's own crate (sc-26266): both are MLX's default "
@@ -565,11 +542,6 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "the registration is structurally identical but resolves its provider id through each "
         "backend's distinct MODEL_ID; the companion MODEL_ID exemption records the released "
         "checkpoint split, so this aggregate necessarily differs too."
-    ),
-    ("ltx", "MEMORY_BEHAVIOR"): (
-        "the behavior registration is structurally identical but resolves its provider id through "
-        "each backend's distinct MODEL_ID; its differing identity is deliberate rather than a "
-        "cross-backend geometry disagreement."
     ),
     ("qwen-image", "DEFAULT_STEPS"): (
         "candle 30, mlx 4, and both carry a long doc comment arguing its own value. mlx keeps the "
@@ -2120,14 +2092,15 @@ def _line_of(text: str, index: int) -> int:
 
 
 def _configure_decode_hooks_are_unconditional_rejections(text: str) -> bool:
-    """Whether every concrete ``configure_decode`` hook is a single typed ``Err`` expression.
+    """Whether every concrete ``on_configure_decode`` hook is a single typed ``Err`` expression.
 
-    ``MemoryRequestScope`` requires the method even from a provider whose contract declares rung 2
-    Missing. Such a hook is not evidence that native tile geometry can reach the PiD seam. Keep the
-    exemption deliberately narrow: any statement, delegation, ``?``, or success arm before the
-    rejection remains an adoption signal and must use ``DecodeRoutes``.
+    ``PhaseObserver::on_configure_decode`` has a default no-op implementation, so a provider whose
+    contract declares rung 2 Missing normally does not define it; if it does override
+    ``on_configure_decode``, every body must be an unconditional typed rejection. Any statement,
+    delegation, ``?``, or success arm before the rejection remains an adoption signal and must use
+    ``DecodeRoutes``.
     """
-    starts = list(re.finditer(r"\bfn\s+configure_decode\b", text))
+    starts = list(re.finditer(r"\bfn\s+on_configure_decode\b", text))
     if not starts:
         return False
     for start in starts:
@@ -2174,32 +2147,11 @@ def _is_single_err_expression(body: str) -> bool:
     return _CONDITIONAL_IN_ERR_ARGUMENT.search(argument) is None
 
 
-# The shared MLX request-scope constructor. Its LAST positional argument is the provider's decode
-# validator — the closure the runtime drives to apply (or refuse) a bounded-decode selection.
-#
-# SC-15525 review: this is the shape that actually matters, and the first revision of the rung-2
-# exemption missed it entirely. **No MLX provider writes `fn configure_decode`** — that method lives
-# once, on `mlx_gen::request_scope::MlxRequestScopeCore`, and every family reaches it by handing this
-# constructor a closure. So an exemption that only inspected the trait-method form was vacuous for the
-# entire MLX provider family: flip the closure's `Err` to `Ok` and a native geometry reaches the PiD
-# seam with the gate silent.
-MLX_REQUEST_SCOPE_CONSTRUCTOR = "MlxRequestScopeConfig::new"
-
-# The config TYPE itself. Every one of its fields is `pub`, so the constructor is a convention rather
-# than a chokepoint — see `_decode_validators_are_unconditional_rejections` for the two shapes that
-# exploited that in the first revision.
-MLX_REQUEST_SCOPE_CONFIG_TYPE = "MlxRequestScopeConfig"
-
-# ANY field access on the validator, not just `=` assignment. A provider that declares rung 2
-# `Missing` has no legitimate reason to touch `decode_validator` at all — it hands its rejection to
-# the constructor positionally — so the field access itself is the signal.
-#
-# This was `\.\s*decode_validator\s*=` in the first hardening pass, which reads as "catch the
-# post-construction overwrite" but only catches one spelling of it:
-# `mem::replace(&mut cfg.decode_validator, Box::new(|_u, _e, _o| Ok(())))` installs an accepting
-# validator with no `=` anywhere near the field, and so does any `&mut` handed to a helper. Matching
-# the field rather than one syntax for writing it closes the class instead of one member of it.
+# ANY direct access to `decode_validator` (bypassing `.with_decode_validator(...)`).
 _DECODE_VALIDATOR_FIELD_ACCESS = re.compile(r"\.\s*decode_validator\b")
+_WITH_DECODE_VALIDATOR_CALL = re.compile(
+    r"(?:\.|::)\s*with_decode_validator\s*\("
+)
 
 
 def _opens_a_closure(text: str, arg_start: int, bar_index: int) -> bool:
@@ -2255,78 +2207,20 @@ def _split_top_level_args(text: str) -> list[str]:
     return args
 
 
-def _mentions_scope_config(text: str) -> bool:
-    """Whether the crate names the MLX request-scope config type at all, under any spelling."""
-    return MLX_REQUEST_SCOPE_CONFIG_TYPE in text
-
-
-def _scope_config_aliases(text: str) -> set[str]:
-    """Every local name the scope-config type answers to in this crate.
-
-    The SC-15525 probe defeated a literal-substring reader with `use … as ScopeConfig`, `type Scope =
-    MlxRequestScopeConfig`, and the qualified `<path::MlxRequestScopeConfig>::new` form — each one
-    `rustfmt`-stable and each one compiling today. Enumerating spellings is a losing game, so the
-    type is resolved instead: collect the local aliases, then match construction against all of them.
-    """
-    aliases = {MLX_REQUEST_SCOPE_CONFIG_TYPE}
-    pattern = re.escape(MLX_REQUEST_SCOPE_CONFIG_TYPE)
-    for match in re.finditer(
-        r"\buse\s+[^;]*?\b" + pattern + r"\s+as\s+(\w+)\s*[;,}]", text
-    ):
-        aliases.add(match.group(1))
-    for match in re.finditer(
-        r"\btype\s+(\w+)\s*(?:<[^=]*>)?\s*=\s*[^;]*?\b" + pattern + r"\b[^;]*;", text
-    ):
-        aliases.add(match.group(1))
-    return aliases
-
-
 def _decode_validators_are_unconditional_rejections(text: str) -> bool:
-    """Whether every decode validator this crate installs refuses outright.
+    """Whether every decode validator this crate installs via ``with_decode_validator`` refuses outright.
 
-    The closure twin of :func:`_configure_decode_hooks_are_unconditional_rejections`, and the one an
-    MLX family actually writes. Deliberately narrow, in the same way: only a literal closure whose
-    entire body is one ``Err(...)`` counts. A named function, a delegation, a ``match``, or any
-    closure with a success arm is an adoption signal and must use ``DecodeRoutes``.
-
-    Returns ``False`` — never a silent pass — when a validator reaches the scope by a route this
-    reader cannot resolve. Three routes exist, because **every field of the config type is `pub`**,
-    which makes ``::new`` a convention rather than a chokepoint:
-
-    1. the checked constructor's last positional argument (what every shipping provider writes);
-    2. **assignment to** ``.decode_validator`` after construction. `mlx_gen_sdxl::memory_strategy`
-       already mutates the config two lines after ``::new`` (``config.attention_chunk_size = None``),
-       so this shape is one line from code that ships — and invisible to a reader that only inspects
-       the call site;
-    3. a **struct literal**, which bypasses ``::new`` entirely. The first revision returned ``True``
-       *vacuously* here: no ``::new`` match meant an empty loop meant "everything refuses", flatly
-       contradicting this docstring.
-
-    (2) and (3) are refused outright rather than parsed. A provider that declares rung 2 ``Missing``
-    has no legitimate reason to install a validator by either route, so "cannot prove it refuses" and
-    "should not be doing this at all" have the same answer.
+    Deliberately narrow: any direct ``.decode_validator`` field access fails closed, any bare
+    un-called reference to ``with_decode_validator`` (e.g. aliased or passed as a function item)
+    fails closed, and every ``with_decode_validator(...)`` call's closure argument must be a literal
+    closure whose entire body is one unconditional ``Err(...)``.
     """
-    aliases = _scope_config_aliases(text)
-    names = "|".join(re.escape(a) for a in sorted(aliases, key=len, reverse=True))
-
-    # (3) A struct literal bypasses the constructor entirely. Under any of its names.
-    if re.search(r"(?:" + names + r")\s*\{", text):
-        return False
-    # (2) Any post-construction reach for the field defeats all the care taken at the call site —
-    #     an `=` overwrite, a `mem::replace`, or an `&mut` handed to a helper.
     if _DECODE_VALIDATOR_FIELD_ACCESS.search(text):
         return False
-
-    # (1) Every recognized construction site, resolved by TYPE rather than by one literal spelling.
-    # `Alias::new(`, `Type::new(` and the qualified `<path::Type>::new(` form all resolve here.
-    sites = list(re.finditer(r"(?:<[^<>]*?(?:" + names + r")>|(?:" + names + r"))\s*::\s*new\s*\(", text))
-    if not sites:
-        # The crate never names the scope config under any alias — a rung-4-only or non-MLX adopter
-        # with no validator to be wrong about. Anything else reached the `names` branch and is
-        # handled above or below; a crate that NAMES the type but whose construction this reader
-        # cannot resolve falls through to the `False` here, which is the inversion the SC-15525 probe
-        # asked for: an unrecognized construction ARMS the gate rather than disarming it.
-        return not _mentions_scope_config(text)
+    sites = list(_WITH_DECODE_VALIDATOR_CALL.finditer(text))
+    total_mentions = len(re.findall(r"\bwith_decode_validator\b", text))
+    if len(sites) != total_mentions:
+        return False
     for start in sites:
         open_index = text.rfind("(", start.start(), start.end())
         end = _match_paren(text, open_index)
@@ -2345,6 +2239,11 @@ def _decode_validators_are_unconditional_rejections(text: str) -> bool:
 # The support expression a `BoundedDecode` arm resolves to.
 _MISSING_SUPPORT_EXPR = re.compile(r"^(?:MemoryStrategySupport::)?Missing$")
 _CONST_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_CODEC_TILING_SUPPORTED = re.compile(r"\bRouteCodecMemorySpec::TilingSupported\b")
+_CODEC_MISSING_OR_POLICY_ONLY = re.compile(
+    r"\bRouteCodecMemorySpec::(?:Missing|DecodeGeometryPolicyOnly|StructurallyNotApplicable)\b"
+)
+_PID_DECODE_SOME = re.compile(r"\bpid_decode\s*:\s*Some\b")
 
 
 def _bounded_decode_arm_tails(text: str) -> list[str]:
@@ -2366,40 +2265,18 @@ def _bounded_decode_arm_tails(text: str) -> list[str]:
 def _declares_bounded_decode_missing(files: list[str]) -> bool:
     """Whether this provider's contract textually declares ``BoundedDecode`` support **Missing**.
 
-    Keyed on the **positive claim**. The first revision keyed the exemption on the *absence* of the
-    ``decode_tile_edges`` / ``decode_overlaps`` literals, which review defeat (B) broke by building
-    ``MemoryParameterRanges`` in another crate while declaring rung 2 **Implemented**: absence of
-    evidence was doing the work of evidence.
-
-    Takes the per-file evidence rather than the concatenated crate, because the const hop must be
-    **scoped**. Resolving ``DECODE_SUPPORT`` by a crate-wide search let a dead or deprecated sibling
-    const of the same name satisfy a live ``Implemented`` arm in another module (SC-15525 probe, root
-    cause D). One hop, same file, or no exemption.
-
-    Scoping to the file was necessary and **not sufficient**, which the first hardening pass claimed
-    and a second review caught: the hop still searched for the ``= Missing`` *spelling*, so an inner
-    ``mod deprecated_v1`` holding a dead ``DECODE_SUPPORT = Missing`` beside a live
-    ``DECODE_SUPPORT = Implemented`` in the same file satisfied it. The hop now collects every
-    declaration of that name in the file and requires **exactly one**, then checks that one's value.
-    Two declarations mean this reader cannot know which the arm binds — it resolves no module paths —
-    and "cannot prove it is Missing" gets the same answer as "not exempt".
-
-    Three rules, each closing a defeated shape:
-
-    1. **No ``Implemented`` may appear in any ``BoundedDecode`` arm line.** This is what catches the
-       or-pattern and the ``>=`` guard, without this reader having to parse either.
-    2. **Exactly one support arm may exist in the whole crate.** A dead ``Missing`` arm parked beside
-       a live one — in a ``deprecated_v1`` module, or generated by a macro — is how root cause E
-       turned a real ``Implemented`` declaration into an exemption.
-    3. The single arm resolves to ``Missing`` inline, or one hop through a ``const`` **declared in the
-       same file**.
-
-    Named limitation: a macro that *generates* the support arms leaves no ``BoundedDecode`` token to
-    inspect. Rule 2 turns that into "zero arms found" and therefore no exemption, which is the safe
-    answer; but a macro-generated `Implemented` paired with a hand-written `Missing` arm elsewhere
-    would satisfy rule 2. The registry conformance walk covers the semantic declaration, and that is
-    where a macro adopter has to be caught — a text gate cannot expand macro bodies.
+    Keyed on the **positive claim**. Supports both:
+    1. A single explicit ``BoundedDecode => Missing`` arm (inline or one same-file const hop) with
+       zero ``Implemented`` arms anywhere in the crate; or
+    2. Declarative ``RouteMemoryContractSpec`` routes using ``RouteCodecMemorySpec::{Missing,
+       DecodeGeometryPolicyOnly,StructurallyNotApplicable}``, with zero ``TilingSupported`` specs
+       and zero ``pid_decode: Some(...)`` declarations across the crate.
     """
+    for source in files:
+        if _CODEC_TILING_SUPPORTED.search(source) is not None:
+            return False
+        if _PID_DECODE_SOME.search(source) is not None:
+            return False
     support_arms: list[tuple[str, str]] = []  # (rhs expression, owning file text)
     for source in files:
         for tail in _bounded_decode_arm_tails(source):
@@ -2410,6 +2287,8 @@ def _declares_bounded_decode_missing(files: list[str]) -> bool:
                 return False
             rhs = tail.rsplit("=>", 1)[1].strip().rstrip(",").strip()
             support_arms.append((rhs, source))
+    if not support_arms:
+        return any(_CODEC_MISSING_OR_POLICY_ONLY.search(source) is not None for source in files)
     if len(support_arms) != 1:
         return False
     expr, owning_file = support_arms[0]
@@ -2417,17 +2296,6 @@ def _declares_bounded_decode_missing(files: list[str]) -> bool:
         return True
     if not _CONST_NAME.match(expr):
         return False
-    # Every `const <NAME>: MemoryStrategySupport = …;` in the arm's own file, captured by VALUE.
-    # Searching for the `= Missing` spelling directly — which is what the first hardening pass did —
-    # answers "does a Missing one exist?" when the question is "is the one this arm resolves to
-    # Missing?". Those differ as soon as the file holds two: an inner `mod deprecated_v1` carrying a
-    # dead `DECODE_SUPPORT = Missing` beside a live `DECODE_SUPPORT = Implemented` satisfied the old
-    # search and bought an exemption for a crate that declares rung 2 Implemented. Scoping the hop to
-    # the file (root cause D) narrowed that from crate-wide to file-wide; it did not close it.
-    #
-    # This reader cannot resolve Rust module paths, so it does not try to pick the right one. Two
-    # declarations of the same name mean it cannot know which the arm binds, and "cannot prove it is
-    # Missing" is the same answer as "not exempt".
     declarations = re.findall(
         r"\bconst\s+" + re.escape(expr) + r"\s*:\s*MemoryStrategySupport\s*=\s*([^;]+);",
         owning_file,
@@ -2578,8 +2446,8 @@ def check_pid_decode_route_adoption(metadata: dict, root: Path) -> None:
     lane that fires on any workspace change, so the next adopter cannot opt out by simply not reaching
     for the shared type.
 
-    Armed by two facts: a direct ``mlx-gen-pid`` dependency (PiD-eligible) and a
-    ``register_memory_strategy`` call (its contract is resolvable, so a selector can choose a strategy
+    Armed by two facts: a direct ``mlx-gen-pid`` dependency (PiD-eligible) and a memory contract
+    or execution registration call (its contract is resolvable, so a selector can choose a strategy
     for it), plus any sign of rung-2 adoption in the crate's own sources
     (``PID_RUNG_TWO_MARKERS``). A provider missing the first two cannot reach the hazard and is not
     asked to declare routes.
@@ -2601,19 +2469,18 @@ def check_pid_decode_route_adoption(metadata: dict, root: Path) -> None:
        ``MemoryRegistration::safety_check`` and the contract's ``pid_decode_routes`` declaration.
     2. The rung-2 trigger is a *text* proxy for the semantic fact "this provider's contract publishes
        non-empty ``decode_tile_edges``". A provider could in principle delegate every textual trace of
-       rung 2 — the ranges, the strategy name, and its ``configure_decode`` hook — to another crate. The
-       registry walk covers the semantic declaration; the trigger set remains deliberately wide
+       rung 2 — the ranges, the strategy name, and its ``on_configure_decode`` hook — to another crate.
+       The registry walk covers the semantic declaration; the trigger set remains deliberately wide
        (fail-closed) as an earlier diagnostic.
     3. The two *exemptions* below are narrower than the trigger set, and each is keyed on a positive,
        checkable claim rather than on an absence — because SC-15525's review showed an
        absence-keyed exemption is defeated by moving the absent text into another crate. Every
-       exemption additionally requires that **both** decode seams a provider can write refuse
-       unconditionally: the ``configure_decode`` trait method *and* the closure handed to
-       ``MlxRequestScopeConfig::new``. The latter is the one that matters in practice — no MLX
-       provider writes the former.
+       exemption additionally requires that **both** decode hooks a provider can write refuse
+       unconditionally: any ``on_configure_decode`` override AND any closure handed to
+       ``with_decode_validator``.
     4. It is a **text** gate, and two things stay outside its reach by construction. A ``macro_rules``
-       expansion that generates the support arms or the ``configure_decode`` impl leaves no tokens to
-       inspect; and a helper in another crate that builds a scope config is not this crate's source.
+       expansion that generates the support arms or the ``on_configure_decode`` impl leaves no tokens to
+       inspect; and a helper in another crate that builds a validator is not this crate's source.
        Both are handled by *arming* rather than exempting — an unresolvable construction, or zero
        support arms, both fail closed — but neither can be positively verified here. The weights-free
        registry conformance walk is what covers the semantic declaration.
@@ -2650,32 +2517,21 @@ def check_pid_decode_route_adoption(metadata: dict, root: Path) -> None:
             evidence_sources.append(strip_rust_comments(production, strip_literals=True))
         triggers = "\n".join(trigger_sources)
         evidence = "\n".join(evidence_sources)
-        if "register_memory_strategy" not in triggers:
+        if not any(marker in triggers for marker in PID_CONTRACT_REGISTRATION_MARKERS):
             continue
         rung_two_markers = [marker for marker in PID_RUNG_TWO_MARKERS if marker in triggers]
         if not rung_two_markers:
             continue
-        # SC-15800: `MemoryRequestScope` requires `configure_decode` even for a rung-4-only adopter.
-        # A single-expression typed rejection cannot emit a native tile into the PiD seam, so do not
-        # mistake that trait-completeness method for a bounded-decode implementation. Every broader
-        # hook shape still fails closed through the route checks below.
-        #
         # Both exemptions below share one precondition, and it is the one the SC-15525 review found
-        # missing: **every** decode hook the crate writes — the trait method AND the closure handed to
-        # the shared MLX request scope — must be an unconditional rejection. See
-        # `_decode_validators_are_unconditional_rejections` for why the closure is the load-bearing
-        # half on MLX.
-        # Matched with the SAME regex the helper uses. The first revision short-circuited on the
-        # literal `"fn configure_decode"`, which `fn  configure_decode` (two spaces) and a
-        # newline-split signature both slip past — defeating this gate's own pinned test by one
-        # keystroke.
-        defines_configure_decode = re.search(r"\bfn\s+configure_decode\b", triggers) is not None
+        # missing: **every** decode hook the crate writes — `fn on_configure_decode` AND any
+        # closure handed to `.with_decode_validator(...)` — must be an unconditional rejection.
+        defines_on_configure_decode = re.search(r"\bfn\s+on_configure_decode\b", triggers) is not None
         hooks_all_refuse = (
-            not defines_configure_decode
+            not defines_on_configure_decode
             or _configure_decode_hooks_are_unconditional_rejections(triggers)
         ) and _decode_validators_are_unconditional_rejections(triggers)
         if (
-            rung_two_markers == ["configure_decode"]
+            rung_two_markers == ["on_configure_decode"]
             and _configure_decode_hooks_are_unconditional_rejections(evidence)
             and hooks_all_refuse
         ):
@@ -3093,7 +2949,6 @@ MEMORY_PROFILE_SKELETONS = (
     "architecture_facts",
     "safety_check",
     "registered_safety_check",
-    "registered_begin_request",
     "registered_valid_fixture",
     "production_calibration_fingerprint",
 )
@@ -3106,9 +2961,6 @@ _MLX_PRESET_ARCHITECTURE = (
     "per-model geometry derived from crate presets or configs; MLX publishes it without the weights-free Snapshot guard, so this is data with no skeleton"
 )
 BESPOKE_MEMORY_SKELETONS: dict[tuple[str, str], str] = {
-    ("candle-gen-anima", "registered_begin_request"): (
-        "route gate binds the context overlay to the loaded adapter-stack identity derived from the LoadSpec, which a contract+context+tier gate cannot see"
-    ),
     ("candle-gen-anima", "safety_check"): (
         "route gate binds the context overlay to the loaded adapter-stack identity derived from the LoadSpec, which a contract+context+tier gate cannot see"
     ),
@@ -3136,9 +2988,6 @@ BESPOKE_MEMORY_SKELETONS: dict[tuple[str, str], str] = {
     ("candle-gen-ltx", "architecture_facts"): (
         "LTX-2.5 derivation reads the caller-resolved Option<&LtxBundle>, not just the snapshot root"
     ),
-    ("candle-gen-ltx", "registered_begin_request"): (
-        "LTX-2.5 gate binds the context overlay to the loaded adapter-stack identity, which a contract+context+tier gate cannot see"
-    ),
     ("candle-gen-ltx", "registered_safety_check"): (
         "LTX-2.5 gate binds the context overlay to the loaded adapter-stack identity, which a contract+context+tier gate cannot see"
     ),
@@ -3156,9 +3005,6 @@ BESPOKE_MEMORY_SKELETONS: dict[tuple[str, str], str] = {
     ),
     ("candle-gen-qwen-image", "architecture_facts"): (
         "guard accepts an existing single-file ComfyUI import as a resolved pipeline; the Snapshot source accepts directories only"
-    ),
-    ("candle-gen-sana", "registered_begin_request"): (
-        "admission runs through the sealed snapshot and the stateful AdmissionRegistry"
     ),
     ("candle-gen-sana", "registered_safety_check"): (
         "admission runs through the sealed snapshot and the stateful AdmissionRegistry"
@@ -3178,17 +3024,11 @@ BESPOKE_MEMORY_SKELETONS: dict[tuple[str, str], str] = {
     ("candle-gen-sd3", "production_calibration_fingerprint"): (
         "already a const fn lookup returning one static fingerprint per route, with no tier axis"
     ),
-    ("candle-gen-sd3", "registered_begin_request"): (
-        "sealed receipt plus the stateful AdmissionRegistry"
-    ),
     ("candle-gen-sd3", "registered_safety_check"): (
         "tier and route come from a sealed artifact receipt validated against the caller's contract"
     ),
     ("candle-gen-sd3", "registered_valid_fixture"): (
         "estimated-authority fixtures with their own budget, geometry and evidence revision"
-    ),
-    ("candle-gen-sdxl", "registered_begin_request"): (
-        "binds SdxlArtifactSeal, or the spec's overlay identity on the weights-free path"
     ),
     ("candle-gen-sdxl", "registered_safety_check"): (
         "binds SdxlArtifactSeal, or the spec's overlay identity on the weights-free path"
@@ -3216,17 +3056,10 @@ BESPOKE_MEMORY_SKELETONS: dict[tuple[str, str], str] = {
     ("mlx-gen-bernini", "registered_valid_fixture"): (
         "multi-request v2v/r2v/rv2v/mv2v/ads2v fixture assembly with provider requests and reference receipts"
     ),
-    ("mlx-gen-chroma", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
-    ("mlx-gen-chroma", "registered_begin_request"): (
-        "route gate reads the loaded LoadSpec (route mode, references, overlay, PiD overlay)"
-    ),
     ("mlx-gen-chroma", "safety_check"): (
         "route gate reads the loaded LoadSpec (route mode, references, overlay, PiD overlay)"
     ),
     ("mlx-gen-flux", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
-    ("mlx-gen-flux", "registered_begin_request"): (
-        "route gate reads the loaded LoadSpec (route mode, references, overlay, PiD overlay)"
-    ),
     ("mlx-gen-flux", "registered_safety_check"): (
         "route gate reads the loaded LoadSpec (route mode, references, overlay, PiD overlay)"
     ),
@@ -3255,9 +3088,6 @@ BESPOKE_MEMORY_SKELETONS: dict[tuple[str, str], str] = {
         "re-derives the expected contract from the LoadSpec and binds sealed artifact and request receipts"
     ),
     ("mlx-gen-ltx", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
-    ("mlx-gen-ltx", "registered_begin_request"): (
-        "gate binds the context to the loaded route's overlay receipt derived from the LoadSpec"
-    ),
     ("mlx-gen-ltx", "registered_safety_check"): (
         "gate binds the context to the loaded route's overlay receipt derived from the LoadSpec"
     ),
@@ -4305,6 +4135,13 @@ def main() -> int:
                 "BlockStack, conditioning & R3/R4 guard violation (ENG-12 / COMP-3 / DEC-6):\n  "
                 + "\n  ".join(block_stack_violations)
             )
+        from check_memory_contracts import check as check_memory_contract_violations
+        memory_contract_violations = check_memory_contract_violations(ROOT)
+        if memory_contract_violations:
+            fail(
+                "memory contracts structural guard violation (SW-7013 / ENG-13 / DEC-6):\n  "
+                + "\n  ".join(memory_contract_violations)
+            )
         check_memory_profile_ratchet(ROOT)
         check_cross_backend_geometry(metadata, ROOT)
     except (AssertionError, json.JSONDecodeError) as error:
@@ -4328,6 +4165,7 @@ def main() -> int:
         "single-owner LLM/L2 text encoders and vision towers with TapPolicy contracts, "
         "all active providers declare WeightPlan with no unmigrated remap files, "
         "single-owner BlockStack and conditioning modules with zero family block_stream.rs and FeatureClass::Equivalent R3/R4 admission, "
+        "route-derived single-owner memory contracts with zero legacy fixtures or hand-authored provider contracts, "
         "no new bespoke provider memory-strategy skeletons, "
         "no cross-backend geometry drift)"
     )

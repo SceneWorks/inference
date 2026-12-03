@@ -278,7 +278,7 @@ impl Sd3Variant {
                         mlx_gen::gen_core::ResidencyPhaseNode::new(
                             mlx_gen::gen_core::ResidencyPhaseKind::Denoise,
                             [model_id],
-                            false,
+                            true,
                         ),
                         mlx_gen::gen_core::ResidencyPhaseNode::new(
                             mlx_gen::gen_core::ResidencyPhaseKind::Decode,
@@ -303,6 +303,7 @@ impl Sd3Variant {
                     )),
                     ..Default::default()
                 },
+                memory_contract: Some(crate::memory_strategy::memory_contract_spec(self)),
                 output: mlx_gen::gen_core::OutputSurface {
                     preview: mlx_gen::gen_core::PreviewSupport::LatentProjection,
                     supports_hdr: false,

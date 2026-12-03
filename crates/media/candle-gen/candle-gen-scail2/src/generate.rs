@@ -13,7 +13,7 @@
 //! build, and the [`interpolate`]/[`downsample_half`] resizes.
 
 use candle_gen::gen_core::render::video::{run_video_steps, VideoDenoisePhase};
-use candle_gen::gen_core::{MemoryGeometry, MemoryRequestScope};
+use candle_gen::gen_core::{MemoryGeometry, PhaseObserver};
 
 use gen_core_family::scail2::{resolve_segments, Scail2Segment, SegmentTail};
 use std::ops::Deref;
@@ -303,15 +303,15 @@ pub fn generate(
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
 ) -> CResult<GenerationOutput> {
-    generate_scoped(|| Ok(comps), te_cfg, job, cancel, None, on_progress)
+    generate_with_observer(|| Ok(comps), te_cfg, job, cancel, None, on_progress)
 }
 
-pub(crate) fn generate_scoped<C: Deref<Target = Components>>(
+pub(crate) fn generate_with_observer<C: Deref<Target = Components>>(
     load: impl Fn() -> CResult<C>,
     te_cfg: &TextEncoderConfig,
     job: &Scail2Job,
     cancel: &CancelFlag,
-    mut scope: Option<&mut dyn MemoryRequestScope>,
+    mut observer: Option<&mut dyn PhaseObserver>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> CResult<GenerationOutput> {
     if job.driving_frames.is_empty() {
@@ -361,11 +361,12 @@ pub(crate) fn generate_scoped<C: Deref<Target = Components>>(
             sched.sigmas().iter().map(|&sigma| sigma as f32).collect(),
             job.seed,
         );
-        let active = phase.enter(
+        let active = candle_gen::execution::enter_video_phase(
+            &phase,
             cancel,
-            scope
+            observer
                 .as_mut()
-                .map(|s| &mut **s as &mut dyn MemoryRequestScope),
+                .map(|obs| &mut **obs as &mut dyn PhaseObserver),
         )?;
         // This route loads all resident components together. Its first admitted segment owns
         // the load and conditioning. Later segments reuse the request's prepared inputs.
@@ -766,23 +767,61 @@ mod tests {
             frames: 13,
             reference_count: 2,
         };
-        let config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+        let contract = candle_gen::gen_core::MemoryProviderContract::compatibility_default(
             "scail2-test",
-            Device::Cpu,
-            admitted,
-            None,
-            false,
-            0,
-            |_, _, _| Ok(()),
-        )
-        .unwrap();
-        let mut scope = candle_gen::request_scope::CandleRequestScopeCore::new(config);
-        let refused = super::generate_scoped(
+            candle_gen::gen_core::MemoryBackendRealization::CandleCuda {
+                device_residency: true,
+                host_backed_weights: false,
+                host_to_device_block_materialization: false,
+                block_materialization:
+                    candle_gen::gen_core::MemoryWindowMaterialization::DeviceFormatTransfer,
+            },
+        );
+        let tier = candle_gen::gen_core::MemoryNumericTier {
+            precision: candle_gen::gen_core::Precision::Bf16,
+            quant: None,
+            component_precision_floors: &[],
+        };
+        let context = candle_gen::gen_core::MemoryRunContext {
+            selection: contract
+                .representative_selection(
+                    candle_gen::gen_core::MemoryStrategy::Resident,
+                    tier,
+                    false,
+                )
+                .unwrap(),
+            optimization_authority: candle_gen::gen_core::MemoryOptimizationAuthority::Resident,
+            calibration_abi: 0,
+            calibration_fingerprint: String::new(),
+            load_shape: contract.load_shape,
+            mode: candle_gen::gen_core::MemoryMode::TextToImage,
+            has_reference: admitted.reference_count > 0,
+            use_pid: false,
+            has_phases: false,
+            geometry: admitted,
+            reference_resources: None,
+            overlay: None,
+            budget: candle_gen::gen_core::MemoryBudget {
+                total_bytes: u64::MAX,
+                committed_bytes: 0,
+                reclaimable_bytes: 0,
+                reserved_headroom_bytes: 0,
+            },
+            predicted_peak_bytes: 0,
+            cache_state: candle_gen::gen_core::MemoryCacheState::Cold,
+            evidence_revision: "scail2-test".to_owned(),
+            low_res_start: None,
+        };
+        let execution =
+            candle_gen::gen_core::PreparedMemoryExecution::from_contract(&contract, &context)
+                .unwrap();
+        let mut observer = execution.observer();
+        let refused = super::generate_with_observer(
             || -> super::CResult<&super::Components> { panic!("loaded before admission") },
             &super::TextEncoderConfig::umt5_xxl(),
             &job,
             &CancelFlag::new(),
-            Some(&mut scope),
+            Some(&mut observer),
             &mut |_| panic!("progress before admission"),
         )
         .unwrap_err();

@@ -435,6 +435,17 @@ impl Flux2Variant {
             model_spec = model_spec.with_low_res_start();
         }
 
+        let memory_contract = Some(match self {
+            Self::Klein9b => crate::memory_strategy::klein_memory_contract_spec("flux2-klein-9b"),
+            Self::Klein9bEdit => {
+                crate::memory_strategy::klein_memory_contract_spec("flux2-klein-9b-edit")
+            }
+            Self::Klein9bKvEdit => {
+                crate::memory_strategy::klein_memory_contract_spec("flux2-klein-9b-kv-edit")
+            }
+            Self::Dev | Self::DevEdit => crate::memory_strategy::dev_memory_contract_spec(self),
+        });
+
         RouteRecord {
             route_id: self.id(),
             family: "flux2",
@@ -532,6 +543,7 @@ impl Flux2Variant {
                     supports_alpha_output: false,
                 },
                 execution: crate::chunk::EXECUTION_SURFACE,
+                memory_contract,
                 ..Default::default()
             },
             limits: ProductLimits {

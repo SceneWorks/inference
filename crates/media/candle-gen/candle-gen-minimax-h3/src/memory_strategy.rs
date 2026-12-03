@@ -11,9 +11,10 @@ mod routes;
 mod streaming;
 mod warm_estimate;
 
-pub use execution::begin_request;
-pub(crate) use execution::{activate as activate_request_scope, active_context};
-pub use routes::MEMORY_BEHAVIOR;
+pub(crate) use execution::{
+    activate_execution as activate_execution_plan, active_context, prepare_execution,
+};
+pub(crate) use routes::memory_execution;
 #[cfg(all(test, feature = "cuda", feature = "model-inference-proof"))]
 pub(crate) use streaming::proof_dit_inventory;
 #[cfg(all(test, feature = "cuda", feature = "model-inference-proof"))]
@@ -30,13 +31,16 @@ pub(crate) use streaming::{
 use candle_gen::candle_core::quantized::GgmlDType;
 use candle_gen::candle_core::DType;
 use candle_gen::gen_core::{
-    adapter_stack_resident_bytes, safetensors_path_bytes, AdapterResidencyMode, Error as CoreError,
-    LoadShape, LoadSpec, MemoryAssetFacts, MemoryBackendRealization, MemoryCalibrationIdentity,
-    MemoryComponentKind, MemoryComponentResidency, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryLifecycleCapabilities, MemoryParameterRanges, MemoryPhase, MemoryProviderContract,
-    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategyCapability, MemoryStrategySupport, MemoryWindowMaterialization,
-    ResidentRequestMemory, TransformerComponent, WeightsSource,
+    self, adapter_stack_resident_bytes, safetensors_path_bytes, AdapterResidencyMode,
+    Error as CoreError, LoadShape, LoadSpec, MemoryAssetFacts, MemoryCalibrationIdentity,
+    MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryPhase,
+    MemoryProviderContract, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory, TransformerComponent,
+    WeightsSource,
+};
+#[cfg(test)]
+use candle_gen::gen_core::{
+    MemoryBackendRealization, MemoryFormulaKind, MemoryParameterRanges, MemoryWindowMaterialization,
 };
 use gen_core_h3::h3_memory::NativeAllocationFactsExt;
 use gen_core_h3::pruned_adaln::{PrunedAdaLn, SourcePruneSizing, TABLE_KEY};
@@ -846,24 +850,101 @@ fn compute_dtype_bytes() -> u64 {
     DType::BF16.size_in_bytes() as u64
 }
 
+const H3_ADALN_EVIDENCE: &str =
+    "crate::dit::adaln::AdaLnCache::precompute_and_evict returns the bytes it \
+     released and crate::dit::block::DitBlock::evict_adaln performs the drop; \
+     tests/adaln_evict_memory.rs drives it under a counting global allocator, \
+     and crate::dit::adaln's own cache_bytes_are_independent_of_resolution_and_\
+     duration pins both the 26,020,915,200 B stack and the retained table's \
+     shape";
+
+const H3_ADALN_STATIC_COMPONENT: gen_core::RouteStaticResidentComponent =
+    gen_core::RouteStaticResidentComponent {
+        id: ADALN_COMPONENT_ID,
+        kind: MemoryComponentKind::TransformerSubStack(TransformerComponent::Dit),
+        resident_bytes: ADALN_EVICTED_BYTES,
+        bounded_by: None,
+        residency: gen_core::RouteStaticComponentResidency::PrecomputedThenEvicted {
+            precomputed_in: MemoryPhase::Denoise,
+            retained_bytes: ADALN_MODULATION_TABLE_MAX_BYTES,
+            evidence: H3_ADALN_EVIDENCE,
+        },
+    };
+
+const H3_ATTENTION_CHUNK_SIZES: [u32; 3] = [1 << 20, 8 << 20, 32 << 20];
+
+pub(crate) fn video_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::StandardCandle,
+        backend: gen_core::RouteMemoryBackendSpec::CANDLE_STREAMABLE,
+        staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: &[crate::spatial_tiling::TILE_SAMPLE_MIN_SIZE as u32],
+            overlaps: &[crate::spatial_tiling::TILE_SAMPLE_MIN_OVERLAP as u32],
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &H3_ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: &[1],
+            components: &[TransformerComponent::Both],
+            requires_deferred_materialization: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: true,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::AlwaysComponentPhaseEnvelope,
+            base_variables: &[MemoryFormulaVariable::AssetBytes],
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: true,
+            static_resident_components: &[H3_ADALN_STATIC_COMPONENT],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::None,
+            production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: gen_core::RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
 /// The AdaLN projection stack as a typed, evictable intra-transformer component (sc-18665).
-///
-/// The candle lane runs the same precompute-and-evict the MLX lane does — `crate::model` passes
-/// [`crate::dit::adaln::AdaLnResidency::PrecomputeAndEvict`] as a **literal**, and
-/// `AdaLnCache::precompute_and_evict` refuses `Resident` outright — so the exclusion is an
-/// unconditional property of this provider rather than a lever, and `bounded_by` is `None`.
-///
-/// Before this, the candle contract carried the full 26.02 GB over-charge: `transformer_bytes` is a
-/// single load-exact scalar, and [`MemoryFormulaKind::AssetBytesPlusHeadroom`] has nowhere to record
-/// that the projections do not survive into the denoise steady state.
-///
-/// * `kind` is [`MemoryComponentKind::TransformerSubStack`], not `Transformer`: these bytes are
-///   already inside `asset_facts.transformer_bytes`, and a whole-transformer kind would charge them
-///   twice. They are not auxiliary either, so they contribute nothing to `overlay_bytes` — which
-///   carries the configured LoRA stack and only that (sc-18650), and is 0 on a render with no
-///   adapter.
-/// * `retained_bytes` makes the declaration **net**. The precompute keeps a modulation table in the
-///   projections' place; declaring the gross figure claims a saving the runtime does not deliver.
 fn adaln_component(resident_bytes: u64, pruned: bool) -> MemoryResidentComponent {
     if pruned {
         return MemoryResidentComponent {
@@ -882,60 +963,9 @@ fn adaln_component(resident_bytes: u64, pruned: bool) -> MemoryResidentComponent
         residency: MemoryComponentResidency::PrecomputedThenEvicted {
             precomputed_in: MemoryPhase::Denoise,
             retained_bytes: ADALN_MODULATION_TABLE_MAX_BYTES,
-            // Only tests that exist in THIS crate are named. The MLX sibling's evidence cites
-            // `tests/adaln_evict_real_weights.rs` and `common::assert_adaln_phase_envelope`
-            // (sc-19449); neither exists on this lane, and citing them here would be a claim about
-            // coverage this backend does not have.
-            evidence: "crate::dit::adaln::AdaLnCache::precompute_and_evict returns the bytes it \
-                       released and crate::dit::block::DitBlock::evict_adaln performs the drop; \
-                       tests/adaln_evict_memory.rs drives it under a counting global allocator, \
-                       and crate::dit::adaln's own cache_bytes_are_independent_of_resolution_and_\
-                       duration pins both the 26,020,915,200 B stack and the retained table's \
-                       shape"
-                .to_owned(),
+            evidence: H3_ADALN_EVIDENCE.to_owned(),
         },
     }
-}
-
-/// Capability domains mirror the runtime controls; declarations never imply source support.
-fn strategies_for(streamable: bool) -> Vec<MemoryStrategyCapability> {
-    MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| {
-            let mut parameters = MemoryParameterRanges::default();
-            let support = match strategy {
-                MemoryStrategy::BoundedTransformerResidency if !streamable => {
-                    MemoryStrategySupport::Missing
-                }
-                _ => MemoryStrategySupport::Implemented,
-            };
-            match strategy {
-                MemoryStrategy::BoundedDecode => {
-                    parameters.decode_tile_edges =
-                        vec![crate::spatial_tiling::TILE_SAMPLE_MIN_SIZE as u32];
-                    parameters.decode_overlaps =
-                        vec![crate::spatial_tiling::TILE_SAMPLE_MIN_OVERLAP as u32];
-                }
-                MemoryStrategy::BoundedAttention => {
-                    parameters.attention_chunk_sizes = vec![1 << 20, 8 << 20, 32 << 20];
-                }
-                MemoryStrategy::BoundedTransformerResidency if streamable => {
-                    parameters.transformer_window_sizes = vec![1];
-                    parameters.transformer_window_components = vec![TransformerComponent::Both];
-                }
-                _ => {}
-            }
-            MemoryStrategyCapability {
-                strategy,
-                support,
-                parameters,
-            }
-        })
-        .collect()
-}
-
-fn strategies() -> Vec<MemoryStrategyCapability> {
-    strategies_for(false)
 }
 
 /// The product of a list-valued downsample factor, exactly as
@@ -1068,9 +1098,11 @@ const MEMORY_PROFILE: candle_gen::gen_core::ProviderMemoryProfile =
         ..candle_gen::gen_core::ProviderMemoryProfile::STANDARD
     };
 
-fn build_contract(
-    components: &ComponentBytes,
-) -> candle_gen::gen_core::Result<MemoryProviderContract> {
+pub(crate) fn runtime_facts(
+    _route_id: &str,
+    spec: &LoadSpec,
+) -> candle_gen::gen_core::Result<gen_core::RouteMemoryRuntimeFacts> {
+    let components = ComponentBytes::resolve(spec)?;
     let streams = components
         .native_quant
         .iter()
@@ -1083,158 +1115,59 @@ fn build_contract(
         current.stacks.extend(next.stacks);
         current
     });
-    Ok(MemoryProviderContract {
-        phase_facts: components.native_quant.as_ref().map(|native| {
-            let mut facts = candle_gen::gen_core::MemoryPhaseFacts::staged(
-                candle_gen::gen_core::StagedWeightSchedule::ThreeStage,
-            );
-            facts.native_quant = Some(native.clone());
-            facts.transformer_stream = transformer_stream.clone();
-            facts
-        }),
-        architecture_facts: architecture_facts(components),
-        provider_id: MODEL_ID.to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            // configure_contract binds the executable source/window capabilities before this
-            // baseline is published. Packed weights are prepared on the host once; windows
-            // transfer runtime-format bytes without per-block repacking.
-            host_to_device_block_materialization: false,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-        strategies: strategies(),
-        // No decode-quality geometry table is declared for this route, and that is a statement of
-        // fact rather than a declared-but-refused authority — identical to every other candle
-        // video provider after the sc-18325 sweep.
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: LOAD_SHAPE,
-        additional_prerequisites: Vec::new(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
-        // configure_contract publishes the executable conditioning/denoise/decode staging,
-        // decode tiling, attention chunking and transformer-window lifecycle for this source.
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: vec![MemoryPhase::Denoise],
-            ..Default::default()
-        },
-        // sc-18665. **This is no longer `AssetBytesPlusHeadroom`, and the change is forced.**
-        // `ComponentPhaseEnvelope` is the only formula variant that carries `resident_components`,
-        // so it is the only shape in which the AdaLN exclusion can be declared at all — see that
-        // variant's own doc, which records the decision that the component axis exists as a formula
-        // shape "instead of a field on `MemoryAssetFacts`".
-        //
-        // It does NOT smuggle in a fitted curve. `variables` is `AssetBytes` alone — the same single
-        // input the floor arm had — `phases` carries only the phase the exclusion is ordered
-        // against, and `calibration` is still `None`, which is what actually fails every optimized
-        // selection closed at admission. A one-phase, one-variable envelope IS the floor arm, minus
-        // bytes the runtime provably does not hold through the denoise steady state.
-        formula: MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases: vec![MemoryPhase::Denoise],
-            variables: {
-                let mut variables = vec![MemoryFormulaVariable::AssetBytes];
-                // Declared **only when an adapter is configured** (sc-18650), so an ordinary load's
-                // formula is byte-for-byte the one this provider has always published and no
-                // existing calibration record is disturbed. `conformance_errors` requires this
-                // variable exactly when a typed auxiliary component is present, and the two are
-                // built from the same condition here so they cannot drift.
-                if components.overlay > 0 {
-                    variables.push(MemoryFormulaVariable::OverlayBytes);
-                }
-                variables
-            },
-            resident_components: {
-                let mut resident = Vec::new();
-                if components.adaln > 0 {
-                    let mut component =
-                        adaln_component(components.adaln, components.pruning.is_some());
-                    if components.pruning.is_none() {
-                        if let Some(native) = &components.native_quant {
-                            if let MemoryComponentResidency::PrecomputedThenEvicted {
-                                retained_bytes,
-                                ..
-                            } = &mut component.residency
-                            {
-                                let rows = SourcePruneSizing::conditioned_timestep_bound(
-                                    crate::model::MAX_STEPS as usize,
-                                )
-                                .expect("nonempty native schedule");
-                                *retained_bytes = native
-                                    .tasks
-                                    .iter()
-                                    .map(|t| t.table_bytes_per_timestep.saturating_mul(rows as u64))
-                                    .max()
-                                    .unwrap_or(0);
-                            }
-                        }
-                    }
-                    // A supplied small projection stack can retain more cache than it frees.
-                    // Native phases still charge that cache; no generic net eviction is claimed.
-                    let no_saving = components.native_quant.is_some()
-                        && matches!(component.residency,
-                        MemoryComponentResidency::PrecomputedThenEvicted { retained_bytes, .. }
-                        if retained_bytes >= component.resident_bytes);
-                    if !no_saving {
-                        resident.push(component);
-                    }
-                }
-                // The LoRA stack as a typed auxiliary component, the spelling `mlx-gen-ltx` uses for
-                // the same forward-time-residual install. `WholeRender` is literal here:
-                // `crate::model::MiniMaxH3::load_task_dit` installs the factors onto the task's DiT
-                // before the first step and nothing releases them until the DiT itself goes at the
-                // end of denoise — see `crate::adapters`, where the residual is declared never to be
-                // folded on any tier.
-                if components.overlay > 0 {
-                    resident.push(MemoryResidentComponent {
-                        id: ADAPTER_STACK_COMPONENT_ID.to_owned(),
-                        kind: MemoryComponentKind::AdapterStack,
-                        resident_bytes: components.overlay,
-                        bounded_by: None,
-                        residency: MemoryComponentResidency::WholeRender,
-                    });
-                }
-                resident
-            },
-        },
-        // sc-22737: the per-(artifact-proven tier) production identity. `None` only when the tier
-        // is not proven — see `production_calibration_fingerprint`. Publishing a KEY is not a
-        // claim that a fitted curve exists: with no evidence record filed under it, every
-        // optimized selection still fails closed at admission exactly as before.
-        calibration: production_calibration_fingerprint(components)
-            .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, LOAD_SHAPE)),
-        asset_facts: MemoryAssetFacts {
-            base_bytes: components.base(),
-            conditioning_bytes: components.text_encoder,
-            transformer_bytes: components.dit,
-            decoder_bytes: components.decoder(),
-            // **The configured LoRA stack, and nothing else** (sc-18650).
-            //
-            // This was the literal `0` until this story, and unlike the MLX sibling's the same
-            // mistake here was **live rather than latent**: this contract has been published since
-            // sc-18659, so a LoRA render's resident factors were charged zero on a shipped path.
-            // sc-18724 landed the adapter seam on 2026-08-13 and nothing brought the declaration
-            // with it.
-            //
-            // There is no ControlNet, no IP-adapter and no identity encoder on this family —
-            // `reject_unread_slots` refuses all three at the registry entry point — so the LoRA
-            // stack is the only auxiliary residency there is.
-            overlay_bytes: components.overlay,
-        },
-        runtime: Default::default(),
-    })
-}
+    let phase_facts_override = components.native_quant.as_ref().map(|native| {
+        let mut facts = candle_gen::gen_core::MemoryPhaseFacts::staged(
+            candle_gen::gen_core::StagedWeightSchedule::ThreeStage,
+        );
+        facts.native_quant = Some(native.clone());
+        facts.transformer_stream = transformer_stream.clone();
+        facts
+    });
 
-/// Apply load-exact capability after resolving the unchanged native allocation inventory.
-fn configure_contract(
-    spec: &LoadSpec,
-    contract: &mut MemoryProviderContract,
-    fixture: bool,
-) -> candle_gen::gen_core::Result<()> {
-    let source_facts = contract
-        .phase_facts
-        .as_ref()
-        .and_then(|f| f.native_quant.as_ref());
+    let mut resident_components = Vec::new();
+    if components.adaln > 0 {
+        let mut component = adaln_component(components.adaln, components.pruning.is_some());
+        if components.pruning.is_none() {
+            if let Some(native) = &components.native_quant {
+                if let MemoryComponentResidency::PrecomputedThenEvicted { retained_bytes, .. } =
+                    &mut component.residency
+                {
+                    let rows = SourcePruneSizing::conditioned_timestep_bound(
+                        crate::model::MAX_STEPS as usize,
+                    )
+                    .expect("nonempty native schedule");
+                    *retained_bytes = native
+                        .tasks
+                        .iter()
+                        .map(|t| t.table_bytes_per_timestep.saturating_mul(rows as u64))
+                        .max()
+                        .unwrap_or(0);
+                }
+            }
+        }
+        // A supplied small projection stack can retain more cache than it frees.
+        // Native phases still charge that cache; no generic net eviction is claimed.
+        let no_saving = components.native_quant.is_some()
+            && matches!(
+                component.residency,
+                MemoryComponentResidency::PrecomputedThenEvicted { retained_bytes, .. }
+                    if retained_bytes >= component.resident_bytes
+            );
+        if !no_saving {
+            resident_components.push(component);
+        }
+    }
+    if components.overlay > 0 {
+        resident_components.push(MemoryResidentComponent {
+            id: ADAPTER_STACK_COMPONENT_ID.to_owned(),
+            kind: MemoryComponentKind::AdapterStack,
+            resident_bytes: components.overlay,
+            bounded_by: None,
+            residency: MemoryComponentResidency::WholeRender,
+        });
+    }
+
+    let source_facts = components.native_quant.as_ref();
     let proven_windows = source_facts.is_some_and(|f| {
         f.conditioning_stream.is_some()
             && f.tasks
@@ -1243,44 +1176,37 @@ fn configure_contract(
                 .all(|t| t.window.is_some())
     });
     let streamable = spec.load_shape == LoadShape::DeferredMaterialization
-        && (fixture
-            || (proven_windows
-                && crate::model::streaming_supported(spec)
-                    .map_err(|e| CoreError::Unsupported(e.to_string()))?));
-    contract.load_shape = spec.load_shape;
-    if let Some(calibration) = &mut contract.calibration {
-        calibration.load_shape = spec.load_shape;
-    }
-    contract.strategies = strategies_for(streamable);
-    if let MemoryBackendRealization::CandleCuda {
-        host_to_device_block_materialization,
-        ..
-    } = &mut contract.backend
-    {
-        *host_to_device_block_materialization = streamable;
-    }
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        decode_tiling: true,
-        attention_chunking: true,
-        transformer_window_materialization: streamable,
+        && proven_windows
+        && crate::model::streaming_supported(spec)
+            .map_err(|e| CoreError::Unsupported(e.to_string()))?;
+
+    let asset_facts = MemoryAssetFacts {
+        base_bytes: components.base(),
+        conditioning_bytes: components.text_encoder,
+        transformer_bytes: components.dit,
+        decoder_bytes: components.decoder(),
+        overlay_bytes: components.overlay,
     };
-    if let MemoryFormulaKind::ComponentPhaseEnvelope { phases, .. } = &mut contract.formula {
-        *phases = contract.lifecycle.phases.clone();
-    }
-    Ok(())
+
+    Ok(gen_core::RouteMemoryRuntimeFacts {
+        asset_facts,
+        resident_components,
+        replace_resident_components: true,
+        include_overlay_variable: Some(components.overlay > 0),
+        calibration_override: Some(
+            production_calibration_fingerprint(&components)
+                .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape)),
+        ),
+        streamable_override: Some(streamable),
+        phase_facts_override: Some(phase_facts_override),
+        architecture_facts_override: Some(architecture_facts(&components)),
+        resolved_quant_override: None,
+    })
 }
 
-/// The production contract: asset facts read off the resolved snapshot.
+/// The production contract: route declaration combined with resolved snapshot asset facts.
 pub fn contract_for(spec: &LoadSpec) -> candle_gen::gen_core::Result<MemoryProviderContract> {
-    let mut contract = build_contract(&ComponentBytes::resolve(spec)?)?;
-    configure_contract(spec, &mut contract, false)?;
-    Ok(contract)
+    crate::model::route_video().memory_contract_for_route(spec)
 }
 
 /// The weights-free fixture contract: the identical route declaration with zero asset facts and no
@@ -1288,29 +1214,7 @@ pub fn contract_for(spec: &LoadSpec) -> candle_gen::gen_core::Result<MemoryProvi
 pub fn weights_free_contract(
     spec: &LoadSpec,
 ) -> candle_gen::gen_core::Result<MemoryProviderContract> {
-    let mut contract = build_contract(&ComponentBytes {
-        // No snapshot is resolved and none is traversed, so no architecture axis is knowable.
-        root: None,
-        dit_dir: None,
-        text_encoder: 0,
-        dit: 0,
-        // The declaration-only footprint resolves no DiT, so the sub-stack states the architecture's
-        // own bf16 figure. `fixture_contract_conforms_weights_free` requires the fixture and
-        // production formulas to be equally shaped, and gen-core skips sub-stack containment against
-        // zero asset facts for exactly this case.
-        adaln: ADALN_EVICTED_BYTES,
-        pruning: None,
-        video_vae: 0,
-        audio_vae: 0,
-        // The declaration-only footprint charges no adapter, and the fixture specs
-        // (`candle_memory_contract_surface_specs`) carry none — so the fixture formula stays the
-        // no-adapter shape `fixture_contract_conforms_weights_free` compares against. Same choice
-        // the MLX sibling's `ComponentBytes::weights_free` makes.
-        overlay: 0,
-        native_quant: None,
-    })?;
-    configure_contract(spec, &mut contract, true)?;
-    Ok(contract)
+    crate::model::route_video().weights_free_memory_contract(spec)
 }
 
 /// The provider's real admission check, callable before any weight file is opened.
@@ -1374,21 +1278,6 @@ pub const MEMORY_REGISTRATION: candle_gen::gen_core::MemoryRegistration =
         contract: contract_for,
         safety_check,
     };
-
-/// The weights-free contract fixture paired with [`MEMORY_REGISTRATION`].
-pub const MEMORY_CONTRACT_FIXTURE: candle_gen::gen_core::MemoryContractFixtureRegistration =
-    candle_gen::gen_core::MemoryContractFixtureRegistration {
-        provider_id: MODEL_ID,
-        contract: weights_free_contract,
-        surface_specs: memory_contract_surface_specs,
-    };
-
-/// The shared Bf16/Q4/Q8 witness set: exactly the tiers this crate ships (bf16 base plus the
-/// sc-20267 packed Q4/Q8 tiers). A local name (the wan/ltx idiom) so the fixture registration
-/// spells identically across the two backends for the cross-backend geometry gate.
-fn memory_contract_surface_specs() -> Vec<candle_gen::gen_core::MemoryContractSurfaceSpec> {
-    candle_gen::gen_core::candle_memory_contract_surface_specs()
-}
 
 /// Request-only sparse estimate; off leaves the dense memory contract byte-for-byte unchanged.
 pub fn veda_workspace_bound(
@@ -1892,17 +1781,19 @@ mod tests {
         assert!(contract.conformance_errors().is_empty());
     }
 
-    /// A misspelled provider id would produce a contract for a family that does not exist. The two
-    /// registration constants and the contract must all agree on one id.
+    /// A misspelled provider id would produce a contract for a family that does not exist. The route
+    /// registration constant and derived contract must all agree on one id.
     #[test]
     fn every_declaration_agrees_on_one_provider_id() {
+        let route = crate::model::route_video();
         assert_eq!(MODEL_ID, "minimax_h3");
         assert_eq!(declared().provider_id, MODEL_ID);
         assert_eq!(MEMORY_REGISTRATION.provider_id, MODEL_ID);
-        assert_eq!(MEMORY_CONTRACT_FIXTURE.provider_id, MODEL_ID);
+        assert_eq!(route.route_id, MODEL_ID);
         assert_eq!(
-            (MEMORY_CONTRACT_FIXTURE.contract)(&weightless_spec())
-                .expect("fixture")
+            route
+                .weights_free_memory_contract(&weightless_spec())
+                .expect("derived contract")
                 .provider_id,
             MEMORY_REGISTRATION.provider_id
         );
@@ -2151,10 +2042,12 @@ mod tests {
 
     // --- AC3: weights-free conformance, and a malformed contract fails ---------------------------
 
-    /// The same check the registry path runs, on the same fixture factory, in the default lane.
+    /// The same check the registry path runs, on the derived route contract, in the default lane.
     #[test]
     fn fixture_contract_conforms_weights_free() {
-        let fixture = (MEMORY_CONTRACT_FIXTURE.contract)(&weightless_spec()).expect("fixture");
+        let fixture = crate::model::route_video()
+            .weights_free_memory_contract(&weightless_spec())
+            .expect("derived contract");
         assert_eq!(
             fixture.asset_facts,
             MemoryAssetFacts::default(),

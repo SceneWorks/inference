@@ -176,7 +176,7 @@ pub fn denoise(
 ) -> CResult<Tensor> {
     let schedule = EdmSchedule::karras(steps, scheduler);
     let phase = video_phase(latents.dims5()?, sampler, schedule.sigmas, seed)?;
-    phase.run(cancel, None, || {
+    candle_gen::execution::run_video_phase(&phase, cancel, None, || {
         denoise_phase(
             &phase,
             latents,

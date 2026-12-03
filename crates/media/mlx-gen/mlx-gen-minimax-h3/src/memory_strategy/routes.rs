@@ -31,8 +31,8 @@ pub(super) fn routes() -> Vec<(MemoryMode, u32)> {
 
 /// Admit a bounded-decode geometry — **the** rung-2 predicate, and the only one.
 ///
-/// Both admission seams call this: `route_gate` (the `safety_check` half) and the request scope's
-/// `decode_validator` (the `configure_decode` half). Sharing one predicate is not tidiness — it is
+/// Both admission seams enforce this: `route_gate` (the `safety_check` half) and decode geometry
+/// validation (`validate_decode_geometry`). Sharing one predicate is not tidiness — it is
 /// what stops the pair drifting, which is the failure this family has already shipped twice, most
 /// recently when `encode_clip` hardcoded its tile constants while `decode_clip` read `self.tiling`
 /// so `disable_tiling()` disabled only half the VAE (sc-19008).
@@ -233,32 +233,34 @@ pub fn registered_fixture(
         .collect()
 }
 
-pub(super) fn begin_request_with_cleanup(
+pub fn component_lifetimes() -> mlx_gen::gen_core::ComponentLifetimes {
+    mlx_gen::gen_core::ComponentLifetimes::from_residency_surface(
+        &crate::model::route().structure.residency,
+    )
+}
+
+pub(super) fn prepare_execution_with_cleanup(
     contract: &MemoryProviderContract,
     tier: MemoryNumericTier,
     context: &MemoryRunContext,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::request_scope::begin_scope(
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
         safety_check_at_tier(contract, tier, context),
         cleanup,
-        move || {
-            let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-                MODEL_ID,
-                context.geometry,
-                contract.generation_memory(&context.selection),
-                context.use_pid,
-                DIT_BLOCKS as usize,
-                // sc-18660. The same predicate the `safety_check` route gate uses, so `configure_decode`
-                // and admission cannot disagree about what is legal.
-                |_use_pid, edge, overlap| validate_decode_geometry(edge, overlap),
-            )?;
-            // sc-18662. **Declaration is not enforcement.** Publishing `transformer_window_sizes` without
-            // this leaves `materialize_transformer_window` refusing every window the contract just
-            // advertised — the registry conformance walk drives the declared parameter through the scope and
-            // caught exactly that. Guarded by contract-aware `engages` rather than an ordinal compare, so a
-            // resident load (where rung 4 is `Missing`) never admits a window.
-            config.transformer_window = contract
+        MODEL_ID,
+        contract,
+        context,
+        move |mut plan| {
+            if contract.engages(context.selection.strategy, MemoryStrategy::BoundedDecode) {
+                let (edge, overlap) = plan.execution.decode_tile.ok_or_else(|| {
+                    CoreError::Unsupported(format!(
+                        "{MODEL_ID}: bounded decode requires explicit tile edge and overlap"
+                    ))
+                })?;
+                validate_decode_geometry(edge, overlap)?;
+            }
+            let window = contract
                 .engages(
                     context.selection.strategy,
                     MemoryStrategy::BoundedTransformerResidency,
@@ -270,35 +272,40 @@ pub(super) fn begin_request_with_cleanup(
                         .transformer_window_size
                         .unwrap_or(TRANSFORMER_WINDOW_SIZE)
                 });
-            Ok(config)
+            plan = plan
+                .with_component_lifetimes(Some(component_lifetimes()))
+                .with_transformer_blocks(DIT_BLOCKS as usize)?;
+            plan.execution.unconditional_staged_residency = true;
+            plan.execution.transformer_window = window;
+            Ok(plan)
         },
     )
 }
 
-/// Registry-facing entry point: no device cleanup, because the weights-free probe never allocated.
-pub fn registered_begin_request(
+/// Registry-facing execution entry point: no device cleanup, because the weights-free probe never allocated.
+pub fn registered_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::gen_core::standard_begin_request(
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
+    mlx_gen::gen_core::standard_prepare_execution(
         &MEMORY_PROFILE,
         MODEL_ID,
         spec,
         contract,
         context,
-        registered_scope,
+        registered_execution,
     )
 }
 
-pub(super) fn registered_scope(
+pub(super) fn registered_execution(
     _provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     tier: MemoryNumericTier,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_with_cleanup(
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         contract,
         tier,
         context,
@@ -306,17 +313,13 @@ pub(super) fn registered_scope(
     )
 }
 
-/// Production entry point: terminal cleanup drains the MLX allocator cache.
-///
-/// This is what `Generator::begin_memory_strategy_request` calls on the loaded generator (sc-18650).
-/// Until that override existed the function was reachable from nothing: the macro-emitted
-/// `impl Generator` left the trait default in the vtable slot, so a shipped render opened no scope.
-pub fn begin_request(
+/// Production execution entry point: terminal cleanup drains the MLX allocator cache.
+pub fn prepare_execution(
     contract: &MemoryProviderContract,
     tier: MemoryNumericTier,
     context: &MemoryRunContext,
-) -> mlx_gen::gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_with_cleanup(
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         contract,
         tier,
         context,
@@ -324,12 +327,13 @@ pub fn begin_request(
     )
 }
 
-/// The shared MLX Bf16/Q4/Q8 witness set: this provider ships all three tiers and both eager and
-/// deferred (sc-18662) materialization shapes, so no selector filter is needed. A local name (the
-/// wan/ltx idiom) so the fixture registration spells identically across the two backends for the
-/// cross-backend geometry gate.
-pub(super) fn memory_contract_surface_specs() -> Vec<mlx_gen::gen_core::MemoryContractSurfaceSpec> {
-    mlx_gen::gen_core::mlx_memory_contract_surface_specs()
+#[cfg(test)]
+pub(super) fn execution_observer(
+    execution: &mlx_gen::gen_core::PreparedMemoryExecution,
+) -> mlx_gen::gen_core::PreparedExecutionObserver<'_> {
+    execution
+        .observer()
+        .with_decode_validator(|_, edge, overlap| validate_decode_geometry(edge, overlap))
 }
 
 /// Request-only sparse estimate; off leaves the dense memory contract byte-for-byte unchanged.

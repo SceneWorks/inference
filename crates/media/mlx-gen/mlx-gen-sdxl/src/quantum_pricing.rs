@@ -26,8 +26,9 @@ use crate::vision_encoder::VisionConfig;
 use mlx_gen::adapters::facts::TensorFacts as PriceTensor;
 use mlx_gen::gen_core::{CfgBatching, GenerationMemory, LoadSpec, MemoryMode, WeightsSource};
 use mlx_gen::ios_pricing::{
-    IosAnchorCandidate, IosAnchorWitness, IosMemoryCoordinate, IosMemoryDomain, IosPhase,
-    IosPricing, IosPricingRequest, IosWindowBound, IosWindowPrice, IosWorkBasis,
+    assemble_ios_pricing, IosAnchorCandidate, IosAnchorWitness, IosMemoryCoordinate,
+    IosMemoryDomain, IosPhase, IosPricing, IosPricingRequest, IosQuantumProgram,
+    IosQuantumWindowSpec, IosWindowBound, IosWindowPrice, IosWorkBasis,
 };
 use mlx_gen::{Error, Result};
 use mlx_rs::Dtype;
@@ -130,302 +131,46 @@ pub fn ios_quantum_phase(label: &str) -> Option<IosPhase> {
         .map(|(_, phase)| *phase)
 }
 
-/// Path-free configured overlay graph facts from SDXL's actual load selectors. This describes
-/// logical layouts and install branches only; it supplies neither a native backing certificate nor
-/// a ProcessGrowth bridge. No model, GenerationRequest, image, schedule or Array is constructed.
-pub fn configured_overlay_semantic_facts(spec: &LoadSpec) -> Result<serde_json::Value> {
-    use serde_json::json;
-    if spec.pid.is_some() {
-        return Err(Error::Unsupported(
-            "sdxl ios pricing: the PiD decoder overlay is not priced".into(),
-        ));
-    }
-    if spec.decode_geometry_policy_authoritative {
-        return Err(Error::Unsupported(
-            "sdxl ios pricing: a sealed geometry decode policy is not priced".into(),
-        ));
-    }
-    // This is OVERLAY identity, not a substitute for the caller's base artifact/architecture/
-    // tier validation. SDXL has no intrinsic default overlay. Unknown/named configuration stays
-    // on the normalizer path; any configured adapter/control/IP/VAE overlay still needs real targets.
-    if spec.adapters.is_empty()
-        && spec.control.is_none()
-        && spec.extra_controls.is_empty()
-        && spec.ip_adapter.is_none()
-        && spec.components.is_empty()
-        && spec.identity.is_none()
-        && spec.text_encoder.is_none()
-        && spec.decode_geometry_policies.is_empty()
-        && spec.decode_quality_runtime_identity.is_none()
-    {
-        return Ok(serde_json::Value::Null);
-    }
-    let (form, unet_headers, alternatives) = match &spec.weights {
-        WeightsSource::Dir(root) => {
-            if let Some(quant) = spec.quantize {
-                mlx_gen::quant::needs_load_time_quant(
-                    root,
-                    "unet",
-                    quant.bits(),
-                    crate::model::descriptor().id,
-                )?;
-            }
-            let file = crate::loader::resolve_unet_weight_file(root, crate::model::DTYPE)?;
-            ("diffusers", pricing_headers(file)?, Vec::new())
-        }
-        WeightsSource::File(file) => {
-            // The actual native loader opens the entire fused file before component remapping.
-            for h in fused_pricing_headers(file)? {
-                crate::quant::header_dtype(h.dtype)?;
-            }
-            let source = crate::ldm::component_header_source(file)?;
-            use gen_core_family::sdxl_ldm::SdxlComponent as C;
-            // The identity is a function of the source, not of one native order: every
-            // order-dependent UNet group lists each realizable winner's layouts and adapter facts.
-            let mut groups = Vec::new();
-            for (group, alias) in source.aliases.iter().enumerate() {
-                if alias.component != C::Unet {
-                    continue;
-                }
-                let mut assignments = Vec::new();
-                for assignment in 0..alias.assignments.len() {
-                    let world = source.headers_with(C::Unet, &[(group, assignment)]);
-                    let mut layouts = std::collections::BTreeMap::new();
-                    for target in &alias.targets {
-                        let h = world
-                            .iter()
-                            .find(|h| &h.name == target)
-                            .ok_or_else(|| Error::MissingTensor(target.clone()))?;
-                        layouts.insert(target.clone(), json!({"shape":h.shape,
-                            "loaded_dtype":format!("{:?}",crate::quant::loaded_header_dtype(&world,h)?)}));
-                    }
-                    let adapters = if spec.adapters.is_empty() {
-                        serde_json::Value::Null
-                    } else {
-                        crate::adapters::configured_adapter_semantic_facts(spec, &world)?
-                    };
-                    assignments.push(json!({"layouts":layouts,"adapter_graph":adapters}));
-                }
-                groups.push(json!({"targets":alias.targets,"assignments":assignments}));
-            }
-            ("fused_ldm", source.headers(C::Unet), groups)
-        }
-    };
-    let base_layouts = configured_component_layouts(&unet_headers)?;
-    let adapter_facts = crate::adapters::configured_adapter_semantic_facts(spec, &unet_headers)?;
-    let cfg = UNetConfig::sdxl_base();
-    let mut controls = Vec::new();
-    for source in spec.control.iter().chain(&spec.extra_controls) {
-        let path = match source {
-            WeightsSource::File(p) | WeightsSource::Dir(p) => p,
-        };
-        let headers = pricing_headers(path)?;
-        let (_, complete, convs) = crate::unet::adapter_target_paths_from_headers(&cfg, &headers);
-        // ControlNet::from_weights uses the SAME down BlockSpec selector, then the same mid
-        // constructors. It has no up stack or conv_out; its own embedding and zero heads are fixed.
-        let linears: Vec<_> = complete
-            .into_iter()
-            .filter(|p| !p.starts_with("up_blocks."))
-            .map(|p| projection_semantic_fact(&headers, &p))
-            .collect::<Result<_>>()?;
-        let convolution_paths: Vec<_> = convs
-            .into_iter()
-            .filter(|p| !p.starts_with("up_blocks.") && p != "conv_out")
-            .collect();
-        controls.push(json!({"constructor":"sdxl_control_encoder_copy","layers_per_block":cfg.layers_per_block,
-            "block_out_channels":cfg.block_out_channels,"heads":cfg.num_attention_heads,
-            "transformer_layers":cfg.transformer_layers_per_block,"down_block_types":cfg.down_block_types,
-            "projection_sources":linears,"convolution_targets":convolution_paths,
-            "load_quantization_after_construction":spec.quantize.map(|q|q.bits()),
-            "loaded_source_layouts":configured_component_layouts(&headers)?}));
-    }
-    let ip = match &spec.ip_adapter {
-        Some(WeightsSource::File(_)) => {
-            return Err(Error::Unsupported(
-                "sdxl ip_adapter expects an h94/IP-Adapter snapshot directory".into(),
-            ))
-        }
-        Some(WeightsSource::Dir(dir)) => {
-            let (encoder_file, weights_file) = crate::loader::resolve_ip_adapter_files(dir)?;
-            let encoder = pricing_headers(encoder_file)?;
-            let weights = pricing_headers(weights_file)?;
-            let indices =
-                crate::ip_adapter::ip_kv_indices(weights.iter().map(|h| h.name.as_str()))?;
-            let (_, complete, _) =
-                crate::unet::adapter_target_paths_from_headers(&cfg, &unet_headers);
-            let slots: Vec<_> = complete
-                .into_iter()
-                .filter(|p| p.ends_with(".attn2.to_k"))
-                .collect();
-            if indices.len() != slots.len() {
-                return Err(Error::Msg(
-                    "ip_adapter: K/V pair count does not match actual cross-attention walk".into(),
-                ));
-            }
-            let mut pairs = Vec::new();
-            for (index, slot) in indices.into_iter().zip(slots) {
-                let lookup = |role: &str| {
-                    weights
-                        .iter()
-                        .find(|h| h.name == format!("ip_adapter.{index}.to_{role}_ip.weight"))
-                        .ok_or_else(|| {
-                            Error::MissingTensor(format!("ip_adapter.{index}.to_{role}_ip.weight"))
-                        })
-                };
-                let k = lookup("k")?;
-                let v = lookup("v")?;
-                let mut pair = json!({"target":slot,"k_shape":k.shape,"v_shape":v.shape,
-                    "k_dtype":format!("{:?}",crate::quant::loaded_header_dtype(&weights,k)?),
-                    "v_dtype":format!("{:?}",crate::quant::loaded_header_dtype(&weights,v)?),
-                    "installed":"dense_kv_before_unet_quantization"});
-                if ["k", "v"].iter().any(|role| {
-                    weights
-                        .iter()
-                        .any(|h| h.name == format!("ip_adapter.{index}.to_{role}_ip.scales"))
-                }) {
-                    pair["installed"] = json!("source_kv_before_unet_quantization");
-                    for role in ["k", "v"] {
-                        pair[format!("{role}_projection")] = projection_semantic_fact(
-                            &weights,
-                            &format!("ip_adapter.{index}.to_{role}_ip"),
-                        )?;
-                    }
-                }
-                pairs.push(pair);
-            }
-            let vision = VisionConfig::vit_h_14();
-            let resampler = ResamplerConfig::plus_sdxl_vit_h();
-            json!({"pairs":pairs,"vision":{"hidden":vision.hidden,"layers":vision.num_layers,"heads":vision.num_heads,
-                "patch":vision.patch,"image_size":vision.image_size,"channels":vision.num_channels,"quick_gelu":vision.quick_gelu},
-                "resampler":{"dim":resampler.dim,"depth":resampler.depth,"heads":resampler.heads,
-                    "head_dim":resampler.dim_head,"queries":resampler.num_queries,"embed_dim":resampler.embed_dim,"output_dim":resampler.output_dim},
-                "encoder_loaded_source_layouts":configured_component_layouts(&encoder)?,
-                "resampler_and_kv_loaded_source_layouts":configured_component_layouts(&weights)?})
-        }
-        None => serde_json::Value::Null,
-    };
-    let vae_overlay=spec.components.get(crate::loader::VAE_FP16_FIX_COMPONENT).map(|source| {
-        let file=crate::loader::resolve_vae_fp16_fix_file(source)?;
-        let headers=pricing_headers(file)?;
-        Ok::<_,Error>(json!({"installed":"fp16_fix_vae","loaded_source_layouts":configured_component_layouts(&headers)?}))
-    }).transpose()?;
-    let mut identity = json!({"provider":"sdxl","load_form":form,"load_quantization_after_adapters_and_ip":spec.quantize.map(|q|q.bits()),
-        "base_loaded_source_layouts":base_layouts,"adapter_graph":adapter_facts,"controls":controls,"ip_adapter":ip,"vae_overlay":vae_overlay});
-    // Present only for order-dependent fused UNet sources: alias-free identities are unchanged.
-    if !alternatives.is_empty() {
-        identity["order_dependent_unet_aliases"] = json!(alternatives);
-    }
-    Ok(identity)
-}
-
-/// The published SDXL iOS ledger models dense and affine operators. Authenticate actual
-/// source layouts before granting either family to an overlay or pricing a direct capture.
-fn pricing_headers(
-    path: impl AsRef<Path>,
-) -> Result<Vec<mlx_gen::gen_core::weightsmeta::SafetensorsTensorHeader>> {
-    selected_pricing_headers(path.as_ref(), |_| true)
-}
-
-fn fused_pricing_headers(
-    path: &Path,
-) -> Result<Vec<mlx_gen::gen_core::weightsmeta::SafetensorsTensorHeader>> {
-    selected_pricing_headers(path, |name| {
-        gen_core_family::sdxl_ldm::remap_sdxl_ldm_key(name).is_some()
-    })
-}
-
-fn selected_pricing_headers(
-    path: &Path,
-    selected: impl Fn(&str) -> bool,
-) -> Result<Vec<mlx_gen::gen_core::weightsmeta::SafetensorsTensorHeader>> {
-    use mlx_gen::gen_core::{checkpoint_codec::projected_checkpoint_plan, weightsmeta};
-    let headers = weightsmeta::safetensors_path_tensor_headers(path)?;
-    let mut files = Vec::new();
-    if path.is_file() {
-        files.push(path.to_path_buf());
-    } else {
-        weightsmeta::collect_safetensors_files(path, &mut files)?;
-        files.sort();
-    }
-    if let Some(plan) = projected_checkpoint_plan(
-        &files,
-        &headers,
-        selected,
-        &mlx_gen::logical_weights::MlxCodecResidency,
-        |_, shape| Some(shape.to_vec()),
-    )? {
-        return Err(Error::Unsupported(format!("SDXL iOS has no reviewed load and operator allocation evidence for checkpoint codecs {:?} at {}", plan.codec_ids(), path.display())));
-    }
-    Ok(headers)
-}
-
-fn projection_semantic_fact(
-    headers: &[mlx_gen::gen_core::weightsmeta::SafetensorsTensorHeader],
-    path: &str,
-) -> Result<serde_json::Value> {
-    let projection = crate::quant::linear_from_headers(headers, path)?;
-    let rows = if path.ends_with(".ff.net.0.proj") {
-        Some(crate::quant::geglu_half_ranges(projection.shape[0])?)
-    } else {
-        None
-    };
-    Ok(
-        serde_json::json!({"target":path,"logical_shape":projection.shape,"source_packed_bits":projection.source_packed_bits,
-        "weight_dtype":format!("{:?}",projection.weight_dtype),"scales_dtype":projection.scales_dtype.map(|d|format!("{d:?}")),
-        "affine_biases_dtype":projection.affine_biases_dtype.map(|d|format!("{d:?}")),"geglu_rows":rows,
-        "codes_shape":projection.packed_codes_shape,"scales_shape":projection.packed_scales_shape,"biases_shape":projection.packed_biases_shape}),
-    )
-}
-
-fn configured_component_layouts(
-    headers: &[mlx_gen::gen_core::weightsmeta::SafetensorsTensorHeader],
-) -> Result<serde_json::Value> {
-    let mut layouts = std::collections::BTreeMap::new();
-    for h in headers {
-        layouts.insert(
-            h.name.clone(),
-            serde_json::json!({"shape":h.shape,
-            "loaded_dtype":format!("{:?}",crate::quant::loaded_header_dtype(headers,h)?)}),
-        );
-    }
-    Ok(serde_json::json!(layouts))
-}
-
-/// The request's counted per-phase price on the device (Metal kernel transients), header-only.
-pub fn ios_pricing(req: &IosPricingRequest<'_>) -> Result<IosPricing> {
-    ios_pricing_on(req, Backend::Metal)
+/// The request's declarative per-phase quantum program on the device (Metal kernel transients),
+/// header-only (`MEM-6` / `SW-7015`). Shared [`mlx_gen::ios_pricing`] assembles plans and ledgers.
+pub fn quantum_program(req: &IosPricingRequest<'_>) -> Result<IosQuantumProgram> {
+    quantum_program_on(req, Backend::Metal)
 }
 
 /// Reprice a captured sampling recipe without constructing a request or its image payloads.
 /// `work` records original conditioning roles, before the provider's init/IP interpretation.
 /// A live generation/transform/depth context is rejected rather than silently overridden.
-/// Like [`ios_pricing`], this is a raw counted ledger, not physical/domain certification.
+/// Like [`quantum_program`], this is a declarative quantum program, not physical/domain certification.
 /// Full source-context replay seam. Transport coherence is checked here; this does NOT certify
 /// tokenizer/fixed-vocab host allocations or source-request layouts as physical process growth.
 /// Native preprocessing/constructor validation remains at its existing runtime chronology.
-pub fn ios_pricing_with_source(
+pub fn quantum_program_with_source(
     req: &IosPricingRequest<'_>,
     recipe: &SamplingRecipe,
     source: &crate::sampling::SamplingSourceFacts,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     let regime = Regime::from_recipe(req, recipe, source.work())?;
     source.validate_roles()?;
-    // Return the existing RAW COUNTED NATIVE ledger only. Complete source facts are transported
-    // here, not converted to an invented tokenizer/image-host or physical-process certificate.
+    // Return the existing RAW COUNTED NATIVE quantum program only. Complete source facts are
+    // transported here, not converted to an invented tokenizer/image-host or physical-process
+    // certificate.
     price_regime(req, &regime, Backend::Metal)
 }
 
-pub fn ios_pricing_with_recipe(
+pub fn quantum_program_with_recipe(
     req: &IosPricingRequest<'_>,
     recipe: &SamplingRecipe,
     work: SamplingWorkFacts,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     let regime = Regime::from_recipe(req, recipe, work)?;
     price_regime(req, &regime, Backend::Metal)
 }
 
-/// [`ios_pricing`] with `backend`'s kernel transients (the CPU proof fixture prices its own).
-pub(crate) fn ios_pricing_on(req: &IosPricingRequest<'_>, backend: Backend) -> Result<IosPricing> {
+/// [`quantum_program`] with `backend`'s kernel transients (the CPU proof fixture prices its own).
+pub(crate) fn quantum_program_on(
+    req: &IosPricingRequest<'_>,
+    backend: Backend,
+) -> Result<IosQuantumProgram> {
     let regime = Regime::from_request(req)?;
     price_regime(req, &regime, backend)
 }
@@ -434,7 +179,7 @@ fn price_regime(
     req: &IosPricingRequest<'_>,
     regime: &Regime,
     backend: Backend,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     let mut inputs = Inputs::from_spec(req.spec, regime)?;
     q::with_backend(backend, || {
         price_inputs(&mut inputs, regime, Some(req.spec))
@@ -443,16 +188,16 @@ fn price_regime(
 
 /// The exact pricer over every witness world of the source's order-dependent aliases (text
 /// [`text_alias`], UNet/VAE [`heavy_alias`]), kept as one whole-candidate window envelope. A
-/// source without aliases has the single base world and returns its ledger unchanged.
+/// source without aliases has the single base world and returns its program unchanged.
 fn price_inputs(
     inputs: &mut Inputs,
     regime: &Regime,
     configured: Option<&LoadSpec>,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     let worlds = text_alias::witness_worlds(inputs, regime, configured)?;
-    let mut pricing = price_worlds(inputs, regime, configured, worlds)?;
-    native_ledger::classify_windows(&mut pricing, regime)?;
-    Ok(pricing)
+    let mut program = price_worlds(inputs, regime, configured, worlds)?;
+    native_ledger::classify_windows(&mut program, regime)?;
+    Ok(program)
 }
 
 /// The unchanged exact pricer over the currently selected source world.
@@ -460,7 +205,7 @@ fn price_world(
     inputs: &Inputs,
     regime: &Regime,
     configured: Option<&LoadSpec>,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     match configured {
         Some(spec) => {
             let mut priced = Priced::build_configured(inputs, spec)?;
@@ -475,7 +220,7 @@ fn price_worlds(
     regime: &Regime,
     configured: Option<&LoadSpec>,
     worlds: Vec<text_alias::Picks>,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     if worlds.len() == 1 && worlds[0].is_empty() {
         return price_world(inputs, regime, configured);
     }
@@ -483,17 +228,17 @@ fn price_worlds(
     let mut absent = None;
     for world in worlds {
         inputs.fused.as_mut().expect("alias worlds are fused").world = world;
-        let pricing = price_world(inputs, regime, configured)?;
-        absent.get_or_insert_with(|| pricing.absent_phases.clone());
-        merge_envelope(&mut envelope, pricing);
+        let program = price_world(inputs, regime, configured)?;
+        absent.get_or_insert_with(|| program.absent_phases.clone());
+        merge_envelope(&mut envelope, program);
     }
     inputs.fused.as_mut().expect("alias worlds are fused").world = Vec::new();
-    let mut pricing = IosPricing::default();
+    let mut program = IosQuantumProgram::default();
     for (_, window) in envelope {
-        pricing.take_window(window);
+        program.take_window(window);
     }
-    pricing.absent_phases = absent.unwrap_or_default();
-    Ok(pricing)
+    program.absent_phases = absent.unwrap_or_default();
+    Ok(program)
 }
 
 #[cfg(test)]
@@ -509,7 +254,7 @@ pub(crate) fn alias_envelope_for_test(
     regime: &Regime,
     configured: Option<&LoadSpec>,
     every_world: bool,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     let worlds = if every_world {
         let aliases = &inputs
             .fused
@@ -543,21 +288,23 @@ pub(crate) fn price_world_for_test(
     inputs: &mut Inputs,
     regime: &Regime,
     world: text_alias::Picks,
-) -> IosPricing {
+) -> IosQuantumProgram {
     inputs.fused.as_mut().expect("fused alias fixture").world = world;
-    let pricing = q::with_backend(Backend::Cpu, || price_world(inputs, regime, None)).unwrap();
+    let program = q::with_backend(Backend::Cpu, || price_world(inputs, regime, None)).unwrap();
     inputs.fused.as_mut().expect("fused alias fixture").world = Vec::new();
-    pricing
+    program
 }
 
-type WindowEnvelope =
-    std::collections::BTreeMap<(IosPhase, Option<String>, String, String, usize), IosWindowPrice>;
+type WindowEnvelope = std::collections::BTreeMap<
+    (IosPhase, Option<String>, String, String, usize),
+    IosQuantumWindowSpec,
+>;
 
 /// Keep a whole coincident candidate per window identity, never max(resident) + max(scratch)
 /// from different worlds. Ordinals distinguish repeated same-label epochs.
-fn merge_envelope(envelope: &mut WindowEnvelope, pricing: IosPricing) {
+fn merge_envelope(envelope: &mut WindowEnvelope, program: IosQuantumProgram) {
     let mut ordinals = std::collections::BTreeMap::new();
-    for window in pricing.windows {
+    for window in program.windows {
         let identity = (
             window.phase,
             window.class.clone(),
@@ -701,8 +448,10 @@ pub fn ios_bounder_with_premise(
         ));
     }
     q::with_backend(Backend::Metal, || {
-        let expected_anchor = price_inputs(&mut anchor_inputs, &anchor, None)?;
-        let expected_request = price_inputs(&mut request_inputs, &requested, None)?;
+        let expected_anchor =
+            assemble_ios_pricing(&price_inputs(&mut anchor_inputs, &anchor, None)?);
+        let expected_request =
+            assemble_ios_pricing(&price_inputs(&mut request_inputs, &requested, None)?);
         let matches_source = |expected: &IosPricing, supplied: &IosPricing| {
             expected.phases == supplied.phases
                 && expected.windows == supplied.windows
@@ -1939,8 +1688,7 @@ impl Priced {
         if self.fused.is_some() {
             Ok(self.configured_unet_headers.clone())
         } else {
-            mlx_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(unet_file)
-                .map_err(|e| Error::Msg(e.to_string()))
+            mlx_gen::ios_pricing::inventory::HeaderInventory::read_raw(unet_file)
         }
     }
 
@@ -1956,10 +1704,10 @@ impl Priced {
         let dtype = crate::model::DTYPE;
         let arch = inputs.arch.clone();
         let one = |p: &Path| vec![p.to_path_buf()];
-        let headers = |file: &Path| pricing_headers(file);
+        let headers = |file: &Path| crate::adapters::pricing_headers(file);
         if inputs.fused.is_some() {
             // All component header views below originate in this one physical checkpoint.
-            fused_pricing_headers(&inputs.unet)?;
+            crate::adapters::fused_pricing_headers(&inputs.unet)?;
         }
         use gen_core_family::sdxl_ldm::SdxlComponent as C;
         let component_headers = |file: &Path, component: C| match &inputs.fused {
@@ -2247,7 +1995,7 @@ impl Priced {
         unet_file: &Path,
         bits: Option<i32>,
         regime: &Regime,
-    ) -> Result<IosPricing> {
+    ) -> Result<IosQuantumProgram> {
         self.price_configured_observing(spec, unet_file, bits, regime, |_, _, _, _| Ok(()))
     }
 
@@ -2264,9 +2012,9 @@ impl Priced {
             &crate::adapters::AdapterOutcome<'_>,
             &Self,
             &AdapterLoadLedger,
-            &IosPricing,
+            &IosQuantumProgram,
         ) -> Result<()>,
-    ) -> Result<IosPricing> {
+    ) -> Result<IosQuantumProgram> {
         if spec.adapters.is_empty() {
             return Ok(self.price(regime)?.0);
         }
@@ -2279,12 +2027,12 @@ impl Priced {
         crate::adapters::visit_configured_adapter_outcomes(spec, &headers, &config, |outcome| {
             let ledger =
                 AdapterLoadLedger::from_work_checked(outcome.work, self.unet_bytes.resident)?;
-            let pricing = if let Some(error) = &outcome.refusal {
+            let program = if let Some(error) = &outcome.refusal {
                 first_refusal.get_or_insert_with(|| error.clone());
                 // Dir installs precede the VAE/control/IP loads. A source refusal never fabricates
                 // those loads, a successful target result, a post-install pack or a forward branch.
                 let warm = if regime.staged { 0 } else { self.text() };
-                let mut prefix = IosPricing::default();
+                let mut prefix = IosQuantumProgram::default();
                 prefix.take(
                     IosPhase::Load,
                     0,
@@ -2331,7 +2079,7 @@ impl Priced {
                 let saved_failure = self.native_failure;
                 let saved_control_resident: Vec<_> =
                     self.control_bytes.iter().map(|(_, r)| *r).collect();
-                let selected = (|| -> Result<IosPricing> {
+                let selected = (|| -> Result<IosQuantumProgram> {
                     use crate::adapters::{AdapterInstallStorage as S, AdapterWork};
                     let mut effects = q::LinearEffects::default();
                     self.unet
@@ -2470,7 +2218,7 @@ impl Priced {
                 absent.get_or_insert_with(|| selected.absent_phases.clone());
                 selected
             };
-            merge_envelope(&mut envelope, pricing);
+            merge_envelope(&mut envelope, program);
             Ok(())
         })?;
         if !accepted {
@@ -2478,12 +2226,12 @@ impl Priced {
                 first_refusal.unwrap_or_else(|| "sdxl no complete adapter world".into()),
             ));
         }
-        let mut pricing = IosPricing::default();
+        let mut program = IosQuantumProgram::default();
         for (_, window) in envelope {
-            pricing.take_window(window);
+            program.take_window(window);
         }
-        pricing.absent_phases = absent.unwrap_or_default();
-        Ok(pricing)
+        program.absent_phases = absent.unwrap_or_default();
+        Ok(program)
     }
 
     /// The heavy bundle's resident bytes in the denoise (`shed_ip_encoder`: lever d) and the
@@ -2691,8 +2439,8 @@ impl Priced {
         Some(points)
     }
 
-    /// Price `regime`: the per-phase pricing and every `(phase, resident, label, scratch)` quantum.
-    pub(crate) fn price(&self, regime: &Regime) -> Result<(IosPricing, Vec<PricedQuantum>)> {
+    /// Price `regime`: the declarative per-phase quantum program and every `(phase, resident, label, scratch)` quantum.
+    pub(crate) fn price(&self, regime: &Regime) -> Result<(IosQuantumProgram, Vec<PricedQuantum>)> {
         let mut items: Vec<PricedQuantum> = Vec::new();
         let staged = regime.staged;
         let warm_text = if staged { 0 } else { self.text() };
@@ -3122,7 +2870,7 @@ impl Priced {
                         } else {
                             0
                         };
-                        denoise_windows.push(IosWindowPrice {
+                        denoise_windows.push(IosQuantumWindowSpec {
                             phase: IosPhase::Denoise,
                             // Required raw fallback: Control/IP never acquire physical classes
                             // merely because coincident logical ownership is now explicit.
@@ -3134,7 +2882,7 @@ impl Priced {
                                 )
                             }),
                             label: label.into(),
-                            resident_bytes: structural,
+                            structural_bytes: structural,
                             held_bytes: owners.saturating_sub(overlap)
                                 + fixed
                                 + addons
@@ -3169,7 +2917,7 @@ impl Priced {
                 // quantum. Per-forward CFG concatenations/casts and ControlNet residuals have
                 // left their Rust scopes; do not carry those independent forward maxima here.
                 // The unchanged guard is a raw scratch upper, never a subtractable physical lower.
-                let update = IosWindowPrice {
+                let update = IosQuantumWindowSpec {
                     phase: IosPhase::Denoise,
                     class: (!unclassified_control_ip).then(|| {
                         format!(
@@ -3179,7 +2927,7 @@ impl Priced {
                         )
                     }),
                     label: q::SAMPLER_STEP.into(),
-                    resident_bytes: structural,
+                    structural_bytes: structural,
                     held_bytes: elements * q::dtype_bytes(step_dtype)
                         + fixed
                         + conditioning
@@ -3301,7 +3049,7 @@ impl Priced {
                                 } else {
                                     0
                                 };
-                                denoise_windows.push(IosWindowPrice {
+                                denoise_windows.push(IosQuantumWindowSpec {
                                     phase: IosPhase::Denoise,
                                     class: (!unclassified_control_ip).then(|| {
                                         format!(
@@ -3310,7 +3058,7 @@ impl Priced {
                                         )
                                     }),
                                     label: label.into(),
-                                    resident_bytes: structural,
+                                    structural_bytes: structural,
                                     held_bytes: owners.saturating_sub(overlap)
                                         + fixed
                                         + conditioning
@@ -3342,7 +3090,7 @@ impl Priced {
                         if failed {
                             continue;
                         }
-                        denoise_windows.push(IosWindowPrice {
+                        denoise_windows.push(IosQuantumWindowSpec {
                             phase: IosPhase::Denoise,
                             class: (!unclassified_control_ip).then(|| {
                                 format!(
@@ -3351,7 +3099,7 @@ impl Priced {
                                 )
                             }),
                             label: mlx_gen::sampler::SAMPLER_STEP_QUANTUM.into(),
-                            resident_bytes: structural,
+                            structural_bytes: structural,
                             held_bytes: candidate.callback_outer_bytes
                                 + candidate.state_bytes
                                 + fixed
@@ -3481,10 +3229,10 @@ impl Priced {
         &self,
         regime: &Regime,
         mut items: Vec<PricedQuantum>,
-        mut denoise_windows: Vec<IosWindowPrice>,
+        mut denoise_windows: Vec<IosQuantumWindowSpec>,
         profiled: bool,
         ancestral_zero: bool,
-    ) -> (IosPricing, Vec<PricedQuantum>) {
+    ) -> (IosQuantumProgram, Vec<PricedQuantum>) {
         let staged = regime.staged;
         if let Some(fused) = &self.fused {
             for item in &mut items {
@@ -3503,8 +3251,8 @@ impl Priced {
                 }
             }
             for window in &mut denoise_windows {
-                window.resident_bytes = window
-                    .resident_bytes
+                window.structural_bytes = window
+                    .structural_bytes
                     .saturating_add(fused.text_parents)
                     .saturating_add(fused.heavy_parents);
                 window.class = None;
@@ -3514,14 +3262,14 @@ impl Priced {
                 );
             }
         }
-        let mut pricing = IosPricing::default();
+        let mut program = IosQuantumProgram::default();
         for item in &items {
             if item.label == IP_PREPROCESS_HOST {
-                pricing.take_window(IosWindowPrice {
+                program.take_window(IosQuantumWindowSpec {
                     phase: item.phase,
                     class: None,
                     label: item.label.into(),
-                    resident_bytes: item.resident,
+                    structural_bytes: item.resident,
                     held_bytes: 0,
                     scratch_bytes: item.scratch,
                     basis: None,
@@ -3537,33 +3285,33 @@ impl Priced {
                 continue;
             }
             if self.fused.is_some() {
-                pricing.take_window(IosWindowPrice {
+                program.take_window(IosQuantumWindowSpec {
                     phase: item.phase,
                     class: None,
                     label: item.label.into(),
-                    resident_bytes: item.resident,
+                    structural_bytes: item.resident,
                     held_bytes: 0,
                     scratch_bytes: item.scratch,
                     basis: None,
                     owner_domain: "sdxl/fused/source-parents-logical-v1".into(),
                 });
             } else {
-                pricing.take(item.phase, item.resident, item.scratch, item.label);
+                program.take(item.phase, item.resident, item.scratch, item.label);
             }
         }
         for window in denoise_windows {
-            pricing.take_window(window);
+            program.take_window(window);
         }
         if ancestral_zero {
-            pricing.phase_not_run(
+            program.phase_not_run(
                 IosPhase::Denoise,
                 "actual ancestral strength schedule has zero steps",
             );
         }
         if !regime.has_init && regime.route != Route::Control {
-            pricing.phase_not_run(IosPhase::Encode, "no init or active ControlNet encode");
+            program.phase_not_run(IosPhase::Encode, "no init or active ControlNet encode");
         }
-        (pricing, items)
+        (program, items)
     }
 
     /// One guided denoise forward's quanta over the shape-only latent `x` (the ControlNet branches

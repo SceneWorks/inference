@@ -589,13 +589,15 @@ fn vit_mode_from_plan(mode: BerniniFullVitMode) -> VitMode {
 /// Primary typed route declaration for the full Bernini pipeline (`SW-6979`, `REG-1`).
 pub(crate) fn route_full() -> gen_core::RouteRecord {
     #[cfg_attr(not(any(feature = "cuda", test)), allow(unused_mut))]
-    let mut bindings = gen_core::RouteBindings::generator(descriptor, load);
+    let mut bindings = gen_core::RouteBindings::generator(descriptor, load)
+        .with_snapshot_architecture(crate::memory_strategy::snapshot_architecture_facts)
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
+        .with_memory_load_validation(crate::memory_strategy::validate_load);
     #[cfg(any(feature = "cuda", test))]
     {
         bindings = bindings
             .with_memory_registration(crate::memory_strategy::FULL_MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(crate::memory_strategy::FULL_MEMORY_FIXTURE)
-            .with_memory_behavior_registration(crate::memory_strategy::FULL_MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(crate::memory_strategy::full_memory_execution());
     }
 
     gen_core::RouteRecord {
@@ -700,6 +702,7 @@ pub(crate) fn route_full() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -901,14 +904,16 @@ impl Generator for Bernini {
         crate::memory_strategy::safety_check(contract, tier, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         let (Some(contract), Some(tier)) = (&self.memory_strategy, self.memory_tier) else {
             return Err(gen_core::Error::Unsupported(self.memory_refusal.clone()));
         };
-        crate::memory_strategy::begin_request(contract, tier, self.device.clone(), context)
+        crate::memory_strategy::prepare_execution(contract, tier, self.device.clone(), context)
     }
 }
 

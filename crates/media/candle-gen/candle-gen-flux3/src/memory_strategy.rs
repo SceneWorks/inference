@@ -41,26 +41,33 @@ use std::path::Path;
 use candle_gen::candle_core::DType;
 use candle_gen::gen_core::flux3::BASE_MODEL_ID;
 use candle_gen::gen_core::weightsmeta::{safetensors_path_tensor_headers, SafetensorsTensorHeader};
+#[cfg(not(test))]
+use candle_gen::gen_core::MemoryBehaviorFixture;
 use candle_gen::gen_core::{
     self, Error as CoreError, LoadShape, LoadSpec, MemoryArchitectureFacts, MemoryAssetFacts,
-    MemoryBackendRealization, MemoryBehaviorFixture, MemoryCalibrationIdentity,
-    MemoryContractSurfaceSpec, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryLifecycleCapabilities, MemoryNumericTier, MemoryPhase, MemoryProviderContract,
-    MemoryRequestScope, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategySupport, MemoryWindowMaterialization, Precision, Quant, ResidentRequestMemory,
-    Result as CoreResult,
+    MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
+    MemoryNumericTier, MemoryProviderContract, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, OffloadPolicy, Precision, Quant, ResidentRequestMemory, Result as CoreResult,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease,
+};
+#[cfg(test)]
+use candle_gen::gen_core::{
+    MemoryBackendRealization, MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryFormulaKind,
+    MemoryMode, MemoryStrategySupport,
 };
 use gen_core_flux3::artifacts::NativeDitStorage;
 use gen_core_flux3::quantization::DitFormat;
 use gen_core_flux3::{resolve_checkpoint, Flux3Config, GenerationResources, TextEncoderConfig};
 
-#[cfg(test)]
-use candle_gen::gen_core::{MemoryBehaviorRoute, MemoryMode};
-
 use crate::model::MODEL_ID;
 
 /// Content fingerprint of the contract. Load shape is a separate typed axis on
-/// [`MemoryCalibrationIdentity`], so it is deliberately absent from the string.
+/// [`candle_gen::gen_core::MemoryCalibrationIdentity`], so it is deliberately absent from the string.
 pub const MEMORY_CALIBRATION_FINGERPRINT: &str = "flux3-klein-candle-derived-2026-10-15-v1";
 
 /// Why rung 2 is declared `Missing` (applicable, not enabled): the autoencoder's decoder runs
@@ -292,17 +299,6 @@ pub fn native_dit_bytes(
         .ok_or_else(|| CoreError::Unsupported(format!("{id}: DiT byte overflow")))
 }
 
-fn apply_tier_fingerprint(
-    contract: &mut MemoryProviderContract,
-    quant: Option<Quant>,
-) -> CoreResult<()> {
-    if let Some(calibration) = &mut contract.calibration {
-        calibration.fingerprint =
-            tier_fingerprint(&contract.provider_id, &calibration.fingerprint, quant)?;
-    }
-    Ok(())
-}
-
 /// Resident bytes of the autoencoder as [`crate::model::load_autoencoder`] holds it: f32.
 pub fn autoencoder_bytes(id: &str, weights: &Path) -> CoreResult<u64> {
     candle_gen::logical_weights::selected_component_bytes(weights, 4, |_| true)
@@ -397,76 +393,229 @@ fn architecture_facts(
 /// axis.
 const BASE_CALIBRATION_FINGERPRINT: &str = "flux3-klein-base-candle-cfg-source-v1";
 
+#[cfg(feature = "cuda")]
+const FLUX3_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q8,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q8,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Nvfp4,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Nvfp4,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Fp8Rowwise,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Fp8Rowwise,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+];
+
+#[cfg(not(feature = "cuda"))]
+const FLUX3_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q8,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q8,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+];
+
+const FLUX3_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+];
+
+const FLUX3_DISTILLED_PINS: &[(&str, &str)] = &[
+    ("bf16", MEMORY_CALIBRATION_FINGERPRINT),
+    ("q4", "flux3-klein-candle-derived-2026-10-15-v1-ggml-q4-1"),
+    ("q8", "flux3-klein-candle-derived-2026-10-15-v1-ggml-q8-0"),
+];
+
+const FLUX3_BASE_PINS: &[(&str, &str)] = &[
+    ("bf16", BASE_CALIBRATION_FINGERPRINT),
+    ("q4", "flux3-klein-base-candle-cfg-source-v1-ggml-q4-1"),
+    ("q8", "flux3-klein-base-candle-cfg-source-v1-ggml-q8-0"),
+];
+
+pub(crate) fn memory_contract_spec(provider_id: &str) -> RouteMemoryContractSpec {
+    let calibration = if provider_id == BASE_MODEL_ID {
+        RouteCalibrationSource::Template {
+            template: "flux3-klein-base-candle-cfg-source-v1-{tier}",
+            route_label: "base",
+            pins: FLUX3_BASE_PINS,
+        }
+    } else {
+        RouteCalibrationSource::Template {
+            template: "flux3-klein-candle-derived-2026-10-15-v1-{tier}",
+            route_label: "klein",
+            pins: FLUX3_DISTILLED_PINS,
+        }
+    };
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::Custom(FLUX3_SURFACE_SELECTORS),
+        backend: RouteMemoryBackendSpec::CANDLE_STREAMABLE,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: FLUX3_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: true,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: calibration,
+            production_default: calibration,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: Some(RoutePhaseFactsSpec {
+            staged_weights: gen_core::StagedWeightSchedule::ThreeStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+pub(crate) fn snapshot_architecture_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> MemoryArchitectureFacts {
+    let Some(root) = gen_core::resolved_snapshot_root(spec) else {
+        return MemoryArchitectureFacts::default();
+    };
+    let Ok(config) = resolve_route_checkpoint(provider_id, root) else {
+        return MemoryArchitectureFacts::default();
+    };
+    architecture_facts(Some(&config), spec.precision)
+}
+
+pub(crate) fn validate_production_load(id: &str, spec: &LoadSpec) -> CoreResult<()> {
+    refuse_unloadable_spec(route_id(id)?, spec)
+}
+
+fn route_for_id(id: &str) -> CoreResult<gen_core::RouteRecord> {
+    match route_id(id)? {
+        MODEL_ID => Ok(crate::model::route_distilled()),
+        BASE_MODEL_ID => Ok(crate::model::route_base()),
+        _ => unreachable!("route_id only returns MODEL_ID or BASE_MODEL_ID"),
+    }
+}
+
 /// The declaration every surface shares: route shape, calibration identity and strategy
 /// classification, with no asset facts, for the route `id` names.
+#[cfg(test)]
 fn base_contract(
     id: &'static str,
     precision: Precision,
     config: Option<&Flux3Config>,
 ) -> MemoryProviderContract {
-    let mut contract = MemoryProviderContract::compatibility_default(
-        id,
-        MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: false,
-            // Rung 4 is not implemented, so nothing materializes a window; the field has no default
-            // and must still state what one would do. The loader is an mmap read of dense tensors.
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-    );
-    contract.load_shape = LoadShape::EagerMaterialization;
-    contract.architecture_facts = architecture_facts(config, precision);
-    contract.calibration = Some(MemoryCalibrationIdentity::new(
-        if id == BASE_MODEL_ID {
-            BASE_CALIBRATION_FINGERPRINT
-        } else {
-            MEMORY_CALIBRATION_FINGERPRINT
-        },
-        LoadShape::EagerMaterialization,
-    ));
-    // A `Resident` selection leaves the request memory block absent, which keeps exactly the
-    // loaded policy: warm for a `Resident` load, staged for a `Sequential` one.
-    contract.resident_request_memory = ResidentRequestMemory::PreserveLoadDefaults;
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        decode_tiling: false,
-        attention_chunking: false,
-        transformer_window_materialization: false,
-    };
-    contract.phase_facts = Some(gen_core::MemoryPhaseFacts::staged(
-        gen_core::StagedWeightSchedule::ThreeStage,
-    ));
-    contract.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: contract.lifecycle.phases.clone(),
-        // The attention transient moves with the pixel count (image tokens) and with the text
-        // window (padded to a multiple of 80 up to 4096, so it IS a request variable here);
-        // `count` renders one image after another, so no batch axis.
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-        ],
-    };
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident | MemoryStrategy::StagedResidency => {
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedDecode
-            | MemoryStrategy::BoundedAttention
-            | MemoryStrategy::BoundedTransformerResidency => MemoryStrategySupport::Missing,
-        };
-    }
-    contract
+    let mut spec = LoadSpec::new(gen_core::WeightsSource::Dir("/__weights_free__".into()));
+    spec.precision = precision;
+    route_for_id(id)
+        .expect("valid FLUX 3 route id")
+        .derive_memory_contract_with_overrides(
+            &spec,
+            RouteMemoryDerivationMode::Production,
+            RouteMemoryRuntimeFacts {
+                architecture_facts_override: Some(architecture_facts(config, precision)),
+                ..Default::default()
+            },
+        )
+        .expect("FLUX 3 route derivation must succeed")
 }
 
-/// Declaration-equivalent contract with no asset facts — the registry conformance surface.
+/// Declaration-equivalent contract with no asset facts — derived from the variant's `RouteRecord`.
+#[cfg(test)]
 pub fn weights_free_memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
@@ -478,10 +627,7 @@ pub fn weights_free_memory_strategy_contract(
             "flux3: adapters require the real package config for identity/rank admission".into(),
         ));
     }
-
-    let mut contract = base_contract(id, spec.precision, None);
-    apply_tier_fingerprint(&mut contract, spec.quantize)?;
-    Ok(contract)
+    route_for_id(id)?.weights_free_memory_contract(spec)
 }
 
 /// The package root a spec names; a single file is a typed refusal naming the route.
@@ -576,7 +722,6 @@ pub(crate) fn generation_contract(
     let id = route_id(provider_id)?;
     refuse_unloadable_spec(id, spec)?;
     let precision = spec.precision;
-    let mut contract = base_contract(id, precision, Some(config));
     for adapter in &spec.adapters {
         gen_core_flux3::adapters::inspect(adapter, &config.dit)?;
     }
@@ -587,10 +732,21 @@ pub(crate) fn generation_contract(
         &resources.dit_weights(),
         &gen_core_flux3::checkpoint_tensor_headers(&resources.package_dir)?,
     )?;
-    if shared_source {
-        contract.calibration = None;
-    }
-    apply_tier_fingerprint(&mut contract, storage.quant()?)?;
+    let base_fp = if id == BASE_MODEL_ID {
+        BASE_CALIBRATION_FINGERPRINT
+    } else {
+        MEMORY_CALIBRATION_FINGERPRINT
+    };
+    let calibration_override = if shared_source {
+        Some(None)
+    } else {
+        let fingerprint = tier_fingerprint(id, base_fp, storage.quant()?)?;
+        Some(Some(gen_core::MemoryCalibrationIdentity::new(
+            fingerprint,
+            LoadShape::EagerMaterialization,
+        )))
+    };
+
     let transformer = native_dit_bytes(
         id,
         &resources.dit_weights(),
@@ -608,20 +764,24 @@ pub(crate) fn generation_contract(
         .checked_add(transformer)
         .and_then(|b| b.checked_add(decoder))
         .ok_or_else(|| CoreError::Msg(format!("{id}: base component byte sum overflow")))?;
-    contract.asset_facts = MemoryAssetFacts {
-        base_bytes,
-        conditioning_bytes: conditioning,
-        transformer_bytes: transformer,
-        decoder_bytes: decoder,
-        overlay_bytes: 0,
-    };
+
+    let mut overlay_bytes = 0u64;
+    let mut resident_components = Vec::new();
     if let Some(dir) = gen_core_flux3::pup::UpsamplePackage::component_dir(spec)? {
-        account_upsampler(
-            id,
-            &mut contract,
-            crate::pup::load_memory_bytes(&dir)?,
-            upsampler_residency(spec.offload_policy),
-        )?;
+        let bytes = crate::pup::load_memory_bytes(&dir)?;
+        if bytes == 0 {
+            return Err(CoreError::Unsupported(format!(
+                "{id}: prompt_upsampler has no accountable weights; install the complete package"
+            )));
+        }
+        overlay_bytes = bytes;
+        resident_components.push(gen_core::MemoryResidentComponent {
+            id: gen_core_flux3::pup::UPSAMPLER_COMPONENT.into(),
+            kind: gen_core::MemoryComponentKind::PromptUpsampler,
+            resident_bytes: bytes,
+            bounded_by: None,
+            residency: upsampler_residency(spec.offload_policy),
+        });
     }
     let mut adapter_bytes = 0u64;
     for adapter in &spec.adapters {
@@ -634,38 +794,36 @@ pub(crate) fn generation_contract(
         }
     }
     if adapter_bytes > 0 {
-        contract.asset_facts.overlay_bytes = contract
-            .asset_facts
-            .overlay_bytes
+        overlay_bytes = overlay_bytes
             .checked_add(adapter_bytes)
             .ok_or_else(|| CoreError::Unsupported("flux3: overlay byte sum overflow".into()))?;
-        let component = gen_core::MemoryResidentComponent {
+        resident_components.push(gen_core::MemoryResidentComponent {
             id: "lora_adapters".into(),
             kind: gen_core::MemoryComponentKind::AdapterStack,
             resident_bytes: adapter_bytes,
             bounded_by: None,
             residency: gen_core::MemoryComponentResidency::WholeRender,
-        };
-        match &mut contract.formula {
-            MemoryFormulaKind::ComponentPhaseEnvelope {
-                resident_components,
-                ..
-            } => resident_components.push(component),
-            _ => {
-                contract.formula = MemoryFormulaKind::ComponentPhaseEnvelope {
-                    phases: contract.lifecycle.phases.clone(),
-                    variables: vec![
-                        MemoryFormulaVariable::AssetBytes,
-                        MemoryFormulaVariable::PixelCount,
-                        MemoryFormulaVariable::ConditioningTokenCount,
-                        MemoryFormulaVariable::OverlayBytes,
-                    ],
-                    resident_components: vec![component],
-                }
-            }
-        }
+        });
     }
-    Ok(contract)
+
+    route_for_id(id)?.derive_memory_contract_with_overrides(
+        spec,
+        RouteMemoryDerivationMode::Production,
+        RouteMemoryRuntimeFacts {
+            asset_facts: MemoryAssetFacts {
+                base_bytes,
+                conditioning_bytes: conditioning,
+                transformer_bytes: transformer,
+                decoder_bytes: decoder,
+                overlay_bytes,
+            },
+            resident_components,
+            replace_resident_components: true,
+            calibration_override,
+            architecture_facts_override: Some(architecture_facts(Some(config), precision)),
+            ..Default::default()
+        },
+    )
 }
 
 /// A `Sequential` load always runs the PUP slot exclusively: the bounded VLM is fenced and its
@@ -692,6 +850,7 @@ pub(crate) fn upsampler_residency(
 /// Keep the optional VLM separate from the image encoder. `bytes` is its native header-only
 /// load bound (prefix cache and CUDA graphs disabled), NOT measured KV/activation peak memory;
 /// the LLM admits its request-time KV separately.
+#[cfg(test)]
 fn account_upsampler(
     id: &str,
     contract: &mut MemoryProviderContract,
@@ -797,70 +956,79 @@ pub(crate) fn registered_valid_fixture(
     gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
-/// The executable admission seam: the shared Candle request scope, whose `configure_request`
-/// writes the admitted `GenerationMemory` onto the request that [`crate::model::Flux3Klein`]
-/// then honours.
-pub(crate) fn registered_begin_request(
+pub(crate) fn three_stage_component_lifetimes() -> gen_core::ComponentLifetimes {
+    gen_core::ComponentLifetimes::for_staged_schedule(gen_core::StagedWeightSchedule::ThreeStage)
+}
+
+pub(crate) fn prepare_execution_with_device(
+    id: &'static str,
+    device: candle_gen::candle_core::Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<gen_core::MemoryRunHandle<'static>>> {
+    let reference_plan = gen_core_flux3::references::ReferenceExecutionPlan::with_resources(
+        context.geometry,
+        context.reference_resources.clone(),
+    );
+    let reference_plan_norm = reference_plan.clone();
+    let transformer_blocks = contract
+        .architecture_facts
+        .transformer_blocks
+        .unwrap_or_default() as usize;
+    candle_gen::request_scope::prepare_candle_execution(
+        MemorySafetyDecision::Accept,
+        id,
+        device,
+        contract,
+        context,
+        |plan| {
+            Ok(plan
+                .with_component_lifetimes(Some(three_stage_component_lifetimes()))
+                .with_transformer_blocks(transformer_blocks)?
+                .with_request_normalizer(move |req| {
+                    let _ = reference_plan_norm.validate_request_and_normalize(req)?;
+                    Ok(())
+                })
+                .with_request_validator(move |req| {
+                    let _ = reference_plan.validate_admitted_request(req)?;
+                    Ok(())
+                }))
+        },
+    )
+}
+
+pub(crate) fn registered_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
+) -> CoreResult<Option<gen_core::MemoryRunHandle<'static>>> {
     let id = route_id(&contract.provider_id)?;
-    gen_core::standard_begin_request(&MEMORY_PROFILE, id, spec, contract, context, request_scope)
+    gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        id,
+        spec,
+        contract,
+        context,
+        prepare_execution,
+    )
 }
 
-fn request_scope(
+fn prepare_execution(
     id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     _loaded_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    let config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        id,
-        candle_gen::default_device()?,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        // Rung 4 is not selectable, so no window is ever checked against this count; a resolved
-        // load states its block depth, a weights-free surface has none to state.
-        contract
-            .architecture_facts
-            .transformer_blocks
-            .unwrap_or_default() as usize,
-        move |_use_pid, _edge, _overlap| {
-            Err(CoreError::Unsupported(format!(
-                "{id}: {DECODE_NOT_ENABLED}"
-            )))
-        },
-    )?;
-    Ok(Some(
-        gen_core_flux3::references::guard_memory_scope_with_resources(
-            Box::new(candle_gen::request_scope::CandleRequestScopeCore::new(
-                config,
-            )),
-            context.geometry,
-            context.reference_resources.clone(),
-        ),
-    ))
+) -> CoreResult<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution_with_device(id, candle_gen::candle_core::Device::Cpu, contract, context)
 }
 
-/// The registry-load surface the route witnesses: the dense tier and the two native GGML tiers
-/// (q4 = Q4_1, q8 = Q8_0), eagerly materialized, under both offload policies. NVFP4 and the
-/// deferred load shape have no Candle FLUX3 loader, so neither is witnessed.
-pub fn memory_contract_surface_specs() -> Vec<MemoryContractSurfaceSpec> {
-    // The CUDA build additionally witnesses the publisher FP8R/NVFP4 tiers it loads as shipped.
-    #[cfg(feature = "cuda")]
-    let surfaces = gen_core::candle_publisher_memory_contract_surface_specs();
-    #[cfg(not(feature = "cuda"))]
-    let surfaces = gen_core::candle_memory_contract_surface_specs();
-    surfaces
-        .into_iter()
-        .filter(|surface| {
-            selected_storage(MODEL_ID, surface.spec.quantize).is_ok()
-                && surface.selector.load_shape == LoadShape::EagerMaterialization
-        })
-        .collect()
+/// The registry-load surface the route witnesses: derived from `RouteRecord`.
+#[cfg(test)]
+pub fn memory_contract_surface_specs() -> Vec<gen_core::MemoryContractSurfaceSpec> {
+    crate::model::route_distilled()
+        .memory_contract_surface_specs()
+        .expect("flux3 route declares memory_contract")
 }
 
 /// PRE-FIT reference workspace of one request on the package `spec` names, through the shared
@@ -920,21 +1088,13 @@ pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
     safety_check,
 };
 
-/// The weights-free contract fixture.
-pub const MEMORY_CONTRACT_FIXTURE: gen_core::MemoryContractFixtureRegistration =
-    gen_core::MemoryContractFixtureRegistration {
-        provider_id: MODEL_ID,
-        contract: |spec| weights_free_memory_strategy_contract(MODEL_ID, spec),
-        surface_specs: memory_contract_surface_specs,
-    };
-
-/// The provider-owned valid fixtures and the executable admission seam.
-pub const MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+pub(crate) fn memory_execution_registration() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID,
         valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
-    };
+        prepare_execution: registered_prepare_execution,
+    }
+}
 
 pub const BASE_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
     provider_id: gen_core::flux3::BASE_MODEL_ID,
@@ -942,23 +1102,13 @@ pub const BASE_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Mem
     safety_check,
 };
 
-/// The weights-free contract fixture.
-pub const BASE_MEMORY_CONTRACT_FIXTURE: gen_core::MemoryContractFixtureRegistration =
-    gen_core::MemoryContractFixtureRegistration {
-        provider_id: gen_core::flux3::BASE_MODEL_ID,
-        contract: |spec| {
-            weights_free_memory_strategy_contract(gen_core::flux3::BASE_MODEL_ID, spec)
-        },
-        surface_specs: memory_contract_surface_specs,
-    };
-
-/// The provider-owned valid fixtures and the executable admission seam.
-pub const BASE_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+pub(crate) fn base_memory_execution_registration() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
         provider_id: gen_core::flux3::BASE_MODEL_ID,
         valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
-    };
+        prepare_execution: registered_prepare_execution,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1472,7 +1622,7 @@ mod tests {
         let package = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../mlx-gen/mlx-gen-flux3/tests/fixtures/tiny-snapshot");
         let spec = LoadSpec::new(WeightsSource::Dir(package.clone()));
-        let weights_free = weights_free_memory_strategy_contract(MODEL_ID, &spec).unwrap();
+        let weights_free = weights_free_memory_strategy_contract(MODEL_ID, &sentinel()).unwrap();
         assert_eq!(
             weights_free.architecture_facts,
             MemoryArchitectureFacts::default()
@@ -1517,5 +1667,136 @@ mod tests {
         ));
         assert!(!text_encoder_keeps("lm_head.weight", true));
         assert!(text_encoder_keeps("lm_head.weight", false));
+    }
+
+    #[test]
+    fn memory_execution_registration_validates_distilled_and_base_fixtures() {
+        let package = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mlx-gen/mlx-gen-flux3/tests/fixtures/tiny-snapshot");
+        let spec = LoadSpec::new(WeightsSource::Dir(package));
+        let distilled_route = crate::model::route_distilled();
+        let distilled_exec = memory_execution_registration();
+        let mut errors = Vec::new();
+        gen_core_testkit::check_memory_execution_registration(
+            &MEMORY_REGISTRATION,
+            Some(&distilled_route),
+            Some(&distilled_exec),
+            &spec,
+            &mut errors,
+        );
+        assert!(
+            errors.is_empty(),
+            "flux3 distilled execution errors: {errors:?}"
+        );
+
+        let base_route = crate::model::route_base();
+        let base_exec = base_memory_execution_registration();
+        let mut errors = Vec::new();
+        gen_core_testkit::check_memory_execution_registration(
+            &BASE_MEMORY_REGISTRATION,
+            Some(&base_route),
+            Some(&base_exec),
+            &sentinel(),
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "flux3 base execution errors: {errors:?}");
+    }
+
+    #[test]
+    fn apply_to_request_normalizes_unnormalized_reference_canvas_and_route_sheds_dit() {
+        let spec = sentinel().with_offload_policy(gen_core::OffloadPolicy::Sequential);
+        let contract = weights_free_memory_strategy_contract(MODEL_ID, &spec).unwrap();
+        let ref_img = gen_core::Image {
+            width: 128,
+            height: 64,
+            pixels: vec![1; 128 * 64 * 3],
+        };
+        let mut req = gen_core::GenerationRequest {
+            width: 1024,
+            height: 1024,
+            conditioning: vec![gen_core::Conditioning::Reference {
+                image: ref_img.clone(),
+                strength: None,
+            }],
+            extensions: gen_core::FamilyExtensions {
+                flux3: Some(gen_core::Flux3Extension {
+                    reference_output: Some(gen_core::flux3::references::ReferenceOutputSize {
+                        width: Some(128),
+                        height: Some(64),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ref_plan = gen_core_flux3::references::request_plan(&req)
+            .unwrap()
+            .expect("reference plan");
+        let facts = ref_plan.memory_resources().unwrap();
+        let mut ctx = gen_core::standard_memory_behavior_context(
+            &contract,
+            MemoryStrategy::StagedResidency,
+            loaded_tier(&spec),
+            MemoryBehaviorRoute {
+                mode: MemoryMode::ImageToImage,
+                reference_count: 1,
+                use_pid: false,
+                has_phases: true,
+                overlay: None,
+            },
+        )
+        .unwrap();
+        ctx.geometry.width = 128;
+        ctx.geometry.height = 64;
+        ctx.reference_resources = Some(facts);
+
+        // Unnormalized request (1024x1024 raw, 128x64 resolved reference_output) must normalize
+        // BEFORE generic geometry validation inside `MemoryRunHandle::apply_to_request`.
+        let mut handle = registered_prepare_execution(&spec, &contract, &ctx)
+            .unwrap()
+            .expect("flux3 candle execution handle");
+        handle.apply_to_request(&mut req).unwrap();
+        assert_eq!((req.width, req.height), (128, 64));
+        assert!(req.memory.unwrap().stage_residency);
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+
+        // Mismatched reference_output canvas must still fail closed.
+        let mut mismatched = gen_core::GenerationRequest {
+            width: 128,
+            height: 64,
+            conditioning: vec![gen_core::Conditioning::Reference {
+                image: ref_img,
+                strength: None,
+            }],
+            extensions: gen_core::FamilyExtensions {
+                flux3: Some(gen_core::Flux3Extension {
+                    reference_output: Some(gen_core::flux3::references::ReferenceOutputSize {
+                        width: Some(256),
+                        height: Some(64),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bad_handle = registered_prepare_execution(&spec, &contract, &ctx)
+            .unwrap()
+            .expect("flux3 candle execution handle");
+        assert!(bad_handle.apply_to_request(&mut mismatched).is_err());
+        bad_handle
+            .finish(gen_core::MemoryRunOutcome::Canceled)
+            .unwrap();
+
+        // Route-derived lifetimes must also agree on three-stage denoiser shedding.
+        assert!(gen_core::ComponentLifetimes::from_residency_surface(
+            &crate::model::route_distilled().structure.residency
+        )
+        .shed_dit_before_decode());
+        assert!(gen_core::ComponentLifetimes::from_residency_surface(
+            &crate::model::route_base().structure.residency
+        )
+        .shed_dit_before_decode());
     }
 }

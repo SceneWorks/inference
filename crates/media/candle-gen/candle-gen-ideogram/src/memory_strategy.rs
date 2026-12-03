@@ -11,13 +11,18 @@ use candle_gen::gen_core::snapshot_inventory::{
 use candle_gen::gen_core::snapshot_source::{path_components, SceneWorksSnapshot, TierSources};
 use candle_gen::gen_core::{
     self, AdapterKind, GenerationMemory, GenerationRequest, LoadSpec, MemoryAssetFacts,
-    MemoryBackendRealization, MemoryComponentKind, MemoryComponentResidency, MemoryFormulaKind,
-    MemoryFormulaVariable, MemoryGeometry, MemoryLifecycleCapabilities, MemoryMode,
-    MemoryNumericTier, MemoryParameterRanges, MemoryPhase, MemoryPrerequisiteScope,
-    MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent, MemoryRunContext,
-    MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability,
-    MemoryStrategyPrerequisite, MemoryStrategySupport, MemoryWindowMaterialization, Precision,
-    Quant, TransformerComponent, WeightsSource,
+    MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryGeometry,
+    MemoryMode, MemoryNumericTier, MemoryPrerequisiteScope, MemoryProviderContract,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, Precision, PreparedMemoryExecution, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    TransformerComponent, WeightsSource,
 };
 use candle_gen::gen_core::{
     MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryBudget, MemoryCacheState,
@@ -1096,11 +1101,135 @@ fn production_calibration_identity(
         .map(|fingerprint| gen_core::MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
 }
 
-pub(crate) fn contract_from_receipt(
+const IDEOGRAM_DECODE_EDGES: &[u32] = &[DECODE_TILE_EDGE];
+const IDEOGRAM_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const IDEOGRAM_ATTENTION_CHUNKS: &[u32] = &[ATTENTION_CHUNK_SIZE];
+const IDEOGRAM_WINDOW_SIZES: &[u32] = &[TRANSFORMER_WINDOW_SIZE];
+const IDEOGRAM_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+const IDEOGRAM_PREREQUISITES: &[RoutePrerequisiteEdge] = &[
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedDecode,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedAttention,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedTransformerResidency,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+];
+const IDEOGRAM_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::OverlayBytes,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::AttentionChunkSize,
+    MemoryFormulaVariable::TransformerWindowSize,
+];
+
+/// Declarative [`RouteMemoryContractSpec`] for Candle Ideogram 4 routes (`SW-7013`).
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        backend: RouteMemoryBackendSpec::CANDLE_STAGED,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: IDEOGRAM_DECODE_EDGES,
+            overlaps: IDEOGRAM_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: IDEOGRAM_ATTENTION_CHUNKS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: IDEOGRAM_WINDOW_SIZES,
+            components: IDEOGRAM_WINDOW_COMPONENTS,
+            requires_deferred_materialization: false,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: IDEOGRAM_PREREQUISITES,
+        default_engagement_exclusions: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::AlwaysComponentPhaseEnvelope,
+            base_variables: IDEOGRAM_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::None,
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        pinned_load_shape: None,
+        lifecycle_phases_override: None,
+    }
+}
+
+fn route_for_id(provider_id: &str) -> gen_core::Result<gen_core::RouteRecord> {
+    match provider_id {
+        MODEL_ID => Ok(crate::route_quality()),
+        MODEL_ID_TURBO => Ok(crate::route_turbo()),
+        _ => Err(gen_core::Error::Unsupported(format!(
+            "unknown Ideogram provider {provider_id}"
+        ))),
+    }
+}
+
+pub(crate) fn snapshot_architecture_facts(
     provider_id: &str,
     spec: &LoadSpec,
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::standard_architecture_facts(&MEMORY_PROFILE, provider_id, spec)
+}
+
+pub(crate) fn receipt_runtime_facts(
+    spec: &LoadSpec,
     receipt: &IdeogramLoadReceipt,
-) -> MemoryProviderContract {
+) -> RouteMemoryRuntimeFacts {
     let mut resident_components = vec![MemoryResidentComponent {
         id: receipt.physical_identity(),
         kind: MemoryComponentKind::TransformerSubStack(TransformerComponent::Dit),
@@ -1145,13 +1274,48 @@ pub(crate) fn contract_from_receipt(
             residency: MemoryComponentResidency::WholeRender,
         });
     }
-    build_contract(
-        provider_id,
-        spec,
-        production_calibration_identity(spec, receipt),
-        receipt.components,
+    let transformer_bytes = receipt
+        .components
+        .conditional_transformer
+        .saturating_add(receipt.components.unconditional_transformer);
+    let overlay_bytes = resident_components
+        .iter()
+        .filter(|component| component.kind.is_auxiliary())
+        .fold(0_u64, |total, component| {
+            total.saturating_add(component.resident_bytes)
+        });
+    RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
+            base_bytes: receipt
+                .components
+                .text_encoder
+                .saturating_add(transformer_bytes)
+                .saturating_add(receipt.components.vae),
+            conditioning_bytes: receipt.components.text_encoder,
+            transformer_bytes,
+            decoder_bytes: receipt.components.vae,
+            overlay_bytes,
+        },
         resident_components,
-    )
+        replace_resident_components: true,
+        calibration_override: Some(production_calibration_identity(spec, receipt)),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn contract_from_receipt(
+    provider_id: &str,
+    spec: &LoadSpec,
+    receipt: &IdeogramLoadReceipt,
+) -> MemoryProviderContract {
+    route_for_id(provider_id)
+        .expect("Ideogram receipt captures known provider id")
+        .derive_memory_contract_with_overrides(
+            spec,
+            RouteMemoryDerivationMode::Production,
+            receipt_runtime_facts(spec, receipt),
+        )
+        .expect("Ideogram receipt contract derivation should succeed")
 }
 
 #[cfg(test)]
@@ -1159,63 +1323,38 @@ pub(crate) fn uncalibrated_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
-    if !matches!(provider_id, MODEL_ID | MODEL_ID_TURBO) {
-        return Err(gen_core::Error::Unsupported(format!(
-            "unknown Ideogram provider {provider_id}"
-        )));
-    }
-    Ok(build_contract(
-        provider_id,
+    route_for_id(provider_id)?.derive_memory_contract_with_overrides(
         spec,
-        // A hand-built contract proves no artifact, so it publishes no production identity.
-        None,
-        ComponentBytes::default(),
-        Vec::new(),
-    ))
+        RouteMemoryDerivationMode::Production,
+        RouteMemoryRuntimeFacts {
+            calibration_override: Some(None),
+            ..Default::default()
+        },
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn weights_free_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
-    if !matches!(provider_id, MODEL_ID | MODEL_ID_TURBO) {
-        return Err(gen_core::Error::Unsupported(format!(
-            "unknown Ideogram provider {provider_id}"
-        )));
-    }
-    // Ideogram ships q4, q8 and bf16 and nothing else. The refusal stays even though no tier is
-    // threaded into the contract any more: a witness built for a tier this family cannot ship would
-    // describe a route that does not exist.
+    let mut normalized = spec.clone();
+    normalized.resolved_route = Some(provider_id.to_owned());
+    normalized.quantize = None;
+    normalized.load_shape = gen_core::LoadShape::DeferredMaterialization;
     if spec.quantize == Some(Quant::Nvfp4) {
         return Err(gen_core::Error::Unsupported(
             "Ideogram has no NVFP4 tier".into(),
         ));
     }
-    let mut normalized = spec.clone();
-    normalized.resolved_route = Some(provider_id.to_owned());
-    normalized.quantize = None;
-    // The exhaustive registry witness must make rung four executable. Physical and surface
-    // contracts preserve their actual load shape; this weights-free catalog fixture selects the
-    // provider's deferred block-materialization route deliberately.
-    normalized.load_shape = gen_core::LoadShape::DeferredMaterialization;
-    Ok(build_contract(
-        provider_id,
-        &normalized,
-        // Weights-free: no snapshot was opened, so no artifact tier was proven and no production
-        // identity may be published. `validate_context`'s structural-estimate clause depends on
-        // exactly this — see [`candle_gen_sd3`]'s `weights_free_contract`, the same shape.
-        None,
-        ComponentBytes::default(),
-        Vec::new(),
-    ))
+    route_for_id(provider_id)?.weights_free_memory_contract(&normalized)
 }
 
+#[cfg(test)]
 pub(crate) fn weights_free_surface_contract(
     provider_id: &str,
     surface: &gen_core::MemoryContractSurfaceSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
-    // The selector NAMES a resolved tier, it does not prove one on disk — but a selector naming a
-    // tier this family does not ship still describes a route that does not exist, so it is refused.
     if surface.resolved_artifact_tier() == gen_core::MemoryContractSurfaceTier::Nvfp4 {
         return Err(gen_core::Error::Unsupported(
             "Ideogram has no NVFP4 tier".into(),
@@ -1224,14 +1363,7 @@ pub(crate) fn weights_free_surface_contract(
     let mut spec = surface.spec.clone();
     spec.resolved_route = Some(provider_id.to_owned());
     spec.quantize = None;
-    Ok(build_contract(
-        provider_id,
-        &spec,
-        // Weights-free, as above: a named tier is not a proven one.
-        None,
-        ComponentBytes::default(),
-        Vec::new(),
-    ))
+    route_for_id(provider_id)?.weights_free_memory_contract(&spec)
 }
 
 /// Activation dtype the loaded Ideogram 4 denoise trunk computes in. `pipeline.rs` pins
@@ -1274,135 +1406,6 @@ fn architecture_facts_from_snapshot(
         // Structurally absent: an image autoencoder has no frames-per-latent axis to declare.
         vae_temporal_scale: None,
         activation_dtype_width: af::dtype_width(ACTIVATION_DTYPE),
-    }
-}
-
-/// Assemble the provider contract.
-///
-/// `calibration` is decided by the CALLER, never here (sc-22732): only [`contract_from_receipt`]
-/// passes a production identity, because only a sealed [`IdeogramLoadReceipt`] proves the artifact
-/// it names. Every weights-free path passes `None`, which is the structural-estimate handshake
-/// [`validate_context`] holds those contracts to.
-fn build_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-    calibration: Option<gen_core::MemoryCalibrationIdentity>,
-    components: ComponentBytes,
-    resident_components: Vec<MemoryResidentComponent>,
-) -> MemoryProviderContract {
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let strategies = MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| MemoryStrategyCapability {
-            strategy,
-            support: match strategy {
-                MemoryStrategy::Resident
-                | MemoryStrategy::StagedResidency
-                | MemoryStrategy::BoundedDecode
-                | MemoryStrategy::BoundedAttention
-                | MemoryStrategy::BoundedTransformerResidency => MemoryStrategySupport::Implemented,
-            },
-            parameters: match strategy {
-                MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                    decode_tile_edges: vec![DECODE_TILE_EDGE],
-                    decode_overlaps: vec![DECODE_OVERLAP],
-                    ..Default::default()
-                },
-                MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                    attention_chunk_sizes: vec![ATTENTION_CHUNK_SIZE],
-                    ..Default::default()
-                },
-                MemoryStrategy::BoundedTransformerResidency => MemoryParameterRanges {
-                    transformer_window_sizes: vec![TRANSFORMER_WINDOW_SIZE],
-                    transformer_window_components: vec![TransformerComponent::Dit],
-                    ..Default::default()
-                },
-                _ => MemoryParameterRanges::default(),
-            },
-        })
-        .collect();
-    let transformer_bytes = components
-        .conditional_transformer
-        .saturating_add(components.unconditional_transformer);
-    let overlay_bytes = resident_components
-        .iter()
-        .filter(|component| component.kind.is_auxiliary())
-        .fold(0_u64, |total, component| {
-            total.saturating_add(component.resident_bytes)
-        });
-    MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: gen_core::standard_architecture_facts(
-            &MEMORY_PROFILE,
-            provider_id,
-            spec,
-        ),
-        provider_id: provider_id.to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: true,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-        strategies,
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: [
-            MemoryStrategy::BoundedDecode,
-            MemoryStrategy::BoundedAttention,
-            MemoryStrategy::BoundedTransformerResidency,
-        ]
-        .into_iter()
-        .map(|strategy| {
-            (
-                strategy,
-                MemoryStrategyPrerequisite::Rung {
-                    rung: MemoryStrategy::StagedResidency,
-                    scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-                },
-            )
-        })
-        .collect(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            decode_tiling: true,
-            attention_chunking: true,
-            transformer_window_materialization: true,
-        },
-        formula: MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases,
-            variables: vec![
-                MemoryFormulaVariable::AssetBytes,
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::BatchCount,
-                MemoryFormulaVariable::ConditioningTokenCount,
-                MemoryFormulaVariable::OverlayBytes,
-                MemoryFormulaVariable::DecodeTileArea,
-                MemoryFormulaVariable::AttentionChunkSize,
-                MemoryFormulaVariable::TransformerWindowSize,
-            ],
-            resident_components: resident_components.clone(),
-        },
-        calibration,
-        asset_facts: MemoryAssetFacts {
-            base_bytes: components
-                .text_encoder
-                .saturating_add(transformer_bytes)
-                .saturating_add(components.vae),
-            conditioning_bytes: components.text_encoder,
-            transformer_bytes,
-            decoder_bytes: components.vae,
-            overlay_bytes,
-        },
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
     }
 }
 
@@ -1660,7 +1663,10 @@ fn registered_tier_and_contract(
         // validates the exact provider/repository/revision/tier suffix. Physical contracts take
         // the stronger canonical-path branch below.
         validate_snapshot_path(root, route)?;
-        let expected = weights_free_contract(provider_id, spec)?;
+        let mut expected_spec = spec.clone();
+        expected_spec.resolved_route = Some(provider_id.to_owned());
+        expected_spec.quantize = None;
+        let expected = route_for_id(provider_id)?.weights_free_memory_contract(&expected_spec)?;
         if expected != *contract {
             return Err(gen_core::Error::Unsupported(format!(
                 "{provider_id}: caller contract differs from registry witness"
@@ -1817,10 +1823,11 @@ impl AdmissionRegistry {
         candle_gen::lock_recover(&self.inner).approved_context = None;
     }
 
-    fn begin(
+    fn begin_inner(
         &self,
         contract: &MemoryProviderContract,
         context: &MemoryRunContext,
+        require_pre_approved: bool,
     ) -> gen_core::Result<u64> {
         let mut state = candle_gen::lock_recover(&self.inner);
         if contract.provider_id != self.provider_id || state.active.is_some() {
@@ -1829,17 +1836,20 @@ impl AdmissionRegistry {
                 self.provider_id
             )));
         }
-        let approved = state.approved_context.take().ok_or_else(|| {
-            gen_core::Error::Unsupported(format!(
-                "{}: request skipped the safety handshake",
-                self.provider_id
-            ))
-        })?;
-        if approved != *context {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: context changed after safety approval",
-                self.provider_id
-            )));
+        match state.approved_context.take() {
+            Some(approved) if approved != *context => {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: context changed after safety approval",
+                    self.provider_id
+                )));
+            }
+            None if require_pre_approved => {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: request skipped the safety handshake",
+                    self.provider_id
+                )));
+            }
+            _ => {}
         }
         state.next_token = state.next_token.wrapping_add(1).max(1);
         let token = state.next_token;
@@ -1853,20 +1863,37 @@ impl AdmissionRegistry {
         Ok(token)
     }
 
-    fn configure(&self, token: u64, request: &GenerationRequest) -> gen_core::Result<()> {
+    fn begin_execution(
+        &self,
+        contract: &MemoryProviderContract,
+        context: &MemoryRunContext,
+    ) -> gen_core::Result<u64> {
+        self.begin_inner(contract, context, false)
+    }
+
+    fn configure_execution(
+        &self,
+        token: u64,
+        execution: &PreparedMemoryExecution,
+        request: &GenerationRequest,
+    ) -> gen_core::Result<()> {
         let mut state = candle_gen::lock_recover(&self.inner);
         let active = state.active.as_mut().ok_or_else(|| {
             gen_core::Error::Unsupported(format!(
-                "{}: memory scope is no longer active",
+                "{}: memory execution guard is no longer active",
                 self.provider_id
             ))
         })?;
-        let binding = RequestBinding::from_request(request)?;
+        let effective_memory = execution.effective_memory_for(request);
+        let mut binding = RequestBinding::from_request(request)?;
+        binding.memory = effective_memory;
         if active.token != token
-            || active.binding.is_some()
             || active.consumed
             || binding.geometry != active.context.geometry
-            || binding.memory != active.expected_memory
+            || !GenerationMemory::ladder_eq(
+                effective_memory.as_ref(),
+                active.expected_memory.as_ref(),
+            )
             || binding.use_pid != active.context.use_pid
             || binding.has_phases != active.context.has_phases
             || !carrier_matches_context(binding.carrier, &active.context)
@@ -1882,9 +1909,7 @@ impl AdmissionRegistry {
 
     pub(crate) fn consume_for_generate(&self, request: &GenerationRequest) -> gen_core::Result<()> {
         let mut state = candle_gen::lock_recover(&self.inner);
-        let constrained = request
-            .memory
-            .is_some_and(|memory| memory != GenerationMemory::default());
+        let constrained = !GenerationMemory::ladder_eq(request.memory.as_ref(), None);
         let Some(active) = state.active.as_mut() else {
             return if constrained {
                 Err(gen_core::Error::Unsupported(format!(
@@ -1907,23 +1932,6 @@ impl AdmissionRegistry {
         Ok(())
     }
 
-    fn finish(&self, token: u64) -> gen_core::Result<()> {
-        let mut state = candle_gen::lock_recover(&self.inner);
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.token == token)
-        {
-            state.active = None;
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: stale token cannot finish",
-                self.provider_id
-            )))
-        }
-    }
-
     fn abandon(&self, token: u64) {
         let mut state = candle_gen::lock_recover(&self.inner);
         if state
@@ -1936,126 +1944,57 @@ impl AdmissionRegistry {
     }
 }
 
-pub(crate) struct IdeogramMemoryScope {
-    core: candle_gen::request_scope::CandleRequestScopeCore,
-    admission: AdmissionRegistry,
-    token: u64,
-    finished: bool,
-}
-
-impl IdeogramMemoryScope {
-    pub(crate) fn new_bound(
-        provider_id: &'static str,
-        device: Device,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-        admission: AdmissionRegistry,
-    ) -> gen_core::Result<Self> {
-        let token = admission.begin(contract, context)?;
-        Ok(Self {
-            core: request_scope(provider_id, device, contract, context)?,
-            admission,
-            token,
-            finished: false,
-        })
-    }
-}
-
-impl MemoryRequestScope for IdeogramMemoryScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        self.core.configure_request(request)?;
-        self.admission.configure(self.token, request)
-    }
-
-    candle_gen::gen_core::delegate_memory_request_scope!(core);
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        self.core.finish(outcome)?;
-        self.admission.finish(self.token)?;
-        self.finished = true;
-        Ok(())
-    }
-}
-
-impl Drop for IdeogramMemoryScope {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.admission.abandon(self.token);
-        }
-    }
-}
-
-fn request_scope(
+pub(crate) fn prepare_bound_execution(
     provider_id: &'static str,
     device: Device,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<candle_gen::request_scope::CandleRequestScopeCore> {
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+    admission: AdmissionRegistry,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = gen_core::ComponentLifetimes::from_residency_surface(
+        &crate::route_quality().structure.residency,
+    );
+    let blocks = Ideogram4DitConfig::v4().num_layers;
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
         provider_id,
-        device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        Ideogram4DitConfig::v4().num_layers,
-        move |use_pid, edge, overlap| {
-            if use_pid {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{provider_id}: native bounded decode requires {DECODE_TILE_EDGE}/{DECODE_OVERLAP} and is unavailable for PiD"
-                )));
-            }
-            candle_gen::request_scope::validate_r2_decode_domain(
-                provider_id,
-                &gen_core::KL2D_FLUX2_TILING_LAW,
-                &[DECODE_TILE_EDGE],
-                DECODE_OVERLAP,
-                Some(edge),
-                Some(overlap),
+        device.clone(),
+        contract,
+        context,
+    )?
+    .with_component_lifetimes(Some(lifetimes))
+    .with_transformer_blocks(blocks)?;
+    let token = admission.begin_execution(contract, context)?;
+    let admission_for_apply = admission.clone();
+    let admission_for_cleanup = admission;
+    let sync_device = device;
+    Ok(Some(
+        plan.with_on_apply(move |execution, request| {
+            admission_for_apply.configure_execution(token, execution, request)
+        })
+        .into_handle_with_action(move |_| {
+            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
             )
-        },
-    )?;
-    if contract.engages(context.selection.strategy, MemoryStrategy::BoundedAttention) {
-        config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-    }
-    if contract.engages(
-        context.selection.strategy,
-        MemoryStrategy::BoundedTransformerResidency,
-    ) {
-        config.transformer_window = Some(TRANSFORMER_WINDOW_SIZE);
-    }
-    Ok(candle_gen::request_scope::CandleRequestScopeCore::new(
-        config,
+            .map_err(candle_gen::gen_core::Error::from);
+            admission_for_cleanup.abandon(token);
+            sync
+        }),
     ))
 }
 
-pub(crate) fn registered_begin_request(
+pub(crate) fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        provider_id,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
-}
-
-fn registered_scope(
-    provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    Ok(Some(Box::new(request_scope(
-        provider_id,
-        Device::Cpu,
-        contract,
-        context,
-    )?)))
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let safety = registered_safety_check(spec, contract, context);
+    if let MemorySafetyDecision::Reject { reason } = safety {
+        return Err(gen_core::Error::Unsupported(reason));
+    }
+    let admission = AdmissionRegistry::new(provider_id);
+    admission.approve(context)?;
+    prepare_bound_execution(provider_id, Device::Cpu, contract, context, admission)
 }
 
 pub(crate) fn registered_valid_fixture(
@@ -2073,7 +2012,7 @@ pub(crate) fn registered_valid_fixture(
     {
         return Ok(Vec::new());
     }
-    let exact_spec = weights_free_behavior_spec(&contract.provider_id, spec)?;
+    let exact_spec = weights_free_behavior_spec(&contract.provider_id, spec, contract.load_shape)?;
     let tier = physical_tier_hint(&exact_spec);
     for route in [
         MemoryBehaviorRoute {
@@ -2124,7 +2063,11 @@ pub(crate) fn registered_valid_fixture(
     Ok(Vec::new())
 }
 
-fn weights_free_behavior_spec(provider_id: &str, spec: &LoadSpec) -> gen_core::Result<LoadSpec> {
+fn weights_free_behavior_spec(
+    provider_id: &str,
+    spec: &LoadSpec,
+    load_shape: gen_core::LoadShape,
+) -> gen_core::Result<LoadSpec> {
     if !matches!(provider_id, MODEL_ID | MODEL_ID_TURBO) {
         return Err(gen_core::Error::Unsupported(format!(
             "unknown Ideogram provider {provider_id}"
@@ -2142,7 +2085,7 @@ fn weights_free_behavior_spec(provider_id: &str, spec: &LoadSpec) -> gen_core::R
     exact.resolved_route = Some(provider_id.to_owned());
     exact.precision = Precision::Bf16;
     exact.quantize = None;
-    exact.load_shape = gen_core::LoadShape::DeferredMaterialization;
+    exact.load_shape = load_shape;
     Ok(exact)
 }
 
@@ -2952,8 +2895,9 @@ mod tests {
         let context = context(&contract, MemoryMode::Edit, 2, None, false);
         let admission = AdmissionRegistry::new(MODEL_ID);
         admission.approve(&context).unwrap();
-        let mut scope =
-            IdeogramMemoryScope::new_bound(MODEL_ID, Device::Cpu, &contract, &context, admission)
+        let mut handle =
+            prepare_bound_execution(MODEL_ID, Device::Cpu, &contract, &context, admission)
+                .unwrap()
                 .unwrap();
         let image = gen_core::Image {
             width: 1,
@@ -2978,7 +2922,7 @@ mod tests {
             ..Default::default()
         };
         crossed.memory = contract.generation_memory(&context.selection);
-        assert!(scope.configure_request(&mut crossed).is_err());
+        assert!(handle.apply_to_request(&mut crossed).is_err());
     }
 
     #[test]
@@ -3007,27 +2951,29 @@ mod tests {
 
         admission.approve(&context).unwrap();
         {
-            let mut scope = IdeogramMemoryScope::new_bound(
+            let mut handle = prepare_bound_execution(
                 provider,
                 Device::Cpu,
                 &contract,
                 &context,
                 admission.clone(),
             )
+            .unwrap()
             .unwrap();
-            scope.configure_request(&mut request).unwrap();
+            handle.apply_to_request(&mut request).unwrap();
             admission.consume_for_generate(&request).unwrap();
-            scope.finish(MemoryRunOutcome::Complete).unwrap();
+            handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
         }
         admission.approve(&context).unwrap();
         drop(
-            IdeogramMemoryScope::new_bound(
+            prepare_bound_execution(
                 provider,
                 Device::Cpu,
                 &contract,
                 &context,
                 admission.clone(),
             )
+            .unwrap()
             .unwrap(),
         );
         admission.approve(&context).unwrap();

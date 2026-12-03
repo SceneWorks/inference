@@ -165,7 +165,7 @@ fn staged_peak_bounds_below_whole_model_sum() {
 /// the contract admits. Both render the same request, so a peak drop that comes with a changed image
 /// is a regression, not a saving.
 ///
-/// Driving it through `begin_memory_strategy_request` is the point: that is the seam the worker uses,
+/// Driving it through `prepare_memory_execution` is the point: that is the seam the worker uses,
 /// and until sc-18609 the loaded generator did not implement it at all, so an evidence run that set
 /// `req.memory` directly would have measured a mechanism no production route could select.
 ///
@@ -247,24 +247,24 @@ fn windowed_trunk_lowers_the_request_peak_and_preserves_the_render() {
         "the declared rung-4 route must be admitted by the loaded generator"
     );
     let mut windowed = request();
-    let mut scope = model
-        .begin_memory_strategy_request(&context)
-        .expect("rung 4 must open a request scope")
-        .expect("rung 4 must open a request scope");
-    scope.configure_request(&mut windowed).unwrap();
+    let mut handle = model
+        .prepare_memory_execution(&windowed, &context, None)
+        .expect("rung 4 must open an execution handle")
+        .expect("rung 4 must open an execution handle");
+    handle.apply_to_request(&mut windowed).unwrap();
     assert!(
         windowed
             .memory
-            .expect("the scope configures request memory")
+            .expect("the handle configures request memory")
             .stream_transformer_blocks,
         "the admitted selection must reach the block-plan lever"
     );
     reset_peak_memory();
     let selected = pixels(model.generate(&windowed, &mut |_| {}).expect("generate"));
     let selected_peak = get_peak_memory();
-    scope.finish(MemoryRunOutcome::Complete).unwrap();
-    // The scope borrows the generator, so it must be released before the generator is dropped.
-    drop(scope);
+    handle.finish(MemoryRunOutcome::Complete).unwrap();
+    // The handle borrows the generator, so it must be released before the generator is dropped.
+    drop(handle);
 
     println!(
         "Bernini rung-4 A/B (t2i 256^2 @ 4 steps): resident peak = {:.3} GiB, windowed peak = {:.3} GiB",

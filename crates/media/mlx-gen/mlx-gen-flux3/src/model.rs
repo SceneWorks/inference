@@ -138,12 +138,13 @@ pub fn route() -> RouteRecord {
                         ["qwen3_vl_4b"],
                         true,
                     ),
-                    ResidencyPhaseNode::new(ResidencyPhaseKind::Denoise, ["flux3_dit"], false),
+                    ResidencyPhaseNode::new(ResidencyPhaseKind::Denoise, ["flux3_dit"], true),
                     ResidencyPhaseNode::new(ResidencyPhaseKind::Decode, ["flux3_ae"], false),
                 ],
                 supports_sequential_offload: true,
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::flux3_memory_contract_spec(true)),
             weight_plan: WeightPlanDeclaration {
                 source_kind: WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[
@@ -196,9 +197,10 @@ pub fn route() -> RouteRecord {
                 crate::memory_strategy::REFERENCE_WORKSPACE_REGISTRATION.reference_workspace_bytes,
             )
             .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(crate::memory_strategy::MEMORY_CONTRACT_FIXTURE)
-            .with_memory_behavior_registration(
-                crate::memory_strategy::MEMORY_BEHAVIOR_REGISTRATION,
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
+            .with_memory_load_validation(crate::memory_strategy::validate_load)
+            .with_memory_execution_registration(
+                crate::memory_strategy::MEMORY_EXECUTION_REGISTRATION,
             ),
     }
 }
@@ -217,6 +219,7 @@ pub fn route_base() -> RouteRecord {
     r.structure.weight_plan.plan = Some(crate::weight_plan::flux3_weight_plan(
         gen_core::flux3::BASE_MODEL_ID,
     ));
+    r.structure.memory_contract = Some(crate::memory_strategy::flux3_memory_contract_spec(false));
     r.defaults.steps = Some(gen_core_flux3::BASE_DEFAULT_STEPS);
     r.defaults.guidance = Some(gen_core_flux3::BASE_DEFAULT_GUIDANCE);
     r.bindings =
@@ -226,9 +229,10 @@ pub fn route_base() -> RouteRecord {
                     .reference_workspace_bytes,
             )
             .with_memory_registration(crate::memory_strategy::BASE_MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(crate::memory_strategy::BASE_MEMORY_CONTRACT_FIXTURE)
-            .with_memory_behavior_registration(
-                crate::memory_strategy::BASE_MEMORY_BEHAVIOR_REGISTRATION,
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
+            .with_memory_load_validation(crate::memory_strategy::validate_load)
+            .with_memory_execution_registration(
+                crate::memory_strategy::BASE_MEMORY_EXECUTION_REGISTRATION,
             );
     r
 }
@@ -700,14 +704,18 @@ fn checked_completion<T>(cancel: &gen_core::CancelFlag, value: T) -> Result<T> {
 impl Flux3Klein {
     fn staged_images(
         &self,
+        driver: &mlx_gen::ResidencyStageDriver<'_, Flux3TextEncoder, Heavy>,
         req: &GenerationRequest,
         prepared: Option<&PreparedReferences>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<gen_core::Image>> {
-        self.residency.run_staged_request_scoped_with_prepare(
-            true,false,&req.cancel,false,on_progress,
-            Some(||self.synchronize_image()),
-            |progress|self.effective_params(req,progress),
+        let staged = driver.stage_residency();
+        driver.run_three_phase_with_prepare(
+            &req.cancel,
+            false,
+            on_progress,
+            Some(|| self.synchronize_image()),
+            |progress| self.effective_params(req, staged, progress),
             |te:&Flux3TextEncoder,params:GenerationParams| ->Result<(TextConditioning,Option<TextConditioning>,GenerationParams)> {
                 let text=te.encode(&params.prompt)?;
                 let encode_neg=gen_core_flux3::base_requires_negative_prompt(params.guidance,params.pag.as_ref());
@@ -763,10 +771,10 @@ impl Flux3Klein {
     fn effective_params(
         &self,
         req: &GenerationRequest,
+        staged: bool,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationParams> {
-        let staged = stage_residency_for(&self.spec, req);
-        let outcome=self.upsampler.with_prompt_upsampling(
+        let outcome = self.upsampler.with_prompt_upsampling(
             req.enhance_prompt,staged,&req.cancel,
             || {
                 let dir=self.upsampler_dir.as_ref().ok_or_else(||gen_core::Error::Unsupported(
@@ -798,7 +806,16 @@ impl Flux3Klein {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationReport> {
-        let result = self.generate_inner(req, on_progress);
+        self.generate_impl_with_execution(req, None, on_progress)
+    }
+
+    fn generate_impl_with_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<GenerationReport> {
+        let result = self.generate_inner(req, execution, on_progress);
         if result.is_err() {
             match self.upsampler.cleanup_pending() {
                 Ok(false)=>if let Err(cleanup)=self.upsampler.release_cached(
@@ -815,6 +832,7 @@ impl Flux3Klein {
     fn generate_inner(
         &self,
         req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationReport> {
         self.validate_impl(req)?;
@@ -831,22 +849,28 @@ impl Flux3Klein {
                 references::request_output(req),
             )?)
         };
+        let lifetimes = crate::memory_strategy::component_lifetimes(self.descriptor.id)?;
+        let driver = self.residency.stage_driver(
+            execution,
+            lifetimes,
+            stage_residency_for(&self.spec, req),
+            false,
+        )?;
+        let staged = driver.stage_residency();
         self.image_execution_fence.before_execution(
             mlx_rs::Stream::task_local_or_default(),
             synchronize_image_stream,
         )?;
         // Preparation belongs to the exclusive request lifecycle. In particular a staged
         // request must evict a reused resident pair before the optional VLM runs.
-        let images = if stage_residency_for(&self.spec, req) {
-            self.staged_images(req, prepared.as_ref(), on_progress)?
+        let images = if staged {
+            self.staged_images(&driver, req, prepared.as_ref(), on_progress)?
         } else {
-            self.residency.run_request_scoped_with_prepare(
-            stage_residency_for(&self.spec, req),
-            false,
-            &req.cancel,
-            false,
-            on_progress,
-            |on_progress| self.effective_params(req,on_progress),
+            driver.run_two_phase_with_prepare(
+                &req.cancel,
+                false,
+                on_progress,
+                |on_progress| self.effective_params(req, staged, on_progress),
             |te: &Flux3TextEncoder,
              params: GenerationParams|
              -> Result<(TextConditioning, Option<TextConditioning>, GenerationParams)> {
@@ -1005,14 +1029,13 @@ impl Generator for Flux3Klein {
         crate::memory_strategy::safety_check(&self.spec, &self.memory_strategy, context)
     }
 
-    /// The registered executable seam on the loaded generator: the scope's `configure_request`
-    /// writes the admitted `GenerationMemory` onto the request, which [`Self::generate`] honours
-    /// through `Residency::run_request_scoped`.
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::registered_begin_request(&self.spec, &self.memory_strategy, context)
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(&self.spec, &self.memory_strategy, context)
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
@@ -1042,6 +1065,21 @@ impl Generator for Flux3Klein {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        _observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+            let _ = gen_core_flux3::references::ReferenceExecutionPlan::new(exec.geometry)
+                .validate_admitted_request(req)?;
+        }
         mlx_gen::image_execution::complete_image_report_attempt(
             self.descriptor(),
             &req.cancel,
@@ -1064,7 +1102,7 @@ impl Generator for Flux3Klein {
                 );
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_with_report_observed(req, &mut progress)
+                self.generate_with_report_observed_with_execution(req, execution, &mut progress)
             },
         )
     }
@@ -1086,7 +1124,15 @@ impl Flux3Klein {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationReport> {
-        let mut report = self.generate_impl(req, on_progress)?;
+        self.generate_with_report_observed_with_execution(req, None, on_progress)
+    }
+    fn generate_with_report_observed_with_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationReport> {
+        let mut report = self.generate_impl_with_execution(req, execution, on_progress)?;
         report.adapter_apply_reports = self.adapter_reports.clone();
         Ok(report)
     }

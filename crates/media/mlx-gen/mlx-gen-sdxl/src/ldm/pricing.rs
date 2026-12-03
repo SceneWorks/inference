@@ -420,8 +420,7 @@ pub(crate) struct PricingAlias {
 }
 impl FusedHeaderSource {
     pub(crate) fn read(path: &std::path::Path) -> Result<Self> {
-        let raw = mlx_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(path)
-            .map_err(|error| Error::Msg(error.to_string()))?;
+        let raw = mlx_gen::ios_pricing::inventory::HeaderInventory::read_raw(path)?;
         Self::from_headers(raw)
     }
     pub(crate) fn from_headers(raw: Vec<SafetensorsTensorHeader>) -> Result<Self> {

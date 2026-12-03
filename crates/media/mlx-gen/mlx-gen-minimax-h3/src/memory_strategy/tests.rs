@@ -1,7 +1,8 @@
 use super::*;
 use mlx_gen::gen_core::{
-    MemoryBudget, MemoryCacheState, MemoryProviderContract, MemoryRunOutcome, MemorySelection,
-    MemoryStrategyParameters, Precision, ProviderRegistryBuilder,
+    MemoryBackendRealization, MemoryBudget, MemoryCacheState, MemoryFormulaKind,
+    MemoryProviderContract, MemoryRunOutcome, MemorySelection, MemoryStrategyParameters, Precision,
+    ProviderRegistryBuilder,
 };
 use mlx_gen::GenerationRequest;
 use std::path::Path;
@@ -813,7 +814,7 @@ fn resolved_contract_is_declared_and_not_the_compatibility_default() {
     assert!(contract.lifecycle.synchronized_phase_release);
 }
 
-/// The registration is wired end to end: removing any one of the three lines, or misspelling
+/// The registration is wired end to end: removing any one of the lines, or misspelling
 /// the provider id on any of them, fails `build()`.
 #[test]
 fn the_three_memory_registrations_are_present_and_id_matched() {
@@ -826,15 +827,13 @@ fn the_three_memory_registrations_are_present_and_id_matched() {
                 .any(|r| r.provider_id == MODEL_ID),
         ),
         (
-            "contract fixture",
-            registry
-                .memory_contract_fixture_registrations()
-                .any(|r| r.provider_id == MODEL_ID),
+            "route memory contract",
+            crate::model::route().structure.memory_contract.is_some(),
         ),
         (
-            "behavior",
+            "execution",
             registry
-                .memory_behavior_registrations()
+                .memory_execution_registrations()
                 .any(|r| r.provider_id == MODEL_ID),
         ),
     ] {
@@ -862,21 +861,18 @@ fn the_three_memory_registrations_are_present_and_id_matched() {
 fn contract_reports_its_own_provider_id() {
     assert_eq!(declared().provider_id, MODEL_ID);
     assert_eq!(MEMORY_REGISTRATION.provider_id, MODEL_ID);
-    assert_eq!(MEMORY_CONTRACT_FIXTURE.provider_id, MODEL_ID);
-    assert_eq!(MEMORY_BEHAVIOR.provider_id, MODEL_ID);
+    assert_eq!(crate::model::route().route_id, MODEL_ID);
+    assert_eq!(MEMORY_EXECUTION.provider_id, MODEL_ID);
 }
 
 // --- AC2 + AC3: weights-free conformance drives every implemented rung ----------------------
 
 /// The shipped registry conformance, run in this crate's own default lane rather than only in
-/// the catalog. It resolves the **fixture** contract, then for every optimized rung declared
-/// `Implemented` it drives `valid_fixtures` → `safety_check` → `begin_request` →
-/// `configure_request` → `enter_phase` → `leave_phase` → `finish`, and proves the safety check
-/// is blind to none of the calibration ABI, fingerprint, load shape, numeric tier or budget.
+/// the catalog.
 #[test]
 fn registry_conformance_drives_every_implemented_rung_weights_free() {
     let registry = crate::provider_registry().expect("registry");
-    gen_core_testkit::memory_strategy_registry_conformance(&registry, &weightless_spec());
+    gen_core_testkit::memory_execution_registry_conformance(&registry, &weightless_spec());
 }
 
 /// The fixture contract is genuinely weights-free: zero asset facts, no filesystem traversal,
@@ -884,7 +880,7 @@ fn registry_conformance_drives_every_implemented_rung_weights_free() {
 #[test]
 fn fixture_contract_is_weights_free_and_matches_the_route_declaration() {
     let spec = weightless_spec();
-    let fixture = (MEMORY_CONTRACT_FIXTURE.contract)(&spec).expect("fixture contract");
+    let fixture = weights_free_contract(&spec).expect("fixture contract");
     assert_eq!(fixture.asset_facts, MemoryAssetFacts::default());
     let production = (MEMORY_REGISTRATION.contract)(&spec).expect("production contract");
     assert_eq!(fixture.strategies, production.strategies);
@@ -948,9 +944,9 @@ fn staged_residency_reaches_the_generators_own_validator() {
             "{strategy:?} must admit its own legal geometry"
         );
 
-        let mut scope = registered_begin_request(&spec, &contract, &context)
-            .expect("begin_request")
-            .expect("scope");
+        let mut handle = registered_prepare_execution(&spec, &contract, &context)
+            .expect("prepare_execution")
+            .expect("handle");
         let mut request = GenerationRequest {
             prompt: "a slow pan across a rainy street at night".into(),
             width: FIXTURE_WIDTH,
@@ -958,7 +954,7 @@ fn staged_residency_reaches_the_generators_own_validator() {
             frames: Some(FIXTURE_FRAMES),
             ..Default::default()
         };
-        scope.configure_request(&mut request).expect("configure");
+        handle.apply_to_request(&mut request).expect("apply");
         assert_eq!(
             request.memory.is_some_and(|memory| memory.stage_residency),
             expect_staged,
@@ -967,14 +963,14 @@ fn staged_residency_reaches_the_generators_own_validator() {
         crate::model::validate_request(&caps, &request).unwrap_or_else(|error| {
             panic!("{strategy:?} produced a request the generator rejects: {error}")
         });
-        scope.finish(MemoryRunOutcome::Complete).expect("finish");
+        handle.finish(MemoryRunOutcome::Complete).expect("finish");
     }
 }
 
 // --- sc-18660 AC4: rung 2 is REACHABLE, not merely declared --------------------------------
 
-/// **The whole rung-2 chain, executed.** Contract → selection → `safety_check` → scope →
-/// `configure_decode` → `GenerationRequest.memory` → the pipeline's own reader.
+/// **The whole rung-2 chain, executed.** Contract → selection → `safety_check` → handle →
+/// `on_configure_decode` → `GenerationRequest.memory` → the pipeline's own reader.
 ///
 /// The chain ends at [`crate::pipeline::decode_tiling_for`], which is the function
 /// `MiniMaxH3::decode_video` calls. Nothing here asserts that a *default* arrived — the
@@ -1022,21 +1018,25 @@ fn bounded_decode_reaches_the_decode_call_through_the_request() {
         "rung 2 must admit its own published geometry"
     );
 
-    let mut scope = registered_begin_request(&spec, &contract, &context)
-        .expect("begin_request")
-        .expect("scope");
-    // The scope's own decode hook admits it — this is the seam registry conformance drives.
-    scope
-        .configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, context.geometry)
-        .expect("the published geometry must configure");
-    // …and refuses a budgeted substitute, which is the direction that carries information.
-    let refused = scope
-        .configure_decode(128, 32, context.geometry)
-        .expect_err("a smaller tile must be refused, not silently clamped");
-    assert!(
-        refused.to_string().contains("output-correctness"),
-        "the refusal must name WHY the geometry is pinned, got: {refused}"
-    );
+    let mut handle = registered_prepare_execution(&spec, &contract, &context)
+        .expect("prepare_execution")
+        .expect("handle");
+    // The observer's own decode hook admits it — this is the seam registry conformance drives.
+    {
+        use mlx_gen::gen_core::PhaseObserver;
+        let mut observer = super::routes::execution_observer(handle.execution());
+        observer
+            .on_configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, context.geometry)
+            .expect("the published geometry must configure");
+        // …and refuses a budgeted substitute, which is the direction that carries information.
+        let refused = observer
+            .on_configure_decode(128, 32, context.geometry)
+            .expect_err("a smaller tile must be refused, not silently clamped");
+        assert!(
+            refused.to_string().contains("output-correctness"),
+            "the refusal must name WHY the geometry is pinned, got: {refused}"
+        );
+    }
 
     let mut request = GenerationRequest {
         prompt: "a slow pan across a rainy street at night".into(),
@@ -1045,7 +1045,7 @@ fn bounded_decode_reaches_the_decode_call_through_the_request() {
         frames: Some(FIXTURE_FRAMES),
         ..Default::default()
     };
-    scope.configure_request(&mut request).expect("configure");
+    handle.apply_to_request(&mut request).expect("apply");
     let memory = request
         .memory
         .expect("a rung-2 request carries a memory block");
@@ -1068,7 +1068,7 @@ fn bounded_decode_reaches_the_decode_call_through_the_request() {
         (tiling.overlap_height, tiling.overlap_width),
         (DECODE_OVERLAP as i32, DECODE_OVERLAP as i32)
     );
-    scope.finish(MemoryRunOutcome::Complete).expect("finish");
+    handle.finish(MemoryRunOutcome::Complete).expect("finish");
 }
 
 /// **The reader is not a constant folder.** A hand-built block naming an unadmitted geometry —
@@ -3042,4 +3042,41 @@ fn production_calibration_fingerprints_are_pinned() {
         ]
     );
     assert_eq!(production_calibration_fingerprint(&weightless_spec()), None);
+}
+
+#[test]
+fn route_and_registry_memory_contract_for_route_match_contract_for_with_fp32_and_snapshot_config() {
+    let preset = crate::dit::config::MiniMaxH3DitConfig::default();
+    let mutated_dir = tempfile::tempdir().unwrap();
+    let mut mutated = dit_config_json(&preset);
+    mutated["num_layers"] = serde_json::json!(7);
+    mutated["attention_head_dim"] = serde_json::json!(160);
+    let mut spec = spec_for_dit_config(mutated_dir.path(), &mutated);
+    spec.precision = Precision::Fp32;
+
+    let registry = crate::register_providers(ProviderRegistryBuilder::new())
+        .build()
+        .unwrap();
+    let expected = contract_for(&spec).unwrap();
+    let from_route = crate::model::route()
+        .memory_contract_for_route(&spec)
+        .unwrap();
+    let from_registry_route = registry
+        .memory_contract_for_route(crate::MODEL_ID, &spec)
+        .unwrap()
+        .unwrap();
+    let from_registry_strategy = registry
+        .memory_strategy_contract(crate::MODEL_ID, &spec)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(expected.architecture_facts.transformer_blocks, Some(7));
+    assert_eq!(expected.architecture_facts.head_dim, Some(160));
+    assert_eq!(
+        expected.architecture_facts.activation_dtype_width,
+        Some(mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH)
+    );
+    assert_eq!(from_route, expected);
+    assert_eq!(from_registry_route, expected);
+    assert_eq!(from_registry_strategy, expected);
 }

@@ -115,6 +115,7 @@ pub fn route() -> RouteRecord {
                 supports_auto_duration: false,
                 supports_generated_keyframes: false,
             },
+            memory_contract: Some(crate::memory_strategy::ltx_2_3_memory_contract_spec()),
             ..Default::default()
         },
         limits: ProductLimits {
@@ -141,11 +142,9 @@ pub fn route() -> RouteRecord {
         },
         bindings: RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
             .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_fixture(
-                crate::memory_strategy::memory_contract_surface_specs,
-                crate::memory_strategy::weights_free_memory_strategy_contract,
-            )
-            .with_memory_behavior_registration(crate::memory_strategy::MEMORY_BEHAVIOR),
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
+            .with_memory_load_validation(crate::memory_strategy::validate_load)
+            .with_memory_execution_registration(crate::memory_strategy::MEMORY_EXECUTION),
     }
 }
 
@@ -181,12 +180,16 @@ pub fn route_25() -> RouteRecord {
         supports_generated_keyframes: true,
     };
     out.structure.weight_plan.plan = Some(crate::weight_plan::ltx_2_5_weight_plan());
+    out.structure.memory_contract =
+        Some(crate::memory_strategy_2_5::ltx_2_5_memory_contract_spec());
     out.limits.supported_steps = StepSupport::Exact(vec![crate::pipeline::NATIVE_STEPS, 30]);
     out.bindings =
         RouteBindings::generator(descriptor_25, |spec| load_25(spec).map_err(Into::into))
             .with_memory_registration(crate::memory_strategy_2_5::LTX_2_5_MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(crate::memory_strategy_2_5::LTX_2_5_MEMORY_FIXTURE)
-            .with_memory_behavior_registration(crate::memory_strategy_2_5::LTX_2_5_MEMORY_BEHAVIOR);
+            .with_memory_runtime_facts(crate::memory_strategy_2_5::runtime_facts)
+            .with_memory_execution_registration(
+                crate::memory_strategy_2_5::LTX_2_5_MEMORY_EXECUTION,
+            );
     out
 }
 

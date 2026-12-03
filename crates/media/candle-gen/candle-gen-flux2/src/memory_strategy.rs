@@ -9,14 +9,22 @@ use crate::config::{Flux2Variant, FLUX2_DEV_ID, FLUX2_KLEIN_9B_ID};
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::{
     self, GenerationMemory, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
-    MemoryBackendRealization, MemoryCalibrationIdentity, MemoryComponentKind,
-    MemoryComponentResidency, MemoryFormulaKind, MemoryFormulaVariable, MemoryGeometry,
-    MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier, MemoryParameterRanges, MemoryPhase,
-    MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategyCapability, MemoryStrategyPrerequisite, MemoryStrategySupport,
-    MemoryWindowMaterialization, PerComponentBytes, Precision, Quant, TransformerComponent,
-    WeightsSource,
+    MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryGeometry,
+    MemoryMode, MemoryNumericTier, MemoryPrerequisiteScope, MemoryProviderContract,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, PerComponentBytes, Precision, PreparedMemoryExecution, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RoutePrerequisiteEdge, RoutePrerequisiteEmission, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    TransformerComponent, WeightsSource,
+};
+#[cfg(test)]
+use candle_gen::gen_core::{
+    MemoryFormulaKind, MemoryStrategyCapability, MemoryStrategySupport, PhaseObserver,
 };
 use std::sync::{Arc, Mutex};
 
@@ -77,7 +85,6 @@ pub const KLEIN_CALIBRATION_FINGERPRINT: &str = "flux2-klein-cuda-shared-ladder-
 
 #[derive(Clone, Copy)]
 struct ProviderProfile {
-    provider_id: &'static str,
     decode_tile_edges: &'static [u32],
     decode_overlaps: &'static [u32],
     base_transformer_blocks: u32,
@@ -87,14 +94,12 @@ struct ProviderProfile {
 fn profile(provider_id: &str) -> gen_core::Result<ProviderProfile> {
     match provider_id {
         FLUX2_DEV_ID => Ok(ProviderProfile {
-            provider_id: FLUX2_DEV_ID,
             decode_tile_edges: DECODE_TILE_EDGES,
             decode_overlaps: DECODE_OVERLAPS,
             base_transformer_blocks: BASE_TRANSFORMER_BLOCKS,
             calibration_fingerprint: CALIBRATION_FINGERPRINT,
         }),
         FLUX2_KLEIN_9B_ID => Ok(ProviderProfile {
-            provider_id: FLUX2_KLEIN_9B_ID,
             decode_tile_edges: KLEIN_DECODE_TILE_EDGES,
             decode_overlaps: KLEIN_DECODE_OVERLAPS,
             base_transformer_blocks: KLEIN_BASE_TRANSFORMER_BLOCKS,
@@ -611,26 +616,141 @@ fn selected_vision_tower_bytes(
     )
 }
 
-pub(crate) fn composed_provider_contract_for(
+const FLUX2_ATTENTION_CHUNKS: &[u32] = &[ATTENTION_CHUNK_SIZE];
+const FLUX2_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+const FLUX2_PREREQUISITES: &[RoutePrerequisiteEdge] = &[
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedDecode,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedAttention,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedTransformerResidency,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+];
+const FLUX2_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::OverlayBytes,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::AttentionChunkSize,
+    MemoryFormulaVariable::TransformerWindowSize,
+];
+
+pub(crate) fn memory_contract_spec(variant: Flux2Variant) -> RouteMemoryContractSpec {
+    let profile = profile(variant.id()).expect("valid FLUX.2 variant profile");
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        backend: RouteMemoryBackendSpec::CANDLE_STAGED,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: profile.decode_tile_edges,
+            overlaps: profile.decode_overlaps,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: FLUX2_ATTENTION_CHUNKS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: FLUX2_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::AllowSingleControlOrIpNoAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: FLUX2_PREREQUISITES,
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::AlwaysComponentPhaseEnvelope,
+            base_variables: FLUX2_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(profile.calibration_fingerprint),
+            production_default: RouteCalibrationSource::Fixed(profile.calibration_fingerprint),
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+pub(crate) fn snapshot_architecture_facts(
+    variant_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::resolved_snapshot_root(spec)
+        .map(|root| architecture_facts_from_snapshot(variant_id, root, spec))
+        .unwrap_or_default()
+}
+
+pub(crate) fn validate_load(provider_id: &'static str, spec: &LoadSpec) -> gen_core::Result<()> {
+    let variant = match provider_id {
+        FLUX2_DEV_ID => Flux2Variant::Dev,
+        FLUX2_KLEIN_9B_ID => Flux2Variant::Klein9b,
+        _ => {
+            return Err(gen_core::Error::Unsupported(format!(
+                "unknown FLUX.2 memory provider {provider_id}"
+            )))
+        }
+    };
+    crate::validate_load_spec(variant, spec).map(|_| ())
+}
+
+fn composed_runtime_facts(
     provider_id: &str,
     spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    let profile = profile(provider_id)?;
-    // Klein accepts imported single-file weights since sc-21485 (the universal BFL/NVFP4 single
-    // file); the File pricing arm below covers both variants. The remaining klein File refusal —
-    // a load-time Q4/Q8 fold over the pre-quantized source — lives in `validate_load_spec`, which
-    // `provider_contract_for` already routes through, so the loader and this contract refuse the
-    // same specs with the same message.
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let _profile = profile(provider_id)?;
     let streamable = streamable(spec);
     let mut components = match &spec.weights {
         WeightsSource::Dir(root) => {
-            // Every snapshot component is priced the way the File arm below already prices its
-            // own: at the width this pipeline MATERIALIZES it, not at its on-disk encoding.
-            // `lib.rs` pins `dtype: DType::F32` for every FLUX.2 component
-            // ([`COMPUTE_DTYPE_BYTES`]), so a bf16 snapshot DiT and VAE cost twice their on-disk
-            // bytes once resident; the raw `PerComponentBytes::from_spec_subdirs` sum this
-            // replaced under-priced both by exactly 2x while the text encoder beside them was
-            // already f32/quant-priced — one contract, two different bases (epic SC-22657, E1).
             let quant = resolved_quant(spec)?;
             let text_encoder_quant = (provider_id == FLUX2_DEV_ID).then_some(quant).flatten();
             PerComponentBytes {
@@ -646,14 +766,6 @@ pub(crate) fn composed_provider_contract_for(
                     "snapshot transformer",
                     false,
                 )?,
-                // The WHOLE `vae/` component, encoder half included, on both ids. `Flux2Vae::new`
-                // (t2i, `load_heavy_seq` / the resident load) is decode-only, but the edit and
-                // control providers that compose this very same contract — `edit_provider.rs` for
-                // dev AND klein, `control_provider.rs` for dev — build `Flux2Vae::new_with_encoder`
-                // (`encoder.*` + `quant_conv`) from the same source, and a `MemoryProviderContract`
-                // carries no route discriminator. Same policy as `selected_vision_tower_bytes`: of
-                // the two available errors, over-declaring the encoder half on t2i is a
-                // conservative fit while omitting it on edit / control is a false admit (E3).
                 vae: snapshot_component_bytes(&root.join("vae"), None, "snapshot VAE", false)?,
             }
         }
@@ -670,11 +782,6 @@ pub(crate) fn composed_provider_contract_for(
                 )?,
                 dit: spec.read_file_unchanged_if_prepared(dit, |p| {
                     if provider_id == FLUX2_KLEIN_9B_ID {
-                        // The klein universal single file is consumed through the shared
-                        // logical-weight plan, so it is PRICED from that plan — see
-                        // `klein_planned_dit_bytes` for why the header sum cannot express NVFP4.
-                        // `quant` is always `None` here: `validate_load_spec` refuses a Q4/Q8 fold
-                        // over a pre-quantized klein source before this contract is composed.
                         klein_planned_dit_bytes(
                             p,
                             &Flux2Variant::Klein9b.config(),
@@ -686,7 +793,6 @@ pub(crate) fn composed_provider_contract_for(
                         price_planned_dit(p, &cfg, &klein_pricing_residency(), &mapping)
                     }
                 })?,
-                // Whole component, encoder half included — see the Dir arm above.
                 vae: f32_or_packed_component_bytes(
                     &base.join("vae"),
                     None,
@@ -697,13 +803,7 @@ pub(crate) fn composed_provider_contract_for(
             }
         }
     };
-    // An explicit encoder is a load-bearing authored selection, so price the same route-specific,
-    // contract-validated tensor surface the concrete loader materializes. Raw direct-shard sums can
-    // include a complete alternate snapshot's unused visual tower, unloaded decoder tail, or other
-    // unrelated tensors and would make the fit gate disagree with the admitted runtime.
     let base = gen_core::require_base_snapshot(spec, provider_id)?;
-    // The same variant selection the loader makes: it picks the `Flux2Config` the transformer is
-    // built from, so it also picks the geometry this contract is allowed to publish.
     let variant = match provider_id {
         FLUX2_DEV_ID => Flux2Variant::Dev,
         FLUX2_KLEIN_9B_ID => Flux2Variant::Klein9b,
@@ -746,107 +846,7 @@ pub(crate) fn composed_provider_contract_for(
         .iter()
         .map(|component| component.resident_bytes)
         .sum();
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let strategies = MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| MemoryStrategyCapability {
-            strategy,
-            support: if strategy == MemoryStrategy::BoundedTransformerResidency && !streamable {
-                MemoryStrategySupport::Missing
-            } else {
-                MemoryStrategySupport::Implemented
-            },
-            parameters: match strategy {
-                MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                    decode_tile_edges: profile.decode_tile_edges.to_vec(),
-                    decode_overlaps: profile.decode_overlaps.to_vec(),
-                    ..Default::default()
-                },
-                MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                    attention_chunk_sizes: vec![ATTENTION_CHUNK_SIZE],
-                    ..Default::default()
-                },
-                MemoryStrategy::BoundedTransformerResidency if streamable => {
-                    MemoryParameterRanges {
-                        transformer_window_sizes: TRANSFORMER_WINDOW_SIZES.to_vec(),
-                        transformer_window_components: vec![TransformerComponent::Dit],
-                        ..Default::default()
-                    }
-                }
-                _ => MemoryParameterRanges::default(),
-            },
-        })
-        .collect();
-
-    Ok(MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: gen_core::standard_architecture_facts(
-            &MEMORY_PROFILE,
-            variant.id(),
-            spec,
-        ),
-        provider_id: profile.provider_id.to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: true,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-        strategies,
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        // This provider's constrained implementations load request-scoped phases. The explicit
-        // edge is realization-owned, not an assumption made by the shared ladder.
-        additional_prerequisites: [
-            MemoryStrategy::BoundedDecode,
-            MemoryStrategy::BoundedAttention,
-            MemoryStrategy::BoundedTransformerResidency,
-        ]
-        .into_iter()
-        .map(|strategy| {
-            (
-                strategy,
-                MemoryStrategyPrerequisite::Rung {
-                    rung: MemoryStrategy::StagedResidency,
-                    scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-                },
-            )
-        })
-        .collect(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            // The hook is implemented, but each provider's sole 1024px production candidate is
-            // full-edge and therefore does not spatially partition the representative cell.
-            decode_tiling: true,
-            attention_chunking: true,
-            transformer_window_materialization: streamable,
-        },
-        formula: MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases,
-            variables: vec![
-                MemoryFormulaVariable::AssetBytes,
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::BatchCount,
-                MemoryFormulaVariable::ConditioningTokenCount,
-                MemoryFormulaVariable::OverlayBytes,
-                MemoryFormulaVariable::DecodeTileArea,
-                MemoryFormulaVariable::AttentionChunkSize,
-                MemoryFormulaVariable::TransformerWindowSize,
-            ],
-            resident_components,
-        },
-        calibration: Some(MemoryCalibrationIdentity::new(
-            profile.calibration_fingerprint,
-            spec.load_shape,
-        )),
+    Ok(RouteMemoryRuntimeFacts {
         asset_facts: MemoryAssetFacts {
             base_bytes: components
                 .text_encoder
@@ -857,25 +857,41 @@ pub(crate) fn composed_provider_contract_for(
             decoder_bytes: components.vae,
             overlay_bytes,
         },
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
+        resident_components,
+        replace_resident_components: true,
+        include_overlay_variable: None,
+        calibration_override: None,
+        streamable_override: Some(streamable),
+        phase_facts_override: None,
+        architecture_facts_override: None,
+        resolved_quant_override: None,
     })
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    composed_runtime_facts(provider_id, spec)
+}
+
+pub(crate) fn composed_provider_contract_for(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<MemoryProviderContract> {
+    let facts = composed_runtime_facts(provider_id, spec)?;
+    crate::route_for_id(provider_id)?.derive_memory_contract_with_overrides(
+        spec,
+        RouteMemoryDerivationMode::Production,
+        facts,
+    )
 }
 
 pub fn provider_contract_for(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
-    let variant = match provider_id {
-        FLUX2_DEV_ID => Flux2Variant::Dev,
-        FLUX2_KLEIN_9B_ID => Flux2Variant::Klein9b,
-        _ => {
-            return Err(gen_core::Error::Unsupported(format!(
-                "unknown FLUX.2 memory provider {provider_id}"
-            )))
-        }
-    };
-    crate::validate_load_spec(variant, spec)?;
-    composed_provider_contract_for(provider_id, spec)
+    crate::route_for_id(provider_id)?.memory_contract_for_route(spec)
 }
 
 pub fn provider_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
@@ -1168,11 +1184,21 @@ impl Flux2AdmissionRegistry {
         candle_gen::lock_recover(&self.inner).approved_context = None;
     }
 
-    fn begin(
+    fn begin_execution(
         &self,
         contract: &MemoryProviderContract,
         context: &MemoryRunContext,
         expected_memory: Option<GenerationMemory>,
+    ) -> gen_core::Result<u64> {
+        self.begin_inner(contract, context, expected_memory, false)
+    }
+
+    fn begin_inner(
+        &self,
+        contract: &MemoryProviderContract,
+        context: &MemoryRunContext,
+        expected_memory: Option<GenerationMemory>,
+        require_pre_approved: bool,
     ) -> gen_core::Result<u64> {
         if contract.provider_id != self.provider_id {
             return Err(gen_core::Error::Unsupported(format!(
@@ -1187,17 +1213,20 @@ impl Flux2AdmissionRegistry {
                 self.provider_id
             )));
         }
-        let approved = state.approved_context.take().ok_or_else(|| {
-            gen_core::Error::Unsupported(format!(
-                "{}: memory request begin skipped the safety handshake",
-                self.provider_id
-            ))
-        })?;
-        if approved != *context {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: memory context changed after safety approval",
-                self.provider_id
-            )));
+        match state.approved_context.take() {
+            Some(approved) if approved != *context => {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: memory context changed after safety approval",
+                    self.provider_id
+                )));
+            }
+            None if require_pre_approved => {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: memory request begin skipped the safety handshake",
+                    self.provider_id
+                )));
+            }
+            _ => {}
         }
         state.next_token = state.next_token.wrapping_add(1).max(1);
         let token = state.next_token;
@@ -1211,30 +1240,44 @@ impl Flux2AdmissionRegistry {
         Ok(token)
     }
 
-    fn configure(&self, token: u64, request: &GenerationRequest) -> gen_core::Result<()> {
+    fn configure_execution(
+        &self,
+        token: u64,
+        execution: &PreparedMemoryExecution,
+        request: &GenerationRequest,
+    ) -> gen_core::Result<()> {
         let mut state = candle_gen::lock_recover(&self.inner);
         let active = state.active.as_mut().ok_or_else(|| {
             gen_core::Error::Unsupported(format!(
-                "{}: memory request scope is no longer active",
+                "{}: memory execution guard is no longer active",
                 self.provider_id
             ))
         })?;
-        if active.token != token || active.binding.is_some() || active.consumed {
+        let effective_memory = execution.effective_memory_for(request);
+        let mut binding = Flux2RequestBinding::from_request(request);
+        binding.memory = effective_memory;
+        if active.token != token
+            || active.consumed
+            || binding.geometry != active.context.geometry
+            || binding.use_pid != active.context.use_pid
+            || binding.has_phases != active.context.has_phases
+            || !GenerationMemory::ladder_eq(
+                effective_memory.as_ref(),
+                active.expected_memory.as_ref(),
+            )
+        {
             return Err(gen_core::Error::Unsupported(format!(
-                "{}: stale, reused, or already-configured memory token",
+                "{}: stale or changed memory execution request",
                 self.provider_id
             )));
         }
-        let binding = Flux2RequestBinding::from_request(request);
-        if binding.geometry != active.context.geometry
-            || binding.use_pid != active.context.use_pid
-            || binding.has_phases != active.context.has_phases
-            || binding.memory != active.expected_memory
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: request changed while configuring memory admission",
-                self.provider_id
-            )));
+        if let Some(existing) = active.binding.as_ref() {
+            if existing.request_address != binding.request_address {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: stale, reused, or already-configured memory token",
+                    self.provider_id
+                )));
+            }
         }
         active.binding = Some(binding);
         Ok(())
@@ -1242,9 +1285,7 @@ impl Flux2AdmissionRegistry {
 
     pub(crate) fn consume_for_generate(&self, request: &GenerationRequest) -> gen_core::Result<()> {
         let mut state = candle_gen::lock_recover(&self.inner);
-        let constrained = request
-            .memory
-            .is_some_and(|memory| memory != GenerationMemory::default());
+        let constrained = !GenerationMemory::ladder_eq(request.memory.as_ref(), None);
         let Some(active) = state.active.as_mut() else {
             return if constrained {
                 Err(gen_core::Error::Unsupported(format!(
@@ -1306,227 +1347,114 @@ impl Flux2AdmissionRegistry {
     }
 }
 
-pub struct Flux2MemoryScope {
-    device: Device,
-    provider_id: String,
-    decode_tile_edges: Vec<u32>,
-    decode_overlaps: Vec<u32>,
-    attention_chunk_sizes: Vec<u32>,
-    base_transformer_blocks: u32,
-    geometry: MemoryGeometry,
-    memory: Option<GenerationMemory>,
-    transformer_window: Option<u32>,
-    use_pid: bool,
-    has_phases: bool,
-    admission: Option<Flux2AdmissionRegistry>,
-    token: Option<u64>,
-    finished: bool,
+pub(crate) fn flux2_component_lifetimes(variant: Flux2Variant) -> gen_core::ComponentLifetimes {
+    gen_core::ComponentLifetimes::from_residency_surface(
+        &crate::route_base(variant).structure.residency,
+    )
 }
 
-impl Flux2MemoryScope {
-    pub fn new(
-        device: Device,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-    ) -> Self {
-        let decode = contract
-            .capability(MemoryStrategy::BoundedDecode)
-            .expect("FLUX.2 contract publishes bounded decode");
-        let attention = contract
-            .capability(MemoryStrategy::BoundedAttention)
-            .expect("FLUX.2 contract publishes bounded attention");
-        Self {
-            device,
-            provider_id: contract.provider_id.clone(),
-            decode_tile_edges: decode.parameters.decode_tile_edges.clone(),
-            decode_overlaps: decode.parameters.decode_overlaps.clone(),
-            attention_chunk_sizes: attention.parameters.attention_chunk_sizes.clone(),
-            base_transformer_blocks: profile(&contract.provider_id)
-                .expect("validated FLUX.2 provider contract")
-                .base_transformer_blocks,
-            geometry: context.geometry,
-            memory: contract.generation_memory(&context.selection),
-            transformer_window: contract
-                .engages(
-                    context.selection.strategy,
-                    MemoryStrategy::BoundedTransformerResidency,
-                )
-                .then_some(context.selection.parameters.transformer_window_size)
-                .flatten(),
-            use_pid: context.use_pid,
-            has_phases: context.has_phases,
-            admission: None,
-            token: None,
-            finished: false,
-        }
-    }
-
-    pub(crate) fn new_bound(
-        device: Device,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-        admission: Flux2AdmissionRegistry,
-    ) -> gen_core::Result<Self> {
-        let token = admission.begin(
-            contract,
-            context,
-            contract.generation_memory(&context.selection),
-        )?;
-        let mut scope = Self::new(device, contract, context);
-        scope.admission = Some(admission);
-        scope.token = Some(token);
-        Ok(scope)
-    }
-
-    fn active(&self) -> gen_core::Result<()> {
-        if self.finished {
-            Err(gen_core::Error::Msg(format!(
-                "{}: memory request scope is already finished",
-                self.provider_id
-            )))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-impl MemoryRequestScope for Flux2MemoryScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        self.active()?;
-        if request.use_pid() != self.use_pid
-            || request.width != self.geometry.width
-            || request.height != self.geometry.height
-            || request.count != self.geometry.batch
-            || request.image_reference_count() != self.geometry.reference_count
-            || request.frames.unwrap_or(1) != self.geometry.frames
-            || request
-                .features
-                .phases
-                .as_ref()
-                .is_some_and(|phases| !phases.is_empty())
-                != self.has_phases
-        {
+pub(crate) fn decode_validator(
+    provider_id: &'static str,
+    decode_tile_edges: &'static [u32],
+    decode_overlaps: &'static [u32],
+) -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
+    move |use_pid, tile_edge, overlap| {
+        if use_pid {
             return Err(gen_core::Error::Unsupported(format!(
-                "{}: request route or geometry changed after admission",
-                self.provider_id
-            )));
-        }
-        request.memory = self.memory;
-        if let (Some(admission), Some(token)) = (&self.admission, self.token) {
-            admission.configure(token, request)?;
-        }
-        Ok(())
-    }
-
-    fn enter_phase(&mut self, _phase: MemoryPhase) -> gen_core::Result<()> {
-        self.active()
-    }
-
-    fn leave_phase(&mut self, _phase: MemoryPhase) -> gen_core::Result<()> {
-        self.active()
-    }
-
-    fn configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        geometry: MemoryGeometry,
-    ) -> gen_core::Result<()> {
-        self.active()?;
-        if geometry != self.geometry {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: decode geometry changed after admission",
-                self.provider_id
-            )));
-        }
-        if self.use_pid {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: PiD has no admitted FLUX.2 VAE decode plan",
-                self.provider_id
+                "{provider_id}: PiD has no admitted FLUX.2 VAE decode plan"
             )));
         }
         candle_gen::request_scope::validate_r2_decode_domain_with_overlaps(
-            &self.provider_id,
+            provider_id,
             &gen_core::KL2D_FLUX2_TILING_LAW,
-            &self.decode_tile_edges,
-            &self.decode_overlaps,
+            decode_tile_edges,
+            decode_overlaps,
             Some(tile_edge),
             Some(overlap),
         )
     }
+}
 
-    fn configure_attention(&mut self, chunk_size: u32) -> gen_core::Result<()> {
-        self.active()?;
-        if self.attention_chunk_sizes.contains(&chunk_size) {
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: attention chunk size is not in {:?}, got {chunk_size}",
-                self.provider_id, self.attention_chunk_sizes
-            )))
-        }
-    }
+pub(crate) fn decode_validator_for_provider(
+    provider_id: &'static str,
+) -> gen_core::Result<impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static> {
+    let prof = profile(provider_id)?;
+    Ok(decode_validator(
+        provider_id,
+        prof.decode_tile_edges,
+        prof.decode_overlaps,
+    ))
+}
 
-    fn materialize_transformer_window(
-        &mut self,
-        first_block: u32,
-        block_count: u32,
-    ) -> gen_core::Result<()> {
-        self.active()?;
-        let Some(window) = self.transformer_window else {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: bounded transformer residency was not selected",
-                self.provider_id
-            )));
-        };
-        if window == 0 || block_count == 0 || !first_block.is_multiple_of(window) {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: invalid transformer window {block_count} at {first_block}",
-                self.provider_id
-            )));
-        }
-        if first_block >= self.base_transformer_blocks {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: transformer window starts past the {}-block base",
-                self.provider_id, self.base_transformer_blocks
-            )));
-        }
-        let expected = window.min(self.base_transformer_blocks - first_block);
-        if block_count == expected {
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: admitted window {window} requires {expected} blocks at {first_block}, got {block_count}",
-                self.provider_id
-            )))
-        }
-    }
-
-    fn finish(&mut self, _outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        self.active()?;
-        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-        )
-        .map_err(gen_core::Error::from)?;
-        if let (Some(admission), Some(token)) = (&self.admission, self.token) {
-            admission.finish(token)?;
-        }
-        self.finished = true;
-        Ok(())
+fn provider_id_static(provider_id: &str) -> gen_core::Result<&'static str> {
+    match provider_id {
+        FLUX2_DEV_ID => Ok(FLUX2_DEV_ID),
+        FLUX2_KLEIN_9B_ID => Ok(FLUX2_KLEIN_9B_ID),
+        _ => Err(gen_core::Error::Unsupported(format!(
+            "unknown FLUX.2 memory provider {provider_id}"
+        ))),
     }
 }
 
-impl Drop for Flux2MemoryScope {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-            );
-            if let (Some(admission), Some(token)) = (&self.admission, self.token) {
-                admission.abandon(token);
-            }
-            self.finished = true;
+pub(crate) fn prepare_execution_with_lifetimes(
+    provider_id: &'static str,
+    device: Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    lifetimes: gen_core::ComponentLifetimes,
+    admission: Option<Flux2AdmissionRegistry>,
+) -> gen_core::Result<MemoryRunHandle<'static>> {
+    let profile = profile(provider_id)?;
+    let expected_has_phases = context.has_phases;
+    let mut plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        provider_id,
+        device.clone(),
+        contract,
+        context,
+    )?
+    .with_component_lifetimes(Some(lifetimes))
+    .with_transformer_blocks(profile.base_transformer_blocks as usize)?
+    .with_request_validator(move |request| {
+        let actual_has_phases = request
+            .features
+            .phases
+            .as_ref()
+            .is_some_and(|phases| !phases.is_empty());
+        if actual_has_phases != expected_has_phases {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: request phases changed after admission"
+            )));
         }
+        Ok(())
+    });
+
+    if let Some(admission) = admission {
+        let expected_memory = contract.generation_memory(&context.selection);
+        let token = admission.begin_execution(contract, context, expected_memory)?;
+        let configure_admission = admission.clone();
+        plan = plan.with_on_apply(move |execution, request| {
+            configure_admission.configure_execution(token, execution, request)
+        });
+        let cleanup_admission = admission;
+        let cleanup_device = device;
+        Ok(plan.into_handle_with_action(move |_outcome| {
+            if let Err(err) = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(cleanup_device.clone()),
+            )
+            .map_err(gen_core::Error::from)
+            {
+                cleanup_admission.abandon(token);
+                return Err(err);
+            }
+            cleanup_admission.finish(token)
+        }))
+    } else {
+        Ok(plan.into_handle_with_action(move |_outcome| {
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+            )
+            .map_err(gen_core::Error::from)
+        }))
     }
 }
 
@@ -1546,43 +1474,53 @@ pub fn registered_valid_fixture(
     gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
-pub fn registered_begin_request(
+pub fn registered_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    let provider_id = if contract.provider_id == FLUX2_DEV_ID {
-        FLUX2_DEV_ID
-    } else {
-        FLUX2_KLEIN_9B_ID
-    };
-    gen_core::standard_begin_request(
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let provider_id = provider_id_static(&contract.provider_id)?;
+    gen_core::standard_prepare_execution(
         &MEMORY_PROFILE,
         provider_id,
         spec,
         contract,
         context,
-        registered_scope,
+        registered_execution,
     )
 }
 
-fn registered_scope(
-    _provider_id: &'static str,
+fn registered_execution(
+    provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    Ok(Some(Box::new(Flux2MemoryScope::new(
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let variant = match provider_id {
+        FLUX2_DEV_ID => Flux2Variant::Dev,
+        FLUX2_KLEIN_9B_ID => Flux2Variant::Klein9b,
+        _ => {
+            return Err(gen_core::Error::Unsupported(format!(
+                "unknown FLUX.2 memory provider {provider_id}"
+            )))
+        }
+    };
+    prepare_execution_with_lifetimes(
+        provider_id,
         Device::Cpu,
         contract,
         context,
-    ))))
+        flux2_component_lifetimes(variant),
+        None,
+    )
+    .map(Some)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_gen::gen_core::MemoryRunOutcome;
     use std::path::PathBuf;
 
     /// sc-22727: `selected_encoder_discovery_roots` widened confinement to the Hugging Face cache
@@ -2359,29 +2297,42 @@ mod tests {
 
     #[test]
     fn klein_scope_rejects_unsupported_tiled_candidate_and_block_domain() {
-        let contract = klein_provider_contract(&spec()).unwrap();
+        let spec = spec();
+        let contract = klein_provider_contract(&spec).unwrap();
         let context = registered_valid_fixture(
-            &spec(),
+            &spec,
             &contract,
             MemoryStrategy::BoundedTransformerResidency,
         )
         .unwrap()
         .remove(0)
         .context;
-        let mut scope = Flux2MemoryScope::new(Device::Cpu, &contract, &context);
-        assert!(scope.configure_decode(768, 128, context.geometry).is_err());
-        assert!(scope
-            .configure_decode(
+        let handle = registered_prepare_execution(&spec, &contract, &context)
+            .unwrap()
+            .unwrap();
+        let mut observer = handle
+            .execution()
+            .observer()
+            .with_decode_validator(decode_validator(
+                FLUX2_KLEIN_9B_ID,
+                KLEIN_DECODE_TILE_EDGES,
+                KLEIN_DECODE_OVERLAPS,
+            ));
+        assert!(observer
+            .on_configure_decode(768, 128, context.geometry)
+            .is_err());
+        assert!(observer
+            .on_configure_decode(
                 KLEIN_DECODE_TILE_EDGE,
                 KLEIN_DECODE_OVERLAP,
                 context.geometry,
             )
             .is_ok());
-        assert!(scope
-            .materialize_transformer_window(KLEIN_BASE_TRANSFORMER_BLOCKS, 1)
+        assert!(observer
+            .on_materialize_transformer_window(KLEIN_BASE_TRANSFORMER_BLOCKS, 1)
             .is_err());
-        assert!(scope
-            .materialize_transformer_window(KLEIN_BASE_TRANSFORMER_BLOCKS - 1, 1)
+        assert!(observer
+            .on_materialize_transformer_window(KLEIN_BASE_TRANSFORMER_BLOCKS - 1, 1)
             .is_ok());
     }
 
@@ -2476,12 +2427,19 @@ mod tests {
             .remove(0)
             .context;
         let registry = Flux2AdmissionRegistry::new(FLUX2_DEV_ID);
+        let lifetimes = flux2_component_lifetimes(Flux2Variant::Dev);
 
         let wrong_provider = Flux2AdmissionRegistry::new("not_flux2_dev");
         wrong_provider.approve(&context).unwrap();
-        assert!(
-            Flux2MemoryScope::new_bound(Device::Cpu, &contract, &context, wrong_provider,).is_err()
-        );
+        assert!(prepare_execution_with_lifetimes(
+            FLUX2_DEV_ID,
+            Device::Cpu,
+            &contract,
+            &context,
+            lifetimes.clone(),
+            Some(wrong_provider),
+        )
+        .is_err());
 
         let manual_memory = contract.generation_memory(&context.selection).unwrap();
         let manual = GenerationRequest {
@@ -2491,16 +2449,15 @@ mod tests {
         };
         assert!(registry.consume_for_generate(&manual).is_err());
 
-        assert!(
-            Flux2MemoryScope::new_bound(Device::Cpu, &contract, &context, registry.clone(),)
-                .is_err(),
-            "begin without safety approval must fail"
-        );
-
-        registry.approve(&context).unwrap();
-        let mut unconfigured =
-            Flux2MemoryScope::new_bound(Device::Cpu, &contract, &context, registry.clone())
-                .unwrap();
+        let mut unconfigured = prepare_execution_with_lifetimes(
+            FLUX2_DEV_ID,
+            Device::Cpu,
+            &contract,
+            &context,
+            lifetimes.clone(),
+            Some(registry.clone()),
+        )
+        .unwrap();
         assert!(registry
             .consume_for_generate(&GenerationRequest {
                 prompt: "unconfigured".to_owned(),
@@ -2510,15 +2467,23 @@ mod tests {
         unconfigured.finish(MemoryRunOutcome::Canceled).unwrap();
 
         registry.approve(&context).unwrap();
-        let mut scope =
-            Flux2MemoryScope::new_bound(Device::Cpu, &contract, &context, registry.clone())
-                .unwrap();
+        let mut handle = prepare_execution_with_lifetimes(
+            FLUX2_DEV_ID,
+            Device::Cpu,
+            &contract,
+            &context,
+            lifetimes,
+            Some(registry.clone()),
+        )
+        .unwrap();
         let mut request = GenerationRequest {
             prompt: "bound".to_owned(),
             ..Default::default()
         };
-        scope.configure_request(&mut request).unwrap();
-        let copied = request.clone();
+        handle.apply_to_request(&mut request).unwrap();
+        handle.validate_admitted_request(&request).unwrap();
+        let mut copied = request.clone();
+        assert!(handle.apply_to_request(&mut copied).is_err());
         assert!(registry.consume_for_generate(&copied).is_err());
 
         request.width /= 2;
@@ -2531,7 +2496,7 @@ mod tests {
 
         registry.consume_for_generate(&request).unwrap();
         assert!(registry.consume_for_generate(&request).is_err());
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
     }
 }
 

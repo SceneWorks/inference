@@ -16,10 +16,7 @@ pub struct ProviderRegistryBuilder {
     pub(super) checkpoint_codecs: Vec<CheckpointCodecRegistration>,
     pub(super) encoder_contract_routes: Vec<EncoderContractRouteRegistration>,
     pub(super) memory_strategy: Vec<MemoryRegistration>,
-    pub(super) memory_contract_fixture: Vec<MemoryContractFixtureRegistration>,
-    pub(super) memory_contract_surface_resolver: Vec<MemoryContractSurfaceResolverRegistration>,
-    pub(super) resident_only_memory_contract: Vec<ResidentOnlyMemoryContractRegistration>,
-    pub(super) memory_behavior: Vec<MemoryBehaviorRegistration>,
+    pub(super) memory_execution: Vec<MemoryExecutionRegistration>,
     pub(super) activation_memory: Vec<ActivationMemoryRegistration>,
     pub(super) reference_workspace: Vec<ReferenceWorkspaceRegistration>,
     pub(super) composed_memory_strategy_ids: Vec<&'static str>,
@@ -568,34 +565,13 @@ impl ProviderRegistryBuilder {
                 self.memory_strategy.push(registration);
             }
         }
-        if let Some((explicit_id, surface_specs, contract)) = route.bindings.memory.fixture {
-            self.memory_contract_fixture
-                .push(MemoryContractFixtureRegistration {
-                    provider_id: explicit_id.unwrap_or(route_id),
-                    contract,
-                    surface_specs,
-                });
-        }
-        if let Some((explicit_id, contract)) = route.bindings.memory.surface_resolver {
-            self.memory_contract_surface_resolver
-                .push(MemoryContractSurfaceResolverRegistration {
-                    provider_id: explicit_id.unwrap_or(route_id),
-                    contract,
-                });
-        }
-        if let Some((explicit_id, surface_specs, contract)) = route.bindings.memory.resident_only {
-            self.resident_only_memory_contract
-                .push(ResidentOnlyMemoryContractRegistration {
-                    provider_id: explicit_id.unwrap_or(route_id),
-                    contract,
-                    surface_specs,
-                });
-        }
-        if let Some((explicit_id, valid_fixtures, begin_request)) = route.bindings.memory.behavior {
-            self.memory_behavior.push(MemoryBehaviorRegistration {
+        if let Some((explicit_id, valid_fixtures, prepare_execution)) =
+            route.bindings.memory.execution
+        {
+            self.memory_execution.push(MemoryExecutionRegistration {
                 provider_id: explicit_id.unwrap_or(route_id),
                 valid_fixtures,
-                begin_request,
+                prepare_execution,
             });
         }
         if let Some(anchor) = route.bindings.activation_memory {
@@ -666,24 +642,9 @@ impl ProviderRegistryBuilder {
         MemoryRegistration
     );
     builder_registration_method!(
-        register_memory_contract_fixture,
-        memory_contract_fixture,
-        MemoryContractFixtureRegistration
-    );
-    builder_registration_method!(
-        register_memory_contract_surface_resolver,
-        memory_contract_surface_resolver,
-        MemoryContractSurfaceResolverRegistration
-    );
-    builder_registration_method!(
-        register_resident_only_memory_contract,
-        resident_only_memory_contract,
-        ResidentOnlyMemoryContractRegistration
-    );
-    builder_registration_method!(
-        register_memory_behavior,
-        memory_behavior,
-        MemoryBehaviorRegistration
+        register_memory_execution,
+        memory_execution,
+        MemoryExecutionRegistration
     );
 
     /// Register memory policy for a real platform-composed route that is not represented by a
@@ -975,81 +936,22 @@ impl ProviderRegistryBuilder {
             }
         }
 
-        let mut memory_contract_fixture_index = BTreeMap::new();
-        for (i, registration) in self.memory_contract_fixture.iter().enumerate() {
-            if memory_contract_fixture_index
+        let mut memory_execution_index = BTreeMap::new();
+        for (i, registration) in self.memory_execution.iter().enumerate() {
+            if memory_execution_index
                 .insert(registration.provider_id, i)
                 .is_some()
             {
                 return Err(Error::Msg(format!(
-                    "duplicate memory-contract fixture provider id '{}'",
+                    "duplicate memory-execution provider id '{}'",
                     registration.provider_id
                 )));
             }
             if !memory_strategy_index.contains_key(registration.provider_id) {
                 return Err(Error::Msg(format!(
-                    "memory-contract fixture '{}' has no matching memory strategy",
+                    "memory-execution registration '{}' has no matching memory strategy",
                     registration.provider_id
                 )));
-            }
-        }
-        let mut memory_contract_surface_resolver_index = BTreeMap::new();
-        for (i, registration) in self.memory_contract_surface_resolver.iter().enumerate() {
-            if memory_contract_surface_resolver_index
-                .insert(registration.provider_id, i)
-                .is_some()
-            {
-                return Err(Error::Msg(format!(
-                    "duplicate memory-contract surface resolver provider id '{}'",
-                    registration.provider_id
-                )));
-            }
-            if !memory_contract_fixture_index.contains_key(registration.provider_id) {
-                return Err(Error::Msg(format!(
-                    "memory-contract surface resolver '{}' has no matching contract-surface fixture",
-                    registration.provider_id
-                )));
-            }
-        }
-        let mut resident_only_memory_contract_index = BTreeMap::new();
-        for (i, registration) in self.resident_only_memory_contract.iter().enumerate() {
-            if resident_only_memory_contract_index
-                .insert(registration.provider_id, i)
-                .is_some()
-            {
-                return Err(Error::Msg(format!(
-                    "duplicate resident-only memory-contract witness provider id '{}'",
-                    registration.provider_id
-                )));
-            }
-            if memory_contract_fixture_index.contains_key(registration.provider_id) {
-                return Err(Error::Msg(format!(
-                    "memory-strategy registration '{}' has both a contract-surface fixture and a resident-only witness",
-                    registration.provider_id
-                )));
-            }
-            if !memory_strategy_index.contains_key(registration.provider_id) {
-                return Err(Error::Msg(format!(
-                    "resident-only memory-contract witness '{}' has no matching memory strategy",
-                    registration.provider_id
-                )));
-            }
-        }
-        {
-            let mut ids = BTreeSet::new();
-            for registration in &self.memory_behavior {
-                if !ids.insert(registration.provider_id) {
-                    return Err(Error::Msg(format!(
-                        "duplicate memory-behavior provider id '{}'",
-                        registration.provider_id
-                    )));
-                }
-                if !memory_strategy_index.contains_key(registration.provider_id) {
-                    return Err(Error::Msg(format!(
-                        "memory-behavior registration '{}' has no matching memory strategy",
-                        registration.provider_id
-                    )));
-                }
             }
         }
 
@@ -1085,15 +987,8 @@ impl ProviderRegistryBuilder {
             encoder_contract_route_index,
             memory_strategy: self.memory_strategy.into_boxed_slice(),
             memory_strategy_index,
-            memory_contract_fixture: self.memory_contract_fixture.into_boxed_slice(),
-            memory_contract_fixture_index,
-            memory_contract_surface_resolver: self
-                .memory_contract_surface_resolver
-                .into_boxed_slice(),
-            memory_contract_surface_resolver_index,
-            resident_only_memory_contract: self.resident_only_memory_contract.into_boxed_slice(),
-            resident_only_memory_contract_index,
-            memory_behavior: self.memory_behavior.into_boxed_slice(),
+            memory_execution: self.memory_execution.into_boxed_slice(),
+            memory_execution_index,
             activation_memory: self.activation_memory.into_boxed_slice(),
             activation_memory_index,
             reference_workspace: self.reference_workspace.into_boxed_slice(),

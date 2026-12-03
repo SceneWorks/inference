@@ -84,14 +84,20 @@
 use std::path::Path;
 
 use candle_gen::gen_core::{
-    self, LoadSpec, MemoryAssetFacts, MemoryBackendRealization, MemoryBehaviorFixture,
-    MemoryCalibrationIdentity, MemoryFixtureOverlay, MemoryFixturePhases, MemoryFixtureRoute,
-    MemoryFormulaKind, MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryMode,
-    MemoryNumericTier, MemoryParameterRanges, MemoryPhase, MemoryProfileFixtures,
-    MemoryProfileGates, MemoryProviderContract, MemoryRequestScope, MemoryRunContext,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, MemoryWindowMaterialization,
-    PrefixKvCacheMode, ProviderMemoryProfile, ResidentRequestMemory, WeightsSource,
+    self, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture, MemoryFixtureOverlay,
+    MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
+    MemoryPhase, MemoryProfileFixtures, MemoryProfileGates, MemoryProviderContract,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, PrefixKvCacheMode,
+    ProviderMemoryProfile, ResidentRequestMemory, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteCudaCapabilityMode, RouteCudaWindowMaterialization,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
 };
+#[cfg(test)]
+use candle_gen::gen_core::{MemoryFormulaKind, MemoryStrategySupport};
 
 use crate::config::{Variant, MAX_REFERENCE_IMAGES};
 use crate::pipeline::DECODE_OVERLAP;
@@ -597,7 +603,7 @@ fn loaded_tier(spec: &LoadSpec) -> MemoryNumericTier {
     }
 }
 
-/// The executable contract for a real load — [`weights_free_memory_strategy_contract`] plus the on-disk inventory.
+/// The executable contract for a real load — the weights-free route contract plus the on-disk inventory.
 pub fn memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
@@ -611,7 +617,7 @@ fn memory_strategy_contract_unlabelled(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
-    let mut contract = weights_free_memory_strategy_contract(provider_id, spec)?;
+    let variant = variant_for(provider_id)?;
     let WeightsSource::Dir(root) = &spec.weights else {
         return Err(gen_core::Error::Msg(format!(
             "{provider_id}: memory facts require a snapshot directory"
@@ -619,16 +625,24 @@ fn memory_strategy_contract_unlabelled(
     };
     // A contract is never priced for a snapshot the id would refuse to load (sc-25901): the same
     // base/Turbo refusal `load` raises, reached through the memory registration too.
-    crate::loader::check_snapshot_variant(variant_for(provider_id)?, root)?;
+    crate::loader::check_snapshot_variant(variant, root)?;
     // Refuse a tier/request disagreement here too, so a contract is never built for a load that
     // would be served at a different tier than the one it claims.
     let tier = crate::quant::resolve_requested_tier(root, spec.quantize)?;
-    contract.asset_facts = asset_facts(provider_id, root)?;
-    price_adapter_stack(
-        &mut contract,
-        adapter_overlay(provider_id, spec, root, tier)?,
-    );
-    Ok(contract)
+    let mut facts = asset_facts(provider_id, root)?;
+    let overlay = adapter_overlay(provider_id, spec, root, tier)?;
+    facts.overlay_bytes = overlay.total();
+    let resident_components = adapter_resident_components(overlay);
+    crate::route_for(variant).derive_memory_contract_with_overrides(
+        spec,
+        RouteMemoryDerivationMode::Production,
+        RouteMemoryRuntimeFacts {
+            asset_facts: facts,
+            resident_components,
+            replace_resident_components: true,
+            ..Default::default()
+        },
+    )
 }
 
 /// The device cost of the selected adapter stack beside the DiT (sc-24157), priced weight-free
@@ -724,14 +738,9 @@ const F32_WIDTH: u64 = 4;
 /// edit-route shape. The residual stack is resident for the whole render; the LoHa fold transient
 /// is materialized when the DiT loads (the head of `Denoise` under `Sequential`, and inside the
 /// resident load otherwise) and retains nothing. A zero overlay leaves the contract untouched.
-fn price_adapter_stack(contract: &mut MemoryProviderContract, overlay: AdapterOverlay) {
+fn adapter_resident_components(overlay: AdapterOverlay) -> Vec<gen_core::MemoryResidentComponent> {
     if overlay.total() == 0 {
-        return;
-    }
-    contract.asset_facts.overlay_bytes = overlay.total();
-    let mut variables = contract_variables(&contract.formula);
-    if !variables.contains(&MemoryFormulaVariable::OverlayBytes) {
-        variables.push(MemoryFormulaVariable::OverlayBytes);
+        return Vec::new();
     }
     let mut resident_components = Vec::new();
     if overlay.residual_bytes > 0 {
@@ -762,100 +771,106 @@ fn price_adapter_stack(contract: &mut MemoryProviderContract, overlay: AdapterOv
             },
         });
     }
-    contract.formula = MemoryFormulaKind::ComponentPhaseEnvelope {
-        phases: contract.lifecycle.phases.clone(),
-        variables,
-        resident_components,
-    };
+    resident_components
 }
 
-fn contract_variables(formula: &MemoryFormulaKind) -> Vec<MemoryFormulaVariable> {
-    match formula {
-        MemoryFormulaKind::Affine { variables }
-        | MemoryFormulaKind::PhaseEnvelope { variables, .. }
-        | MemoryFormulaKind::ComponentPhaseEnvelope { variables, .. } => variables.clone(),
-        MemoryFormulaKind::AssetBytesPlusHeadroom => vec![MemoryFormulaVariable::AssetBytes],
+pub(crate) fn snapshot_architecture_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::standard_architecture_facts(&MEMORY_PROFILE, provider_id, spec)
+}
+
+const QWEN21_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const QWEN21_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::DecodeTileArea,
+];
+
+pub(crate) fn memory_contract_spec(variant: Variant) -> RouteMemoryContractSpec {
+    let fingerprint = match variant {
+        Variant::Base => MEMORY_CALIBRATION_FINGERPRINT,
+        Variant::Turbo => TURBO_MEMORY_CALIBRATION_FINGERPRINT,
+    };
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        backend: RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: RouteCudaCapabilityMode::Always,
+            host_to_device_block_materialization: RouteCudaCapabilityMode::WhenStreamable,
+            window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: QWEN21_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::StructurallyNotApplicable(
+            "qwen_image_2_1's joint attention is block-causal over per-segment spans; \
+             the shared chunked-score kernel has no block-causal variant on this route",
+        ),
+        block_stack: RouteBlockStackMemorySpec::StructurallyNotApplicable(
+            "qwen_image_2_1 has no block-streaming loader; every DiT block is \
+             materialized by `loader::load_transformer`",
+        ),
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: QWEN21_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: true,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(fingerprint),
+            production_default: RouteCalibrationSource::Fixed(fingerprint),
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
 }
 
-/// Declaration-equivalent contract with no asset facts — the registry conformance surface.
+/// Declaration-equivalent contract with no asset facts — derived from the variant's `RouteRecord`.
+#[cfg(test)]
 pub fn weights_free_memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
     let variant = variant_for(provider_id)?;
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id,
-        MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: false,
-            // Rung 4 is not implemented here, so nothing materializes a window; the field has no
-            // default and must still state what one WOULD do. This route's loader is a plain
-            // `VarBuilder` read of already-device-format tensors.
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-    );
-    contract.load_shape = spec.load_shape;
-    contract.architecture_facts =
-        gen_core::standard_architecture_facts(&MEMORY_PROFILE, provider_id, spec);
-    contract.calibration = Some(MemoryCalibrationIdentity::new(
-        match variant {
-            Variant::Base => MEMORY_CALIBRATION_FINGERPRINT,
-            Variant::Turbo => TURBO_MEMORY_CALIBRATION_FINGERPRINT,
-        },
-        spec.load_shape,
-    ));
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        decode_tiling: true,
-        attention_chunking: false,
-        transformer_window_materialization: false,
-    };
-    contract.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: contract.lifecycle.phases.clone(),
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-            MemoryFormulaVariable::DecodeTileArea,
-        ],
-    };
-    contract.resident_request_memory = ResidentRequestMemory::PreserveLoadDefaults;
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident
-            | MemoryStrategy::StagedResidency
-            | MemoryStrategy::BoundedDecode => MemoryStrategySupport::Implemented,
-            MemoryStrategy::BoundedAttention => MemoryStrategySupport::StructurallyNotApplicable {
-                reason: "qwen_image_2_1's joint attention is block-causal over per-segment spans; \
-                         the shared chunked-score kernel has no block-causal variant on this route"
-                    .to_owned(),
-            },
-            MemoryStrategy::BoundedTransformerResidency => {
-                MemoryStrategySupport::StructurallyNotApplicable {
-                    reason: "qwen_image_2_1 has no block-streaming loader; every DiT block is \
-                             materialized by `loader::load_transformer`"
-                        .to_owned(),
-                }
-            }
-        };
-        capability.parameters = match capability.strategy {
-            MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                decode_tile_edges: DECODE_TILE_EDGES.to_vec(),
-                decode_overlaps: vec![DECODE_OVERLAP],
-                ..Default::default()
-            },
-            _ => MemoryParameterRanges::default(),
-        };
-    }
-    Ok(contract)
+    crate::route_for(variant).weights_free_memory_contract(spec)
 }
 
 fn validate_decode(
@@ -946,59 +961,107 @@ pub(crate) fn registered_valid_fixture(
     gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
-pub(crate) fn registered_begin_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core::standard_begin_request(&MEMORY_PROFILE, MODEL_ID, spec, contract, context, scope)
+pub(crate) fn qwen21_component_lifetimes() -> candle_gen::residency::ComponentLifetimes {
+    candle_gen::residency::ComponentLifetimes::for_staged_schedule(
+        gen_core::StagedWeightSchedule::TwoStage,
+    )
 }
 
-/// [`registered_begin_request`] for the Turbo id (sc-25901).
-pub(crate) fn registered_begin_turbo_request(
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_for(TURBO_MODEL_ID, spec, contract, context)
+pub(crate) fn qwen21_decode_validator(
+    provider_id: &'static str,
+) -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
+    move |use_pid, edge, overlap| {
+        if use_pid {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: there is no PiD decoder on this route"
+            )));
+        }
+        validate_decode(provider_id, Some(edge), Some(overlap))
+    }
 }
 
-/// The executable admission seam both engine ids share; `provider_id` only labels the scope.
-pub(crate) fn begin_request_for(
+pub(crate) fn prepare_admitted_execution(
+    provider_id: &'static str,
+    device: candle_core::Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    let lifetimes = qwen21_component_lifetimes();
+    let transformer_blocks = crate::config::TransformerConfig::production().num_layers;
+    candle_gen::request_scope::prepare_candle_execution(
+        MemorySafetyDecision::Accept,
+        provider_id,
+        device,
+        contract,
+        context,
+        move |plan| {
+            plan.with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(transformer_blocks)
+        },
+    )
+}
+
+pub(crate) fn prepare_execution_for(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    gen_core::standard_begin_request(&MEMORY_PROFILE, provider_id, spec, contract, context, scope)
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        provider_id,
+        spec,
+        contract,
+        context,
+        registered_execution,
+    )
 }
 
-fn scope(
+pub(crate) fn registered_prepare_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution_for(MODEL_ID, spec, contract, context)
+}
+
+pub(crate) fn registered_prepare_turbo_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution_for(TURBO_MODEL_ID, spec, contract, context)
+}
+
+fn registered_execution(
     provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    let config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_admitted_execution(
         provider_id,
         candle_gen::default_device()?,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        crate::config::TransformerConfig::production().num_layers,
-        move |use_pid, edge, overlap| {
-            if use_pid {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{provider_id}: there is no PiD decoder on this route"
-                )));
-            }
-            validate_decode(provider_id, Some(edge), Some(overlap))
-        },
-    )?;
-    Ok(Some(Box::new(
-        candle_gen::request_scope::CandleRequestScopeCore::new(config),
-    )))
+        contract,
+        context,
+    )
+}
+
+pub(crate) fn memory_execution_registration() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
+        provider_id: MODEL_ID,
+        valid_fixtures: registered_valid_fixture,
+        prepare_execution: registered_prepare_execution,
+    }
+}
+
+pub(crate) fn turbo_memory_execution_registration() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
+        provider_id: TURBO_MODEL_ID,
+        valid_fixtures: registered_valid_fixture,
+        prepare_execution: registered_prepare_turbo_execution,
+    }
 }
 
 /// The shared-ladder registration pair this provider publishes.
@@ -1008,14 +1071,6 @@ pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
     safety_check,
 };
 
-/// Behaviour registration: the provider-owned valid fixtures and the executable admission seam.
-pub const MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: MODEL_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
-    };
-
 /// [`MEMORY_REGISTRATION`] for the Turbo id (sc-25901): the same rungs and the same safety gate,
 /// priced from the Turbo snapshot under its own calibration identity.
 pub const TURBO_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
@@ -1023,14 +1078,6 @@ pub const TURBO_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Me
     contract: |spec| memory_strategy_contract(TURBO_MODEL_ID, spec),
     safety_check,
 };
-
-/// [`MEMORY_BEHAVIOR_REGISTRATION`] for the Turbo id.
-pub const TURBO_MEMORY_BEHAVIOR_REGISTRATION: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: TURBO_MODEL_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_turbo_request,
-    };
 
 #[cfg(test)]
 mod tests {
@@ -1308,14 +1355,14 @@ mod tests {
             "a one-reference transparent edit must be admitted"
         );
 
-        let mut scope = registered_begin_request(&spec, &contract, &context)
+        let mut handle = registered_prepare_execution(&spec, &contract, &context)
             .unwrap()
-            .expect("this provider publishes a request scope");
-        let mut executing = transparent.clone();
-        scope.configure_request(&mut executing).expect(
-            "the admitted transparent-reference request must pass the scope's geometry gate",
+            .expect("this provider prepares an execution handle");
+        let mut planned_executing = transparent.clone();
+        handle.apply_to_request(&mut planned_executing).expect(
+            "the admitted transparent-reference request must pass execution request application",
         );
-        scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
 
         // 3. ...and it is priced with exactly one fitted reference block. This crate publishes the
         // per-reference cost on the admission geometry rather than through a `joint_tokens`
@@ -1347,6 +1394,62 @@ mod tests {
         );
         assert!(validate_decode(MODEL_ID, None, Some(DECODE_OVERLAP)).is_err());
         assert!(validate_decode(MODEL_ID, Some(crate::pipeline::DECODE_TILE_EDGE), None).is_err());
+    }
+
+    #[test]
+    fn prepared_execution_handle_configures_requests_and_validates_decode_domain() {
+        use candle_gen::gen_core::{PhaseObserver as _, Precision};
+
+        let spec = spec();
+        let contract = weights_free_memory_strategy_contract(MODEL_ID, &spec).unwrap();
+        let mut context = gen_core::standard_memory_behavior_context(
+            &contract,
+            MemoryStrategy::BoundedDecode,
+            MemoryNumericTier {
+                precision: Precision::Bf16,
+                quant: None,
+                component_precision_floors: &[],
+            },
+            gen_core::MemoryBehaviorRoute {
+                mode: MemoryMode::TextToImage,
+                reference_count: 0,
+                use_pid: false,
+                has_phases: false,
+                overlay: None,
+            },
+        )
+        .unwrap();
+        context.selection.parameters.decode_tile_edge = Some(crate::DECODE_TILE_EDGE);
+        context.selection.parameters.decode_overlap = Some(DECODE_OVERLAP);
+        let mut handle = registered_prepare_execution(&spec, &contract, &context)
+            .unwrap()
+            .expect("qwen21 opens execution handle");
+        let mut request = gen_core::GenerationRequest {
+            width: context.geometry.width,
+            height: context.geometry.height,
+            count: context.geometry.batch,
+            ..Default::default()
+        };
+        handle.apply_to_request(&mut request).unwrap();
+        assert!(request.memory.is_some_and(|m| m.tile_vae_decode));
+        {
+            let mut observer = handle
+                .execution()
+                .observer()
+                .with_decode_validator(qwen21_decode_validator(MODEL_ID));
+            assert!(observer
+                .on_configure_decode(crate::DECODE_TILE_EDGE, DECODE_OVERLAP, context.geometry)
+                .is_ok());
+            assert!(observer
+                .on_configure_decode(
+                    crate::DECODE_TILE_EDGE,
+                    DECODE_OVERLAP + 8,
+                    context.geometry
+                )
+                .is_err());
+        }
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        assert!(handle.finish(gen_core::MemoryRunOutcome::Complete).is_err());
     }
 
     /// The derived tier ladder is owned by the MLX crate and is not duplicated here, but the

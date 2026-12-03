@@ -7,7 +7,8 @@
 use candle_gen::gen_core::{
     self, LoadShape, LoadSpec, MemoryComponentKind, MemoryComponentResidency, MemoryMode,
     MemoryProviderContract, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
-    OffloadPolicy, WeightsSource,
+    OffloadPolicy, RouteMemoryContractSpec, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse,
+    RouteWindowOverlayPolicy, WeightsSource,
 };
 
 use crate::PulidFluxPaths;
@@ -122,33 +123,24 @@ fn profile_tier(
     )
 }
 
-/// Weights-free contract surface specs carrying the mandatory PuLID identity slots.
-pub fn memory_contract_surface_specs() -> Vec<gen_core::MemoryContractSurfaceSpec> {
-    gen_core::candle_memory_contract_surface_specs()
-        .into_iter()
-        .map(|mut surface| {
-            surface.spec.identity = Some(gen_core::IdentityWeights {
-                encoder: Some(WeightsSource::File(
-                    "/__sceneworks_memory_contract_pulid_weights__".into(),
-                )),
-                eva: Some(WeightsSource::File(
-                    "/__sceneworks_memory_contract_pulid_eva__".into(),
-                )),
-                face_dir: Some(WeightsSource::Dir(
-                    "/__sceneworks_memory_contract_pulid_face__".into(),
-                )),
-            });
-            surface
-        })
-        .collect()
+/// Declarative [`RouteMemoryContractSpec`] for Candle `pulid_flux` (`SW-7013`).
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    candle_gen_flux::memory_strategy::reference_backbone_contract_spec(
+        RouteMemorySurfaceUniverse::StandardCandleWithIdentity {
+            encoder_file: "/__sceneworks_memory_contract_pulid_weights__",
+            eva_file: "/__sceneworks_memory_contract_pulid_eva__",
+            face_dir: "/__sceneworks_memory_contract_pulid_face__",
+        },
+        CALIBRATION_FINGERPRINT,
+        RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+        false,
+    )
 }
 
-/// Registered [`LoadSpec`]-driven contract factory for `pulid_flux`.
-///
-/// Prices all 5 resident PuLID identity networks when materialized on disk; on weights-free
-/// sentinel surfaces where none of the overlay paths exist, produces the exact structural contract
-/// without reading weights.
-pub fn registered_provider_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
+pub(crate) fn runtime_facts(
+    _provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
     let base = base_spec_from_load_spec(spec);
     let components = match crate::registry::paths_from_spec(spec) {
         Ok(paths)
@@ -160,12 +152,21 @@ pub fn registered_provider_contract(spec: &LoadSpec) -> gen_core::Result<MemoryP
         }
         _ => Vec::new(),
     };
-    candle_gen_flux::memory_strategy::reference_backbone_contract(
+    candle_gen_flux::memory_strategy::reference_backbone_runtime_facts(
         PROVIDER_ID,
         &base,
         components,
         CALIBRATION_FINGERPRINT,
     )
+}
+
+/// Registered [`LoadSpec`]-driven contract factory for `pulid_flux`.
+///
+/// Prices all 5 resident PuLID identity networks when materialized on disk; on weights-free
+/// sentinel surfaces where none of the overlay paths exist, produces the exact structural contract
+/// without reading weights.
+pub fn registered_provider_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
+    crate::registry::route_pulid_flux().memory_contract_for_route(spec)
 }
 
 pub(crate) fn registered_safety_check(
@@ -184,36 +185,43 @@ pub(crate) fn registered_valid_fixture(
     gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
-fn registered_scope(
-    provider_id: &'static str,
-    _spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    _loaded_tier: gen_core::MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope>>> {
-    Ok(Some(
-        candle_gen_flux::memory_strategy::reference_backbone_request_scope(
-            provider_id,
-            candle_core::Device::Cpu,
-            contract,
-            context,
-        ),
-    ))
-}
-
-pub(crate) fn registered_begin_request(
+pub(crate) fn registered_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope>>> {
-    gen_core::standard_begin_request(
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    gen_core::standard_prepare_execution(
         &MEMORY_PROFILE,
         PROVIDER_ID,
         spec,
         contract,
         context,
-        registered_scope,
+        registered_execution,
     )
+}
+
+fn registered_execution(
+    provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _loaded_tier: gen_core::MemoryNumericTier,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    candle_gen_flux::memory_strategy::reference_backbone_execution(
+        provider_id,
+        candle_core::Device::Cpu,
+        contract,
+        context,
+    )
+    .map(Some)
+}
+
+pub(crate) fn pulid_memory_execution() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
+        provider_id: PROVIDER_ID,
+        valid_fixtures: registered_valid_fixture,
+        prepare_execution: registered_prepare_execution,
+    }
 }
 
 pub(crate) const PULID_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
@@ -221,13 +229,6 @@ pub(crate) const PULID_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
         provider_id: PROVIDER_ID,
         contract: registered_provider_contract,
         safety_check: registered_safety_check,
-    };
-
-pub(crate) const PULID_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
-        provider_id: PROVIDER_ID,
-        valid_fixtures: registered_valid_fixture,
-        begin_request: registered_begin_request,
     };
 
 fn identity_route_gate(

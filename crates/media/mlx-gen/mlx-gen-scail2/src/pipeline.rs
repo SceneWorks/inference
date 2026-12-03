@@ -133,6 +133,7 @@ pub(crate) fn route_scail2() -> gen_core::RouteRecord {
                 supports_kv_cache: true,
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::scail2_memory_contract_spec()),
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[Quant::Q4, Quant::Q8],
@@ -186,7 +187,7 @@ pub(crate) fn route_scail2() -> gen_core::RouteRecord {
             compile: compile_video_plan,
         })
         .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-        .with_resident_only_memory_registration(crate::memory_strategy::RESIDENT_ONLY_WITNESS),
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts),
     }
 }
 
@@ -255,14 +256,14 @@ impl Scail2 {
     fn generate_execution_attempt(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
         self.validate(req)?;
         if let Some(memory) = &self.memory_strategy {
             memory.ensure_unchanged(&self.adapters)?;
         }
-        let output = self.run(req, scope, on_progress)?;
+        let output = self.run(req, observer, on_progress)?;
         if let Some(memory) = &self.memory_strategy {
             memory.ensure_unchanged(&self.adapters)?;
         }
@@ -406,17 +407,31 @@ impl Generator for Scail2 {
         req: &mlx_gen::GenerationRequest,
         on_progress: &mut dyn FnMut(mlx_gen::Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        self.generate_with_scoped_execution_report(req, None, on_progress)
+        self.generate_with_memory_execution(req, None, None, on_progress)
     }
 
-    fn generate_with_scoped_execution_report(
+    fn generate_with_memory_execution(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(exec.observer()),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver),
+        };
         mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
-            self.generate_execution_attempt(req, scope, &mut |event| {
+            self.generate_execution_attempt(req, active_observer, &mut |event| {
                 mlx_gen::video_execution::without_capture(|| on_progress(event));
             })
             .map(mlx_gen::gen_core::GenerationReport::from_output)
@@ -510,15 +525,16 @@ impl Generator for Scail2 {
         )
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
         let Some(memory) = &self.memory_strategy else {
             return Ok(None);
         };
-        crate::memory_strategy::begin_request(memory, context)
+        crate::memory_strategy::prepare_execution(memory, context)
     }
 }
 
@@ -774,7 +790,7 @@ impl Scail2 {
     fn run(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         let (characters, driving, (width, height)) = registered_inputs(&self.descriptor, req)?;
@@ -800,14 +816,14 @@ impl Scail2 {
             // sc-18317: carry the request's typed execution selections into the engine-internal job.
             memory: req.memory,
         };
-        crate::generate::generate_scoped(
+        crate::generate::generate_observed(
             &self.root,
             &self.config,
             &job,
             self.quant,
             &self.adapters,
             &req.cancel,
-            scope,
+            observer,
             on_progress,
         )
     }

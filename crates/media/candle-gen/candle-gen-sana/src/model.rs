@@ -248,6 +248,9 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec(
+                crate::memory_strategy::SanaVariant::Base,
+            )),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -272,14 +275,10 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
         },
         bindings: gen_core::RouteBindings::generator(descriptor, load)
             .with_render_plan(BASE_RENDER_PLAN_REGISTRATION.compile)
+            .with_snapshot_architecture(crate::memory_strategy::snapshot_architecture_facts)
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_registration(crate::memory_strategy::CANDLE_BASE_MEMORY_REGISTRATION)
-            .with_memory_fixture(crate::memory_strategy::surface_specs, |spec| {
-                crate::memory_strategy::weights_free_contract(
-                    crate::memory_strategy::SanaVariant::Base,
-                    spec,
-                )
-            })
-            .with_memory_behavior_registration(crate::memory_strategy::BASE_MEMORY_BEHAVIOR),
+            .with_memory_execution_registration(crate::memory_strategy::base_memory_execution()),
     }
 }
 
@@ -356,6 +355,9 @@ pub(crate) fn route_sprint() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec(
+                crate::memory_strategy::SanaVariant::Sprint,
+            )),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -379,14 +381,20 @@ pub(crate) fn route_sprint() -> gen_core::RouteRecord {
             ..Default::default()
         },
         bindings: gen_core::RouteBindings::generator(sprint_descriptor, load_sprint)
+            .with_snapshot_architecture(crate::memory_strategy::snapshot_architecture_facts)
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
             .with_memory_registration(crate::memory_strategy::CANDLE_SPRINT_MEMORY_REGISTRATION)
-            .with_memory_fixture(crate::memory_strategy::surface_specs, |spec| {
-                crate::memory_strategy::weights_free_contract(
-                    crate::memory_strategy::SanaVariant::Sprint,
-                    spec,
-                )
-            })
-            .with_memory_behavior_registration(crate::memory_strategy::SPRINT_MEMORY_BEHAVIOR),
+            .with_memory_execution_registration(crate::memory_strategy::sprint_memory_execution()),
+    }
+}
+
+pub(crate) fn route_for_id(provider_id: &str) -> gen_core::Result<gen_core::RouteRecord> {
+    match provider_id {
+        MODEL_ID => Ok(route_base()),
+        SPRINT_MODEL_ID => Ok(route_sprint()),
+        _ => Err(gen_core::Error::Unsupported(format!(
+            "unknown SANA provider '{provider_id}'"
+        ))),
     }
 }
 
@@ -752,16 +760,6 @@ impl Generator for SanaGenerator {
         candle_gen::execution::capture(self, req, on_progress)
     }
 
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &candle_gen::gen_core::GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
-    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {})
-    }
-
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
     }
@@ -781,11 +779,13 @@ impl Generator for SanaGenerator {
         crate::memory_strategy::safety_check(&self.load_seal, &self.memory_admission, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::begin_request(
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(
             &self.load_seal,
             self.memory_admission.clone(),
             self.device.clone(),
@@ -809,14 +809,50 @@ impl Generator for SanaGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         let plan = compile_trajectory_for(&self.descriptor, req)?;
-        self.generate_planned(req, &plan, None, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        self.generate_planned_inner(req, plan, execution, observer, on_progress)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || {},
+        )
+    }
+}
+
+impl SanaGenerator {
+    fn generate_planned_inner(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         self.validate(req)?;
@@ -828,9 +864,31 @@ impl Generator for SanaGenerator {
         if req.cancel.is_cancelled() {
             return Err(gen_core::Error::Canceled);
         }
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
+        let effective_memory = execution
+            .and_then(|exec| exec.effective_memory_for(req))
+            .or(req.memory);
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(
+                exec.observer()
+                    .with_decode_validator(crate::memory_strategy::decode_validator(MODEL_ID)),
+            ),
+            _ => None,
+        };
+        let inner_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let mut sync_observer = inner_observer.map(|obs| {
+            candle_gen::execution::SyncPhaseObserver::new(self.device.clone(), Some(obs))
+        });
+        let active_observer = sync_observer
+            .as_mut()
+            .map(|obs| obs as &mut dyn gen_core::PhaseObserver);
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
         let preview = crate::preview::base_hook(&req.preview);
-        let images = if req.memory.is_some_and(|memory| memory.stage_residency) {
+        let images = if effective_memory.is_some_and(|memory| memory.stage_residency) {
             let resident = candle_gen::lock_recover(&self.pipeline).take();
             drop(resident);
             candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
@@ -863,7 +921,7 @@ impl Generator for SanaGenerator {
                 &self.root,
                 &staged,
                 &seeds,
-                req.memory.expect("staged branch has memory"),
+                effective_memory.expect("staged branch has memory"),
                 &self.device,
                 &req.cancel,
                 on_progress,
@@ -1137,11 +1195,13 @@ impl Generator for SanaSprintGenerator {
         crate::memory_strategy::safety_check(&self.load_seal, &self.memory_admission, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::begin_request(
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(
             &self.load_seal,
             self.memory_admission.clone(),
             self.device.clone(),

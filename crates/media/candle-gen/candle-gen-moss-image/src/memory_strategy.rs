@@ -12,49 +12,91 @@ pub(crate) fn footprint_sources(s: &Sources) -> gen_core::Result<PerComponentByt
         vae: facts.decoder_bytes,
     })
 }
+pub(crate) fn memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
+    const FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+        MemoryFormulaVariable::AssetBytes,
+        MemoryFormulaVariable::BatchCount,
+        MemoryFormulaVariable::ConditioningTokenCount,
+        MemoryFormulaVariable::PixelCount,
+    ];
+    gen_core::RouteMemoryContractSpec {
+        resident_only: true,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::Bf16Only,
+        backend: gen_core::RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: gen_core::RouteCudaCapabilityMode::Disabled,
+            host_to_device_block_materialization: gen_core::RouteCudaCapabilityMode::Disabled,
+            window_conformance: gen_core::RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: gen_core::RouteStagedResidencyMode::Unsupported,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
+        codec: gen_core::RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Missing,
+        block_stack: gen_core::RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::None,
+            production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: Some(Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: true,
+            allow_control: gen_core::RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+pub(crate) fn runtime_facts(s: &Sources) -> gen_core::Result<gen_core::RouteMemoryRuntimeFacts> {
+    let bytes = selected_facts(s, MossImageAcceleration::Off)?;
+    Ok(gen_core::RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
+            base_bytes: bytes.base_bytes,
+            transformer_bytes: bytes.transformer_bytes,
+            conditioning_bytes: bytes.conditioning_bytes,
+            decoder_bytes: bytes.decoder_bytes,
+            overlay_bytes: bytes.overlay_bytes,
+        },
+        architecture_facts_override: Some(architecture_facts(s)),
+        ..Default::default()
+    })
+}
+
 pub(crate) fn contract_sources(
     variant: MossImageVariant,
     s: &Sources,
 ) -> gen_core::Result<MemoryProviderContract> {
-    let bytes = selected_facts(s, MossImageAcceleration::Off)?;
-    let mut c = MemoryProviderContract::compatibility_default(
-        variant.provider_id(),
-        MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: false,
-            host_to_device_block_materialization: false,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-    );
-    c.load_shape = s.spec.load_shape;
-    c.asset_facts = MemoryAssetFacts {
-        base_bytes: bytes.base_bytes,
-        transformer_bytes: bytes.transformer_bytes,
-        conditioning_bytes: bytes.conditioning_bytes,
-        decoder_bytes: bytes.decoder_bytes,
-        overlay_bytes: bytes.overlay_bytes,
-    };
-    c.architecture_facts = architecture_facts(s);
-    c.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        ..Default::default()
-    };
-    c.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: c.lifecycle.phases.clone(),
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::BatchCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-            MemoryFormulaVariable::PixelCount,
-        ],
-    };
-    // The sequential loader is executable; its optimized-fit rung remains Missing until calibrated.
-    Ok(c)
+    crate::route(variant).derive_memory_contract_with_overrides(
+        &s.spec,
+        gen_core::RouteMemoryDerivationMode::Production,
+        runtime_facts(s)?,
+    )
 }
 /// Conservative request-scaled upper bound from authenticated tensor headers, never a measurement.
 pub(crate) fn estimate(
@@ -393,7 +435,7 @@ pub(crate) fn check_request(req: &GenerationRequest) -> gen_core::Result<()> {
     Ok(())
 }
 
-fn architecture_facts(s: &Sources) -> MemoryArchitectureFacts {
+pub(crate) fn architecture_facts(s: &Sources) -> MemoryArchitectureFacts {
     MemoryArchitectureFacts {
         attention_heads: Some(s.config.num_heads as u32),
         head_dim: Some((s.config.dim / s.config.num_heads) as u32),

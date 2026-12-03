@@ -689,34 +689,37 @@ impl PulidFlux {
         plan: &RenderPlan,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        self.generate_planned_with_scope_and_execution_report(
+        self.generate_planned_with_execution_and_report(
             req,
             reference,
             plan,
+            None,
             None,
             on_progress,
         )
     }
 
-    /// Bind a completed planned image with an optional admitted [`MemoryRequestScope`] to
-    /// observations from this same PuLID attempt.
-    pub(crate) fn generate_planned_with_scope_and_execution_report(
+    /// Bind a completed planned image with an optional admitted [`PreparedMemoryExecution`] and
+    /// [`PhaseObserver`] to observations from this same PuLID attempt.
+    pub(crate) fn generate_planned_with_execution_and_report(
         &self,
         req: &PulidFluxRequest,
         reference: &Image,
         plan: &RenderPlan,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&candle_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn candle_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
         let pag = resolve_pulid_pag_report(req, plan)?;
         let mut report_progress =
             |event| candle_gen::execution::outside_attempt(|| on_progress(event));
         complete_pulid_image_with_pag(&req.cancel, "pulid/pulid_flux/generate", || {
-            let image = self.generate_planned_with_scope(
+            let image = self.generate_planned_with_execution(
                 req,
                 reference,
                 plan,
-                scope,
+                execution,
+                observer,
                 &mut report_progress,
             )?;
             Ok((image, pag))
@@ -733,24 +736,37 @@ impl PulidFlux {
         plan: &RenderPlan,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Image> {
-        self.generate_planned_with_scope(req, reference, plan, None, on_progress)
+        self.generate_planned_with_execution(req, reference, plan, None, None, on_progress)
     }
 
-    fn generate_planned_with_scope(
+    fn generate_planned_with_execution(
         &self,
         req: &PulidFluxRequest,
         reference: &Image,
         plan: &RenderPlan,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&candle_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn candle_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Image> {
-        if self.admitted_context.is_some() && scope.is_none() {
+        if self.admitted_context.is_some() && execution.is_none() && observer.is_none() {
             return Err(CandleError::Msg(
                 "pulid_flux: admitted model requires generate_with_memory_context_planned".into(),
             ));
         }
         self.check_plan(req, reference, plan)?;
-        let run = RenderRun::new(plan, &req.cancel, scope);
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(exec.observer().with_decode_validator(
+                candle_gen_flux::memory_strategy::decode_validator("pulid_flux"),
+            )),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn candle_gen::gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn candle_gen::gen_core::PhaseObserver),
+        };
+        let run = RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
         self.generate_inner(req, reference, plan, &run, on_progress)
     }
 
@@ -814,14 +830,18 @@ impl PulidFlux {
         crate::memory_strategy::validate_context_from_loaded(contract, context)
             .map_err(|error| CandleError::Msg(error.to_string()))?;
         self.check_plan(req, reference, plan)?;
-        let mut scope = candle_gen_flux::memory_strategy::reference_backbone_request_scope(
+        let mut handle = candle_gen_flux::memory_strategy::reference_backbone_execution(
             "pulid_flux",
             self.device.clone(),
             contract,
             context,
-        );
+        )
+        .map_err(|error| CandleError::Msg(error.to_string()))?;
         let result = {
-            let run = RenderRun::new(plan, &req.cancel, Some(scope.as_mut()));
+            let mut observer = handle.execution().observer().with_decode_validator(
+                candle_gen_flux::memory_strategy::decode_validator("pulid_flux"),
+            );
+            let run = RenderRun::with_phase_observer(plan, &req.cancel, Some(&mut observer));
             self.generate_inner(req, reference, plan, &run, on_progress)
         };
         let outcome = match &result {
@@ -831,7 +851,7 @@ impl PulidFlux {
                 message: error.to_string(),
             },
         };
-        let synchronized = scope
+        let synchronized = handle
             .finish(outcome)
             .map_err(|error| CandleError::Msg(error.to_string()));
         match (result, synchronized) {
@@ -1128,20 +1148,8 @@ mod tests {
     #[derive(Default)]
     struct PhaseTrace(Vec<(bool, candle_gen::gen_core::MemoryPhase)>);
 
-    impl candle_gen::gen_core::MemoryRequestScope for PhaseTrace {
-        fn configure_request(
-            &mut self,
-            _: &mut GenerationRequest,
-        ) -> candle_gen::gen_core::Result<()> {
-            unreachable!()
-        }
-        fn enter_phase(
-            &mut self,
-            _: candle_gen::gen_core::MemoryPhase,
-        ) -> candle_gen::gen_core::Result<()> {
-            unreachable!()
-        }
-        fn enter_render_phase(
+    impl candle_gen::gen_core::PhaseObserver for PhaseTrace {
+        fn on_enter_phase(
             &mut self,
             phase: candle_gen::gen_core::MemoryPhase,
             identity: &candle_gen::gen_core::render::RenderPhaseIdentity,
@@ -1158,32 +1166,11 @@ mod tests {
             self.0.push((true, phase));
             Ok(())
         }
-        fn leave_phase(
+        fn on_leave_phase(
             &mut self,
             phase: candle_gen::gen_core::MemoryPhase,
         ) -> candle_gen::gen_core::Result<()> {
             self.0.push((false, phase));
-            Ok(())
-        }
-        fn configure_decode(
-            &mut self,
-            _: u32,
-            _: u32,
-            _: candle_gen::gen_core::MemoryGeometry,
-        ) -> candle_gen::gen_core::Result<()> {
-            unreachable!()
-        }
-        fn configure_attention(&mut self, _: u32) -> candle_gen::gen_core::Result<()> {
-            unreachable!()
-        }
-        fn materialize_transformer_window(
-            &mut self,
-            _: u32,
-            _: u32,
-        ) -> candle_gen::gen_core::Result<()> {
-            unreachable!()
-        }
-        fn finish(&mut self, _: MemoryRunOutcome) -> candle_gen::gen_core::Result<()> {
             Ok(())
         }
     }
@@ -1247,7 +1234,7 @@ mod tests {
             assert!(compile_pulid_plan(&paths, &spec, &invalid, &reference).is_err());
         }
         let mut trace = PhaseTrace::default();
-        let run = RenderRun::new(&plan, &req.cancel, Some(&mut trace));
+        let run = RenderRun::with_phase_observer(&plan, &req.cancel, Some(&mut trace));
         run.encode(|| Ok::<_, candle_gen::gen_core::Error>(()))
             .unwrap();
         run.images_with_denoise_phases(

@@ -99,19 +99,17 @@ pub fn register_cuda_descriptor_providers(
         .register_trainer(training::trainer::TRAINER_REGISTRATION)
 }
 
-/// The shared-ladder registrations of the route: strategy, weights-free contract fixture and
-/// behavior. Split out the way the sibling Candle providers do, so a catalog can append the
-/// contract surface to a registry that already carries the generator.
+/// The shared-ladder registrations of the route: strategy and weights-free contract fixture. Split
+/// out the way the sibling Candle providers do, so a catalog can append the contract surface to a
+/// registry that already carries the generator.
 pub fn register_memory_contract_surfaces(
     registry: candle_gen::gen_core::ProviderRegistryBuilder,
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::BASE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(memory_strategy::BASE_MEMORY_CONTRACT_FIXTURE)
-        .register_memory_behavior(memory_strategy::BASE_MEMORY_BEHAVIOR_REGISTRATION)
+        .register_memory_execution(memory_strategy::base_memory_execution_registration())
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(memory_strategy::MEMORY_CONTRACT_FIXTURE)
-        .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR_REGISTRATION)
+        .register_memory_execution(memory_strategy::memory_execution_registration())
 }
 
 /// Build the complete explicit Candle FLUX 3 provider catalog.
@@ -170,7 +168,15 @@ mod tests {
         assert_eq!(ids, ["flux3_klein", "flux3_klein_base"]);
         assert!(registry.descriptor_conformance_errors().is_empty());
         assert_eq!(registry.memory_strategy_registrations().len(), 2);
-        assert_eq!(registry.memory_contract_fixture_registrations().len(), 2);
+        for id in ids {
+            assert!(registry
+                .route_record(id)
+                .is_some_and(|route| route.structure.memory_contract.is_some()));
+        }
+        assert_eq!(
+            registry.memory_contract_surfaces().unwrap().len(),
+            if cfg!(feature = "cuda") { 20 } else { 12 }
+        );
     }
 }
 

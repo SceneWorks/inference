@@ -11,8 +11,8 @@ use crate::phase::{ConditioningBranches, PhaseAdapterScale, PhaseArguments};
 use crate::{
     default_seed, CancelFlag, ComposedRenderPlan, Conditioning, ControlKind, Error,
     FeatureInvocation, FeatureParameters, FeatureRegistry, FeatureRouteStructure,
-    GenerationRequest, Image, KreaMultiphaseFeature, LoadSpec, MemoryPhase, MemoryRequestScope,
-    ModelDescriptor, Progress, Result,
+    GenerationRequest, Image, KreaMultiphaseFeature, LoadSpec, MemoryPhase, ModelDescriptor,
+    PhaseObserver, Progress, Result,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1550,13 +1550,13 @@ impl Drop for DecodePhaseGuard<'_> {
 }
 
 /// Owner-local state for an invocation. A provider's existing residency driver temporarily
-/// owns its text and heavy bundles. The two callbacks share one request scope without holding
+/// owns its text and heavy bundles. The two callbacks share one request observer without holding
 /// a dynamic borrow while running provider code or progress callbacks.
 pub struct RenderRun<'p, 's> {
     plan: &'p RenderPlan,
     cancel: &'p CancelFlag,
     state: Cell<RunState>,
-    scope: RefCell<Option<&'s mut dyn MemoryRequestScope>>,
+    observer: RefCell<Option<&'s mut dyn PhaseObserver>>,
     next_denoise_phase: Cell<usize>,
     active_denoise_phase: Cell<Option<usize>>,
     in_decode_phase: Cell<bool>,
@@ -1564,10 +1564,12 @@ pub struct RenderRun<'p, 's> {
 }
 
 impl<'p, 's> RenderRun<'p, 's> {
-    pub fn new(
+    /// Construct a runner bound to the [`PhaseObserver`] seam
+    /// (`SW-7014` / `MEM-5`).
+    pub fn with_phase_observer(
         plan: &'p RenderPlan,
         cancel: &'p CancelFlag,
-        scope: Option<&'s mut dyn MemoryRequestScope>,
+        observer: Option<&'s mut dyn PhaseObserver>,
     ) -> Self {
         let initial_state = if plan.decode_only {
             RunState::Rendering
@@ -1577,7 +1579,7 @@ impl<'p, 's> RenderRun<'p, 's> {
         Self {
             plan,
             cancel,
-            scope: RefCell::new(scope),
+            observer: RefCell::new(observer),
             state: Cell::new(initial_state),
             next_denoise_phase: Cell::new(0),
             active_denoise_phase: Cell::new(None),
@@ -1624,9 +1626,9 @@ impl<'p, 's> RenderRun<'p, 's> {
         if self.cancel.is_cancelled() {
             return Err(Error::Canceled.into());
         }
-        if let Some(scope) = self.scope.borrow_mut().as_deref_mut() {
+        if let Some(observer) = self.observer.borrow_mut().as_mut() {
             let identity = self.target_phase_identity();
-            scope.enter_render_phase(phase, &identity)?;
+            observer.on_enter_phase(phase, &identity)?;
         }
         let _decode_guard = (phase == MemoryPhase::Decode).then(|| {
             let prev = self.in_decode_phase.replace(true);
@@ -1635,10 +1637,10 @@ impl<'p, 's> RenderRun<'p, 's> {
                 prev,
             }
         });
-        // A failed stage leaves teardown to the scope's owner, preserving the original error.
+        // A failed stage leaves teardown to the observer/guard owner, preserving the original error.
         let result = body()?;
-        if let Some(scope) = self.scope.borrow_mut().as_deref_mut() {
-            scope.leave_phase(phase)?;
+        if let Some(observer) = self.observer.borrow_mut().as_mut() {
+            observer.on_leave_phase(phase)?;
         }
         Ok(result)
     }
@@ -1663,20 +1665,21 @@ impl<'p, 's> RenderRun<'p, 's> {
         self.cancel
     }
 
-    /// Invoke a closure with the active [`MemoryRequestScope`] when present (`MEM-5`).
-    pub fn with_active_scope<T>(
+    /// Invoke a closure with the active [`PhaseObserver`] when present
+    /// (`SW-7014` / `MEM-5`).
+    pub fn with_active_observer<T>(
         &self,
-        body: impl FnOnce(&mut dyn MemoryRequestScope) -> Result<T>,
+        body: impl FnOnce(&mut dyn PhaseObserver) -> Result<T>,
     ) -> Result<Option<T>> {
-        let mut guard = self.scope.borrow_mut();
+        let mut guard = self.observer.borrow_mut();
         match guard.as_deref_mut() {
-            Some(scope) => Ok(Some(body(scope)?)),
+            Some(observer) => Ok(Some(body(observer)?)),
             None => Ok(None),
         }
     }
 
-    /// Enter the next declared denoise span on the owner thread. A failed body leaves scope
-    /// teardown to the owner, as in `phase`; the next image cannot start with an active span.
+    /// Enter the next declared denoise span on the owner thread. A failed body leaves teardown to
+    /// the owner, as in `phase`; the next image cannot start with an active span.
     pub fn begin_denoise_phase(&self, phase: usize) -> Result<()> {
         if self.plan.decode_only {
             return Err(Error::Unsupported(
@@ -1695,8 +1698,8 @@ impl<'p, 's> RenderRun<'p, 's> {
         if self.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
-        if let Some(scope) = self.scope.borrow_mut().as_deref_mut() {
-            scope.enter_render_phase(MemoryPhase::Denoise, &self.denoise_phase_identity(phase))?;
+        if let Some(observer) = self.observer.borrow_mut().as_mut() {
+            observer.on_enter_phase(MemoryPhase::Denoise, &self.denoise_phase_identity(phase))?;
         }
         self.active_denoise_phase.set(Some(phase));
         Ok(())
@@ -1708,8 +1711,8 @@ impl<'p, 's> RenderRun<'p, 's> {
                 "denoise phase end does not match its active phase".into(),
             ));
         }
-        if let Some(scope) = self.scope.borrow_mut().as_deref_mut() {
-            scope.leave_phase(MemoryPhase::Denoise)?;
+        if let Some(observer) = self.observer.borrow_mut().as_mut() {
+            observer.on_leave_phase(MemoryPhase::Denoise)?;
         }
         self.active_denoise_phase.set(None);
         self.next_denoise_phase.set(phase + 1);
@@ -1769,8 +1772,8 @@ impl<'p, 's> RenderRun<'p, 's> {
         if self.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
-        if let Some(scope) = self.scope.borrow_mut().as_deref_mut() {
-            scope.enter_render_phase(MemoryPhase::Conditioning, &self.target_phase_identity())?;
+        if let Some(observer) = self.observer.borrow_mut().as_mut() {
+            observer.on_enter_phase(MemoryPhase::Conditioning, &self.target_phase_identity())?;
         }
         Ok(())
     }
@@ -1784,8 +1787,8 @@ impl<'p, 's> RenderRun<'p, 's> {
         if self.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
-        if let Some(scope) = self.scope.borrow_mut().as_deref_mut() {
-            scope.leave_phase(MemoryPhase::Conditioning)?;
+        if let Some(observer) = self.observer.borrow_mut().as_mut() {
+            observer.on_leave_phase(MemoryPhase::Conditioning)?;
         }
         self.state.set(RunState::Encoded);
         Ok(())
@@ -1924,7 +1927,7 @@ impl<'p, 's> RenderRun<'p, 's> {
     }
 
     /// Transition from `Encoded` to `Rendering` when driving staged denoise/decode closures
-    /// across an external residency seam (such as `Residency::run_staged_request_scoped`).
+    /// across an external residency seam (such as `ResidencyStageDriver`).
     pub fn begin_rendering(&self) -> Result<()> {
         self.begin(RunState::Encoded, RunState::Rendering)
     }
@@ -1971,9 +1974,9 @@ impl<'p, 's> RenderRun<'p, 's> {
     /// over `0..expected_steps` inside `MemoryPhase::Decode`.
     ///
     /// When already hosted inside an enclosing [`Self::decode_phase`] or `Self::images*` decode
-    /// closure, reuses the active `MemoryPhase::Decode` scope without double-entering
-    /// `MemoryRequestScope::enter_render_phase`. Otherwise opens and closes `MemoryPhase::Decode`
-    /// via `self.phase`, leaving teardown to the scope owner on error.
+    /// closure, reuses the active `MemoryPhase::Decode` observation without double-entering
+    /// `PhaseObserver::on_enter_phase`. Otherwise opens and closes `MemoryPhase::Decode`
+    /// via `self.phase`, leaving teardown to the execution owner on error.
     pub fn decode_phase_with_driver_with<O, E: From<Error>>(
         &self,
         support: &crate::driver::DriverSupport,

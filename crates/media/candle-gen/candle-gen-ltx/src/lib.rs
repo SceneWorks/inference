@@ -1995,14 +1995,16 @@ impl Generator for LtxGenerator {
         memory_strategy::safety_check_for_tier(contract, tier, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
             return Ok(None);
         };
-        memory_strategy::begin_request(contract, tier, self.device.clone(), context)
+        memory_strategy::prepare_execution(contract, tier, self.device.clone(), context)
     }
 }
 
@@ -2016,14 +2018,16 @@ impl Generator for LtxGenerator {
 /// Primary typed route declaration for Candle LTX-2.3 distilled (`SW-6979`, `REG-1`).
 pub(crate) fn route_ltx_2_3() -> gen_core::RouteRecord {
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
-    let mut bindings =
-        gen_core::RouteBindings::generator(descriptor, load).with_footprint(component_footprint);
+    let mut bindings = gen_core::RouteBindings::generator(descriptor, load)
+        .with_footprint(component_footprint)
+        .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+        .with_memory_runtime_facts(memory_strategy::runtime_facts)
+        .with_memory_load_validation(memory_strategy::validate_load);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
             .with_memory_registration(memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(memory_strategy::MEMORY_FIXTURE)
-            .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(memory_strategy::memory_execution());
     }
 
     gen_core::RouteRecord {
@@ -2138,6 +2142,7 @@ pub(crate) fn route_ltx_2_3() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -2213,17 +2218,19 @@ pub(crate) fn route_ltx_2_5_for_variant(
     }
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut bindings = gen_core::RouteBindings::generator(descriptor_25, load_25)
-        .with_footprint(memory_strategy_2_5::component_footprint);
+        .with_footprint(memory_strategy_2_5::component_footprint)
+        .with_snapshot_architecture(memory_strategy_2_5::snapshot_architecture_facts)
+        .with_memory_runtime_facts(memory_strategy_2_5::runtime_facts);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
             .with_memory_registration(memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_FIXTURE)
-            .with_memory_behavior_registration(
-                memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_BEHAVIOR,
+            .with_memory_execution_registration(
+                memory_strategy_2_5::ltx_2_5_distilled_memory_execution(),
             );
     }
     route.bindings = bindings;
+    route.structure.memory_contract = Some(memory_strategy_2_5::memory_contract_spec());
     route
 }
 
@@ -2884,15 +2891,17 @@ impl Generator for Ltx25Generator {
         memory_strategy_2_5::safety_check(contract, tier, overlay.as_deref(), context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
             return Ok(None);
         };
         let overlay = gen_core::adapter_stack_identity(&self.adapters);
-        memory_strategy_2_5::begin_request(
+        memory_strategy_2_5::prepare_execution(
             contract,
             tier,
             overlay.as_deref(),
@@ -2922,11 +2931,9 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(memory_strategy::MEMORY_FIXTURE)
-        .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR)
+        .register_memory_execution(memory_strategy::memory_execution())
         .register_memory_strategy(memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_FIXTURE)
-        .register_memory_behavior(memory_strategy_2_5::LTX_2_5_DISTILLED_MEMORY_BEHAVIOR)
+        .register_memory_execution(memory_strategy_2_5::ltx_2_5_distilled_memory_execution())
 }
 
 /// Build the complete explicit Candle LTX provider catalog.
@@ -3004,17 +3011,32 @@ mod explicit_registry_tests {
             .memory_strategy_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        let fixture_ids: Vec<_> = registry
-            .memory_contract_fixture_registrations()
+        let execution_ids: Vec<_> = registry
+            .memory_execution_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        let behavior_ids: Vec<_> = registry
-            .memory_behavior_registrations()
-            .map(|registration| registration.provider_id)
+        let surface_ids: std::collections::BTreeSet<_> = registry
+            .memory_contract_surfaces()
+            .expect("route-derived LTX surfaces build")
+            .into_iter()
+            .map(|surface| surface.contract.provider_id)
             .collect();
         assert_eq!(memory_ids, [super::MODEL_ID, super::MODEL_25_ID]);
-        assert_eq!(fixture_ids, [super::MODEL_ID, super::MODEL_25_ID]);
-        assert_eq!(behavior_ids, [super::MODEL_ID, super::MODEL_25_ID]);
+        for id in &memory_ids {
+            assert!(
+                registry
+                    .route_record(id)
+                    .is_some_and(|route| route.structure.memory_contract.is_some()),
+                "expected route '{id}' to derive memory contract"
+            );
+        }
+        assert_eq!(execution_ids, [super::MODEL_ID, super::MODEL_25_ID]);
+        assert_eq!(
+            surface_ids,
+            [super::MODEL_ID.to_owned(), super::MODEL_25_ID.to_owned()]
+                .into_iter()
+                .collect()
+        );
     }
 }
 
@@ -3590,7 +3612,7 @@ mod tests {
         assert!(provider.contains("let key = Ltx25ComponentsKey"));
         assert!(provider.contains("pipe.load_components_split("));
         assert!(provider.contains("memory_strategy_2_5::safety_check("));
-        assert!(provider.contains("memory_strategy_2_5::begin_request("));
+        assert!(provider.contains("memory_strategy_2_5::prepare_execution("));
     }
 
     #[test]

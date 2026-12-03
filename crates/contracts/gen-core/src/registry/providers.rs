@@ -28,13 +28,8 @@ pub struct ProviderRegistry {
     pub(super) encoder_contract_route_index: BTreeMap<&'static str, usize>,
     pub(super) memory_strategy: Box<[MemoryRegistration]>,
     pub(super) memory_strategy_index: BTreeMap<&'static str, usize>,
-    pub(super) memory_contract_fixture: Box<[MemoryContractFixtureRegistration]>,
-    pub(super) memory_contract_fixture_index: BTreeMap<&'static str, usize>,
-    pub(super) memory_contract_surface_resolver: Box<[MemoryContractSurfaceResolverRegistration]>,
-    pub(super) memory_contract_surface_resolver_index: BTreeMap<&'static str, usize>,
-    pub(super) resident_only_memory_contract: Box<[ResidentOnlyMemoryContractRegistration]>,
-    pub(super) resident_only_memory_contract_index: BTreeMap<&'static str, usize>,
-    pub(super) memory_behavior: Box<[MemoryBehaviorRegistration]>,
+    pub(super) memory_execution: Box<[MemoryExecutionRegistration]>,
+    pub(super) memory_execution_index: BTreeMap<&'static str, usize>,
     pub(super) activation_memory: Box<[ActivationMemoryRegistration]>,
     pub(super) activation_memory_index: BTreeMap<&'static str, usize>,
     pub(super) reference_workspace: Box<[ReferenceWorkspaceRegistration]>,
@@ -735,67 +730,32 @@ impl ProviderRegistry {
         self.memory_strategy.iter()
     }
 
-    pub fn memory_contract_fixture_registrations(
-        &self,
-    ) -> impl ExactSizeIterator<Item = &MemoryContractFixtureRegistration> {
-        self.memory_contract_fixture.iter()
-    }
-
-    pub fn memory_contract_surface_resolver_registrations(
-        &self,
-    ) -> impl ExactSizeIterator<Item = &MemoryContractSurfaceResolverRegistration> {
-        self.memory_contract_surface_resolver.iter()
-    }
-
-    pub fn resident_only_memory_contract_registrations(
-        &self,
-    ) -> impl ExactSizeIterator<Item = &ResidentOnlyMemoryContractRegistration> {
-        self.resident_only_memory_contract.iter()
-    }
-
-    /// Construct every provider-owned registry-load contract witness without opening weights.
+    /// Construct every route-derived, weights-free contract witness without opening weights.
     ///
-    /// Coverage is fail-closed in both directions: each memory registration must have exactly one
-    /// paired surface fixture or explicit resident-only witness (builder validation rejects overlap
-    /// and orphans). Every declaration must publish a non-empty unique selector set and construct a
-    /// contract for the paired provider id. Resident-only declarations are checked across the same
-    /// axes but omitted from the returned optimized-surface inventory. This is the seam consumed by
-    /// generated capability dumps; it deliberately has no caller-supplied `LoadSpec`.
+    /// Coverage is fail-closed: each memory-strategy registration must resolve to a registered
+    /// [`crate::RouteRecord`] declaring `structure.memory_contract`. Every declaration must publish a
+    /// non-empty unique selector set and construct a contract for the paired provider id.
+    /// `resident_only` declarations are checked across the same axes to confirm all non-resident
+    /// strategies remain [`MemoryStrategySupport::Missing`] and omitted from the returned
+    /// optimized-surface inventory.
     pub fn memory_contract_surfaces(&self) -> Result<Vec<MemoryContractSurface>> {
         let mut out = Vec::new();
         for registration in &self.memory_strategy {
-            let fixture = self
-                .memory_contract_fixture_index
-                .get(registration.provider_id)
-                .map(|&idx| &self.memory_contract_fixture[idx]);
-            let resident_only = self
-                .resident_only_memory_contract_index
-                .get(registration.provider_id)
-                .map(|&idx| &self.resident_only_memory_contract[idx]);
-            let surface_resolver = self
-                .memory_contract_surface_resolver_index
-                .get(registration.provider_id)
-                .map(|&idx| &self.memory_contract_surface_resolver[idx]);
-            let (surface_specs, contract_factory, is_resident_only) = match (fixture, resident_only) {
-                (Some(fixture), None) => (fixture.surface_specs, fixture.contract, false),
-                (None, Some(witness)) => (witness.surface_specs, witness.contract, true),
-                (None, None) => {
-                    return Err(Error::Msg(format!(
-                        "memory-strategy registration '{}' has neither a weights-free contract-surface fixture nor a resident-only witness",
-                        registration.provider_id
-                    )))
-                }
-                (Some(_), Some(_)) => {
-                    return Err(Error::Msg(format!(
-                        "memory-strategy registration '{}' has both a contract-surface fixture and a resident-only witness",
-                        registration.provider_id
-                    )))
-                }
+            let Some(route) = self
+                .route_record(registration.provider_id)
+                .filter(|route| route.structure.memory_contract.is_some())
+            else {
+                return Err(Error::Msg(format!(
+                    "memory-strategy registration '{}' has no RouteRecord declaring structure.memory_contract",
+                    registration.provider_id
+                )));
             };
-            let surface_specs = surface_specs();
+            let mem = route.structure.memory_contract.as_ref().expect("checked");
+            let surface_specs = mem.surface_universe.surface_specs();
+            let is_resident_only = mem.resident_only;
             if surface_specs.is_empty() {
                 return Err(Error::Msg(format!(
-                    "memory-contract witness '{}' publishes no surface selectors",
+                    "memory-contract route '{}' publishes no surface selectors",
                     registration.provider_id
                 )));
             }
@@ -803,32 +763,35 @@ impl ProviderRegistry {
             for surface in surface_specs {
                 if !surface.selector.matches_spec(&surface.spec) {
                     return Err(Error::Msg(format!(
-                        "memory-contract witness '{}' selector '{}' does not match its LoadSpec",
+                        "memory-contract route '{}' selector '{}' does not match its LoadSpec",
                         registration.provider_id,
                         surface.selector.id()
                     )));
                 }
                 if !selectors.insert(surface.selector.id()) {
                     return Err(Error::Msg(format!(
-                        "memory-contract witness '{}' repeats surface selector '{}'",
+                        "memory-contract route '{}' repeats surface selector '{}'",
                         registration.provider_id,
                         surface.selector.id()
                     )));
                 }
-                let contract = match surface_resolver {
-                    Some(resolver) => (resolver.contract)(&surface),
-                    None => contract_factory(&surface.spec),
-                }
-                .map_err(|error| {
-                    Error::Msg(format!(
-                        "memory-contract witness '{}' failed surface '{}': {error}",
-                        registration.provider_id,
-                        surface.selector.id()
-                    ))
-                })?;
+                let contract = route
+                    .derive_memory_contract(
+                        &surface.spec,
+                        crate::RouteMemoryDerivationMode::WeightsFree {
+                            resolved_tier: Some(surface.selector.tier),
+                        },
+                    )
+                    .map_err(|error| {
+                        Error::Msg(format!(
+                            "memory-contract route '{}' failed surface '{}': {error}",
+                            registration.provider_id,
+                            surface.selector.id()
+                        ))
+                    })?;
                 if contract.provider_id != registration.provider_id {
                     return Err(Error::Msg(format!(
-                        "memory-contract witness '{}' surface '{}' returned contract for '{}'",
+                        "memory-contract route '{}' surface '{}' returned contract for '{}'",
                         registration.provider_id,
                         surface.selector.id(),
                         contract.provider_id
@@ -841,7 +804,7 @@ impl ProviderRegistry {
                     });
                     if let Some(capability) = optimized {
                         return Err(Error::Msg(format!(
-                            "resident-only memory-contract witness '{}' surface '{}' exposes {:?} as {:?}",
+                            "resident-only memory-contract route '{}' surface '{}' exposes {:?} as {:?}",
                             registration.provider_id,
                             surface.selector.id(),
                             capability.strategy,
@@ -851,7 +814,7 @@ impl ProviderRegistry {
                     let errors = contract.conformance_errors();
                     if !errors.is_empty() {
                         return Err(Error::Msg(format!(
-                            "resident-only memory-contract witness '{}' surface '{}' is malformed: {}",
+                            "resident-only memory-contract route '{}' surface '{}' is malformed: {}",
                             registration.provider_id,
                             surface.selector.id(),
                             errors.join("; ")
@@ -872,10 +835,16 @@ impl ProviderRegistry {
         Ok(out)
     }
 
-    pub fn memory_behavior_registrations(
+    pub fn memory_execution_registrations(
         &self,
-    ) -> impl ExactSizeIterator<Item = &MemoryBehaviorRegistration> {
-        self.memory_behavior.iter()
+    ) -> impl ExactSizeIterator<Item = &MemoryExecutionRegistration> {
+        self.memory_execution.iter()
+    }
+
+    pub fn memory_execution_registration(&self, id: &str) -> Option<&MemoryExecutionRegistration> {
+        self.memory_execution_index
+            .get(id)
+            .map(|&idx| &self.memory_execution[idx])
     }
 
     /// Reject a [`LoadSpec`] whose requested quant tier this platform's backend does not implement,
@@ -1097,6 +1066,71 @@ impl ProviderRegistry {
         if !errors.is_empty() {
             return Err(Error::Msg(format!(
                 "memory-strategy contract '{id}' is malformed: {}",
+                errors.join("; ")
+            )));
+        }
+        Ok(Some(contract))
+    }
+
+    /// Derive a weights-free memory contract directly from the registered [`crate::RouteRecord`] for
+    /// `id` when it declares `structure.memory_contract` (`SW-7013` / `ENG-13`).
+    pub fn weights_free_memory_contract(
+        &self,
+        id: &str,
+        spec: &LoadSpec,
+    ) -> Result<Option<MemoryProviderContract>> {
+        let has_generator = self.generator_index.contains_key(id);
+        let is_composed_route = self.composed_memory_strategy_ids.contains(&id);
+        if !has_generator && !is_composed_route {
+            return Err(Error::Msg(format!("no generator registered for id '{id}'")));
+        }
+        if spec.quantize == Some(Quant::Fp8Rowwise) {
+            self.ensure_quant_supported(id, spec, "generator")?;
+        }
+        let Some(route) = self
+            .route_record(id)
+            .filter(|r| r.structure.memory_contract.is_some())
+        else {
+            return Ok(None);
+        };
+        let contract = route.weights_free_memory_contract(spec)?;
+        let errors = contract.conformance_errors();
+        if !errors.is_empty() {
+            return Err(Error::Msg(format!(
+                "weights-free derived memory contract '{id}' is malformed: {}",
+                errors.join("; ")
+            )));
+        }
+        Ok(Some(contract))
+    }
+
+    /// Derive a production memory contract directly from the registered [`crate::RouteRecord`] for `id`
+    /// when it declares `structure.memory_contract`, invoking attached runtime hooks (`SW-7013`).
+    pub fn memory_contract_for_route(
+        &self,
+        id: &str,
+        spec: &LoadSpec,
+    ) -> Result<Option<MemoryProviderContract>> {
+        let has_generator = self.generator_index.contains_key(id);
+        let is_composed_route = self.composed_memory_strategy_ids.contains(&id);
+        if !has_generator && !is_composed_route {
+            return Err(Error::Msg(format!("no generator registered for id '{id}'")));
+        }
+        if spec.quantize == Some(Quant::Fp8Rowwise) {
+            self.ensure_quant_supported(id, spec, "generator")?;
+        }
+        let Some(route) = self
+            .route_record(id)
+            .filter(|r| r.structure.memory_contract.is_some())
+        else {
+            return Ok(None);
+        };
+        let contract =
+            spec.read_prepared_files_unchanged(|| route.memory_contract_for_route(spec))?;
+        let errors = contract.conformance_errors();
+        if !errors.is_empty() {
+            return Err(Error::Msg(format!(
+                "route-derived memory contract '{id}' is malformed: {}",
                 errors.join("; ")
             )));
         }

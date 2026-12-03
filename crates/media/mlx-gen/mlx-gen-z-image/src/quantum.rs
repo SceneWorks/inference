@@ -90,7 +90,7 @@ pub(crate) const VAE_ENCODE_TILED_STAGE: &str = "Z-Image VAE encode tiled stage"
 
 /// The quantum labels of the VAE modules shared by the encoder and the decoder (resnets, the
 /// mid-block attention, the layer-wise tiled stages and their tiles). A module built for one side
-/// carries that side's labels, so every label names exactly one phase (`crate::ios_pricing::
+/// carries that side's labels, so every label names exactly one phase (`crate::quantum_pricing::
 /// ios_quantum_phase`: encode vs decode).
 #[derive(Debug)]
 pub(crate) struct VaeLabels {

@@ -3,7 +3,7 @@
 //! Actual sequential block-windowed execution now lives in [`mlx_llm::CausalLm::from_source_sequential`]
 //! (`mlx_llm::residency::SequentialStack`). This module retains:
 //! - [`LayerPricingMeta`] and [`layer_counted`]: payload-free shape/dtype metadata used by
-//!   `crate::ios_pricing` and the iOS `TE_LAYER` quantum guard (no forward graph or transformer
+//!   `crate::quantum_pricing` and the iOS `TE_LAYER` quantum guard (no forward graph or transformer
 //!   block implementation).
 //! - [`ValidatedStreamGuard`]: rechecks the retained `ValidatedEncoderSource` before and after
 //!   deferred window opens.
@@ -174,7 +174,7 @@ impl LayerPricingMeta {
 /// Inspect one encoder layer at `prefix` from `view` (lazy handles: nothing is read), drain the
 /// view of exactly the tensors it read, and return `(LayerPricingMeta, read_bytes)` where
 /// `read_bytes` is the page-rounded stored capacity of those tensors plus any replayed quantization
-/// packed copies. Shared with header-only iOS pricing (`crate::ios_pricing`).
+/// packed copies. Shared with header-only iOS pricing (`crate::quantum_pricing`).
 pub(crate) fn layer_counted(
     view: &mut Weights,
     prefix: &str,

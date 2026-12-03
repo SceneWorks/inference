@@ -2,12 +2,13 @@
 //!
 //! This is an InstantID-owned contract. It does not reuse generic SDXL or PuLID evidence.
 
+#[cfg(test)]
+use mlx_gen::gen_core::MemoryStrategySupport;
 use mlx_gen::gen_core::{
-    self, LoadShape, MemoryBackendRealization, MemoryCalibrationIdentity, MemoryComponentKind,
-    MemoryComponentResidency, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier, MemoryPhase,
-    MemoryProviderContract, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategySupport, Precision, WeightsSource,
+    self, LoadShape, MemoryAssetFacts, MemoryComponentKind, MemoryComponentResidency,
+    MemoryFormulaVariable, MemoryMode, MemoryNumericTier, MemoryProviderContract,
+    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, Precision,
+    ResidentRequestMemory, RouteMemoryRuntimeFacts, WeightsSource,
 };
 
 pub const PROVIDER_ID: &str = "instantid";
@@ -54,66 +55,101 @@ impl InstantIdMemoryIdentity {
     }
 }
 
-pub fn provider_contract(tier: MemoryNumericTier) -> MemoryProviderContract {
-    let mut contract = MemoryProviderContract::compatibility_default(
-        PROVIDER_ID,
-        MemoryBackendRealization::MlxMetal {
+const INSTANTID_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::OverlayBytes,
+];
+
+/// Declarative [`gen_core::RouteMemoryContractSpec`] for MLX InstantID.
+pub(crate) fn memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
+    let arch = mlx_gen_sdxl::config::architecture_facts(
+        &mlx_gen_sdxl::UNetConfig::sdxl_base(),
+        &mlx_gen_sdxl::VaeConfig::sdxl_base(),
+        mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH,
+    );
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::StandardMlx,
+        backend: gen_core::RouteMemoryBackendSpec::MlxMetal {
             bounded_wired_residency: true,
             lazy_or_mmap_materialization: true,
             explicit_evaluation_and_synchronization: true,
             cache_eviction: true,
         },
-    );
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        decode_tiling: false,
-        attention_chunking: false,
-        transformer_window_materialization: false,
-    };
-    // Epic SC-22657 (E2). InstantID owns no denoiser: it layers an IdentityNet ControlNet and face
-    // IP tokens onto a stock SDXL base, loaded through `mlx_gen_sdxl::load_unet_dtype` with
-    // `UNetConfig::sdxl_base()` and `mlx_gen_sdxl::load_vae`. The axes are therefore the shared SDXL
-    // derivation's, at this crate's own `DTYPE = Dtype::Float16` activation width.
-    contract.phase_facts = Some(mlx_gen::gen_core::MemoryPhaseFacts::staged(
-        mlx_gen::gen_core::StagedWeightSchedule::ThreeStage,
-    ));
-    contract.architecture_facts = mlx_gen_sdxl::config::architecture_facts(
-        &mlx_gen_sdxl::UNetConfig::sdxl_base(),
-        &mlx_gen_sdxl::VaeConfig::sdxl_base(),
-        mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH,
-    );
-    contract.calibration = Some(MemoryCalibrationIdentity::new(
-        REQUEST_EVIDENCE_REVISION,
-        LoadShape::EagerMaterialization,
-    ));
-    contract.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: contract.lifecycle.phases.clone(),
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-            MemoryFormulaVariable::OverlayBytes,
-        ],
-    };
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident | MemoryStrategy::StagedResidency => {
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedDecode
-            | MemoryStrategy::BoundedAttention
-            | MemoryStrategy::BoundedTransformerResidency => MemoryStrategySupport::Missing,
-        };
+        staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
+        codec: gen_core::RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Missing,
+        block_stack: gen_core::RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: INSTANTID_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: true,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Fixed(REQUEST_EVIDENCE_REVISION),
+            production_default: gen_core::RouteCalibrationSource::Fixed(REQUEST_EVIDENCE_REVISION),
+            route_aliases: &[],
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::Static(
+            gen_core::RouteStaticArchitectureFacts {
+                attention_heads: arch.attention_heads,
+                head_dim: arch.head_dim,
+                transformer_blocks: arch.transformer_blocks,
+                patch_size: arch.patch_size,
+                latent_channels: arch.latent_channels,
+                vae_spatial_scale: arch.vae_spatial_scale,
+                vae_temporal_scale: arch.vae_temporal_scale,
+                activation_dtype_width: arch.activation_dtype_width,
+            },
+        ),
+        phase_facts: Some(gen_core::RoutePhaseFactsSpec {
+            staged_weights: gen_core::StagedWeightSchedule::ThreeStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: gen_core::RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        pinned_load_shape: Some(LoadShape::EagerMaterialization),
+        lifecycle_phases_override: Some(&[
+            gen_core::MemoryPhase::Conditioning,
+            gen_core::MemoryPhase::Denoise,
+            gen_core::MemoryPhase::Decode,
+        ]),
     }
+}
+
+pub fn provider_contract(tier: MemoryNumericTier) -> MemoryProviderContract {
     // Tier is validated request-by-request; retaining it here would fabricate a calibration row.
     let _ = tier;
-    contract
+    let spec = gen_core::LoadSpec::new(WeightsSource::Dir(Default::default()));
+    crate::registry::route_instantid()
+        .memory_contract_for_route(&spec)
+        .expect("instantid route contract derivation should succeed")
 }
 
 /// Provider-local identities of the two auxiliary networks every InstantID load materializes.
@@ -121,76 +157,18 @@ pub const IDENTITYNET_COMPONENT_ID: &str = "instantid.identitynet.control_branch
 pub const FACE_IP_COMPONENT_ID: &str = "instantid.face_ip_adapter.resampler_and_kv";
 
 /// The contract for a load whose checkpoints are known — the one every real InstantID load uses.
-///
-/// Epic SC-22657, E1. [`provider_contract`] takes only a numeric tier and is therefore structurally
-/// incapable of pricing anything, so every contract this provider published carried
-/// `MemoryAssetFacts::default()`: five zero fields for a route that materializes a full SDXL base
-/// plus two auxiliary networks. All-zero facts pass the shared conformance walk vacuously
-/// (`base == cond + trans + dec` holds at `0 == 0`, and the repeated-total rule is guarded on a
-/// non-zero left side), which is why nothing failed; the declaration was simply absent.
-///
-/// The base three come from `mlx_gen_sdxl::snapshot_component_footprint`, this crate's own loader's
-/// per-component resolution and dtype projection — not a second derivation of the rule — because
-/// InstantID loads the stock SDXL base through `load_text_encoder_1_dtype` /
-/// `load_text_encoder_2_dtype` / `load_unet_dtype` at `DTYPE` and `load_vae`, which upcasts to f32.
-///
-/// The two auxiliary networks are declared in `overlay_bytes` and as typed components:
-/// the IdentityNet ControlNet (`load_controlnet(&paths.identitynet, DTYPE)`) and the converted face
-/// IP-Adapter bundle (`Weights::from_file(&paths.ip_adapter)` + `cast_all(DTYPE)`, split into the
-/// `image_proj` resampler and 70 decoupled cross-attention K/V pairs). Both are materialized at
-/// `DTYPE`, so a 16-bit projection is exact.
-///
-/// Deliberately NOT priced here, with reasons:
-///
-/// * `paths.adapters` — merged onto the DENSE fp16 U-Net at load
-///   (`apply_sdxl_adapters_with`, before any `quantize()`), so the factors have no independent
-///   residency: `AdapterResidencyMode::Folded`, which is positive evidence of zero rather than an
-///   omission.
-/// * The optional OpenPose ControlNet, SCRFD/ArcFace face stack and PiD decoder — those are
-///   attached after construction through `with_openpose` / `with_face` / the PiD spec and are not
-///   reachable from [`InstantIdPaths`](crate::InstantIdPaths), so a paths-keyed contract cannot see
-///   them. `InstantIdMemoryIdentity` already keys the admission on `face_restore` and `use_pid`, so
-///   they remain distinguishable route axes.
 pub fn provider_contract_for_paths(
     paths: &crate::InstantIdPaths,
     tier: MemoryNumericTier,
 ) -> MemoryProviderContract {
     use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 
-    let mut contract = provider_contract(tier);
     let base = mlx_gen_sdxl::snapshot_component_footprint(&paths.sdxl_base);
-    contract.asset_facts.conditioning_bytes = base.text_encoder;
-    contract.asset_facts.transformer_bytes = base.dit;
-    contract.asset_facts.decoder_bytes = base.vae;
-    contract.asset_facts.base_bytes = base
-        .text_encoder
-        .saturating_add(base.dit)
-        .saturating_add(base.vae);
-
-    // The face IP-adapter is cast to `DTYPE` (fp16) on load, so 16 bits per element is exact; the
-    // shared projection leaves an already-packed tensor at its stored width. A source that cannot
-    // be read prices zero rather than turning the contract into a refusal — the loader raises the
-    // actionable error against the same path moments later.
     let projected = |path: &std::path::Path, projection: ResidentProjection| {
         projected_safetensors_bytes(path, move |_| projection).unwrap_or(0)
     };
     let (WeightsSource::Dir(identitynet) | WeightsSource::File(identitynet)) = &paths.identitynet;
     let mut components = Vec::new();
-    // SC-22667 review: the IdentityNet follows the requested tier. `reload` runs
-    // `identitynet.quantize(bits)` alongside the U-Net whenever a packed tier is selected, so flat
-    // fp16 pricing was tier-blind — a Q4 branch is roughly a quarter of it, enough to refuse a fit
-    // that would have succeeded. The IdentityNet is an `mlx_gen_sdxl` ControlNet, so the
-    // eligibility test is `quantize_map`'s verbatim at SDXL's group size (the codebase-wide
-    // `DEFAULT_GROUP_SIZE`): SDXL's `is_unet_target` predicate is `true`, leaving the rank-two
-    // `.weight` shape guard as the whole scope, which is exactly `ControlNet::quantize`'s
-    // Linear-only reach. The 4-D convs and the 1-D norms keep the fp16 compute cast, and the face
-    // IP-adapter stays flat fp16 because `reload` only `cast_all(DTYPE)`s it.
-    //
-    // Still tier-blind, and deliberately left so: the SDXL base split above comes from
-    // `mlx_gen_sdxl::snapshot_component_footprint`, which prices a snapshot's stored bytes with no
-    // knowledge of `tier`. On a dense snapshot loaded at Q4 that OVER-prices the U-Net, which is
-    // E3-safe (a refused fit, never an admitted OOM), and correcting it belongs in that shared SDXL
-    // helper — with its own callers — rather than in this consumer.
     let identitynet_group_size = mlx_gen::quant::DEFAULT_GROUP_SIZE as usize;
     let identitynet_bits = tier.quant.map(mlx_gen::Quant::bits);
     let identitynet_bytes =
@@ -230,19 +208,31 @@ pub fn provider_contract_for_paths(
             residency: MemoryComponentResidency::WholeRender,
         });
     }
-    contract.asset_facts.overlay_bytes = identitynet_bytes.saturating_add(face_ip_bytes);
-    if !components.is_empty() {
-        // The formula already lists `OverlayBytes`, so a non-zero overlay MUST come with typed
-        // components or the shared validator reports it.
-        if let MemoryFormulaKind::PhaseEnvelope { phases, variables } = contract.formula {
-            contract.formula = MemoryFormulaKind::ComponentPhaseEnvelope {
-                phases,
-                variables,
+    let overlay_bytes = identitynet_bytes.saturating_add(face_ip_bytes);
+    let asset_facts = MemoryAssetFacts {
+        base_bytes: base
+            .text_encoder
+            .saturating_add(base.dit)
+            .saturating_add(base.vae),
+        conditioning_bytes: base.text_encoder,
+        transformer_bytes: base.dit,
+        decoder_bytes: base.vae,
+        overlay_bytes,
+    };
+    let spec = gen_core::LoadSpec::new(WeightsSource::Dir(paths.sdxl_base.clone()));
+    crate::registry::route_instantid()
+        .derive_memory_contract_with_overrides(
+            &spec,
+            gen_core::RouteMemoryDerivationMode::Production,
+            RouteMemoryRuntimeFacts {
+                asset_facts,
                 resident_components: components,
-            };
-        }
-    }
-    contract
+                replace_resident_components: true,
+                include_overlay_variable: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("instantid route contract derivation should succeed")
 }
 
 pub const fn dense_numeric_tier() -> MemoryNumericTier {

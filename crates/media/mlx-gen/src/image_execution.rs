@@ -180,21 +180,29 @@ pub fn complete_image_report_attempt(
     CompletedGeneration::new(generation, execution, descriptor)
 }
 
-/// The admitted-runner entry: one attempt around a provider's planned body, so observations
-/// made inside the scope's Conditioning/Denoise/Decode phases bind to this output. Load-time
-/// selections are observed first; the consumer's progress callback stays outside the attempt.
-pub fn complete_planned_image_report<G: crate::gen_core::Generator + ?Sized>(
+/// The admitted-runner entry backed by [`PreparedMemoryExecution`](crate::gen_core::PreparedMemoryExecution)
+/// and [`PhaseObserver`](crate::gen_core::PhaseObserver). Observations made inside the
+/// Conditioning/Denoise/Decode phases bind to this output. Load-time selections are observed
+/// first; the consumer's progress callback stays outside the attempt (`SW-7014`).
+pub fn complete_planned_image_report_with_execution<G: crate::gen_core::Generator + ?Sized>(
     generator: &G,
     request: &crate::gen_core::GenerationRequest,
     plan: &crate::gen_core::RenderPlan,
-    scope: Option<&mut dyn crate::gen_core::MemoryRequestScope>,
+    execution: Option<&crate::gen_core::PreparedMemoryExecution>,
+    observer: Option<&mut dyn crate::gen_core::PhaseObserver>,
     on_progress: &mut dyn FnMut(crate::gen_core::Progress),
     loaded_policy: impl FnOnce(),
 ) -> crate::gen_core::Result<CompletedGeneration> {
     complete_image_report_attempt(generator.descriptor(), &request.cancel, || {
         loaded_policy();
         let mut progress = |event| without_capture(|| on_progress(event));
-        generator.generate_planned(request, plan, scope, &mut progress)
+        generator.generate_planned_with_memory_execution(
+            request,
+            plan,
+            execution,
+            observer,
+            &mut progress,
+        )
     })
 }
 
@@ -599,15 +607,33 @@ mod tests {
         ) -> crate::gen_core::Result<GenerationOutput> {
             unreachable!("the planned entry owns execution")
         }
-        fn generate_planned(
+        fn generate_planned_with_memory_execution(
             &self,
             request: &crate::gen_core::GenerationRequest,
             plan: &crate::gen_core::RenderPlan,
-            scope: Option<&mut dyn crate::gen_core::MemoryRequestScope>,
+            execution: Option<&crate::gen_core::PreparedMemoryExecution>,
+            observer: Option<&mut dyn crate::gen_core::PhaseObserver>,
             progress: &mut dyn FnMut(crate::gen_core::Progress),
         ) -> crate::gen_core::Result<crate::gen_core::GenerationReport> {
+            if let Some(exec) = execution {
+                exec.validate_admitted_request(request)?;
+            }
+            let mut default_observer = match (observer.is_none(), execution) {
+                (true, Some(exec)) => Some(exec.observer()),
+                _ => None,
+            };
+            let active_observer: Option<&mut dyn crate::gen_core::PhaseObserver> = match observer {
+                Some(obs) => Some(obs),
+                None => default_observer
+                    .as_mut()
+                    .map(|obs| obs as &mut dyn crate::gen_core::PhaseObserver),
+            };
             // Metadata only: observations made inside each admitted phase.
-            let run = crate::gen_core::RenderRun::new(plan, &request.cancel, scope);
+            let run = crate::gen_core::RenderRun::with_phase_observer(
+                plan,
+                &request.cancel,
+                active_observer,
+            );
             run.encode(|| {
                 policy("probe.conditioning", json!("inside"));
                 Ok::<_, crate::gen_core::Error>(())
@@ -632,16 +658,25 @@ mod tests {
                 images.remove(0),
             ))
         }
-        fn generate_planned_with_execution_report(
+        fn generate_planned_with_execution(
             &self,
             request: &crate::gen_core::GenerationRequest,
             plan: &crate::gen_core::RenderPlan,
-            scope: Option<&mut dyn crate::gen_core::MemoryRequestScope>,
+            execution: Option<&crate::gen_core::PreparedMemoryExecution>,
+            observer: Option<&mut dyn crate::gen_core::PhaseObserver>,
             progress: &mut dyn FnMut(crate::gen_core::Progress),
         ) -> crate::gen_core::Result<CompletedGeneration> {
-            complete_planned_image_report(self, request, plan, scope, progress, || {
-                policy("probe.loaded", json!("at_load"));
-            })
+            complete_planned_image_report_with_execution(
+                self,
+                request,
+                plan,
+                execution,
+                observer,
+                progress,
+                || {
+                    policy("probe.loaded", json!("at_load"));
+                },
+            )
         }
     }
 
@@ -676,21 +711,24 @@ mod tests {
     fn admitted_planned_entry_reports_the_whole_attempt() {
         use crate::gen_core::Generator;
         let (request, plan) = planned_request();
-        let completed = Planned
-            .generate_planned_with_execution_report(&request, &plan, None, &mut |_| {
+        let completed_exec = Planned
+            .generate_planned_with_execution(&request, &plan, None, None, &mut |_| {
                 policy("consumer.callback", json!("outside"));
                 observe(77);
             })
             .unwrap();
-        let report = completed.execution.resolved().unwrap();
-        let ExecutionFact::Resolved { value } = &report.quality_policy else {
+        let report_exec = completed_exec.execution.resolved().unwrap();
+        let ExecutionFact::Resolved { value: value_exec } = &report_exec.quality_policy else {
             panic!("quality policy")
         };
         for inside in ["probe.loaded", "probe.conditioning", "probe.decode"] {
-            assert!(value.get(inside).is_some(), "{inside}: {value}");
+            assert!(value_exec.get(inside).is_some(), "{inside}: {value_exec}");
         }
-        assert!(value.get("consumer.callback").is_none(), "{value}");
-        let ExecutionRandomness::Draws { draws, .. } = &report.randomness else {
+        assert!(
+            value_exec.get("consumer.callback").is_none(),
+            "{value_exec}"
+        );
+        let ExecutionRandomness::Draws { draws, .. } = &report_exec.randomness else {
             panic!("draws")
         };
         assert_eq!(draws.len(), 1);
@@ -699,7 +737,7 @@ mod tests {
         let (request, plan) = planned_request();
         let signal = request.cancel.clone();
         assert!(matches!(
-            Planned.generate_planned_with_execution_report(&request, &plan, None, &mut |_| {
+            Planned.generate_planned_with_execution(&request, &plan, None, None, &mut |_| {
                 signal.cancel()
             }),
             Err(crate::gen_core::Error::Canceled)

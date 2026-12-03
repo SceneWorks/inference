@@ -270,7 +270,7 @@ pub(crate) fn route_sdxl() -> mlx_gen::gen_core::RouteRecord {
                     mlx_gen::gen_core::ResidencyPhaseNode::new(
                         mlx_gen::gen_core::ResidencyPhaseKind::Denoise,
                         ["sdxl_unet"],
-                        false,
+                        true,
                     ),
                     mlx_gen::gen_core::ResidencyPhaseNode::new(
                         mlx_gen::gen_core::ResidencyPhaseKind::Decode,
@@ -292,6 +292,7 @@ pub(crate) fn route_sdxl() -> mlx_gen::gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::sdxl_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec()),
             output: mlx_gen::gen_core::OutputSurface {
                 preview: mlx_gen::gen_core::PreviewSupport::LatentProjection,
                 supports_hdr: false,
@@ -334,14 +335,8 @@ pub(crate) fn route_sdxl() -> mlx_gen::gen_core::RouteRecord {
         .with_render_plan(compile_sdxl)
         .with_activation_memory(ACTIVATION_MEMORY_REGISTRATION.anchor)
         .with_memory_registration(MEMORY_REGISTRATION)
-        .with_memory_fixture(
-            mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-            |spec| crate::memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec),
-        )
-        .with_memory_surface_resolver(|surface| {
-            crate::memory_strategy::weights_free_memory_surface_contract(MODEL_ID, surface)
-        })
-        .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION),
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
+        .with_memory_execution_registration(MEMORY_EXECUTION_REGISTRATION),
     }
 }
 
@@ -1321,23 +1316,24 @@ impl mlx_gen::gen_core::Generator for Sdxl {
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
         self.validate(req)?;
         if let Some(plan) = compile_sdxl_for_mode(&self.loaded_spec, req, false)? {
-            return self.generate_planned(req, &plan, None, on_progress);
+            return mlx_gen::image_execution::without_capture(|| {
+                self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
+            });
         }
         let output =
             mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))?;
         Ok(mlx_gen::gen_core::GenerationReport::from_output(output))
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
-        mlx_gen::image_execution::without_capture(|| {
-            self.generate_planned_observed(req, plan, scope, on_progress)
-        })
+        self.generate_planned_observed(req, plan, execution, observer, on_progress)
     }
 
     fn memory_strategy_contract(&self) -> Option<&mlx_gen::gen_core::MemoryProviderContract> {
@@ -1351,12 +1347,13 @@ impl mlx_gen::gen_core::Generator for Sdxl {
         crate::memory_strategy::safety_check(&self.loaded_spec, &self.memory_strategy, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        crate::memory_strategy::begin_request(
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(
             self.descriptor.id,
             &self.loaded_spec,
             &self.memory_strategy,
@@ -1369,81 +1366,85 @@ impl mlx_gen::gen_core::Generator for Sdxl {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         if let Ok(Some(plan)) = compile_sdxl_for_mode(&self.loaded_spec, req, false) {
-            return self.generate_planned_with_execution_report(req, &plan, None, on_progress);
+            return self.generate_planned_with_execution(
+                req,
+                &plan,
+                execution,
+                observer,
+                on_progress,
+            );
         }
         mlx_gen::image_execution::complete_image_report_attempt(
             self.descriptor(),
             &req.cancel,
             || {
-                mlx_gen::image_execution::policy_debug(
-                    "Sdxl.default_stage_residency",
-                    &self.default_stage_residency,
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "Sdxl.loaded_sequential_residency",
-                    &self.residency.is_sequential(),
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "Sdxl.load_precision_policy",
-                    &self.loaded_spec.precision,
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "Sdxl.load_quantization_policy",
-                    &self.loaded_spec.quantize,
-                );
-                mlx_gen::image_execution::applied_adapter_controls(
-                    "Sdxl.applied_adapter_controls",
-                    &self.loaded_spec.adapters,
-                );
+                self.observe_loaded();
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_observed(req, &mut progress)
+                self.generate_observed_with_execution(req, execution, &mut progress)
                     .map(mlx_gen::gen_core::GenerationReport::from_output)
             },
         )
     }
 
-    fn generate_planned_with_execution_report(
+    fn generate_planned_with_execution(
         &self,
         req: &GenerationRequest,
         plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        mlx_gen::image_execution::complete_image_report_attempt(
-            self.descriptor(),
-            &req.cancel,
-            || {
-                mlx_gen::image_execution::policy_debug(
-                    "Sdxl.default_stage_residency",
-                    &self.default_stage_residency,
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "Sdxl.loaded_sequential_residency",
-                    &self.residency.is_sequential(),
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "Sdxl.load_precision_policy",
-                    &self.loaded_spec.precision,
-                );
-                mlx_gen::image_execution::policy_debug(
-                    "Sdxl.load_quantization_policy",
-                    &self.loaded_spec.quantize,
-                );
-                mlx_gen::image_execution::applied_adapter_controls(
-                    "Sdxl.applied_adapter_controls",
-                    &self.loaded_spec.adapters,
-                );
-                let mut progress =
-                    |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_planned_observed(req, plan, scope, &mut progress)
-            },
+        mlx_gen::image_execution::complete_planned_image_report_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || self.observe_loaded(),
         )
     }
 }
 
 impl Sdxl {
+    fn observe_loaded(&self) {
+        mlx_gen::image_execution::policy_debug(
+            "Sdxl.default_stage_residency",
+            &self.default_stage_residency,
+        );
+        mlx_gen::image_execution::policy_debug(
+            "Sdxl.loaded_sequential_residency",
+            &self.residency.is_sequential(),
+        );
+        mlx_gen::image_execution::policy_debug(
+            "Sdxl.load_precision_policy",
+            &self.loaded_spec.precision,
+        );
+        mlx_gen::image_execution::policy_debug(
+            "Sdxl.load_quantization_policy",
+            &self.loaded_spec.quantize,
+        );
+        mlx_gen::image_execution::applied_adapter_controls(
+            "Sdxl.applied_adapter_controls",
+            &self.loaded_spec.adapters,
+        );
+    }
+
     fn generate_observed(
         &self,
         req: &GenerationRequest,
@@ -1452,27 +1453,57 @@ impl Sdxl {
         self.generate_impl(req, on_progress).map_err(Into::into)
     }
 
+    fn generate_observed_with_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<GenerationOutput> {
+        self.generate_impl_with_final_latent_observer(req, execution, on_progress, None)
+            .map_err(Into::into)
+    }
+
     fn generate_planned_observed(
         &self,
         req: &GenerationRequest,
         plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
         self.validate(req)?;
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         plan.check_request(&self.descriptor, req)?;
         plan.check_load_compatible(&self.loaded_spec)?;
-        let run = mlx_gen::gen_core::RenderRun::new(plan, &req.cancel, scope);
+        let mut default_observer = if observer.is_none() {
+            execution.map(|exec| exec.observer())
+        } else {
+            None
+        };
+        let active_observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver),
+        };
+        let run =
+            mlx_gen::gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
         let _quantum_scope = mlx_gen::ios_quantum::Scope::try_new()?;
         let mut request = self.resolve_request(req)?;
         request.base_seed = plan.base_seed();
-        let output = self.residency.run_staged_request_scoped(
-            request.stage_residency,
-            false,
+        let lifetimes = crate::memory_strategy::component_lifetimes(self.descriptor.id)?;
+        let driver =
+            self.residency
+                .stage_driver(execution, lifetimes, request.stage_residency, false)?;
+        let output = driver.run_three_phase_with_prepare(
             &req.cancel,
             req.use_pid(),
             on_progress,
-            |text: &(ClipTextEncoder, ClipTextEncoder)| {
+            None::<fn() -> Result<()>>,
+            |_| Ok(()),
+            |text: &(ClipTextEncoder, ClipTextEncoder), ()| {
                 run.encode(|| encode_conditioning_windows(&text.0, &text.1, &request.tokens))
             },
             |enc| match enc {
@@ -1482,7 +1513,10 @@ impl Sdxl {
             |heavy_owned: &SdxlHeavyOwned, enc, on_progress| {
                 self.denoise_phase_planned(&request, Some(&run), heavy_owned, enc, on_progress)
             },
-            |(finals, _pid): &SdxlDenoised| MlxExecPolicy::new().materialize_all(finals.iter()),
+            |denoised: Option<&SdxlDenoised>| match denoised {
+                Some((finals, _pid)) => MlxExecPolicy::new().materialize_all(finals.iter()),
+                None => Ok(()),
+            },
             |view: SdxlDecodeView<'_>, denoised: SdxlDenoised, on_progress| {
                 let output = run.decode_phase(|| {
                     decode_phase(
@@ -1538,7 +1572,12 @@ impl Sdxl {
                 });
                 Ok(())
             };
-            self.generate_impl_with_final_latent_observer(req, on_progress, Some(&mut capture))?
+            self.generate_impl_with_final_latent_observer(
+                req,
+                None,
+                on_progress,
+                Some(&mut capture),
+            )?
         };
         Ok((output, samples))
     }
@@ -1548,36 +1587,44 @@ impl Sdxl {
     /// helpers transparently; the trait wrapper bridges the tail into [`gen_core::Error`] (epic 3720).
     ///
     /// The staged residency lifecycle (text encode → drop the CLIP encoders under `Sequential` → load
-    /// the U-Net/control/IP/VAE/PiD → denoise/decode → free the heavy bundle) is driven by the shared
-    /// [`Residency::run`] seam (sc-11125), which owns the eval/drop/clear discipline, the
-    /// stage-boundary cancel checks, and the error-safe cache flush.
+    /// the U-Net/control/IP/VAE/PiD → denoise/decode → free the heavy bundle) is driven by
+    /// [`ResidencyStageDriver::run_three_phase_with_prepare`] (`SW-7014`), which owns the
+    /// eval/drop/clear discipline, the stage-boundary cancel checks, and the error-safe cache flush.
     fn generate_impl(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
-        self.generate_impl_with_final_latent_observer(req, on_progress, None)
+        self.generate_impl_with_final_latent_observer(req, None, on_progress, None)
     }
 
     fn generate_impl_with_final_latent_observer(
         &self,
         req: &GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
         on_progress: &mut dyn FnMut(Progress),
         mut final_latent_observer: Option<FinalLatentObserver<'_>>,
     ) -> Result<GenerationOutput> {
         self.validate(req)?;
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         // sc-26270: the request's iOS quantum scope (cache policy for the whole generate, every
         // component load and quantum inside it). A no-op off device.
         let _quantum_scope = mlx_gen::ios_quantum::Scope::try_new()?;
         let request = self.resolve_request(req)?;
+        let lifetimes = crate::memory_strategy::component_lifetimes(self.descriptor.id)?;
+        let driver =
+            self.residency
+                .stage_driver(execution, lifetimes, request.stage_residency, false)?;
 
-        self.residency.run_staged_request_scoped(
-            request.stage_residency,
-            false,
+        driver.run_three_phase_with_prepare(
             &req.cancel,
             req.use_pid(),
             on_progress,
-            |text: &(ClipTextEncoder, ClipTextEncoder)| {
+            None::<fn() -> Result<()>>,
+            |_| Ok(()),
+            |text: &(ClipTextEncoder, ClipTextEncoder), ()| {
                 encode_conditioning_windows(&text.0, &text.1, &request.tokens)
             },
             // Materialize the conditioning + pooled while the encoders are still alive (Sequential
@@ -1597,7 +1644,10 @@ impl Sdxl {
             // Materialize every final latent while the U-Net is still alive: MLX is lazy, so an
             // un-evaluated latent keeps the whole denoise graph — and through it the U-Net — referenced,
             // and the shed below would free nothing.
-            |(finals, _pid): &SdxlDenoised| MlxExecPolicy::new().materialize_all(finals.iter()),
+            |denoised: Option<&SdxlDenoised>| match denoised {
+                Some((finals, _pid)) => MlxExecPolicy::new().materialize_all(finals.iter()),
+                None => Ok(()),
+            },
             // ── Phase C (decode): on a staged request the U-Net, control branches and IP encoder
             // have been dropped (`StagedHeavy::shed_dit`) and the cache cleared before this runs; a
             // resident request decodes against the warm bundle exactly as before.
@@ -3091,14 +3141,12 @@ pub const MEMORY_REGISTRATION: mlx_gen::gen_core::MemoryRegistration =
         safety_check: crate::memory_strategy::safety_check,
     };
 
-/// The weights-free **behavioral** registration: valid fixtures plus a request scope, so the shared
-/// suite can drive every declared rung's lifecycle without loading 6.6 GB of weights.
-pub const MEMORY_BEHAVIOR_REGISTRATION: mlx_gen::gen_core::MemoryBehaviorRegistration =
-    mlx_gen::gen_core::MemoryBehaviorRegistration {
+pub const MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegistration =
+    mlx_gen::gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID,
         valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            crate::memory_strategy::registered_begin_request(MODEL_ID, spec, contract, context)
+        prepare_execution: |spec, contract, context| {
+            crate::memory_strategy::registered_prepare_execution(MODEL_ID, spec, contract, context)
         },
     };
 
@@ -3414,14 +3462,22 @@ mod tests {
             clear_cache();
             let seen = Arc::new(Mutex::new((0_usize, 0_usize)));
             let (in_denoise, in_decode) = (Arc::clone(&seen), Arc::clone(&seen));
-            residency
-                .run_staged_request_scoped(
+            let driver = residency
+                .stage_driver(
+                    None,
+                    crate::memory_strategy::component_lifetimes(MODEL_ID).unwrap(),
                     stage_residency,
                     false,
+                )
+                .unwrap();
+            driver
+                .run_three_phase_with_prepare(
                     &mlx_gen::CancelFlag::new(),
                     false,
                     &mut |_| {},
-                    |_: &u8| Ok(()),
+                    None::<fn() -> Result<()>>,
+                    |_| Ok(()),
+                    |_: &u8, ()| Ok(()),
                     |_| Ok(()),
                     move |heavy: &SdxlHeavyOwned, (), _| {
                         heavy.unet.materialize_weights()?;
@@ -3768,14 +3824,22 @@ mod tests {
             .unwrap();
         let residency = build_residency(&spec).unwrap();
         std::fs::write(root.path().join("new-shard.safetensors"), b"new").unwrap();
-        let result: Result<()> = residency.run(
-            &mlx_gen::CancelFlag::new(),
-            false,
-            &mut |_| {},
-            |_| Ok(()),
-            |_| Ok(()),
-            |_, _, _| Ok(()),
-        );
+        let result: Result<()> = residency
+            .stage_driver(
+                None,
+                crate::memory_strategy::component_lifetimes(MODEL_ID).unwrap(),
+                false,
+                false,
+            )
+            .unwrap()
+            .run_two_phase(
+                &mlx_gen::CancelFlag::new(),
+                false,
+                &mut |_| {},
+                |_| Ok(()),
+                |_| Ok(()),
+                |_, _, _| Ok(()),
+            );
         let error = result.unwrap_err().to_string();
         assert!(
             error.contains("source inventory changed"),
@@ -3882,11 +3946,16 @@ mod tests {
             .expect("the fused Resident arm must build a residency");
         let cancel = mlx_gen::CancelFlag::new();
         let err = residency
-            .run_request_scoped(
+            .stage_driver(
+                None,
+                crate::memory_strategy::component_lifetimes(MODEL_ID).unwrap(),
                 // The selection admission accepts today and used to refuse here.
                 true,
                 // Rung 4 is `Missing` on a fused file; `generate` always passes `false`.
                 false,
+            )
+            .expect("stage driver builds cleanly")
+            .run_two_phase(
                 &cancel,
                 false,
                 &mut |_| {},

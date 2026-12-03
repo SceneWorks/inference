@@ -198,7 +198,7 @@ fn measure_real_weights() -> Result<()> {
     let render_began = std::time::Instant::now();
     let mut steps = Vec::new();
     let completed =
-        provider.generate_video_planned_with_execution_report(&req, &plan, None, &mut |p| {
+        provider.generate_video_planned_with_execution(&req, &plan, None, None, &mut |p| {
             if let Progress::Step { current, total } = p {
                 steps.push((current, total));
                 allocator_samples.push(json!({"step":current,"bytes":allocator_state()}));

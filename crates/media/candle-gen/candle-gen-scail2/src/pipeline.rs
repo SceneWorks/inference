@@ -124,12 +124,12 @@ pub(crate) fn route() -> candle_gen::gen_core::RouteRecord {
         .with_video_plan(candle_gen::gen_core::VideoPlanRegistration {
             provider_id: MODEL_ID,
             compile: compile_video_plan,
-        });
+        })
+        .with_snapshot_architecture(crate::memory_strategy::snapshot_architecture_facts)
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts);
     #[cfg(feature = "cuda")]
     {
-        bindings = bindings
-            .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-            .with_resident_only_memory_registration(crate::memory_strategy::RESIDENT_ONLY_WITNESS);
+        bindings = bindings.with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION);
     }
 
     candle_gen::gen_core::RouteRecord {
@@ -206,6 +206,7 @@ pub(crate) fn route() -> candle_gen::gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::scail2_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: candle_gen::gen_core::ProductLimits {
@@ -986,21 +987,25 @@ impl Generator for Scail2 {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        self.generate_with_scoped_execution_report(req, None, on_progress)
+        self.generate_with_memory_execution(req, None, None, on_progress)
     }
 
-    fn generate_with_scoped_execution_report(
+    fn generate_with_memory_execution(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         capture_scail2_execution(
             self.descriptor(),
             req,
             on_progress,
             self.adapters.len(),
-            |progress| self.generate_scoped(req, scope, progress),
+            |progress| self.generate_with_observer(req, observer, progress),
         )
     }
 
@@ -1009,7 +1014,7 @@ impl Generator for Scail2 {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        self.generate_scoped(req, None, on_progress)
+        self.generate_with_observer(req, None, on_progress)
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
@@ -1034,14 +1039,16 @@ impl Generator for Scail2 {
         )
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         let Some(memory) = &self.memory_strategy else {
             return Ok(None);
         };
-        crate::memory_strategy::begin_request(memory, self.device.clone(), context)
+        crate::memory_strategy::prepare_execution(memory, self.device.clone(), context)
     }
 }
 
@@ -1274,17 +1281,17 @@ fn reject_over_area(id: &str, width: u32, height: u32) -> gen_core::Result<()> {
 }
 
 impl Scail2 {
-    fn generate_scoped(
+    fn generate_with_observer(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         self.validate(req)?;
         if let Some(memory) = &self.memory_strategy {
             memory.ensure_unchanged(&self.adapters)?;
         }
-        let output = self.run(req, scope, on_progress)?;
+        let output = self.run(req, observer, on_progress)?;
         if let Some(memory) = &self.memory_strategy {
             memory.ensure_unchanged(&self.adapters)?;
         }
@@ -1295,7 +1302,7 @@ impl Scail2 {
     fn run(
         &self,
         req: &GenerationRequest,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<GenerationOutput> {
         let (characters, driving, (width, height)) = registered_inputs(&self.descriptor, req)?;
@@ -1320,12 +1327,12 @@ impl Scail2 {
             segment_overlap: SEGMENT_OVERLAP,
         };
         let te_cfg = TextEncoderConfig::umt5_xxl();
-        crate::generate::generate_scoped(
+        crate::generate::generate_with_observer(
             || self.components(),
             &te_cfg,
             &job,
             &req.cancel,
-            scope,
+            observer,
             on_progress,
         )
     }

@@ -133,6 +133,7 @@ pub(crate) fn route_pulid_flux() -> gen_core::RouteRecord {
                 supports_sequential_offload: true,
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::pulid_memory_contract_spec()),
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[Quant::Q4, Quant::Q8],
@@ -178,11 +179,9 @@ pub(crate) fn route_pulid_flux() -> gen_core::RouteRecord {
         })
         .with_render_plan(compile_plan)
         .with_memory_registration(MEMORY_REGISTRATION)
-        .with_memory_fixture(
-            gen_core::mlx_memory_contract_surface_specs,
-            crate::memory_strategy::weights_free_contract,
-        )
-        .with_memory_behavior_registration(MEMORY_BEHAVIOR),
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
+        .with_memory_load_validation(crate::memory_strategy::validate_load)
+        .with_memory_execution_registration(MEMORY_EXECUTION),
     }
 }
 
@@ -190,6 +189,7 @@ pub(crate) fn route_pulid_flux() -> gen_core::RouteRecord {
 pub(crate) fn route_flux1_dev_pulid() -> gen_core::RouteRecord {
     let mut route = route_pulid_flux();
     route.route_id = "flux1_dev_pulid";
+    route.structure.memory_contract = None;
     route.structure.weight_plan.plan =
         Some(crate::weight_plan::pulid_weight_plan("flux1_dev_pulid"));
     route.bindings = gen_core::RouteBindings::feature_route(Some("flux1_dev"), descriptor)
@@ -402,8 +402,8 @@ fn select_reference_face(conditioning: &[Conditioning]) -> Result<(&Image, f32)>
 
 /// Freeze the request trajectory for a model assembled with [`PulidFlux::new`]. Such a model owns
 /// its identity stack but no load spec, so the caller compiles this plan before loading the
-/// sub-models and executes it with [`Generator::generate_planned`]; [`Generator::generate`] refuses
-/// a constructor-built model rather than compiling after load.
+/// sub-models and executes it with [`Generator::generate_planned_with_memory_execution`];
+/// [`Generator::generate`] refuses a constructor-built model rather than compiling after load.
 pub fn compile_constructed_plan(req: &GenerationRequest) -> gen_core::Result<gen_core::RenderPlan> {
     descriptor().capabilities.validate_request(MODEL_ID, req)?;
     let grid = mlx_gen_flux::model::SIZE_MULTIPLE;
@@ -488,33 +488,18 @@ impl Generator for PulidFlux {
         mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
-        self.validate(req)?;
-        plan.check_request(&self.descriptor, req)?;
-        plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
-        let pag = self
-            .descriptor
-            .capabilities
-            .resolve_pag(self.descriptor.id, req)?;
-        let total_steps = u32::try_from(plan.denoise_sigmas().len().saturating_sub(1))
-            .map_err(|_| gen_core::Error::Unsupported("PuLID step count exceeds u32".into()))?;
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
-        let mut report =
-            gen_core::GenerationReport::from_output(self.generate_impl(req, &run, on_progress)?);
-        report.pag = pag.map(|p| p.execution_report(total_steps));
-        let slot_config = if self.loaded_spec.adapters.is_empty() {
-            "base_dit".to_owned()
-        } else {
-            format!("base_dit+adapters:{}", self.loaded_spec.adapters.len())
-        };
-        report.low_res_start = plan.low_res_start_execution_report("f32", 4, &slot_config)?;
-        Ok(report)
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        self.generate_planned_with_observer(req, plan, execution, observer, on_progress)
     }
 
     fn generate_with_report(
@@ -538,11 +523,13 @@ impl Generator for PulidFlux {
         crate::memory_strategy::safety_check(&self.loaded_spec, &self.memory_strategy, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::begin_request(&self.loaded_spec, &self.memory_strategy, context)
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(&self.loaded_spec, &self.memory_strategy, context)
     }
 
     fn generate_with_execution_report(
@@ -562,20 +549,20 @@ impl Generator for PulidFlux {
         )
     }
 
-    /// The admitted runner's entry: the same planned body, captured as one attempt that covers
-    /// the work inside its Conditioning/Denoise/Decode scopes.
-    fn generate_planned_with_execution_report(
+    fn generate_planned_with_execution(
         &self,
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
-        mlx_gen::image_execution::complete_planned_image_report(
+        mlx_gen::image_execution::complete_planned_image_report_with_execution(
             self,
             req,
             plan,
-            scope,
+            execution,
+            observer,
             on_progress,
             || self.observe_loaded(),
         )
@@ -583,6 +570,50 @@ impl Generator for PulidFlux {
 }
 
 impl PulidFlux {
+    fn generate_planned_with_observer(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        self.validate(req)?;
+        plan.check_request(&self.descriptor, req)?;
+        plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
+        let pag = self
+            .descriptor
+            .capabilities
+            .resolve_pag(self.descriptor.id, req)?;
+        let total_steps = u32::try_from(plan.denoise_sigmas().len().saturating_sub(1))
+            .map_err(|_| gen_core::Error::Unsupported("PuLID step count exceeds u32".into()))?;
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(exec.observer()),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        let mut report = gen_core::GenerationReport::from_output(self.generate_impl(
+            req,
+            &run,
+            execution,
+            on_progress,
+        )?);
+        report.pag = pag.map(|p| p.execution_report(total_steps));
+        let slot_config = if self.loaded_spec.adapters.is_empty() {
+            "base_dit".to_owned()
+        } else {
+            format!("base_dit+adapters:{}", self.loaded_spec.adapters.len())
+        };
+        report.low_res_start = plan.low_res_start_execution_report("f32", 4, &slot_config)?;
+        Ok(report)
+    }
+
     fn generate_with_report_observed(
         &self,
         req: &GenerationRequest,
@@ -591,13 +622,13 @@ impl PulidFlux {
         if self.identity_inventory.is_none() {
             return Err(gen_core::Error::Unsupported(
                 "pulid_flux: a constructor-built model has no load spec to plan against; compile \
-                 `compile_constructed_plan` before loading its sub-models and call `generate_planned`"
+                 `compile_constructed_plan` before loading its sub-models and call `generate_planned_with_memory_execution`"
                     .into(),
             ));
         }
         let plan = compile_plan(&self.loaded_spec, req)?
             .ok_or_else(|| gen_core::Error::Unsupported("PuLID plan is unavailable".into()))?;
-        self.generate_planned(req, &plan, None, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 
     fn generate_observed(
@@ -619,6 +650,7 @@ impl PulidFlux {
         &self,
         req: &GenerationRequest,
         run: &gen_core::RenderRun<'_, '_>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         self.verify_identity_inventory()?;
@@ -692,48 +724,52 @@ impl PulidFlux {
                 .map(|v| v as usize)
                 .unwrap_or(DEFAULT_TIMESTEP_TO_START_CFG);
             observe_cfg_branch(Some(start_cfg));
-            self.flux.generate_with_prepared_injector_cfg_planned(
-                &flux_req,
-                neg_prompt,
-                true_cfg,
-                start_cfg,
-                run,
-                || {
-                    let pos = self.compute_id_embedding(
-                        &image.pixels,
-                        image.height as usize,
-                        image.width as usize,
-                        &req.cancel,
-                    )?;
-                    observe_embedding(&pos);
-                    let neg = self.compute_uncond_id_embedding()?;
-                    MlxExecPolicy::new().materialize_all([&pos, &neg])?;
-                    Ok((
-                        mk_ca(pos, positive_activity.clone())?,
-                        mk_ca(neg, negative_activity.clone())?,
-                    ))
-                },
-                on_progress,
-            )
+            self.flux
+                .generate_with_prepared_injector_cfg_planned_with_execution(
+                    &flux_req,
+                    neg_prompt,
+                    true_cfg,
+                    start_cfg,
+                    run,
+                    execution,
+                    || {
+                        let pos = self.compute_id_embedding(
+                            &image.pixels,
+                            image.height as usize,
+                            image.width as usize,
+                            &req.cancel,
+                        )?;
+                        observe_embedding(&pos);
+                        let neg = self.compute_uncond_id_embedding()?;
+                        MlxExecPolicy::new().materialize_all([&pos, &neg])?;
+                        Ok((
+                            mk_ca(pos, positive_activity.clone())?,
+                            mk_ca(neg, negative_activity.clone())?,
+                        ))
+                    },
+                    on_progress,
+                )
         } else {
             // Fake-CFG (true_cfg = 1.0): single forward (sc-3074), bit-identical to that path.
             observe_cfg_branch(None);
-            self.flux.generate_with_prepared_injector_planned(
-                &flux_req,
-                run,
-                || {
-                    let id_embedding = self.compute_id_embedding(
-                        &image.pixels,
-                        image.height as usize,
-                        image.width as usize,
-                        &req.cancel,
-                    )?;
-                    observe_embedding(&id_embedding);
-                    MlxExecPolicy::new().materialize(&id_embedding)?;
-                    mk_ca(id_embedding, positive_activity.clone())
-                },
-                on_progress,
-            )
+            self.flux
+                .generate_with_prepared_injector_planned_with_execution(
+                    &flux_req,
+                    run,
+                    execution,
+                    || {
+                        let id_embedding = self.compute_id_embedding(
+                            &image.pixels,
+                            image.height as usize,
+                            image.width as usize,
+                            &req.cancel,
+                        )?;
+                        observe_embedding(&id_embedding);
+                        MlxExecPolicy::new().materialize(&id_embedding)?;
+                        mk_ca(id_embedding, positive_activity.clone())
+                    },
+                    on_progress,
+                )
         };
         if result.is_ok() {
             observe_completed_route(&positive_activity, &negative_activity);
@@ -952,11 +988,11 @@ pub(crate) const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::M
     safety_check: crate::memory_strategy::safety_check,
 };
 
-pub(crate) const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+pub(crate) const MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID,
         valid_fixtures: crate::memory_strategy::registered_fixture,
-        begin_request: crate::memory_strategy::registered_begin_request,
+        prepare_execution: crate::memory_strategy::registered_prepare_execution,
     };
 
 #[cfg(test)]
@@ -1100,7 +1136,7 @@ mod tests {
     }
 
     /// A constructor-built model has no load spec, so `generate` refuses instead of compiling
-    /// after load; the caller compiles first and uses `generate_planned`.
+    /// after load; the caller compiles first and uses `generate_planned_with_memory_execution`.
     #[test]
     fn constructed_model_generate_refuses_post_load_compile() {
         let model = weightless_pulid();
@@ -1526,7 +1562,7 @@ mod tests {
     /// convention — chroma/svd/ideogram), so a caller that invokes `generate` WITHOUT a prior
     /// `validate` still gets the typed `Unsupported` for a `hyper` request instead of a silently
     /// degraded render (the FLUX-dev backbone would happily render WITHOUT the Hyper-FLUX LoRA
-    /// PuLID never loads). Driven end-to-end through `Generator::generate_planned` (with a plan
+    /// PuLID never loads). Driven end-to-end through `Generator::generate_planned_with_memory_execution` (with a plan
     /// compiled before construction from the same request minus the sampler) on a weight-free
     /// instance: the capability floor rejects the request before any face/EVA/backbone work, so no
     /// weights are ever touched. Mutation-pins the regression — with the `self.validate(req)?` line
@@ -1555,7 +1591,15 @@ mod tests {
             ..req.clone()
         })
         .unwrap();
-        let err = Generator::generate_planned(&model, &req, &plan, None, &mut |_| {}).unwrap_err();
+        let err = Generator::generate_planned_with_memory_execution(
+            &model,
+            &req,
+            &plan,
+            None,
+            None,
+            &mut |_| {},
+        )
+        .unwrap_err();
         assert!(
             matches!(&err, gen_core::Error::Unsupported(message) if message.contains("unsupported sampler")),
             "got: {err:?}"

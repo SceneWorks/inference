@@ -271,12 +271,11 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             DEFAULT_STEPS,
             gen_core::RouteBindings::generator(descriptor, load)
                 .with_render_plan(compile_render_plan)
+                .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
                 .with_memory_registration(memory_strategy::MEMORY_REGISTRATION)
-                .with_memory_fixture(
-                    candle_gen::gen_core::mlx_memory_contract_surface_specs,
-                    |spec| memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec),
-                )
-                .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR_REGISTRATION),
+                .with_memory_execution_registration(
+                    memory_strategy::memory_execution_registration(),
+                ),
         ),
         Variant::Turbo => (
             "qwen_image_2_1_turbo_dit",
@@ -284,15 +283,10 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             8,
             gen_core::RouteBindings::generator(descriptor_turbo, load_turbo)
                 .with_render_plan(compile_render_plan_turbo)
+                .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
                 .with_memory_registration(memory_strategy::TURBO_MEMORY_REGISTRATION)
-                .with_memory_fixture(
-                    candle_gen::gen_core::mlx_memory_contract_surface_specs,
-                    |spec| {
-                        memory_strategy::weights_free_memory_strategy_contract(TURBO_MODEL_ID, spec)
-                    },
-                )
-                .with_memory_behavior_registration(
-                    memory_strategy::TURBO_MEMORY_BEHAVIOR_REGISTRATION,
+                .with_memory_execution_registration(
+                    memory_strategy::turbo_memory_execution_registration(),
                 ),
         ),
     };
@@ -385,6 +379,7 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 ),
                 ..gen_core::ExecutionSurface::default()
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec(variant)),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -703,18 +698,17 @@ impl Generator for QwenImage21 {
         memory_strategy::safety_check(&self.spec, &self.memory_strategy, context)
     }
 
-    /// The registered executable seam (`memory_strategy::registered_begin_request`) on the
-    /// loaded generator: the scope's `configure_request` writes the admitted
-    /// `GenerationMemory` onto the request, which [`Self::generate`] then honours — staged
-    /// residency through `Residency::run_request_scoped`, bounded decode through
-    /// [`pipeline::decode_tiling`].
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        memory_strategy::begin_request_for(
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        let safety = self.memory_strategy_safety_check(context);
+        candle_gen::request_scope::admit(safety)?;
+        memory_strategy::prepare_admitted_execution(
             self.variant.id(),
-            &self.spec,
+            self.device.clone(),
             &self.memory_strategy,
             context,
         )
@@ -754,51 +748,72 @@ impl Generator for QwenImage21 {
     ) -> gen_core::Result<gen_core::GenerationReport> {
         if let Some(plan) = compile_trajectory_for(self.variant, &self.schedule, req)? {
             let plan = plan.bind_load(&self.spec);
-            return self.generate_planned(req, &plan, None, on_progress);
+            return self.generate_planned_with_memory_execution(
+                req,
+                &plan,
+                None,
+                None,
+                on_progress,
+            );
         }
-        self.generate_impl(req, None, on_progress)
+        self.generate_impl(req, None, None, on_progress)
             .map_err(|error| labelled(self.variant.id(), error.into()))
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
-        plan.check_request(&self.descriptor, req)
-            .map_err(|error| labelled(self.variant.id(), error))?;
-        plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.spec))
-            .map_err(|error| labelled(self.variant.id(), error))?;
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
-        let mut report = self
-            .generate_impl(req, Some(&run), on_progress)
-            .map_err(|error| labelled(self.variant.id(), error.into()))?;
-        let slot_cfg = if self.spec.adapters.is_empty() {
-            "base_dit"
-        } else {
-            "base_dit+adapters"
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)
+                .map_err(|error| labelled(self.variant.id(), error))?;
+        }
+        self.check_planned_request(req, plan)?;
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(exec.observer().with_decode_validator(
+                memory_strategy::qwen21_decode_validator(self.variant.id()),
+            )),
+            _ => None,
         };
-        report.low_res_start = plan
-            .low_res_start_execution_report("f32", 4, slot_cfg)
-            .map_err(|error| labelled(self.variant.id(), error))?;
-        Ok(report)
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        self.finish_planned_report(
+            plan,
+            self.generate_impl(req, Some(&run), execution, on_progress),
+        )
     }
 
-    fn generate_planned_with_execution_report(
+    fn generate_planned_with_execution(
         &self,
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            candle_gen::execution::unobserved_adapters(
-                self.spec.adapters.len(),
-                "candle-gen-qwen-image-2-1/src/lib.rs",
-            );
-        })
+        candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || {
+                candle_gen::execution::unobserved_adapters(
+                    self.spec.adapters.len(),
+                    "candle-gen-qwen-image-2-1/src/lib.rs",
+                );
+            },
+        )
     }
 }
 
@@ -881,6 +896,35 @@ pub(crate) fn stage_residency_for(spec: &LoadSpec, req: &GenerationRequest) -> b
 }
 
 impl QwenImage21 {
+    fn check_planned_request(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+    ) -> gen_core::Result<()> {
+        plan.check_request(&self.descriptor, req)
+            .map_err(|error| labelled(self.variant.id(), error))?;
+        plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.spec))
+            .map_err(|error| labelled(self.variant.id(), error))?;
+        Ok(())
+    }
+
+    fn finish_planned_report(
+        &self,
+        plan: &gen_core::RenderPlan,
+        result: Result<gen_core::GenerationReport>,
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let mut report = result.map_err(|error| labelled(self.variant.id(), error.into()))?;
+        let slot_cfg = if self.spec.adapters.is_empty() {
+            "base_dit"
+        } else {
+            "base_dit+adapters"
+        };
+        report.low_res_start = plan
+            .low_res_start_execution_report("f32", 4, slot_cfg)
+            .map_err(|error| labelled(self.variant.id(), error))?;
+        Ok(report)
+    }
+
     fn record_pag_policy(resolved_pag: Option<&candle_gen::gen_core::PagResolved>) {
         candle_gen::execution::policy(
             "qwen21/pag",
@@ -892,8 +936,23 @@ impl QwenImage21 {
         &self,
         req: &GenerationRequest,
         run: Option<&gen_core::RenderRun<'_, '_>>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<gen_core::GenerationReport> {
+        let effective_memory = execution
+            .and_then(|exec| exec.effective_memory_for(req))
+            .or(req.memory);
+        let merged_req;
+        let req = if effective_memory != req.memory {
+            merged_req = {
+                let mut cloned = req.clone();
+                cloned.memory = effective_memory;
+                cloned
+            };
+            &merged_req
+        } else {
+            req
+        };
         self.validate(req)?;
         let resolved_pag = self
             .descriptor
@@ -934,9 +993,13 @@ impl QwenImage21 {
         // What the denoise loops did, written as they run (one report per image; they agree).
         let mut ran: Option<gen_core::PrefixKvCacheReport> = None;
         let mut warnings = Vec::new();
-        let output = self.residency.run_request_scoped(
+        let driver = self.residency.stage_driver(
+            execution,
+            memory_strategy::qwen21_component_lifetimes(),
             stage_residency,
             false,
+        )?;
+        let output = driver.run_two_phase(
             &req.cancel,
             false,
             on_progress,
@@ -1388,21 +1451,9 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(candle_gen::gen_core::MemoryContractFixtureRegistration {
-            surface_specs: candle_gen::gen_core::mlx_memory_contract_surface_specs,
-            provider_id: MODEL_ID,
-            contract: |spec| memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec),
-        })
-        .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR_REGISTRATION)
+        .register_memory_execution(memory_strategy::memory_execution_registration())
         .register_memory_strategy(memory_strategy::TURBO_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(candle_gen::gen_core::MemoryContractFixtureRegistration {
-            surface_specs: candle_gen::gen_core::mlx_memory_contract_surface_specs,
-            provider_id: TURBO_MODEL_ID,
-            contract: |spec| {
-                memory_strategy::weights_free_memory_strategy_contract(TURBO_MODEL_ID, spec)
-            },
-        })
-        .register_memory_behavior(memory_strategy::TURBO_MEMORY_BEHAVIOR_REGISTRATION)
+        .register_memory_execution(memory_strategy::turbo_memory_execution_registration())
 }
 
 /// Build the complete explicit Candle Qwen-Image 2.1 provider catalog.
@@ -1618,6 +1669,11 @@ mod tests {
             .collect();
         assert_eq!(ids, ["qwen_image_2_1", "qwen_image_2_1_turbo"]);
         assert!(registry.descriptor_conformance_errors().is_empty());
+        let executions: Vec<_> = registry
+            .memory_execution_registrations()
+            .map(|registration| registration.provider_id)
+            .collect();
+        assert_eq!(executions, ["qwen_image_2_1", "qwen_image_2_1_turbo"]);
         // The trainer stays on the base id only (sc-25901): a distilled checkpoint is not a
         // training base.
         let trainers: Vec<_> = registry.trainers().map(|r| (r.descriptor)().id).collect();

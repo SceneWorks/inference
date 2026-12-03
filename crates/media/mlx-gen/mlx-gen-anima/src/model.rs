@@ -36,29 +36,29 @@ pub fn route_for(variant: Variant) -> RouteRecord {
     let cfg_capable = true;
     let id = variant.id();
     type LoadFn = fn(&LoadSpec) -> mlx_gen::gen_core::Result<Box<dyn Generator>>;
-    let (descriptor_fn, load_fn, mem_reg, mem_beh): (
+    let (descriptor_fn, load_fn, mem_reg, mem_exec): (
         fn() -> ModelDescriptor,
         LoadFn,
         mlx_gen::gen_core::MemoryRegistration,
-        mlx_gen::gen_core::MemoryBehaviorRegistration,
+        mlx_gen::gen_core::MemoryExecutionRegistration,
     ) = match variant {
         Variant::Base => (
             descriptor_base,
             |spec| load_base(spec).map_err(Into::into),
             BASE_MEMORY_REGISTRATION,
-            BASE_MEMORY_BEHAVIOR,
+            BASE_MEMORY_EXECUTION,
         ),
         Variant::Aesthetic => (
             descriptor_aesthetic,
             |spec| load_aesthetic(spec).map_err(Into::into),
             AESTHETIC_MEMORY_REGISTRATION,
-            AESTHETIC_MEMORY_BEHAVIOR,
+            AESTHETIC_MEMORY_EXECUTION,
         ),
         Variant::Turbo => (
             descriptor_turbo,
             |spec| load_turbo(spec).map_err(Into::into),
             TURBO_MEMORY_REGISTRATION,
-            TURBO_MEMORY_BEHAVIOR,
+            TURBO_MEMORY_EXECUTION,
         ),
     };
     let mut bindings = RouteBindings::generator(descriptor_fn, load_fn)
@@ -69,30 +69,8 @@ pub fn route_for(variant: Variant) -> RouteRecord {
             Variant::Turbo => |spec, req| compile_variant_plan(Variant::Turbo, spec, req),
         })
         .with_memory_registration(mem_reg)
-        .with_memory_fixture(
-            mlx_gen::gen_core::mlx_memory_contract_surface_specs,
-            match variant {
-                Variant::Base => |spec| {
-                    crate::memory_strategy::weights_free_memory_strategy_contract(
-                        "anima_base",
-                        spec,
-                    )
-                },
-                Variant::Aesthetic => |spec| {
-                    crate::memory_strategy::weights_free_memory_strategy_contract(
-                        "anima_aesthetic",
-                        spec,
-                    )
-                },
-                Variant::Turbo => |spec| {
-                    crate::memory_strategy::weights_free_memory_strategy_contract(
-                        "anima_turbo",
-                        spec,
-                    )
-                },
-            },
-        )
-        .with_memory_behavior_registration(mem_beh);
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
+        .with_memory_execution_registration(mem_exec);
     if variant == Variant::Base {
         bindings =
             bindings.with_activation_memory(crate::BASE_ACTIVATION_MEMORY_REGISTRATION.anchor);
@@ -155,13 +133,14 @@ pub fn route_for(variant: Variant) -> RouteRecord {
                     ResidencyPhaseNode::new(
                         ResidencyPhaseKind::Denoise,
                         ["anima_text_conditioner", "cosmos_dit"],
-                        false,
+                        true,
                     ),
                     ResidencyPhaseNode::new(ResidencyPhaseKind::Decode, ["qwen_image_vae"], false),
                 ],
                 supports_sequential_offload: true,
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::anima_memory_contract_spec()),
             weight_plan: WeightPlanDeclaration {
                 source_kind: WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[Quant::Q4, Quant::Q8],
@@ -378,18 +357,29 @@ impl Generator for Anima {
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
         mlx_gen::image_execution::without_capture(|| {
             let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-            self.generate_planned(req, &plan, None, on_progress)
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
         })
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
-        let output = self.generate_planned_impl(req, plan, scope, &req.preview, on_progress)?;
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        let output = self.generate_planned_with_observer(
+            req,
+            plan,
+            execution,
+            observer,
+            &req.preview,
+            on_progress,
+        )?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.low_res_start = plan.low_res_start_execution_report("bf16", 2, "base_dit")?;
         Ok(report)
@@ -401,14 +391,15 @@ impl Generator for Anima {
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-        self.generate_planned_with_execution_report(req, &plan, None, on_progress)
+        self.generate_planned_with_execution(req, &plan, None, None, on_progress)
     }
 
-    fn generate_planned_with_execution_report(
+    fn generate_planned_with_execution(
         &self,
         req: &GenerationRequest,
         plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
         let preview = mlx_gen::image_execution::isolated_preview(&req.preview);
@@ -416,10 +407,20 @@ impl Generator for Anima {
             &self.descriptor,
             &req.cancel,
             || {
+                if let Some(exec) = execution {
+                    exec.validate_admitted_request(req)?;
+                }
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
                 let output = self
-                    .generate_planned_impl(req, plan, scope, &preview, &mut progress)
+                    .generate_planned_with_observer(
+                        req,
+                        plan,
+                        execution,
+                        observer,
+                        &preview,
+                        &mut progress,
+                    )
                     .map_err(mlx_gen::gen_core::Error::from)?;
                 let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
                 report.low_res_start =
@@ -440,12 +441,13 @@ impl Generator for Anima {
         crate::memory_strategy::safety_check(&self.loaded_spec, &self.memory_strategy, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        crate::memory_strategy::begin_request(
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(
             self.descriptor.id,
             &self.loaded_spec,
             &self.memory_strategy,
@@ -455,27 +457,29 @@ impl Generator for Anima {
 }
 
 impl Anima {
-    /// One request, driven by the shared three-phase [`Residency::run_staged_request_scoped`] seam
+    /// One request, driven by the shared three-phase [`ResidencyStageDriver::run_three_phase_with_prepare`] seam
     /// (SC-15524) and [`mlx_gen::gen_core::RenderRun`]. It owns the eval/drop/`clear_cache`
     /// discipline, the stage-boundary cancel checks and the error-safe flush; this body only
     /// supplies Anima's phase tensors.
     ///
     /// **Rung 1 is request-scoped.** `stage_residency` comes from the request's
-    /// [`GenerationMemory`](mlx_gen::gen_core::GenerationMemory) when the shared contract admitted
-    /// one, and falls back to the legacy load-time `OffloadPolicy` otherwise — so one cached
-    /// generator serves warm → staged → warm without reconstruction, and a request that carries no
-    /// memory block is byte-for-byte unaffected.
+    /// [`GenerationMemory`](mlx_gen::gen_core::GenerationMemory) or admitted
+    /// [`PreparedMemoryExecution`](mlx_gen::gen_core::PreparedMemoryExecution), and falls back to
+    /// the legacy load-time `OffloadPolicy` otherwise — so one cached generator serves
+    /// warm → staged → warm without reconstruction, and a request that carries no memory block is
+    /// byte-for-byte unaffected.
     ///
     /// **Staging is a real three-phase schedule here, not two.** The historical seam released only
     /// the Qwen3 TE and then held the DiT + conditioner + VAE through the decode. Every latent is now
     /// materialized while the DiT is alive, the 4.18 GB DiT + conditioner are shed, and only the
     /// ~250 MB VAE survives into the decode — which is also what makes rung 4's window worth
     /// selecting, and why rung 4 declares rung 1 as a same-request prerequisite.
-    fn generate_planned_impl(
+    fn generate_planned_with_observer(
         &self,
         req: &GenerationRequest,
         plan: &mlx_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn mlx_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
         preview: &mlx_gen::PreviewSink,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
@@ -509,7 +513,14 @@ impl Anima {
         let attention = crate::memory_strategy::attention_plan(req);
         let window_size = crate::memory_strategy::transformer_window_size(req)?;
         let decode_tiling = crate::memory_strategy::decode_tiling(req)?;
-        mlx_gen::image_execution::policy_debug("stage_residency", &stage_residency);
+        let lifetimes = crate::memory_strategy::component_lifetimes(self.descriptor.id)?;
+        let driver = self.residency.stage_driver(
+            execution,
+            lifetimes,
+            stage_residency,
+            window_size.is_some(),
+        )?;
+        mlx_gen::image_execution::policy_debug("stage_residency", &driver.stage_residency());
         mlx_gen::image_execution::policy_debug("attention_budget", &attention.budget);
         mlx_gen::image_execution::policy_debug("transformer_window", &window_size);
         mlx_gen::image_execution::policy_debug("decode_tiling", &decode_tiling);
@@ -519,13 +530,13 @@ impl Anima {
         );
         mlx_gen::image_execution::scalar("guidance", guidance);
         mlx_gen::image_execution::policy_debug("cfg_active", &cfg_on);
-        if window_size.is_some() && !self.streamable {
+        if driver.streamable() && !self.streamable {
             return Err(Error::Unsupported(format!(
                 "{}: bounded transformer residency requires a DeferredMaterialization load",
                 self.descriptor.id
             )));
         }
-        if window_size.is_some() && !stage_residency {
+        if driver.streamable() && !driver.stage_residency() {
             return Err(Error::Unsupported(format!(
                 "{}: bounded transformer residency requires staged residency engaged in the same \
                  request — bounding the DiT while the conditioner and VAE stay resident does not \
@@ -533,22 +544,31 @@ impl Anima {
                 self.descriptor.id
             )));
         }
-        let run = mlx_gen::gen_core::RenderRun::new(plan, &req.cancel, scope);
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(exec.observer()),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver),
+        };
+        let run =
+            mlx_gen::gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
 
-        self.residency.run_staged_request_scoped(
-            stage_residency,
-            // Only build the re-materializable DiT form when this request will actually window it:
-            // arming it otherwise would evict a warm pair for nothing.
-            window_size.is_some(),
+        driver.run_three_phase_with_prepare(
             &req.cancel,
             // Anima has no PiD overlay; the heavy loader ignores `use_pid`.
             false,
             on_progress,
+            None::<fn() -> Result<()>>,
+            |_| Ok(()),
             // ── Phase A: encode the conditioner INPUTS (Qwen3 forward + mask-multiply). Seed-independent
             // (no RNG). `uncond` is encoded iff the variant uses CFG (NOT gated on the guidance value —
             // preserving the pre-seam behavior of running the uncond forward even at guidance 1.0). When
             // staged, the shared seam materializes these + DROPS the Qwen3 TE before the heavy load.
-            |text: &AnimaText| {
+            |text: &AnimaText, ()| {
                 run.encode(|| {
                     calibration_fault(req, mlx_gen::gen_core::MemoryPhase::Conditioning)?;
                     let cond = text.encode_inputs(&req.prompt)?;
@@ -629,7 +649,12 @@ impl Anima {
             // Force every latent before the DiT + conditioner are shed: an unevaluated latent still
             // references the DiT graph, so dropping it would free nothing (the SC-15750 MLX trap, one
             // level up from the block window).
-            |latents: &Vec<mlx_rs::Array>| materialize_latents(latents),
+            |latents: Option<&Vec<mlx_rs::Array>>| {
+                let Some(latents) = latents else {
+                    return Ok(());
+                };
+                materialize_latents(latents)
+            },
             // ── Phase C: decode from whichever VAE survived — the warm bundle's or the shed one's.
             |view: AnimaDecodeView<'_>, latents, on_progress: &mut dyn FnMut(Progress)| {
                 calibration_fault(req, mlx_gen::gen_core::MemoryPhase::Decode)?;
@@ -849,7 +874,7 @@ pub(crate) fn compile_variant_plan(
 /// SAME contract builder and safety check — the implementation is shared by construction — while the
 /// contract itself is still built per `LoadSpec`, so rung 4's per-LOAD declaration is preserved.
 macro_rules! memory_registration {
-    ($registration:ident, $behavior:ident, $provider_id:expr) => {
+    ($registration:ident, $execution:ident, $provider_id:expr) => {
         pub(crate) const $registration: mlx_gen::gen_core::MemoryRegistration =
             mlx_gen::gen_core::MemoryRegistration {
                 provider_id: $provider_id,
@@ -858,12 +883,12 @@ macro_rules! memory_registration {
                 },
                 safety_check: crate::memory_strategy::safety_check,
             };
-        pub(crate) const $behavior: mlx_gen::gen_core::MemoryBehaviorRegistration =
-            mlx_gen::gen_core::MemoryBehaviorRegistration {
+        pub(crate) const $execution: mlx_gen::gen_core::MemoryExecutionRegistration =
+            mlx_gen::gen_core::MemoryExecutionRegistration {
                 provider_id: $provider_id,
                 valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-                begin_request: |spec, contract, context| {
-                    crate::memory_strategy::registered_begin_request(
+                prepare_execution: |spec, contract, context| {
+                    crate::memory_strategy::registered_prepare_execution(
                         $provider_id,
                         spec,
                         contract,
@@ -874,15 +899,19 @@ macro_rules! memory_registration {
     };
 }
 
-memory_registration!(BASE_MEMORY_REGISTRATION, BASE_MEMORY_BEHAVIOR, "anima_base");
+memory_registration!(
+    BASE_MEMORY_REGISTRATION,
+    BASE_MEMORY_EXECUTION,
+    "anima_base"
+);
 memory_registration!(
     AESTHETIC_MEMORY_REGISTRATION,
-    AESTHETIC_MEMORY_BEHAVIOR,
+    AESTHETIC_MEMORY_EXECUTION,
     "anima_aesthetic"
 );
 memory_registration!(
     TURBO_MEMORY_REGISTRATION,
-    TURBO_MEMORY_BEHAVIOR,
+    TURBO_MEMORY_EXECUTION,
     "anima_turbo"
 );
 

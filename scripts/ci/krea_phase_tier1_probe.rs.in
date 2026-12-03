@@ -244,9 +244,15 @@ pub fn compare_native_phases() -> Result<()> {
                 Progress::Decoding => progress.push([0, 0]),
                 _ => {}
             };
-            let rendered = residency.run_request_scoped(
+            let driver = residency.stage_driver(
+                None,
+                gen_core::ComponentLifetimes::for_staged_schedule(
+                    gen_core::StagedWeightSchedule::TwoStage,
+                ),
                 staged,
                 false,
+            )?;
+            let rendered = driver.run_two_phase(
                 &req.cancel,
                 false,
                 &mut on_progress,
@@ -408,7 +414,7 @@ fn run(
     );
     plan.check_request(&crate::raw_descriptor(), req)?;
     plan.check_load_spec(spec)?;
-    let run = gen_core::RenderRun::new(&plan, &req.cancel, None);
+    let run = gen_core::RenderRun::with_phase_observer(&plan, &req.cancel, None);
     run.encode(|| Ok::<_, CandleError>(()))?;
     render_multiphase_driver(
         dit,

@@ -8,12 +8,16 @@
 
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::{
-    self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBackendRealization,
-    MemoryCalibrationIdentity, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryLifecycleCapabilities, MemoryNumericTier, MemoryParameterRanges, MemoryPhase,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability, MemoryStrategySupport,
-    MemoryWindowMaterialization, Precision, Quant, ResidentRequestMemory, WeightsSource,
+    self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryCalibrationIdentity,
+    MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
+    MemoryNumericTier, MemoryProviderContract, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, MemoryStrategySupport, OffloadPolicy, Precision, Quant, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
+    RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
 };
 
 use crate::config::{DEFAULT_FRAMES, MODEL_ID};
@@ -330,30 +334,90 @@ fn exact_load_receipt(spec: &LoadSpec) -> gen_core::Result<MemoryAssetFacts> {
     })
 }
 
-fn strategies() -> Vec<MemoryStrategyCapability> {
-    MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| MemoryStrategyCapability {
-            strategy,
-            support: match strategy {
-                MemoryStrategy::Resident | MemoryStrategy::BoundedDecode => {
-                    MemoryStrategySupport::Implemented
-                }
-                MemoryStrategy::StagedResidency
-                | MemoryStrategy::BoundedAttention
-                | MemoryStrategy::BoundedTransformerResidency => MemoryStrategySupport::Missing,
-            },
-            parameters: if strategy == MemoryStrategy::BoundedDecode {
-                MemoryParameterRanges {
-                    decode_tile_edges: DECODE_TILE_EDGES.to_vec(),
-                    decode_overlaps: vec![DECODE_OVERLAP],
-                    ..Default::default()
-                }
-            } else {
-                MemoryParameterRanges::default()
-            },
-        })
-        .collect()
+const LTX_2_3_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Q4,
+        offload_policy: OffloadPolicy::Sequential,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+];
+const LTX_2_3_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const LTX_2_3_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::FrameCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::DecodeTileArea,
+];
+
+/// Route-level memory-contract specification for `ltx_2_3_distilled`.
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::Custom(LTX_2_3_SURFACE_SELECTORS),
+        backend: RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: RouteCudaCapabilityMode::Disabled,
+            host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
+            window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: RouteStagedResidencyMode::Unsupported,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: LTX_2_3_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: LTX_2_3_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(STATIC_CALIBRATION_FINGERPRINT),
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
 }
 
 /// Snapshot-gated architecture facts for the LTX-2.3 route (epic SC-22657, E2).
@@ -397,63 +461,46 @@ fn architecture_facts_from_snapshot(
     }
 }
 
-fn build_contract(
+pub(crate) fn snapshot_architecture_facts(
+    provider_id: &str,
     spec: &LoadSpec,
-    facts: MemoryAssetFacts,
-    fingerprint: &str,
-) -> gen_core::Result<MemoryProviderContract> {
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    Ok(MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: gen_core::standard_architecture_facts(&MEMORY_PROFILE, MODEL_ID, spec),
-        provider_id: MODEL_ID.to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: false,
-            host_to_device_block_materialization: false,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-        strategies: strategies(),
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: Vec::new(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            decode_tiling: true,
-            attention_chunking: false,
-            transformer_window_materialization: false,
-        },
-        formula: MemoryFormulaKind::PhaseEnvelope {
-            phases,
-            variables: vec![
-                MemoryFormulaVariable::AssetBytes,
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::FrameCount,
-                MemoryFormulaVariable::BatchCount,
-                MemoryFormulaVariable::ConditioningTokenCount,
-                MemoryFormulaVariable::DecodeTileArea,
-            ],
-        },
-        calibration: Some(MemoryCalibrationIdentity::new(fingerprint, spec.load_shape)),
-        asset_facts: facts,
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
-    })
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::resolved_snapshot_root(spec)
+        .map(|root| architecture_facts_from_snapshot(provider_id, root, spec))
+        .unwrap_or_default()
 }
 
-pub fn memory_strategy_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
+pub(crate) fn validate_load(_provider_id: &'static str, spec: &LoadSpec) -> gen_core::Result<()> {
+    tier_paths(spec).map(|_| ())
+}
+
+pub(crate) fn runtime_facts(
+    _provider_id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
     let bits = resolved_tier_bits(spec)?;
     let fingerprint = production_calibration_fingerprint(bits).ok_or_else(|| {
         gen_core::Error::Unsupported(format!("{MODEL_ID}: unshipped packed width {bits}"))
     })?;
-    build_contract(spec, exact_load_receipt(spec)?, &fingerprint)
+    let facts = exact_load_receipt(spec)?;
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: facts,
+        resident_components: Vec::new(),
+        replace_resident_components: false,
+        include_overlay_variable: None,
+        calibration_override: Some(Some(MemoryCalibrationIdentity::new(
+            &fingerprint,
+            spec.load_shape,
+        ))),
+        streamable_override: None,
+        phase_facts_override: None,
+        architecture_facts_override: None,
+        resolved_quant_override: None,
+    })
+}
+
+pub fn memory_strategy_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
+    crate::route_ltx_2_3().memory_contract_for_route(spec)
 }
 
 /// The packed width of the tier `spec` resolves, read off the tier directory's own config.
@@ -481,17 +528,6 @@ pub(crate) fn contract_for_loaded(
             },
         )
     }))
-}
-
-fn weights_free_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    // The fixture shares every identity gate except physical-file inspection; catalog conformance
-    // cannot depend on weights being installed on the compiler host.
-    let spec = weights_free_behavior_spec(spec);
-    build_contract(
-        &spec,
-        MemoryAssetFacts::default(),
-        STATIC_CALIBRATION_FINGERPRINT,
-    )
 }
 
 fn weights_free_behavior_spec(spec: &LoadSpec) -> LoadSpec {
@@ -536,11 +572,7 @@ fn registered_contract_identity(
             .is_some_and(|identity| identity.fingerprint == STATIC_CALIBRATION_FINGERPRINT)
     {
         validate_weights_free_behavior_spec(spec)?;
-        build_contract(
-            spec,
-            MemoryAssetFacts::default(),
-            STATIC_CALIBRATION_FINGERPRINT,
-        )?
+        crate::route_ltx_2_3().weights_free_memory_contract(spec)?
     } else {
         memory_strategy_contract(spec)?
     };
@@ -706,181 +738,133 @@ fn registered_safety_check(
     gen_core::standard_registered_safety_check(&MEMORY_PROFILE, spec, contract, context)
 }
 
-struct LtxMemoryScope {
-    inner: candle_gen::request_scope::CandleRequestScopeCore,
-    admitted: gen_core::MemoryGeometry,
-    admitted_mode: String,
-    admitted_overlay: Option<String>,
-}
-impl MemoryRequestScope for LtxMemoryScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        let fitted = |image: &gen_core::Image, strength: f32| {
-            image.width == request.width
-                && image.height == request.height
-                && strength.to_bits() == STRENGTH_BITS
-        };
-        let exact_conditioning = match self.admitted_mode.as_str() {
-            "image_to_video" => match request.conditioning.as_slice() {
-                [gen_core::Conditioning::Reference { image, strength }] => {
-                    fitted(image, strength.unwrap_or(1.0))
-                }
-                _ => false,
-            },
-            "first_last_frame" => match request.conditioning.as_slice() {
-                [gen_core::Conditioning::Keyframe {
-                    image: first,
-                    frame_idx: 0,
-                    strength: first_strength,
-                }, gen_core::Conditioning::Keyframe {
-                    image: last,
-                    frame_idx: -1,
-                    strength: last_strength,
-                }] => fitted(first, *first_strength) && fitted(last, *last_strength),
-                _ => false,
-            },
-            "extend_clip" => match request.conditioning.as_slice() {
-                [gen_core::Conditioning::VideoClip {
-                    frames,
-                    frame_idx: 0,
-                    strength,
-                }] if frames.len() == request.frames.unwrap_or(0) as usize && *strength == 1.0 => {
-                    frames
-                        .iter()
-                        .all(|image| image.width == request.width && image.height == request.height)
-                }
-                _ => false,
-            },
-            "video_bridge" => match request.conditioning.as_slice() {
-                [gen_core::Conditioning::VideoClip {
-                    frames: left,
-                    frame_idx: 0,
-                    strength: left_strength,
-                }, gen_core::Conditioning::VideoClip {
-                    frames: right,
-                    frame_idx: -1,
-                    strength: right_strength,
-                }] if left.len() == request.frames.unwrap_or(0) as usize
-                    && right.len() == left.len()
-                    && *left_strength == 1.0
-                    && *right_strength == 1.0 =>
-                {
-                    left.iter()
-                        .chain(right)
-                        .all(|image| image.width == request.width && image.height == request.height)
-                }
-                _ => false,
-            },
-            // The receipt is rebuilt from the executing request and compared to the admitted
-            // overlay, so the mask blend weight, mask mode and reference cardinality cannot change
-            // after admission even though the geometry cannot see them.
-            "replace_person" => {
-                replace_person_receipt(request).as_deref() == self.admitted_overlay.as_deref()
+fn validate_admitted_request(
+    admitted_mode: &str,
+    admitted_overlay: Option<&str>,
+    request: &GenerationRequest,
+) -> gen_core::Result<()> {
+    let fitted = |image: &gen_core::Image, strength: f32| {
+        image.width == request.width
+            && image.height == request.height
+            && strength.to_bits() == STRENGTH_BITS
+    };
+    let exact_conditioning = match admitted_mode {
+        "image_to_video" => match request.conditioning.as_slice() {
+            [gen_core::Conditioning::Reference { image, strength }] => {
+                fitted(image, strength.unwrap_or(1.0))
             }
             _ => false,
-        };
-        if !exact_conditioning
-            || request.fps.is_none_or(|fps| {
-                !frame_count_matches_fps(fps, request.frames.unwrap_or(DEFAULT_FRAMES))
-            })
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: request crossed the admitted conditioning/FPS/strength identity"
-            )));
-        }
-        self.inner.configure_request(request)
+        },
+        "first_last_frame" => match request.conditioning.as_slice() {
+            [gen_core::Conditioning::Keyframe {
+                image: first,
+                frame_idx: 0,
+                strength: first_strength,
+            }, gen_core::Conditioning::Keyframe {
+                image: last,
+                frame_idx: -1,
+                strength: last_strength,
+            }] => fitted(first, *first_strength) && fitted(last, *last_strength),
+            _ => false,
+        },
+        "extend_clip" => match request.conditioning.as_slice() {
+            [gen_core::Conditioning::VideoClip {
+                frames,
+                frame_idx: 0,
+                strength,
+            }] if frames.len() == request.frames.unwrap_or(0) as usize && *strength == 1.0 => {
+                frames
+                    .iter()
+                    .all(|image| image.width == request.width && image.height == request.height)
+            }
+            _ => false,
+        },
+        "video_bridge" => match request.conditioning.as_slice() {
+            [gen_core::Conditioning::VideoClip {
+                frames: left,
+                frame_idx: 0,
+                strength: left_strength,
+            }, gen_core::Conditioning::VideoClip {
+                frames: right,
+                frame_idx: -1,
+                strength: right_strength,
+            }] if left.len() == request.frames.unwrap_or(0) as usize
+                && right.len() == left.len()
+                && *left_strength == 1.0
+                && *right_strength == 1.0 =>
+            {
+                left.iter()
+                    .chain(right)
+                    .all(|image| image.width == request.width && image.height == request.height)
+            }
+            _ => false,
+        },
+        // The receipt is rebuilt from the executing request and compared to the admitted
+        // overlay, so the mask blend weight, mask mode and reference cardinality cannot change
+        // after admission even though the geometry cannot see them.
+        "replace_person" => replace_person_receipt(request).as_deref() == admitted_overlay,
+        _ => false,
+    };
+    if !exact_conditioning
+        || request.fps.is_none_or(|fps| {
+            !frame_count_matches_fps(fps, request.frames.unwrap_or(DEFAULT_FRAMES))
+        })
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: request crossed the admitted conditioning/FPS/strength identity"
+        )));
     }
-    fn enter_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
-        self.inner.enter_phase(phase)
-    }
-    fn leave_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
-        self.inner.leave_phase(phase)
-    }
-    fn configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        geometry: gen_core::MemoryGeometry,
-    ) -> gen_core::Result<()> {
-        if geometry != self.admitted {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: decode geometry crossed admission"
-            )));
-        }
-        self.inner.configure_decode(tile_edge, overlap, geometry)
-    }
-    fn configure_attention(&mut self, chunk_size: u32) -> gen_core::Result<()> {
-        self.inner.configure_attention(chunk_size)
-    }
-    fn materialize_transformer_window(&mut self, first: u32, count: u32) -> gen_core::Result<()> {
-        self.inner.materialize_transformer_window(first, count)
-    }
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        self.inner.finish(outcome)
-    }
+    Ok(())
 }
 
-#[cfg(test)]
-fn begin(
-    contract: &MemoryProviderContract,
-    device: Device,
-    context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request(contract, numeric_tier(Some(Quant::Q4)), device, context)
-}
-
-pub(crate) fn begin_request(
+pub(crate) fn prepare_execution(
     contract: &MemoryProviderContract,
     loaded_tier: MemoryNumericTier,
     device: Device,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     if let MemorySafetyDecision::Reject { reason } =
         safety_check_for_tier(contract, loaded_tier, context)
     {
         return Err(gen_core::Error::Unsupported(reason));
     }
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-        MODEL_ID,
-        device,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        false,
-        48,
-        |_pid, edge, overlap| validate_decode(Some(edge), Some(overlap)),
-    )?;
-    config.default_frames = DEFAULT_FRAMES;
-    Ok(Some(Box::new(LtxMemoryScope {
-        inner: candle_gen::request_scope::CandleRequestScopeCore::new(config),
-        admitted: context.geometry,
-        admitted_mode: context.mode.as_key().to_owned(),
-        admitted_overlay: context.overlay.clone(),
-    })))
+    let admitted_mode = context.mode.as_key().to_owned();
+    let admitted_overlay = context.overlay.clone();
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        MODEL_ID, device, contract, context,
+    )?
+    .with_default_frames(DEFAULT_FRAMES)
+    .with_transformer_blocks(48)?
+    .with_request_validator(move |request| {
+        validate_admitted_request(&admitted_mode, admitted_overlay.as_deref(), request)
+    });
+    Ok(Some(plan.into_handle()))
 }
 
-fn registered_begin_request(
+fn registered_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     registered_contract_identity(spec, contract)?;
-    gen_core::standard_begin_request(
+    gen_core::standard_prepare_execution(
         &MEMORY_PROFILE,
         MODEL_ID,
         spec,
         contract,
         context,
-        registered_scope,
+        registered_execution,
     )
 }
 
-fn registered_scope(
+fn registered_execution(
     _provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request(contract, loaded_tier, Device::Cpu, context)
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    prepare_execution(contract, loaded_tier, Device::Cpu, context)
 }
 
 fn registered_valid_fixtures(
@@ -1114,16 +1098,6 @@ fn registered_valid_fixtures(
         .collect())
 }
 
-fn surfaces() -> Vec<gen_core::MemoryContractSurfaceSpec> {
-    gen_core::candle_memory_contract_surface_specs()
-        .into_iter()
-        .filter(|surface| {
-            surface.selector.load_shape == LoadShape::EagerMaterialization
-                && surface.selector.tier == gen_core::MemoryContractSurfaceTier::Q4
-        })
-        .collect()
-}
-
 // Keep the closure spelling aligned with the MLX registration. The conversion is a no-op on this
 // backend today but makes the cross-backend registration gate compare the same adapter boundary.
 #[allow(clippy::useless_conversion)]
@@ -1132,18 +1106,15 @@ pub(crate) const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::M
     contract: |spec| memory_strategy_contract(spec).map_err(Into::into),
     safety_check: registered_safety_check,
 };
-pub(crate) const MEMORY_FIXTURE: gen_core::MemoryContractFixtureRegistration =
-    gen_core::MemoryContractFixtureRegistration {
-        provider_id: MODEL_ID,
-        contract: weights_free_contract,
-        surface_specs: surfaces,
-    };
-pub(crate) const MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+pub(crate) const fn memory_execution() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
         provider_id: crate::MODEL_ID,
         valid_fixtures: registered_valid_fixtures,
-        begin_request: registered_begin_request,
-    };
+        prepare_execution: |spec, contract, context| {
+            registered_prepare_execution(spec, contract, context)
+        },
+    }
+}
 
 pub(crate) fn selected_decode_cap(
     request: &GenerationRequest,
@@ -1170,7 +1141,9 @@ pub(crate) fn selected_decode_cap(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_gen::gen_core::{MemoryBehaviorRoute, MemoryMode, MemoryStrategyParameters};
+    use candle_gen::gen_core::{
+        MemoryBehaviorRoute, MemoryMode, MemoryRunOutcome, MemoryStrategyParameters,
+    };
 
     fn fixture_spec() -> LoadSpec {
         let mut spec = LoadSpec::new(WeightsSource::Dir("/weights/ltx/q4".into()));
@@ -1178,8 +1151,12 @@ mod tests {
         spec
     }
 
+    fn weights_free_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
+        crate::route_ltx_2_3().weights_free_memory_contract(spec)
+    }
+
     #[test]
-    fn calibrated_scope_rejects_zero_fps_before_installing_controls() {
+    fn calibrated_execution_rejects_zero_fps_before_installing_controls() {
         let generic = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
         let contract = weights_free_contract(&generic).unwrap();
         let fixture = registered_valid_fixtures(&generic, &contract, MemoryStrategy::BoundedDecode)
@@ -1191,15 +1168,15 @@ mod tests {
             .load_spec
             .as_ref()
             .expect("the provider-owned calibrated load spec");
-        let mut scope = registered_begin_request(exact, &contract, &fixture.context)
+        let mut handle = (memory_execution().prepare_execution)(exact, &contract, &fixture.context)
             .unwrap()
-            .expect("the calibrated LTX request scope");
-        let mut zero_fps = GenerationRequest {
+            .expect("the calibrated LTX execution handle");
+        let mut exec_zero_fps = GenerationRequest {
             fps: Some(0),
-            ..fixture.request
+            ..fixture.request.clone()
         };
-        let error = scope
-            .configure_request(&mut zero_fps)
+        let error = handle
+            .apply_to_request(&mut exec_zero_fps)
             .expect_err("calibrated Candle LTX admission must reject zero fps");
         assert!(
             matches!(error, gen_core::Error::Unsupported(_)),
@@ -1208,7 +1185,11 @@ mod tests {
         assert!(error
             .to_string()
             .contains("conditioning/FPS/strength identity"));
-        assert_eq!(zero_fps.memory, None);
+        assert_eq!(exec_zero_fps.memory, None);
+        let mut valid_req = fixture.request.clone();
+        handle.apply_to_request(&mut valid_req).unwrap();
+        assert!(valid_req.memory.is_some());
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
     }
 
     /// AC (epic SC-22657, E2): the LTX-2.3 contract publishes the architecture axes of the config
@@ -1217,8 +1198,19 @@ mod tests {
     fn architecture_facts_match_the_loader_config_and_pass_conformance() {
         let tmp = tempfile::tempdir().unwrap();
         let spec = LoadSpec::new(WeightsSource::Dir(tmp.path().to_path_buf()));
-        let contract =
-            build_contract(&spec, MemoryAssetFacts::default(), CALIBRATION_FINGERPRINT).unwrap();
+        let contract = crate::route_ltx_2_3()
+            .derive_memory_contract_with_overrides(
+                &spec,
+                gen_core::RouteMemoryDerivationMode::Production,
+                RouteMemoryRuntimeFacts {
+                    calibration_override: Some(Some(MemoryCalibrationIdentity::new(
+                        CALIBRATION_FINGERPRINT,
+                        spec.load_shape,
+                    ))),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert_eq!(
             contract.architecture_facts,
             gen_core::MemoryArchitectureFacts {
@@ -1390,10 +1382,6 @@ mod tests {
                 generator.memory_strategy_safety_check(&context),
                 MemorySafetyDecision::Accept
             ));
-            let mut scope = generator
-                .begin_memory_strategy_request(&context)
-                .unwrap()
-                .unwrap();
             let mut request = GenerationRequest {
                 width: 768,
                 height: 512,
@@ -1409,16 +1397,22 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            scope.configure_request(&mut request).unwrap();
+            let mut handle = generator
+                .prepare_memory_execution(&request, &context, None)
+                .unwrap()
+                .unwrap();
+            handle.apply_to_request(&mut request).unwrap();
             request.conditioning.clear();
-            assert!(scope.configure_request(&mut request).is_err());
-            drop(scope);
+            assert!(handle.apply_to_request(&mut request).is_err());
+            drop(handle);
             context.selection.tier.quant = Some(if bits == 4 { Quant::Q8 } else { Quant::Q4 });
             assert!(matches!(
                 generator.memory_strategy_safety_check(&context),
                 MemorySafetyDecision::Reject { .. }
             ));
-            assert!(generator.begin_memory_strategy_request(&context).is_err());
+            assert!(generator
+                .prepare_memory_execution(&request, &context, None)
+                .is_err());
         }
     }
 
@@ -1606,16 +1600,20 @@ mod tests {
             safety_check(&contract, &fixture.context),
             MemorySafetyDecision::Accept
         ));
-        let mut scope = begin(&contract, Device::Cpu, &fixture.context)
-            .unwrap()
-            .unwrap();
+        let mut handle = (memory_execution().prepare_execution)(
+            fixture.load_spec.as_ref().unwrap(),
+            &contract,
+            &fixture.context,
+        )
+        .unwrap()
+        .unwrap();
         let mut request = fixture.request.clone();
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
 
         let mut crossed = fixture.request;
         crossed.conditioning.swap(0, 1);
-        let error = scope
-            .configure_request(&mut crossed)
+        let error = handle
+            .apply_to_request(&mut crossed)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1638,16 +1636,20 @@ mod tests {
             safety_check(&contract, &fixture.context),
             MemorySafetyDecision::Accept
         ));
-        let mut scope = begin(&contract, Device::Cpu, &fixture.context)
-            .unwrap()
-            .unwrap();
+        let mut handle = (memory_execution().prepare_execution)(
+            fixture.load_spec.as_ref().unwrap(),
+            &contract,
+            &fixture.context,
+        )
+        .unwrap()
+        .unwrap();
         let mut accepted = fixture.request.clone();
-        scope.configure_request(&mut accepted).unwrap();
+        handle.apply_to_request(&mut accepted).unwrap();
 
         let mut crossed = fixture.request;
         crossed.conditioning.swap(0, 1);
-        let error = scope
-            .configure_request(&mut crossed)
+        let error = handle
+            .apply_to_request(&mut crossed)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1658,8 +1660,8 @@ mod tests {
     }
 
     /// sc-20799: `replace_person` is implemented and advertised by this provider's generator, so it
-    /// must also be admissible. It previously fell to `configure_request`'s `_ => false`, which
-    /// made the mode unreachable behind an admitted memory rung.
+    /// must also be admissible. It previously fell through the admitted request check and made the
+    /// mode unreachable behind an admitted memory rung.
     #[test]
     fn replace_person_fixture_binds_the_masked_clip_and_character_sheet_identity() {
         let spec = fixture_spec();
@@ -1675,25 +1677,28 @@ mod tests {
         ));
         assert_eq!(fixture.context.geometry.reference_count, 2);
         assert!(fixture.context.has_reference);
-        // The shared scope core compares this against the admitted geometry; if the two counters
-        // disagreed the mode would be unreachable no matter what the arms below accept.
+        // The shared execution plan compares this against the admitted geometry; if the two
+        // counters disagreed the mode would be unreachable no matter what the arms below accept.
         assert_eq!(
             fixture.request.memory_reference_count(),
             fixture.context.geometry.reference_count
         );
-        let mut scope = begin(&contract, Device::Cpu, &fixture.context)
-            .unwrap()
-            .unwrap();
-        let mut accepted = fixture.request.clone();
-        scope.configure_request(&mut accepted).unwrap();
-        assert!(accepted.memory.is_some());
 
+        let mut handle = (memory_execution().prepare_execution)(
+            fixture.load_spec.as_ref().unwrap(),
+            &contract,
+            &fixture.context,
+        )
+        .unwrap()
+        .unwrap();
+        let mut handle_accepted = fixture.request.clone();
+        handle.apply_to_request(&mut handle_accepted).unwrap();
+        assert!(handle_accepted.memory.is_some());
         // The carrier order is free (the generator accepts either), so swapping must NOT be the
         // thing that fails — the crossed axes below must be.
-        let mut swapped = fixture.request.clone();
-        swapped.conditioning.swap(0, 1);
-        scope.configure_request(&mut swapped).unwrap();
-
+        let mut handle_swapped = fixture.request.clone();
+        handle_swapped.conditioning.swap(0, 1);
+        handle.apply_to_request(&mut handle_swapped).unwrap();
         for (label, cross) in [
             (
                 "reference cardinality",
@@ -1739,16 +1744,22 @@ mod tests {
         ] {
             let mut crossed = fixture.request.clone();
             cross(&mut crossed);
-            let error = scope
-                .configure_request(&mut crossed)
+            let error = handle
+                .apply_to_request(&mut crossed)
                 .unwrap_err()
                 .to_string();
+            let expected = if label == "reference cardinality" {
+                "does not fit admitted"
+            } else {
+                "conditioning/FPS/strength identity"
+            };
             assert!(
-                error.contains("conditioning/FPS/strength identity"),
+                error.contains(expected),
                 "crossing the {label} must not be admitted: {error}"
             );
             assert_eq!(crossed.memory, None, "{label}");
         }
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
     }
 
     #[test]

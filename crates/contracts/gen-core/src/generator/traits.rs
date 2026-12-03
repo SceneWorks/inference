@@ -1,6 +1,7 @@
 //! The `Generator` and `ConversationSession` traits.
 
 use super::*;
+use crate::{MemoryRunHandle, PhaseObserver, PreparedMemoryExecution};
 
 /// Device components the generator's cache actually owns between requests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -167,38 +168,24 @@ pub trait Generator {
         }
     }
 
-    /// Open request-scoped lifecycle state after the shared selection passes the provider safety
-    /// check. Existing providers return `Ok(None)` and therefore cannot execute optimized rungs.
-    fn begin_memory_strategy_request(
+    /// Prepare an admitted execution plan paired with its RAII teardown guard (`SW-7014` / `ENG-13`).
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &MemoryRunContext,
-    ) -> Result<Option<Box<dyn MemoryRequestScope + '_>>> {
+        _plan: Option<&crate::RenderPlan>,
+    ) -> Result<Option<MemoryRunHandle<'_>>> {
         if self
             .memory_strategy_contract()
-            .is_some_and(requires_memory_request_scope)
+            .is_some_and(requires_memory_execution)
         {
             return Err(Error::Unsupported(format!(
-                "{} advertises an implemented optimized memory strategy but does not open a request scope",
+                "{} advertises an implemented optimized memory strategy but does not implement prepare_memory_execution",
                 self.descriptor().id
             )));
         }
         let _ = context;
         Ok(None)
-    }
-
-    /// Open the admitted lifecycle for an exact planned pass. Providers with no plan-specific
-    /// routes reuse the same safety check and scope as ordinary generation.
-    fn begin_planned_memory_strategy_request(
-        &self,
-        _request: &GenerationRequest,
-        _plan: &crate::RenderPlan,
-        context: &MemoryRunContext,
-    ) -> Result<Option<Box<dyn MemoryRequestScope + '_>>> {
-        if let MemorySafetyDecision::Reject { reason } = self.memory_strategy_safety_check(context)
-        {
-            return Err(Error::Unsupported(reason));
-        }
-        self.begin_memory_strategy_request(context)
     }
 
     /// Reject a request this model cannot serve (unsupported conditioning, guidance on a
@@ -219,34 +206,39 @@ pub trait Generator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput>;
 
-    /// Execute the already compiled plan using the caller's configured, admitted scope.
-    /// The scope owner finishes it exactly once after this method returns.
-    fn generate_planned(
+    /// Execute `plan` using an immutable [`PreparedMemoryExecution`] and [`PhaseObserver`]
+    /// (`SW-7014` / `ENG-13`).
+    fn generate_planned_with_memory_execution(
         &self,
         _request: &GenerationRequest,
         _plan: &crate::RenderPlan,
-        _scope: Option<&mut dyn MemoryRequestScope>,
+        _execution: Option<&PreparedMemoryExecution>,
+        _observer: Option<&mut dyn PhaseObserver>,
         _on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationReport> {
         Err(Error::Unsupported(format!(
-            "{} has no render-plan executor",
+            "{} has no render-plan executor for PreparedMemoryExecution",
             self.descriptor().id
         )))
     }
 
-    /// [`generate_planned`](Self::generate_planned) with an attempt-local execution report — the
-    /// admitted-runner counterpart of [`generate_with_execution_report`](Self::generate_with_execution_report).
-    /// The capture covers the whole planned attempt, including work inside the scope's
-    /// Conditioning/Denoise/Decode phases. The default never claims resolved facts; repository
-    /// providers with a render-plan executor override it to capture their actual choices.
-    fn generate_planned_with_execution_report(
+    /// [`generate_planned_with_memory_execution`](Self::generate_planned_with_memory_execution) with
+    /// an attempt-local execution report (`SW-7014` / `ENG-13`).
+    fn generate_planned_with_execution(
         &self,
         request: &GenerationRequest,
         plan: &crate::RenderPlan,
-        scope: Option<&mut dyn MemoryRequestScope>,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<CompletedGeneration> {
-        let generation = self.generate_planned(request, plan, scope, on_progress)?;
+        let generation = self.generate_planned_with_memory_execution(
+            request,
+            plan,
+            execution,
+            observer,
+            on_progress,
+        )?;
         if request.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
@@ -378,12 +370,12 @@ pub trait Generator {
         )
     }
 
-    /// Execute with the worker's already configured memory scope. Video providers that own
-    /// typed denoise phases borrow it for phase entry and exit. The caller owns final teardown.
-    fn generate_with_scoped_execution_report(
+    /// Execute with [`PreparedMemoryExecution`] and [`PhaseObserver`] (`SW-7014` / `ENG-13`).
+    fn generate_with_memory_execution(
         &self,
         req: &GenerationRequest,
-        _scope: Option<&mut dyn MemoryRequestScope>,
+        _execution: Option<&PreparedMemoryExecution>,
+        _observer: Option<&mut dyn PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<CompletedGeneration> {
         self.generate_with_execution_report(req, on_progress)
@@ -424,18 +416,27 @@ pub trait Generator {
         plan.check_provider(self.descriptor(), self.video_load_binding())
     }
 
-    fn generate_video_planned_with_execution_report(
+    /// Execute an admitted physical video plan using [`PreparedMemoryExecution`] and [`PhaseObserver`]
+    /// (`SW-7014` / `ENG-13`).
+    fn generate_video_planned_with_execution(
         &self,
         req: &GenerationRequest,
         plan: &crate::VideoRenderPlan,
-        scope: Option<&mut dyn MemoryRequestScope>,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<CompletedGeneration> {
         plan.check_provider(self.descriptor(), self.video_load_binding())?;
-        plan.run(req, self.memory_strategy_contract(), scope, |scope| {
-            self.validate_video_plan(plan, req)?;
-            self.generate_with_scoped_execution_report(req, Some(scope), on_progress)
-        })
+        plan.run_with_execution(
+            req,
+            self.memory_strategy_contract(),
+            execution,
+            observer,
+            |observer| {
+                self.validate_video_plan(plan, req)?;
+                self.generate_with_memory_execution(req, execution, Some(observer), on_progress)
+            },
+        )
     }
 
     /// **Open a stateful multi-turn conversational session** (sc-14150) — the stateful counterpart
@@ -475,7 +476,7 @@ pub trait Generator {
     }
 }
 
-pub(crate) fn requires_memory_request_scope(contract: &MemoryProviderContract) -> bool {
+pub(crate) fn requires_memory_execution(contract: &MemoryProviderContract) -> bool {
     contract.strategies.iter().any(|capability| {
         capability.strategy.is_optimized()
             && matches!(

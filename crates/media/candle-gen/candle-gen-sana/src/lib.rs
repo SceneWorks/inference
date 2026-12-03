@@ -110,17 +110,9 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::CANDLE_BASE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: memory_strategy::surface_specs,
-            provider_id: MODEL_ID,
-            contract: |spec| memory_strategy::weights_free_contract(SanaVariant::Base, spec),
-        })
+        .register_memory_execution(memory_strategy::base_memory_execution())
         .register_memory_strategy(memory_strategy::CANDLE_SPRINT_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: memory_strategy::surface_specs,
-            provider_id: SPRINT_MODEL_ID,
-            contract: |spec| memory_strategy::weights_free_contract(SanaVariant::Sprint, spec),
-        })
+        .register_memory_execution(memory_strategy::sprint_memory_execution())
 }
 
 /// Build the complete explicit Candle SANA provider catalog.
@@ -156,22 +148,23 @@ mod explicit_registry_tests {
             "a selector cannot price a route with no memory-strategy registration"
         );
 
-        let fixtures: Vec<&str> = registry
-            .memory_contract_fixture_registrations()
+        let executions: Vec<&str> = registry
+            .memory_execution_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        assert_eq!(fixtures, [super::MODEL_ID, super::SPRINT_MODEL_ID]);
+        assert_eq!(executions, [super::MODEL_ID, super::SPRINT_MODEL_ID]);
 
-        let behaviors: Vec<&str> = registry
-            .memory_behavior_registrations()
-            .map(|registration| registration.provider_id)
-            .collect();
-        assert_eq!(behaviors, [super::MODEL_ID, super::SPRINT_MODEL_ID]);
-
-        // The fixture contract really is weights-free: resolve it through the registered seam over
-        // every published surface spec, against a path that does not exist.
-        for registration in registry.memory_contract_fixture_registrations() {
-            let specs = (registration.surface_specs)();
+        // Route-derived weights-free contract surfaces cover every published selector without
+        // touching disk.
+        for provider_id in [super::MODEL_ID, super::SPRINT_MODEL_ID] {
+            let route = registry
+                .route_record(provider_id)
+                .expect("route record registered");
+            assert!(
+                route.structure.memory_contract.is_some(),
+                "{provider_id}: missing structure.memory_contract"
+            );
+            let specs = route.memory_contract_surface_specs().unwrap();
             assert!(!specs.is_empty());
             for surface in specs {
                 assert_eq!(
@@ -182,12 +175,14 @@ mod explicit_registry_tests {
                 // Point the witness at a path that does not exist: resolving must not touch disk.
                 let mut spec = surface.spec.clone();
                 spec.weights = gen_core::WeightsSource::Dir("/nonexistent/sana/snapshot".into());
-                let contract = (registration.contract)(&spec).unwrap();
-                assert_eq!(contract.provider_id, registration.provider_id);
+                let contract = registry
+                    .weights_free_memory_contract(provider_id, &spec)
+                    .unwrap()
+                    .expect("route-derived weights-free contract");
+                assert_eq!(contract.provider_id, provider_id);
                 assert!(
                     contract.conformance_errors().is_empty(),
-                    "{}: {:?}",
-                    registration.provider_id,
+                    "{provider_id}: {:?}",
                     contract.conformance_errors()
                 );
             }

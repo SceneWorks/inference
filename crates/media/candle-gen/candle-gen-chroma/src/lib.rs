@@ -131,22 +131,7 @@ impl Generator for ChromaGenerator {
         on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-        self.generate_planned_with_execution_report(req, &plan, None, on_progress)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &candle_gen::gen_core::GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
-    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            candle_gen::execution::unobserved_adapters(
-                self.adapters.len(),
-                "candle-gen-chroma/src/lib.rs",
-            );
-        })
+        self.generate_planned_with_execution(req, &plan, None, None, on_progress)
     }
 
     fn descriptor(&self) -> &ModelDescriptor {
@@ -199,12 +184,25 @@ impl Generator for ChromaGenerator {
         }
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         if let Some(receipt) = &self.load_receipt {
             receipt.ensure_unchanged()?;
+        }
+        if context.use_pid
+            && self
+                .load_receipt
+                .as_ref()
+                .is_none_or(|receipt| receipt.pid.is_none())
+        {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{}: PiD was requested without the loaded PiD artifact receipt",
+                self.descriptor.id
+            )));
         }
         memory_strategy::validate_context(
             self.descriptor.id,
@@ -212,15 +210,13 @@ impl Generator for ChromaGenerator {
             context,
             self.load_receipt.as_ref().and_then(|receipt| receipt.tier),
         )?;
-        Ok(Some(Box::new(
-            memory_strategy::ChromaMemoryScope::new_bound(
-                self.descriptor.id,
-                self.device.clone(),
-                &self.memory_contract,
-                context,
-                self.memory_admission.clone(),
-            )?,
-        )))
+        memory_strategy::prepare_bound_execution(
+            self.descriptor.id,
+            self.device.clone(),
+            &self.memory_contract,
+            context,
+            self.memory_admission.clone(),
+        )
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
@@ -248,14 +244,55 @@ impl Generator for ChromaGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-        self.generate_planned(req, &plan, None, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        self.generate_planned_inner(req, plan, execution, observer, on_progress)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || {
+                candle_gen::execution::unobserved_adapters(
+                    self.adapters.len(),
+                    "candle-gen-chroma/src/lib.rs",
+                );
+            },
+        )
+    }
+}
+
+impl ChromaGenerator {
+    fn generate_planned_inner(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         plan.check_request(&self.descriptor, req)?;
@@ -266,7 +303,10 @@ impl Generator for ChromaGenerator {
         if let Some(receipt) = &self.load_receipt {
             receipt.ensure_unchanged()?;
         }
-        let memory = req.memory.unwrap_or_default();
+        let memory = execution
+            .and_then(|exec| exec.effective_memory_for(req))
+            .or(req.memory)
+            .unwrap_or_default();
         candle_gen::execution::policy("chroma/lib/memory", format!("{memory:?}").into());
         if memory.tile_vae_decode || memory.chunk_attention || memory.stream_transformer_blocks {
             return Err(gen_core::Error::Unsupported(format!(
@@ -281,7 +321,20 @@ impl Generator for ChromaGenerator {
             self.pid_spec.clone(),
             self.adapters.clone(),
         );
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(
+                exec.observer()
+                    .with_decode_validator(memory_strategy::decode_validator(self.descriptor.id)),
+            ),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
         let images = if memory.stage_residency {
             if let Some(warm) = evict_warm_for_staged(&self.components) {
                 release_warm_after_synchronize(&self.device, warm)?;
@@ -446,7 +499,11 @@ fn load_variant(variant: ChromaVariant, spec: &LoadSpec) -> gen_core::Result<Box
                 fixture_spec.resolved_route = Some(id.to_owned());
                 (
                     None,
-                    memory_strategy::uncalibrated_contract(id, &fixture_spec)?,
+                    route_for(variant).derive_memory_contract_with_overrides(
+                        &fixture_spec,
+                        gen_core::RouteMemoryDerivationMode::Production,
+                        Default::default(),
+                    )?,
                 )
             }
             Err(error) => return Err(error),
@@ -484,31 +541,19 @@ pub(crate) fn route_for(variant: ChromaVariant) -> gen_core::RouteRecord {
         ChromaVariant::Hd => gen_core::RouteBindings::generator(descriptor_hd, load_hd)
             .with_render_plan(|spec, req| compile_variant_plan(ChromaVariant::Hd, spec, req))
             .with_memory_registration(HD_MEMORY_REGISTRATION)
-            .with_memory_fixture(
-                gen_core::candle_memory_contract_surface_specs,
-                hd_weights_free_contract,
-            )
-            .with_memory_surface_resolver(hd_surface_contract)
-            .with_memory_behavior_registration(HD_MEMORY_BEHAVIOR),
+            .with_memory_execution_registration(HD_MEMORY_EXECUTION),
         ChromaVariant::Base => gen_core::RouteBindings::generator(descriptor_base, load_base)
             .with_render_plan(|spec, req| compile_variant_plan(ChromaVariant::Base, spec, req))
             .with_memory_registration(BASE_MEMORY_REGISTRATION)
-            .with_memory_fixture(
-                gen_core::candle_memory_contract_surface_specs,
-                base_weights_free_contract,
-            )
-            .with_memory_surface_resolver(base_surface_contract)
-            .with_memory_behavior_registration(BASE_MEMORY_BEHAVIOR),
+            .with_memory_execution_registration(BASE_MEMORY_EXECUTION),
         ChromaVariant::Flash => gen_core::RouteBindings::generator(descriptor_flash, load_flash)
             .with_render_plan(|spec, req| compile_variant_plan(ChromaVariant::Flash, spec, req))
             .with_memory_registration(FLASH_MEMORY_REGISTRATION)
-            .with_memory_fixture(
-                gen_core::candle_memory_contract_surface_specs,
-                flash_weights_free_contract,
-            )
-            .with_memory_surface_resolver(flash_surface_contract)
-            .with_memory_behavior_registration(FLASH_MEMORY_BEHAVIOR),
-    };
+            .with_memory_execution_registration(FLASH_MEMORY_EXECUTION),
+    }
+    .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+    .with_memory_runtime_facts(memory_strategy::runtime_facts)
+    .with_memory_load_validation(memory_strategy::validate_load);
 
     gen_core::RouteRecord {
         route_id: variant.id(),
@@ -612,6 +657,7 @@ pub(crate) fn route_for(variant: ChromaVariant) -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -662,36 +708,6 @@ fn flash_memory_contract(spec: &LoadSpec) -> gen_core::Result<gen_core::MemoryPr
     memory_strategy::provider_contract(CHROMA1_FLASH_ID, spec)
 }
 
-fn hd_weights_free_contract(spec: &LoadSpec) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    memory_strategy::weights_free_contract(CHROMA1_HD_ID, spec)
-}
-fn base_weights_free_contract(
-    spec: &LoadSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    memory_strategy::weights_free_contract(CHROMA1_BASE_ID, spec)
-}
-fn flash_weights_free_contract(
-    spec: &LoadSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    memory_strategy::weights_free_contract(CHROMA1_FLASH_ID, spec)
-}
-
-fn hd_surface_contract(
-    surface: &gen_core::MemoryContractSurfaceSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    memory_strategy::weights_free_surface_contract(CHROMA1_HD_ID, surface)
-}
-fn base_surface_contract(
-    surface: &gen_core::MemoryContractSurfaceSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    memory_strategy::weights_free_surface_contract(CHROMA1_BASE_ID, surface)
-}
-fn flash_surface_contract(
-    surface: &gen_core::MemoryContractSurfaceSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    memory_strategy::weights_free_surface_contract(CHROMA1_FLASH_ID, surface)
-}
-
 const HD_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
     provider_id: CHROMA1_HD_ID,
     contract: hd_memory_contract,
@@ -708,21 +724,22 @@ const FLASH_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Memory
     safety_check: memory_strategy::registered_safety_check,
 };
 
-macro_rules! memory_behavior {
+macro_rules! memory_execution {
     ($name:ident, $id:expr) => {
-        const $name: gen_core::MemoryBehaviorRegistration = gen_core::MemoryBehaviorRegistration {
-            provider_id: $id,
-            valid_fixtures: memory_strategy::registered_valid_fixture,
-            begin_request: |spec, contract, context| {
-                memory_strategy::registered_begin_request($id, spec, contract, context)
-            },
-        };
+        const $name: gen_core::MemoryExecutionRegistration =
+            gen_core::MemoryExecutionRegistration {
+                provider_id: $id,
+                valid_fixtures: memory_strategy::registered_valid_fixture,
+                prepare_execution: |spec, contract, context| {
+                    memory_strategy::registered_prepare_execution($id, spec, contract, context)
+                },
+            };
     };
 }
 
-memory_behavior!(HD_MEMORY_BEHAVIOR, CHROMA1_HD_ID);
-memory_behavior!(BASE_MEMORY_BEHAVIOR, CHROMA1_BASE_ID);
-memory_behavior!(FLASH_MEMORY_BEHAVIOR, CHROMA1_FLASH_ID);
+memory_execution!(HD_MEMORY_EXECUTION, CHROMA1_HD_ID);
+memory_execution!(BASE_MEMORY_EXECUTION, CHROMA1_BASE_ID);
+memory_execution!(FLASH_MEMORY_EXECUTION, CHROMA1_FLASH_ID);
 
 /// Register Chroma's exhaustive weights-free q4/q8/bf16 contract surfaces on every platform.
 pub fn register_memory_contract_surfaces(
@@ -730,41 +747,11 @@ pub fn register_memory_contract_surfaces(
 ) -> gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(HD_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            provider_id: CHROMA1_HD_ID,
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            contract: hd_weights_free_contract,
-        })
-        .register_memory_contract_surface_resolver(
-            gen_core::MemoryContractSurfaceResolverRegistration {
-                provider_id: CHROMA1_HD_ID,
-                contract: hd_surface_contract,
-            },
-        )
+        .register_memory_execution(HD_MEMORY_EXECUTION)
         .register_memory_strategy(BASE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            provider_id: CHROMA1_BASE_ID,
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            contract: base_weights_free_contract,
-        })
-        .register_memory_contract_surface_resolver(
-            gen_core::MemoryContractSurfaceResolverRegistration {
-                provider_id: CHROMA1_BASE_ID,
-                contract: base_surface_contract,
-            },
-        )
+        .register_memory_execution(BASE_MEMORY_EXECUTION)
         .register_memory_strategy(FLASH_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            provider_id: CHROMA1_FLASH_ID,
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            contract: flash_weights_free_contract,
-        })
-        .register_memory_contract_surface_resolver(
-            gen_core::MemoryContractSurfaceResolverRegistration {
-                provider_id: CHROMA1_FLASH_ID,
-                contract: flash_surface_contract,
-            },
-        )
+        .register_memory_execution(FLASH_MEMORY_EXECUTION)
 }
 
 /// Build the complete explicit Candle Chroma provider catalog.
@@ -821,7 +808,7 @@ mod explicit_registry_tests {
     /// The registry-level memory lifecycle seams must be reachable on a build with no CUDA
     /// feature: building the provider catalog is contract-only (no device, no weights), so
     /// `register_providers` publishes the memory-strategy, weights-free contract-fixture and
-    /// memory-behavior rows on every platform. Gating these behind `cuda` left registry
+    /// memory-execution rows on every platform. Gating these behind `cuda` left registry
     /// lifecycle conformance running on no CPU CI configuration at all.
     #[test]
     fn register_providers_publishes_memory_lifecycle_seams_without_cuda() {
@@ -831,18 +818,21 @@ mod explicit_registry_tests {
             .memory_strategy_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        let fixtures: Vec<&str> = registry
-            .memory_contract_fixture_registrations()
-            .map(|registration| registration.provider_id)
-            .collect();
-        let behaviors: Vec<&str> = registry
-            .memory_behavior_registrations()
+        let executions: Vec<&str> = registry
+            .memory_execution_registrations()
             .map(|registration| registration.provider_id)
             .collect();
 
         assert_eq!(strategies, ["chroma1_hd", "chroma1_base", "chroma1_flash"]);
-        assert_eq!(fixtures, ["chroma1_hd", "chroma1_base", "chroma1_flash"]);
-        assert_eq!(behaviors, ["chroma1_hd", "chroma1_base", "chroma1_flash"]);
+        for id in &strategies {
+            assert!(
+                registry
+                    .route_record(id)
+                    .is_some_and(|route| route.structure.memory_contract.is_some()),
+                "expected route '{id}' to derive memory contract"
+            );
+        }
+        assert_eq!(executions, ["chroma1_hd", "chroma1_base", "chroma1_flash"]);
     }
 }
 

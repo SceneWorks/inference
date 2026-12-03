@@ -226,34 +226,99 @@ pub(crate) fn loaded_admission(
     Ok((contract_with_facts(v, facts), peak))
 }
 
-pub(crate) fn contract_with_facts(
-    v: MossImageVariant,
-    f: MemoryAssetFacts,
-) -> MemoryProviderContract {
-    let mut c = MemoryProviderContract::compatibility_default(
-        v.provider_id(),
-        MemoryBackendRealization::MlxMetal {
+const MOSS_SURFACES: &[MemoryContractSurfaceSelector] = &[MemoryContractSurfaceSelector {
+    tier: MemoryContractSurfaceTier::Bf16,
+    offload_policy: OffloadPolicy::Resident,
+    load_shape: LoadShape::EagerMaterialization,
+}];
+
+pub(crate) fn moss_memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::Custom(MOSS_SURFACES),
+        backend: RouteMemoryBackendSpec::MlxMetal {
             bounded_wired_residency: false,
             lazy_or_mmap_materialization: false,
             explicit_evaluation_and_synchronization: true,
             cache_eviction: true,
         },
-    );
-    c.asset_facts = f;
-    c.architecture_facts = MemoryArchitectureFacts {
-        attention_heads: Some(24),
-        head_dim: Some(128),
-        transformer_blocks: Some(42),
-        patch_size: Some(1),
-        latent_channels: Some(128),
-        vae_spatial_scale: Some(16),
-        vae_temporal_scale: None,
-        // FP32 is the widest reachable denoise activation policy (mixed/full DMD).
-        activation_dtype_width: Some(4),
-    };
-    c
+        staged_residency: RouteStagedResidencyMode::Unsupported,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Never,
+        codec: RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::AssetBytesPlusHeadroom,
+            base_variables: &[],
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::None,
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::Static(RouteStaticArchitectureFacts {
+            attention_heads: Some(24),
+            head_dim: Some(128),
+            transformer_blocks: Some(42),
+            patch_size: Some(1),
+            latent_channels: Some(128),
+            vae_spatial_scale: Some(16),
+            vae_temporal_scale: None,
+            // FP32 is the widest reachable denoise activation policy (mixed/full DMD).
+            activation_dtype_width: Some(4),
+        }),
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: false,
+            required_precision: Some(Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: Some(&[]),
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
 }
-pub(crate) fn contract(v: MossImageVariant, spec: &LoadSpec) -> Result<MemoryProviderContract> {
+
+pub(crate) fn contract_with_facts(
+    v: MossImageVariant,
+    f: MemoryAssetFacts,
+) -> MemoryProviderContract {
+    let spec = LoadSpec::new(WeightsSource::Dir(std::path::PathBuf::new()));
+    let runtime = RouteMemoryRuntimeFacts {
+        asset_facts: f,
+        ..RouteMemoryRuntimeFacts::default()
+    };
+    crate::model::route_for(v)
+        .derive_memory_contract_with_overrides(
+            &spec,
+            RouteMemoryDerivationMode::Production,
+            runtime,
+        )
+        .expect("MOSS route contract derivation")
+}
+
+pub(crate) fn runtime_facts(
+    v: MossImageVariant,
+    spec: &LoadSpec,
+) -> Result<RouteMemoryRuntimeFacts> {
     let s = Sources::prepare(v, spec).map_err(Error::from)?;
     let mut facts = facts(&s)?;
     facts.overlay_bytes = facts
@@ -262,11 +327,18 @@ pub(crate) fn contract(v: MossImageVariant, spec: &LoadSpec) -> Result<MemoryPro
             crate::adapters::estimated_bytes(&spec.adapters, &s.config).map_err(Error::from)?,
         )
         .ok_or_else(|| Error::Unsupported("MOSS adapter residency overflow".into()))?;
-    Ok(contract_with_facts(v, facts))
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: facts,
+        ..RouteMemoryRuntimeFacts::default()
+    })
 }
-pub(crate) fn fixture(v: MossImageVariant, _: &LoadSpec) -> Result<MemoryProviderContract> {
-    // The frozen Base/SFT geometry is known without a snapshot; only byte facts are absent.
-    Ok(contract_with_facts(v, MemoryAssetFacts::default()))
+
+pub(crate) fn contract(v: MossImageVariant, spec: &LoadSpec) -> Result<MemoryProviderContract> {
+    crate::model::route_for(v).memory_contract_for_route(spec)
+}
+#[cfg(test)]
+pub(crate) fn fixture(v: MossImageVariant, spec: &LoadSpec) -> Result<MemoryProviderContract> {
+    crate::model::route_for(v).weights_free_memory_contract(spec)
 }
 pub(crate) const PUBLISHED_SOURCE_STAGING_BYTES: u64 = 5_362_224_248;
 
@@ -411,16 +483,6 @@ pub(crate) fn safety(
         };
     }
     default_registered_memory_strategy_safety_check(spec, contract, context)
-}
-pub(crate) fn surface_specs() -> Vec<MemoryContractSurfaceSpec> {
-    mlx_memory_contract_surface_specs()
-        .into_iter()
-        .filter(|s| {
-            s.selector.tier == MemoryContractSurfaceTier::Bf16
-                && s.spec.offload_policy == OffloadPolicy::Resident
-                && s.spec.load_shape == LoadShape::EagerMaterialization
-        })
-        .collect()
 }
 
 #[cfg(test)]

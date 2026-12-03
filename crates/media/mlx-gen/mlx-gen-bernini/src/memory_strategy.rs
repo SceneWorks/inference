@@ -34,7 +34,7 @@
 //! are `0..40`, low-noise blocks are `40..80` — rather than as two independent 40-block plans.
 //!
 //! That global indexing is load-bearing and it constrains the published cadence domain: the shared
-//! [`MlxRequestScopeCore`](mlx_gen::request_scope::MlxRequestScopeCore) requires a window start
+//! [`PreparedMemoryExecution`](mlx_gen::gen_core::PreparedMemoryExecution) requires a window start
 //! aligned to the window size, and the low expert's first block is index 40, so **every published
 //! window size must divide 40**. [`TRANSFORMER_WINDOW_SIZES`] is exactly the set of proper divisors
 //! of 40, and [`the_published_window_sizes_all_divide_one_expert`](self) pins it.
@@ -72,14 +72,21 @@
 //! * **`TransformerComponent::TextEncoder` / `Both`.** See [`TRANSFORMER_WINDOW_COMPONENTS`].
 
 use mlx_gen::gen_core::{
-    Error as CoreError, MemoryBackendRealization, MemoryBehaviorFixture, MemoryBehaviorRoute,
-    MemoryCalibrationIdentity, MemoryFingerprintTable, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryGeometry, MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier, MemoryPhase,
-    MemoryProfileGates, MemoryProfileTier, MemoryProviderContract, MemoryRequestScope,
-    MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategySupport, ProviderMemoryProfile, ResidentRequestMemory, Result as CoreResult,
-    TransformerComponent,
+    ComponentLifetimes, Error as CoreError, MemoryAssetFacts, MemoryBehaviorFixture,
+    MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryExecutionRegistration,
+    MemoryFingerprintTable, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
+    MemoryProfileGates, MemoryProfileTier, MemoryProviderContract, MemoryRunContext,
+    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
+    ProviderMemoryProfile, ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
+    RouteWindowOverlayPolicy, RouteWindowSequentialOffload, TransformerComponent,
 };
+#[cfg(test)]
+use mlx_gen::gen_core::{MemoryPhase, MemoryRunOutcome};
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::{GenerationRequest, LoadShape, LoadSpec};
 use mlx_gen_wan::config::WanModelConfig;
@@ -1015,21 +1022,151 @@ pub fn production_calibration_fingerprint(provider_id: &str, spec: &LoadSpec) ->
     Some(table.render(route, tier))
 }
 
+const BERNINI_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::AttentionChunkSize,
+    MemoryFormulaVariable::TransformerWindowSize,
+];
+
+fn static_architecture_facts() -> RouteStaticArchitectureFacts {
+    let wan = WanModelConfig::wan22_t2v_14b();
+    let (_, patch_h, patch_w) = wan.patch_size;
+    RouteStaticArchitectureFacts {
+        attention_heads: mlx_gen::architecture_facts::axis(wan.num_heads),
+        head_dim: mlx_gen::architecture_facts::head_dim(wan.dim, wan.num_heads),
+        transformer_blocks: mlx_gen::architecture_facts::axis(wan.num_layers),
+        patch_size: (patch_h == patch_w)
+            .then(|| mlx_gen::architecture_facts::axis(patch_h))
+            .flatten(),
+        latent_channels: mlx_gen::architecture_facts::axis(wan.vae_z_dim),
+        vae_spatial_scale: mlx_gen::architecture_facts::axis(crate::VAE_TILING.spatial_scale),
+        vae_temporal_scale: mlx_gen::architecture_facts::axis(crate::VAE_TILING.temporal_scale),
+        activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
+    }
+}
+
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MlxMetal {
+            bounded_wired_residency: true,
+            lazy_or_mmap_materialization: true,
+            explicit_evaluation_and_synchronization: true,
+            cache_eviction: true,
+        },
+        staged_residency: RouteStagedResidencyMode::Unsupported,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: &[DECODE_OVERLAP],
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &[ATTENTION_CHUNK_SIZE],
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: BERNINI_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(STATIC_CALIBRATION),
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::Static(static_architecture_facts()),
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+fn route_for_provider(provider_id: &str) -> CoreResult<mlx_gen::gen_core::RouteRecord> {
+    match provider_id {
+        RENDERER_ID => Ok(crate::pipeline::route_renderer()),
+        FULL_ID => Ok(crate::bernini::route_full()),
+        _ => {
+            known_provider(provider_id)?;
+            unreachable!("known_provider returned Ok for unknown provider {provider_id}")
+        }
+    }
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    known_provider(provider_id)?;
+    let facts = crate::pipeline::component_footprint(spec)?;
+    let conditioning = conditioning_bytes(provider_id, spec, facts.text_encoder);
+    let calibration = production_calibration_fingerprint(provider_id, spec)
+        .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape));
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
+            base_bytes: conditioning
+                .saturating_add(facts.dit)
+                .saturating_add(facts.vae),
+            conditioning_bytes: conditioning,
+            transformer_bytes: facts.dit,
+            decoder_bytes: facts.vae,
+            overlay_bytes: 0,
+        },
+        calibration_override: Some(calibration),
+        architecture_facts_override: Some(architecture_facts(spec)),
+        ..Default::default()
+    })
+}
+
 /// The public contract for a loaded provider.
 pub fn memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    let facts = crate::pipeline::component_footprint(spec)?;
-    build_contract(
-        provider_id,
-        spec,
-        conditioning_bytes(provider_id, spec, facts.text_encoder),
-        facts.dit,
-        facts.vae,
-        production_calibration_fingerprint(provider_id, spec)
-            .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape)),
-    )
+    route_for_provider(provider_id)?.memory_contract_for_route(spec)
 }
 
 /// Declaration-equivalent contract used by weights-free registry conformance. Structure, parameter
@@ -1044,17 +1181,7 @@ pub fn weights_free_memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    build_contract(
-        provider_id,
-        spec,
-        0,
-        0,
-        0,
-        Some(MemoryCalibrationIdentity::new(
-            STATIC_CALIBRATION,
-            spec.load_shape,
-        )),
-    )
+    route_for_provider(provider_id)?.weights_free_memory_contract(spec)
 }
 
 /// The conditioning bytes this provider actually loads.
@@ -1083,109 +1210,6 @@ fn conditioning_bytes(provider_id: &str, spec: &LoadSpec, text_encoder_bytes: u6
         &[],
     );
     text_encoder_bytes.saturating_add(planner.text_encoder)
-}
-
-fn build_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-    conditioning_bytes: u64,
-    transformer_bytes: u64,
-    decoder_bytes: u64,
-    calibration: Option<MemoryCalibrationIdentity>,
-) -> CoreResult<MemoryProviderContract> {
-    known_provider(provider_id)?;
-    let streamable = structurally_streamable(spec);
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id,
-        MemoryBackendRealization::MlxMetal {
-            // Unified memory: the wired-residency budget is what the staged phases release, weights
-            // are mmap-backed and lazy per tensor, and MLX's lazy graph needs an explicit `eval`
-            // before a phase drop (or a window drop) frees anything.
-            bounded_wired_residency: true,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
-    );
-    contract.load_shape = spec.load_shape;
-    contract.architecture_facts = architecture_facts(spec);
-    contract.calibration = calibration;
-    // Bernini's shipped default is BOTH experts co-resident, which is exactly what rung 0 means here,
-    // so the resident selection preserves the load defaults rather than writing an all-disabled
-    // block. The cross-phase staging that runs unconditionally is not a lever and is not claimed as
-    // one: rung 1's lever is the expert sequencing.
-    contract.resident_request_memory = ResidentRequestMemory::PreserveLoadDefaults;
-
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let variables = vec![
-        MemoryFormulaVariable::AssetBytes,
-        MemoryFormulaVariable::PixelCount,
-        MemoryFormulaVariable::BatchCount,
-        MemoryFormulaVariable::ConditioningTokenCount,
-        MemoryFormulaVariable::DecodeTileArea,
-        MemoryFormulaVariable::AttentionChunkSize,
-        MemoryFormulaVariable::TransformerWindowSize,
-    ];
-    contract.formula = MemoryFormulaKind::PhaseEnvelope { phases, variables };
-
-    // No auxiliary resident network: no control branch, no IP-adapter, no identity encoder, and
-    // `supports_lora: false`. `overlay_bytes` is therefore 0 as a positive statement, not an omission.
-    contract.asset_facts.overlay_bytes = 0;
-    contract.asset_facts.conditioning_bytes = conditioning_bytes;
-    contract.asset_facts.transformer_bytes = transformer_bytes;
-    contract.asset_facts.decoder_bytes = decoder_bytes;
-    contract.asset_facts.base_bytes = conditioning_bytes
-        .saturating_add(transformer_bytes)
-        .saturating_add(decoder_bytes);
-
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        decode_tiling: true,
-        attention_chunking: true,
-        transformer_window_materialization: streamable,
-    };
-
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident => MemoryStrategySupport::Implemented,
-            MemoryStrategy::StagedResidency => MemoryStrategySupport::Missing,
-            MemoryStrategy::BoundedDecode => {
-                capability.parameters.decode_tile_edges = DECODE_TILE_EDGES.to_vec();
-                capability.parameters.decode_overlaps = vec![DECODE_OVERLAP];
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedAttention => {
-                capability.parameters.attention_chunk_sizes = vec![ATTENTION_CHUNK_SIZE];
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedTransformerResidency if streamable => {
-                capability.parameters.transformer_window_sizes = TRANSFORMER_WINDOW_SIZES.to_vec();
-                capability.parameters.transformer_window_components =
-                    TRANSFORMER_WINDOW_COMPONENTS.to_vec();
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedTransformerResidency => MemoryStrategySupport::Missing,
-        };
-    }
-
-    // Deliberately NO rung-4 -> rung-1 `additional_prerequisites` edge. Chroma and Anima declare one
-    // because their window bounds the DiT's *denoise-phase* residency only, so without the phase
-    // release the conditioner and VAE sit alongside it and the request peak does not move. Bernini's
-    // conditioning phase is already released unconditionally before either expert loads, so the
-    // denoise phase IS the peak with or without rung 1 — and rung 4's deferred load holds zero blocks
-    // of BOTH experts, which is strictly more than rung 1's sequencing achieves. Adding the edge here
-    // would force a caller to pay rung 1's warm-cache eviction for a saving rung 4 already has, and
-    // `MemoryStrategy::engages` is explicit that rung 4 does not universally engage rung 1.
-    Ok(contract)
 }
 
 /// Reject a decode geometry outside the published domain.
@@ -1925,30 +1949,120 @@ pub(crate) fn registered_valid_fixture(
     ])
 }
 
-pub(crate) fn registered_begin_request(
+fn bernini_component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    let surface = match provider_id {
+        RENDERER_ID => crate::pipeline::route_renderer().structure.residency,
+        FULL_ID => crate::bernini::route_full().structure.residency,
+        other => {
+            return Err(CoreError::Unsupported(format!(
+                "{other}: unknown Bernini provider for R1 lifetimes"
+            )));
+        }
+    };
+    Ok(ComponentLifetimes::from_residency_surface(&surface))
+}
+
+fn bernini_route_and_request_refs(
+    context: &MemoryRunContext,
+) -> CoreResult<(BerniniMemoryRoute, u32)> {
+    let route = match context.mode.as_key() {
+        "video_to_video" => BerniniMemoryRoute::Clip,
+        "reference_to_video" => BerniniMemoryRoute::Images,
+        "reference_video_to_video" => BerniniMemoryRoute::ClipAndImages,
+        "multi_video_to_video" => BerniniMemoryRoute::MultiClip,
+        "ads2v" => BerniniMemoryRoute::Ads2v,
+        mode => {
+            return Err(CoreError::Unsupported(format!(
+                "bernini memory scope cannot configure crossed mode {mode}"
+            )))
+        }
+    };
+    // VideoClip is a temporal carrier and therefore maps to zero image references in the shared
+    // core. MultiReference is flattened and stays equal to the exact 1-8 image count.
+    let mut request_refs = context.geometry.reference_count;
+    if matches!(
+        route,
+        BerniniMemoryRoute::Clip | BerniniMemoryRoute::MultiClip
+    ) {
+        request_refs = 0;
+    } else if route == BerniniMemoryRoute::ClipAndImages {
+        request_refs = request_refs.saturating_sub(1);
+    } else if route == BerniniMemoryRoute::Ads2v {
+        request_refs = request_refs.saturating_sub(2);
+    }
+    Ok((route, request_refs))
+}
+
+fn bernini_request_validator(
+    provider_id: &'static str,
+    route: BerniniMemoryRoute,
+    expected_reference_receipt: Option<String>,
+) -> impl Fn(&GenerationRequest) -> CoreResult<()> + 'static {
+    move |request| match route {
+        BerniniMemoryRoute::Clip => validate_video_to_video_request(request),
+        BerniniMemoryRoute::Images => {
+            let actual = validate_reference_to_video_request(provider_id, request)?;
+            if expected_reference_receipt.as_deref() != Some(actual.as_str()) {
+                return Err(CoreError::Unsupported(
+                    "bernini r2v references changed after admission".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        BerniniMemoryRoute::ClipAndImages => {
+            let actual = validate_reference_video_to_video_request(provider_id, request)?;
+            if expected_reference_receipt.as_deref() != Some(actual.as_str()) {
+                return Err(CoreError::Unsupported(
+                    "bernini rv2v sources changed after admission".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        BerniniMemoryRoute::MultiClip => {
+            let actual = validate_multi_video_to_video_request(provider_id, request)?;
+            if expected_reference_receipt.as_deref() != Some(actual.as_str()) {
+                return Err(CoreError::Unsupported(
+                    "bernini mv2v ordered sources changed after admission".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        BerniniMemoryRoute::Ads2v => {
+            let actual = validate_ads2v_request(provider_id, request)?;
+            if expected_reference_receipt.as_deref() != Some(actual.as_str()) {
+                return Err(CoreError::Unsupported(
+                    "bernini ads2v ordered sources changed after admission".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::gen_core::standard_begin_request(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    mlx_gen::gen_core::standard_prepare_execution(
         &MEMORY_PROFILE,
         provider_id,
         spec,
         contract,
         context,
-        registered_scope,
+        registered_execution,
     )
 }
 
-fn registered_scope(
+fn registered_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     _admitted_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_cleanup(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         provider_id,
         spec,
         contract,
@@ -1957,18 +2071,74 @@ fn registered_scope(
     )
 }
 
-pub fn begin_request(
+pub fn prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    begin_with_cleanup(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         provider_id,
         spec,
         contract,
         context,
         mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+/// Execution handle for a **loaded** generator: [`prepare_execution`] behind [`loaded_safety_check`].
+pub fn loaded_prepare_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    loaded_expert_blocks: usize,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    mlx_gen::request_scope::admit(loaded_safety_check(
+        provider_id,
+        spec,
+        contract,
+        context,
+        loaded_expert_blocks,
+    ))?;
+    prepare_execution(provider_id, spec, contract, context)
+}
+
+fn prepare_execution_with_cleanup(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let safety = safety_check(spec, contract, context);
+    mlx_gen::request_scope::admit(safety.clone())?;
+    let (route, request_refs) = bernini_route_and_request_refs(context)?;
+    let expected_reference_receipt = source_receipt_from_overlay(context.overlay.as_deref());
+    let lifetimes = bernini_component_lifetimes(provider_id)?;
+    let validator = bernini_request_validator(provider_id, route, expected_reference_receipt);
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety,
+        cleanup,
+        provider_id,
+        contract,
+        context,
+        move |mut plan| {
+            // Request-side `reference_count` uses image references while hook geometry preserves
+            // total admitted clip+image sources (`SW-7014`).
+            plan = plan.with_request_reference_count(request_refs);
+            if plan.execution.attention_chunk_size.is_none() {
+                plan.execution.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
+            }
+            if plan.execution.transformer_window.is_none() {
+                plan.execution.transformer_window =
+                    mlx_gen::request_scope::selected_transformer_window(contract, context);
+            }
+            Ok(plan
+                .with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(trunk_blocks())?
+                .with_request_validator(validator))
+        },
     )
 }
 
@@ -1992,86 +2162,6 @@ pub fn loaded_safety_check(
         }
     }
     safety_check(spec, contract, context)
-}
-
-/// Request scope for a **loaded** generator: [`begin_request`] behind [`loaded_safety_check`].
-pub fn loaded_begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    loaded_expert_blocks: usize,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    mlx_gen::request_scope::admit(loaded_safety_check(
-        provider_id,
-        spec,
-        contract,
-        context,
-        loaded_expert_blocks,
-    ))?;
-    begin_request(provider_id, spec, contract, context)
-}
-
-fn begin_with_cleanup(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    mlx_gen::request_scope::admit(safety_check(spec, contract, context))?;
-    let route = match context.mode.as_key() {
-        "video_to_video" => BerniniMemoryRoute::Clip,
-        "reference_to_video" => BerniniMemoryRoute::Images,
-        "reference_video_to_video" => BerniniMemoryRoute::ClipAndImages,
-        "multi_video_to_video" => BerniniMemoryRoute::MultiClip,
-        "ads2v" => BerniniMemoryRoute::Ads2v,
-        mode => {
-            return Err(CoreError::Unsupported(format!(
-                "bernini memory scope cannot configure crossed mode {mode}"
-            )))
-        }
-    };
-    let expected_reference_receipt = source_receipt_from_overlay(context.overlay.as_deref());
-    // VideoClip is a temporal carrier and therefore maps to zero image references in the shared
-    // core. MultiReference is flattened and stays equal to the exact 1-8 image count.
-    let mut core_geometry = context.geometry;
-    if matches!(
-        route,
-        BerniniMemoryRoute::Clip | BerniniMemoryRoute::MultiClip
-    ) {
-        core_geometry.reference_count = 0;
-    } else if route == BerniniMemoryRoute::ClipAndImages {
-        core_geometry.reference_count = core_geometry.reference_count.saturating_sub(1);
-    } else if route == BerniniMemoryRoute::Ads2v {
-        core_geometry.reference_count = core_geometry.reference_count.saturating_sub(2);
-    }
-    let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-        provider_id,
-        core_geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        // The WHOLE trunk, both experts, in one global index space — see the module docs. Derived
-        // from the model config rather than written as 80.
-        trunk_blocks(),
-        move |use_pid, edge, overlap| {
-            if use_pid {
-                return Err(CoreError::Unsupported(format!(
-                    "{provider_id}: bernini has no PiD decoder"
-                )));
-            }
-            validate_decode(Some(edge), Some(overlap))
-        },
-    )?;
-    config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-    config.transformer_window =
-        mlx_gen::request_scope::selected_transformer_window(contract, context);
-    Ok(Some(Box::new(BerniniMemoryRequestScope {
-        inner: mlx_gen::request_scope::MlxRequestScopeCore::with_cleanup(config, cleanup),
-        provider_id,
-        route,
-        expected_reference_receipt,
-    })))
 }
 
 fn validate_video_to_video_request(request: &GenerationRequest) -> CoreResult<()> {
@@ -2219,106 +2309,14 @@ enum BerniniMemoryRoute {
     Ads2v,
 }
 
-struct BerniniMemoryRequestScope {
-    inner: mlx_gen::request_scope::MlxRequestScopeCore,
-    provider_id: &'static str,
-    route: BerniniMemoryRoute,
-    expected_reference_receipt: Option<String>,
-}
-
-impl MemoryRequestScope for BerniniMemoryRequestScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> CoreResult<()> {
-        match self.route {
-            BerniniMemoryRoute::Clip => validate_video_to_video_request(request)?,
-            BerniniMemoryRoute::Images => {
-                let actual = validate_reference_to_video_request(self.provider_id, request)?;
-                if self.expected_reference_receipt.as_deref() != Some(actual.as_str()) {
-                    return Err(CoreError::Unsupported(
-                        "bernini r2v references changed after admission".to_owned(),
-                    ));
-                }
-            }
-            BerniniMemoryRoute::ClipAndImages => {
-                let actual = validate_reference_video_to_video_request(self.provider_id, request)?;
-                if self.expected_reference_receipt.as_deref() != Some(actual.as_str()) {
-                    return Err(CoreError::Unsupported(
-                        "bernini rv2v sources changed after admission".to_owned(),
-                    ));
-                }
-            }
-            BerniniMemoryRoute::MultiClip => {
-                let actual = validate_multi_video_to_video_request(self.provider_id, request)?;
-                if self.expected_reference_receipt.as_deref() != Some(actual.as_str()) {
-                    return Err(CoreError::Unsupported(
-                        "bernini mv2v ordered sources changed after admission".to_owned(),
-                    ));
-                }
-            }
-            BerniniMemoryRoute::Ads2v => {
-                let actual = validate_ads2v_request(self.provider_id, request)?;
-                if self.expected_reference_receipt.as_deref() != Some(actual.as_str()) {
-                    return Err(CoreError::Unsupported(
-                        "bernini ads2v ordered sources changed after admission".to_owned(),
-                    ));
-                }
-            }
-        }
-        self.inner.configure_request(request)
-    }
-
-    fn enter_phase(&mut self, phase: MemoryPhase) -> CoreResult<()> {
-        self.inner.enter_phase(phase)
-    }
-
-    fn leave_phase(&mut self, phase: MemoryPhase) -> CoreResult<()> {
-        self.inner.leave_phase(phase)
-    }
-
-    fn configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        mut geometry: MemoryGeometry,
-    ) -> CoreResult<()> {
-        if matches!(
-            self.route,
-            BerniniMemoryRoute::Clip | BerniniMemoryRoute::MultiClip
-        ) {
-            geometry.reference_count = 0;
-        } else if self.route == BerniniMemoryRoute::ClipAndImages {
-            geometry.reference_count = geometry.reference_count.saturating_sub(1);
-        } else if self.route == BerniniMemoryRoute::Ads2v {
-            geometry.reference_count = geometry.reference_count.saturating_sub(2);
-        }
-        self.inner.configure_decode(tile_edge, overlap, geometry)
-    }
-
-    fn configure_attention(&mut self, chunk_size: u32) -> CoreResult<()> {
-        self.inner.configure_attention(chunk_size)
-    }
-
-    fn materialize_transformer_window(
-        &mut self,
-        first_block: u32,
-        block_count: u32,
-    ) -> CoreResult<()> {
-        self.inner
-            .materialize_transformer_window(first_block, block_count)
-    }
-
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> CoreResult<()> {
-        self.inner.finish(outcome)
-    }
-}
-
 /// The registry rows for one adopting provider.
 ///
-/// Both providers get the full set — contract, safety check, weights-free contract fixture and
-/// behaviour — because a half-registered family is exactly the "declaration is not reachability"
-/// hazard: a contract nothing resolves through cannot be walked by registry conformance, and a
-/// behaviour registration without a contract fixture cannot be exercised weights-free.
+/// Both providers get the full set — contract, safety check, weights-free contract fixture,
+/// and execution — because a half-registered family is the "declaration is not reachability"
+/// hazard: a contract nothing resolves through cannot be walked by registry conformance, and an
+/// execution registration without a contract fixture cannot be exercised weights-free.
 macro_rules! memory_registration {
-    ($registration:ident, $behavior:ident, $provider_id:expr) => {
+    ($registration:ident, $execution:ident, $provider_id:expr) => {
         pub(crate) const $registration: mlx_gen::gen_core::MemoryRegistration =
             mlx_gen::gen_core::MemoryRegistration {
                 provider_id: $provider_id,
@@ -2327,28 +2325,27 @@ macro_rules! memory_registration {
                 },
                 safety_check: crate::memory_strategy::safety_check,
             };
-        pub(crate) const $behavior: mlx_gen::gen_core::MemoryBehaviorRegistration =
-            mlx_gen::gen_core::MemoryBehaviorRegistration {
-                provider_id: $provider_id,
-                valid_fixtures: crate::memory_strategy::registered_valid_fixture,
-                begin_request: |spec, contract, context| {
-                    crate::memory_strategy::registered_begin_request(
-                        $provider_id,
-                        spec,
-                        contract,
-                        context,
-                    )
-                },
-            };
+        pub(crate) const $execution: MemoryExecutionRegistration = MemoryExecutionRegistration {
+            provider_id: $provider_id,
+            valid_fixtures: crate::memory_strategy::registered_valid_fixture,
+            prepare_execution: |spec, contract, context| {
+                crate::memory_strategy::registered_prepare_execution(
+                    $provider_id,
+                    spec,
+                    contract,
+                    context,
+                )
+            },
+        };
     };
 }
 
 memory_registration!(
     RENDERER_MEMORY_REGISTRATION,
-    RENDERER_MEMORY_BEHAVIOR,
+    RENDERER_MEMORY_EXECUTION,
     RENDERER_ID
 );
-memory_registration!(FULL_MEMORY_REGISTRATION, FULL_MEMORY_BEHAVIOR, FULL_ID);
+memory_registration!(FULL_MEMORY_REGISTRATION, FULL_MEMORY_EXECUTION, FULL_ID);
 
 // ── Request-side resolution: the shared `GenerationMemory` signal → this provider's levers ────────
 
@@ -2933,7 +2930,7 @@ mod tests {
                 MemorySafetyDecision::Reject { .. }
             ));
             assert!(
-                registered_begin_request(provider_id, &spec, &contract, &context).is_err(),
+                registered_prepare_execution(provider_id, &spec, &contract, &context).is_err(),
                 "{provider_id}"
             );
         }
@@ -3100,8 +3097,8 @@ mod tests {
                     "{provider_id}/{frames} must be rejected before configure_request"
                 );
                 assert!(
-                    registered_begin_request(provider_id, &spec, &contract, &context).is_err(),
-                    "{provider_id}/{frames} crossed context reached request scope"
+                    registered_prepare_execution(provider_id, &spec, &contract, &context).is_err(),
+                    "{provider_id}/{frames} crossed context reached request execution"
                 );
             }
         }
@@ -3707,23 +3704,40 @@ mod tests {
         context.geometry.reference_count = 3;
         let receipt = r2v_reference_receipt(FULL_ID, &request).unwrap();
         context.overlay = Some(format!("provider_video_mode:rv2v+{receipt}"));
-        let mut scope = registered_begin_request(FULL_ID, &spec, &contract, &context)
+        let phase_identity = mlx_gen::gen_core::render::RenderPhaseIdentity {
+            pass: 0,
+            phase: 0,
+            geometry: context.geometry,
+        };
+        let mut handle = registered_prepare_execution(FULL_ID, &spec, &contract, &context)
             .unwrap()
-            .expect("RV2V request scope");
+            .expect("RV2V execution handle");
         let mut exact = request.clone();
-        scope.configure_request(&mut exact).unwrap();
-        scope.enter_phase(MemoryPhase::Conditioning).unwrap();
-        scope.leave_phase(MemoryPhase::Conditioning).unwrap();
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.apply_to_request(&mut exact).unwrap();
+        {
+            use mlx_gen::gen_core::PhaseObserver;
+            let mut observer = handle.execution().observer();
+            observer
+                .on_enter_phase(MemoryPhase::Conditioning, &phase_identity)
+                .unwrap();
+            observer.on_leave_phase(MemoryPhase::Conditioning).unwrap();
+        }
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
 
-        let mut scope = registered_begin_request(FULL_ID, &spec, &contract, &context)
+        let mut handle = registered_prepare_execution(FULL_ID, &spec, &contract, &context)
             .unwrap()
-            .expect("RV2V request scope");
+            .expect("RV2V execution handle");
         let mut canceled = request.clone();
-        scope.configure_request(&mut canceled).unwrap();
-        scope.enter_phase(MemoryPhase::Conditioning).unwrap();
-        scope.leave_phase(MemoryPhase::Conditioning).unwrap();
-        scope.finish(MemoryRunOutcome::Canceled).unwrap();
+        handle.apply_to_request(&mut canceled).unwrap();
+        {
+            use mlx_gen::gen_core::PhaseObserver;
+            let mut observer = handle.execution().observer();
+            observer
+                .on_enter_phase(MemoryPhase::Conditioning, &phase_identity)
+                .unwrap();
+            observer.on_leave_phase(MemoryPhase::Conditioning).unwrap();
+        }
+        handle.finish(MemoryRunOutcome::Canceled).unwrap();
 
         let mut mutated = request;
         let [Conditioning::VideoClip { frames, .. }, Conditioning::MultiReference { .. }] =
@@ -3732,11 +3746,11 @@ mod tests {
             unreachable!()
         };
         frames[0].pixels[0] ^= 1;
-        let mut scope = registered_begin_request(FULL_ID, &spec, &contract, &context)
+        let mut handle = registered_prepare_execution(FULL_ID, &spec, &contract, &context)
             .unwrap()
-            .expect("RV2V request scope");
-        assert!(scope.configure_request(&mut mutated).is_err());
-        scope
+            .expect("RV2V execution handle");
+        assert!(handle.apply_to_request(&mut mutated).is_err());
+        handle
             .finish(MemoryRunOutcome::Error {
                 message: "crossed clip".to_owned(),
             })
@@ -3844,6 +3858,11 @@ mod tests {
         let mut empty_phases = fixture.request.clone();
         empty_phases.features.phases = Some(Vec::new());
         assert!(validate_reference_to_video_request(FULL_ID, &empty_phases).is_err());
+        let phase_identity = mlx_gen::gen_core::render::RenderPhaseIdentity {
+            pass: 0,
+            phase: 0,
+            geometry: fixture.context.geometry,
+        };
         for outcome in [
             MemoryRunOutcome::Complete,
             MemoryRunOutcome::Canceled,
@@ -3851,46 +3870,83 @@ mod tests {
                 message: "fixture error".to_owned(),
             },
         ] {
-            let mut scope = registered_begin_request(FULL_ID, &spec, &contract, &fixture.context)
-                .unwrap()
-                .expect("scope");
+            let mut handle =
+                registered_prepare_execution(FULL_ID, &spec, &contract, &fixture.context)
+                    .unwrap()
+                    .expect("handle");
             let mut request = fixture.request.clone();
-            scope
-                .configure_request(&mut request)
+            handle
+                .apply_to_request(&mut request)
                 .expect("exact request");
-            scope.enter_phase(MemoryPhase::Conditioning).unwrap();
-            scope.leave_phase(MemoryPhase::Conditioning).unwrap();
-            scope.finish(outcome).unwrap();
+            {
+                use mlx_gen::gen_core::PhaseObserver;
+                let mut observer = handle.execution().observer();
+                observer
+                    .on_enter_phase(MemoryPhase::Conditioning, &phase_identity)
+                    .unwrap();
+                observer.on_leave_phase(MemoryPhase::Conditioning).unwrap();
+            }
+            handle.finish(outcome).unwrap();
         }
 
-        let mut scope = registered_begin_request(FULL_ID, &spec, &contract, &fixture.context)
+        let mut handle = registered_prepare_execution(FULL_ID, &spec, &contract, &fixture.context)
             .unwrap()
-            .expect("scope");
+            .expect("handle");
         let mut mutated = fixture.request.clone();
         let [Conditioning::MultiReference { images }] = mutated.conditioning.as_mut_slice() else {
             unreachable!()
         };
         images[0].pixels[0] ^= 1;
-        assert!(scope.configure_request(&mut mutated).is_err());
-        scope
+        assert!(handle.apply_to_request(&mut mutated).is_err());
+        handle
             .finish(MemoryRunOutcome::Error {
                 message: "crossed references".to_owned(),
             })
             .unwrap();
 
-        let mut scope = registered_begin_request(FULL_ID, &spec, &contract, &fixture.context)
+        let mut handle = registered_prepare_execution(FULL_ID, &spec, &contract, &fixture.context)
             .unwrap()
-            .expect("scope");
+            .expect("handle");
         let mut phased = fixture.request;
         phased.features.phases = Some(vec![mlx_gen::gen_core::GenerationPhase {
             steps: 1,
             ..Default::default()
         }]);
-        assert!(scope.configure_request(&mut phased).is_err());
-        scope
+        assert!(handle.apply_to_request(&mut phased).is_err());
+        handle
             .finish(MemoryRunOutcome::Error {
                 message: "crossed phases".to_owned(),
             })
             .unwrap();
+    }
+
+    #[test]
+    fn sw_7014_bernini_execution_handles_preserve_r1_and_clip_reference_counts() {
+        let registry = crate::provider_registry().unwrap();
+        let exec_ids: Vec<_> = registry
+            .memory_execution_registrations()
+            .map(|r| r.provider_id)
+            .collect();
+        assert_eq!(exec_ids, [RENDERER_ID, FULL_ID]);
+
+        let spec = spec(LoadShape::DeferredMaterialization);
+        for provider_id in PROVIDER_IDS {
+            let contract = contract(provider_id, LoadShape::DeferredMaterialization);
+            let fixtures =
+                registered_valid_fixture(&spec, &contract, MemoryStrategy::BoundedDecode).unwrap();
+            assert_eq!(fixtures.len(), 5);
+            for mut fixture in fixtures {
+                let mut handle =
+                    registered_prepare_execution(provider_id, &spec, &contract, &fixture.context)
+                        .unwrap()
+                        .expect("bernini execution handle");
+                handle.apply_to_request(&mut fixture.request).unwrap();
+                let mut domain = fixture.request.clone();
+                handle.apply_to_request(&mut domain).unwrap();
+                handle.validate_admitted_request(&domain).unwrap();
+                assert!(handle.execution().component_lifetimes.is_some());
+                handle.finish(MemoryRunOutcome::Complete).unwrap();
+            }
+        }
     }
 }

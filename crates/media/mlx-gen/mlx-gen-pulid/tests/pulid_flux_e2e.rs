@@ -108,7 +108,7 @@ fn req_with(
 fn planned_image(model: &PulidFlux, req: &GenerationRequest, plan: &RenderPlan) -> Image {
     first_image(
         model
-            .generate_planned(req, plan, None, &mut |_| {})
+            .generate_planned_with_memory_execution(req, plan, None, None, &mut |_| {})
             .unwrap()
             .output
             .expect("PuLID render produced no image"),

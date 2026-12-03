@@ -100,16 +100,24 @@
 //! the worker owns live-budget accounting and least-cost selection. The scope below is defense in
 //! depth: it can reject a selection, never substitute one.
 
+#[allow(unused_imports)]
 use mlx_gen::gen_core::{
-    adapter_stack_resident_bytes, AdapterResidencyMode, Error as CoreError,
-    MemoryBackendRealization, MemoryBehaviorFixture, MemoryCalibrationIdentity,
-    MemoryComponentKind, MemoryComponentResidency, MemoryFixturePhases, MemoryFixtureRoute,
-    MemoryFormulaKind, MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryMode,
-    MemoryNumericTier, MemoryParameterRanges, MemoryPhase, MemoryPrerequisiteScope,
-    MemoryProfileFixtures, MemoryProfileGates, MemoryProviderContract, MemoryRequestScope,
-    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
+    adapter_stack_resident_bytes, AdapterResidencyMode, ComponentLifetimes, Error as CoreError,
+    MemoryAssetFacts, MemoryBehaviorFixture, MemoryCalibrationIdentity, MemoryComponentKind,
+    MemoryComponentResidency, MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaKind,
+    MemoryFormulaVariable, MemoryMode, MemoryNumericTier, MemoryPrerequisiteScope,
+    MemoryProfileFixtures, MemoryProfileGates, MemoryProviderContract, MemoryResidentComponent,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy,
     MemoryStrategyPrerequisite, MemoryStrategySupport, ProviderMemoryProfile,
-    ResidentRequestMemory, Result as CoreResult, TransformerComponent,
+    ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RoutePrerequisiteEdge,
+    RoutePrerequisiteEmission, RouteRecord, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    StagedWeightSchedule, TransformerComponent,
 };
 // Aliased so the module docs' `GenerationMemory` intra-doc links keep their explicit targets.
 use mlx_gen::gen_core::GenerationMemory as RequestMemory;
@@ -322,28 +330,184 @@ fn variant_for(provider_id: &str) -> CoreResult<Variant> {
     })
 }
 
+const ANIMA_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const ANIMA_CHUNKS: &[u32] = &[ATTENTION_CHUNK_SIZE];
+const ANIMA_PREREQUISITES: &[RoutePrerequisiteEdge] = &[RoutePrerequisiteEdge {
+    strategy: MemoryStrategy::BoundedTransformerResidency,
+    prerequisite: MemoryStrategy::StagedResidency,
+    scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+    emission: RoutePrerequisiteEmission::WhenStrategyImplemented,
+}];
+const ANIMA_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::AttentionChunkSize,
+    MemoryFormulaVariable::TransformerWindowSize,
+    MemoryFormulaVariable::OverlayBytes,
+];
+
+fn route_for_provider(provider_id: &str) -> CoreResult<RouteRecord> {
+    let variant = variant_for(provider_id)?;
+    Ok(crate::model::route_for(variant))
+}
+
+fn static_architecture_facts() -> RouteStaticArchitectureFacts {
+    let arch = architecture_facts();
+    RouteStaticArchitectureFacts {
+        attention_heads: arch.attention_heads,
+        head_dim: arch.head_dim,
+        transformer_blocks: arch.transformer_blocks,
+        patch_size: arch.patch_size,
+        latent_channels: arch.latent_channels,
+        vae_spatial_scale: arch.vae_spatial_scale,
+        vae_temporal_scale: arch.vae_temporal_scale,
+        activation_dtype_width: arch.activation_dtype_width,
+    }
+}
+
+pub(crate) fn anima_memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MLX_STANDARD,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: ANIMA_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: ANIMA_CHUNKS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: true,
+            overlay_policy: RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: ANIMA_PREREQUISITES,
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: ANIMA_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(MEMORY_CALIBRATION_FINGERPRINT),
+            production_default: RouteCalibrationSource::Fixed(MEMORY_CALIBRATION_FINGERPRINT),
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::Static(static_architecture_facts()),
+        phase_facts: Some(RoutePhaseFactsSpec {
+            staged_weights: StagedWeightSchedule::ThreeStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: false,
+            required_precision: Some(mlx_gen::Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    variant_for(provider_id)?;
+    let footprint = crate::loader::component_footprint(spec)?;
+    let adapter_bytes =
+        adapter_stack_resident_bytes(&spec.adapters, AdapterResidencyMode::Additive).ok_or_else(
+            || {
+                CoreError::Unsupported(
+                "anima: an adapter stack was requested but at least one source could not be sized; \
+                 refusing to declare a zero the shared validator would wave through"
+                    .to_owned(),
+            )
+            },
+        )?;
+    let resident_components = if adapter_bytes == 0 {
+        Vec::new()
+    } else {
+        vec![MemoryResidentComponent {
+            id: ADAPTER_COMPONENT_ID.to_owned(),
+            kind: MemoryComponentKind::AdapterStack,
+            resident_bytes: adapter_bytes,
+            bounded_by: None,
+            residency: MemoryComponentResidency::WholeRender,
+        }]
+    };
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
+            base_bytes: footprint
+                .text_encoder
+                .saturating_add(footprint.dit)
+                .saturating_add(footprint.vae),
+            conditioning_bytes: footprint.text_encoder,
+            transformer_bytes: footprint.dit,
+            decoder_bytes: footprint.vae,
+            overlay_bytes: adapter_bytes,
+        },
+        resident_components,
+        replace_resident_components: true,
+        include_overlay_variable: None,
+        calibration_override: None,
+        streamable_override: None,
+        phase_facts_override: None,
+        architecture_facts_override: None,
+        resolved_quant_override: None,
+    })
+}
+
 /// Build the Anima MLX provider contract for `provider_id` at this [`LoadSpec`].
 pub fn memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    let footprint = crate::loader::component_footprint(spec)?;
-    contract_with_asset_facts(
-        provider_id,
-        spec,
-        footprint.text_encoder,
-        footprint.dit,
-        footprint.vae,
-    )
+    route_for_provider(provider_id)?.memory_contract_for_route(spec)
 }
 
 /// Declaration-equivalent contract used by weights-free registry conformance. Structure, parameter
 /// domains and prerequisites are identical; only the measured asset facts are absent.
+#[cfg(test)]
 pub(crate) fn weights_free_memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    contract_with_asset_facts(provider_id, spec, 0, 0, 0)
+    route_for_provider(provider_id)?.weights_free_memory_contract(spec)
 }
 
 /// Architecture axes shared by all three registered Anima routes (epic SC-22657, E2).
@@ -374,164 +538,6 @@ fn architecture_facts() -> mlx_gen::gen_core::MemoryArchitectureFacts {
         // `pipeline.rs` drives the denoise loop at `Dtype::Bfloat16`.
         activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
     }
-}
-
-fn contract_with_asset_facts(
-    provider_id: &str,
-    spec: &LoadSpec,
-    conditioning_bytes: u64,
-    transformer_bytes: u64,
-    decoder_bytes: u64,
-) -> CoreResult<MemoryProviderContract> {
-    variant_for(provider_id)?;
-    let streamable = streamable(spec);
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id,
-        MemoryBackendRealization::MlxMetal {
-            // Unified memory: the wired-residency budget is what the staged phases release, weights
-            // are mmap-backed and lazy per tensor, and MLX's lazy graph needs an explicit `eval`
-            // before a phase drop (or a window drop) frees anything.
-            bounded_wired_residency: true,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
-    );
-    contract.load_shape = spec.load_shape;
-    contract.phase_facts = Some(mlx_gen::gen_core::MemoryPhaseFacts::staged(
-        mlx_gen::gen_core::StagedWeightSchedule::ThreeStage,
-    ));
-    contract.architecture_facts = architecture_facts();
-    contract.calibration = Some(MemoryCalibrationIdentity::new(
-        MEMORY_CALIBRATION_FINGERPRINT,
-        spec.load_shape,
-    ));
-    // SC-22667 (E1): a request's LoRA/LoKr stack is resident beside the base model, so it is priced
-    // as an overlay rather than silently omitted.
-    //
-    // `AnimaHeavy::apply_adapters` installs the stack on EVERY heavy load, warm and staged alike
-    // (`model.rs`), and `apply_anima_adapters` routes it into `AdaptableLinear`, which evaluates
-    // `base(x) + Σ adapter.residual(x)` and never mutates the (possibly packed) base weight —
-    // i.e. [`AdapterResidencyMode::Additive`], not a folded merge. Rung 4 holds a second reference:
-    // `block_stream.rs::capture_adapters` clones every installed adapter into the stream so rebuilt
-    // blocks can replay it. None of that is inside the snapshot subdirs `component_footprint` sums,
-    // so before this the contract reported the bare-base decomposition for a LoRA render.
-    //
-    // `None` from the shared helper means an additive stack was requested and at least one source
-    // could not be sized; fail closed on it rather than publish a zero the shared validator would
-    // wave through — the same disposition mlx-gen-chroma takes.
-    let adapter_bytes =
-        adapter_stack_resident_bytes(&spec.adapters, AdapterResidencyMode::Additive).ok_or_else(
-            || {
-                CoreError::Unsupported(
-                "anima: an adapter stack was requested but at least one source could not be sized; \
-                 refusing to declare a zero the shared validator would wave through"
-                    .to_owned(),
-            )
-            },
-        )?;
-    contract.asset_facts.overlay_bytes = adapter_bytes;
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let variables = vec![
-        MemoryFormulaVariable::AssetBytes,
-        MemoryFormulaVariable::PixelCount,
-        MemoryFormulaVariable::BatchCount,
-        MemoryFormulaVariable::ConditioningTokenCount,
-        MemoryFormulaVariable::DecodeTileArea,
-        MemoryFormulaVariable::AttentionChunkSize,
-        // Rung 4 makes transformer weight residency a VARIABLE of the peak rather than a
-        // constant folded into `AssetBytes`: at window 1 the trunk contributes one block of 28.
-        MemoryFormulaVariable::TransformerWindowSize,
-        MemoryFormulaVariable::OverlayBytes,
-    ];
-    // The component axis only where there IS a resident overlay: the shared validator refuses a
-    // declared component with zero bytes, and `ComponentPhaseEnvelope` with an empty vector would
-    // claim an axis this load does not use.
-    contract.formula = if adapter_bytes == 0 {
-        MemoryFormulaKind::PhaseEnvelope { phases, variables }
-    } else {
-        MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases,
-            variables,
-            resident_components: vec![MemoryResidentComponent {
-                id: ADAPTER_COMPONENT_ID.to_owned(),
-                kind: MemoryComponentKind::AdapterStack,
-                resident_bytes: adapter_bytes,
-                // Rung 4's window bounds the 28 DiT blocks, not the adapter factors: the stream
-                // replays every captured adapter into each rebuilt block, so no published rung
-                // releases them.
-                bounded_by: None,
-                residency: MemoryComponentResidency::WholeRender,
-            }],
-        }
-    };
-    contract.asset_facts.conditioning_bytes = conditioning_bytes;
-    contract.asset_facts.transformer_bytes = transformer_bytes;
-    contract.asset_facts.decoder_bytes = decoder_bytes;
-    contract.asset_facts.base_bytes = conditioning_bytes
-        .saturating_add(transformer_bytes)
-        .saturating_add(decoder_bytes);
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        // Request-scoped: the same cached generator serves warm → staged → warm without
-        // reconstruction, so the hook is available regardless of the load-time `OffloadPolicy`.
-        synchronized_phase_release: true,
-        decode_tiling: true,
-        attention_chunking: true,
-        transformer_window_materialization: streamable,
-    };
-    // A Resident selection preserves the load-time defaults: Anima's historical warm render tiles
-    // nothing and windows nothing, and there is no Sequential-only shipped tiling default to
-    // override (unlike SANA).
-    contract.resident_request_memory = ResidentRequestMemory::PreserveLoadDefaults;
-
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::BoundedTransformerResidency if !streamable => {
-                MemoryStrategySupport::Missing
-            }
-            _ => MemoryStrategySupport::Implemented,
-        };
-        capability.parameters = match capability.strategy {
-            MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                decode_tile_edges: DECODE_TILE_EDGES.to_vec(),
-                decode_overlaps: vec![DECODE_OVERLAP],
-                ..Default::default()
-            },
-            MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                attention_chunk_sizes: vec![ATTENTION_CHUNK_SIZE],
-                ..Default::default()
-            },
-            MemoryStrategy::BoundedTransformerResidency if streamable => MemoryParameterRanges {
-                transformer_window_sizes: TRANSFORMER_WINDOW_SIZES.to_vec(),
-                transformer_window_components: TRANSFORMER_WINDOW_COMPONENTS.to_vec(),
-                ..Default::default()
-            },
-            _ => MemoryParameterRanges::default(),
-        };
-    }
-    if streamable {
-        // Rung 4 bounds the DiT's denoise residency. Without rung 1 engaged, the conditioner and VAE
-        // remain resident through the denoise and the REQUEST peak does not move — a phase win that
-        // is not a saving. Declaring the edge lets the shared selector refuse that composition
-        // instead of every caller re-deriving it from the cost order.
-        contract.additional_prerequisites.push((
-            MemoryStrategy::BoundedTransformerResidency,
-            MemoryStrategyPrerequisite::Rung {
-                rung: MemoryStrategy::StagedResidency,
-                scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-            },
-        ));
-    }
-    Ok(contract)
 }
 
 /// Validate a decode geometry against the published domain. Narrower than the static contract only
@@ -651,30 +657,22 @@ pub(crate) fn registered_valid_fixture(
     mlx_gen::gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
-pub(crate) fn registered_begin_request(
-    provider_id: &'static str,
-    spec: &LoadSpec,
-    contract: &MemoryProviderContract,
-    context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        provider_id,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
+pub(crate) fn component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    let variant = Variant::from_id(provider_id).ok_or_else(|| {
+        CoreError::Unsupported(format!("{provider_id}: unknown anima provider id"))
+    })?;
+    Ok(ComponentLifetimes::from_residency_surface(
+        &crate::model::route_for(variant).structure.residency,
+    ))
 }
 
-fn registered_scope(
+pub(crate) fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-    _loaded_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_cleanup(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         provider_id,
         spec,
         contract,
@@ -683,13 +681,13 @@ fn registered_scope(
     )
 }
 
-pub(crate) fn begin_request(
+pub(crate) fn prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    begin_with_cleanup(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         provider_id,
         spec,
         contract,
@@ -698,34 +696,25 @@ pub(crate) fn begin_request(
     )
 }
 
-fn begin_with_cleanup(
+fn prepare_execution_with_cleanup(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    mlx_gen::request_scope::begin_scope(safety_check(spec, contract, context), cleanup, move || {
-        let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-            provider_id,
-            context.geometry,
-            contract.generation_memory(&context.selection),
-            context.use_pid,
-            DitConfig::anima().num_layers,
-            move |use_pid, edge, overlap| {
-                if use_pid {
-                    return Err(CoreError::Unsupported(format!(
-                        "{provider_id}: anima has no PiD decoder"
-                    )));
-                }
-                validate_decode(Some(edge), Some(overlap))
-            },
-        )?;
-        config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-        config.transformer_window =
-            mlx_gen::request_scope::selected_transformer_window(contract, context);
-        Ok(config)
-    })
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = component_lifetimes(provider_id)?;
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(spec, contract, context),
+        cleanup,
+        provider_id,
+        contract,
+        context,
+        move |plan| {
+            plan.with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(DitConfig::anima().num_layers)
+        },
+    )
 }
 
 // ── Request-side resolution: the shared `GenerationMemory` signal → this provider's levers ────────
@@ -740,7 +729,7 @@ fn chunks_attention(memory: Option<RequestMemory>) -> bool {
 }
 
 /// [`attention_plan`]'s budget for a request's memory block, without the request's cancel flag —
-/// what the iOS pricing (`crate::ios_pricing`) prices a request's attention at.
+/// what the iOS quantum pricing (`crate::quantum_pricing`) prices a request's attention at.
 pub(crate) fn attention_plan_for(
     memory: Option<RequestMemory>,
 ) -> mlx_gen::attention::AttentionPlan<'static> {
@@ -846,16 +835,21 @@ mod tests {
         use mlx_gen::{AdapterKind, AdapterSpec};
 
         let root_tmp = tempfile::tempdir().unwrap();
+        let split_files = root_tmp.path().join("split_files");
+        for dir in ["text_encoders", "diffusion_models", "vae"] {
+            let sub = split_files.join(dir);
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("model.safetensors"), vec![0_u8; 16]).unwrap();
+        }
         let adapter = root_tmp.path().join("lora.safetensors");
         // `adapter_stack_resident_bytes` prices an additive stack at its on-disk length, so the
         // file's contents are irrelevant and only its size is pinned here.
         std::fs::write(&adapter, vec![0_u8; 2048]).unwrap();
 
-        let clean = weights_free_memory_strategy_contract(
-            IDS[0],
-            &spec(LoadShape::DeferredMaterialization),
-        )
-        .unwrap();
+        let base_spec = LoadSpec::new(WeightsSource::Dir(root_tmp.path().to_path_buf()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        let clean = memory_strategy_contract(IDS[0], &base_spec).unwrap();
         assert_eq!(clean.asset_facts.overlay_bytes, 0);
         assert!(clean.resident_components().is_empty());
         assert!(
@@ -863,15 +857,15 @@ mod tests {
             "a clean base load must stay on the componentless formula"
         );
 
-        let mut adapted = spec(LoadShape::DeferredMaterialization);
+        let mut adapted = base_spec.clone();
         adapted
             .adapters
             .push(AdapterSpec::new(adapter, 1.0, AdapterKind::Lora));
-        let contract = weights_free_memory_strategy_contract(IDS[0], &adapted).unwrap();
+        let contract = memory_strategy_contract(IDS[0], &adapted).unwrap();
         assert_eq!(contract.asset_facts.overlay_bytes, 2048);
         assert_eq!(contract.auxiliary_resident_bytes(), 2048);
         assert_eq!(
-            contract.asset_facts.base_bytes, 0,
+            contract.asset_facts.base_bytes, clean.asset_facts.base_bytes,
             "an adapter is auxiliary: it must never move the base decomposition"
         );
         let components = contract.resident_components();
@@ -891,13 +885,13 @@ mod tests {
 
         // An additive stack that cannot be sized fails closed rather than declaring a zero the
         // shared validator would wave through.
-        let mut unsizable = spec(LoadShape::DeferredMaterialization);
+        let mut unsizable = base_spec;
         unsizable.adapters.push(AdapterSpec::new(
             root_tmp.path().join("absent.safetensors"),
             1.0,
             AdapterKind::Lora,
         ));
-        assert!(weights_free_memory_strategy_contract(IDS[0], &unsizable).is_err());
+        assert!(memory_strategy_contract(IDS[0], &unsizable).is_err());
     }
 
     /// AC (SC-22662): every registered Anima route publishes the axes of the one DiT and VAE they
@@ -1295,5 +1289,14 @@ mod tests {
             &spec(LoadShape::EagerMaterialization)
         )
         .is_err());
+    }
+
+    #[test]
+    fn sw_7014_anima_execution_registry_conforms() {
+        let registry = crate::provider_registry().unwrap();
+        gen_core_testkit::memory_execution_registry_conformance(
+            &registry,
+            &spec(LoadShape::DeferredMaterialization),
+        );
     }
 }

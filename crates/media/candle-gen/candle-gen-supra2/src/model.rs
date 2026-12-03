@@ -94,6 +94,7 @@ pub(crate) fn route() -> gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::supra2_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -118,8 +119,9 @@ pub(crate) fn route() -> gen_core::RouteRecord {
         },
         bindings: gen_core::RouteBindings::generator(descriptor, load)
             .with_footprint(footprint)
-            .with_memory_registration(MEMORY)
-            .with_resident_only_memory(memory_strategy::witness_specs, memory_strategy::witness),
+            .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+            .with_memory_runtime_facts(memory_strategy::runtime_facts)
+            .with_memory_registration(MEMORY),
     }
 }
 
@@ -650,6 +652,19 @@ impl Generator for Supra2Image {
 
     fn memory_strategy_safety_check(&self, context: &MemoryRunContext) -> MemorySafetyDecision {
         memory_strategy::safety(&self.spec, &self.memory, context)
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        if let MemorySafetyDecision::Reject { reason } = self.memory_strategy_safety_check(context)
+        {
+            return Err(gen_core::Error::Unsupported(reason));
+        }
+        Ok(None)
     }
 }
 

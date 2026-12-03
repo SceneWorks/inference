@@ -7,14 +7,20 @@ use std::sync::{Arc, Mutex};
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::snapshot_inventory::{hex_lower, update_framed};
 use candle_gen::gen_core::snapshot_source::{path_components, SceneWorksSnapshot, TierSources};
+#[cfg(test)]
+use candle_gen::gen_core::MemoryStrategySupport;
 use candle_gen::gen_core::{
     self, AdapterKind, GenerationMemory, GenerationRequest, LoadSpec, MemoryAssetFacts,
-    MemoryBackendRealization, MemoryComponentKind, MemoryComponentResidency, MemoryFormulaKind,
-    MemoryFormulaVariable, MemoryGeometry, MemoryLifecycleCapabilities, MemoryMode,
-    MemoryNumericTier, MemoryParameterRanges, MemoryPhase, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability, MemoryStrategySupport,
-    MemoryWindowMaterialization, Precision, Quant, WeightsSource,
+    MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryGeometry,
+    MemoryMode, MemoryNumericTier, MemoryProviderContract, MemoryResidentComponent,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, Precision,
+    PreparedMemoryExecution, Quant, ResidentRequestMemory, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
 };
 use candle_gen::gen_core::{
     MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryBudget, MemoryCacheState,
@@ -903,42 +909,82 @@ fn physical_identity(
     format!("{PHYSICAL_RECEIPT_PREFIX}{}", hex_lower(&digest.finalize()))
 }
 
-pub fn provider_contract(
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    const FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+        MemoryFormulaVariable::AssetBytes,
+        MemoryFormulaVariable::PixelCount,
+        MemoryFormulaVariable::BatchCount,
+        MemoryFormulaVariable::ConditioningTokenCount,
+        MemoryFormulaVariable::OverlayBytes,
+    ];
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        backend: RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: RouteCudaCapabilityMode::Always,
+            host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
+            window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec::default(),
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: Some(Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+pub(crate) fn validate_load(provider_id: &'static str, spec: &LoadSpec) -> gen_core::Result<()> {
+    let route = Sd35Route::from_provider(provider_id)?;
+    validate_load_shape(route, spec)
+}
+
+pub(crate) fn snapshot_architecture_facts(
     provider_id: &str,
     spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    let route = Sd35Route::from_provider(provider_id)?;
-    let receipt = Sd35LoadReceipt::capture(route, spec)?;
-    Ok(contract_from_receipt(spec, &receipt))
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::resolved_snapshot_root(spec)
+        .map(|root| architecture_facts_from_snapshot(provider_id, root, spec))
+        .unwrap_or_default()
 }
 
-/// The production calibration identity a loaded SD3.5 route publishes, bound to the artifact the
-/// receipt admitted (sc-22730).
-///
-/// This is the BINDING; [`Sd35Route::production_calibration_fingerprint`] is the table. A
-/// `Sd35LoadReceipt` only exists for a snapshot that passed [`validate_snapshot_binding`] (the exact
-/// `SceneWorks/<repository>@<revision>/<tier>` path for THIS route) and whose transformer packing
-/// was read off the safetensors headers and cross-checked against the path tier
-/// (`Sd35LoadReceipt::capture`), so the tier in the identity is the tier on disk and never a request
-/// knob — `validate_load_shape` refuses `LoadSpec::quantize` outright on these turnkeys.
-///
-/// A LOADED ADAPTER STACK publishes no identity: it adds resident bytes no anchor measured, and the
-/// clean base cell is the one the memory anchor prices. The weights-free contract paths publish
-/// none either, so a registry-conformance surface can never be mistaken for a measured route.
-fn production_calibration_identity(
+fn runtime_facts_from_receipt(
     spec: &LoadSpec,
     receipt: &Sd35LoadReceipt,
-) -> Option<MemoryCalibrationIdentity> {
-    if !receipt.adapters.is_empty() {
-        return None;
-    }
-    Some(MemoryCalibrationIdentity::new(
-        receipt.route.production_calibration_fingerprint(),
-        spec.load_shape,
-    ))
-}
-
-pub fn contract_from_receipt(spec: &LoadSpec, receipt: &Sd35LoadReceipt) -> MemoryProviderContract {
+) -> RouteMemoryRuntimeFacts {
     let mut components = vec![MemoryResidentComponent {
         id: receipt.physical_identity().to_owned(),
         kind: MemoryComponentKind::TransformerSubStack(gen_core::TransformerComponent::Dit),
@@ -960,104 +1006,32 @@ pub fn contract_from_receipt(spec: &LoadSpec, receipt: &Sd35LoadReceipt) -> Memo
             residency: MemoryComponentResidency::WholeRender,
         });
     }
-    build_contract(
-        receipt.route,
-        spec,
-        receipt.components,
-        components,
-        production_calibration_identity(spec, receipt),
-    )
+    RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
+            base_bytes: receipt
+                .components
+                .text_encoder
+                .saturating_add(receipt.components.dit)
+                .saturating_add(receipt.components.vae),
+            conditioning_bytes: receipt.components.text_encoder,
+            transformer_bytes: receipt.components.dit,
+            decoder_bytes: receipt.components.vae,
+            overlay_bytes: adapter_bytes,
+        },
+        resident_components: components,
+        replace_resident_components: true,
+        include_overlay_variable: None,
+        calibration_override: Some(production_calibration_identity(spec, receipt)),
+        streamable_override: None,
+        phase_facts_override: None,
+        architecture_facts_override: Some(architecture_facts_from_snapshot(
+            receipt.route.provider_id(),
+            &receipt.root,
+            spec,
+        )),
+        resolved_quant_override: None,
+    }
 }
-
-pub fn weights_free_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    let route = Sd35Route::from_provider(provider_id)?;
-    let tier = match spec.quantize {
-        None => None,
-        Some(Quant::Q4) => Some(Quant::Q4),
-        Some(Quant::Q8) => Some(Quant::Q8),
-        Some(Quant::Nvfp4) => {
-            return Err(gen_core::Error::Unsupported(
-                "SD3.5 has no NVFP4 tier".into(),
-            ))
-        }
-        Some(Quant::Fp8Rowwise) => {
-            return Err(gen_core::Error::Unsupported(
-                "SD3.5 has no FP8 rowwise tier".into(),
-            ))
-        }
-    };
-    let mut normalized = spec.clone();
-    normalized.quantize = None;
-    normalized.resolved_route = Some(provider_id.to_owned());
-    let _ = tier;
-    // No receipt, no artifact: a registry-conformance surface never publishes a production identity
-    // (sc-22730). `validate_context` holds a `None` contract to the empty handshake, which is what
-    // keeps the weights-free surface from being admitted as measured evidence.
-    Ok(build_contract(
-        route,
-        &normalized,
-        Default::default(),
-        Vec::new(),
-        None,
-    ))
-}
-
-pub fn weights_free_surface_contract(
-    provider_id: &str,
-    surface: &gen_core::MemoryContractSurfaceSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    let mut spec = surface.spec.clone();
-    spec.quantize = match surface.resolved_artifact_tier() {
-        gen_core::MemoryContractSurfaceTier::Bf16 => None,
-        gen_core::MemoryContractSurfaceTier::Q4 => Some(Quant::Q4),
-        gen_core::MemoryContractSurfaceTier::Q8 => Some(Quant::Q8),
-        gen_core::MemoryContractSurfaceTier::Nvfp4 => {
-            return Err(gen_core::Error::Unsupported(
-                "SD3.5 has no NVFP4 tier".into(),
-            ))
-        }
-        gen_core::MemoryContractSurfaceTier::Fp8Rowwise => {
-            return Err(gen_core::Error::Unsupported(
-                "SD3.5 has no FP8 rowwise tier".into(),
-            ))
-        }
-    };
-    weights_free_contract(provider_id, &spec)
-}
-
-/// Activation dtype the loaded SD3.5 pipeline computes in. `lib.rs` pins `DType::BF16`
-/// unconditionally on every route, so this is the provider's real activation width rather than a
-/// memory-model literal.
-const ACTIVATION_DTYPE: candle_gen::candle_core::DType = candle_gen::candle_core::DType::BF16;
-
-/// Snapshot-scoped architecture axes for an SD3.5 route (epic SC-22657, E2).
-///
-/// SD3.5's geometry is deliberately *not* read from `transformer/config.json`: the loader builds
-/// the MMDiT from the crate's own [`crate::config::Sd3Config`] preset, selected from the variant
-/// exactly as `pipeline::Variant::config` does (Large/Turbo share the Large preset; Medium is the
-/// MMDiT-X preset). Reading a config the loader ignores would describe a model this provider never
-/// constructs, so the axes come off the same struct the loader hands to the transformer builder.
-///
-/// A weights-free contract — the registry's sentinel surface path, or a single-file import —
-/// publishes `MemoryArchitectureFacts::default()`: nothing that *would* be loaded is resolved
-/// there, so no axis is knowable.
-fn architecture_facts(route: Sd35Route, spec: &LoadSpec) -> gen_core::MemoryArchitectureFacts {
-    gen_core::standard_architecture_facts(&MEMORY_PROFILE, route.provider_id(), spec)
-}
-
-/// The Candle SD3.5 memory profile (sc-27307). Admission, fixtures and `begin_request` stay
-/// provider-owned: they bind the sealed artifact receipt and the stateful [`AdmissionRegistry`]
-/// under a structural-estimate handshake, which the profile's contract/context/tier hooks cannot
-/// carry. The profile owns the snapshot-guarded architecture facts.
-const MEMORY_PROFILE: gen_core::ProviderMemoryProfile = gen_core::ProviderMemoryProfile {
-    architecture: Some(gen_core::MemoryArchitectureSource::Snapshot(
-        architecture_facts_from_snapshot,
-    )),
-    ..gen_core::ProviderMemoryProfile::STANDARD
-};
 
 fn architecture_facts_from_snapshot(
     provider_id: &str,
@@ -1090,100 +1064,75 @@ fn architecture_facts_from_snapshot(
     }
 }
 
-fn build_contract(
-    route: Sd35Route,
+pub(crate) fn runtime_facts(
+    provider_id: &'static str,
     spec: &LoadSpec,
-    components: gen_core::PerComponentBytes,
-    resident_components: Vec<MemoryResidentComponent>,
-    calibration: Option<MemoryCalibrationIdentity>,
-) -> MemoryProviderContract {
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let strategies = MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| MemoryStrategyCapability {
-            strategy,
-            support: match strategy {
-                MemoryStrategy::Resident | MemoryStrategy::StagedResidency => {
-                    MemoryStrategySupport::Implemented
-                }
-                _ => MemoryStrategySupport::Missing,
-            },
-            parameters: MemoryParameterRanges::default(),
-        })
-        .collect();
-    let overlay_bytes = resident_components
-        .iter()
-        .filter(|component| component.kind == MemoryComponentKind::AdapterStack)
-        .fold(0_u64, |total, component| {
-            total.saturating_add(component.resident_bytes)
-        });
-    MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: architecture_facts(route, spec),
-        provider_id: route.provider_id().to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: false,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-        strategies,
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: Vec::new(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            decode_tiling: false,
-            attention_chunking: false,
-            transformer_window_materialization: false,
-        },
-        formula: if resident_components.is_empty() {
-            MemoryFormulaKind::PhaseEnvelope {
-                phases,
-                variables: vec![
-                    MemoryFormulaVariable::AssetBytes,
-                    MemoryFormulaVariable::PixelCount,
-                    MemoryFormulaVariable::BatchCount,
-                    MemoryFormulaVariable::ConditioningTokenCount,
-                    MemoryFormulaVariable::OverlayBytes,
-                ],
-            }
-        } else {
-            MemoryFormulaKind::ComponentPhaseEnvelope {
-                phases,
-                variables: vec![
-                    MemoryFormulaVariable::AssetBytes,
-                    MemoryFormulaVariable::PixelCount,
-                    MemoryFormulaVariable::BatchCount,
-                    MemoryFormulaVariable::ConditioningTokenCount,
-                    MemoryFormulaVariable::OverlayBytes,
-                ],
-                resident_components,
-            }
-        },
-        calibration,
-        asset_facts: MemoryAssetFacts {
-            base_bytes: components
-                .text_encoder
-                .saturating_add(components.dit)
-                .saturating_add(components.vae),
-            conditioning_bytes: components.text_encoder,
-            transformer_bytes: components.dit,
-            decoder_bytes: components.vae,
-            overlay_bytes,
-        },
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
-    }
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let route = Sd35Route::from_provider(provider_id)?;
+    let receipt = Sd35LoadReceipt::capture(route, spec)?;
+    Ok(runtime_facts_from_receipt(spec, &receipt))
 }
 
+pub fn provider_contract(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<MemoryProviderContract> {
+    crate::route_for_id(provider_id)?.memory_contract_for_route(spec)
+}
+
+/// The production calibration identity a loaded SD3.5 route publishes, bound to the artifact the
+/// receipt admitted (sc-22730).
+///
+/// This is the BINDING; [`Sd35Route::production_calibration_fingerprint`] is the table. A
+/// `Sd35LoadReceipt` only exists for a snapshot that passed [`validate_snapshot_binding`] (the exact
+/// `SceneWorks/<repository>@<revision>/<tier>` path for THIS route) and whose transformer packing
+/// was read off the safetensors headers and cross-checked against the path tier
+/// (`Sd35LoadReceipt::capture`), so the tier in the identity is the tier on disk and never a request
+/// knob — `validate_load_shape` refuses `LoadSpec::quantize` outright on these turnkeys.
+///
+/// A LOADED ADAPTER STACK publishes no identity: it adds resident bytes no anchor measured, and the
+/// clean base cell is the one the memory anchor prices. The weights-free contract paths publish
+/// none either, so a registry-conformance surface can never be mistaken for a measured route.
+fn production_calibration_identity(
+    spec: &LoadSpec,
+    receipt: &Sd35LoadReceipt,
+) -> Option<MemoryCalibrationIdentity> {
+    if !receipt.adapters.is_empty() {
+        return None;
+    }
+    Some(MemoryCalibrationIdentity::new(
+        receipt.route.production_calibration_fingerprint(),
+        spec.load_shape,
+    ))
+}
+
+pub fn contract_from_receipt(spec: &LoadSpec, receipt: &Sd35LoadReceipt) -> MemoryProviderContract {
+    crate::route_for_id(receipt.route.provider_id())
+        .expect("verified SD3.5 route id")
+        .derive_memory_contract_with_overrides(
+            spec,
+            RouteMemoryDerivationMode::Production,
+            runtime_facts_from_receipt(spec, receipt),
+        )
+        .expect("sealed SD3.5 receipt matches route load rules")
+}
+
+/// Activation dtype the loaded SD3.5 pipeline computes in. `lib.rs` pins `DType::BF16`
+/// unconditionally on every route, so this is the provider's real activation width rather than a
+/// memory-model literal.
+const ACTIVATION_DTYPE: candle_gen::candle_core::DType = candle_gen::candle_core::DType::BF16;
+
+/// Snapshot-scoped architecture axes for an SD3.5 route (epic SC-22657, E2).
+///
+/// SD3.5's geometry is deliberately *not* read from `transformer/config.json`: the loader builds
+/// the MMDiT from the crate's own [`crate::config::Sd3Config`] preset, selected from the variant
+/// exactly as `pipeline::Variant::config` does (Large/Turbo share the Large preset; Medium is the
+/// MMDiT-X preset). Reading a config the loader ignores would describe a model this provider never
+/// constructs, so the axes come off the same struct the loader hands to the transformer builder.
+///
+/// A weights-free contract — the registry's sentinel surface path, or a single-file import —
+/// publishes `MemoryArchitectureFacts::default()`: nothing that *would* be loaded is resolved
+/// there, so no axis is knowable.
 fn contract_adapter_identity(contract: &MemoryProviderContract) -> gen_core::Result<Option<&str>> {
     let mut found = contract
         .resident_components()
@@ -1276,7 +1225,8 @@ fn registered_tier_and_contract(
     let route = Sd35Route::from_provider(&contract.provider_id)?;
     validate_load_shape(route, spec)?;
     if contract.asset_facts == MemoryAssetFacts::default() {
-        let expected = weights_free_contract(route.provider_id(), spec)?;
+        let expected =
+            crate::route_for_id(route.provider_id())?.weights_free_memory_contract(spec)?;
         if expected != *contract {
             return Err(gen_core::Error::Unsupported(
                 "SD3.5 caller contract crossed the registry witness".into(),
@@ -1415,6 +1365,13 @@ pub struct AdmissionRegistry {
     state: Arc<Mutex<AdmissionState>>,
 }
 
+fn is_source_image_only_img2img(context: &MemoryRunContext, request: &GenerationRequest) -> bool {
+    context.mode == MemoryMode::ImageToImage
+        && context.geometry.reference_count == 1
+        && request.source_image.is_some()
+        && request.conditioning.is_empty()
+}
+
 impl AdmissionRegistry {
     pub fn new(provider_id: &'static str) -> Self {
         Self {
@@ -1439,7 +1396,7 @@ impl AdmissionRegistry {
         candle_gen::lock_recover(&self.state).approved = None;
     }
 
-    fn begin(
+    fn begin_execution(
         &self,
         contract: &MemoryProviderContract,
         context: &MemoryRunContext,
@@ -1447,21 +1404,23 @@ impl AdmissionRegistry {
         let mut state = candle_gen::lock_recover(&self.state);
         if state.active.is_some() {
             return Err(gen_core::Error::Unsupported(format!(
-                "{}: another request scope is active",
+                "{}: another request is active",
                 self.provider_id
             )));
         }
-        let approved = state.approved.take().ok_or_else(|| {
-            gen_core::Error::Unsupported(format!(
-                "{}: request skipped safety approval",
-                self.provider_id
-            ))
-        })?;
-        if contract.provider_id != self.provider_id || approved != *context {
+        if contract.provider_id != self.provider_id {
             return Err(gen_core::Error::Unsupported(format!(
                 "{}: crossed or changed safety context",
                 self.provider_id
             )));
+        }
+        if let Some(approved) = state.approved.take() {
+            if approved != *context {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: crossed or changed safety context",
+                    self.provider_id
+                )));
+            }
         }
         state.next = state.next.wrapping_add(1).max(1);
         let token = state.next;
@@ -1475,17 +1434,37 @@ impl AdmissionRegistry {
         Ok(token)
     }
 
-    fn configure(&self, token: u64, request: &GenerationRequest) -> gen_core::Result<()> {
+    fn configure_execution(
+        &self,
+        token: u64,
+        execution: &PreparedMemoryExecution,
+        request: &GenerationRequest,
+    ) -> gen_core::Result<()> {
         let mut state = candle_gen::lock_recover(&self.state);
         let active = state.active.as_mut().ok_or_else(|| {
-            gen_core::Error::Unsupported(format!("{}: inactive request scope", self.provider_id))
+            gen_core::Error::Unsupported(format!("{}: inactive execution guard", self.provider_id))
         })?;
-        let binding = RequestBinding::from_request(request);
+        let effective_memory = execution.effective_memory_for(request);
+        let mut binding = RequestBinding::from_request(request);
+        binding.memory = effective_memory;
+        let expected_execution_geometry = if is_source_image_only_img2img(&active.context, request)
+            && execution.geometry.reference_count == 0
+        {
+            MemoryGeometry {
+                reference_count: 0,
+                ..active.context.geometry
+            }
+        } else {
+            active.context.geometry
+        };
         if active.token != token
-            || active.binding.is_some()
             || active.consumed
             || binding.geometry != active.context.geometry
-            || binding.memory != active.expected_memory
+            || execution.geometry != expected_execution_geometry
+            || !GenerationMemory::ladder_eq(
+                effective_memory.as_ref(),
+                active.expected_memory.as_ref(),
+            )
         {
             return Err(gen_core::Error::Unsupported(format!(
                 "{}: stale or changed request",
@@ -1498,9 +1477,7 @@ impl AdmissionRegistry {
 
     pub fn consume(&self, request: &GenerationRequest) -> gen_core::Result<()> {
         let mut state = candle_gen::lock_recover(&self.state);
-        let constrained = request
-            .memory
-            .is_some_and(|memory| memory != GenerationMemory::default());
+        let constrained = !GenerationMemory::ladder_eq(request.memory.as_ref(), None);
         let Some(active) = state.active.as_mut() else {
             return if constrained {
                 Err(gen_core::Error::Unsupported(format!(
@@ -1527,23 +1504,6 @@ impl AdmissionRegistry {
         self.consume(request)
     }
 
-    fn finish(&self, token: u64) -> gen_core::Result<()> {
-        let mut state = candle_gen::lock_recover(&self.state);
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.token == token)
-        {
-            state.active = None;
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: stale request token",
-                self.provider_id
-            )))
-        }
-    }
-
     fn abandon(&self, token: u64) {
         let mut state = candle_gen::lock_recover(&self.state);
         if state
@@ -1556,164 +1516,114 @@ impl AdmissionRegistry {
     }
 }
 
-struct Scope {
-    core: candle_gen::request_scope::CandleRequestScopeCore,
+pub(crate) fn decode_validator(
+    provider_id: &'static str,
+) -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
+    move |_, _, _| {
+        Err(gen_core::Error::Unsupported(format!(
+            "{provider_id}: bounded decode is Missing"
+        )))
+    }
+}
+
+fn route_variant(route: Sd35Route) -> crate::Variant {
+    match route {
+        Sd35Route::Large => crate::Variant::Large,
+        Sd35Route::LargeTurbo => crate::Variant::LargeTurbo,
+        Sd35Route::Medium => crate::Variant::Medium,
+    }
+}
+
+fn route_transformer_blocks(route: Sd35Route) -> usize {
+    match route {
+        Sd35Route::Large | Sd35Route::LargeTurbo => 38,
+        Sd35Route::Medium => 24,
+    }
+}
+
+fn prepare_bound_execution(
+    route: Sd35Route,
+    device: Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    request: Option<&GenerationRequest>,
     admission: AdmissionRegistry,
-    token: u64,
-    admitted_reference_count: u32,
-    source_image_bound: bool,
-    finished: bool,
-}
-
-impl Scope {
-    fn new(
-        route: Sd35Route,
-        device: Device,
-        contract: &MemoryProviderContract,
-        context: &MemoryRunContext,
-        admission: AdmissionRegistry,
-    ) -> gen_core::Result<Self> {
-        let token = admission.begin(contract, context)?;
-        let config = candle_gen::request_scope::CandleRequestScopeConfig::new(
-            route.provider_id(),
-            device,
-            context.geometry,
-            contract.generation_memory(&context.selection),
-            false,
-            match route {
-                Sd35Route::Large | Sd35Route::LargeTurbo => 38,
-                Sd35Route::Medium => 24,
-            },
-            move |_, _, _| {
-                Err(gen_core::Error::Unsupported(format!(
-                    "{}: bounded decode is Missing",
-                    route.provider_id()
-                )))
-            },
-        )?;
-        Ok(Self {
-            core: candle_gen::request_scope::CandleRequestScopeCore::new(config),
-            admission,
-            token,
-            admitted_reference_count: context.geometry.reference_count,
-            source_image_bound: false,
-            finished: false,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let source_img2img = request.is_some_and(|req| is_source_image_only_img2img(context, req));
+    let lifetimes = gen_core::ComponentLifetimes::from_residency_surface(
+        &crate::route_for(route_variant(route)).structure.residency,
+    );
+    let blocks = route_transformer_blocks(route);
+    let mut plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        route.provider_id(),
+        device.clone(),
+        contract,
+        context,
+    )?;
+    if source_img2img {
+        plan.execution.geometry.reference_count = 0;
+        plan = plan.with_request_validator(|req| {
+            if req.source_image.is_some() && req.conditioning.is_empty() {
+                Ok(())
+            } else {
+                Err(gen_core::Error::Unsupported(
+                    "sd3.5: source_image img2img admission cannot be reused for a non-source_image request".into(),
+                ))
+            }
+        });
+    }
+    let plan = plan
+        .with_component_lifetimes(Some(lifetimes))
+        .with_transformer_blocks(blocks)?;
+    let token = admission.begin_execution(contract, context)?;
+    let admission_for_apply = admission.clone();
+    let admission_for_cleanup = admission;
+    let sync_device = device;
+    Ok(Some(
+        plan.with_on_apply(move |execution, request| {
+            admission_for_apply.configure_execution(token, execution, request)
         })
-    }
-
-    fn normalize_geometry(&self, mut geometry: MemoryGeometry) -> MemoryGeometry {
-        if self.source_image_bound && geometry.reference_count == 0 {
-            geometry.reference_count = self.admitted_reference_count;
-        }
-        geometry
-    }
+        .into_handle_with_action(move |_| {
+            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
+            )
+            .map_err(gen_core::Error::from);
+            admission_for_cleanup.abandon(token);
+            sync
+        }),
+    ))
 }
 
-impl MemoryRequestScope for Scope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        let source_only_img2img = request.source_image.is_some() && request.conditioning.is_empty();
-        if source_only_img2img {
-            request
-                .conditioning
-                .push(gen_core::Conditioning::Reference {
-                    image: gen_core::Image {
-                        width: 0,
-                        height: 0,
-                        pixels: Vec::new(),
-                    },
-                    strength: request.strength,
-                });
-        }
-        let core_result = self.core.configure_request(request);
-        if source_only_img2img {
-            request.conditioning.pop();
-        }
-        core_result?;
-        self.source_image_bound = source_only_img2img;
-        self.admission.configure(self.token, request)
-    }
-
-    fn enter_phase(&mut self, phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
-        self.core.enter_phase(phase)
-    }
-
-    fn enter_render_phase(
-        &mut self,
-        phase: gen_core::MemoryPhase,
-        identity: &gen_core::render::RenderPhaseIdentity,
-    ) -> gen_core::Result<()> {
-        let mut normalized = *identity;
-        normalized.geometry = self.normalize_geometry(normalized.geometry);
-        self.core.enter_render_phase(phase, &normalized)
-    }
-
-    fn leave_phase(&mut self, phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
-        self.core.leave_phase(phase)
-    }
-
-    fn configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        geometry: MemoryGeometry,
-    ) -> gen_core::Result<()> {
-        self.core
-            .configure_decode(tile_edge, overlap, self.normalize_geometry(geometry))
-    }
-
-    fn configure_attention(&mut self, chunk_size: u32) -> gen_core::Result<()> {
-        self.core.configure_attention(chunk_size)
-    }
-
-    fn materialize_transformer_window(
-        &mut self,
-        first_block: u32,
-        block_count: u32,
-    ) -> gen_core::Result<()> {
-        self.core
-            .materialize_transformer_window(first_block, block_count)
-    }
-
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        self.core.finish(outcome)?;
-        self.admission.finish(self.token)?;
-        self.finished = true;
-        Ok(())
-    }
-}
-
-impl Drop for Scope {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.admission.abandon(self.token);
-        }
-    }
-}
-
-pub fn begin_request<'a>(
+pub fn prepare_execution<'a>(
     receipt: &Sd35LoadReceipt,
     contract: &MemoryProviderContract,
     admission: AdmissionRegistry,
     device: Device,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + 'a>>> {
+    request: &GenerationRequest,
+) -> gen_core::Result<Option<MemoryRunHandle<'a>>> {
     receipt.ensure_unchanged()?;
     validate_context(receipt.route, contract, context, receipt.tier)?;
-    Ok(Some(Box::new(Scope::new(
+    Ok(prepare_bound_execution(
         receipt.route,
         device,
         contract,
         context,
+        Some(request),
         admission,
-    )?)))
+    )?
+    .map(|handle| {
+        let (execution, guard) = handle.into_parts();
+        MemoryRunHandle::from_boxed(execution, guard)
+    }))
 }
 
-pub fn registered_begin_request(
+pub fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     let (route, tier) = registered_tier_and_contract(spec, contract)?;
     if route.provider_id() != provider_id {
         return Err(gen_core::Error::Unsupported(
@@ -1723,13 +1633,7 @@ pub fn registered_begin_request(
     validate_context(route, contract, context, tier)?;
     let admission = AdmissionRegistry::new(provider_id);
     admission.approve(context)?;
-    Ok(Some(Box::new(Scope::new(
-        route,
-        Device::Cpu,
-        contract,
-        context,
-        admission,
-    )?)))
+    prepare_bound_execution(route, Device::Cpu, contract, context, None, admission)
 }
 
 /// The calibration ABI a context must claim to satisfy `contract` — `0` when the contract publishes
@@ -2165,9 +2069,10 @@ mod tests {
                     .is_none());
 
                 // The registry-conformance surface never hands out a production string.
-                let weights_free =
-                    weights_free_contract(route.provider_id(), &spec(route, &root, Vec::new()))
-                        .unwrap();
+                let weights_free = crate::route_for_id(route.provider_id())
+                    .unwrap()
+                    .weights_free_memory_contract(&spec(route, &root, Vec::new()))
+                    .unwrap();
                 assert!(
                     weights_free.calibration.is_none(),
                     "{}",
@@ -2279,13 +2184,12 @@ mod tests {
             gen_core_testkit::assert_memory_contract_facts_conform(&contract);
 
             // The registry's weights-free surface resolves no snapshot, so no axis is knowable.
-            let weights_free = weights_free_contract(
-                route.provider_id(),
-                &LoadSpec::new(WeightsSource::Dir(
+            let weights_free = crate::route_for_id(route.provider_id())
+                .unwrap()
+                .weights_free_memory_contract(&LoadSpec::new(WeightsSource::Dir(
                     "/__sceneworks_memory_contract_surface__".into(),
-                )),
-            )
-            .unwrap();
+                )))
+                .unwrap();
             assert!(weights_free.architecture_facts.is_empty());
         }
     }
@@ -2294,7 +2198,10 @@ mod tests {
     fn registry_behavior_fixtures_bind_each_exact_route_and_estimate_handshake() {
         let generic = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
         for route in [Sd35Route::Large, Sd35Route::LargeTurbo, Sd35Route::Medium] {
-            let contract = weights_free_contract(route.provider_id(), &generic).unwrap();
+            let contract = crate::route_for_id(route.provider_id())
+                .unwrap()
+                .weights_free_memory_contract(&generic)
+                .unwrap();
             for fixture in
                 registered_valid_fixture(&generic, &contract, MemoryStrategy::StagedResidency)
                     .unwrap()
@@ -2619,21 +2526,24 @@ mod tests {
         let context = context(&receipt, MemoryMode::TextToImage);
         let admission = AdmissionRegistry::new(crate::MODEL_ID_MEDIUM);
         admission.approve(&context).unwrap();
-        let scope = Scope::new(
+        let handle = prepare_bound_execution(
             Sd35Route::Medium,
             Device::Cpu,
             &contract,
             &context,
+            None,
             admission.clone(),
         )
+        .unwrap()
         .unwrap();
-        drop(scope);
+        drop(handle);
         admission.approve(&context).unwrap();
-        assert!(Scope::new(
+        assert!(prepare_bound_execution(
             Sd35Route::Medium,
             Device::Cpu,
             &contract,
             &context,
+            None,
             admission,
         )
         .is_ok());
@@ -2648,53 +2558,53 @@ mod tests {
         let context = context(&receipt, MemoryMode::TextToImage);
         let admission = AdmissionRegistry::new(crate::MODEL_ID);
         for outcome in [
-            MemoryRunOutcome::Complete,
-            MemoryRunOutcome::Canceled,
-            MemoryRunOutcome::Error {
+            gen_core::MemoryRunOutcome::Complete,
+            gen_core::MemoryRunOutcome::Canceled,
+            gen_core::MemoryRunOutcome::Error {
                 message: "expected".into(),
             },
         ] {
             admission.approve(&context).unwrap();
-            let mut scope = Scope::new(
+            let mut handle = prepare_bound_execution(
                 Sd35Route::Large,
                 Device::Cpu,
                 &contract,
                 &context,
+                None,
                 admission.clone(),
             )
+            .unwrap()
             .unwrap();
             assert!(
                 admission.approve(&context).is_err(),
                 "concurrent reuse must refuse"
             );
-            scope.finish(outcome).unwrap();
+            handle.finish(outcome).unwrap();
         }
         admission.approve(&context).unwrap();
-        let scope = Scope::new(
+        let handle = prepare_bound_execution(
             Sd35Route::Large,
             Device::Cpu,
             &contract,
             &context,
+            None,
             admission.clone(),
         )
+        .unwrap()
         .unwrap();
-        drop(scope);
+        drop(handle);
         admission.approve(&context).unwrap();
     }
 
     #[test]
     fn source_image_img2img_request_passes_denoise_and_decode_geometry_under_request_scope() {
+        use gen_core::PhaseObserver as _;
+
         let (_temp, root) = fixture(Sd35Route::Medium, "bf16");
         let load = spec(Sd35Route::Medium, &root, Vec::new());
         let receipt = Sd35LoadReceipt::capture(Sd35Route::Medium, &load).unwrap();
         let contract = contract_from_receipt(&load, &receipt);
         let ctx = context(&receipt, MemoryMode::ImageToImage);
-
-        let admission = AdmissionRegistry::new(crate::MODEL_ID_MEDIUM);
-        admission.approve(&ctx).unwrap();
-        let mut scope = begin_request(&receipt, &contract, admission.clone(), Device::Cpu, &ctx)
-            .unwrap()
-            .expect("scope");
 
         let mut req = GenerationRequest {
             prompt: "source_image img2img scope".into(),
@@ -2714,9 +2624,22 @@ mod tests {
             ..Default::default()
         };
 
-        scope
-            .configure_request(&mut req)
-            .expect("source_image img2img request must match admitted reference_count=1");
+        let admission = AdmissionRegistry::new(crate::MODEL_ID_MEDIUM);
+        admission.approve(&ctx).unwrap();
+        let mut handle = prepare_execution(
+            &receipt,
+            &contract,
+            admission.clone(),
+            Device::Cpu,
+            &ctx,
+            &req,
+        )
+        .unwrap()
+        .expect("execution handle");
+
+        handle
+            .apply_to_request(&mut req)
+            .expect("source_image img2img request must match normalized reference_count=0");
         admission
             .consume(&req)
             .expect("consumed request binding must match configured source_image binding");
@@ -2725,7 +2648,12 @@ mod tests {
             .unwrap()
             .bind_load(&load);
         {
-            let run = gen_core::RenderRun::new(&plan, &req.cancel, Some(&mut *scope));
+            let mut observer = handle
+                .execution()
+                .observer()
+                .with_decode_validator(decode_validator(crate::MODEL_ID_MEDIUM));
+            let run =
+                gen_core::RenderRun::with_phase_observer(&plan, &req.cancel, Some(&mut observer));
             run.encode(|| Ok::<_, gen_core::Error>(()))
                 .expect("conditioning phase");
             run.begin_rendering().expect("begin_rendering");
@@ -2739,19 +2667,21 @@ mod tests {
             run.decode_phase(|| Ok::<_, gen_core::Error>(()))
                 .expect("decode phase geometry validation");
             run.finish_rendering();
+
+            // on_configure_decode validates normalized hook geometry before hitting the SD3.5
+            // bounded-decode Missing validator:
+            let decode_err = observer
+                .on_configure_decode(512, 64, handle.execution().geometry)
+                .expect_err("SD3.5 bounded decode is Missing")
+                .to_string();
+            assert!(
+                decode_err.contains("bounded decode is Missing"),
+                "on_configure_decode must pass geometry check and reach decode_validator, got: {decode_err}"
+            );
         }
 
-        // configure_decode validates hook geometry (reference_count=1) before hitting the
-        // SD3.5 bounded-decode Missing validator:
-        let decode_err = scope
-            .configure_decode(512, 64, ctx.geometry)
-            .expect_err("SD3.5 bounded decode is Missing")
-            .to_string();
-        assert!(
-            decode_err.contains("bounded decode is Missing"),
-            "configure_decode must pass geometry check and reach decode_validator, got: {decode_err}"
-        );
-
-        scope.finish(MemoryRunOutcome::Complete).expect("finish");
+        handle
+            .finish(gen_core::MemoryRunOutcome::Complete)
+            .expect("finish");
     }
 }

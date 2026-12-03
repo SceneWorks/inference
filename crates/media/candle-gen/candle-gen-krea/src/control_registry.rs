@@ -8,6 +8,7 @@ use candle_gen::gen_core::{
 pub(crate) fn route_control() -> gen_core::RouteRecord {
     let mut route = crate::route_turbo();
     route.route_id = "krea_2_turbo_control";
+    route.structure.memory_contract = Some(crate::krea_control_memory_contract_spec());
     route.structure.conditioning.kinds = vec![ConditioningKind::Control];
     route.structure.conditioning.control_kinds =
         Some(gen_core::control::AcceptedControlKinds::Only(vec![
@@ -21,16 +22,15 @@ pub(crate) fn route_control() -> gen_core::RouteRecord {
     route.structure.denoiser =
         gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("krea2_dit"));
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
-    let mut bindings = gen_core::RouteBindings::generator(descriptor, load);
+    let mut bindings = gen_core::RouteBindings::generator(descriptor, load)
+        .with_snapshot_architecture(crate::krea_request_scoped_snapshot_architecture)
+        .with_memory_load_validation(crate::krea_control_validate_load)
+        .with_memory_runtime_facts(crate::krea_control_runtime_facts);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
             .with_memory_registration(crate::CONTROL_MEMORY_REGISTRATION)
-            .with_memory_fixture(
-                gen_core::candle_nvfp4_memory_contract_surface_specs,
-                crate::weights_free_krea_control_memory_strategy_contract,
-            )
-            .with_memory_behavior_registration(crate::CONTROL_MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(crate::CONTROL_MEMORY_EXECUTION);
     }
     route.bindings = bindings;
     route
@@ -99,27 +99,26 @@ impl Generator for ControlGenerator {
         crate::krea_memory_strategy_safety_check(&self.memory_contract, self.loaded_quant, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         if let gen_core::MemorySafetyDecision::Reject { reason } =
             self.memory_strategy_safety_check(context)
         {
             return Err(gen_core::Error::Unsupported(reason));
         }
         #[cfg(feature = "cuda")]
-        return Ok(Some(Box::new(crate::KreaMemoryScope {
-            device: self.device.clone(),
-            memory: self.memory_contract.generation_memory(&context.selection),
-            provider_id: self.descriptor.id.to_owned(),
-            mode: context.mode.clone(),
-            reference_count: context.geometry.reference_count,
-            use_pid: context.use_pid,
-            has_phases: context.has_phases,
-            produced_reference: None,
-            finished: false,
-        })));
+        return crate::prepare_krea_execution(
+            self.descriptor.id,
+            self.device.clone(),
+            &self.memory_contract,
+            context,
+            None,
+        )
+        .map(Some);
         #[cfg(not(feature = "cuda"))]
         Ok(None)
     }

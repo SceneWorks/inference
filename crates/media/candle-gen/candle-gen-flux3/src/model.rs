@@ -168,7 +168,7 @@ pub(crate) fn route_distilled_for_target(cuda_target: bool) -> gen_core::RouteRe
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::Denoise,
                         ["flux3_dit"],
-                        false,
+                        true,
                     ),
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::Decode,
@@ -199,6 +199,7 @@ pub(crate) fn route_distilled_for_target(cuda_target: bool) -> gen_core::RouteRe
                 supports_alpha_output: false,
             },
             supported_family_extensions: vec![gen_core::FamilyExtensionKind::Flux3],
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec(MODEL_ID)),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -229,10 +230,11 @@ pub(crate) fn route_distilled_for_target(cuda_target: bool) -> gen_core::RouteRe
             .with_reference_workspace(
                 crate::memory_strategy::REFERENCE_WORKSPACE_REGISTRATION.reference_workspace_bytes,
             )
+            .with_snapshot_architecture(crate::memory_strategy::snapshot_architecture_facts)
+            .with_memory_load_validation(crate::memory_strategy::validate_production_load)
             .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(crate::memory_strategy::MEMORY_CONTRACT_FIXTURE)
-            .with_memory_behavior_registration(
-                crate::memory_strategy::MEMORY_BEHAVIOR_REGISTRATION,
+            .with_memory_execution_registration(
+                crate::memory_strategy::memory_execution_registration(),
             ),
     }
 }
@@ -259,16 +261,19 @@ pub(crate) fn route_base_for_target(cuda_target: bool) -> gen_core::RouteRecord 
         ))
         .with_pag(gen_core_flux3::flux3_pag_capability(false)),
     );
+    route.structure.memory_contract =
+        Some(crate::memory_strategy::memory_contract_spec(BASE_MODEL_ID));
     route.defaults.steps = Some(gen_core_flux3::BASE_DEFAULT_STEPS);
     route.defaults.guidance = Some(gen_core_flux3::BASE_DEFAULT_GUIDANCE);
     route.bindings = gen_core::RouteBindings::generator(descriptor_fn, load_base)
         .with_reference_workspace(
             crate::memory_strategy::BASE_REFERENCE_WORKSPACE_REGISTRATION.reference_workspace_bytes,
         )
+        .with_snapshot_architecture(crate::memory_strategy::snapshot_architecture_facts)
+        .with_memory_load_validation(crate::memory_strategy::validate_production_load)
         .with_memory_registration(crate::memory_strategy::BASE_MEMORY_REGISTRATION)
-        .with_memory_fixture_registration(crate::memory_strategy::BASE_MEMORY_CONTRACT_FIXTURE)
-        .with_memory_behavior_registration(
-            crate::memory_strategy::BASE_MEMORY_BEHAVIOR_REGISTRATION,
+        .with_memory_execution_registration(
+            crate::memory_strategy::base_memory_execution_registration(),
         );
     route
 }
@@ -624,9 +629,13 @@ fn prepared_image_request<Text, HeavyPhase, Prepared, Encoded, Out>(
     materialize: impl FnOnce(Option<&Encoded>) -> Result<()>,
     render: impl FnOnce(&HeavyPhase, Encoded, &mut dyn FnMut(Progress)) -> Result<Out>,
 ) -> Result<Out> {
-    residency.run_request_scoped_with_prepare(
+    let driver = residency.stage_driver(
+        None,
+        crate::memory_strategy::three_stage_component_lifetimes(),
         stage,
         false,
+    )?;
+    driver.run_two_phase_with_prepare(
         cancel,
         false,
         on_progress,
@@ -644,8 +653,16 @@ impl Flux3Klein {
         prepared: Option<&PreparedReferences>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<gen_core::Image>> {
-        self.residency.run_staged_request_scoped_with_prepare(
-            true,false,&req.cancel,false,on_progress,
+        let driver = self.residency.stage_driver(
+            None,
+            crate::memory_strategy::three_stage_component_lifetimes(),
+            true,
+            false,
+        )?;
+        driver.run_three_phase_with_prepare(
+            &req.cancel,
+            false,
+            on_progress,
             Some(|| sync_device(&self.device)),
             |progress|self.effective_params(req,progress),
             |te:&Flux3TextEncoder,params:GenerationParams| ->Result<(TextConditioning,Option<TextConditioning>,GenerationParams)> {
@@ -912,14 +929,25 @@ impl Generator for Flux3Klein {
         crate::memory_strategy::safety_check(&self.spec, &self.memory_strategy, context)
     }
 
-    /// The registered executable seam on the loaded generator: the scope's `configure_request`
-    /// writes the admitted `GenerationMemory` onto the request, which [`Self::generate`] honours
-    /// through `Residency::run_request_scoped`.
-    fn begin_memory_strategy_request(
+    /// The registered executable seam on the loaded generator: [`Self::prepare_memory_execution`]
+    /// returns an execution handle whose `apply_to_request` writes the admitted `GenerationMemory`
+    /// onto the request, which [`Self::generate`] honours via `ResidencyStageDriver`.
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        crate::memory_strategy::registered_begin_request(&self.spec, &self.memory_strategy, context)
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        let safety = self.memory_strategy_safety_check(context);
+        if let gen_core::MemorySafetyDecision::Reject { reason } = safety {
+            return Err(gen_core::Error::Unsupported(reason));
+        }
+        crate::memory_strategy::prepare_execution_with_device(
+            self.descriptor.id,
+            self.device.clone(),
+            &self.memory_strategy,
+            context,
+        )
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
@@ -1341,9 +1369,15 @@ mod tests {
                 },
             )
             .unwrap();
-            let result = residency.run_request_scoped(
-                true,
-                false,
+            let driver = residency
+                .stage_driver(
+                    None,
+                    crate::memory_strategy::three_stage_component_lifetimes(),
+                    true,
+                    false,
+                )
+                .unwrap();
+            let result = driver.run_two_phase(
                 &gen_core::CancelFlag::new(),
                 false,
                 &mut |_| {},

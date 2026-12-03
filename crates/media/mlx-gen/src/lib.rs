@@ -222,7 +222,7 @@ pub use registry::{
     CaptionerRegistration, ModelRegistration, PerComponentBytes, ProviderRegistry,
     ProviderRegistryBuilder, TrainerRegistration, TransformRegistration,
 };
-pub use residency::{Residency, StagedHeavy};
+pub use residency::{ComponentLifetimes, Residency, ResidencyStageDriver, StagedHeavy};
 pub use runtime::{
     AdapterApplyReport, AdapterKind, AdapterSpec, CancelFlag, IdentityWeights, LoadPhase,
     LoadShape, LoadSpec, MoeExpert, OffloadPolicy, PidWeights, PinnedWeightsFile, Precision,

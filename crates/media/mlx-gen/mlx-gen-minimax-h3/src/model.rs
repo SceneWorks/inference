@@ -296,7 +296,7 @@ const _: () = {
 /// **no** contract:
 ///
 /// * `memory_strategy_safety_check`'s default rejects every non-`Resident` selection outright;
-/// * `begin_memory_strategy_request`'s default hard-errors ("advertises an implemented optimized
+/// * `prepare_memory_execution`'s default hard-errors for any contract declaring an implemented
 ///   memory strategy but does not open a request scope") for any contract declaring an implemented
 ///   optimized rung — and this one declares two, `StagedResidency` and `BoundedDecode`, plus
 ///   `BoundedTransformerResidency` on a deferred load.
@@ -325,6 +325,19 @@ impl Generator for MiniMaxH3 {
         req: &mlx_gen::GenerationRequest,
         on_progress: &mut dyn FnMut(mlx_gen::Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        self.generate_with_memory_execution(req, None, None, on_progress)
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &mlx_gen::GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        _observer: Option<&mut dyn mlx_gen::gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(mlx_gen::Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::generator::CompletedGeneration> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
         mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
             self.generate_with_report(req, &mut |event| {
                 mlx_gen::video_execution::without_capture(|| on_progress(event));
@@ -416,15 +429,15 @@ impl Generator for MiniMaxH3 {
         )
     }
 
-    /// Open the request scope the accepted selection needs, re-running the safety check first so a
-    /// caller that skipped it cannot open a scope over a refused selection. The production entry
-    /// point, so its terminal cleanup drains the MLX allocator cache.
-    fn begin_memory_strategy_request(
+    /// Open the request execution handle the accepted selection needs, re-running the safety check
+    /// first so a caller that skipped it cannot open a handle over a refused selection.
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &mlx_gen::gen_core::MemoryRunContext,
-    ) -> mlx_gen::gen_core::Result<Option<Box<dyn mlx_gen::gen_core::MemoryRequestScope + '_>>>
-    {
-        crate::memory_strategy::begin_request(&self.memory_strategy, self.memory_tier, context)
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
+        crate::memory_strategy::prepare_execution(&self.memory_strategy, self.memory_tier, context)
     }
 }
 

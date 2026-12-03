@@ -1529,14 +1529,18 @@ impl Generator for Wan14bGenerator {
         )
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         match &self.i2v_memory {
-            Some(prepared) => {
-                crate::i2v_memory_strategy::begin_request(prepared, self.device.clone(), context)
-            }
+            Some(prepared) => crate::i2v_memory_strategy::prepare_execution(
+                prepared,
+                self.device.clone(),
+                context,
+            ),
             None => Ok(None),
         }
     }
@@ -1544,20 +1548,26 @@ impl Generator for Wan14bGenerator {
 
 /// Primary typed route declaration for Candle Wan2.2 A14B (`REG-1`, `AP5`).
 fn route_for(variant: Variant) -> gen_core::RouteRecord {
-    let (dit_id, default_guidance, default_shift, bindings) = match variant {
+    let (dit_id, default_guidance, default_shift, bindings, memory_contract) = match variant {
         Variant::T2v => (
             "wan2_2_t2v_14b_moe",
             T2V_14B_GUIDANCE_HIGH,
             T2V_14B_FLOW_SHIFT as f32,
             gen_core::RouteBindings::generator(descriptor_t2v_14b, load_t2v_14b),
+            crate::i2v_memory_strategy::t2v_14b_memory_contract_spec(),
         ),
         Variant::I2v => (
             "wan2_2_i2v_14b_moe",
             I2V_14B_GUIDANCE_HIGH,
             I2V_14B_FLOW_SHIFT as f32,
             gen_core::RouteBindings::generator(descriptor_i2v_14b, load_i2v_14b),
+            crate::i2v_memory_strategy::i2v_14b_memory_contract_spec(),
         ),
     };
+    let bindings = bindings
+        .with_snapshot_architecture(crate::i2v_memory_strategy::a14b_snapshot_architecture)
+        .with_memory_load_validation(crate::i2v_memory_strategy::a14b_validate_load)
+        .with_memory_runtime_facts(crate::i2v_memory_strategy::a14b_runtime_facts);
 
     gen_core::RouteRecord {
         route_id: variant.id(),
@@ -1634,6 +1644,7 @@ fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 supported_quants: &[Quant::Q4, Quant::Q8],
                 ..Default::default()
             },
+            memory_contract: Some(memory_contract),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -1666,6 +1677,16 @@ pub(crate) fn route_t2v_14b() -> gen_core::RouteRecord {
 
 pub(crate) fn route_i2v_14b() -> gen_core::RouteRecord {
     route_for(Variant::I2v)
+}
+
+pub(crate) fn route_for_id(provider_id: &str) -> gen_core::Result<gen_core::RouteRecord> {
+    match provider_id {
+        MODEL_ID_T2V_14B => Ok(route_t2v_14b()),
+        MODEL_ID_I2V_14B => Ok(route_i2v_14b()),
+        _ => Err(gen_core::Error::Unsupported(format!(
+            "{provider_id}: unknown Wan A14B route"
+        ))),
+    }
 }
 
 fn descriptor_for(variant: Variant) -> ModelDescriptor {

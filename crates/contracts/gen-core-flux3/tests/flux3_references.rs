@@ -14,42 +14,21 @@ fn image(w: u32, h: u32, tag: u8) -> Image {
 }
 
 #[test]
-fn admission_checks_resolved_auto_canvas_then_normalizes_for_generic_scope() {
-    use gen_core::{
-        Conditioning, GenerationRequest, MemoryGeometry, MemoryPhase, MemoryRequestScope,
-        MemoryRunOutcome,
-    };
-    use gen_core_flux3::references::guard_memory_scope;
+fn admission_checks_resolved_auto_canvas_then_normalizes_for_execution() {
+    use gen_core::{Conditioning, GenerationRequest, MemoryGeometry};
+    use gen_core_flux3::references::ReferenceExecutionPlan;
     use std::{cell::Cell, rc::Rc};
-    struct Scope {
+    struct Downstream {
         admitted: MemoryGeometry,
         seen: Rc<Cell<usize>>,
     }
-    impl MemoryRequestScope for Scope {
+    impl Downstream {
         fn configure_request(&mut self, req: &mut GenerationRequest) -> gen_core::Result<()> {
             self.seen.set(self.seen.get() + 1);
             assert_eq!(
                 (req.width, req.height),
                 (self.admitted.width, self.admitted.height)
             );
-            Ok(())
-        }
-        fn enter_phase(&mut self, _: MemoryPhase) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn leave_phase(&mut self, _: MemoryPhase) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn configure_decode(&mut self, _: u32, _: u32, _: MemoryGeometry) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn configure_attention(&mut self, _: u32) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn materialize_transformer_window(&mut self, _: u32, _: u32) -> gen_core::Result<()> {
-            Ok(())
-        }
-        fn finish(&mut self, _: MemoryRunOutcome) -> gen_core::Result<()> {
             Ok(())
         }
     }
@@ -77,14 +56,13 @@ fn admission_checks_resolved_auto_canvas_then_normalizes_for_generic_scope() {
         reference_count: 1,
     };
     let seen = Rc::new(Cell::new(0));
-    let mut scope = guard_memory_scope(
-        Box::new(Scope {
-            admitted,
-            seen: seen.clone(),
-        }),
+    let mut probe = Downstream {
         admitted,
-    );
-    let err = scope.configure_request(&mut wrong).unwrap_err();
+        seen: seen.clone(),
+    };
+    let err = ReferenceExecutionPlan::new(admitted)
+        .validate_request_and_normalize(&mut wrong)
+        .unwrap_err();
     assert!(err
         .to_string()
         .contains("resolve owned references before memory admission"));
@@ -96,14 +74,14 @@ fn admission_checks_resolved_auto_canvas_then_normalizes_for_generic_scope() {
         ..admitted
     };
     let mut correct = request;
-    let mut scope = guard_memory_scope(
-        Box::new(Scope {
-            admitted,
-            seen: seen.clone(),
-        }),
+    let mut probe2 = Downstream {
         admitted,
-    );
-    scope.configure_request(&mut correct).unwrap();
+        seen: seen.clone(),
+    };
+    ReferenceExecutionPlan::new(admitted)
+        .validate_request_and_normalize(&mut correct)
+        .unwrap();
+    probe2.configure_request(&mut correct).unwrap();
     assert_eq!(seen.get(), 1);
     assert_eq!((correct.width, correct.height), (2032, 64));
     assert_eq!(
@@ -123,14 +101,9 @@ fn admission_checks_resolved_auto_canvas_then_normalizes_for_generic_scope() {
         .flux3
         .get_or_insert_with(Default::default)
         .reference_output = None;
-    let mut scope = guard_memory_scope(
-        Box::new(Scope {
-            admitted,
-            seen: seen.clone(),
-        }),
-        admitted,
-    );
-    let error = scope.configure_request(&mut dropped).unwrap_err();
+    let error = ReferenceExecutionPlan::new(admitted)
+        .validate_request_and_normalize(&mut dropped)
+        .unwrap_err();
     assert!(matches!(&error, gen_core::Error::Unsupported(_)));
     assert!(error
         .to_string()
@@ -138,8 +111,9 @@ fn admission_checks_resolved_auto_canvas_then_normalizes_for_generic_scope() {
     assert_eq!(
         seen.get(),
         1,
-        "dropped references must be refused before generic scope/render"
+        "dropped references must be refused before downstream execution"
     );
+    let _ = &mut probe;
     let admitted = MemoryGeometry {
         width: 1024,
         height: 1024,
@@ -147,14 +121,15 @@ fn admission_checks_resolved_auto_canvas_then_normalizes_for_generic_scope() {
         ..admitted
     };
     let mut legacy = GenerationRequest::default();
-    let mut scope = guard_memory_scope(
-        Box::new(Scope {
-            admitted,
-            seen: seen.clone(),
-        }),
+    let mut probe3 = Downstream {
         admitted,
-    );
-    scope.configure_request(&mut legacy).unwrap();
+        seen: seen.clone(),
+    };
+    ReferenceExecutionPlan::new(admitted)
+        .validate_request_and_normalize(&mut legacy)
+        .unwrap();
+    probe3.configure_request(&mut legacy).unwrap();
+    assert_eq!(seen.get(), 2);
     assert_eq!((legacy.width, legacy.height), (1024, 1024));
     assert_eq!(
         legacy

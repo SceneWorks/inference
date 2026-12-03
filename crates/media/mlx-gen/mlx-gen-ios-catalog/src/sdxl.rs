@@ -865,15 +865,30 @@ mod execution_tests {
             self.mark("safety");
             MemorySafetyDecision::Accept
         }
-        fn begin_memory_strategy_request(
+        fn prepare_memory_execution(
             &self,
+            _: &GenerationRequest,
             context: &MemoryRunContext,
-        ) -> Result<Option<Box<dyn MemoryRequestScope + '_>>> {
-            self.mark("begin");
-            Ok(Some(Box::new(ProbeScope(
-                self.calls.clone(),
-                self.contract.generation_memory(&context.selection),
-            ))))
+            _: Option<&RenderPlan>,
+        ) -> Result<Option<MemoryRunHandle<'_>>> {
+            self.mark("prepare");
+            let execution = PreparedMemoryExecution::from_contract(&self.contract, context)?;
+            let calls_apply = self.calls.clone();
+            let calls_finish = self.calls.clone();
+            Ok(Some(MemoryRunHandle::new(
+                execution,
+                FnExecutionGuard::with_hooks(
+                    SDXL_ID,
+                    move |_, _| {
+                        calls_apply.borrow_mut().push("on_apply");
+                        Ok(())
+                    },
+                    move |_| {
+                        calls_finish.borrow_mut().push("finish");
+                        Ok(())
+                    },
+                ),
+            )))
         }
         fn validate(&self, _: &GenerationRequest) -> Result<()> {
             self.mark("validate");
@@ -929,35 +944,30 @@ mod execution_tests {
             Err(Error::Unsupported("probe conversation reached".into()))
         }
     }
-    struct ProbeScope(Calls, Option<GenerationMemory>);
-    impl MemoryRequestScope for ProbeScope {
-        fn configure_request(&mut self, req: &mut GenerationRequest) -> Result<()> {
-            self.0.borrow_mut().push("configure_request");
-            req.memory = self.1;
-            Ok(())
-        }
-        fn enter_phase(&mut self, _: MemoryPhase) -> Result<()> {
+    struct ProbeObserver(Calls);
+    impl PhaseObserver for ProbeObserver {
+        fn on_enter_phase(
+            &mut self,
+            _: MemoryPhase,
+            _: &mlx_gen::gen_core::render::RenderPhaseIdentity,
+        ) -> Result<()> {
             self.0.borrow_mut().push("enter");
             Ok(())
         }
-        fn leave_phase(&mut self, _: MemoryPhase) -> Result<()> {
+        fn on_leave_phase(&mut self, _: MemoryPhase) -> Result<()> {
             self.0.borrow_mut().push("leave");
             Ok(())
         }
-        fn configure_decode(&mut self, _: u32, _: u32, _: MemoryGeometry) -> Result<()> {
+        fn on_configure_decode(&mut self, _: u32, _: u32, _: MemoryGeometry) -> Result<()> {
             self.0.borrow_mut().push("decode");
             Ok(())
         }
-        fn configure_attention(&mut self, _: u32) -> Result<()> {
+        fn on_configure_attention(&mut self, _: u32) -> Result<()> {
             self.0.borrow_mut().push("attention");
             Ok(())
         }
-        fn materialize_transformer_window(&mut self, _: u32, _: u32) -> Result<()> {
+        fn on_materialize_transformer_window(&mut self, _: u32, _: u32) -> Result<()> {
             self.0.borrow_mut().push("window");
-            Ok(())
-        }
-        fn finish(&mut self, _: MemoryRunOutcome) -> Result<()> {
-            self.0.borrow_mut().push("finish");
             Ok(())
         }
     }
@@ -1190,11 +1200,7 @@ mod execution_tests {
             Some(Quant::Q4),
             "text_to_image",
         );
-        let mut receipt = admission(&registry, &candidate);
-        // Test-only fake supports the extra scope methods too, independently of SDXL's declared
-        // rung subset; forwarding must not accidentally erase a future provider implementation.
-        receipt.context.selection.parameters.attention_chunk_size = Some(1);
-        receipt.context.selection.parameters.transformer_window_size = Some(1);
+        let receipt = admission(&registry, &candidate);
         let calls = Calls::default();
         let consumed = Rc::new(Cell::new(0));
         let bound = bind(receipt, &registry, calls.clone(), consumed.clone());
@@ -1211,25 +1217,42 @@ mod execution_tests {
             bound.memory_strategy_safety_check(&context),
             MemorySafetyDecision::Accept
         );
-        let mut scope = bound
-            .begin_memory_strategy_request(&context)
+        let mut handle = bound
+            .prepare_memory_execution(req, &context, None)
             .unwrap()
             .unwrap();
-        scope.configure_request(&mut req.clone()).unwrap();
-        scope.enter_phase(MemoryPhase::Decode).unwrap();
-        scope.leave_phase(MemoryPhase::Decode).unwrap();
+        let mut execution = handle.execution().clone();
+        execution.attention_chunk_size = Some(1);
+        execution.transformer_window = Some(1);
+        execution.transformer_blocks = 2;
+        handle.apply_to_request(&mut req.clone()).unwrap();
+        let mut probe_observer = ProbeObserver(calls.clone());
+        let mut observer = execution
+            .observer()
+            .with_inner_observer(&mut probe_observer);
+        observer
+            .on_enter_phase(
+                MemoryPhase::Decode,
+                &mlx_gen::gen_core::render::RenderPhaseIdentity {
+                    pass: 0,
+                    phase: 0,
+                    geometry: context.geometry,
+                },
+            )
+            .unwrap();
+        observer.on_leave_phase(MemoryPhase::Decode).unwrap();
         let p = context.selection.parameters;
-        scope
-            .configure_decode(
+        observer
+            .on_configure_decode(
                 p.decode_tile_edge.unwrap(),
                 p.decode_overlap.unwrap(),
                 context.geometry,
             )
             .unwrap();
-        scope.configure_attention(1).unwrap();
-        scope.materialize_transformer_window(0, 1).unwrap();
-        scope.finish(MemoryRunOutcome::Canceled).unwrap();
-        drop(scope);
+        observer.on_configure_attention(1).unwrap();
+        observer.on_materialize_transformer_window(0, 1).unwrap();
+        handle.finish(MemoryRunOutcome::Canceled).unwrap();
+        drop(handle);
         bound.validate(req).unwrap();
         let mut progress = 0;
         bound.generate(req, &mut |_| progress += 1).unwrap();
@@ -1255,8 +1278,8 @@ mod execution_tests {
             "request_peak",
             "workspace",
             "safety",
-            "begin",
-            "configure_request",
+            "prepare",
+            "on_apply",
             "enter",
             "leave",
             "decode",
@@ -1275,7 +1298,7 @@ mod execution_tests {
             );
         }
         let mut cleanup = bound
-            .begin_memory_strategy_request(&context)
+            .prepare_memory_execution(req, &context, None)
             .unwrap()
             .unwrap();
         std::fs::write(root.path().join("late-source-change"), b"new").unwrap();

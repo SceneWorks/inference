@@ -1158,104 +1158,43 @@ pub(crate) fn record_pag_policy(
     );
 }
 
-impl Generator for QwenImageGenerator {
-    fn generate_with_execution_report(
-        &self,
-        req: &candle_gen::gen_core::GenerationRequest,
-        on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
-    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        let plan = compile_trajectory_for(req)?;
-        self.generate_planned_with_execution_report(req, &plan, None, on_progress)
+impl QwenImageGenerator {
+    fn observe_loaded(&self) {
+        candle_gen::execution::unobserved_adapters(
+            self.pipe.adapters.len(),
+            "candle-gen-qwen-image/src/lib.rs",
+        );
+        candle_gen::execution::policy(
+            "loaded/loaded_quant",
+            format!("{:?}", self.loaded_quant).into(),
+        );
     }
 
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &candle_gen::gen_core::GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
-    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            candle_gen::execution::unobserved_adapters(
-                self.pipe.adapters.len(),
-                "candle-gen-qwen-image/src/lib.rs",
-            );
-            candle_gen::execution::policy(
-                "loaded/loaded_quant",
-                format!("{:?}", self.loaded_quant).into(),
-            );
-        })
-    }
-
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-
-    fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
-        self.memory_strategy.as_ref()
-    }
-
-    fn memory_strategy_safety_check(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::MemorySafetyDecision {
-        let Some(contract) = self.memory_strategy.as_ref() else {
-            return gen_core::MemorySafetyDecision::Accept;
-        };
-        memory_strategy::admission_safety_check(MODEL_ID, contract, context, self.loaded_quant)
-    }
-
-    fn begin_memory_strategy_request(
-        &self,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        let Some(contract) = self.memory_strategy.as_ref() else {
-            return Ok(None);
-        };
-        memory_strategy::validate_context(MODEL_ID, contract, context, self.loaded_quant)?;
-        Ok(Some(Box::new(memory_strategy::QwenMemoryScope::new(
-            MODEL_ID,
-            self.pipe.device.clone(),
-            contract,
-            context,
-        ))))
-    }
-
-    fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
-        validate_request(req)
-    }
-
-    fn generate(
-        &self,
-        req: &GenerationRequest,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<GenerationOutput> {
-        self.generate_with_report(req, on_progress)?
-            .output
-            .ok_or_else(|| {
-                gen_core::Error::Msg(format!("{MODEL_ID}: the render produced no output"))
-            })
-    }
-
-    fn generate_with_report(
-        &self,
-        req: &GenerationRequest,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::GenerationReport> {
-        let plan = compile_trajectory_for(req)?;
-        self.generate_planned(req, &plan, None, on_progress)
-    }
-
-    fn generate_planned(
+    fn generate_planned_inner(
         &self,
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         self.validate(req)?;
         plan.check_request(&self.descriptor, req)?;
         plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
+        let effective_memory = execution
+            .and_then(|exec| exec.effective_memory_for(req))
+            .or(req.memory);
+        let merged_req;
+        let req = if effective_memory != req.memory {
+            merged_req = {
+                let mut cloned = req.clone();
+                cloned.memory = effective_memory;
+                cloned
+            };
+            &merged_req
+        } else {
+            req
+        };
         let resolved_pag = self.descriptor.capabilities.resolve_pag(MODEL_ID, req)?;
         crate::record_pag_policy("qwen_image/pag", resolved_pag.as_ref());
         let _lifecycle = candle_gen::lock_recover(&self.lifecycle);
@@ -1293,10 +1232,27 @@ impl Generator for QwenImageGenerator {
                     .into(),
             ));
         }
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
-        let (images, actual_steps) = self.residency.run_request_scoped(
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(
+                exec.observer()
+                    .with_decode_validator(memory_strategy::qwen_decode_validator(MODEL_ID)),
+            ),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        let driver = self.residency.stage_driver(
+            execution,
+            memory_strategy::qwen_component_lifetimes(),
             stage_residency,
             stream_transformer_blocks,
+        )?;
+        let (images, actual_steps) = driver.run_two_phase(
             &req.cancel,
             req.use_pid(),
             on_progress,
@@ -1325,6 +1281,111 @@ impl Generator for QwenImageGenerator {
             low_res_start: plan.low_res_start_execution_report("bf16", 2, "base_dit")?,
             ..gen_core::GenerationReport::from_output(GenerationOutput::Images(images))
         })
+    }
+}
+
+impl Generator for QwenImageGenerator {
+    fn generate_with_execution_report(
+        &self,
+        req: &candle_gen::gen_core::GenerationRequest,
+        on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
+    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        let plan = compile_trajectory_for(req)?;
+        self.generate_planned_with_execution(req, &plan, None, None, on_progress)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &candle_gen::gen_core::GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
+    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || self.observe_loaded(),
+        )
+    }
+
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+
+    fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
+        self.memory_strategy.as_ref()
+    }
+
+    fn memory_strategy_safety_check(
+        &self,
+        context: &gen_core::MemoryRunContext,
+    ) -> gen_core::MemorySafetyDecision {
+        let Some(contract) = self.memory_strategy.as_ref() else {
+            return gen_core::MemorySafetyDecision::Accept;
+        };
+        memory_strategy::admission_safety_check(MODEL_ID, contract, context, self.loaded_quant)
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        let Some(contract) = self.memory_strategy.as_ref() else {
+            return Ok(None);
+        };
+        memory_strategy::prepare_qwen_execution(
+            MODEL_ID,
+            self.pipe.device.clone(),
+            contract,
+            context,
+            self.loaded_quant,
+        )
+    }
+
+    fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
+        validate_request(req)
+    }
+
+    fn generate(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
+        self.generate_with_report(req, on_progress)?
+            .output
+            .ok_or_else(|| {
+                gen_core::Error::Msg(format!("{MODEL_ID}: the render produced no output"))
+            })
+    }
+
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let plan = compile_trajectory_for(req)?;
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
+    }
+
+    fn generate_planned_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        self.generate_planned_inner(req, plan, execution, observer, on_progress)
     }
 }
 
@@ -1452,16 +1513,15 @@ pub(crate) fn route_edit() -> gen_core::RouteRecord {
     let mut bindings =
         gen_core::RouteBindings::generator(edit_descriptor, route_wrappers::load_edit)
             .with_feature_route(Some(MODEL_ID), edit_descriptor)
-            .with_render_plan(compile_edit_render_plan);
+            .with_render_plan(compile_edit_render_plan)
+            .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+            .with_memory_runtime_facts(memory_strategy::runtime_facts)
+            .with_memory_load_validation(memory_strategy::validate_load);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
             .with_memory_registration(QWEN_EDIT_MEMORY_REGISTRATION)
-            .with_memory_fixture(
-                gen_core::candle_memory_contract_surface_specs,
-                weights_free_qwen_edit_memory_contract,
-            )
-            .with_memory_behavior_registration(QWEN_EDIT_MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(QWEN_EDIT_MEMORY_EXECUTION);
     }
     route.bindings = bindings;
     route
@@ -1592,6 +1652,7 @@ pub(crate) fn route_control() -> gen_core::RouteRecord {
     );
     route.structure.weight_plan.requires_control_overlay = true;
     route.structure.weight_plan.plan = Some(crate::weight_plan::qwen_image_control_weight_plan());
+    route.structure.memory_contract = None;
     route.bindings =
         gen_core::RouteBindings::generator(control_descriptor, route_wrappers::load_control)
             .with_feature_route(Some(MODEL_ID), control_descriptor)
@@ -1701,17 +1762,16 @@ pub fn pag_capability() -> gen_core::PagCapability {
 /// Primary typed route declaration for Candle Qwen-Image (`REG-1`, `AP5`).
 pub(crate) fn route_base() -> gen_core::RouteRecord {
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
-    let mut bindings =
-        gen_core::RouteBindings::generator(descriptor, load).with_render_plan(compile_render_plan);
+    let mut bindings = gen_core::RouteBindings::generator(descriptor, load)
+        .with_render_plan(compile_render_plan)
+        .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+        .with_memory_runtime_facts(memory_strategy::runtime_facts)
+        .with_memory_load_validation(memory_strategy::validate_load);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
             .with_memory_registration(QWEN_IMAGE_MEMORY_REGISTRATION)
-            .with_memory_fixture(
-                gen_core::candle_memory_contract_surface_specs,
-                weights_free_qwen_image_memory_contract,
-            )
-            .with_memory_behavior_registration(QWEN_IMAGE_MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(QWEN_IMAGE_MEMORY_EXECUTION);
     }
 
     gen_core::RouteRecord {
@@ -1811,6 +1871,7 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -1833,6 +1894,16 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
             ..Default::default()
         },
         bindings,
+    }
+}
+
+pub(crate) fn route_for_id(provider_id: &str) -> gen_core::Result<gen_core::RouteRecord> {
+    match provider_id {
+        MODEL_ID => Ok(route_base()),
+        "qwen_image_edit" => Ok(route_edit()),
+        _ => Err(gen_core::Error::Unsupported(format!(
+            "unknown Qwen-Image memory provider {provider_id}"
+        ))),
     }
 }
 
@@ -2046,25 +2117,15 @@ pub fn register_providers(
         })
 }
 
-/// Register the exhaustive weights-free memory-contract surface on every build platform.
+/// Register memory-strategy and execution callbacks on non-CUDA builds.
 pub fn register_memory_contract_surfaces(
     registry: candle_gen::gen_core::ProviderRegistryBuilder,
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(QWEN_IMAGE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            provider_id: MODEL_ID,
-            contract: weights_free_qwen_image_memory_contract,
-        })
-        .register_memory_behavior(QWEN_IMAGE_MEMORY_BEHAVIOR)
+        .register_memory_execution(QWEN_IMAGE_MEMORY_EXECUTION)
         .register_memory_strategy(QWEN_EDIT_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            provider_id: "qwen_image_edit",
-            contract: weights_free_qwen_edit_memory_contract,
-        })
-        .register_memory_behavior(QWEN_EDIT_MEMORY_BEHAVIOR)
+        .register_memory_execution(QWEN_EDIT_MEMORY_EXECUTION)
 }
 
 fn registered_qwen_image_memory_contract(
@@ -2079,30 +2140,18 @@ fn registered_qwen_edit_memory_contract(
     memory_strategy::provider_contract("qwen_image_edit", spec)
 }
 
-fn weights_free_qwen_image_memory_contract(
-    spec: &LoadSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec)
-}
-
-fn weights_free_qwen_edit_memory_contract(
-    spec: &LoadSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    memory_strategy::weights_free_memory_strategy_contract("qwen_image_edit", spec)
-}
-
 const QWEN_IMAGE_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
     provider_id: MODEL_ID,
     contract: registered_qwen_image_memory_contract,
     safety_check: memory_strategy::registered_safety_check,
 };
 
-const QWEN_IMAGE_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+const QWEN_IMAGE_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
         provider_id: MODEL_ID,
         valid_fixtures: memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            memory_strategy::registered_begin_request(MODEL_ID, spec, contract, context)
+        prepare_execution: |spec, contract, context| {
+            memory_strategy::registered_prepare_execution(MODEL_ID, spec, contract, context)
         },
     };
 
@@ -2112,12 +2161,17 @@ const QWEN_EDIT_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Me
     safety_check: memory_strategy::registered_safety_check,
 };
 
-const QWEN_EDIT_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+const QWEN_EDIT_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
         provider_id: "qwen_image_edit",
         valid_fixtures: memory_strategy::registered_valid_fixture,
-        begin_request: |spec, contract, context| {
-            memory_strategy::registered_begin_request("qwen_image_edit", spec, contract, context)
+        prepare_execution: |spec, contract, context| {
+            memory_strategy::registered_prepare_execution(
+                "qwen_image_edit",
+                spec,
+                contract,
+                context,
+            )
         },
     };
 

@@ -5,7 +5,7 @@
 //! | 0 | [`MemoryStrategy::Resident`] | **implemented** — admitted at the staged price: the generator keeps the conditioner, the evicted DiT and the VAE decoder warm between requests only when `admission::warm_estimate` fits the device's free memory, and otherwise stages exactly as rung 1 (`crate::image_model`) |
 //! | 1 | [`MemoryStrategy::StagedResidency`] | **implemented** — `crate::image_model` runs the vision tower (edit), the conditioner, then the reference VAE encode (edit), dropping and synchronizing each; maps the DiT, evicts `adaln_proj` after the precompute, denoises, drops it, then maps the VAE |
 //! | 2 | [`MemoryStrategy::BoundedDecode`] | **implemented** — the 2-D VAE's shipped 256 / 64 tiled decode ([`crate::image_vae::bounded_decode_parameters`]) |
-//! | 3 | [`MemoryStrategy::BoundedAttention`] | **implemented** — H3's attention runs FlashAttention by default with a query-chunked materializing fallback; the selected chunk bounds that fallback (and the text encoder's masked attention and FFN chunks) through the request scope's active context ([`crate::nn::attention_budget`]) |
+//! | 3 | [`MemoryStrategy::BoundedAttention`] | **implemented** — H3's attention runs FlashAttention by default with a query-chunked materializing fallback; the selected chunk bounds that fallback (and the text encoder's masked attention and FFN chunks) through the execution handle's active context ([`crate::nn::attention_budget`]) |
 //! | 4 | [`MemoryStrategy::BoundedTransformerResidency`] | **implemented on a deferred load of a supported source** — the text encoder and the DiT stay on the host in runtime format and run through a one-block device window, with the DiT's root modules (projections, refiner, the six `pdd_proj_out` heads) on the device and each block's LoRA factors travelling with it (`crate::residency`) |
 //!
 //! Admission prices every request phase by phase, host and GPU separately ([`admission`]): a rung
@@ -16,13 +16,14 @@
 use std::path::Path;
 
 use candle_gen::gen_core::{
-    self, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBackendRealization,
-    MemoryCalibrationIdentity, MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaKind,
-    MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier,
-    MemoryParameterRanges, MemoryPhase, MemoryProfileFixtures, MemoryProfileGates,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategySupport, MemoryWindowMaterialization, ProviderMemoryProfile,
-    ResidentRequestMemory, WeightsSource,
+    self, LoadShape, LoadSpec, MemoryAssetFacts, MemoryFixturePhases, MemoryFixtureRoute,
+    MemoryFormulaVariable, MemoryMode, MemoryNumericTier, MemoryProfileFixtures,
+    MemoryProfileGates, MemoryProviderContract, MemoryRunContext, MemorySafetyDecision,
+    MemoryStrategy, ProviderMemoryProfile, ResidentRequestMemory, WeightsSource,
+};
+#[cfg(test)]
+use candle_gen::gen_core::{
+    MemoryBackendRealization, MemoryStrategySupport, MemoryWindowMaterialization,
 };
 
 use crate::image_model::IMAGE_MODEL_ID;
@@ -150,130 +151,122 @@ fn architecture_facts_from_snapshot(
     }
 }
 
-/// The rung capabilities. Rung 4 is implemented only when `streamable` (a deferred load of a
-/// source whose blocks migrate byte-for-byte); every other rung always is.
-fn strategies(streamable: bool) -> Vec<gen_core::MemoryStrategyCapability> {
-    MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| {
-            let mut parameters = MemoryParameterRanges::default();
-            let support = match strategy {
-                MemoryStrategy::BoundedTransformerResidency if !streamable => {
-                    MemoryStrategySupport::Missing
-                }
-                _ => MemoryStrategySupport::Implemented,
-            };
-            match strategy {
-                MemoryStrategy::BoundedDecode => {
-                    parameters = crate::image_vae::bounded_decode_parameters();
-                }
-                MemoryStrategy::BoundedAttention => {
-                    parameters.attention_chunk_sizes = IMAGE_ATTENTION_CHUNK_SIZES.to_vec();
-                }
-                MemoryStrategy::BoundedTransformerResidency if streamable => {
-                    // `crate::residency` runs a one-block window over BOTH the text encoder
-                    // and the DiT.
-                    parameters.transformer_window_sizes = vec![IMAGE_TRANSFORMER_WINDOW_SIZE];
-                    parameters.transformer_window_components =
-                        vec![gen_core::TransformerComponent::Both];
-                }
-                _ => {}
-            }
-            gen_core::MemoryStrategyCapability {
-                strategy,
-                support,
-                parameters,
-            }
-        })
-        .collect()
-}
-
-/// The weights-free contract — the registry conformance surface. A deferred-materialization spec
-/// declares rung 4: the fixture has no source to inspect, as H3 video's does not.
-pub fn weights_free_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    build_contract(
-        spec,
-        spec.load_shape == LoadShape::DeferredMaterialization,
-        0,
-    )
-}
-
-fn build_contract(
+pub(crate) fn snapshot_architecture_facts(
+    provider_id: &str,
     spec: &LoadSpec,
-    streamable: bool,
-    overlay: u64,
-) -> gen_core::Result<MemoryProviderContract> {
-    let mut contract = MemoryProviderContract::compatibility_default(
-        IMAGE_MODEL_ID,
-        MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: streamable,
-            host_to_device_block_materialization: streamable,
-            // A window copies the host's runtime-format block bytes; it never repacks.
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-    );
-    contract.load_shape = spec.load_shape;
-    contract.architecture_facts =
-        gen_core::standard_architecture_facts(&MEMORY_PROFILE, IMAGE_MODEL_ID, spec);
-    contract.calibration = Some(MemoryCalibrationIdentity::new(
-        IMAGE_MEMORY_CALIBRATION_FINGERPRINT,
-        spec.load_shape,
-    ));
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        decode_tiling: true,
-        attention_chunking: true,
-        transformer_window_materialization: streamable,
-    };
-    let mut variables = vec![
-        MemoryFormulaVariable::AssetBytes,
-        MemoryFormulaVariable::PixelCount,
-        MemoryFormulaVariable::BatchCount,
-        MemoryFormulaVariable::ConditioningTokenCount,
-        MemoryFormulaVariable::DecodeTileArea,
-        MemoryFormulaVariable::AttentionChunkSize,
-    ];
-    if streamable {
-        variables.push(MemoryFormulaVariable::TransformerWindowSize);
-    }
-    // The LoRA stack as a typed auxiliary component, declared only when one is configured so an
-    // ordinary load's formula keeps its shape (H3 video's spelling, sc-18650).
-    let mut resident_components = Vec::new();
-    if overlay > 0 {
-        variables.push(MemoryFormulaVariable::OverlayBytes);
-        resident_components.push(gen_core::MemoryResidentComponent {
-            id: crate::memory_strategy::ADAPTER_STACK_COMPONENT_ID.to_owned(),
-            kind: gen_core::MemoryComponentKind::AdapterStack,
-            resident_bytes: overlay,
-            bounded_by: None,
-            residency: gen_core::MemoryComponentResidency::WholeRender,
-        });
-    }
-    contract.formula = MemoryFormulaKind::ComponentPhaseEnvelope {
-        phases: contract.lifecycle.phases.clone(),
-        variables,
-        resident_components,
-    };
-    contract.resident_request_memory = ResidentRequestMemory::PreserveLoadDefaults;
-    contract.strategies = strategies(streamable);
-    // Staging is structural (three successive components). The streamable DiT's trunk and per-block
-    // bytes are added by `contract_for`, which reads them; the weights-free surface knows none.
-    contract.phase_facts = Some(gen_core::MemoryPhaseFacts::staged(
-        gen_core::StagedWeightSchedule::ThreeStage,
-    ));
-    Ok(contract)
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::standard_architecture_facts(&MEMORY_PROFILE, provider_id, spec)
 }
 
-/// The executable contract for a real load: the declaration for this load shape and source, plus
-/// the on-disk inventory and the configured LoRA stack.
-pub fn contract_for(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
+pub(crate) fn validate_load(_route_id: &str, spec: &LoadSpec) -> gen_core::Result<()> {
     crate::image_model::refuse_precision_override(spec)?;
+    if !matches!(spec.weights, WeightsSource::Dir(_)) {
+        return Err(gen_core::Error::Msg(format!(
+            "{IMAGE_MODEL_ID}: memory facts require a snapshot directory"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn image_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::Bf16Only,
+        backend: gen_core::RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: gen_core::RouteCudaCapabilityMode::WhenStreamable,
+            host_to_device_block_materialization: gen_core::RouteCudaCapabilityMode::WhenStreamable,
+            // A window copies the host's runtime-format block bytes; it never repacks.
+            window_conformance: gen_core::RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: &[IMAGE_DECODE_TILE_EDGE],
+            overlaps: &[IMAGE_DECODE_OVERLAP],
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &IMAGE_ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: &[IMAGE_TRANSFORMER_WINDOW_SIZE],
+            components: &[gen_core::TransformerComponent::Both],
+            requires_deferred_materialization: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: true,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::AlwaysComponentPhaseEnvelope,
+            base_variables: &[
+                MemoryFormulaVariable::AssetBytes,
+                MemoryFormulaVariable::PixelCount,
+                MemoryFormulaVariable::BatchCount,
+                MemoryFormulaVariable::ConditioningTokenCount,
+                MemoryFormulaVariable::DecodeTileArea,
+                MemoryFormulaVariable::AttentionChunkSize,
+            ],
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: true,
+            include_overlay_when_resident_overlay_present: true,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Fixed(
+                IMAGE_MEMORY_CALIBRATION_FINGERPRINT,
+            ),
+            production_default: gen_core::RouteCalibrationSource::Fixed(
+                IMAGE_MEMORY_CALIBRATION_FINGERPRINT,
+            ),
+            route_aliases: &[],
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
+        // Staging is structural (three successive components). The streamable DiT's trunk and
+        // per-block bytes are added in `runtime_facts`, which reads them; the weights-free
+        // surface knows none.
+        phase_facts: Some(gen_core::RoutePhaseFactsSpec {
+            staged_weights: gen_core::StagedWeightSchedule::ThreeStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: gen_core::RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+pub(crate) fn runtime_facts(
+    _route_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<gen_core::RouteMemoryRuntimeFacts> {
     let WeightsSource::Dir(root) = &spec.weights else {
         return Err(gen_core::Error::Msg(format!(
             "{IMAGE_MODEL_ID}: memory facts require a snapshot directory"
@@ -288,18 +281,54 @@ pub fn contract_for(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract>
         .map_err(|e| gen_core::Error::Unsupported(e.to_string()))?;
     let allocation = crate::memory_strategy::dit_allocation(&dit_dir, false)?;
     let overlay = overlay_bytes(&dit_dir, &cfg, &allocation, spec)?;
-    let mut contract = build_contract(spec, streamable, overlay)?;
-    contract.asset_facts = asset_facts(&dit_dir, root, &te_dir)?;
-    contract.asset_facts.overlay_bytes = overlay;
-    if allocation.resolved {
-        if let Some(phase_facts) = &mut contract.phase_facts {
-            phase_facts.transformer_stream = Some(admission::transformer_stream(
-                &allocation.resident_by_name,
-                cfg.num_layers,
-            )?);
-        }
+    let mut facts = asset_facts(&dit_dir, root, &te_dir)?;
+    facts.overlay_bytes = overlay;
+
+    let mut resident_components = Vec::new();
+    if overlay > 0 {
+        resident_components.push(gen_core::MemoryResidentComponent {
+            id: crate::memory_strategy::ADAPTER_STACK_COMPONENT_ID.to_owned(),
+            kind: gen_core::MemoryComponentKind::AdapterStack,
+            resident_bytes: overlay,
+            bounded_by: None,
+            residency: gen_core::MemoryComponentResidency::WholeRender,
+        });
     }
-    Ok(contract)
+
+    let phase_facts_override = if allocation.resolved {
+        let mut phase_facts =
+            gen_core::MemoryPhaseFacts::staged(gen_core::StagedWeightSchedule::ThreeStage);
+        phase_facts.transformer_stream = Some(admission::transformer_stream(
+            &allocation.resident_by_name,
+            cfg.num_layers,
+        )?);
+        Some(Some(phase_facts))
+    } else {
+        None
+    };
+
+    Ok(gen_core::RouteMemoryRuntimeFacts {
+        asset_facts: facts,
+        resident_components,
+        replace_resident_components: false,
+        include_overlay_variable: None,
+        calibration_override: None,
+        streamable_override: Some(streamable),
+        phase_facts_override,
+        architecture_facts_override: None,
+        resolved_quant_override: None,
+    })
+}
+
+/// The weights-free contract — the registry conformance surface derived from `crate::image_model::route_image`.
+pub fn weights_free_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
+    crate::image_model::route_image().weights_free_memory_contract(spec)
+}
+
+/// The executable contract for a real load: the declaration for this load shape and source, plus
+/// the on-disk inventory and the configured LoRA stack.
+pub fn contract_for(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
+    crate::image_model::route_image().memory_contract_for_route(spec)
 }
 
 fn validate_decode(edge: Option<u32>, overlap: Option<u32>) -> gen_core::Result<()> {
@@ -408,7 +437,7 @@ fn chunk_gate(
 /// ([`gen_core::h3_image::validate_size`]). The generator renders on
 /// [`gen_core::h3_image::generation_canvas`] at the default minimum area and resizes back, so the
 /// latent grid, the packed sequence and the decode all follow the canvas, not the request. The
-/// admitted geometry stays the requested size, so the request scope's equality check binds the
+/// admitted geometry stays the requested size, so the execution plan's equality check binds the
 /// request the caller actually sends.
 pub fn admission_canvas(width: u32, height: u32) -> gen_core::Result<(u32, u32)> {
     use gen_core::h3_image::{
@@ -513,60 +542,60 @@ pub(crate) fn safety_check_with(
     }
 }
 
-/// The executable admission seam the loaded generator calls — the same
-/// [`IMAGE_MEMORY_BEHAVIOR`] routing, through the profile's standard request handshake, after the
-/// per-phase estimate.
-pub(crate) fn registered_begin_request(
+/// The executable admission seam the loaded generator calls, through the profile's standard request
+/// handshake after the per-phase estimate.
+pub(crate) fn registered_prepare_execution(
     facts: Option<&admission::ImageMemoryFacts>,
+    device: candle_gen::candle_core::Device,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     estimate_gate(facts, contract, context)?;
-    gen_core::standard_begin_request(
-        &MEMORY_PROFILE,
-        IMAGE_MODEL_ID,
-        spec,
-        contract,
-        context,
-        registered_scope,
-    )
+    let tier = MEMORY_PROFILE.tier.resolve(spec, contract)?;
+    gen_core::standard_validate_context(&MEMORY_PROFILE, contract, context, tier)?;
+    registered_execution_with_device(IMAGE_MODEL_ID, device, contract, context)
 }
 
-fn registered_scope(
+fn registered_execution(
     provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     _loaded_tier: MemoryNumericTier,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
-    if crate::memory_strategy::active_context().is_some() {
-        return Err(gen_core::Error::Unsupported(format!(
-            "{provider_id}: a memory request is already active on this thread"
-        )));
-    }
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    registered_execution_with_device(
         provider_id,
         candle_gen::default_device()?,
-        context.geometry,
-        contract.generation_memory(&context.selection),
-        context.use_pid,
-        crate::dit::MiniMaxH3DitConfig::image().num_layers,
-        move |use_pid, edge, overlap| {
-            if use_pid {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{provider_id}: there is no PiD decoder on this route"
-                )));
-            }
-            validate_decode(Some(edge), Some(overlap))
-        },
-    )?;
-    config.attention_chunk_size = context.selection.parameters.attention_chunk_size;
-    config.transformer_window = context.selection.parameters.transformer_window_size;
-    // The selected context is this thread's attention budget for the life of the scope.
-    Ok(Some(crate::memory_strategy::activate_request_scope(
-        config, context,
-    )))
+        contract,
+        context,
+    )
+}
+
+fn registered_execution_with_device(
+    provider_id: &'static str,
+    device: candle_gen::candle_core::Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+    let sync_device = device.clone();
+    let mut plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        provider_id,
+        device,
+        contract,
+        context,
+    )?
+    .with_transformer_blocks(crate::dit::MiniMaxH3DitConfig::image().num_layers)?;
+    plan.execution = plan
+        .execution
+        .with_attention_chunk_size(context.selection.parameters.attention_chunk_size)
+        .with_transformer_window(context.selection.parameters.transformer_window_size);
+    Ok(Some(crate::memory_strategy::activate_execution_plan(
+        provider_id,
+        sync_device,
+        plan,
+        context,
+    )?))
 }
 
 /// The memory-strategy registration paired with the `minimax_h3_image` generator.
@@ -576,27 +605,12 @@ pub const IMAGE_MEMORY_REGISTRATION: candle_gen::gen_core::MemoryRegistration = 
     contract_for
 );
 
-/// The weights-free contract fixture, dense tier only: the quantized tiers add no strategy or
-/// formula, only smaller asset bytes read from the staged directories.
-pub const IMAGE_MEMORY_CONTRACT_FIXTURE: candle_gen::gen_core::MemoryContractFixtureRegistration =
-    candle_gen::gen_core::MemoryContractFixtureRegistration {
-        provider_id: IMAGE_MODEL_ID,
-        contract: weights_free_contract,
-        surface_specs: memory_contract_surface_specs,
-    };
-
-/// The executable behavior seam every implemented optimized rung must have.
-pub const IMAGE_MEMORY_BEHAVIOR: candle_gen::gen_core::MemoryBehaviorRegistration = candle_gen::gen_core::profile_memory_behavior_registration!(
-    MEMORY_PROFILE,
-    IMAGE_MODEL_ID,
-    registered_scope
-);
-
-fn memory_contract_surface_specs() -> Vec<gen_core::MemoryContractSurfaceSpec> {
-    gen_core::candle_memory_contract_surface_specs()
-        .into_iter()
-        .filter(|s| s.selector.tier == gen_core::MemoryContractSurfaceTier::Bf16)
-        .collect()
+pub(crate) const fn image_memory_execution() -> candle_gen::gen_core::MemoryExecutionRegistration {
+    candle_gen::gen_core::profile_memory_execution_registration!(
+        MEMORY_PROFILE,
+        IMAGE_MODEL_ID,
+        registered_execution
+    )
 }
 
 #[cfg(test)]

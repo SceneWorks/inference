@@ -6,14 +6,19 @@ use std::sync::{Arc, Mutex};
 
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::snapshot_source::{SceneWorksSnapshot, TierSources};
+#[cfg(test)]
+use candle_gen::gen_core::MemoryStrategySupport;
 use candle_gen::gen_core::{
     self, AdapterKind, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts,
-    MemoryBackendRealization, MemoryCalibrationIdentity, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryLifecycleCapabilities, MemoryNumericTier, MemoryParameterRanges, MemoryPhase,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability, MemoryStrategySupport,
-    MemoryStructuralResidentEvidence, MemoryWindowMaterialization, Precision, Quant,
-    ResidentOnlyMemoryContractRegistration, ResidentRequestMemory, WeightsSource,
+    MemoryCalibrationIdentity, MemoryFormulaVariable, MemoryNumericTier, MemoryProviderContract,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStructuralResidentEvidence,
+    Precision, Quant, ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
     MEMORY_STRUCTURAL_RESIDENT_EVIDENCE_ABI,
 };
 use sha2::{Digest, Sha256};
@@ -82,17 +87,150 @@ pub fn production_calibration_fingerprint(artifact_tier: MemoryNumericTier) -> O
     ))
 }
 
-/// The Candle SCAIL-2 memory profile (sc-27307). Admission stays provider-owned
-/// ([`safety_check`] binds the sealed artifact receipt and its prepared identity, which the
-/// profile's contract/context/tier hooks cannot carry), and so does the fingerprint, which is
-/// spelled from the same `CALIBRATION_*` keys the receipt hashes. The profile owns the
-/// snapshot-guarded architecture facts.
-const MEMORY_PROFILE: gen_core::ProviderMemoryProfile = gen_core::ProviderMemoryProfile {
-    architecture: Some(gen_core::MemoryArchitectureSource::Snapshot(
-        architecture_facts_from_snapshot,
-    )),
-    ..gen_core::ProviderMemoryProfile::STANDARD
-};
+/// Pure route-level Resident-only memory specification attached to `scail2_14b`.
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    const FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+        MemoryFormulaVariable::AssetBytes,
+        MemoryFormulaVariable::PixelCount,
+        MemoryFormulaVariable::FrameCount,
+        MemoryFormulaVariable::BatchCount,
+        MemoryFormulaVariable::OverlayBytes,
+    ];
+    RouteMemoryContractSpec {
+        resident_only: true,
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        backend: RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: RouteCudaCapabilityMode::Disabled,
+            host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
+            window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: RouteStagedResidencyMode::Unsupported,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Never,
+        codec: RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(WEIGHTS_FREE_CALIBRATION_FINGERPRINT),
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: Some(Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+pub(crate) fn runtime_facts(
+    _provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let (artifact, adapters, tier, _source) = PreparedMemory::capture_artifacts(spec)?;
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: artifact.facts,
+        calibration_override: Some(production_calibration_identity(
+            spec,
+            tier,
+            !adapters.is_empty(),
+        )),
+        architecture_facts_override: Some(architecture_facts_from_snapshot(
+            PROVIDER_ID,
+            &artifact.root,
+            spec,
+        )),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn snapshot_architecture_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::resolved_snapshot_root(spec)
+        .map(|root| architecture_facts_from_snapshot(provider_id, root, spec))
+        .unwrap_or_default()
+}
+
+pub(crate) fn architecture_facts_from_snapshot(
+    _provider_id: &str,
+    root: &std::path::Path,
+    _spec: &LoadSpec,
+) -> gen_core::MemoryArchitectureFacts {
+    use candle_gen::architecture_facts as af;
+
+    let Ok(config) = crate::config::Scail2Config::from_model_dir(root) else {
+        return gen_core::MemoryArchitectureFacts::default();
+    };
+    let tiling = crate::VAE_TILING;
+    gen_core::MemoryArchitectureFacts {
+        attention_heads: af::declared(config.num_heads),
+        // `head_dim()` is `dim / num_heads`; publish it only when the division is exact, so a config
+        // with a non-uniform pair cannot claim a head width it does not have.
+        head_dim: (config.num_heads != 0 && config.dim % config.num_heads == 0)
+            .then(|| af::declared(config.head_dim()))
+            .flatten(),
+        transformer_blocks: af::declared(config.num_layers),
+        // `patch` is `(p_t, p_h, p_w) = (1, 2, 2)` — a Rust-only field the config reader never
+        // overrides; the spatial (index 1) entry is the axis this fact names.
+        patch_size: af::declared(config.patch.1),
+        latent_channels: af::declared(config.vae_z_dim),
+        vae_spatial_scale: u32::try_from(tiling.spatial_scale)
+            .ok()
+            .filter(|scale| *scale != 0),
+        vae_temporal_scale: u32::try_from(tiling.temporal_scale)
+            .ok()
+            .filter(|scale| *scale != 0),
+        // f32, not bf16 — see the note above.
+        activation_dtype_width: af::dtype_width(candle_gen::candle_core::DType::F32),
+    }
+}
+
+pub fn provider_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
+    PreparedMemory::prepare(spec).map(|prepared| prepared.contract)
+}
+
+/// The structural resident receipt a load of `spec` seals — the same one the loaded generator
+/// carries (sc-22736).
+///
+/// [`request_evidence_revision`] takes that receipt, and until now only a LOADED generator held
+/// one, so a caller that must PRESENT an admitted request identity — a measurement harness driving
+/// this provider's own registered admission check — had no way to mint it. This exposes exactly
+/// what `PreparedMemory::prepare` seals and nothing else: it opens the same artifact, proves the
+/// same tier off the snapshot's own marker, and fails the same way for a non-canonical root.
+pub fn structural_resident_evidence(
+    spec: &LoadSpec,
+) -> gen_core::Result<MemoryStructuralResidentEvidence> {
+    PreparedMemory::prepare(spec).map(|prepared| prepared.structural_evidence)
+}
 
 /// The identity a **sealed** receipt publishes, or `None` when the cell cannot be proven.
 ///
@@ -632,7 +770,14 @@ pub(crate) struct PreparedMemory {
 }
 
 impl PreparedMemory {
-    pub(crate) fn prepare(spec: &LoadSpec) -> gen_core::Result<Self> {
+    fn capture_artifacts(
+        spec: &LoadSpec,
+    ) -> gen_core::Result<(
+        ArtifactReceipt,
+        Vec<AdapterReceipt>,
+        MemoryNumericTier,
+        SceneWorksSnapshot,
+    )> {
         validate_load_spec(spec)?;
         spec.validate_prepared_file_pins()?;
         let adapters = spec
@@ -656,11 +801,30 @@ impl PreparedMemory {
                 tier_directory(artifact.packed)
             )));
         };
-        let contract = build_contract(
+        Ok((artifact, adapters, tier, source))
+    }
+
+    pub(crate) fn prepare(spec: &LoadSpec) -> gen_core::Result<Self> {
+        let (artifact, adapters, tier, source) = Self::capture_artifacts(spec)?;
+        let runtime = RouteMemoryRuntimeFacts {
+            asset_facts: artifact.facts,
+            calibration_override: Some(production_calibration_identity(
+                spec,
+                tier,
+                !adapters.is_empty(),
+            )),
+            architecture_facts_override: Some(architecture_facts_from_snapshot(
+                PROVIDER_ID,
+                &artifact.root,
+                spec,
+            )),
+            ..Default::default()
+        };
+        let contract = crate::pipeline::route().derive_memory_contract_with_overrides(
             spec,
-            artifact.facts,
-            production_calibration_identity(spec, tier, !adapters.is_empty()),
-        );
+            RouteMemoryDerivationMode::Production,
+            runtime,
+        )?;
         let structural_evidence = build_structural_evidence(&artifact, source, &adapters, tier);
         structural_evidence.validate()?;
         Ok(Self {
@@ -830,41 +994,31 @@ pub(crate) fn validate_active_request(
     validate_request_identity(memory, context, request)
 }
 
-struct Scail2MemoryScope<'a> {
-    inner: Box<dyn MemoryRequestScope + 'a>,
-    memory: &'a PreparedMemory,
-    context: MemoryRunContext,
-    finished: bool,
+struct ActiveScail2ContextGuard {
+    active_context: Arc<Mutex<Option<MemoryRunContext>>>,
+    armed: bool,
 }
 
-impl MemoryRequestScope for Scail2MemoryScope<'_> {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        self.inner.configure_request(request)?;
-        validate_request_identity(self.memory, &self.context, request)
-    }
-
-    candle_gen::gen_core::delegate_memory_request_scope!(inner);
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        let result = self.inner.finish(outcome);
-        *self
-            .memory
-            .active_context
-            .lock()
-            .expect("SCAIL active context") = None;
-        self.finished = true;
-        result
-    }
-}
-
-impl Drop for Scail2MemoryScope<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            *self
-                .memory
-                .active_context
-                .lock()
-                .expect("SCAIL active context") = None;
+impl ActiveScail2ContextGuard {
+    fn install(memory: &PreparedMemory, context: &MemoryRunContext) -> Self {
+        *candle_gen::lock_recover(&memory.active_context) = Some(context.clone());
+        Self {
+            active_context: Arc::clone(&memory.active_context),
+            armed: true,
         }
+    }
+
+    fn clear(&mut self) {
+        if self.armed {
+            *candle_gen::lock_recover(&self.active_context) = None;
+            self.armed = false;
+        }
+    }
+}
+
+impl Drop for ActiveScail2ContextGuard {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -934,173 +1088,6 @@ fn validate_load_spec(spec: &LoadSpec) -> gen_core::Result<()> {
         )));
     }
     gen_core::reject_unknown_components(spec, &[], PROVIDER_ID)
-}
-
-/// Snapshot-read architecture facts for the SCAIL-2 route (epic SC-22657, E2).
-///
-/// The DiT axes come from the very call the loader makes:
-/// [`crate::config::Scail2Config::from_model_dir`] on the snapshot root, which reads the flat
-/// `<root>/config.json` (`num_heads`, `num_layers`, `dim`, …) and keeps the shipped
-/// [`crate::config::Scail2Config::scail2_14b`] value for any key the file omits. Both snapshot
-/// layouts are handled the same way because the loader handles them the same way: `pipeline::load`
-/// reads the config from the root for `SharedMlxTier` and `LegacyComponents` alike, and only the
-/// *weight* files move under `transformer/`. So a snapshot whose config disagrees with the shipped
-/// 14B config publishes what it actually says.
-///
-/// `head_dim` is [`crate::config::Scail2Config::head_dim`] — `dim / num_heads`, the same quotient
-/// the model builds its attention from — and is declined when the config makes it inexact.
-///
-/// The VAE axes come from SCAIL-2's concrete VAE assignment: it decodes through
-/// `candle_gen_wan::vae16::WanVae16` at `Vae16Config::wan21()`, whose geometry this crate re-exports
-/// as [`crate::VAE_TILING`] (x8 spatial, x4 temporal).
-///
-/// **`activation_dtype_width` is 4, not 2.** This provider computes in f32 on purpose:
-/// `pipeline::transformer_vb` loads the DiT at `DType::F32` because "bf16 overflows to NaN at high
-/// token length" (`lib.rs`). Declaring the family-typical bf16 width here would halve every
-/// activation estimate.
-///
-/// A weights-free contract — no materialized snapshot directory — publishes
-/// `MemoryArchitectureFacts::default()`.
-fn architecture_facts(spec: &LoadSpec) -> gen_core::MemoryArchitectureFacts {
-    gen_core::standard_architecture_facts(&MEMORY_PROFILE, PROVIDER_ID, spec)
-}
-
-fn architecture_facts_from_snapshot(
-    _provider_id: &str,
-    root: &std::path::Path,
-    _spec: &LoadSpec,
-) -> gen_core::MemoryArchitectureFacts {
-    use candle_gen::architecture_facts as af;
-
-    let Ok(config) = crate::config::Scail2Config::from_model_dir(root) else {
-        return gen_core::MemoryArchitectureFacts::default();
-    };
-    let tiling = crate::VAE_TILING;
-    gen_core::MemoryArchitectureFacts {
-        attention_heads: af::declared(config.num_heads),
-        // `head_dim()` is `dim / num_heads`; publish it only when the division is exact, so a config
-        // with a non-uniform pair cannot claim a head width it does not have.
-        head_dim: (config.num_heads != 0 && config.dim % config.num_heads == 0)
-            .then(|| af::declared(config.head_dim()))
-            .flatten(),
-        transformer_blocks: af::declared(config.num_layers),
-        // `patch` is `(p_t, p_h, p_w) = (1, 2, 2)` — a Rust-only field the config reader never
-        // overrides; the spatial (index 1) entry is the axis this fact names.
-        patch_size: af::declared(config.patch.1),
-        latent_channels: af::declared(config.vae_z_dim),
-        vae_spatial_scale: u32::try_from(tiling.spatial_scale)
-            .ok()
-            .filter(|scale| *scale != 0),
-        vae_temporal_scale: u32::try_from(tiling.temporal_scale)
-            .ok()
-            .filter(|scale| *scale != 0),
-        // f32, not bf16 — see the note above.
-        activation_dtype_width: af::dtype_width(candle_gen::candle_core::DType::F32),
-    }
-}
-
-fn build_contract(
-    spec: &LoadSpec,
-    facts: MemoryAssetFacts,
-    calibration: Option<MemoryCalibrationIdentity>,
-) -> MemoryProviderContract {
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: architecture_facts(spec),
-        provider_id: PROVIDER_ID.to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: false,
-            host_to_device_block_materialization: false,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-        strategies: MemoryStrategy::ALL
-            .into_iter()
-            .map(|strategy| MemoryStrategyCapability {
-                strategy,
-                support: if strategy == MemoryStrategy::Resident {
-                    MemoryStrategySupport::Implemented
-                } else {
-                    MemoryStrategySupport::Missing
-                },
-                parameters: MemoryParameterRanges::default(),
-            })
-            .collect(),
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: Vec::new(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: false,
-            decode_tiling: false,
-            attention_chunking: false,
-            transformer_window_materialization: false,
-        },
-        formula: MemoryFormulaKind::PhaseEnvelope {
-            phases,
-            variables: vec![
-                MemoryFormulaVariable::AssetBytes,
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::FrameCount,
-                MemoryFormulaVariable::BatchCount,
-                MemoryFormulaVariable::OverlayBytes,
-            ],
-        },
-        calibration,
-        asset_facts: facts,
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
-    }
-}
-
-pub fn provider_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    PreparedMemory::prepare(spec).map(|prepared| prepared.contract)
-}
-
-/// The structural resident receipt a load of `spec` seals — the same one the loaded generator
-/// carries (sc-22736).
-///
-/// [`request_evidence_revision`] takes that receipt, and until now only a LOADED generator held
-/// one, so a caller that must PRESENT an admitted request identity — a measurement harness driving
-/// this provider's own registered admission check — had no way to mint it. This exposes exactly
-/// what `PreparedMemory::prepare` seals and nothing else: it opens the same artifact, proves the
-/// same tier off the snapshot's own marker, and fails the same way for a non-canonical root.
-pub fn structural_resident_evidence(
-    spec: &LoadSpec,
-) -> gen_core::Result<MemoryStructuralResidentEvidence> {
-    PreparedMemory::prepare(spec).map(|prepared| prepared.structural_evidence)
-}
-
-/// Weights-free catalog witness for the sole shipped dense-bf16 Resident surface. Production loads
-/// still require the immutable canonical receipt in [`PreparedMemory::prepare`].
-fn weights_free_resident_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    validate_load_spec(spec)?;
-    // A weights-free witness proves no tier, so it publishes the conformance string and never a
-    // production one. `assert_ne!` in the tests below is what keeps the two apart.
-    Ok(build_contract(
-        spec,
-        MemoryAssetFacts::default(),
-        Some(MemoryCalibrationIdentity::new(
-            WEIGHTS_FREE_CALIBRATION_FINGERPRINT.to_owned(),
-            spec.load_shape,
-        )),
-    ))
-}
-
-/// The witness set for the Resident-only Candle SCAIL-2 surface.
-///
-/// All three shipped tiers since sc-22736 — `SceneWorks/scail2-mlx` ships `bf16`, `q8` and `q4` to
-/// every platform, and this lane loads all three — across both offload and materialization
-/// selectors, which the contract itself does not vary on.
-fn resident_surface_specs() -> Vec<gen_core::MemoryContractSurfaceSpec> {
-    gen_core::candle_memory_contract_surface_specs()
 }
 
 fn validate_route(
@@ -1194,36 +1181,38 @@ pub(crate) fn validate_generation_request(request: &GenerationRequest) -> gen_co
     Ok(())
 }
 
-pub(crate) fn begin_request<'a>(
-    memory: &'a PreparedMemory,
+pub(crate) fn prepare_execution(
+    memory: &PreparedMemory,
     device: Device,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + 'a>>> {
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     memory.artifact.ensure_unchanged()?;
     validate_context_identity(memory, context)?;
     validate_route(&memory.contract, memory.tier, context)?;
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+    let memory_for_validate = memory.clone();
+    let context_for_validate = context.clone();
+    let sync_device = device.clone();
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
         PROVIDER_ID,
         device,
-        context.geometry,
-        memory.contract.generation_memory(&context.selection),
-        false,
-        0,
-        |_pid, _edge, _overlap| {
-            Err(gen_core::Error::Unsupported(format!(
-                "{PROVIDER_ID}: bounded decode is Missing"
-            )))
-        },
-    )?;
-    config.default_frames = context.geometry.frames;
-    *candle_gen::lock_recover(&memory.active_context) = Some(context.clone());
-    Ok(Some(Box::new(Scail2MemoryScope {
-        inner: Box::new(candle_gen::request_scope::CandleRequestScopeCore::new(
-            config,
-        )),
-        memory,
-        context: context.clone(),
-        finished: false,
+        &memory.contract,
+        context,
+    )?
+    .with_default_frames(context.geometry.frames)
+    .with_transformer_blocks(0)?
+    .with_request_validator(move |request| {
+        validate_request_identity(&memory_for_validate, &context_for_validate, request)
+    });
+    let mut active_guard = Some(ActiveScail2ContextGuard::install(memory, context));
+    Ok(Some(plan.into_handle_with_action(move |_| {
+        let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
+        )
+        .map_err(candle_gen::gen_core::Error::from);
+        if let Some(mut guard) = active_guard.take() {
+            guard.clear();
+        }
+        sync
     })))
 }
 
@@ -1243,13 +1232,6 @@ pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
         Err(error) => MemorySafetyDecision::rejected(error),
     },
 };
-
-pub const RESIDENT_ONLY_WITNESS: ResidentOnlyMemoryContractRegistration =
-    ResidentOnlyMemoryContractRegistration {
-        provider_id: PROVIDER_ID,
-        contract: weights_free_resident_contract,
-        surface_specs: resident_surface_specs,
-    };
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1305,7 +1287,9 @@ pub(crate) mod tests {
             }
         }
         let spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from("/unread")));
-        let contract = build_contract(&spec, MemoryAssetFacts::default(), None);
+        let contract = crate::pipeline::route()
+            .weights_free_memory_contract(&spec)
+            .unwrap();
         for strategy in MemoryStrategy::ALL {
             let expected = if strategy == MemoryStrategy::Resident {
                 MemoryStrategySupport::Implemented
@@ -1339,7 +1323,20 @@ pub(crate) mod tests {
         )
         .unwrap();
         let spec = LoadSpec::new(WeightsSource::Dir(root.to_path_buf()));
-        let contract = build_contract(&spec, MemoryAssetFacts::default(), None);
+        let contract = crate::pipeline::route()
+            .derive_memory_contract_with_overrides(
+                &spec,
+                RouteMemoryDerivationMode::Production,
+                RouteMemoryRuntimeFacts {
+                    architecture_facts_override: Some(architecture_facts_from_snapshot(
+                        PROVIDER_ID,
+                        root,
+                        &spec,
+                    )),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert_eq!(
             contract.architecture_facts,
             gen_core::MemoryArchitectureFacts {
@@ -1372,16 +1369,17 @@ pub(crate) mod tests {
             br#"{"dim": 2048, "num_heads": 16, "num_layers": 24}"#,
         )
         .unwrap();
-        let mutated = architecture_facts(&spec);
+        let mutated = architecture_facts_from_snapshot(PROVIDER_ID, root, &spec);
         assert_eq!(mutated.attention_heads, Some(16));
         assert_eq!(mutated.head_dim, Some(128));
         assert_eq!(mutated.transformer_blocks, Some(24));
 
         // The registry surface names a sentinel that is not on disk.
-        let weights_free = weights_free_resident_contract(&LoadSpec::new(WeightsSource::Dir(
-            "/__sceneworks_memory_contract_surface__".into(),
-        )))
-        .unwrap();
+        let weights_free = crate::pipeline::route()
+            .weights_free_memory_contract(&LoadSpec::new(WeightsSource::Dir(
+                "/__sceneworks_memory_contract_surface__".into(),
+            )))
+            .unwrap();
         assert!(weights_free.architecture_facts.is_empty());
     }
 
@@ -1594,12 +1592,12 @@ pub(crate) mod tests {
                     safety_check(&prepared, &context),
                     MemorySafetyDecision::Accept
                 );
-                let mut scope = begin_request(&prepared, Device::Cpu, &context)
+                let mut handle = prepare_execution(&prepared, Device::Cpu, &context)
                     .unwrap()
                     .unwrap();
                 let mut exact = req.clone();
-                scope.configure_request(&mut exact).unwrap();
-                scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+                handle.apply_to_request(&mut exact).unwrap();
+                handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
             }
         }
         let req = request("replacement", 832, 480, 45);
@@ -1647,29 +1645,49 @@ pub(crate) mod tests {
             carrier_source_digest(&admitted).unwrap()
         );
 
-        let mut scope = begin_request(&prepared, Device::Cpu, &context)
+        let mut handle = prepare_execution(&prepared, Device::Cpu, &context)
             .unwrap()
             .unwrap();
-        let mut crossed_scope_request = crossed.clone();
-        assert!(scope.configure_request(&mut crossed_scope_request).is_err());
-        scope.configure_request(&mut admitted.clone()).unwrap();
+        let mut crossed_handle_request = crossed.clone();
+        assert!(handle
+            .apply_to_request(&mut crossed_handle_request)
+            .is_err());
+        handle.apply_to_request(&mut admitted.clone()).unwrap();
 
-        // ... and the executing generate must consult the admitted scope, not just the scope's own
-        // `configure_request`.
+        // ... and the executing generate must consult the admitted handle, not just the handle's
+        // own `apply_to_request`.
         let mut executing = crossed;
         executing.memory = Some(gen_core::GenerationMemory::default());
         assert!(validate_active_request(&prepared, &executing).is_err());
         let mut exact = admitted;
         exact.memory = Some(gen_core::GenerationMemory::default());
         validate_active_request(&prepared, &exact).unwrap();
-        scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
 
-        // The scope is closed: the same request no longer executes under a stale admission.
+        // The handle is closed: the same request no longer executes under a stale admission.
         assert!(validate_active_request(&prepared, &exact).is_err());
-        // A request that asks for no memory at all is not gated by the scope.
+        // A request that asks for no memory at all is not gated by the execution handle.
         let plain = request("animation", 832, 480, 45);
         assert!(plain.memory.is_none());
         validate_active_request(&prepared, &plain).unwrap();
+
+        // Repeat the identity-binding and Drop cleanup verification for `prepare_execution`.
+        let mut handle = prepare_execution(&prepared, Device::Cpu, &context)
+            .unwrap()
+            .unwrap();
+        let mut crossed_handle_request = executing;
+        assert!(handle
+            .apply_to_request(&mut crossed_handle_request)
+            .is_err());
+        let mut admitted_handle_request = exact.clone();
+        handle
+            .apply_to_request(&mut admitted_handle_request)
+            .unwrap();
+        let mut memory_managed = admitted_handle_request.clone();
+        memory_managed.memory = Some(gen_core::GenerationMemory::default());
+        validate_active_request(&prepared, &memory_managed).unwrap();
+        drop(handle);
+        assert!(validate_active_request(&prepared, &memory_managed).is_err());
     }
 
     /// A declared `WxH` with an empty or short buffer is not a carrier.
@@ -1746,7 +1764,9 @@ pub(crate) mod tests {
         // A weights-free witness reads no artifact, so it must not be able to publish a production
         // string.
         let (_temp, spec) = candle_fixture(None);
-        let free = weights_free_resident_contract(&spec).unwrap();
+        let free = crate::pipeline::route()
+            .weights_free_memory_contract(&spec)
+            .unwrap();
         let free_fingerprint = free.calibration.as_ref().unwrap().fingerprint.clone();
         assert_eq!(free_fingerprint, WEIGHTS_FREE_CALIBRATION_FINGERPRINT);
         assert_ne!(free_fingerprint, published);

@@ -299,9 +299,13 @@ impl<Heavy> StagedPoseCache<Heavy> {
             // Release the previous prompt's heavy phase before encoding a different prompt.
             self.clear();
         }
-        owner.run_request_scoped(
+        let driver = owner.stage_driver(
+            None,
+            crate::krea_component_lifetimes(),
             req.stage_residency,
             false,
+        )?;
+        driver.run_two_phase(
             &req.cancel,
             false,
             progress,

@@ -1002,6 +1002,23 @@ impl QwenEdit {
         references: &[Image],
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
+        self.generate_with_memory_context_with_execution(
+            context,
+            None,
+            req,
+            references,
+            on_progress,
+        )
+    }
+
+    pub(crate) fn generate_with_memory_context_with_execution(
+        &self,
+        context: &MemoryRunContext,
+        execution: Option<&candle_gen::gen_core::PreparedMemoryExecution>,
+        req: &QwenEditRequest,
+        references: &[Image],
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
         let (image, pag) = run_edit_request(
             &self.lifecycle,
             || {
@@ -1028,7 +1045,7 @@ impl QwenEdit {
                     )
                     .map_err(|error| CandleError::Msg(error.to_string()))?;
                     validate_memory_request(context, contract, spec, req, references.len())?;
-                    self.generate_inner(req, references, on_progress)
+                    self.generate_inner_with_execution(req, references, execution, on_progress)
                 })
             },
             || sync_device(&self.device),
@@ -1089,6 +1106,16 @@ impl QwenEdit {
         references: &[Image],
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(Image, Option<candle_gen::gen_core::PagExecutionReport>)> {
+        self.generate_inner_with_execution(req, references, None, on_progress)
+    }
+
+    fn generate_inner_with_execution(
+        &self,
+        req: &QwenEditRequest,
+        references: &[Image],
+        execution: Option<&candle_gen::gen_core::PreparedMemoryExecution>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<(Image, Option<candle_gen::gen_core::PagExecutionReport>)> {
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
@@ -1110,9 +1137,13 @@ impl QwenEdit {
                     .into(),
             ));
         }
-        let (image, actual_steps) = self.residency.run_request_scoped(
+        let driver = self.residency.stage_driver(
+            execution,
+            crate::memory_strategy::qwen_component_lifetimes(),
             stage_residency,
             memory.stream_transformer_blocks,
+        )?;
+        let (image, actual_steps) = driver.run_two_phase(
             &req.cancel,
             false,
             on_progress,
@@ -1573,9 +1604,9 @@ mod tests {
             ));
             spec.prepare_file_sources().unwrap();
         }
-        let contract =
-            crate::memory_strategy::weights_free_memory_strategy_contract("qwen_image_edit", &spec)
-                .unwrap();
+        let contract = crate::route_edit()
+            .weights_free_memory_contract(&spec)
+            .unwrap();
         let context = candle_gen::gen_core::standard_memory_behavior_context(
             &contract,
             candle_gen::gen_core::MemoryStrategy::BoundedAttention,
@@ -1999,11 +2030,9 @@ mod tests {
             validate_memory_artifact_recipe(&user_on_lightning).unwrap(),
             QwenEditArtifactRecipe::LightningWithUserAdapters
         );
-        let composite_contract = crate::memory_strategy::weights_free_memory_strategy_contract(
-            "qwen_image_edit",
-            &user_on_lightning,
-        )
-        .unwrap();
+        let composite_contract = crate::route_edit()
+            .weights_free_memory_contract(&user_on_lightning)
+            .unwrap();
         for strategy in [
             candle_gen::gen_core::MemoryStrategy::Resident,
             candle_gen::gen_core::MemoryStrategy::StagedResidency,
@@ -2043,7 +2072,7 @@ mod tests {
                 &composite_contract,
                 &composite_context,
             );
-            let begin = crate::memory_strategy::registered_begin_request(
+            let begin = crate::memory_strategy::registered_prepare_execution(
                 "qwen_image_edit",
                 &user_on_lightning,
                 &composite_contract,

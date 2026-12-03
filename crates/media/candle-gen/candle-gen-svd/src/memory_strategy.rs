@@ -3,16 +3,19 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use candle_gen::gen_core::{
-    self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBackendRealization,
-    MemoryContractSurfaceSelector, MemoryContractSurfaceSpec, MemoryContractSurfaceTier,
-    MemoryFormulaKind, MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryNumericTier,
-    MemoryParameterRanges, MemoryPhase, MemoryProviderContract, MemoryRequestScope,
-    MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategyCapability, MemoryStrategySupport, Precision,
-    ResidentOnlyMemoryContractRegistration, ResidentRequestMemory, WeightsSource,
+    self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryContractSurfaceSelector,
+    MemoryContractSurfaceTier, MemoryFormulaVariable, MemoryNumericTier, MemoryProviderContract,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, OffloadPolicy, Precision,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
+    RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, WeightsSource,
 };
 use sha2::{Digest, Sha256};
 
@@ -192,8 +195,17 @@ fn component_bytes(path: &Path) -> gen_core::Result<u64> {
     })
 }
 
+struct CapturedSvdArtifacts<'a> {
+    root: &'a Path,
+    revision: String,
+    facts: MemoryAssetFacts,
+    files: Vec<SealedFile>,
+    artifact_identity: String,
+    tier: MemoryNumericTier,
+}
+
 impl PreparedSvdMemory {
-    pub fn prepare(spec: &LoadSpec) -> gen_core::Result<Self> {
+    fn capture_artifacts(spec: &LoadSpec) -> gen_core::Result<CapturedSvdArtifacts<'_>> {
         let root = validate_load_spec(spec)?;
         spec.validate_prepared_file_pins()?;
         let revision = repository_revision(root)?;
@@ -267,8 +279,40 @@ impl PreparedSvdMemory {
             quant: None,
             component_precision_floors: &[],
         };
+        Ok(CapturedSvdArtifacts {
+            root,
+            revision,
+            facts,
+            files,
+            artifact_identity,
+            tier,
+        })
+    }
+
+    pub fn prepare(spec: &LoadSpec) -> gen_core::Result<Self> {
+        let CapturedSvdArtifacts {
+            root,
+            revision,
+            facts,
+            files,
+            artifact_identity,
+            tier,
+        } = Self::capture_artifacts(spec)?;
+        let contract = crate::route().derive_memory_contract_with_overrides(
+            spec,
+            RouteMemoryDerivationMode::Production,
+            RouteMemoryRuntimeFacts {
+                asset_facts: facts,
+                architecture_facts_override: Some(architecture_facts_from_snapshot(
+                    crate::MODEL_ID,
+                    root,
+                    spec,
+                )),
+                ..Default::default()
+            },
+        )?;
         let prepared = Self {
-            contract: build_contract(spec, facts),
+            contract,
             artifact_identity,
             revision,
             tier,
@@ -362,22 +406,16 @@ impl PreparedSvdMemory {
 ///
 /// A weights-free contract — no materialized snapshot directory — publishes
 /// `MemoryArchitectureFacts::default()`.
-fn architecture_facts(spec: &LoadSpec) -> gen_core::MemoryArchitectureFacts {
-    gen_core::standard_architecture_facts(&MEMORY_PROFILE, crate::MODEL_ID, spec)
+pub(crate) fn snapshot_architecture_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::resolved_snapshot_root(spec)
+        .map(|root| architecture_facts_from_snapshot(provider_id, root, spec))
+        .unwrap_or_default()
 }
 
-/// The Candle SVD memory profile (sc-27307). Admission stays provider-owned: [`safety_check`]
-/// validates against the [`PreparedSvdMemory`] receipt (its sealed tier and identity), which the
-/// profile's contract/context/tier hooks cannot carry. The profile owns the snapshot-guarded
-/// architecture facts.
-const MEMORY_PROFILE: gen_core::ProviderMemoryProfile = gen_core::ProviderMemoryProfile {
-    architecture: Some(gen_core::MemoryArchitectureSource::Snapshot(
-        architecture_facts_from_snapshot,
-    )),
-    ..gen_core::ProviderMemoryProfile::STANDARD
-};
-
-fn architecture_facts_from_snapshot(
+pub(crate) fn architecture_facts_from_snapshot(
     _provider_id: &str,
     _root: &std::path::Path,
     _spec: &LoadSpec,
@@ -417,100 +455,100 @@ fn architecture_facts_from_snapshot(
     }
 }
 
-fn build_contract(spec: &LoadSpec, facts: MemoryAssetFacts) -> MemoryProviderContract {
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: architecture_facts(spec),
-        provider_id: crate::MODEL_ID.to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
+const SVD_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: OffloadPolicy::Resident,
+        load_shape: LoadShape::DeferredMaterialization,
+    },
+];
+
+const SVD_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::FrameCount,
+    MemoryFormulaVariable::BatchCount,
+];
+
+/// Pure route-level Resident-only memory specification attached to `svd_xt`.
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: true,
+        surface_universe: RouteMemorySurfaceUniverse::Custom(SVD_SURFACE_SELECTORS),
+        backend: RouteMemoryBackendSpec::CandleCuda {
             device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: false,
-            block_materialization: gen_core::MemoryWindowMaterialization::DeviceFormatTransfer,
+            host_backed_weights: RouteCudaCapabilityMode::Always,
+            host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
+            window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
         },
-        strategies: MemoryStrategy::ALL
-            .into_iter()
-            .map(|strategy| MemoryStrategyCapability {
-                strategy,
-                support: if strategy == MemoryStrategy::Resident {
-                    MemoryStrategySupport::Implemented
-                } else {
-                    MemoryStrategySupport::Missing
-                },
-                parameters: MemoryParameterRanges::default(),
-            })
-            .collect(),
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: Vec::new(),
-        default_engagement_exclusions: Vec::new(),
+        staged_residency: RouteStagedResidencyMode::Unsupported,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
         resident_request_memory: ResidentRequestMemory::ExplicitResident,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            decode_tiling: false,
-            attention_chunking: false,
-            transformer_window_materialization: false,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: SVD_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
         },
-        formula: MemoryFormulaKind::PhaseEnvelope {
-            phases,
-            variables: vec![
-                MemoryFormulaVariable::AssetBytes,
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::FrameCount,
-                MemoryFormulaVariable::BatchCount,
-            ],
+        calibration: RouteCalibrationSpec::default(),
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: Some(Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: false,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
         },
-        calibration: None,
-        asset_facts: facts,
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
     }
+}
+
+pub(crate) fn validate_load(_provider_id: &str, spec: &LoadSpec) -> gen_core::Result<()> {
+    validate_load_spec(spec).map(|_| ())
+}
+
+pub(crate) fn runtime_facts(
+    _provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let captured = PreparedSvdMemory::capture_artifacts(spec)?;
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: captured.facts,
+        architecture_facts_override: Some(architecture_facts_from_snapshot(
+            crate::MODEL_ID,
+            captured.root,
+            spec,
+        )),
+        ..Default::default()
+    })
 }
 
 pub fn memory_strategy_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
     PreparedSvdMemory::prepare(spec).map(|prepared| prepared.contract)
-}
-
-/// Weights-free registry proof for the deliberately dense, resident-only SVD-XT surface.
-/// Production admission still uses [`memory_strategy_contract`] and its sealed physical facts.
-fn weights_free_resident_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    if spec.precision != Precision::Bf16
-        || spec.quantize.is_some()
-        || spec.offload_policy != gen_core::OffloadPolicy::Resident
-    {
-        return Err(gen_core::Error::Unsupported(format!(
-            "{}: resident witness only covers the dense bf16 catalog surface",
-            crate::MODEL_ID
-        )));
-    }
-    Ok(build_contract(spec, MemoryAssetFacts::default()))
-}
-
-fn resident_only_surface_specs() -> Vec<MemoryContractSurfaceSpec> {
-    [
-        LoadShape::EagerMaterialization,
-        LoadShape::DeferredMaterialization,
-    ]
-    .into_iter()
-    .map(|load_shape| MemoryContractSurfaceSpec {
-        selector: MemoryContractSurfaceSelector {
-            tier: MemoryContractSurfaceTier::Bf16,
-            offload_policy: gen_core::OffloadPolicy::Resident,
-            load_shape,
-        },
-        spec: LoadSpec::new(WeightsSource::Dir(
-            "/__sceneworks_memory_contract_surface__".into(),
-        ))
-        .with_offload_policy(gen_core::OffloadPolicy::Resident)
-        .with_load_shape(load_shape),
-    })
-    .collect()
 }
 
 fn one_reference(request: &GenerationRequest) -> gen_core::Result<&gen_core::Image> {
@@ -715,31 +753,19 @@ pub fn validate_active_request(
     })
 }
 
-struct SvdRequestScope {
-    core: candle_gen::request_scope::CandleRequestScopeCore,
-    prepared: PreparedSvdMemory,
-    evidence_revision: String,
+#[derive(Default)]
+struct ActiveSvdEvidenceGuard {
     armed: bool,
 }
 
-impl Drop for SvdRequestScope {
-    fn drop(&mut self) {
+impl ActiveSvdEvidenceGuard {
+    fn arm(&mut self, evidence: String) -> gen_core::Result<()> {
         if self.armed {
-            ACTIVE_EVIDENCE.with(|active| *active.borrow_mut() = None);
-        }
-    }
-}
-
-impl MemoryRequestScope for SvdRequestScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        let actual = request_evidence_revision(&self.prepared, request)?;
-        if actual != self.evidence_revision {
             return Err(gen_core::Error::Unsupported(format!(
-                "{}: request axes crossed after admission",
+                "{}: SVD request guard is already armed",
                 crate::MODEL_ID
             )));
         }
-        self.core.configure_request(request)?;
         ACTIVE_EVIDENCE.with(|active| {
             if active.borrow().is_some() {
                 return Err(gen_core::Error::Unsupported(format!(
@@ -747,50 +773,63 @@ impl MemoryRequestScope for SvdRequestScope {
                     crate::MODEL_ID
                 )));
             }
-            *active.borrow_mut() = Some(actual);
+            *active.borrow_mut() = Some(evidence);
             Ok(())
         })?;
         self.armed = true;
         Ok(())
     }
 
-    candle_gen::gen_core::delegate_memory_request_scope!(core);
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> gen_core::Result<()> {
-        let result = self.core.finish(outcome);
+    fn clear(&mut self) {
         if self.armed {
             ACTIVE_EVIDENCE.with(|active| *active.borrow_mut() = None);
             self.armed = false;
         }
-        result
     }
 }
 
-pub fn begin_request<'a>(
-    prepared: &'a PreparedSvdMemory,
+impl Drop for ActiveSvdEvidenceGuard {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+pub fn prepare_execution(
+    prepared: &PreparedSvdMemory,
     device: candle_gen::candle_core::Device,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope + 'a>>> {
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     validate_context(prepared, context)?;
-    let mut config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+    let sync_device = device.clone();
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
         crate::MODEL_ID,
         device,
-        context.geometry,
-        prepared.contract.generation_memory(&context.selection),
-        false,
-        0,
-        |_pid, _edge, _overlap| {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: bounded decode is Missing",
+        &prepared.contract,
+        context,
+    )?
+    .with_default_frames(context.geometry.frames)
+    .with_transformer_blocks(0)?;
+    let active_guard = Arc::new(Mutex::new(ActiveSvdEvidenceGuard::default()));
+    let prepared_for_apply = prepared.clone();
+    let evidence_for_apply = context.evidence_revision.clone();
+    let guard_for_apply = Arc::clone(&active_guard);
+    let plan = plan.with_on_apply(move |_execution, request| {
+        let actual = request_evidence_revision(&prepared_for_apply, request)?;
+        if actual != evidence_for_apply {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{}: request axes crossed after admission",
                 crate::MODEL_ID
-            )))
-        },
-    )?;
-    config.default_frames = context.geometry.frames;
-    Ok(Some(Box::new(SvdRequestScope {
-        core: candle_gen::request_scope::CandleRequestScopeCore::new(config),
-        prepared: prepared.clone(),
-        evidence_revision: context.evidence_revision.clone(),
-        armed: false,
+            )));
+        }
+        candle_gen::lock_recover(&guard_for_apply).arm(actual)
+    });
+    Ok(Some(plan.into_handle_with_action(move |_| {
+        let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
+        )
+        .map_err(candle_gen::gen_core::Error::from);
+        candle_gen::lock_recover(&active_guard).clear();
+        sync
     })))
 }
 
@@ -809,17 +848,12 @@ pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
     },
 };
 
-pub const RESIDENT_ONLY_WITNESS: ResidentOnlyMemoryContractRegistration =
-    ResidentOnlyMemoryContractRegistration {
-        provider_id: crate::MODEL_ID,
-        contract: weights_free_resident_contract,
-        surface_specs: resident_only_surface_specs,
-    };
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_gen::gen_core::{Conditioning, Image, MemoryStrategySupport, OffloadPolicy, Quant};
+    use candle_gen::gen_core::{
+        Conditioning, Image, MemoryRunOutcome, MemoryStrategySupport, OffloadPolicy, Quant,
+    };
 
     fn write_safetensors(path: &Path, shape: &[usize], fp16: bool) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1092,10 +1126,11 @@ mod tests {
 
     #[test]
     fn weights_free_witness_covers_only_dense_resident_load_shapes() {
-        let surfaces = resident_only_surface_specs();
+        let route = crate::route();
+        let surfaces = route.memory_contract_surface_specs().unwrap();
         assert_eq!(surfaces.len(), 2);
         for surface in surfaces {
-            let contract = weights_free_resident_contract(&surface.spec).unwrap();
+            let contract = route.weights_free_memory_contract(&surface.spec).unwrap();
             assert_eq!(contract.provider_id, crate::MODEL_ID);
             assert_eq!(contract.asset_facts, MemoryAssetFacts::default());
             assert!(contract.conformance_errors().is_empty());
@@ -1113,11 +1148,14 @@ mod tests {
                 "/__sceneworks_memory_contract_surface__".into(),
             ))
         };
-        assert!(weights_free_resident_contract(&witness_spec().with_quant(Quant::Q4)).is_err());
-        assert!(weights_free_resident_contract(
-            &witness_spec().with_offload_policy(OffloadPolicy::Sequential)
-        )
-        .is_err());
+        assert!(route
+            .weights_free_memory_contract(&witness_spec().with_quant(Quant::Q4))
+            .is_err());
+        assert!(route
+            .memory_contract_for_route(
+                &witness_spec().with_offload_policy(OffloadPolicy::Sequential)
+            )
+            .is_err());
     }
 
     /// AC (epic SC-22657, E2): the SVD contract publishes the architecture axes of the config the
@@ -1126,7 +1164,23 @@ mod tests {
     #[test]
     fn architecture_facts_match_the_loader_config_and_pass_conformance() {
         let (_tmp, spec) = fixture();
-        let contract = build_contract(&spec, MemoryAssetFacts::default());
+        let contract = crate::route()
+            .derive_memory_contract_with_overrides(
+                &spec,
+                RouteMemoryDerivationMode::Production,
+                RouteMemoryRuntimeFacts {
+                    architecture_facts_override: Some(architecture_facts_from_snapshot(
+                        crate::MODEL_ID,
+                        match &spec.weights {
+                            WeightsSource::Dir(root) => root,
+                            WeightsSource::File(path) => path,
+                        },
+                        &spec,
+                    )),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert_eq!(
             contract.architecture_facts,
             gen_core::MemoryArchitectureFacts {
@@ -1155,8 +1209,9 @@ mod tests {
         gen_core_testkit::assert_memory_contract_facts_conform(&contract);
 
         // The registry surface names a sentinel that is not on disk.
-        for surface in resident_only_surface_specs() {
-            let weights_free = weights_free_resident_contract(&surface.spec).unwrap();
+        let route = crate::route();
+        for surface in route.memory_contract_surface_specs().unwrap() {
+            let weights_free = route.weights_free_memory_contract(&surface.spec).unwrap();
             assert!(weights_free.architecture_facts.is_empty());
         }
     }
@@ -1318,5 +1373,86 @@ mod tests {
         let mut crossed_repo = spec.clone();
         crossed_repo.weights = WeightsSource::Dir(decoy_root);
         assert!(PreparedSvdMemory::prepare(&crossed_repo).is_err());
+    }
+
+    #[test]
+    fn prepare_execution_arms_and_clears_active_evidence_on_finish_and_drop() {
+        let (_tmp, spec) = fixture();
+        let prepared = PreparedSvdMemory::prepare(&spec).unwrap();
+        let mut req = request();
+        let mut context = gen_core::MemoryRunContext {
+            selection: prepared
+                .contract
+                .representative_selection(MemoryStrategy::Resident, prepared.numeric_tier(), false)
+                .unwrap(),
+            optimization_authority: gen_core::MemoryOptimizationAuthority::Resident,
+            calibration_abi: gen_core::MEMORY_CALIBRATION_ABI,
+            calibration_fingerprint: String::new(),
+            load_shape: prepared.contract.load_shape,
+            mode: gen_core::MemoryMode::Other("image_to_video".into()),
+            has_reference: true,
+            use_pid: false,
+            has_phases: false,
+            geometry: gen_core::MemoryGeometry {
+                width: req.width,
+                height: req.height,
+                frames: req.frames.unwrap(),
+                batch: req.count,
+                reference_count: 1,
+            },
+            reference_resources: None,
+            overlay: None,
+            budget: gen_core::MemoryBudget {
+                total_bytes: 8192,
+                committed_bytes: 512,
+                reclaimable_bytes: 128,
+                reserved_headroom_bytes: 256,
+            },
+            predicted_peak_bytes: 2048,
+            cache_state: gen_core::MemoryCacheState::Cold,
+            evidence_revision: request_evidence_revision(&prepared, &req).unwrap(),
+            low_res_start: None,
+        };
+
+        let mut handle =
+            prepare_execution(&prepared, candle_gen::candle_core::Device::Cpu, &context)
+                .unwrap()
+                .unwrap();
+        // Crossed request axes refuse before arming TLS.
+        let mut crossed_req = req.clone();
+        crossed_req.seed = Some(999);
+        assert!(handle.apply_to_request(&mut crossed_req).is_err());
+        assert!(ACTIVE_EVIDENCE.with(|a| a.borrow().is_none()));
+
+        handle.apply_to_request(&mut req).unwrap();
+        assert!(ACTIVE_EVIDENCE.with(|a| a.borrow().is_some()));
+        // Validating active request succeeds when request carries memory; another concurrent
+        // preparation cannot arm while active.
+        let mut active_req = req.clone();
+        active_req.memory = Some(gen_core::GenerationMemory::default());
+        validate_active_request(&prepared, &active_req).unwrap();
+        let mut second =
+            prepare_execution(&prepared, candle_gen::candle_core::Device::Cpu, &context)
+                .unwrap()
+                .unwrap();
+        assert!(second.apply_to_request(&mut req).is_err());
+        drop(second);
+        // Dropping the unarmed second handle must not clear the first handle's armed evidence.
+        assert!(ACTIVE_EVIDENCE.with(|a| a.borrow().is_some()));
+
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
+        assert!(ACTIVE_EVIDENCE.with(|a| a.borrow().is_none()));
+
+        // Drop cleanup clears TLS when finish() is skipped.
+        context.evidence_revision = request_evidence_revision(&prepared, &req).unwrap();
+        {
+            let mut drop_handle =
+                prepare_execution(&prepared, candle_gen::candle_core::Device::Cpu, &context)
+                    .unwrap()
+                    .unwrap();
+            drop_handle.apply_to_request(&mut req).unwrap();
+            assert!(ACTIVE_EVIDENCE.with(|a| a.borrow().is_some()));
+        }
+        assert!(ACTIVE_EVIDENCE.with(|a| a.borrow().is_none()));
     }
 }

@@ -7,15 +7,21 @@ use std::sync::{Arc, Mutex};
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::snapshot_inventory::hex_lower;
 use candle_gen::gen_core::{
-    self, GenerationMemory, GenerationRequest, LoadSpec, MemoryAssetFacts,
-    MemoryBackendRealization, MemoryCalibrationIdentity, MemoryComponentKind,
-    MemoryComponentResidency, MemoryFormulaKind, MemoryFormulaVariable, MemoryGeometry,
-    MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier, MemoryParameterRanges, MemoryPhase,
-    MemoryPrerequisiteScope, MemoryProviderContract, MemoryRequestScope, MemoryResidentComponent,
-    MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategyPrerequisite, MemoryStrategySupport, MemoryWindowMaterialization, Precision,
-    TransformerComponent, WeightsSource,
+    self, GenerationMemory, GenerationRequest, LoadSpec, MemoryAssetFacts, MemoryComponentKind,
+    MemoryComponentResidency, MemoryFormulaVariable, MemoryGeometry, MemoryMode, MemoryNumericTier,
+    MemoryPrerequisiteScope, MemoryProviderContract, MemoryResidentComponent, MemoryRunContext,
+    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, Precision,
+    PreparedMemoryExecution, ResidentRequestMemory, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePrerequisiteEdge,
+    RoutePrerequisiteEmission, RouteStagedResidencyMode, RouteSynchronizedPhaseRelease,
+    RouteWindowOverlayPolicy, RouteWindowSequentialOffload, TransformerComponent, WeightsSource,
 };
+#[cfg(test)]
+use candle_gen::gen_core::{MemoryFormulaKind, MemoryPhase};
 use sha2::{Digest, Sha256};
 
 pub const BASE_REPOSITORY: &str = "Efficient-Large-Model/Sana_1600M_1024px_diffusers";
@@ -125,7 +131,15 @@ pub struct SanaLoadSeal {
 }
 
 impl SanaLoadSeal {
-    pub fn capture(variant: SanaVariant, spec: &LoadSpec) -> gen_core::Result<Self> {
+    fn capture_facts(
+        variant: SanaVariant,
+        spec: &LoadSpec,
+    ) -> gen_core::Result<(
+        PathBuf,
+        Vec<PathBuf>,
+        Vec<gen_core::PinnedWeightsFile>,
+        RouteMemoryRuntimeFacts,
+    )> {
         validate_load_spec(variant, spec)?;
         let WeightsSource::Dir(root) = &spec.weights else {
             unreachable!()
@@ -137,10 +151,70 @@ impl SanaLoadSeal {
             .iter()
             .map(gen_core::PinnedWeightsFile::pin)
             .collect::<gen_core::Result<Vec<_>>>()?;
-        let contract = build_contract(variant, spec, root, &files)?;
+        let (conditioning, transformer, decoder) = selected_component_bytes(variant, root)?;
+        let mut assembly = Sha256::new();
+        assembly.update(variant.repository().as_bytes());
+        assembly.update(variant.revision().as_bytes());
+        assembly.update(match variant {
+            SanaVariant::Base => b"true-cfg-negative-prompt" as &[u8],
+            SanaVariant::Sprint => b"cfg-free-embedded-guidance" as &[u8],
+        });
+        for pin in &files {
+            assembly.update(pin.loader_path().to_string_lossy().as_bytes());
+            assembly.update(pin.content_or_identity_digest());
+        }
+        let receipt_id = format!(
+            "{PHYSICAL_RECEIPT_PREFIX}{}",
+            hex_lower(&assembly.finalize())
+        );
+        let resident_components = if transformer == 0 {
+            Vec::new()
+        } else {
+            vec![MemoryResidentComponent {
+                id: receipt_id,
+                kind: MemoryComponentKind::TransformerSubStack(TransformerComponent::Dit),
+                resident_bytes: transformer,
+                bounded_by: Some(MemoryStrategy::StagedResidency),
+                residency: MemoryComponentResidency::WholeRender,
+            }]
+        };
+        let runtime = RouteMemoryRuntimeFacts {
+            asset_facts: MemoryAssetFacts {
+                base_bytes: conditioning
+                    .saturating_add(transformer)
+                    .saturating_add(decoder),
+                conditioning_bytes: conditioning,
+                transformer_bytes: transformer,
+                decoder_bytes: decoder,
+                overlay_bytes: 0,
+            },
+            resident_components,
+            replace_resident_components: true,
+            include_overlay_variable: None,
+            calibration_override: None,
+            streamable_override: None,
+            phase_facts_override: None,
+            architecture_facts_override: Some(architecture_facts_from_snapshot(
+                variant.provider_id(),
+                root,
+                spec,
+            )),
+            resolved_quant_override: None,
+        };
+        Ok((std::path::absolute(root)?, paths, files, runtime))
+    }
+
+    pub fn capture(variant: SanaVariant, spec: &LoadSpec) -> gen_core::Result<Self> {
+        let (root, paths, files, runtime) = Self::capture_facts(variant, spec)?;
+        let contract = crate::model::route_for_id(variant.provider_id())?
+            .derive_memory_contract_with_overrides(
+                spec,
+                RouteMemoryDerivationMode::Production,
+                runtime,
+            )?;
         let seal = Self {
             variant,
-            root: std::path::absolute(root)?,
+            root,
             paths,
             files,
             contract,
@@ -327,59 +401,142 @@ fn validate_loader_tensor_formats(variant: SanaVariant, root: &Path) -> gen_core
     selected_component_bytes(variant, root).map(|_| ())
 }
 
-/// Whether this load can actually execute [`MemoryStrategy::BoundedTransformerResidency`].
-///
-/// Block windowing runs through [`crate::transformer::SanaTransformer::from_files_windowed`], which
-/// pins every transformer shard with `PinnedWeightsFile::pin` and **re-opens** it once per denoise
-/// forward to materialize the selected block window. An eager load has already bulk-materialized the
-/// stack and holds no re-openable pinned files, so the rung is not executable there and must not be
-/// advertised as `Implemented`. Mirrors `candle-gen-qwen-image` and `candle-gen-sensenova`.
-fn streamable(spec: &LoadSpec) -> bool {
-    matches!(
-        spec.load_shape,
-        gen_core::LoadShape::DeferredMaterialization
-    ) && matches!(spec.weights, WeightsSource::Dir(_))
+const SANA_DECODE_TILE_EDGES: &[u32] = &[DECODE_TILE_EDGE];
+const SANA_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const SANA_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+const SANA_PREREQUISITES: &[RoutePrerequisiteEdge] = &[
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedDecode,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedAttention,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    },
+    RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedTransformerResidency,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::WhenStrategyImplemented,
+    },
+];
+const SANA_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::AttentionChunkSize,
+    MemoryFormulaVariable::TransformerWindowSize,
+];
+
+/// Route-level memory contract specification for `sana_1600m` / `sana_sprint_1600m`.
+pub(crate) fn memory_contract_spec(variant: SanaVariant) -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::Bf16Only,
+        backend: RouteMemoryBackendSpec::CANDLE_STREAMABLE,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: SANA_DECODE_TILE_EDGES,
+            overlaps: SANA_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: SANA_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: SANA_PREREQUISITES,
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::AlwaysComponentPhaseEnvelope,
+            base_variables: SANA_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Template {
+                template: "sana-candle-dense-{route}-weights-free-conformance-v1",
+                route_label: route_label(variant),
+                pins: &[],
+            },
+            production_default: RouteCalibrationSource::Template {
+                template: "sana-candle-dense-{route}-full-ladder-v1",
+                route_label: route_label(variant),
+                pins: &[],
+            },
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: true,
+            required_precision: Some(Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: false,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
 }
 
-fn build_contract(
-    variant: SanaVariant,
+pub(crate) fn snapshot_architecture_facts(
+    provider_id: &str,
     spec: &LoadSpec,
-    root: &Path,
-    files: &[gen_core::PinnedWeightsFile],
-) -> gen_core::Result<MemoryProviderContract> {
-    let (conditioning, transformer, decoder) = selected_component_bytes(variant, root)?;
-    let mut assembly = Sha256::new();
-    assembly.update(variant.repository().as_bytes());
-    assembly.update(variant.revision().as_bytes());
-    assembly.update(match variant {
-        SanaVariant::Base => b"true-cfg-negative-prompt" as &[u8],
-        SanaVariant::Sprint => b"cfg-free-embedded-guidance" as &[u8],
-    });
-    for pin in files {
-        assembly.update(pin.loader_path().to_string_lossy().as_bytes());
-        assembly.update(pin.content_or_identity_digest());
-    }
-    Ok(assemble_contract(
-        variant,
-        spec,
-        format!(
-            "{PHYSICAL_RECEIPT_PREFIX}{}",
-            hex_lower(&assembly.finalize())
-        ),
-        Some(MemoryCalibrationIdentity::new(
-            production_calibration_fingerprint(variant),
-            spec.load_shape,
-        )),
-        MemoryAssetFacts {
-            base_bytes: conditioning
-                .saturating_add(transformer)
-                .saturating_add(decoder),
-            conditioning_bytes: conditioning,
-            transformer_bytes: transformer,
-            decoder_bytes: decoder,
-            overlay_bytes: 0,
-        },
-    ))
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::resolved_snapshot_root(spec)
+        .map(|root| architecture_facts_from_snapshot(provider_id, root, spec))
+        .unwrap_or_default()
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let variant = match provider_id {
+        crate::MODEL_ID => SanaVariant::Base,
+        crate::SPRINT_MODEL_ID => SanaVariant::Sprint,
+        _ => {
+            return Err(gen_core::Error::Unsupported(format!(
+                "unknown SANA provider '{provider_id}'"
+            )))
+        }
+    };
+    SanaLoadSeal::capture_facts(variant, spec).map(|(_, _, _, runtime)| runtime)
 }
 
 /// The route label the identity strings carry.
@@ -394,38 +551,15 @@ const fn route_label(variant: SanaVariant) -> &'static str {
 /// `sana-candle-dense-{base|sprint}-full-ladder-v1`, the strings the SceneWorks manifest declares.
 /// The lane loads exactly one tier (`validate_load_spec` refuses `quantize = Some(_)`), so the
 /// tier is spelled `dense` rather than carried as an axis.
+#[cfg(test)]
 pub fn production_calibration_fingerprint(variant: SanaVariant) -> String {
-    let Some(table) = MEMORY_PROFILE.fingerprint else {
-        unreachable!("the Candle SANA profile declares its fingerprint table")
-    };
-    table.render(route_label(variant), "dense")
+    format!("sana-candle-dense-{}-full-ladder-v1", route_label(variant))
 }
-
-/// The Candle SANA production fingerprint spelling: one dense tier per route.
-const FINGERPRINTS: gen_core::MemoryFingerprintTable = gen_core::MemoryFingerprintTable {
-    template: "sana-candle-{tier}-{route}-full-ladder-v1",
-    routes: &[
-        (crate::MODEL_ID, route_label(SanaVariant::Base)),
-        (crate::SPRINT_MODEL_ID, route_label(SanaVariant::Sprint)),
-    ],
-    pins: &[],
-};
-
-/// The Candle SANA memory profile (sc-27307). Admission, fixtures and `begin_request` stay
-/// provider-owned: they run through the sealed snapshot and the stateful [`AdmissionRegistry`],
-/// which the profile's contract/context/tier hooks cannot carry. The profile owns the fingerprint
-/// spelling and the snapshot-guarded architecture facts.
-const MEMORY_PROFILE: gen_core::ProviderMemoryProfile = gen_core::ProviderMemoryProfile {
-    fingerprint: Some(FINGERPRINTS),
-    architecture: Some(gen_core::MemoryArchitectureSource::Snapshot(
-        architecture_facts_from_snapshot,
-    )),
-    ..gen_core::ProviderMemoryProfile::STANDARD
-};
 
 /// The weights-free registry-conformance identity: the same route in a namespace that can never
 /// collide with [`production_calibration_fingerprint`], so a fixture contract can never be mistaken
 /// for measured evidence of the load it describes.
+#[cfg(test)]
 pub fn weights_free_calibration_fingerprint(variant: SanaVariant) -> String {
     format!(
         "sana-candle-dense-{}-weights-free-conformance-v1",
@@ -433,54 +567,10 @@ pub fn weights_free_calibration_fingerprint(variant: SanaVariant) -> String {
     )
 }
 
-/// The registry-only, weights-free contract: the exact route declaration the sealed contract
-/// publishes, with zero asset facts injected and no filesystem traversal.
-///
-/// The physical receipt is deliberately absent rather than synthesized — it is a digest OF the
-/// pinned assets, and a stand-in would be a machine-independent-looking value standing for facts
-/// nobody measured. The route stays distinguishable through `contract.calibration`, which is keyed
-/// on the variant — in the [`weights_free_calibration_fingerprint`] namespace, never the production
-/// one, so this contract cannot be filed as evidence of a real load.
-pub fn weights_free_contract(
-    variant: SanaVariant,
-    spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    validate_load_spec(variant, spec)?;
-    Ok(assemble_contract(
-        variant,
-        spec,
-        String::new(),
-        Some(MemoryCalibrationIdentity::new(
-            weights_free_calibration_fingerprint(variant),
-            spec.load_shape,
-        )),
-        MemoryAssetFacts::default(),
-    ))
-}
-
 /// Activation dtype the loaded SANA pipeline computes in. `pipeline.rs` coerces the trunk, the
 /// DC-AE and the gemma-2-2b-it caption encoder to `DType::F32` on load — the parity precision and
 /// the dense-GEMM-safe path — so this is the provider's real activation width.
 const ACTIVATION_DTYPE: candle_gen::candle_core::DType = candle_gen::candle_core::DType::F32;
-
-/// Architecture axes for one SANA variant (epic SC-22657, E2).
-///
-/// The loader never parses `transformer/config.json`: `SanaTransformer::from_weights` is handed the
-/// hardcoded [`crate::config::SanaTransformerConfig`] the variant selects, and the decoder is built
-/// from [`crate::config::DcAeConfig::sana_f32c32`]. Reading those same declarations keeps the
-/// published geometry identical to the model actually built. Base and Sprint share the Linear-DiT
-/// backbone byte-for-byte — Sprint differs only in `guidance_embeds` / `qk_norm` — so the trunk
-/// axes are the same for both, and the variant is still threaded through rather than assumed.
-///
-/// `vae_spatial_scale` comes from the DC-AE's own [`DcAeConfig::spatial_compression`] (x32), not
-/// from a KL-VAE stage list: SANA's autoencoder is a deep-compression autoencoder whose deepest
-/// stage carries no resample, which is exactly why the shared `spatial_scale_from_stages` helper
-/// would read it wrong. `vae_temporal_scale` stays `None` — the DC-AE is an **image**
-/// autoencoder with no temporal axis, and a structurally absent axis is declared absent, never
-/// zero (E2).
-fn architecture_facts(variant: SanaVariant, spec: &LoadSpec) -> gen_core::MemoryArchitectureFacts {
-    gen_core::standard_architecture_facts(&MEMORY_PROFILE, variant.provider_id(), spec)
-}
 
 fn architecture_facts_from_snapshot(
     provider_id: &str,
@@ -515,110 +605,6 @@ fn architecture_facts_from_snapshot(
         vae_temporal_scale: None,
         activation_dtype_width: af::dtype_width(ACTIVATION_DTYPE),
     }
-}
-
-fn assemble_contract(
-    variant: SanaVariant,
-    spec: &LoadSpec,
-    receipt: String,
-    calibration: Option<MemoryCalibrationIdentity>,
-    asset_facts: MemoryAssetFacts,
-) -> MemoryProviderContract {
-    let transformer = asset_facts.transformer_bytes;
-    let streamable = streamable(spec);
-    let mut contract = MemoryProviderContract::compatibility_default(
-        variant.provider_id(),
-        MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: streamable,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-    );
-    contract.load_shape = spec.load_shape;
-    contract.architecture_facts = architecture_facts(variant, spec);
-    for capability in &mut contract.strategies {
-        capability.support =
-            if capability.strategy == MemoryStrategy::BoundedTransformerResidency && !streamable {
-                MemoryStrategySupport::Missing
-            } else {
-                MemoryStrategySupport::Implemented
-            };
-        capability.parameters = match capability.strategy {
-            MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                decode_tile_edges: vec![DECODE_TILE_EDGE],
-                decode_overlaps: vec![DECODE_OVERLAP],
-                ..Default::default()
-            },
-            MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                attention_chunk_sizes: ATTENTION_CHUNK_SIZES.to_vec(),
-                ..Default::default()
-            },
-            MemoryStrategy::BoundedTransformerResidency if streamable => MemoryParameterRanges {
-                transformer_window_sizes: TRANSFORMER_WINDOW_SIZES.to_vec(),
-                transformer_window_components: vec![TransformerComponent::Dit],
-                ..Default::default()
-            },
-            _ => MemoryParameterRanges::default(),
-        };
-    }
-    contract.additional_prerequisites = [
-        MemoryStrategy::BoundedDecode,
-        MemoryStrategy::BoundedAttention,
-        MemoryStrategy::BoundedTransformerResidency,
-    ]
-    .into_iter()
-    .filter(|strategy| streamable || *strategy != MemoryStrategy::BoundedTransformerResidency)
-    .map(|strategy| {
-        (
-            strategy,
-            MemoryStrategyPrerequisite::Rung {
-                rung: MemoryStrategy::StagedResidency,
-                scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-            },
-        )
-    })
-    .collect();
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        decode_tiling: true,
-        attention_chunking: true,
-        transformer_window_materialization: streamable,
-    };
-    contract.formula = MemoryFormulaKind::ComponentPhaseEnvelope {
-        phases: contract.lifecycle.phases.clone(),
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-            MemoryFormulaVariable::DecodeTileArea,
-            MemoryFormulaVariable::AttentionChunkSize,
-            MemoryFormulaVariable::TransformerWindowSize,
-        ],
-        // A resident component must declare non-zero bytes, so the weights-free fixture — which
-        // injects zero asset facts by construction — publishes none. The physical receipt it would
-        // have carried is an asset digest and has no meaning without the assets.
-        resident_components: if transformer == 0 {
-            Vec::new()
-        } else {
-            vec![MemoryResidentComponent {
-                id: receipt,
-                kind: MemoryComponentKind::TransformerSubStack(TransformerComponent::Dit),
-                resident_bytes: transformer,
-                bounded_by: Some(MemoryStrategy::StagedResidency),
-                residency: MemoryComponentResidency::WholeRender,
-            }]
-        },
-    };
-    contract.calibration = calibration;
-    contract.asset_facts = asset_facts;
-    contract
 }
 
 pub fn resolved_numeric_tier() -> MemoryNumericTier {
@@ -792,7 +778,7 @@ impl AdmissionRegistry {
     pub fn clear(&self) {
         candle_gen::lock_recover(&self.state).approved = None;
     }
-    fn begin(
+    fn begin_execution(
         &self,
         contract: &MemoryProviderContract,
         context: &MemoryRunContext,
@@ -800,21 +786,23 @@ impl AdmissionRegistry {
         let mut state = candle_gen::lock_recover(&self.state);
         if state.active.is_some() {
             return Err(gen_core::Error::Unsupported(format!(
-                "{}: another request scope is active",
+                "{}: another request is active",
                 self.provider_id
             )));
         }
-        let approved = state.approved.take().ok_or_else(|| {
-            gen_core::Error::Unsupported(format!(
-                "{}: request skipped safety approval",
-                self.provider_id
-            ))
-        })?;
-        if approved != *context || contract.provider_id != self.provider_id {
+        if contract.provider_id != self.provider_id {
             return Err(gen_core::Error::Unsupported(format!(
                 "{}: crossed or changed safety context",
                 self.provider_id
             )));
+        }
+        if let Some(approved) = state.approved.take() {
+            if approved != *context {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: crossed or changed safety context",
+                    self.provider_id
+                )));
+            }
         }
         state.next = state.next.wrapping_add(1).max(1);
         let token = state.next;
@@ -827,16 +815,23 @@ impl AdmissionRegistry {
         });
         Ok(token)
     }
-    fn configure(&self, token: u64, request: &GenerationRequest) -> gen_core::Result<()> {
+    fn configure_execution(
+        &self,
+        token: u64,
+        execution: &PreparedMemoryExecution,
+        request: &GenerationRequest,
+    ) -> gen_core::Result<()> {
         let mut state = candle_gen::lock_recover(&self.state);
         let active = state.active.as_mut().ok_or_else(|| {
-            gen_core::Error::Unsupported(format!("{}: inactive request scope", self.provider_id))
+            gen_core::Error::Unsupported(format!("{}: inactive execution guard", self.provider_id))
         })?;
-        let binding = Binding::new(request);
+        let effective_memory = execution.effective_memory_for(request);
+        let mut binding = Binding::new(request);
+        binding.memory = effective_memory;
         if active.token != token
-            || active.binding.is_some()
+            || active.consumed
             || binding.geometry != active.context.geometry
-            || binding.memory != active.expected
+            || !GenerationMemory::ladder_eq(effective_memory.as_ref(), active.expected.as_ref())
         {
             return Err(gen_core::Error::Unsupported(format!(
                 "{}: stale or changed request",
@@ -848,9 +843,7 @@ impl AdmissionRegistry {
     }
     pub fn consume(&self, request: &GenerationRequest) -> gen_core::Result<()> {
         let mut state = candle_gen::lock_recover(&self.state);
-        let constrained = request
-            .memory
-            .is_some_and(|memory| memory != GenerationMemory::default());
+        let constrained = !GenerationMemory::ladder_eq(request.memory.as_ref(), None);
         let Some(active) = state.active.as_mut() else {
             return if constrained {
                 Err(gen_core::Error::Unsupported(format!(
@@ -870,22 +863,6 @@ impl AdmissionRegistry {
         active.consumed = true;
         Ok(())
     }
-    fn finish(&self, token: u64) -> gen_core::Result<()> {
-        let mut state = candle_gen::lock_recover(&self.state);
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.token == token)
-        {
-            state.active = None;
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: stale request token",
-                self.provider_id
-            )))
-        }
-    }
     fn abandon(&self, token: u64) {
         let mut state = candle_gen::lock_recover(&self.state);
         if state
@@ -898,64 +875,17 @@ impl AdmissionRegistry {
     }
 }
 
-struct Scope {
-    device: Device,
-    admission: AdmissionRegistry,
-    token: u64,
-    geometry: MemoryGeometry,
-    memory: Option<GenerationMemory>,
-    finished: bool,
-}
-impl Drop for Scope {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-            );
-            self.admission.abandon(self.token);
-        }
-    }
-}
-impl MemoryRequestScope for Scope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        if self.finished {
-            return Err(gen_core::Error::Unsupported("SANA scope finished".into()));
-        }
-        request.memory = self.memory;
-        self.admission.configure(self.token, request)
-    }
-    fn enter_phase(&mut self, _: MemoryPhase) -> gen_core::Result<()> {
-        if self.finished {
-            Err(gen_core::Error::Unsupported("SANA scope finished".into()))
-        } else {
-            Ok(())
-        }
-    }
-    fn leave_phase(&mut self, _: MemoryPhase) -> gen_core::Result<()> {
-        if self.finished {
-            return Err(gen_core::Error::Unsupported("SANA scope finished".into()));
-        }
-        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-        )
-        .map_err(gen_core::Error::from)
-    }
-    fn configure_decode(
-        &mut self,
-        edge: u32,
-        overlap: u32,
-        geometry: MemoryGeometry,
-    ) -> gen_core::Result<()> {
-        if self.finished {
-            return Err(gen_core::Error::Unsupported("SANA scope finished".into()));
-        }
-        if geometry != self.geometry {
-            return Err(gen_core::Error::Unsupported(
-                "SANA decode parameters or geometry were not admitted".into(),
-            ));
+pub(crate) fn decode_validator(
+    provider_id: &'static str,
+) -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
+    move |use_pid, edge, overlap| {
+        if use_pid {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: PiD decode is unavailable for SANA"
+            )));
         }
         candle_gen::request_scope::validate_r2_decode_domain(
-            crate::MODEL_ID,
+            provider_id,
             &gen_core::DCAE_TILING_LAW,
             &[DECODE_TILE_EDGE],
             DECODE_OVERLAP,
@@ -963,69 +893,62 @@ impl MemoryRequestScope for Scope {
             Some(overlap),
         )
     }
-    fn configure_attention(&mut self, size: u32) -> gen_core::Result<()> {
-        if self.finished {
-            return Err(gen_core::Error::Unsupported("SANA scope finished".into()));
-        }
-        if ATTENTION_CHUNK_SIZES.contains(&size) {
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(
-                "SANA attention budget was not admitted".into(),
-            ))
-        }
-    }
-    fn materialize_transformer_window(&mut self, first: u32, count: u32) -> gen_core::Result<()> {
-        if self.finished {
-            return Err(gen_core::Error::Unsupported("SANA scope finished".into()));
-        }
-        let window = self
-            .memory
-            .and_then(|memory| memory.transformer_window_size)
-            .unwrap_or(1);
-        if first < TRANSFORMER_BLOCKS
-            && count == window.min(TRANSFORMER_BLOCKS - first)
-            && first.is_multiple_of(window)
-        {
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(
-                "SANA transformer window was not admitted".into(),
-            ))
-        }
-    }
-    fn finish(&mut self, _: MemoryRunOutcome) -> gen_core::Result<()> {
-        if self.finished {
-            return Err(gen_core::Error::Unsupported(
-                "SANA scope was already finished".into(),
-            ));
-        }
-        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-        )
-        .map_err(gen_core::Error::from)?;
-        self.admission.finish(self.token)?;
-        self.finished = true;
-        Ok(())
+}
+
+fn leak_provider_id(id: &str) -> &'static str {
+    if id == crate::SPRINT_MODEL_ID {
+        crate::SPRINT_MODEL_ID
+    } else {
+        crate::MODEL_ID
     }
 }
 
-pub fn begin_request(
+pub fn prepare_execution(
     seal: &SanaLoadSeal,
     admission: AdmissionRegistry,
     device: Device,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     validate_context(seal, context)?;
-    let token = admission.begin(seal.contract(), context)?;
-    Ok(Some(Box::new(Scope {
-        device,
-        admission,
-        token,
-        geometry: context.geometry,
-        memory: seal.contract().generation_memory(&context.selection),
-        finished: false,
-    })))
+    let provider_id = leak_provider_id(&seal.contract().provider_id);
+    prepare_bound_execution(provider_id, device, seal.contract(), context, admission)
+}
+
+fn prepare_bound_execution(
+    provider_id: &'static str,
+    device: Device,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    admission: AdmissionRegistry,
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = gen_core::ComponentLifetimes::from_residency_surface(
+        &crate::model::route_for_id(provider_id)?.structure.residency,
+    );
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        provider_id,
+        device.clone(),
+        contract,
+        context,
+    )?
+    .with_component_lifetimes(Some(lifetimes))
+    .with_transformer_blocks(TRANSFORMER_BLOCKS as usize)?;
+    let token = admission.begin_execution(contract, context)?;
+    let sync_device = device;
+    let admission_for_apply = admission.clone();
+    let admission_for_cleanup = admission;
+    Ok(Some(
+        plan.with_on_apply(move |execution, request| {
+            admission_for_apply.configure_execution(token, execution, request)
+        })
+        .into_handle_with_action(move |_| {
+            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
+            )
+            .map_err(gen_core::Error::from);
+            admission_for_cleanup.abandon(token);
+            sync
+        }),
+    ))
 }
 
 pub fn safety_check(
@@ -1135,49 +1058,28 @@ pub fn registered_valid_fixtures(
     Ok(vec![gen_core::MemoryBehaviorFixture::new(context)])
 }
 
-/// Open a conformance request scope through the same admission state machine production uses:
-/// validate, `approve`, then `begin`. `Device::Cpu` keeps construction GPU-free — the scope's only
-/// device interaction is a `synchronize()` on `finish`, a no-op on CPU.
-pub fn registered_begin_request(
+pub fn registered_prepare_execution(
     variant: SanaVariant,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn MemoryRequestScope>>> {
+) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     let admission = AdmissionRegistry::new(variant.provider_id());
     if contract.asset_facts == MemoryAssetFacts::default() {
         validate_context_axes(contract, context)?;
         admission.approve(context)?;
-        let token = admission.begin(contract, context)?;
-        return Ok(Some(Box::new(Scope {
-            device: Device::Cpu,
+        return prepare_bound_execution(
+            variant.provider_id(),
+            Device::Cpu,
+            contract,
+            context,
             admission,
-            token,
-            geometry: context.geometry,
-            memory: contract.generation_memory(&context.selection),
-            finished: false,
-        })));
+        );
     }
     let seal = SanaLoadSeal::capture(variant, spec)?;
     validate_context(&seal, context)?;
     admission.approve(context)?;
-    begin_request(&seal, admission, Device::Cpu, context)
-}
-
-/// Complete weights-free registry-load surface for a SANA route.
-///
-/// The common Candle surface publishes bf16/q4/q8, but Candle SANA is **dense-only**:
-/// this crate's private `validate_load_spec` rejects any `quantize`, so a q4/q8 witness would name
-/// a route this crate cannot load and the registry would fail the whole surface. Filter the shared helper rather than
-/// hand-rolling the offload/load-shape cross product, so a future axis added to gen-core still
-/// reaches this provider.
-pub fn surface_specs() -> Vec<gen_core::MemoryContractSurfaceSpec> {
-    gen_core::candle_memory_contract_surface_specs()
-        .into_iter()
-        .filter(|surface| {
-            surface.resolved_artifact_tier() == gen_core::MemoryContractSurfaceTier::Bf16
-        })
-        .collect()
+    prepare_execution(&seal, admission, Device::Cpu, context)
 }
 
 pub const CANDLE_BASE_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
@@ -1198,23 +1100,25 @@ pub const CANDLE_SPRINT_MEMORY_REGISTRATION: gen_core::MemoryRegistration =
         },
     };
 
-pub const BASE_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+pub(crate) const fn base_memory_execution() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
         provider_id: crate::MODEL_ID,
         valid_fixtures: registered_valid_fixtures,
-        begin_request: |spec, contract, context| {
-            registered_begin_request(SanaVariant::Base, spec, contract, context)
+        prepare_execution: |spec, contract, context| {
+            registered_prepare_execution(SanaVariant::Base, spec, contract, context)
         },
-    };
+    }
+}
 
-pub const SPRINT_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+pub(crate) const fn sprint_memory_execution() -> gen_core::MemoryExecutionRegistration {
+    gen_core::MemoryExecutionRegistration {
         provider_id: crate::SPRINT_MODEL_ID,
         valid_fixtures: registered_valid_fixtures,
-        begin_request: |spec, contract, context| {
-            registered_begin_request(SanaVariant::Sprint, spec, contract, context)
+        prepare_execution: |spec, contract, context| {
+            registered_prepare_execution(SanaVariant::Sprint, spec, contract, context)
         },
-    };
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn fixture_snapshot(variant: SanaVariant) -> (tempfile::TempDir, PathBuf) {
@@ -1316,7 +1220,14 @@ mod tests {
             // writes every component at the same synthetic size — a fixture artifact, not a
             // contract defect. Run the full walk over the same-facts contract that publishes no
             // asset bytes at all, so the E2 gate is exercised without that collision.
-            let axes_only = weights_free_contract(variant, &spec).unwrap();
+            let route = crate::model::route_for_id(variant.provider_id()).unwrap();
+            let axes_only = route
+                .derive_memory_contract_with_overrides(
+                    &spec,
+                    RouteMemoryDerivationMode::Production,
+                    Default::default(),
+                )
+                .unwrap();
             assert_eq!(axes_only.architecture_facts, contract.architecture_facts);
             gen_core_testkit::assert_memory_contract_facts_conform(&axes_only);
 
@@ -1324,7 +1235,7 @@ mod tests {
             let weights_free = LoadSpec::new(WeightsSource::Dir(
                 "/__sceneworks_memory_contract_surface__".into(),
             ));
-            let contract = weights_free_contract(variant, &weights_free).unwrap();
+            let contract = route.weights_free_memory_contract(&weights_free).unwrap();
             assert!(
                 contract.architecture_facts.is_empty(),
                 "{variant:?} weights-free facts must be empty"
@@ -1467,7 +1378,8 @@ mod tests {
             let mut spec = LoadSpec::new(WeightsSource::Dir(missing));
             spec.load_shape = LoadShape::DeferredMaterialization;
 
-            let fixture = weights_free_contract(variant, &spec).unwrap();
+            let route = crate::model::route_for_id(variant.provider_id()).unwrap();
+            let fixture = route.weights_free_memory_contract(&spec).unwrap();
             assert_eq!(fixture.provider_id, variant.provider_id());
             assert_eq!(
                 fixture.asset_facts,
@@ -1500,7 +1412,8 @@ mod tests {
             let mut eager = spec.clone();
             eager.load_shape = LoadShape::EagerMaterialization;
             assert_eq!(
-                weights_free_contract(variant, &eager)
+                route
+                    .weights_free_memory_contract(&eager)
                     .unwrap()
                     .capability(MemoryStrategy::BoundedTransformerResidency)
                     .unwrap()
@@ -1513,8 +1426,12 @@ mod tests {
         // physical receipt they never measured.
         let mut spec = LoadSpec::new(WeightsSource::Dir("unused".into()));
         spec.load_shape = LoadShape::DeferredMaterialization;
-        let base = weights_free_contract(SanaVariant::Base, &spec).unwrap();
-        let sprint = weights_free_contract(SanaVariant::Sprint, &spec).unwrap();
+        let base = crate::model::route_base()
+            .weights_free_memory_contract(&spec)
+            .unwrap();
+        let sprint = crate::model::route_sprint()
+            .weights_free_memory_contract(&spec)
+            .unwrap();
         assert_ne!(base.provider_id, sprint.provider_id);
         assert_ne!(base.calibration, sprint.calibration);
         for contract in [&base, &sprint] {
@@ -1566,7 +1483,10 @@ mod tests {
 
             let mut spec = LoadSpec::new(WeightsSource::Dir("unused".into()));
             spec.load_shape = LoadShape::EagerMaterialization;
-            let fixture = weights_free_contract(variant, &spec).unwrap();
+            let fixture = crate::model::route_for_id(variant.provider_id())
+                .unwrap()
+                .weights_free_memory_contract(&spec)
+                .unwrap();
             let fixture_identity = fixture.calibration.clone().unwrap();
             assert_eq!(fixture_identity.fingerprint, conformance);
             assert_eq!(fixture_identity.load_shape, LoadShape::EagerMaterialization);
@@ -1688,10 +1608,10 @@ mod tests {
             safety_check(&seal, &admission, &context),
             MemorySafetyDecision::Accept
         );
-        let mut scope = begin_request(&seal, admission.clone(), Device::Cpu, &context)
+        let mut handle = prepare_execution(&seal, admission.clone(), Device::Cpu, &context)
             .unwrap()
             .unwrap();
-        assert!(begin_request(&seal, admission.clone(), Device::Cpu, &context).is_err());
+        assert!(prepare_execution(&seal, admission.clone(), Device::Cpu, &context).is_err());
         let mut request = GenerationRequest {
             prompt: "sealed prompt".into(),
             width: 1024,
@@ -1699,18 +1619,18 @@ mod tests {
             count: 1,
             ..Default::default()
         };
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
         request.prompt.push_str(" crossed");
         assert!(admission.consume(&request).is_err());
-        scope
-            .finish(MemoryRunOutcome::Error {
+        handle
+            .finish(gen_core::MemoryRunOutcome::Error {
                 message: "fixture".into(),
             })
             .unwrap();
         for (index, outcome) in [
-            MemoryRunOutcome::Complete,
-            MemoryRunOutcome::Canceled,
-            MemoryRunOutcome::Error {
+            gen_core::MemoryRunOutcome::Complete,
+            gen_core::MemoryRunOutcome::Canceled,
+            gen_core::MemoryRunOutcome::Error {
                 message: "fixture".into(),
             },
         ]
@@ -1721,7 +1641,7 @@ mod tests {
                 safety_check(&seal, &admission, &context),
                 MemorySafetyDecision::Accept
             );
-            let mut scope = begin_request(&seal, admission.clone(), Device::Cpu, &context)
+            let mut handle = prepare_execution(&seal, admission.clone(), Device::Cpu, &context)
                 .unwrap()
                 .unwrap();
             let mut request = GenerationRequest {
@@ -1731,20 +1651,112 @@ mod tests {
                 count: 1,
                 ..Default::default()
             };
-            scope.configure_request(&mut request).unwrap();
+            handle.apply_to_request(&mut request).unwrap();
             admission.consume(&request).unwrap();
-            scope.finish(outcome).unwrap();
+            handle.finish(outcome).unwrap();
         }
         assert_eq!(
             safety_check(&seal, &admission, &context),
             MemorySafetyDecision::Accept
         );
-        let abandoned = begin_request(&seal, admission.clone(), Device::Cpu, &context).unwrap();
+        let abandoned = prepare_execution(&seal, admission.clone(), Device::Cpu, &context).unwrap();
         drop(abandoned);
         assert_eq!(
             safety_check(&seal, &admission, &context),
             MemorySafetyDecision::Accept
         );
+    }
+
+    #[test]
+    fn resident_preserve_load_defaults_accepts_domains_and_calibration_and_failed_plan_never_leaks_token(
+    ) {
+        let (_temp, seal) = sealed(SanaVariant::Base);
+        let admission = AdmissionRegistry::new(crate::MODEL_ID);
+        let resident_ctx = context(&seal, MemoryStrategy::Resident, MemoryMode::TextToImage, 0);
+        assert!(seal
+            .contract()
+            .generation_memory(&resident_ctx.selection)
+            .is_none());
+
+        let mut domains_and_fault = GenerationMemory {
+            graph_eval_cadence: Some(gen_core::GraphEvalCadence::new(2).unwrap()),
+            ffn_chunk: Some(gen_core::FfnChunk::new(4).unwrap()),
+            cfg_batching: Some(gen_core::CfgBatching::Sequential),
+            prefix_kv_cache: Some(gen_core::PrefixKvCacheMode::Cached),
+            ..Default::default()
+        };
+        domains_and_fault.authorize_calibration_fault(MemoryPhase::Denoise);
+
+        // Standalone request (state.active == None) with only execution_domains + calibration
+        // controls must pass `consume`, while any ladder field (e.g. transformer_window_component)
+        // must still be rejected as unconstrained-lacking-admission.
+        let standalone_req = GenerationRequest {
+            prompt: "resident calibration".into(),
+            width: 1024,
+            height: 1024,
+            count: 1,
+            memory: Some(domains_and_fault),
+            ..Default::default()
+        };
+        admission
+            .consume(&standalone_req)
+            .expect("execution_domains/calibration-only request has no ladder constraint");
+
+        let ladder_bypass = GenerationRequest {
+            memory: Some(GenerationMemory {
+                transformer_window_component: Some(gen_core::TransformerComponent::Dit),
+                ..Default::default()
+            }),
+            ..standalone_req.clone()
+        };
+        assert!(
+            admission.consume(&ladder_bypass).is_err(),
+            "a request setting transformer_window_component without active admission must fail"
+        );
+
+        // Active Resident PreserveLoadDefaults handle must admit execution_domains + calibration.
+        assert_eq!(
+            safety_check(&seal, &admission, &resident_ctx),
+            MemorySafetyDecision::Accept
+        );
+        let mut handle = prepare_execution(&seal, admission.clone(), Device::Cpu, &resident_ctx)
+            .unwrap()
+            .unwrap();
+        let mut admitted_req = standalone_req;
+        handle.apply_to_request(&mut admitted_req).unwrap();
+        assert_eq!(admitted_req.memory, Some(domains_and_fault));
+        admission.consume(&admitted_req).unwrap();
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+
+        // Failed plan construction in `prepare_bound_execution` (e.g. invalid decode tile
+        // parameters rejecting inside `CandleExecutionPlan::from_contract`) must not lock
+        // `state.active`; a subsequent valid `prepare_execution` must succeed.
+        let mut invalid_ctx = context(
+            &seal,
+            MemoryStrategy::BoundedDecode,
+            MemoryMode::TextToImage,
+            0,
+        );
+        invalid_ctx.selection.parameters.decode_tile_edge = Some(999);
+        assert!(prepare_bound_execution(
+            crate::MODEL_ID,
+            Device::Cpu,
+            seal.contract(),
+            &invalid_ctx,
+            admission.clone(),
+        )
+        .is_err());
+
+        assert_eq!(
+            safety_check(&seal, &admission, &resident_ctx),
+            MemorySafetyDecision::Accept
+        );
+        let mut recovered = prepare_execution(&seal, admission, Device::Cpu, &resident_ctx)
+            .unwrap()
+            .expect("subsequent valid prepare_execution must succeed after plan failure");
+        recovered
+            .finish(gen_core::MemoryRunOutcome::Complete)
+            .unwrap();
     }
 
     /// sc-27307: every production calibration fingerprint, byte for byte, pinned before the table

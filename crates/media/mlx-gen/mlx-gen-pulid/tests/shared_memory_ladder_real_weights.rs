@@ -170,10 +170,10 @@ origin = mlx_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         );
         let mut arm_request = request.clone();
         let mut scope = model
-            .begin_memory_strategy_request(&context)
+            .prepare_memory_execution(&arm_request, &context, None)
             .unwrap()
             .unwrap();
-        scope.configure_request(&mut arm_request).unwrap();
+        scope.apply_to_request(&mut arm_request).unwrap();
         mlx_rs::memory::reset_peak_memory();
         let arm_pixels = pixels(
             model
@@ -210,11 +210,11 @@ origin = mlx_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
     let mut identity_request = request.clone();
     identity_request.steps = Some(4);
     let mut identity_scope = model
-        .begin_memory_strategy_request(&context)
+        .prepare_memory_execution(&identity_request, &context, None)
         .unwrap()
         .unwrap();
     identity_scope
-        .configure_request(&mut identity_request)
+        .apply_to_request(&mut identity_request)
         .unwrap();
     let identity_pixels = pixels(
         model
@@ -246,10 +246,10 @@ origin = mlx_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
     // Fault cleanup + fresh-request recovery at the first materialized block.
     let mut fault = request.clone();
     let mut fault_scope = model
-        .begin_memory_strategy_request(&context)
+        .prepare_memory_execution(&fault, &context, None)
         .unwrap()
         .unwrap();
-    fault_scope.configure_request(&mut fault).unwrap();
+    fault_scope.apply_to_request(&mut fault).unwrap();
     let memory = fault.memory.as_mut().unwrap();
     memory.calibration_fault_harness_authorized = true;
     memory.calibration_error_phase = Some(mlx_gen::gen_core::MemoryPhase::Denoise);
@@ -266,10 +266,10 @@ origin = mlx_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
     cfg.negative_prompt = Some("blurry, deformed".into());
     cfg.extensions.pulid_mut().timestep_to_start_cfg = Some(0);
     let mut cfg_scope = model
-        .begin_memory_strategy_request(&context)
+        .prepare_memory_execution(&cfg, &context, None)
         .unwrap()
         .unwrap();
-    cfg_scope.configure_request(&mut cfg).unwrap();
+    cfg_scope.apply_to_request(&mut cfg).unwrap();
     let cfg_pixels = pixels(
         model
             .generate(&cfg, &mut |_| {})
@@ -293,10 +293,10 @@ origin = mlx_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         *strength = Some(0.0);
     }
     let mut zero_scope = model
-        .begin_memory_strategy_request(&context)
+        .prepare_memory_execution(&zero, &context, None)
         .unwrap()
         .unwrap();
-    zero_scope.configure_request(&mut zero).unwrap();
+    zero_scope.apply_to_request(&mut zero).unwrap();
     let zero_pixels = pixels(
         model
             .generate(&zero, &mut |_| {})

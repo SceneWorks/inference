@@ -3949,7 +3949,7 @@ mod tests {
 
     #[test]
     fn turbo_conditioning_prep_finishes_before_planned_denoise() {
-        use gen_core::{MemoryGeometry, MemoryPhase, MemoryRequestScope, MemoryRunOutcome};
+        use gen_core::{render::RenderPhaseIdentity, MemoryPhase, PhaseObserver};
         use std::cell::RefCell;
 
         #[derive(Debug, PartialEq)]
@@ -3959,34 +3959,18 @@ mod tests {
             Leave(MemoryPhase),
         }
 
-        struct Scope<'a>(&'a RefCell<Vec<Event>>);
-        impl MemoryRequestScope for Scope<'_> {
-            fn configure_request(&mut self, _: &mut GenerationRequest) -> gen_core::Result<()> {
-                Ok(())
-            }
-            fn enter_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
+        struct Observer<'a>(&'a RefCell<Vec<Event>>);
+        impl PhaseObserver for Observer<'_> {
+            fn on_enter_phase(
+                &mut self,
+                phase: MemoryPhase,
+                _identity: &RenderPhaseIdentity,
+            ) -> gen_core::Result<()> {
                 self.0.borrow_mut().push(Event::Enter(phase));
                 Ok(())
             }
-            fn leave_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
+            fn on_leave_phase(&mut self, phase: MemoryPhase) -> gen_core::Result<()> {
                 self.0.borrow_mut().push(Event::Leave(phase));
-                Ok(())
-            }
-            fn configure_decode(
-                &mut self,
-                _: u32,
-                _: u32,
-                _: MemoryGeometry,
-            ) -> gen_core::Result<()> {
-                unreachable!("ordinary Turbo does not configure bounded decode here")
-            }
-            fn configure_attention(&mut self, _: u32) -> gen_core::Result<()> {
-                unreachable!("ordinary Turbo does not configure bounded attention here")
-            }
-            fn materialize_transformer_window(&mut self, _: u32, _: u32) -> gen_core::Result<()> {
-                unreachable!("ordinary Turbo does not configure streamed blocks here")
-            }
-            fn finish(&mut self, _: MemoryRunOutcome) -> gen_core::Result<()> {
                 Ok(())
             }
         }
@@ -4001,8 +3985,9 @@ mod tests {
         let load = gen_core::LoadSpec::new(gen_core::WeightsSource::Dir("/unused".into()));
         let plan = compile_turbo_plan(&crate::descriptor(), &request, Some(&load)).unwrap();
         let events = RefCell::new(Vec::new());
-        let mut scope = Scope(&events);
-        let run = gen_core::RenderRun::new(&plan, &request.cancel, Some(&mut scope));
+        let mut observer = Observer(&events);
+        let run =
+            gen_core::RenderRun::with_phase_observer(&plan, &request.cancel, Some(&mut observer));
         run.begin_conditioning().unwrap();
         assert!(run.begin_rendering().is_err());
         let prepared = complete_turbo_conditioning(Some(&run), &Device::Cpu, || {
@@ -4201,9 +4186,14 @@ mod tests {
             );
 
             residency
-                .run_request_scoped(
+                .stage_driver(
+                    None,
+                    crate::krea_component_lifetimes(),
                     stage_residency,
                     false,
+                )
+                .unwrap()
+                .run_two_phase(
                     &gen_core::CancelFlag::new(),
                     false,
                     &mut |_| {},
@@ -4219,7 +4209,8 @@ mod tests {
                         candle_gen::lock_recover(&log).push("render");
                         let (_, context, _) = crate::testfix::tiny_batch(&cfg);
                         let context = context.unsqueeze(0)?;
-                        let run = gen_core::RenderRun::new(&plan, &request.cancel, None);
+                        let run =
+                            gen_core::RenderRun::with_phase_observer(&plan, &request.cancel, None);
                         run.encode(|| Ok::<_, CandleError>(()))?;
                         let adapter_log = Arc::clone(&log);
                         let images = render_multiphase_driver(

@@ -168,6 +168,7 @@ pub(crate) fn route_edit(variant: Flux2Variant) -> candle_gen::gen_core::RouteRe
         candle_gen::gen_core::FamilyModelSpec::new("flux2_mmdit")
             .with_pag(variant.pag_capability()),
     );
+    route.structure.memory_contract = None;
     route.bindings = match variant {
         Flux2Variant::Klein9b => candle_gen::gen_core::RouteBindings::generator(
             edit_report_descriptor_klein,
@@ -239,33 +240,39 @@ impl candle_gen::gen_core::Generator for Flux2EditGenerator {
         })
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &candle_gen::gen_core::GenerationRequest,
         plan: &candle_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&candle_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn candle_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
-        self.validate(req)?;
-        plan.check_request(&self.descriptor, req)?;
-        plan.check_load(&candle_gen::gen_core::RenderLoadBinding::from_spec(
-            &self.spec,
-        ))?;
-        let _run = candle_gen::gen_core::RenderRun::new(plan, &req.cancel, scope);
-        self.generate(req, on_progress)
-            .map(candle_gen::gen_core::GenerationReport::from_output)
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        self.generate_planned_inner(req, plan, execution, observer, on_progress)
     }
 
-    fn generate_planned_with_execution_report(
+    fn generate_planned_with_execution(
         &self,
         req: &candle_gen::gen_core::GenerationRequest,
         plan: &candle_gen::gen_core::RenderPlan,
-        scope: Option<&mut dyn candle_gen::gen_core::MemoryRequestScope>,
+        execution: Option<&candle_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn candle_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            candle_gen::execution::policy("flux2/edit_route", self.descriptor.id.into());
-        })
+        candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || {
+                candle_gen::execution::policy("flux2/edit_route", self.descriptor.id.into());
+            },
+        )
     }
 
     fn validate(
@@ -323,6 +330,27 @@ impl candle_gen::gen_core::Generator for Flux2EditGenerator {
             );
         }
         Ok(candle_gen::gen_core::GenerationOutput::Images(images))
+    }
+}
+
+impl Flux2EditGenerator {
+    fn generate_planned_inner(
+        &self,
+        req: &candle_gen::gen_core::GenerationRequest,
+        plan: &candle_gen::gen_core::RenderPlan,
+        _execution: Option<&candle_gen::gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn candle_gen::gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
+        <Self as candle_gen::gen_core::Generator>::validate(self, req)?;
+        plan.check_request(&self.descriptor, req)?;
+        plan.check_load(&candle_gen::gen_core::RenderLoadBinding::from_spec(
+            &self.spec,
+        ))?;
+        let _run =
+            candle_gen::gen_core::RenderRun::with_phase_observer(plan, &req.cancel, observer);
+        <Self as candle_gen::gen_core::Generator>::generate(self, req, on_progress)
+            .map(candle_gen::gen_core::GenerationReport::from_output)
     }
 }
 

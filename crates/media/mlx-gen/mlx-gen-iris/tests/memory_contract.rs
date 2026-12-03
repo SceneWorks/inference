@@ -74,7 +74,7 @@ fn render(generator: &dyn mlx_gen::Generator, req: &GenerationRequest) -> (Vec<S
 /// components inside the request, text encoder first and the backbone after the encode.
 ///
 /// *Mutation that reds this:* `Iris3b::generate_impl` calling `Residency::run` (the load policy's
-/// default) instead of `run_request_scoped(stage_residency_for(..))` — the staged request then
+/// default) instead of `stage_driver(..., stage_residency_for(..), ...)` — the staged request then
 /// loads nothing and reports encoding followed by its steps.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
@@ -134,15 +134,15 @@ fn a_staged_selection_stages_a_warm_generator_and_renders_the_same_image_body() 
         MemorySafetyDecision::Accept
     );
     let mut staged = request();
-    let mut scope = generator
-        .begin_memory_strategy_request(&context)
+    let mut handle = generator
+        .prepare_memory_execution(&staged, &context, None)
         .unwrap()
-        .expect("an implemented optimized rung opens a request scope");
-    scope.configure_request(&mut staged).unwrap();
+        .expect("an implemented optimized rung opens an execution handle");
+    handle.apply_to_request(&mut staged).unwrap();
     assert!(staged.memory.is_some_and(|memory| memory.stage_residency));
     let (staged_events, staged_pixels) = render(generator.as_ref(), &staged);
-    scope.finish(MemoryRunOutcome::Complete).unwrap();
-    drop(scope);
+    handle.finish(MemoryRunOutcome::Complete).unwrap();
+    drop(handle);
     assert_eq!(
         staged_events,
         [&STAGED_PHASES[..], &STEPS[..]].concat(),
@@ -161,18 +161,18 @@ fn a_staged_selection_stages_a_warm_generator_and_renders_the_same_image_body() 
         .unwrap();
     context.selection.parameters.stage_residency = Some(true);
     let mut bounded = request();
-    let mut scope = generator
-        .begin_memory_strategy_request(&context)
+    let mut handle = generator
+        .prepare_memory_execution(&bounded, &context, None)
         .unwrap()
         .unwrap();
-    scope.configure_request(&mut bounded).unwrap();
+    handle.apply_to_request(&mut bounded).unwrap();
     assert!(bounded
         .memory
         .is_some_and(|m| m.stage_residency && m.chunk_attention));
     generator.validate(&bounded).unwrap();
     let (bounded_events, bounded_pixels) = render(generator.as_ref(), &bounded);
-    scope.finish(MemoryRunOutcome::Complete).unwrap();
-    drop(scope);
+    handle.finish(MemoryRunOutcome::Complete).unwrap();
+    drop(handle);
     assert_eq!(bounded_events, staged_events);
     assert_eq!(bounded_pixels, warm);
 

@@ -181,24 +181,7 @@ impl Generator for Sd3Generator {
         on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-        self.generate_planned_with_execution_report(req, &plan, None, on_progress)
-    }
-
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &candle_gen::gen_core::GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
-    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            candle_gen::execution::unobserved_adapters(
-                self.adapters.len(),
-                "candle-gen-sd3/src/lib.rs",
-            );
-            candle_gen::execution::policy("loaded/dtype", format!("{:?}", self.dtype).into());
-            candle_gen::execution::policy("loaded/quant", format!("{:?}", self.quant).into());
-        })
+        self.generate_planned_with_execution(req, &plan, None, None, on_progress)
     }
 
     fn descriptor(&self) -> &ModelDescriptor {
@@ -233,22 +216,25 @@ impl Generator for Sd3Generator {
         gen_core::MemorySafetyDecision::from_validation(self.memory_admission.approve(context))
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         let receipt = self.load_receipt.as_ref().ok_or_else(|| {
             gen_core::Error::Unsupported(format!(
                 "{}: immutable load receipt is missing",
                 self.model_id()
             ))
         })?;
-        memory_strategy::begin_request(
+        memory_strategy::prepare_execution(
             receipt,
             &self.memory_contract,
             self.memory_admission.clone(),
             self.device.clone(),
             context,
+            request,
         )
     }
 
@@ -277,14 +263,57 @@ impl Generator for Sd3Generator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         let plan = compile_trajectory_for(self.variant, req)?.bind_load(&self.loaded_spec);
-        self.generate_planned(req, &plan, None, on_progress)
+        self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+        }
+        self.generate_planned_inner(req, plan, execution, observer, on_progress)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
+        candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || {
+                candle_gen::execution::unobserved_adapters(
+                    self.adapters.len(),
+                    "candle-gen-sd3/src/lib.rs",
+                );
+                candle_gen::execution::policy("loaded/dtype", format!("{:?}", self.dtype).into());
+                candle_gen::execution::policy("loaded/quant", format!("{:?}", self.quant).into());
+            },
+        )
+    }
+}
+
+impl Sd3Generator {
+    fn generate_planned_inner(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         self.validate(req)?;
@@ -295,7 +324,10 @@ impl Generator for Sd3Generator {
         if let Some(receipt) = &self.load_receipt {
             receipt.ensure_unchanged()?;
         }
-        let memory = req.memory.unwrap_or_default();
+        let memory = execution
+            .and_then(|exec| exec.effective_memory_for(req))
+            .or(req.memory)
+            .unwrap_or_default();
         if memory.tile_vae_decode || memory.chunk_attention || memory.stream_transformer_blocks {
             return Err(gen_core::Error::Unsupported(format!(
                 "{}: bounded decode, attention chunking, and transformer windowing are Missing",
@@ -311,7 +343,20 @@ impl Generator for Sd3Generator {
             &self.adapters,
         );
         let (_, start_step) = resolved_schedule_for_request(self.variant, req)?;
-        let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(
+                exec.observer()
+                    .with_decode_validator(memory_strategy::decode_validator(self.model_id())),
+            ),
+            _ => None,
+        };
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
         let images = if memory.stage_residency {
             let warm = (
                 evict_warm_for_staged(&self.components),
@@ -507,12 +552,7 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             gen_core::RouteBindings::generator(descriptor, load)
                 .with_render_plan(|spec, req| compile_variant_plan(Variant::Large, spec, req))
                 .with_memory_registration(LARGE_MEMORY_REGISTRATION)
-                .with_memory_fixture(
-                    gen_core::candle_memory_contract_surface_specs,
-                    large_weights_free_contract,
-                )
-                .with_memory_surface_resolver(large_surface_contract)
-                .with_memory_behavior_registration(LARGE_MEMORY_BEHAVIOR),
+                .with_memory_execution_registration(LARGE_MEMORY_EXECUTION),
         ),
         Variant::LargeTurbo => (
             MODEL_ID_TURBO,
@@ -521,12 +561,7 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             gen_core::RouteBindings::generator(descriptor_turbo, load_turbo)
                 .with_render_plan(|spec, req| compile_variant_plan(Variant::LargeTurbo, spec, req))
                 .with_memory_registration(TURBO_MEMORY_REGISTRATION)
-                .with_memory_fixture(
-                    gen_core::candle_memory_contract_surface_specs,
-                    turbo_weights_free_contract,
-                )
-                .with_memory_surface_resolver(turbo_surface_contract)
-                .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR),
+                .with_memory_execution_registration(TURBO_MEMORY_EXECUTION),
         ),
         Variant::Medium => (
             MODEL_ID_MEDIUM,
@@ -535,14 +570,13 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             gen_core::RouteBindings::generator(descriptor_medium, load_medium)
                 .with_render_plan(|spec, req| compile_variant_plan(Variant::Medium, spec, req))
                 .with_memory_registration(MEDIUM_MEMORY_REGISTRATION)
-                .with_memory_fixture(
-                    gen_core::candle_memory_contract_surface_specs,
-                    medium_weights_free_contract,
-                )
-                .with_memory_surface_resolver(medium_surface_contract)
-                .with_memory_behavior_registration(MEDIUM_MEMORY_BEHAVIOR),
+                .with_memory_execution_registration(MEDIUM_MEMORY_EXECUTION),
         ),
     };
+    let bindings = bindings
+        .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+        .with_memory_runtime_facts(memory_strategy::runtime_facts)
+        .with_memory_load_validation(memory_strategy::validate_load);
     gen_core::RouteRecord {
         route_id: id,
         family: "stable-diffusion-3",
@@ -622,6 +656,7 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -715,7 +750,7 @@ fn load_variant(spec: &LoadSpec, variant: Variant) -> gen_core::Result<Box<dyn G
             Err(_) if !root.exists() => {
                 let mut fixture_spec = spec.clone();
                 fixture_spec.resolved_route = Some(id.to_owned());
-                let contract = memory_strategy::weights_free_contract(id, &fixture_spec)?;
+                let contract = route_for(variant).weights_free_memory_contract(&fixture_spec)?;
                 (None, contract, spec.quantize)
             }
             Err(error) => return Err(error),
@@ -752,18 +787,21 @@ pub fn register_providers(
         .register_trainer(training::MEDIUM_TRAINER_REGISTRATION)
 }
 
+pub(crate) fn route_for_id(provider_id: &str) -> gen_core::Result<gen_core::RouteRecord> {
+    match provider_id {
+        MODEL_ID => Ok(route_for(Variant::Large)),
+        MODEL_ID_TURBO => Ok(route_for(Variant::LargeTurbo)),
+        MODEL_ID_MEDIUM => Ok(route_for(Variant::Medium)),
+        _ => Err(gen_core::Error::Unsupported(format!(
+            "unknown SD3.5 provider '{provider_id}'"
+        ))),
+    }
+}
+
 macro_rules! memory_surface {
-    ($contract_fn:ident, $fixture_fn:ident, $surface_fn:ident, $registration:ident, $id:expr) => {
+    ($contract_fn:ident, $registration:ident, $id:expr) => {
         fn $contract_fn(spec: &LoadSpec) -> gen_core::Result<gen_core::MemoryProviderContract> {
             memory_strategy::provider_contract($id, spec)
-        }
-        fn $fixture_fn(spec: &LoadSpec) -> gen_core::Result<gen_core::MemoryProviderContract> {
-            memory_strategy::weights_free_contract($id, spec)
-        }
-        fn $surface_fn(
-            surface: &gen_core::MemoryContractSurfaceSpec,
-        ) -> gen_core::Result<gen_core::MemoryProviderContract> {
-            memory_strategy::weights_free_surface_contract($id, surface)
         }
         const $registration: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
             provider_id: $id,
@@ -773,43 +811,34 @@ macro_rules! memory_surface {
     };
 }
 
-memory_surface!(
-    large_memory_contract,
-    large_weights_free_contract,
-    large_surface_contract,
-    LARGE_MEMORY_REGISTRATION,
-    MODEL_ID
-);
+memory_surface!(large_memory_contract, LARGE_MEMORY_REGISTRATION, MODEL_ID);
 memory_surface!(
     turbo_memory_contract,
-    turbo_weights_free_contract,
-    turbo_surface_contract,
     TURBO_MEMORY_REGISTRATION,
     MODEL_ID_TURBO
 );
 memory_surface!(
     medium_memory_contract,
-    medium_weights_free_contract,
-    medium_surface_contract,
     MEDIUM_MEMORY_REGISTRATION,
     MODEL_ID_MEDIUM
 );
 
-macro_rules! memory_behavior {
+macro_rules! memory_execution {
     ($name:ident, $id:expr) => {
-        const $name: gen_core::MemoryBehaviorRegistration = gen_core::MemoryBehaviorRegistration {
-            provider_id: $id,
-            valid_fixtures: memory_strategy::registered_valid_fixture,
-            begin_request: |spec, contract, context| {
-                memory_strategy::registered_begin_request($id, spec, contract, context)
-            },
-        };
+        const $name: gen_core::MemoryExecutionRegistration =
+            gen_core::MemoryExecutionRegistration {
+                provider_id: $id,
+                valid_fixtures: memory_strategy::registered_valid_fixture,
+                prepare_execution: |spec, contract, context| {
+                    memory_strategy::registered_prepare_execution($id, spec, contract, context)
+                },
+            };
     };
 }
 
-memory_behavior!(LARGE_MEMORY_BEHAVIOR, MODEL_ID);
-memory_behavior!(TURBO_MEMORY_BEHAVIOR, MODEL_ID_TURBO);
-memory_behavior!(MEDIUM_MEMORY_BEHAVIOR, MODEL_ID_MEDIUM);
+memory_execution!(LARGE_MEMORY_EXECUTION, MODEL_ID);
+memory_execution!(TURBO_MEMORY_EXECUTION, MODEL_ID_TURBO);
+memory_execution!(MEDIUM_MEMORY_EXECUTION, MODEL_ID_MEDIUM);
 
 /// Register exhaustive weights-free q4/q8/bf16 contract surfaces on every platform.
 pub fn register_memory_contract_surfaces(
@@ -817,41 +846,11 @@ pub fn register_memory_contract_surfaces(
 ) -> gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(LARGE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            provider_id: MODEL_ID,
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            contract: large_weights_free_contract,
-        })
-        .register_memory_contract_surface_resolver(
-            gen_core::MemoryContractSurfaceResolverRegistration {
-                provider_id: MODEL_ID,
-                contract: large_surface_contract,
-            },
-        )
+        .register_memory_execution(LARGE_MEMORY_EXECUTION)
         .register_memory_strategy(TURBO_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            provider_id: MODEL_ID_TURBO,
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            contract: turbo_weights_free_contract,
-        })
-        .register_memory_contract_surface_resolver(
-            gen_core::MemoryContractSurfaceResolverRegistration {
-                provider_id: MODEL_ID_TURBO,
-                contract: turbo_surface_contract,
-            },
-        )
+        .register_memory_execution(TURBO_MEMORY_EXECUTION)
         .register_memory_strategy(MEDIUM_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            provider_id: MODEL_ID_MEDIUM,
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            contract: medium_weights_free_contract,
-        })
-        .register_memory_contract_surface_resolver(
-            gen_core::MemoryContractSurfaceResolverRegistration {
-                provider_id: MODEL_ID_MEDIUM,
-                contract: medium_surface_contract,
-            },
-        )
+        .register_memory_execution(MEDIUM_MEMORY_EXECUTION)
 }
 
 /// Build the complete explicit Candle SD3 provider catalog.
@@ -888,12 +887,8 @@ mod explicit_registry_tests {
             .memory_strategy_registrations()
             .map(|registration| registration.provider_id)
             .collect();
-        let fixtures: Vec<&str> = registry
-            .memory_contract_fixture_registrations()
-            .map(|registration| registration.provider_id)
-            .collect();
-        let behaviors: Vec<&str> = registry
-            .memory_behavior_registrations()
+        let executions: Vec<&str> = registry
+            .memory_execution_registrations()
             .map(|registration| registration.provider_id)
             .collect();
 
@@ -901,12 +896,16 @@ mod explicit_registry_tests {
             strategies,
             ["sd3_5_large", "sd3_5_large_turbo", "sd3_5_medium"]
         );
+        for id in &strategies {
+            assert!(
+                registry
+                    .route_record(id)
+                    .is_some_and(|route| route.structure.memory_contract.is_some()),
+                "expected route '{id}' to derive memory contract"
+            );
+        }
         assert_eq!(
-            fixtures,
-            ["sd3_5_large", "sd3_5_large_turbo", "sd3_5_medium"]
-        );
-        assert_eq!(
-            behaviors,
+            executions,
             ["sd3_5_large", "sd3_5_large_turbo", "sd3_5_medium"]
         );
     }

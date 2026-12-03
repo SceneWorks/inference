@@ -177,7 +177,7 @@ class SelectedCaptures(unittest.TestCase):
                 ("mlx-gen-sdxl/src/quantum_tests.rs", "measured_lower_bound_is_hard_and_overpricing_is_report_only"),
                 ("mlx-gen-sdxl/src/quantum_tests.rs", "ios_boundary_preserves_actual_operand_dtype_and_values"),
                 ("mlx-gen-sdxl/src/text_encoder.rs", "final_pool_prices_live_eos_and_native_fallback_scalar_operands"),
-                ("mlx-gen-sdxl/src/ios_pricing.rs", "ancestral_body_matching_preserves_precision_and_cfg_coordinates"),
+                ("mlx-gen-sdxl/src/quantum_pricing.rs", "ancestral_body_matching_preserves_precision_and_cfg_coordinates"),
                 ("mlx-gen-z-image/src/quantum_tests.rs", "streamed_read_capacity_distinguishes_dtype_and_each_page_boundary"),
                 ("mlx-gen-anima/src/quantum_tests.rs", "sdpa_scores_follow_the_metal_kernel_support")]
         for rel, name in rows:

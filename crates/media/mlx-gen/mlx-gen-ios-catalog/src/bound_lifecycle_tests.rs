@@ -44,8 +44,7 @@ enum Mode {
 #[derive(Default)]
 struct Calls {
     begin: usize,
-    mutable: usize,
-    readonly: usize,
+    on_apply: usize,
     body: usize,
     finish: Vec<MemoryRunOutcome>,
     request_address: usize,
@@ -53,18 +52,18 @@ struct Calls {
     selected_in_body: bool,
 }
 type Shared = Rc<RefCell<Calls>>;
-struct Scope {
+struct ExecutionGuard {
     calls: Shared,
     mode: Mode,
 }
-impl MemoryRequestScope for Scope {
-    fn configure_request(&mut self, _: &mut GenerationRequest) -> Result<()> {
-        self.calls.borrow_mut().mutable += 1;
-        Ok(())
-    }
-    fn configure_admitted_request(&mut self, request: &GenerationRequest) -> Result<()> {
+impl RequestExecutionGuard for ExecutionGuard {
+    fn on_apply(
+        &mut self,
+        _execution: &PreparedMemoryExecution,
+        request: &GenerationRequest,
+    ) -> Result<()> {
         let mut calls = self.calls.borrow_mut();
-        calls.readonly += 1;
+        calls.on_apply += 1;
         calls.request_address = request as *const GenerationRequest as usize;
         calls.pixels_address = match request.conditioning.first() {
             Some(Conditioning::Reference { image, .. }) => image.pixels.as_ptr() as usize,
@@ -76,53 +75,39 @@ impl MemoryRequestScope for Scope {
             Ok(())
         }
     }
-    fn enter_phase(&mut self, _: MemoryPhase) -> Result<()> {
-        Ok(())
-    }
-    fn leave_phase(&mut self, _: MemoryPhase) -> Result<()> {
-        Ok(())
-    }
-    fn configure_decode(&mut self, _: u32, _: u32, _: MemoryGeometry) -> Result<()> {
-        Ok(())
-    }
-    fn configure_attention(&mut self, _: u32) -> Result<()> {
-        Ok(())
-    }
-    fn materialize_transformer_window(&mut self, _: u32, _: u32) -> Result<()> {
-        Ok(())
-    }
     fn finish(&mut self, outcome: MemoryRunOutcome) -> Result<()> {
         self.calls.borrow_mut().finish.push(outcome);
         Ok(())
     }
 }
-struct LegacyScope(Scope);
-impl MemoryRequestScope for LegacyScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> Result<()> {
-        self.0.configure_request(request)
+struct LegacyProvider {
+    descriptor: ModelDescriptor,
+    contract: MemoryProviderContract,
+    calls: Shared,
+}
+impl Generator for LegacyProvider {
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
     }
-    // Deliberately no immutable override: exercise ACTUAL trait default.
-    fn enter_phase(&mut self, p: MemoryPhase) -> Result<()> {
-        self.0.enter_phase(p)
+    fn memory_strategy_contract(&self) -> Option<&MemoryProviderContract> {
+        Some(&self.contract)
     }
-    fn leave_phase(&mut self, p: MemoryPhase) -> Result<()> {
-        self.0.leave_phase(p)
+    fn validate(&self, _: &GenerationRequest) -> Result<()> {
+        Ok(())
     }
-    fn configure_decode(&mut self, e: u32, o: u32, g: MemoryGeometry) -> Result<()> {
-        self.0.configure_decode(e, o, g)
-    }
-    fn configure_attention(&mut self, s: u32) -> Result<()> {
-        self.0.configure_attention(s)
-    }
-    fn materialize_transformer_window(&mut self, f: u32, c: u32) -> Result<()> {
-        self.0.materialize_transformer_window(f, c)
-    }
-    fn finish(&mut self, o: MemoryRunOutcome) -> Result<()> {
-        self.0.finish(o)
+    // Deliberately no prepare_memory_execution override: exercise ACTUAL trait default.
+    fn generate(
+        &self,
+        _request: &GenerationRequest,
+        _: &mut dyn FnMut(Progress),
+    ) -> Result<GenerationOutput> {
+        self.calls.borrow_mut().body += 1;
+        Ok(GenerationOutput::Images(vec![]))
     }
 }
 struct Provider {
     descriptor: ModelDescriptor,
+    contract: MemoryProviderContract,
     calls: Shared,
     mode: Mode,
 }
@@ -130,23 +115,25 @@ impl Generator for Provider {
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
     }
+    fn memory_strategy_contract(&self) -> Option<&MemoryProviderContract> {
+        Some(&self.contract)
+    }
     fn validate(&self, _: &GenerationRequest) -> Result<()> {
         Ok(())
     }
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
-        _: &MemoryRunContext,
-    ) -> Result<Option<Box<dyn MemoryRequestScope + '_>>> {
+        _request: &GenerationRequest,
+        context: &MemoryRunContext,
+        _plan: Option<&RenderPlan>,
+    ) -> Result<Option<MemoryRunHandle<'_>>> {
         self.calls.borrow_mut().begin += 1;
-        let scope = Scope {
+        let execution = PreparedMemoryExecution::from_contract(&self.contract, context)?;
+        let guard = ExecutionGuard {
             calls: self.calls.clone(),
             mode: self.mode,
         };
-        Ok(Some(if matches!(self.mode, Mode::LegacyOnly) {
-            Box::new(LegacyScope(scope))
-        } else {
-            Box::new(scope)
-        }))
+        Ok(Some(MemoryRunHandle::new(execution, guard)))
     }
     fn generate(
         &self,
@@ -231,16 +218,29 @@ fn bound(
         .map(|r| (r.descriptor)())
         .find(|d| d.id == crate::sdxl::SDXL_ID)
         .unwrap();
+    let contract = registry
+        .memory_strategy_contract(crate::sdxl::SDXL_ID, &receipt.spec)
+        .unwrap()
+        .unwrap();
     let calls = Rc::new(RefCell::new(Calls::default()));
     let delegate = calls.clone();
     let generator = receipt
         .load_generator_using(
             |_| {
-                Ok(Box::new(Provider {
-                    descriptor,
-                    calls: delegate,
-                    mode,
-                }))
+                if matches!(mode, Mode::LegacyOnly) {
+                    Ok(Box::new(LegacyProvider {
+                        descriptor,
+                        contract,
+                        calls: delegate,
+                    }) as Box<dyn Generator>)
+                } else {
+                    Ok(Box::new(Provider {
+                        descriptor,
+                        contract,
+                        calls: delegate,
+                        mode,
+                    }) as Box<dyn Generator>)
+                }
             },
             Box::new(|_| Ok(())),
         )
@@ -262,10 +262,7 @@ fn required_generation_establishes_real_scope_without_optional_begin_or_media_cl
             });
             result.unwrap();
             let calls = calls.borrow();
-            assert_eq!(
-                (calls.begin, calls.mutable, calls.readonly, calls.body),
-                (1, 0, 1, 1)
-            );
+            assert_eq!((calls.begin, calls.on_apply, calls.body), (1, 1, 1));
             assert_eq!(calls.pixels_address, expected);
             assert!(
                 allocated < 1024 * 1024,
@@ -293,7 +290,7 @@ fn completed_execution_report_uses_the_same_admitted_provider_attempt() {
                 ExecutionIdentity::Unavailable { reason } if reason.code == "probe_report"
             ));
             let calls = calls.borrow();
-            assert_eq!((calls.begin, calls.readonly, calls.body), (1, 1, 1));
+            assert_eq!((calls.begin, calls.on_apply, calls.body), (1, 1, 1));
             let (streaming, request, stream_calls, _stream_root) = bound(Mode::Good, true);
             stream_calls.borrow_mut().request_address =
                 &request as *const GenerationRequest as usize;
@@ -306,7 +303,7 @@ fn completed_execution_report_uses_the_same_admitted_provider_attempt() {
             ));
             let stream_calls = stream_calls.borrow();
             assert_eq!(
-                (stream_calls.begin, stream_calls.readonly, stream_calls.body),
+                (stream_calls.begin, stream_calls.on_apply, stream_calls.body),
                 (1, 1, 1)
             );
         },
@@ -342,7 +339,12 @@ fn refused_or_default_unsupported_configuration_stops_before_body() {
                 assert!(generator.generate(&request, &mut |_| {}).is_err());
                 let calls = calls.borrow();
                 assert_eq!(calls.body, 0);
-                assert_eq!(calls.finish.len(), 1);
+                let expected_finishes = if matches!(mode, Mode::RefuseConfiguration) {
+                    1
+                } else {
+                    0
+                };
+                assert_eq!(calls.finish.len(), expected_finishes);
                 assert_eq!(mlx_gen::ios_quantum::native_retirement_binding(), None);
             }
         },
@@ -354,31 +356,24 @@ fn matched_external_configuration_is_preserved_and_not_implicitly_active() {
         "matched_external_configuration_is_preserved_and_not_implicitly_active",
         || {
             let (generator, mut request, calls, _root) = bound(Mode::Good, true);
-            let mut scope = generator
-                .begin_memory_strategy_request(generator.admitted_context())
+            let mut handle = generator
+                .prepare_memory_execution(&request, generator.admitted_context(), None)
                 .unwrap()
                 .unwrap();
-            scope.configure_request(&mut request).unwrap();
+            handle.apply_to_request(&mut request).unwrap();
             assert_eq!(
                 mlx_gen::ios_quantum::native_retirement_binding(),
                 None,
-                "holding a configured scope alone must not change unrelated scheduling"
+                "holding a configured execution handle alone must not change unrelated scheduling"
             );
             calls.borrow_mut().request_address = &request as *const GenerationRequest as usize;
             generator.generate(&request, &mut |_| {}).unwrap();
-            assert_eq!(
-                (
-                    calls.borrow().begin,
-                    calls.borrow().mutable,
-                    calls.borrow().readonly
-                ),
-                (1, 1, 0)
-            );
+            assert_eq!((calls.borrow().begin, calls.borrow().on_apply), (1, 1));
             assert!(
                 calls.borrow().finish.is_empty(),
-                "executor must not finish a caller-owned external scope"
+                "executor must not finish a caller-owned external handle"
             );
-            scope.finish(MemoryRunOutcome::Complete).unwrap();
+            handle.finish(MemoryRunOutcome::Complete).unwrap();
         },
     );
 }
@@ -389,13 +384,13 @@ fn different_external_configuration_does_not_replace_actual_scope() {
         || {
             let (first, mut request, _, _first_root) = bound(Mode::Good, true);
             let mut external = first
-                .begin_memory_strategy_request(first.admitted_context())
+                .prepare_memory_execution(&request, first.admitted_context(), None)
                 .unwrap()
                 .unwrap();
-            external.configure_request(&mut request).unwrap();
+            external.apply_to_request(&mut request).unwrap();
             let (second, request, calls, _second_root) = bound(Mode::Good, true);
             second.generate(&request, &mut |_| {}).unwrap();
-            assert_eq!((calls.borrow().begin, calls.borrow().readonly), (1, 1));
+            assert_eq!((calls.borrow().begin, calls.borrow().on_apply), (1, 1));
             external.finish(MemoryRunOutcome::Complete).unwrap();
         },
     );
@@ -410,7 +405,7 @@ fn public_registration_cannot_skip_actual_provider_configuration() {
                 generator.retirement_binding(),
             );
             generator.generate(&request, &mut |_| {}).unwrap();
-            assert_eq!((calls.borrow().begin, calls.borrow().readonly), (1, 1));
+            assert_eq!((calls.borrow().begin, calls.borrow().on_apply), (1, 1));
         },
     );
 }
@@ -449,7 +444,7 @@ fn ordinary_generation_does_not_inherit_nested_retirement_or_create_scope() {
             assert_eq!(
                 (
                     calls.borrow().begin,
-                    calls.borrow().readonly,
+                    calls.borrow().on_apply,
                     calls.borrow().body
                 ),
                 (0, 0, 1)

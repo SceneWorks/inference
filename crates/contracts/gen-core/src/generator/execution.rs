@@ -495,11 +495,12 @@ mod tests {
             ) -> Result<GenerationOutput> {
                 unreachable!("the planned entry owns execution")
             }
-            fn generate_planned(
+            fn generate_planned_with_memory_execution(
                 &self,
                 _request: &GenerationRequest,
                 _plan: &crate::RenderPlan,
-                _scope: Option<&mut dyn crate::MemoryRequestScope>,
+                _execution: Option<&crate::PreparedMemoryExecution>,
+                _observer: Option<&mut dyn crate::PhaseObserver>,
                 _on_progress: &mut dyn FnMut(Progress),
             ) -> Result<crate::GenerationReport> {
                 Ok(crate::GenerationReport::from_output(
@@ -531,7 +532,7 @@ mod tests {
         )
         .unwrap();
         let completed = Planned(descriptor())
-            .generate_planned_with_execution_report(&request, &plan, None, &mut |_| {})
+            .generate_planned_with_execution(&request, &plan, None, None, &mut |_| {})
             .unwrap();
         assert!(matches!(
             completed.execution,

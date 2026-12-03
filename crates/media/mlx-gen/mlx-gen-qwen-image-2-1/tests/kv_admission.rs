@@ -756,15 +756,15 @@ fn admit_and_render(
         Some(PrefixKvCacheMode::Cached) => shed + cache,
         Some(PrefixKvCacheMode::Prefill) | None => shed,
     };
-    let mut scope = generator
-        .begin_memory_strategy_request(&context)?
-        .expect("an adopting provider opens a scope");
-    let mode = selected.expect("an admitted request has a mode");
     let mut req = req.clone();
-    scope.configure_request(&mut req)?;
+    let mut handle = generator
+        .prepare_memory_execution(&req, &context, None)?
+        .expect("an adopting provider opens an execution handle");
+    let mode = selected.expect("an admitted request has a mode");
+    handle.apply_to_request(&mut req)?;
     let req = selecting(req, mode);
     let rendered = render(generator, &req);
-    scope.finish(MemoryRunOutcome::Complete)?;
+    handle.finish(MemoryRunOutcome::Complete)?;
     Ok((mode, req, rendered))
 }
 
@@ -964,28 +964,31 @@ fn a_selection_written_before_the_scope_configures_the_request_is_lost() {
         let context = context(&fixture, generator.as_ref(), &request(false));
 
         let mut early = selecting(request(false), PrefixKvCacheMode::Cached);
-        let mut scope = generator
-            .begin_memory_strategy_request(&context)
+        let mut handle = generator
+            .prepare_memory_execution(&early, &context, None)
             .unwrap()
-            .expect("a scope");
-        scope.configure_request(&mut early).unwrap();
-        assert_eq!(early.memory, None, "{tag}: the scope replaced the block");
+            .expect("an execution handle");
+        handle.apply_to_request(&mut early).unwrap();
+        assert_eq!(
+            early.memory, None,
+            "{tag}: the execution replaced the block"
+        );
         let lost = render(generator.as_ref(), &early);
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
         assert_eq!(
             lost.ran, PREFILL_BY_SELECTION,
             "{tag}: the selection was lost"
         );
 
         let mut late = request(false);
-        let mut scope = generator
-            .begin_memory_strategy_request(&context)
+        let mut handle = generator
+            .prepare_memory_execution(&late, &context, None)
             .unwrap()
-            .expect("a scope");
-        scope.configure_request(&mut late).unwrap();
+            .expect("an execution handle");
+        handle.apply_to_request(&mut late).unwrap();
         let late = selecting(late, PrefixKvCacheMode::Cached);
         let kept = render(generator.as_ref(), &late);
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
         assert_eq!(kept.ran.path, PrefixKvCacheMode::Cached, "{tag}");
     }
     crate::model_inference_device::record_model_inference_device();

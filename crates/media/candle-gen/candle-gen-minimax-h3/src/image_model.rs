@@ -113,15 +113,17 @@ pub const MAX_EDGE: u32 = 16_384;
 /// Primary typed route declaration for Candle MiniMax-H3-Image (`SW-6979`, `REG-1`).
 pub(crate) fn route_image() -> gen_core::RouteRecord {
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
-    let mut bindings = gen_core::RouteBindings::generator(image_descriptor, load_image);
+    let mut bindings = gen_core::RouteBindings::generator(image_descriptor, load_image)
+        .with_snapshot_architecture(crate::image_memory_strategy::snapshot_architecture_facts)
+        .with_memory_runtime_facts(crate::image_memory_strategy::runtime_facts)
+        .with_memory_load_validation(crate::image_memory_strategy::validate_load);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
             .with_memory_registration(crate::image_memory_strategy::IMAGE_MEMORY_REGISTRATION)
-            .with_memory_fixture_registration(
-                crate::image_memory_strategy::IMAGE_MEMORY_CONTRACT_FIXTURE,
-            )
-            .with_memory_behavior_registration(crate::image_memory_strategy::IMAGE_MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(
+                crate::image_memory_strategy::image_memory_execution(),
+            );
     }
 
     gen_core::RouteRecord {
@@ -221,6 +223,7 @@ pub(crate) fn route_image() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(crate::image_memory_strategy::image_memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -961,13 +964,15 @@ impl Generator for MiniMaxH3Image {
         )
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        _request: &GenerationRequest,
         context: &candle_gen::gen_core::MemoryRunContext,
-    ) -> candle_gen::gen_core::Result<Option<Box<dyn candle_gen::gen_core::MemoryRequestScope>>>
-    {
-        crate::image_memory_strategy::registered_begin_request(
+        _plan: Option<&candle_gen::gen_core::RenderPlan>,
+    ) -> candle_gen::gen_core::Result<Option<candle_gen::gen_core::MemoryRunHandle<'_>>> {
+        crate::image_memory_strategy::registered_prepare_execution(
             self.memory_facts.as_ref(),
+            self.device.clone(),
             &self.spec,
             &self.contract,
             context,

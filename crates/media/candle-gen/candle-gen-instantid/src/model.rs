@@ -23,14 +23,15 @@ use std::rc::Rc;
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::diffusion_schedule::{SDXL_BETA_END, SDXL_BETA_START, SDXL_TRAIN_STEPS};
 use candle_gen::gen_core::imageops::resize_lanczos_u8;
+use candle_gen::gen_core::render::RenderPhaseIdentity;
 use candle_gen::gen_core::runtime::CancelFlag;
 use candle_gen::gen_core::sampling::{
     schedule_sigmas, AlphaSchedule, DiscreteModelSampling, Scheduler, Solver,
 };
 use candle_gen::gen_core::{
-    reject_unknown_components, require_component, AdapterSpec, DetectedFace, FaceEmbedder,
-    GenerationRequest, Image, LoadSpec, MemoryGeometry, MemoryPhase, MemoryRequestScope,
-    MemoryRunContext, MemoryRunOutcome, MemoryStrategy, PidWeights, Progress, WeightsSource,
+    reject_unknown_components, require_component, AdapterSpec, ComponentLifetimes, DetectedFace,
+    FaceEmbedder, Image, LoadSpec, MemoryGeometry, MemoryPhase, MemoryRunContext, MemoryRunHandle,
+    MemoryStrategy, PhaseObserver, PidWeights, PreparedExecutionObserver, Progress, WeightsSource,
 };
 // Shared ancestral-step RNG salt (`seed + STEP_RNG_SALT`) — one home in `candle-gen` (sc-9043 / F-059).
 // `LatentDecoder` is the decode seam the optional PiD student implements (epic 7840, sc-8373).
@@ -439,17 +440,14 @@ pub struct InstantId {
     staged_residency: bool,
     memory_contract: Option<candle_gen::gen_core::MemoryProviderContract>,
     memory_identity: Option<crate::memory_strategy::InstantIdMemoryIdentity>,
-    active_memory_scope: RefCell<Option<Rc<SharedMemoryScope>>>,
+    active_memory_observer: RefCell<Option<Rc<SharedMemoryObserver>>>,
 }
 
-struct SharedMemoryScope {
-    inner: RefCell<Box<dyn MemoryRequestScope>>,
+struct SharedMemoryObserver {
+    inner: RefCell<Box<dyn PhaseObserver>>,
+    geometry: MemoryGeometry,
     active: Cell<bool>,
     phase: Cell<Option<MemoryPhase>>,
-}
-
-struct MemoryScopeHandle {
-    shared: Rc<SharedMemoryScope>,
 }
 
 fn drop_resident_component<T>(slot: &mut Option<T>) {
@@ -466,92 +464,32 @@ fn reload_resident_component<T, E>(
     Ok(())
 }
 
-fn transition_shared_memory_scope(
-    active_scope: &RefCell<Option<Rc<SharedMemoryScope>>>,
+fn transition_shared_memory_observer(
+    active_observer: &RefCell<Option<Rc<SharedMemoryObserver>>>,
     next: Option<MemoryPhase>,
 ) -> Result<()> {
-    let Some(shared) = active_scope.borrow().as_ref().cloned() else {
+    let Some(shared) = active_observer.borrow().as_ref().cloned() else {
         return Ok(());
     };
     if !shared.active.get() || shared.phase.get() == next {
         return Ok(());
     }
     let current = shared.phase.get();
-    let mut scope = shared.inner.borrow_mut();
+    let mut observer = shared.inner.borrow_mut();
     if let Some(phase) = current {
-        scope.leave_phase(phase)?;
+        observer.on_leave_phase(phase)?;
     }
     if let Some(phase) = next {
-        scope.enter_phase(phase)?;
+        let identity = RenderPhaseIdentity {
+            pass: 0,
+            phase: 0,
+            geometry: shared.geometry,
+        };
+        observer.on_enter_phase(phase, &identity)?;
     }
-    drop(scope);
+    drop(observer);
     shared.phase.set(next);
     Ok(())
-}
-
-impl Drop for MemoryScopeHandle {
-    fn drop(&mut self) {
-        self.shared.active.set(false);
-        self.shared.phase.set(None);
-    }
-}
-
-impl MemoryRequestScope for MemoryScopeHandle {
-    fn configure_request(
-        &mut self,
-        request: &mut GenerationRequest,
-    ) -> candle_gen::gen_core::Result<()> {
-        self.shared.inner.borrow_mut().configure_request(request)
-    }
-
-    fn enter_phase(&mut self, phase: MemoryPhase) -> candle_gen::gen_core::Result<()> {
-        self.shared.inner.borrow_mut().enter_phase(phase)?;
-        self.shared.phase.set(Some(phase));
-        Ok(())
-    }
-
-    fn leave_phase(&mut self, phase: MemoryPhase) -> candle_gen::gen_core::Result<()> {
-        self.shared.inner.borrow_mut().leave_phase(phase)?;
-        self.shared.phase.set(None);
-        Ok(())
-    }
-
-    fn configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        geometry: MemoryGeometry,
-    ) -> candle_gen::gen_core::Result<()> {
-        self.shared
-            .inner
-            .borrow_mut()
-            .configure_decode(tile_edge, overlap, geometry)
-    }
-
-    fn configure_attention(&mut self, chunk_size: u32) -> candle_gen::gen_core::Result<()> {
-        self.shared
-            .inner
-            .borrow_mut()
-            .configure_attention(chunk_size)
-    }
-
-    fn materialize_transformer_window(
-        &mut self,
-        first_block: u32,
-        block_count: u32,
-    ) -> candle_gen::gen_core::Result<()> {
-        self.shared
-            .inner
-            .borrow_mut()
-            .materialize_transformer_window(first_block, block_count)
-    }
-
-    fn finish(&mut self, outcome: MemoryRunOutcome) -> candle_gen::gen_core::Result<()> {
-        let result = self.shared.inner.borrow_mut().finish(outcome);
-        self.shared.active.set(false);
-        self.shared.phase.set(None);
-        result
-    }
 }
 
 #[derive(Clone)]
@@ -574,7 +512,7 @@ impl InstantIdReload {
 
 impl InstantId {
     fn transition_memory_phase(&self, next: Option<MemoryPhase>) -> Result<()> {
-        transition_shared_memory_scope(&self.active_memory_scope, next)
+        transition_shared_memory_observer(&self.active_memory_observer, next)
     }
 
     fn require<'a, T>(value: &'a Option<T>, component: &str) -> Result<&'a T> {
@@ -792,7 +730,7 @@ impl InstantId {
             staged_residency: false,
             memory_contract: None,
             memory_identity: None,
-            active_memory_scope: RefCell::new(None),
+            active_memory_observer: RefCell::new(None),
         })
     }
 
@@ -828,7 +766,7 @@ impl InstantId {
                 staged_residency: true,
                 memory_contract: None,
                 memory_identity: None,
-                active_memory_scope: RefCell::new(None),
+                active_memory_observer: RefCell::new(None),
             }
         } else {
             Self::load(paths)?
@@ -838,15 +776,16 @@ impl InstantId {
         Ok(model)
     }
 
-    /// Revalidate the exact route/geometry handshake and create the cleanup-owning CUDA scope.
-    /// Dropping the returned scope on an error or cancellation synchronizes the device.
-    pub fn begin_memory_request(
+    /// Revalidate the exact route/geometry handshake and create the cleanup-owning execution handle.
+    /// Dropping the returned handle on an error or cancellation synchronizes the device and clears
+    /// active phase observation.
+    pub fn prepare_memory_execution(
         &mut self,
         context: &MemoryRunContext,
         identity: &crate::memory_strategy::InstantIdMemoryIdentity,
         req: &InstantIdRequest,
         route: crate::memory_strategy::InstantIdRoute,
-    ) -> Result<Box<dyn MemoryRequestScope>> {
+    ) -> Result<MemoryRunHandle<'static>> {
         let loaded_identity = self.memory_identity.as_ref().ok_or_else(|| {
             CandleError::Msg("instantid: model was not loaded with a memory context".into())
         })?;
@@ -893,28 +832,41 @@ impl InstantId {
                 self.staged_residency = false;
             }
         }
-        let config = candle_gen::request_scope::CandleRequestScopeConfig::new(
+        let lifetimes = ComponentLifetimes::from_residency_surface(
+            &crate::registry::route_instantid().structure.residency,
+        );
+        let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
             crate::memory_strategy::PROVIDER_ID,
             self.device.clone(),
-            context.geometry,
-            contract.generation_memory(&context.selection),
-            req.use_pid,
-            0,
-            |_pid, _edge, _overlap| {
-                Err(candle_gen::gen_core::Error::Unsupported(
-                    "instantid: bounded decode is Missing".into(),
-                ))
-            },
-        )?;
-        let shared = Rc::new(SharedMemoryScope {
+            &contract,
+            context,
+        )?
+        .with_component_lifetimes(Some(lifetimes));
+        let shared = Rc::new(SharedMemoryObserver {
             inner: RefCell::new(Box::new(
-                candle_gen::request_scope::CandleRequestScopeCore::new(config),
+                PreparedExecutionObserver::owned(plan.execution.clone()).with_decode_validator(
+                    |_, _, _| {
+                        Err(candle_gen::gen_core::Error::Unsupported(
+                            "instantid: bounded decode is Missing".into(),
+                        ))
+                    },
+                ),
             )),
+            geometry: context.geometry,
             active: Cell::new(true),
             phase: Cell::new(None),
         });
-        *self.active_memory_scope.borrow_mut() = Some(Rc::clone(&shared));
-        Ok(Box::new(MemoryScopeHandle { shared }))
+        *self.active_memory_observer.borrow_mut() = Some(Rc::clone(&shared));
+        let device = self.device.clone();
+        Ok(plan.into_handle_with_action(move |_outcome| {
+            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+            )
+            .map_err(candle_gen::gen_core::Error::from);
+            shared.active.set(false);
+            shared.phase.set(None);
+            sync
+        }))
     }
 
     /// Attach the OpenPose ControlNet for pose mode (sc-3117) — a stock diffusers SDXL ControlNet
@@ -1922,24 +1874,22 @@ mod tests {
         assert_eq!(value["compute"][0]["dtype"].as_str(), Some("F32"));
     }
 
-    struct RecordingScope(Rc<RefCell<Vec<String>>>);
+    struct RecordingObserver(Rc<RefCell<Vec<String>>>);
 
-    impl MemoryRequestScope for RecordingScope {
-        fn configure_request(
+    impl PhaseObserver for RecordingObserver {
+        fn on_enter_phase(
             &mut self,
-            _request: &mut GenerationRequest,
+            phase: MemoryPhase,
+            _identity: &RenderPhaseIdentity,
         ) -> candle_gen::gen_core::Result<()> {
-            Ok(())
-        }
-        fn enter_phase(&mut self, phase: MemoryPhase) -> candle_gen::gen_core::Result<()> {
             self.0.borrow_mut().push(format!("enter:{phase:?}"));
             Ok(())
         }
-        fn leave_phase(&mut self, phase: MemoryPhase) -> candle_gen::gen_core::Result<()> {
+        fn on_leave_phase(&mut self, phase: MemoryPhase) -> candle_gen::gen_core::Result<()> {
             self.0.borrow_mut().push(format!("leave:{phase:?}"));
             Ok(())
         }
-        fn configure_decode(
+        fn on_configure_decode(
             &mut self,
             _tile_edge: u32,
             _overlap: u32,
@@ -1947,17 +1897,14 @@ mod tests {
         ) -> candle_gen::gen_core::Result<()> {
             Ok(())
         }
-        fn configure_attention(&mut self, _chunk_size: u32) -> candle_gen::gen_core::Result<()> {
+        fn on_configure_attention(&mut self, _chunk_size: u32) -> candle_gen::gen_core::Result<()> {
             Ok(())
         }
-        fn materialize_transformer_window(
+        fn on_materialize_transformer_window(
             &mut self,
             _first_block: u32,
             _block_count: u32,
         ) -> candle_gen::gen_core::Result<()> {
-            Ok(())
-        }
-        fn finish(&mut self, _outcome: MemoryRunOutcome) -> candle_gen::gen_core::Result<()> {
             Ok(())
         }
     }
@@ -1965,8 +1912,15 @@ mod tests {
     #[test]
     fn provider_scope_tracks_conditioning_denoise_decode_and_terminal_cleanup() {
         let events = Rc::new(RefCell::new(Vec::new()));
-        let shared = Rc::new(SharedMemoryScope {
-            inner: RefCell::new(Box::new(RecordingScope(Rc::clone(&events)))),
+        let shared = Rc::new(SharedMemoryObserver {
+            inner: RefCell::new(Box::new(RecordingObserver(Rc::clone(&events)))),
+            geometry: MemoryGeometry {
+                width: 1024,
+                height: 1024,
+                batch: 1,
+                frames: 1,
+                reference_count: 1,
+            },
             active: Cell::new(true),
             phase: Cell::new(None),
         });
@@ -1977,7 +1931,7 @@ mod tests {
             Some(MemoryPhase::Decode),
             None,
         ] {
-            transition_shared_memory_scope(&active, phase).unwrap();
+            transition_shared_memory_observer(&active, phase).unwrap();
         }
         assert_eq!(
             &*events.borrow(),
@@ -2077,7 +2031,7 @@ mod tests {
             "the retained contract must carry the priced inventory, not a zeroed placeholder"
         );
 
-        let error = model.begin_memory_request(
+        let error = model.prepare_memory_execution(
             &make_context(MemoryStrategy::Resident),
             &identity,
             &InstantIdRequest::default(),

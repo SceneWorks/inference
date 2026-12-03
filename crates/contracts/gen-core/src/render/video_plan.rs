@@ -3,8 +3,7 @@
 use super::{video::VideoDenoisePhase, RenderPhaseIdentity};
 use crate::{
     Conditioning, Error, GenerationMemory, GenerationRequest, LoadSpec, MemoryBudgetDomain,
-    MemoryGeometry, MemoryPhase, MemoryRequestScope, MemoryRunContext, MemoryRunOutcome,
-    ModelDescriptor, RenderLoadBinding, Result,
+    MemoryGeometry, MemoryPhase, MemoryRunContext, ModelDescriptor, RenderLoadBinding, Result,
 };
 use sha2::{Digest, Sha256};
 use std::ops::Range;
@@ -252,24 +251,6 @@ impl VideoInputs {
     }
 }
 
-/// The worker can reapply independently declared execution domains after mutable scope
-/// configuration. Their generation-time checks remain with the provider.
-fn same_ladder(actual: Option<GenerationMemory>, selected: Option<GenerationMemory>) -> bool {
-    if actual == selected {
-        return true;
-    }
-    let Some(mut actual) = actual else {
-        return false;
-    };
-    let domains = (
-        actual.graph_eval_cadence.take(),
-        actual.ffn_chunk.take(),
-        actual.cfg_batching.take(),
-        actual.prefix_kv_cache.take(),
-    );
-    domains != (None, None, None, None) && actual == selected.unwrap_or_default()
-}
-
 #[derive(Clone, Debug)]
 pub struct VideoRenderPlan {
     registration: VideoPlanRegistration,
@@ -376,7 +357,8 @@ impl VideoRenderPlan {
         let mut load = self.load.clone();
         load.sequential_offload = spec.offload_policy == crate::OffloadPolicy::Sequential;
         if self.bound
-            || (context.is_none() && !same_ladder(req.memory, self.memory))
+            || (context.is_none()
+                && !GenerationMemory::ladder_eq(req.memory.as_ref(), self.memory.as_ref()))
             || load != RenderLoadBinding::from_video_spec(spec)
             || self.inputs != VideoInputs::from_request(req)?
             || context.is_some_and(|c| {
@@ -561,26 +543,70 @@ impl VideoRenderPlan {
         Ok(())
     }
 
-    pub(crate) fn run(
+    /// Execute the admitted physical video layout using [`crate::PreparedMemoryExecution`] and
+    /// [`crate::PhaseObserver`] (`SW-7014` / `ENG-13`).
+    pub fn run_with_execution(
         &self,
         req: &GenerationRequest,
         contract: Option<&crate::MemoryProviderContract>,
-        scope: Option<&mut dyn MemoryRequestScope>,
-        body: impl FnOnce(&mut dyn MemoryRequestScope) -> Result<crate::generator::CompletedGeneration>,
+        execution: Option<&crate::PreparedMemoryExecution>,
+        observer: Option<&mut dyn crate::PhaseObserver>,
+        body: impl FnOnce(
+            &mut dyn crate::PhaseObserver,
+        ) -> Result<crate::generator::CompletedGeneration>,
     ) -> Result<crate::generator::CompletedGeneration> {
+        self.validate_run_contract(req, contract, execution, execution.is_some())?;
+        let finish = |observer: Option<&mut dyn crate::PhaseObserver>| -> Result<crate::generator::CompletedGeneration> {
+            let mut trace = VideoObserver {
+                plan: &self.layout,
+                observer,
+                index: 0,
+                active: false,
+            };
+            let output = body(&mut trace)?;
+            if trace.active || trace.index != self.layout.phases.len() {
+                return Err(Error::Unsupported(
+                    "provider did not complete its admitted video phases".into(),
+                ));
+            }
+            self.check_output(&output)?;
+            Ok(output)
+        };
+        match (execution, observer) {
+            (Some(exec), outer) => {
+                let mut obs = match outer {
+                    Some(outer) => exec.observer().with_inner_observer(outer),
+                    None => exec.observer(),
+                };
+                finish(Some(&mut obs))
+            }
+            (None, outer) => finish(outer),
+        }
+    }
+
+    fn validate_run_contract(
+        &self,
+        req: &GenerationRequest,
+        contract: Option<&crate::MemoryProviderContract>,
+        execution: Option<&crate::PreparedMemoryExecution>,
+        has_admission_handle: bool,
+    ) -> Result<()> {
         if !self.bound
-            || req.memory != self.memory
+            || !GenerationMemory::ladder_eq(req.memory.as_ref(), self.memory.as_ref())
             || self.inputs != VideoInputs::from_request(req)?
             || self.context.as_ref().is_some_and(|c| {
                 let optimized = c.selection.strategy.is_optimized();
-                let needs_scope = optimized
-                    || contract.is_some_and(crate::generator::requires_memory_request_scope);
-                (needs_scope && scope.is_none())
+                let needs_admission =
+                    optimized || contract.is_some_and(crate::generator::requires_memory_execution);
+                (needs_admission && !has_admission_handle)
                     || match contract {
-                        Some(contract) => {
-                            !same_ladder(req.memory, contract.generation_memory(&c.selection))
+                        Some(contract) => !GenerationMemory::ladder_eq(
+                            req.memory.as_ref(),
+                            contract.generation_memory(&c.selection).as_ref(),
+                        ),
+                        None => {
+                            optimized || !GenerationMemory::ladder_eq(req.memory.as_ref(), None)
                         }
-                        None => optimized || !same_ladder(req.memory, None),
                     }
             })
         {
@@ -591,32 +617,27 @@ impl VideoRenderPlan {
         if let (Some(context), Some(contract)) = (&self.context, contract) {
             contract.validate_selection(&context.selection)?;
         }
-        let mut trace = VideoScope {
-            plan: &self.layout,
-            scope,
-            index: 0,
-            active: false,
-        };
-        let output = body(&mut trace)?;
-        if trace.active || trace.index != self.layout.phases.len() {
-            return Err(Error::Unsupported(
-                "provider did not complete its admitted video phases".into(),
-            ));
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
+            if exec.geometry != self.geometry() {
+                return Err(Error::Unsupported(
+                    "video execution geometry differs from its admitted video plan".into(),
+                ));
+            }
         }
-        self.check_output(&output)?;
-        Ok(output)
+        Ok(())
     }
 }
 
-struct VideoScope<'p, 's> {
+struct VideoObserver<'p, 'o> {
     plan: &'p VideoPlanLayout,
-    scope: Option<&'s mut dyn MemoryRequestScope>,
+    observer: Option<&'o mut dyn crate::PhaseObserver>,
     index: usize,
     active: bool,
 }
 
-impl MemoryRequestScope for VideoScope<'_, '_> {
-    fn enter_video_phase(
+impl crate::PhaseObserver for VideoObserver<'_, '_> {
+    fn on_enter_video_phase(
         &mut self,
         identity: &RenderPhaseIdentity,
         latent_frames: u32,
@@ -632,29 +653,31 @@ impl MemoryRequestScope for VideoScope<'_, '_> {
                 "provider requested an unbound video phase".into(),
             ));
         }
-        if let Some(s) = self.scope.as_deref_mut() {
-            s.enter_video_phase(identity, latent_frames)?;
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_enter_video_phase(identity, latent_frames)?;
         }
         self.active = true;
         Ok(())
     }
-    fn enter_phase(&mut self, phase: MemoryPhase) -> Result<()> {
+
+    fn on_enter_phase(&mut self, phase: MemoryPhase, identity: &RenderPhaseIdentity) -> Result<()> {
         if phase == MemoryPhase::Denoise {
             return Err(Error::Unsupported(
                 "video denoise must declare its physical geometry".into(),
             ));
         }
-        if let Some(s) = self.scope.as_deref_mut() {
-            s.enter_phase(phase)?;
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_enter_phase(phase, identity)?;
         }
         Ok(())
     }
-    fn leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
+
+    fn on_leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
         if phase == MemoryPhase::Denoise && !self.active {
             return Err(Error::Unsupported("video denoise was not active".into()));
         }
-        if let Some(s) = self.scope.as_deref_mut() {
-            s.leave_phase(phase)?;
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_leave_phase(phase)?;
         }
         if phase == MemoryPhase::Denoise {
             self.index += 1;
@@ -662,38 +685,31 @@ impl MemoryRequestScope for VideoScope<'_, '_> {
         }
         Ok(())
     }
-    fn configure_decode(
+
+    fn on_configure_decode(
         &mut self,
         edge: u32,
         overlap: u32,
         geometry: MemoryGeometry,
     ) -> Result<()> {
-        if let Some(s) = self.scope.as_deref_mut() {
-            s.configure_decode(edge, overlap, geometry)?;
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_configure_decode(edge, overlap, geometry)?;
         }
         Ok(())
     }
-    fn configure_attention(&mut self, chunk: u32) -> Result<()> {
-        if let Some(s) = self.scope.as_deref_mut() {
-            s.configure_attention(chunk)?;
+
+    fn on_configure_attention(&mut self, chunk: u32) -> Result<()> {
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_configure_attention(chunk)?;
         }
         Ok(())
     }
-    fn materialize_transformer_window(&mut self, first: u32, count: u32) -> Result<()> {
-        if let Some(s) = self.scope.as_deref_mut() {
-            s.materialize_transformer_window(first, count)?;
+
+    fn on_materialize_transformer_window(&mut self, first: u32, count: u32) -> Result<()> {
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_materialize_transformer_window(first, count)?;
         }
         Ok(())
-    }
-    fn configure_request(&mut self, _: &mut GenerationRequest) -> Result<()> {
-        Err(Error::Unsupported(
-            "the admission owner configures the video request".into(),
-        ))
-    }
-    fn finish(&mut self, _: MemoryRunOutcome) -> Result<()> {
-        Err(Error::Unsupported(
-            "the admission owner finishes the video request".into(),
-        ))
     }
 }
 

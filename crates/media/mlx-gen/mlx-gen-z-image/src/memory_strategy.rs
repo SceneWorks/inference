@@ -150,17 +150,26 @@ use mlx_gen::asset_facts::{
 };
 use mlx_gen::gen_core::standard_safety_check;
 use mlx_gen::gen_core::{
-    Error as CoreError, LoadSpec, MemoryAssetFacts, MemoryBackendRealization,
-    MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency, MemoryFixtureMode,
-    MemoryFixturePid, MemoryFixtureRoute, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryLifecycleCapabilities, MemoryNumericTier, MemoryParameterRanges, MemoryPhase,
-    MemoryProfileFixtures, MemoryProfileGates, MemoryProfileTier, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRuntimeSemantics,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability, MemoryStrategyParameters,
-    MemoryStrategySupport, ProviderMemoryProfile, Result as CoreResult, TransformerComponent,
+    ComponentLifetimes, Error as CoreError, ImagePipelineArchitecture, LoadSpec, MemoryAssetFacts,
+    MemoryComponentKind, MemoryComponentResidency, MemoryFixtureMode, MemoryFixturePid,
+    MemoryFixtureRoute, MemoryFormulaVariable, MemoryNumericTier, MemoryProfileFixtures,
+    MemoryProfileGates, MemoryProfileTier, MemoryProviderContract, MemoryResidentComponent,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy,
+    MemoryStrategyParameters, ProviderMemoryProfile, ResidentRequestMemory, Result as CoreResult,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RoutePidDecodeSpec,
+    RouteRecord, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    StagedWeightSchedule, TransformerComponent,
 };
 #[cfg(test)]
-use mlx_gen::gen_core::{GenerationMemory, MemoryGeometry, MemoryRunOutcome};
+use mlx_gen::gen_core::{
+    GenerationMemory, MemoryFormulaKind, MemoryGeometry, MemoryParameterRanges, MemoryRunOutcome,
+    MemoryStrategySupport, PhaseObserver, RouteMemoryDerivationMode,
+};
 #[cfg(test)]
 use mlx_gen::GenerationRequest;
 use mlx_gen::{Quant, WeightsSource};
@@ -449,6 +458,160 @@ fn decode_routes(provider_id: &str) -> CoreResult<mlx_gen_pid::DecodeRoutes> {
     )
 }
 
+const Z_IMAGE_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::OverlayBytes,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::AttentionChunkSize,
+    MemoryFormulaVariable::TransformerWindowSize,
+];
+
+const Z_IMAGE_PUBLISHED_DECODE_EDGES: &[u32] = &[
+    mlx_gen_pid::budget::PREFERRED_TILE_EDGE as u32,
+    768,
+    640,
+    512,
+    448,
+    384,
+    320,
+    256,
+];
+
+const Z_IMAGE_PUBLISHED_DECODE_OVERLAPS: &[u32] = &[
+    mlx_gen_pid::budget::DEFAULT_TILE_OVERLAP as u32,
+    DECODE_OVERLAP,
+];
+
+const Z_IMAGE_PID_TILE_EDGES: &[u32] = &[mlx_gen_pid::budget::PREFERRED_TILE_EDGE as u32];
+
+fn route_for_provider(provider_id: &str) -> CoreResult<RouteRecord> {
+    match provider_id {
+        crate::model::MODEL_ID => Ok(crate::model::route_turbo()),
+        crate::model_base::MODEL_ID => Ok(crate::model_base::route_base()),
+        crate::model_control::MODEL_ID => Ok(crate::model_control::route_turbo_control()),
+        crate::model_base_control::MODEL_ID => Ok(crate::model_base_control::route_base_control()),
+        _ => Err(CoreError::Unsupported(format!(
+            "unknown Z-Image memory provider {provider_id}"
+        ))),
+    }
+}
+
+/// Declarative memory contract specification shared by all four registered Z-Image MLX routes.
+pub(crate) fn z_image_memory_contract_spec() -> RouteMemoryContractSpec {
+    let arch_facts = architecture_facts();
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MLX_STANDARD,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: Z_IMAGE_PUBLISHED_DECODE_EDGES,
+            overlaps: Z_IMAGE_PUBLISHED_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: Some(RoutePidDecodeSpec {
+            native_tile_edges: DECODE_TILE_EDGES,
+            native_overlap: DECODE_OVERLAP,
+            pid_tile_edges: Z_IMAGE_PID_TILE_EDGES,
+            pid_overlap: mlx_gen_pid::budget::DEFAULT_TILE_OVERLAP as u32,
+        }),
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &[ATTENTION_CHUNK_SIZE],
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: Z_IMAGE_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(MEMORY_CALIBRATION_FINGERPRINT),
+            production_default: RouteCalibrationSource::Fixed(MEMORY_CALIBRATION_FINGERPRINT),
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::Static(RouteStaticArchitectureFacts {
+            attention_heads: arch_facts.attention_heads,
+            head_dim: arch_facts.head_dim,
+            transformer_blocks: arch_facts.transformer_blocks,
+            patch_size: arch_facts.patch_size,
+            latent_channels: arch_facts.latent_channels,
+            vae_spatial_scale: arch_facts.vae_spatial_scale,
+            vae_temporal_scale: arch_facts.vae_temporal_scale,
+            activation_dtype_width: arch_facts.activation_dtype_width,
+        }),
+        phase_facts: Some(RoutePhaseFactsSpec {
+            staged_weights: StagedWeightSchedule::ThreeStage,
+            architecture: Some(ImagePipelineArchitecture::ZImageDit),
+            decoder_workspace: None,
+        }),
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    let _ = decode_routes(provider_id)?;
+    let streamable = matches!(spec.weights, mlx_gen::WeightsSource::Dir(_))
+        && matches!(spec.load_shape, mlx_gen::LoadShape::DeferredMaterialization);
+    let (asset_facts, resident_components) = asset_facts(provider_id, spec, streamable)?;
+    let phase_facts = phase_facts(spec)?;
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts,
+        resident_components,
+        replace_resident_components: true,
+        include_overlay_variable: None,
+        calibration_override: None,
+        streamable_override: Some(streamable),
+        phase_facts_override: Some(Some(phase_facts)),
+        architecture_facts_override: None,
+        resolved_quant_override: None,
+    })
+}
+
 /// Build the Z-Image MLX provider contract for `provider_id`.
 ///
 /// `spec` supplies the load-exact asset facts: the component `.safetensors` sums under the resolved
@@ -461,46 +624,19 @@ pub fn memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    // SC-15754 / SC-15998: rung 4 is available only when this SPECIFIC load can execute it, and two
-    // independent load-time
-    // facts decide that. Declaring it here rather than failing at generate time is what keeps the
-    // selector from choosing a strategy the loaded generator cannot run — the contract is built per
-    // `LoadSpec`, so it can say so.
-    //
-    // 1. It rebuilds trunk blocks from the snapshot per window, so it needs a **re-openable source**.
-    //    A `WeightsSource::Dir` (every registry load) has one; a single-file / in-place ComfyUI load
-    //    does not.
-    // 2. `LoadShape::DeferredMaterialization` says the request wants those re-openable blocks instead
-    //    of bulk-committing the stack. `OffloadPolicy` is deliberately absent: phase release and
-    //    intra-phase block materialization are separate axes.
-    let streamable = matches!(spec.weights, mlx_gen::WeightsSource::Dir(_))
-        && matches!(spec.load_shape, mlx_gen::LoadShape::DeferredMaterialization);
-    let (asset_facts, resident_components) = asset_facts(provider_id, spec, streamable)?;
-    memory_strategy_contract_with_asset_facts(
-        provider_id,
-        spec,
-        streamable,
-        asset_facts,
-        resident_components,
-    )
+    route_for_provider(provider_id)?.memory_contract_for_route(spec)
 }
 
 /// Declaration-equivalent contract used only by weights-free registry conformance.
+#[cfg(test)]
 pub(crate) fn weights_free_memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    let streamable = matches!(spec.weights, mlx_gen::WeightsSource::Dir(_))
-        && matches!(spec.load_shape, mlx_gen::LoadShape::DeferredMaterialization);
-    memory_strategy_contract_with_asset_facts(
-        provider_id,
-        spec,
-        streamable,
-        MemoryAssetFacts::default(),
-        Vec::new(),
-    )
+    route_for_provider(provider_id)?.weights_free_memory_contract(spec)
 }
 
+#[cfg(test)]
 fn memory_strategy_contract_with_asset_facts(
     provider_id: &str,
     spec: &LoadSpec,
@@ -508,117 +644,22 @@ fn memory_strategy_contract_with_asset_facts(
     asset_facts: MemoryAssetFacts,
     resident_components: Vec<MemoryResidentComponent>,
 ) -> CoreResult<MemoryProviderContract> {
-    // Bound once: the declaration is checked at construction, so building it twice inside the
-    // capability map would re-run the check and re-allocate for no gain.
-    let routes = decode_routes(provider_id)?;
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let variables = vec![
-        MemoryFormulaVariable::AssetBytes,
-        MemoryFormulaVariable::PixelCount,
-        MemoryFormulaVariable::BatchCount,
-        MemoryFormulaVariable::ConditioningTokenCount,
-        // SC-16065: a control-variant load holds the Fun-Controlnet-Union network beside the
-        // base model. This term is zero for the base provider and load-bearing when `spec`
-        // carries the auxiliary checkpoint.
-        MemoryFormulaVariable::OverlayBytes,
-        MemoryFormulaVariable::DecodeTileArea,
-        MemoryFormulaVariable::AttentionChunkSize,
-        // SC-15754: transformer weight residency is now a *variable* of the peak, not a
-        // constant folded into `AssetBytes` — at window 1 the trunk contributes one block
-        // instead of thirty.
-        MemoryFormulaVariable::TransformerWindowSize,
-    ];
-    let formula = if resident_components.is_empty() {
-        MemoryFormulaKind::PhaseEnvelope { phases, variables }
-    } else {
-        MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases,
-            variables,
+    let phase_facts = phase_facts(spec)?;
+    route_for_provider(provider_id)?.derive_memory_contract_with_overrides(
+        spec,
+        RouteMemoryDerivationMode::Production,
+        RouteMemoryRuntimeFacts {
+            asset_facts,
             resident_components,
-        }
-    };
-    Ok(MemoryProviderContract {
-        phase_facts: Some(phase_facts(spec)?),
-        architecture_facts: architecture_facts(),
-        provider_id: provider_id.to_owned(),
-        backend: MemoryBackendRealization::MlxMetal {
-            // Unified memory: the wired-residency budget is what the staged phases release, weights
-            // are mmap-backed, and MLX's lazy graph needs explicit `eval` before a phase drop frees
-            // anything (`Residency::run_staged` owns that discipline). No host↔device transfer.
-            bounded_wired_residency: true,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
+            replace_resident_components: true,
+            include_overlay_variable: None,
+            calibration_override: None,
+            streamable_override: Some(streamable),
+            phase_facts_override: Some(Some(phase_facts)),
+            architecture_facts_override: None,
+            resolved_quant_override: None,
         },
-        strategies: MemoryStrategy::ALL
-            .into_iter()
-            .map(|strategy| MemoryStrategyCapability {
-                strategy,
-                support: match strategy {
-                    MemoryStrategy::BoundedTransformerResidency if !streamable => {
-                        MemoryStrategySupport::Missing
-                    }
-                    _ => MemoryStrategySupport::Implemented,
-                },
-                parameters: match strategy {
-                    MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                        decode_tile_edges: routes.published_edges(),
-                        decode_overlaps: routes.published_overlaps(),
-                        ..Default::default()
-                    },
-                    MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                        attention_chunk_sizes: vec![ATTENTION_CHUNK_SIZE],
-                        ..Default::default()
-                    },
-                    MemoryStrategy::BoundedTransformerResidency if streamable => {
-                        MemoryParameterRanges {
-                            transformer_window_sizes: TRANSFORMER_WINDOW_SIZES.to_vec(),
-                            transformer_window_components: TRANSFORMER_WINDOW_COMPONENTS.to_vec(),
-                            ..Default::default()
-                        }
-                    }
-                    _ => MemoryParameterRanges::default(),
-                },
-            })
-            .collect(),
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: Some(mlx_gen::gen_core::MemoryPidDecodeRoutes {
-            native: mlx_gen::gen_core::MemoryDecodeRouteDomain {
-                tile_edges: routes.native_edges().to_vec(),
-                tile_overlap: DECODE_OVERLAP,
-            },
-            pid: mlx_gen::gen_core::MemoryDecodeRouteDomain {
-                tile_edges: mlx_gen_pid::DecodeRoutes::pid_edges(),
-                tile_overlap: mlx_gen_pid::DecodeRoutes::pid_overlap(),
-            },
-        }),
-        load_shape: spec.load_shape,
-        additional_prerequisites: Vec::new(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: mlx_gen::gen_core::ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: vec![
-                MemoryPhase::Conditioning,
-                MemoryPhase::Denoise,
-                MemoryPhase::Decode,
-            ],
-            synchronized_phase_release: true,
-            decode_tiling: true,
-            attention_chunking: true,
-            transformer_window_materialization: streamable,
-        },
-        formula,
-        calibration: Some(MemoryCalibrationIdentity::new(
-            MEMORY_CALIBRATION_FINGERPRINT,
-            spec.load_shape,
-        )),
-        asset_facts,
-        runtime: MemoryRuntimeSemantics::default(),
-    })
+    )
 }
 
 fn phase_facts(spec: &LoadSpec) -> CoreResult<mlx_gen::gen_core::MemoryPhaseFacts> {
@@ -649,7 +690,7 @@ fn phase_facts(spec: &LoadSpec) -> CoreResult<mlx_gen::gen_core::MemoryPhaseFact
             streamed_weight_facts(&tensors, |key| indexed_block_key(key, "layers."))?;
     }
     if let Ok(headers) =
-        mlx_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(root.join("vae"))
+        mlx_gen::ios_pricing::inventory::HeaderInventory::read_raw(&root.join("vae"))
     {
         // decode/decoded_tiled promote latents with f32 scaling and shift arrays. The shared
         // decoder tail has three 2x upsamplers, regardless of stored VAE weight precision.
@@ -972,14 +1013,20 @@ pub(crate) fn safety_check(
     standard_safety_check(&MEMORY_PROFILE, contract, context, loaded_tier)
 }
 
-pub(crate) fn registered_scope(
+pub(crate) fn component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    Ok(ComponentLifetimes::from_residency_surface(
+        &route_for_provider(provider_id)?.structure.residency,
+    ))
+}
+
+pub(crate) fn registered_execution(
     provider_id: &'static str,
     _spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     loaded_tier: MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    begin_request_with_cleanup(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         provider_id,
         contract,
         loaded_tier,
@@ -988,14 +1035,14 @@ pub(crate) fn registered_scope(
     )
 }
 
-/// Open a request scope after `safety_check` accepted `context`.
-pub(crate) fn begin_request(
+/// Open an execution handle after `safety_check` accepted `context`.
+pub(crate) fn prepare_execution(
     provider_id: &'static str,
     contract: &MemoryProviderContract,
     loaded_tier: MemoryNumericTier,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    begin_request_with_cleanup(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution_with_cleanup(
         provider_id,
         contract,
         loaded_tier,
@@ -1004,46 +1051,55 @@ pub(crate) fn begin_request(
     )
 }
 
-fn begin_request_with_cleanup(
+fn prepare_execution_with_cleanup(
     provider_id: &'static str,
     contract: &MemoryProviderContract,
     loaded_tier: MemoryNumericTier,
     context: &MemoryRunContext,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    mlx_gen::request_scope::begin_scope(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = component_lifetimes(provider_id)?;
+    let routes = decode_routes(provider_id)?;
+    let use_pid = context.use_pid;
+    let selection_memory = contract.generation_memory(&context.selection);
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
         safety_check(contract, loaded_tier, context),
         cleanup,
-        move || {
-            let routes = decode_routes(provider_id)?;
-            let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-                provider_id,
-                context.geometry,
-                contract.generation_memory(&context.selection),
-                context.use_pid,
-                crate::transformer::ZImageTransformerConfig::turbo().n_layers,
-                move |use_pid, tile_edge, overlap| {
-                    routes
-                        .validate(use_pid, Some(tile_edge), Some(overlap))
-                        .map_err(CoreError::Unsupported)?;
-                    let pid_edges = mlx_gen_pid::DecodeRoutes::pid_edges();
-                    mlx_gen::request_scope::qualify_r2_decode_routes_with_law(
-                        provider_id,
-                        &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
-                        use_pid,
-                        routes.native_edges(),
-                        DECODE_OVERLAP,
-                        &pid_edges,
-                        mlx_gen_pid::DecodeRoutes::pid_overlap(),
-                        tile_edge,
-                        overlap,
-                    )
-                },
-            )?;
-            config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
-            config.transformer_window =
-                mlx_gen::request_scope::selected_transformer_window(contract, context);
-            Ok(config)
+        provider_id,
+        contract,
+        context,
+        move |plan| {
+            if let Some(memory) = selection_memory.filter(|memory| memory.tile_vae_decode) {
+                let tile_edge = memory.decode_tile_edge.ok_or_else(|| {
+                    CoreError::Unsupported(format!(
+                        "{provider_id}: bounded decode requires an explicit tile edge"
+                    ))
+                })?;
+                let overlap = memory.decode_overlap.ok_or_else(|| {
+                    CoreError::Unsupported(format!(
+                        "{provider_id}: bounded decode requires an explicit overlap"
+                    ))
+                })?;
+                routes
+                    .validate(use_pid, Some(tile_edge), Some(overlap))
+                    .map_err(CoreError::Unsupported)?;
+                let pid_edges = mlx_gen_pid::DecodeRoutes::pid_edges();
+                mlx_gen::request_scope::qualify_r2_decode_routes_with_law(
+                    provider_id,
+                    &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
+                    use_pid,
+                    routes.native_edges(),
+                    DECODE_OVERLAP,
+                    &pid_edges,
+                    mlx_gen_pid::DecodeRoutes::pid_overlap(),
+                    tile_edge,
+                    overlap,
+                )?;
+            }
+            plan.with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(
+                    crate::transformer::ZImageTransformerConfig::turbo().n_layers,
+                )
         },
     )
 }
@@ -2494,14 +2550,16 @@ mod tests {
                 ),
                 "native candidate {edge} must be admissible"
             );
-            let mut scope =
-                begin_request(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx)
+            let mut handle =
+                prepare_execution(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx)
                     .unwrap()
                     .unwrap();
-            scope
-                .configure_decode(edge, DECODE_OVERLAP, ctx.geometry)
+            handle
+                .execution()
+                .observer()
+                .on_configure_decode(edge, DECODE_OVERLAP, ctx.geometry)
                 .unwrap();
-            scope.finish(MemoryRunOutcome::Complete).unwrap();
+            handle.finish(MemoryRunOutcome::Complete).unwrap();
         }
         // An edge outside the ladder is refused at both layers.
         let mut ctx = context(MemoryStrategy::BoundedDecode);
@@ -2937,18 +2995,21 @@ mod tests {
                 ),
                 "{strategy:?} must now be admissible on the PiD route"
             );
-            let mut scope =
-                begin_request(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx)
+            let mut handle =
+                prepare_execution(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx)
                     .unwrap()
                     .unwrap();
-            scope
-                .configure_decode(pid_edges[0], PID_DECODE_OVERLAP, ctx.geometry)
-                .unwrap();
-            // A native-VAE geometry is refused on the PiD route.
-            assert!(scope
-                .configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, ctx.geometry)
-                .is_err());
-            scope.finish(MemoryRunOutcome::Complete).unwrap();
+            {
+                let mut observer = handle.execution().observer();
+                observer
+                    .on_configure_decode(pid_edges[0], PID_DECODE_OVERLAP, ctx.geometry)
+                    .unwrap();
+                // A native-VAE geometry is refused on the PiD route.
+                assert!(observer
+                    .on_configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, ctx.geometry)
+                    .is_err());
+            }
+            handle.finish(MemoryRunOutcome::Complete).unwrap();
         }
 
         // The catalog-level registry conformance walk owns the two cross-route safety-check probes
@@ -2990,11 +3051,11 @@ mod tests {
                 ),
                 "{strategy:?} must be admissible in edit mode"
             );
-            let mut scope =
-                begin_request(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx)
+            let mut handle =
+                prepare_execution(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx)
                     .unwrap()
-                    .expect("edit mode opens a scope");
-            scope.finish(MemoryRunOutcome::Complete).unwrap();
+                    .expect("edit mode opens a prepared execution handle");
+            handle.finish(MemoryRunOutcome::Complete).unwrap();
         }
     }
 
@@ -3009,8 +3070,8 @@ mod tests {
         let contract = contract(&tmp);
         for admitted_pid in [false, true] {
             let ctx = context_for(MemoryStrategy::BoundedDecode, admitted_pid);
-            let mut scope =
-                begin_request(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx)
+            let mut handle =
+                prepare_execution(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx)
                     .unwrap()
                     .unwrap();
             let mut request = GenerationRequest {
@@ -3025,15 +3086,15 @@ mod tests {
                 ..Default::default()
             };
             // The admitted route configures fine...
-            scope.configure_request(&mut request).unwrap();
+            handle.apply_to_request(&mut request).unwrap();
             // ...and the other one is refused.
             request.features.pid = (!admitted_pid).then(mlx_gen::gen_core::PidParams::enabled);
-            let err = scope
-                .configure_request(&mut request)
+            let err = handle
+                .apply_to_request(&mut request)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("use_pid"), "{err}");
-            scope.finish(MemoryRunOutcome::Complete).unwrap();
+            handle.finish(MemoryRunOutcome::Complete).unwrap();
         }
     }
 
@@ -3053,7 +3114,7 @@ mod tests {
             other => panic!("stale fingerprint must be rejected, got {other:?}"),
         }
         assert!(
-            begin_request(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx).is_err()
+            prepare_execution(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx).is_err()
         );
 
         let mut ctx = context(MemoryStrategy::BoundedDecode);
@@ -3103,9 +3164,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let contract = contract(&tmp);
         let ctx = context(MemoryStrategy::BoundedDecode);
-        let mut scope = begin_request(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx)
-            .unwrap()
-            .expect("an accepted context opens a scope");
+        let mut handle =
+            prepare_execution(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx)
+                .unwrap()
+                .expect("an accepted context opens a prepared execution handle");
 
         // A warm request carrying a DEEPER prior rung must be overwritten, not merged.
         let mut request = GenerationRequest {
@@ -3122,7 +3184,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
         assert_eq!(
             request.memory,
             Some(GenerationMemory {
@@ -3150,17 +3212,18 @@ mod tests {
 
         // Geometry drift from the admitted envelope is rejected.
         request.width = 1280;
-        assert!(scope.configure_request(&mut request).is_err());
+        assert!(handle.apply_to_request(&mut request).is_err());
         request.width = 1024;
         request.count = 2;
-        assert!(scope.configure_request(&mut request).is_err());
+        assert!(handle.apply_to_request(&mut request).is_err());
         request.count = 0;
-        assert!(scope.configure_request(&mut request).is_err());
+        assert!(handle.apply_to_request(&mut request).is_err());
         request.count = 1;
 
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
-        assert!(scope.finish(MemoryRunOutcome::Complete).is_err());
-        assert!(scope.configure_request(&mut request).is_err());
+        let exec = handle.execution().clone();
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
+        // `exec` after finish cannot be validated against mutating handle again because handle is consumed.
+        let _ = exec;
     }
 
     #[test]
@@ -3168,81 +3231,94 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let contract = contract(&tmp);
         let ctx = context(MemoryStrategy::BoundedTransformerResidency);
-        let mut scope = begin_request(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx)
-            .unwrap()
-            .unwrap();
-        scope
-            .configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, ctx.geometry)
-            .unwrap();
-        for geometry in [
-            MemoryGeometry {
-                width: ctx.geometry.width / 2,
-                ..ctx.geometry
-            },
-            MemoryGeometry {
-                height: ctx.geometry.height / 2,
-                ..ctx.geometry
-            },
-            MemoryGeometry {
-                frames: ctx.geometry.frames + 1,
-                ..ctx.geometry
-            },
-            MemoryGeometry {
-                reference_count: 1,
-                ..ctx.geometry
-            },
-            MemoryGeometry {
-                batch: 0,
-                ..ctx.geometry
-            },
-            MemoryGeometry {
-                batch: ctx.geometry.batch + 1,
-                ..ctx.geometry
-            },
-        ] {
-            assert!(scope
-                .configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, geometry)
-                .is_err());
-        }
-        // Off-ladder edges and the wrong overlap are refused.
-        assert!(scope
-            .configure_decode(500, DECODE_OVERLAP, ctx.geometry)
-            .is_err());
-        assert!(scope
-            .configure_decode(DECODE_TILE_EDGE, 128, ctx.geometry)
-            .is_err());
-        scope.configure_attention(ATTENTION_CHUNK_SIZE).unwrap();
-        assert!(scope.configure_attention(ATTENTION_CHUNK_SIZE / 2).is_err());
-
-        // The transformer-window hook validates against the ADMITTED window, not any pair: full
-        // windows at every stride, and the ragged tail at the end of the 30-block stack.
-        let w = TRANSFORMER_WINDOW_SIZE;
-        let n = crate::transformer::ZImageTransformerConfig::turbo().n_layers as u32;
-        let mut first = 0;
-        while first < n {
-            let expected = w.min(n - first);
-            scope
-                .materialize_transformer_window(first, expected)
+        let mut handle =
+            prepare_execution(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx)
+                .unwrap()
                 .unwrap();
-            assert!(
-                scope
-                    .materialize_transformer_window(first, expected + 1)
-                    .is_err(),
-                "a wider window than admitted must be refused at block {first}"
-            );
-            first += w;
+        {
+            let mut observer = handle.execution().observer();
+            observer
+                .on_configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, ctx.geometry)
+                .unwrap();
+            for geometry in [
+                MemoryGeometry {
+                    width: ctx.geometry.width / 2,
+                    ..ctx.geometry
+                },
+                MemoryGeometry {
+                    height: ctx.geometry.height / 2,
+                    ..ctx.geometry
+                },
+                MemoryGeometry {
+                    frames: ctx.geometry.frames + 1,
+                    ..ctx.geometry
+                },
+                MemoryGeometry {
+                    reference_count: 1,
+                    ..ctx.geometry
+                },
+                MemoryGeometry {
+                    batch: 0,
+                    ..ctx.geometry
+                },
+                MemoryGeometry {
+                    batch: ctx.geometry.batch + 1,
+                    ..ctx.geometry
+                },
+            ] {
+                assert!(observer
+                    .on_configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, geometry)
+                    .is_err());
+            }
+            // Off-ladder edges and the wrong overlap are refused.
+            assert!(observer
+                .on_configure_decode(500, DECODE_OVERLAP, ctx.geometry)
+                .is_err());
+            assert!(observer
+                .on_configure_decode(DECODE_TILE_EDGE, 128, ctx.geometry)
+                .is_err());
+            observer
+                .on_configure_attention(ATTENTION_CHUNK_SIZE)
+                .unwrap();
+            assert!(observer
+                .on_configure_attention(ATTENTION_CHUNK_SIZE / 2)
+                .is_err());
+
+            // The transformer-window hook validates against the ADMITTED window, not any pair: full
+            // windows at every stride, and the ragged tail at the end of the 30-block stack.
+            let w = TRANSFORMER_WINDOW_SIZE;
+            let n = crate::transformer::ZImageTransformerConfig::turbo().n_layers as u32;
+            let mut first = 0;
+            while first < n {
+                let expected = w.min(n - first);
+                observer
+                    .on_materialize_transformer_window(first, expected)
+                    .unwrap();
+                assert!(
+                    observer
+                        .on_materialize_transformer_window(first, expected + 1)
+                        .is_err(),
+                    "a wider window than admitted must be refused at block {first}"
+                );
+                first += w;
+            }
+            assert!(observer.on_materialize_transformer_window(n, w).is_err());
+            assert!(observer.on_materialize_transformer_window(0, 0).is_err());
         }
-        assert!(scope.materialize_transformer_window(n, w).is_err());
-        assert!(scope.materialize_transformer_window(0, 0).is_err());
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
 
         // Below rung 4 there is no window at all, so the hook refuses everything.
         let ctx = context(MemoryStrategy::BoundedAttention);
-        let mut scope = begin_request(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx)
-            .unwrap()
-            .unwrap();
-        assert!(scope.materialize_transformer_window(0, 1).is_err());
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
+        let mut handle =
+            prepare_execution(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx)
+                .unwrap()
+                .unwrap();
+        assert!(handle
+            .execution()
+            .observer()
+            .on_materialize_transformer_window(0, 1)
+            .is_err());
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
     }
 
     #[test]
@@ -3253,49 +3329,44 @@ mod tests {
             weights_free_memory_strategy_contract(crate::model::MODEL_ID, &spec).unwrap();
         let mut ctx = context(MemoryStrategy::BoundedDecode);
         ctx.geometry.batch = 3;
-        let mut scope =
-            (crate::model::MEMORY_BEHAVIOR_REGISTRATION.begin_request)(&spec, &contract, &ctx)
+        let mut handle =
+            (crate::model::MEMORY_EXECUTION_REGISTRATION.prepare_execution)(&spec, &contract, &ctx)
                 .unwrap()
-                .expect("registered behavior must adopt the shared MLX scope");
-        scope
-            .configure_decode(
-                DECODE_TILE_EDGE,
-                DECODE_OVERLAP,
-                MemoryGeometry {
-                    batch: 1,
-                    ..ctx.geometry
-                },
-            )
-            .unwrap();
-        assert!(scope
-            .configure_decode(
-                DECODE_TILE_EDGE,
-                DECODE_OVERLAP,
-                MemoryGeometry {
-                    width: ctx.geometry.width / 2,
-                    ..ctx.geometry
-                },
-            )
-            .is_err());
-        assert!(scope
-            .configure_decode(
-                DECODE_TILE_EDGE,
-                DECODE_OVERLAP,
-                MemoryGeometry {
-                    batch: 4,
-                    ..ctx.geometry
-                },
-            )
-            .is_err());
-        scope.finish(MemoryRunOutcome::Complete).unwrap();
-        let mut request = GenerationRequest {
-            prompt: "after-finish".to_owned(),
-            width: ctx.geometry.width,
-            height: ctx.geometry.height,
-            count: 1,
-            ..Default::default()
-        };
-        assert!(scope.configure_request(&mut request).is_err());
+                .expect("registered execution must adopt the shared MLX execution plan");
+        {
+            let mut observer = handle.execution().observer();
+            observer
+                .on_configure_decode(
+                    DECODE_TILE_EDGE,
+                    DECODE_OVERLAP,
+                    MemoryGeometry {
+                        batch: 1,
+                        ..ctx.geometry
+                    },
+                )
+                .unwrap();
+            assert!(observer
+                .on_configure_decode(
+                    DECODE_TILE_EDGE,
+                    DECODE_OVERLAP,
+                    MemoryGeometry {
+                        width: ctx.geometry.width / 2,
+                        ..ctx.geometry
+                    },
+                )
+                .is_err());
+            assert!(observer
+                .on_configure_decode(
+                    DECODE_TILE_EDGE,
+                    DECODE_OVERLAP,
+                    MemoryGeometry {
+                        batch: 4,
+                        ..ctx.geometry
+                    },
+                )
+                .is_err());
+        }
+        handle.finish(MemoryRunOutcome::Complete).unwrap();
     }
 
     #[test]
@@ -3309,14 +3380,16 @@ mod tests {
             },
         ] {
             let ctx = context(MemoryStrategy::BoundedDecode);
-            let mut scope =
-                begin_request(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx)
+            let mut handle =
+                prepare_execution(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx)
                     .unwrap()
                     .unwrap();
-            scope.finish(outcome).unwrap();
+            handle.finish(outcome).unwrap();
         }
         let ctx = context(MemoryStrategy::BoundedDecode);
-        drop(begin_request(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx).unwrap());
+        drop(
+            prepare_execution(crate::model::MODEL_ID, &contract, ctx.selection.tier, &ctx).unwrap(),
+        );
     }
 
     #[test]
@@ -3379,7 +3452,7 @@ mod tests {
             &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
         )
         .unwrap();
-        let mut native_scope = begin_request(
+        let mut native_handle = prepare_execution(
             crate::model::MODEL_ID,
             &contract,
             native_ctx.selection.tier,
@@ -3387,13 +3460,16 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(native_scope
-            .configure_decode(515, DECODE_OVERLAP, native_ctx.geometry)
-            .is_err());
-        native_scope
-            .configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, native_ctx.geometry)
-            .unwrap();
-        native_scope.finish(MemoryRunOutcome::Complete).unwrap();
+        {
+            let mut native_observer = native_handle.execution().observer();
+            assert!(native_observer
+                .on_configure_decode(515, DECODE_OVERLAP, native_ctx.geometry)
+                .is_err());
+            native_observer
+                .on_configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, native_ctx.geometry)
+                .unwrap();
+        }
+        native_handle.finish(MemoryRunOutcome::Complete).unwrap();
 
         let pid_ctx = context_for(MemoryStrategy::BoundedDecode, true);
         mlx_gen::request_scope::qualify_r2_context_with_tiling_law(
@@ -3402,7 +3478,7 @@ mod tests {
             &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
         )
         .unwrap();
-        let mut pid_scope = begin_request(
+        let mut pid_handle = prepare_execution(
             crate::model::MODEL_ID,
             &contract,
             pid_ctx.selection.tier,
@@ -3412,13 +3488,16 @@ mod tests {
         .unwrap();
         let pid_edge = mlx_gen_pid::DecodeRoutes::pid_edges()[0];
         let pid_overlap = mlx_gen_pid::DecodeRoutes::pid_overlap();
-        pid_scope
-            .configure_decode(pid_edge, pid_overlap, pid_ctx.geometry)
-            .unwrap();
-        assert!(pid_scope
-            .configure_decode(pid_edge, 64, pid_ctx.geometry)
-            .is_err());
-        pid_scope.finish(MemoryRunOutcome::Complete).unwrap();
+        {
+            let mut pid_observer = pid_handle.execution().observer();
+            pid_observer
+                .on_configure_decode(pid_edge, pid_overlap, pid_ctx.geometry)
+                .unwrap();
+            assert!(pid_observer
+                .on_configure_decode(pid_edge, 64, pid_ctx.geometry)
+                .is_err());
+        }
+        pid_handle.finish(MemoryRunOutcome::Complete).unwrap();
 
         // Out-of-law PiD overlap (64 < 256) and misaligned native edge (515) refuse at gate level.
         let mut bad_pid = pid_ctx;
@@ -3438,5 +3517,111 @@ mod tests {
             &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
         )
         .is_err());
+    }
+
+    #[test]
+    fn sw_7014_z_image_execution_registry_conforms() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("control.safetensors");
+        std::fs::create_dir_all(dir.path().join("transformer")).unwrap();
+        std::fs::write(&control, b"control").unwrap();
+        let spec = mlx_gen::LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf()))
+            .with_offload_policy(mlx_gen::OffloadPolicy::Sequential)
+            .with_load_shape(mlx_gen::LoadShape::DeferredMaterialization)
+            .with_control(WeightsSource::File(control));
+        let registry = crate::provider_registry().unwrap();
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
+    }
+
+    #[test]
+    fn route_lifetimes_shed_dit_before_decode() {
+        use std::sync::{Arc, Mutex};
+        struct TestRuntime;
+        impl mlx_gen::gen_core::ResidencyRuntime for TestRuntime {
+            type Error = mlx_gen::gen_core::Error;
+            fn after_component_drop() {}
+        }
+        let lifetimes = component_lifetimes(crate::model::MODEL_ID).unwrap();
+        assert!(lifetimes.shed_dit_before_decode());
+        assert_eq!(
+            lifetimes.staged_schedule(),
+            Some(mlx_gen::gen_core::StagedWeightSchedule::ThreeStage)
+        );
+        let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        struct TextGuard(Arc<Mutex<Vec<&'static str>>>);
+        impl Drop for TextGuard {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().push("drop_text");
+            }
+        }
+        struct LightGuard(Arc<Mutex<Vec<&'static str>>>);
+        impl Drop for LightGuard {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().push("drop_light");
+            }
+        }
+        struct HeavyGuard(Arc<Mutex<Vec<&'static str>>>);
+        impl mlx_gen::gen_core::StagedHeavy for HeavyGuard {
+            type Light = LightGuard;
+            type DecodeView<'a> = &'a str;
+            fn shed_dit(self) -> LightGuard {
+                self.0.lock().unwrap().push("shed_dit");
+                LightGuard(self.0)
+            }
+            fn decode_view(&self) -> Self::DecodeView<'_> {
+                "heavy"
+            }
+            fn light_view(light: &LightGuard) -> Self::DecodeView<'_> {
+                let _ = light;
+                "light"
+            }
+        }
+        let e1 = Arc::clone(&events);
+        let e2 = Arc::clone(&events);
+        let residency =
+            mlx_gen::gen_core::Residency::<TextGuard, HeavyGuard, TestRuntime>::sequential(
+                move || Ok(TextGuard(Arc::clone(&e1))),
+                move |_| Ok(HeavyGuard(Arc::clone(&e2))),
+            );
+        let cancel = mlx_gen::gen_core::CancelFlag::default();
+        let driver =
+            mlx_gen::gen_core::ResidencyStageDriver::new(&residency, lifetimes, true, false)
+                .unwrap();
+        let mut progress = |_: mlx_gen::gen_core::Progress| {};
+        let view = driver
+            .run_three_phase_with_prepare(
+                &cancel,
+                false,
+                &mut progress,
+                None::<fn() -> mlx_gen::gen_core::Result<()>>,
+                |_| Ok(()),
+                |_, ()| {
+                    events.lock().unwrap().push("encode");
+                    Ok(())
+                },
+                |_| Ok(()),
+                |_, (), _| {
+                    events.lock().unwrap().push("denoise");
+                    Ok(())
+                },
+                |_| Ok(()),
+                |view, (), _| {
+                    events.lock().unwrap().push("decode");
+                    Ok(view.to_owned())
+                },
+            )
+            .unwrap();
+        assert_eq!(view, "light");
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "encode",
+                "drop_text",
+                "denoise",
+                "shed_dit",
+                "decode",
+                "drop_light"
+            ]
+        );
     }
 }

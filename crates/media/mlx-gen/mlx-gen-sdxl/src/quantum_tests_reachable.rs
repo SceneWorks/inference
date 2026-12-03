@@ -527,7 +527,7 @@ fn before_cell(
 }
 
 // ---------------------------------------------------------------------------------------------
-// The AFTER pricing: `crate::ios_pricing` over the real headers at the fully optimized selection.
+// The AFTER pricing: `crate::quantum_pricing` over the real headers at the fully optimized selection.
 // ---------------------------------------------------------------------------------------------
 
 /// Write a header-only (sparse) safetensors file: the real JSON header, a file of the payload's
@@ -805,30 +805,32 @@ fn reachable_sizes_prediction() {
                     };
                     let price = |selection: &mlx_gen::gen_core::MemorySelection, execution| {
                         let generation = super::pricing::generation_request(
-                            crate::ios_pricing::Route::from_mode(mode).unwrap(),
+                            crate::quantum_pricing::Route::from_mode(mode).unwrap(),
                             edge,
                             edge,
                             execution,
                         );
-                        crate::ios_pricing::ios_pricing(&IosPricingRequest {
-                            provider: "sdxl",
-                            spec: if selection.strategy
-                                == mlx_gen::gen_core::MemoryStrategy::Resident
-                            {
-                                &resident_spec
-                            } else {
-                                &spec
-                            },
-                            mode,
-                            geometry,
-                            selection,
-                            execution,
-                            generation: Some(&generation),
-                            transform: None,
-                            depth: None,
-                            token_window: 77,
-                        })
-                        .unwrap()
+                        mlx_gen::ios_pricing::assemble_ios_pricing(
+                            &crate::quantum_pricing::quantum_program(&IosPricingRequest {
+                                provider: "sdxl",
+                                spec: if selection.strategy
+                                    == mlx_gen::gen_core::MemoryStrategy::Resident
+                                {
+                                    &resident_spec
+                                } else {
+                                    &spec
+                                },
+                                mode,
+                                geometry,
+                                selection,
+                                execution,
+                                generation: Some(&generation),
+                                transform: None,
+                                depth: None,
+                                token_window: 77,
+                            })
+                            .unwrap(),
+                        )
                     };
                     let after = price(&optimized, &memory);
                     let rung0 = price(&resident_sel, &resident_memory);

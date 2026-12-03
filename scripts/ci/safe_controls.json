@@ -728,7 +728,7 @@
       "package": "candle-gen-minimax-h3",
       "kind": "lib",
       "target": "candle_gen_minimax_h3",
-      "test": "memory_strategy::routes::tests::request_scope_applies_parameters_and_cleans_up_on_failure",
+      "test": "memory_strategy::routes::tests::execution_handle_applies_parameters_and_cleans_up_on_failure",
       "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/memory_strategy/routes.rs",
       "protocol": "libtest",
       "platforms": [

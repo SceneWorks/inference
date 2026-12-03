@@ -3,8 +3,9 @@ use super::native_alloc::NativeBackend;
 use super::native_graph::{cumulative_upper, NativeSampling};
 use super::*;
 use mlx_gen::ios_pricing::{
-    IosAnchorObservation, IosBoundRequest, IosCertifiedBounds, IosExecutionFacts,
-    IosMemoryCoordinate, IosMemoryDomain, IosObservedCheck, IosWindowBound,
+    assemble_ios_pricing, IosAnchorObservation, IosBoundRequest, IosCertifiedBounds,
+    IosExecutionFacts, IosMemoryCoordinate, IosMemoryDomain, IosObservedCheck, IosPricing,
+    IosWindowBound,
 };
 
 fn invalid(reason: &str) -> Error {
@@ -567,18 +568,20 @@ pub fn ios_certified_bounder(
     let (anchor_facts, anchor_plan) = resolve_source_plan(anchor_request.pricing, anchor_count)?;
     let (request_facts, request_plan) = resolve_source_plan(request.pricing, request_count)?;
     let anchor_regime = observed_pricing_regime(anchor_pricing);
-    let expected_anchor = price_request_controls_in_regime(
+    let anchor_program = price_request_controls_in_regime(
         anchor_request.pricing,
         anchor_count,
         anchor_controls.clone(),
         anchor_regime,
     )?;
-    let expected_request = price_request_controls_in_regime(
+    let request_program = price_request_controls_in_regime(
         request.pricing,
         request_count,
         request_controls.clone(),
         regime,
     )?;
+    let expected_anchor = assemble_ios_pricing(&anchor_program);
+    let expected_request = assemble_ios_pricing(&request_program);
     let anchor_sampling = if regime == SanaPricingRegime::RetiredLifecycle {
         Some(materialize(
             anchor_controls,

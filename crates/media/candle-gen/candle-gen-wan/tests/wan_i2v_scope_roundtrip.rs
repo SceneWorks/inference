@@ -3,7 +3,7 @@
 //!
 //! gen-core's own Wan tests construct a `MemoryRunContext` directly and assert `validate_context`
 //! accepts it. That checks only half of a two-sided gate. The other half is
-//! `CandleRequestScopeCore::configure_request`, which re-derives the reference count from the
+//! `MemoryRunHandle::apply_to_request`, which re-derives the reference count from the
 //! executing request via [`gen_core::GenerationRequest::memory_reference_count`] and refuses any
 //! mismatch with the admitted `MemoryGeometry`. Because nothing drove both halves with the same
 //! request, the two counts were free to disagree — and they did: the Wan-VACE `extend_clip` carrier
@@ -217,16 +217,16 @@ fn round_trip(mut request: GenerationRequest, mode_key: &str, expected_reference
              the request scope refuses every admitted request"
         );
         wan_i2v_memory::validate_context(&prepared, &context).expect("admission");
-        let mut scope = wan_memory::begin_request(&prepared, Device::Cpu, &context)
-            .expect("scope")
-            .expect("wan installs a scope");
+        let mut handle = wan_memory::prepare_execution(&prepared, Device::Cpu, &context)
+            .expect("execution handle")
+            .expect("wan installs an execution handle");
         // The load-bearing half: this is what admission could never reach before.
-        scope
-            .configure_request(&mut request)
+        handle
+            .apply_to_request(&mut request)
             .unwrap_or_else(|error| {
-                panic!("{mode_key} at {strategy:?} crossed its own scope: {error}")
+                panic!("{mode_key} at {strategy:?} crossed its own execution guard: {error}")
             });
-        scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
     }
 }
 

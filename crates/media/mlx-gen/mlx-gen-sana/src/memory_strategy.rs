@@ -39,13 +39,22 @@
 
 use mlx_gen::asset_facts::ResidentProjection;
 use mlx_gen::gen_core::{
-    Error as CoreError, GenerationMemory, MemoryBackendRealization, MemoryBehaviorFixture,
-    MemoryCalibrationIdentity, MemoryFormulaKind, MemoryFormulaVariable,
-    MemoryLifecycleCapabilities, MemoryParameterRanges, MemoryPhase, MemoryPrerequisiteScope,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategyPrerequisite, MemoryStrategySupport, ProviderMemoryProfile,
-    ResidentRequestMemory, Result as CoreResult, TransformerComponent,
+    ComponentLifetimes, DecoderTilingRealization, Error as CoreError, GenerationMemory,
+    ImagePipelineArchitecture, MemoryAssetFacts, MemoryBehaviorFixture, MemoryCalibrationIdentity,
+    MemoryFormulaVariable, MemoryPrerequisiteScope, MemoryProviderContract, MemoryRunContext,
+    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile,
+    ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteDecoderWorkspaceSpec, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RoutePrerequisiteEdge,
+    RoutePrerequisiteEmission, RouteRecord, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    StagedWeightSchedule, TransformerComponent,
 };
+#[cfg(test)]
+use mlx_gen::gen_core::{MemoryFormulaKind, MemoryStrategyPrerequisite};
 use mlx_gen::{LoadShape, LoadSpec, OffloadPolicy, WeightsSource};
 
 use crate::pipeline::{DECODE_OVERLAP, DECODE_TILE_EDGE};
@@ -361,61 +370,6 @@ fn is_known_provider(provider_id: &str) -> bool {
     matches!(provider_id, crate::MODEL_ID | crate::SPRINT_MODEL_ID)
 }
 
-/// **Fail closed on every load axis the loader itself refuses or silently discards (SC-18607).**
-///
-/// A memory contract is a claim about a load that can actually run. Before this gate the
-/// declaration was minted from the load shape alone, so three separate shapes got a full published
-/// ladder they could never execute:
-///
-/// 1. axes `crate::model::load_components` rejects outright — a non-`Bf16` precision override, a
-///    LoRA/LoKr adapter set, and a single-file source;
-/// 2. component slots SANA **never reads** — `control`, `extra_controls`, `ip_adapter`, `pid`,
-///    `identity`, `text_encoder` and named `components`. The loader resolves every component from
-///    the snapshot root, so a caller-provisioned overlay in one of those slots is discarded today;
-///    declaring a ladder over it advertises a composition nothing executes;
-/// 3. an unknown provider id.
-///
-/// `quantize` is deliberately NOT here: SANA's tiers are **packed-detected from disk**, so
-/// `LoadSpec::quantize` is advisory and every tier resolves the same declared ladder — see
-/// `the_declared_ladder_is_invariant_in_the_advisory_quantize_axis`.
-fn validate_load_contract(provider_id: &str, spec: &LoadSpec) -> CoreResult<()> {
-    if !is_known_provider(provider_id) {
-        return Err(CoreError::Unsupported(format!(
-            "unknown SANA provider {provider_id}"
-        )));
-    }
-    if !matches!(spec.weights, WeightsSource::Dir(_)) {
-        return Err(CoreError::Unsupported(format!(
-            "{provider_id}: SANA memory routes require a snapshot directory \
-             (transformer/ vae/ text_encoder/), not a single .safetensors file"
-        )));
-    }
-    if spec.precision != mlx_gen::Precision::Bf16 {
-        return Err(CoreError::Unsupported(format!(
-            "{provider_id}: only the default dense precision is wired (drop the precision override)"
-        )));
-    }
-    if !spec.adapters.is_empty() {
-        return Err(CoreError::Unsupported(format!(
-            "{provider_id}: LoRA/LoKr adapters are not supported"
-        )));
-    }
-    if spec.control.is_some()
-        || !spec.extra_controls.is_empty()
-        || spec.ip_adapter.is_some()
-        || spec.pid.is_some()
-        || spec.identity.is_some()
-        || spec.text_encoder.is_some()
-        || !spec.components.is_empty()
-    {
-        return Err(CoreError::Unsupported(format!(
-            "{provider_id}: SANA loads every component from the snapshot root; it has no control, \
-             IP-adapter, PiD, identity, external text-encoder or named-component slot"
-        )));
-    }
-    Ok(())
-}
-
 /// Whether THIS load can execute a rung-4 window. See the module doc — two independent load-time
 /// facts, and `OffloadPolicy` is not one of them.
 pub(crate) fn is_streamable(spec: &LoadSpec) -> bool {
@@ -459,20 +413,181 @@ fn resident_decoder_bytes(spec: &LoadSpec, stored: u64) -> u64 {
         .unwrap_or(stored)
 }
 
+const SANA_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP as u32];
+const SANA_WINDOW_SIZES: &[u32] = TRANSFORMER_WINDOW_SIZES;
+const SANA_WINDOW_COMPONENTS: &[TransformerComponent] = &[TRANSFORMER_WINDOW_COMPONENT];
+const SANA_PREREQUISITES: &[RoutePrerequisiteEdge] = &[RoutePrerequisiteEdge {
+    strategy: MemoryStrategy::BoundedTransformerResidency,
+    prerequisite: MemoryStrategy::StagedResidency,
+    scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+    emission: RoutePrerequisiteEmission::WhenStrategyImplemented,
+}];
+const SANA_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::AttentionChunkSize,
+];
+const SANA_DECODER_CHANNELS: &[u32] = &[1024, 1024, 512, 512, 256, 128];
+const SANA_DECODER_INPUT_CHANNELS: &[u32] = &[32, 1024, 1024, 512, 512, 256];
+const SANA_DECODER_SPATIAL_DIVISORS: &[u32] = &[32, 16, 8, 4, 2, 1];
+const SANA_WITHHELD_REASON: &str = "bounded transformer residency is implemented and measured, and WITHHELD because it does not move the request peak on this family (-1.74% inside a 4.92% positional cycle)";
+
+fn route_for_provider(provider_id: &str) -> CoreResult<RouteRecord> {
+    match provider_id {
+        crate::MODEL_ID => Ok(crate::model::route_base()),
+        crate::SPRINT_MODEL_ID => Ok(crate::model::route_sprint()),
+        _ => Err(CoreError::Unsupported(format!(
+            "unknown SANA provider {provider_id}"
+        ))),
+    }
+}
+
+pub(crate) fn sana_memory_contract_spec(
+    route_label: &'static str,
+    classifier_free_guidance: bool,
+) -> RouteMemoryContractSpec {
+    let arch = architecture_facts(if classifier_free_guidance {
+        crate::MODEL_ID
+    } else {
+        crate::SPRINT_MODEL_ID
+    });
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MLX_STANDARD,
+        staged_residency: RouteStagedResidencyMode::FromResidencySurface,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::WhenStagedImplemented,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: SANA_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: SANA_WINDOW_SIZES,
+            components: SANA_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::StagedSequential,
+            require_streamable_weight_plan: true,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: TRANSFORMER_WINDOW_WITHHELD.then_some(SANA_WITHHELD_REASON),
+            dense_only: false,
+        },
+        additional_prerequisites: SANA_PREREQUISITES,
+        resident_request_memory: ResidentRequestMemory::ExplicitResident,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: SANA_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: true,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Template {
+                template: "sana-{route}-{tier}-mlx-weights-free-conformance-v1-{policy}",
+                route_label,
+                pins: &[],
+            },
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::Static(RouteStaticArchitectureFacts {
+            attention_heads: arch.attention_heads,
+            head_dim: arch.head_dim,
+            transformer_blocks: arch.transformer_blocks,
+            patch_size: arch.patch_size,
+            latent_channels: arch.latent_channels,
+            vae_spatial_scale: arch.vae_spatial_scale,
+            vae_temporal_scale: arch.vae_temporal_scale,
+            activation_dtype_width: arch.activation_dtype_width,
+        }),
+        phase_facts: Some(RoutePhaseFactsSpec {
+            staged_weights: StagedWeightSchedule::ThreeStage,
+            architecture: Some(ImagePipelineArchitecture::SanaLinearDit {
+                classifier_free_guidance,
+            }),
+            decoder_workspace: Some(RouteDecoderWorkspaceSpec {
+                tiling: DecoderTilingRealization::WholeTail,
+                activation_dtype_width: 4,
+                channels: SANA_DECODER_CHANNELS,
+                input_channels: SANA_DECODER_INPUT_CHANNELS,
+                spatial_divisors: SANA_DECODER_SPATIAL_DIVISORS,
+            }),
+        }),
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: true,
+            required_precision: Some(mlx_gen::Precision::Bf16),
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: false,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    if !is_known_provider(provider_id) {
+        return Err(CoreError::Unsupported(format!(
+            "unknown SANA provider {provider_id}"
+        )));
+    }
+    let components = crate::model::component_footprint(spec)?;
+    let decoder_bytes = resident_decoder_bytes(spec, components.vae);
+    let base_bytes = components
+        .text_encoder
+        .saturating_add(components.dit)
+        .saturating_add(decoder_bytes);
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
+            base_bytes,
+            conditioning_bytes: components.text_encoder,
+            transformer_bytes: components.dit,
+            decoder_bytes,
+            overlay_bytes: 0,
+        },
+        resident_components: Vec::new(),
+        replace_resident_components: false,
+        include_overlay_variable: None,
+        calibration_override: Some(production_calibration_identity(provider_id, spec)),
+        streamable_override: None,
+        phase_facts_override: None,
+        architecture_facts_override: None,
+        resolved_quant_override: None,
+    })
+}
+
 pub fn memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    validate_load_contract(provider_id, spec)?;
-    let components = crate::model::component_footprint(spec)?;
-    contract_with_asset_facts(
-        provider_id,
-        spec,
-        production_calibration_identity(provider_id, spec),
-        components.text_encoder,
-        components.dit,
-        resident_decoder_bytes(spec, components.vae),
-    )
+    route_for_provider(provider_id)?.memory_contract_for_route(spec)
 }
 
 /// The identity a PRODUCTION load publishes: the (provider, tier, policy) string from
@@ -532,165 +647,19 @@ fn architecture_facts(provider_id: &str) -> mlx_gen::gen_core::MemoryArchitectur
     }
 }
 
+#[cfg(test)]
 pub(crate) fn weights_free_memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    validate_load_contract(provider_id, spec)?;
-    let calibration = weights_free_calibration_fingerprint(provider_id, spec)
-        .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape));
-    contract_with_asset_facts(provider_id, spec, calibration, 0, 0, 0)
-}
-
-fn contract_with_asset_facts(
-    provider_id: &str,
-    spec: &LoadSpec,
-    calibration: Option<MemoryCalibrationIdentity>,
-    conditioning_bytes: u64,
-    transformer_bytes: u64,
-    decoder_bytes: u64,
-) -> CoreResult<MemoryProviderContract> {
-    let routes = decode_routes(provider_id)?;
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id,
-        MemoryBackendRealization::MlxMetal {
-            bounded_wired_residency: true,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: true,
-        },
-    );
-    contract.load_shape = spec.load_shape;
-    contract.phase_facts = Some(mlx_gen::gen_core::MemoryPhaseFacts {
-        architecture: Some(
-            mlx_gen::gen_core::ImagePipelineArchitecture::SanaLinearDit {
-                classifier_free_guidance: provider_id == crate::model::MODEL_ID,
-            },
-        ),
-        staged_weights: mlx_gen::gen_core::StagedWeightSchedule::ThreeStage,
-        transformer_stream: None,
-        native_quant: None,
-        decoder_workspace: Some(mlx_gen::gen_core::DecoderWorkspaceFacts {
-            tiling: mlx_gen::gen_core::DecoderTilingRealization::WholeTail,
-            activation_dtype_width: 4,
-            channels: vec![1024, 1024, 512, 512, 256, 128],
-            input_channels: vec![32, 1024, 1024, 512, 512, 256],
-            spatial_divisors: vec![32, 16, 8, 4, 2, 1],
-        }),
-    });
-    contract.architecture_facts = architecture_facts(provider_id);
-    let staged = matches!(spec.offload_policy, OffloadPolicy::Sequential);
-    // Rung 4 needs BOTH load-time facts AND rung 1, whose own availability IS the `Sequential`
-    // policy — declaring it on a Resident load would advertise a composition its own declared
-    // prerequisite could never satisfy. ONE binding, so the capability, the lifecycle hook and the
-    // formula variable cannot disagree about whether a window can run on this load.
-    let windowed = is_streamable(spec) && staged && !TRANSFORMER_WINDOW_WITHHELD;
-    let mut variables = vec![
-        MemoryFormulaVariable::AssetBytes,
-        MemoryFormulaVariable::PixelCount,
-        MemoryFormulaVariable::BatchCount,
-        MemoryFormulaVariable::ConditioningTokenCount,
-        MemoryFormulaVariable::DecodeTileArea,
-        MemoryFormulaVariable::AttentionChunkSize,
-    ];
-    if windowed {
-        variables.push(MemoryFormulaVariable::TransformerWindowSize);
-    }
-    contract.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        variables,
-    };
-    contract.calibration = calibration;
-    contract.asset_facts.conditioning_bytes = conditioning_bytes;
-    contract.asset_facts.transformer_bytes = transformer_bytes;
-    contract.asset_facts.decoder_bytes = decoder_bytes;
-    contract.asset_facts.base_bytes = conditioning_bytes
-        .saturating_add(transformer_bytes)
-        .saturating_add(decoder_bytes);
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: matches!(spec.offload_policy, OffloadPolicy::Sequential),
-        decode_tiling: true,
-        attention_chunking: true,
-        transformer_window_materialization: windowed,
-    };
-    // Sequential loads ship the measured bounded-decode default. An explicit shared-contract
-    // Resident selection must therefore write an all-disabled request block to override it.
-    contract.resident_request_memory = ResidentRequestMemory::ExplicitResident;
-
-    for strategy in [
-        MemoryStrategy::StagedResidency,
-        MemoryStrategy::BoundedDecode,
-        MemoryStrategy::BoundedAttention,
-        MemoryStrategy::BoundedTransformerResidency,
-    ] {
-        let capability = contract
-            .strategies
-            .iter_mut()
-            .find(|capability| capability.strategy == strategy)
-            .expect("compatibility contract declares every rung");
-        capability.support = match strategy {
-            MemoryStrategy::StagedResidency if staged => MemoryStrategySupport::Implemented,
-            MemoryStrategy::BoundedDecode | MemoryStrategy::BoundedAttention => {
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedTransformerResidency if windowed => {
-                MemoryStrategySupport::Implemented
-            }
-            _ => MemoryStrategySupport::Missing,
-        };
-        capability.parameters = match strategy {
-            MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                decode_tile_edges: routes.native_edges().to_vec(),
-                decode_overlaps: vec![DECODE_OVERLAP as u32],
-                ..Default::default()
-            },
-            MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                attention_chunk_sizes: ATTENTION_CHUNK_SIZES.to_vec(),
-                ..Default::default()
-            },
-            MemoryStrategy::BoundedTransformerResidency
-                if capability.support == MemoryStrategySupport::Implemented =>
-            {
-                MemoryParameterRanges {
-                    transformer_window_sizes: TRANSFORMER_WINDOW_SIZES.to_vec(),
-                    transformer_window_components: vec![TRANSFORMER_WINDOW_COMPONENT],
-                    ..Default::default()
-                }
-            }
-            _ => MemoryParameterRanges::default(),
-        };
-    }
-    if windowed {
-        // Rung 4 holds ~95 MiB of trunk weights instead of ~1.85 GiB, but that only moves the
-        // REQUEST peak if the phases it does not bound have already been shed. `engages` does not
-        // supply this edge (rung 4 does not engage rung 1 universally), so the provider declares it.
-        contract.additional_prerequisites.push((
-            MemoryStrategy::BoundedTransformerResidency,
-            MemoryStrategyPrerequisite::Rung {
-                rung: MemoryStrategy::StagedResidency,
-                scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-            },
-        ));
-    }
-    // The compatibility constructor supplies the required empty engagement-exclusion surface.
-    debug_assert!(contract.default_engagement_exclusions.is_empty());
-    Ok(contract)
+    route_for_provider(provider_id)?.weights_free_memory_contract(spec)
 }
 
 /// Refuse a request-scoped memory selection whose parameters are outside the published domain —
 /// **on the production `generate` path**, at the same layer for every rung.
 ///
 /// A caller can set [`GenerationMemory`] on a request without going through
-/// `begin_memory_strategy_request`, so admission-time validation alone leaves a hole through which
+/// `prepare_memory_execution`, so admission-time validation alone leaves a hole through which
 /// an unmeasured tile edge, score budget or block cadence reaches the engine and is silently
 /// executed. Every published parameter is checked here, including rung 2's, so the three rungs are
 /// enforced in one place rather than one of them being enforced twice and the others not at all.
@@ -833,30 +802,36 @@ pub(crate) fn registered_valid_fixture(
     mlx_gen::gen_core::standard_registered_valid_fixture(&MEMORY_PROFILE, spec, contract, strategy)
 }
 
-pub(crate) fn registered_begin_request(
+pub(crate) fn component_lifetimes(provider_id: &str) -> CoreResult<ComponentLifetimes> {
+    Ok(ComponentLifetimes::from_residency_surface(
+        &route_for_provider(provider_id)?.structure.residency,
+    ))
+}
+
+pub(crate) fn registered_prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    mlx_gen::gen_core::standard_begin_request(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    mlx_gen::gen_core::standard_prepare_execution(
         &MEMORY_PROFILE,
         provider_id,
         spec,
         contract,
         context,
-        registered_scope,
+        registered_execution,
     )
 }
 
-fn registered_scope(
+fn registered_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     _loaded_tier: mlx_gen::gen_core::MemoryNumericTier,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
-    begin_with_cleanup(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_with_cleanup(
         provider_id,
         spec,
         contract,
@@ -865,13 +840,13 @@ fn registered_scope(
     )
 }
 
-pub(crate) fn begin_request(
+pub(crate) fn prepare_execution(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    begin_with_cleanup(
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_with_cleanup(
         provider_id,
         spec,
         contract,
@@ -880,55 +855,40 @@ pub(crate) fn begin_request(
     )
 }
 
-fn begin_with_cleanup(
+fn prepare_with_cleanup(
     provider_id: &'static str,
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
-) -> CoreResult<Option<Box<dyn MemoryRequestScope + 'static>>> {
-    mlx_gen::request_scope::begin_scope(safety_check(spec, contract, context), cleanup, move || {
-        let routes = decode_routes(provider_id)?;
-        let mut config = mlx_gen::request_scope::MlxRequestScopeConfig::new(
-            provider_id,
-            context.geometry,
-            contract.generation_memory(&context.selection),
-            context.use_pid,
-            crate::config::SanaTransformerConfig::sana_1600m().num_layers as usize,
-            move |use_pid, edge, overlap| {
-                if use_pid {
-                    return Err(CoreError::Unsupported(format!(
-                        "{provider_id}: SANA has no PiD decoder"
-                    )));
-                }
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    let lifetimes = component_lifetimes(provider_id)?;
+    let routes = decode_routes(provider_id)?;
+    let use_pid = context.use_pid;
+    let selection_memory = contract.generation_memory(&context.selection);
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(spec, contract, context),
+        cleanup,
+        provider_id,
+        contract,
+        context,
+        move |plan| {
+            if use_pid {
+                return Err(CoreError::Unsupported(format!(
+                    "{provider_id}: SANA has no PiD decoder"
+                )));
+            }
+            if let Some(memory) = selection_memory.filter(|memory| memory.tile_vae_decode) {
                 routes
-                    .validate(false, Some(edge), Some(overlap))
-                    .map_err(CoreError::Unsupported)
-            },
-        )?;
-        config.attention_chunk_size = contract
-            .engages(context.selection.strategy, MemoryStrategy::BoundedAttention)
-            .then(|| {
-                context
-                    .selection
-                    .parameters
-                    .attention_chunk_size
-                    .unwrap_or(ATTENTION_CHUNK_SIZE)
-            });
-        config.transformer_window = contract
-            .engages(
-                context.selection.strategy,
-                MemoryStrategy::BoundedTransformerResidency,
-            )
-            .then(|| {
-                context
-                    .selection
-                    .parameters
-                    .transformer_window_size
-                    .unwrap_or(TRANSFORMER_WINDOW_SIZE)
-            });
-        Ok(config)
-    })
+                    .validate(false, memory.decode_tile_edge, memory.decode_overlap)
+                    .map_err(CoreError::Unsupported)?;
+            }
+            plan.with_component_lifetimes(Some(lifetimes))
+                .with_transformer_blocks(
+                    crate::config::SanaTransformerConfig::sana_1600m().num_layers as usize,
+                )
+        },
+    )
 }
 
 pub fn declared_parameters() -> mlx_gen::gen_core::MemoryStrategyParameters {
@@ -2043,6 +2003,107 @@ mod fingerprint_pin_tests {
                 None,
                 None,
                 None,
+            ]
+        );
+    }
+
+    #[test]
+    fn sw_7014_sana_execution_registry_conforms() {
+        let registry = crate::provider_registry().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/sana".into()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
+    }
+
+    #[test]
+    fn route_lifetimes_shed_denoiser_before_decode() {
+        use std::sync::{Arc, Mutex};
+        struct TestRuntime;
+        impl mlx_gen::gen_core::ResidencyRuntime for TestRuntime {
+            type Error = mlx_gen::gen_core::Error;
+            fn after_component_drop() {}
+        }
+        let lifetimes = component_lifetimes(crate::MODEL_ID).unwrap();
+        assert!(lifetimes.shed_dit_before_decode());
+        assert_eq!(
+            lifetimes.staged_schedule(),
+            Some(mlx_gen::gen_core::StagedWeightSchedule::ThreeStage)
+        );
+        let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        struct TextGuard(Arc<Mutex<Vec<&'static str>>>);
+        impl Drop for TextGuard {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().push("drop_text");
+            }
+        }
+        struct LightGuard(Arc<Mutex<Vec<&'static str>>>);
+        impl Drop for LightGuard {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().push("drop_light");
+            }
+        }
+        struct HeavyGuard(Arc<Mutex<Vec<&'static str>>>);
+        impl mlx_gen::gen_core::StagedHeavy for HeavyGuard {
+            type Light = LightGuard;
+            type DecodeView<'a> = &'a str;
+            fn shed_dit(self) -> LightGuard {
+                self.0.lock().unwrap().push("shed_dit");
+                LightGuard(self.0)
+            }
+            fn decode_view(&self) -> Self::DecodeView<'_> {
+                "heavy"
+            }
+            fn light_view(light: &LightGuard) -> Self::DecodeView<'_> {
+                let _ = light;
+                "light"
+            }
+        }
+        let e1 = Arc::clone(&events);
+        let e2 = Arc::clone(&events);
+        let residency =
+            mlx_gen::gen_core::Residency::<TextGuard, HeavyGuard, TestRuntime>::sequential(
+                move || Ok(TextGuard(Arc::clone(&e1))),
+                move |_| Ok(HeavyGuard(Arc::clone(&e2))),
+            );
+        let cancel = mlx_gen::gen_core::CancelFlag::default();
+        let driver =
+            mlx_gen::gen_core::ResidencyStageDriver::new(&residency, lifetimes, true, false)
+                .unwrap();
+        let mut progress = |_: mlx_gen::gen_core::Progress| {};
+        let view = driver
+            .run_three_phase_with_prepare(
+                &cancel,
+                false,
+                &mut progress,
+                None::<fn() -> mlx_gen::gen_core::Result<()>>,
+                |_| Ok(()),
+                |_, ()| {
+                    events.lock().unwrap().push("encode");
+                    Ok(())
+                },
+                |_| Ok(()),
+                |_, (), _| {
+                    events.lock().unwrap().push("denoise");
+                    Ok(())
+                },
+                |_| Ok(()),
+                |view, (), _| {
+                    events.lock().unwrap().push("decode");
+                    Ok(view.to_owned())
+                },
+            )
+            .unwrap();
+        assert_eq!(view, "light");
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "encode",
+                "drop_text",
+                "denoise",
+                "shed_dit",
+                "decode",
+                "drop_light"
             ]
         );
     }

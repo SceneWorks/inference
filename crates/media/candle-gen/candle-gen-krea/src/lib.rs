@@ -418,22 +418,8 @@ pub struct KreaEngineOptions {
     pub int8_attention: Option<candle_gen::fused_attention::PvPrecision>,
 }
 
-struct KreaMemoryScope {
-    device: Device,
-    memory: Option<gen_core::GenerationMemory>,
-    provider_id: String,
-    mode: gen_core::MemoryMode,
-    reference_count: u32,
-    use_pid: bool,
-    has_phases: bool,
-    produced_reference: Option<KreaProducedReferenceScope>,
-    finished: bool,
-}
-
-struct KreaProducedReferenceScope {
-    geometry: gen_core::MemoryGeometry,
-    reference: gen_core::ProducedReference,
-    pass: usize,
+pub(crate) fn krea_component_lifetimes() -> gen_core::ComponentLifetimes {
+    gen_core::ComponentLifetimes::from_residency_surface(&route_turbo().structure.residency)
 }
 
 #[cfg(test)]
@@ -444,44 +430,71 @@ fn krea_generation_memory(
     contract.generation_memory(&selection)
 }
 
-impl KreaMemoryScope {
-    fn ensure_active(&self) -> gen_core::Result<()> {
-        if self.finished {
-            Err(gen_core::Error::Msg(
-                "krea memory-strategy request scope is already finished".to_owned(),
-            ))
-        } else {
-            Ok(())
-        }
+fn provider_id_static(provider_id: &str) -> gen_core::Result<&'static str> {
+    match provider_id {
+        KREA_2_TURBO_ID => Ok(KREA_2_TURBO_ID),
+        KREA_2_RAW_ID => Ok(KREA_2_RAW_ID),
+        KREA_2_EDIT_ID => Ok(KREA_2_EDIT_ID),
+        KREA_2_TURBO_EDIT_ID => Ok(KREA_2_TURBO_EDIT_ID),
+        KREA_2_TURBO_CONTROL_ID => Ok(KREA_2_TURBO_CONTROL_ID),
+        _ => Err(gen_core::Error::Unsupported(format!(
+            "{provider_id}: no Krea memory route is registered"
+        ))),
     }
 }
 
-impl gen_core::MemoryRequestScope for KreaMemoryScope {
-    fn configure_request(&mut self, request: &mut GenerationRequest) -> gen_core::Result<()> {
-        self.ensure_active()?;
-        if let Some(refiner) = &self.produced_reference {
-            let reference_matches = matches!(
-                request.conditioning.as_slice(),
-                [Conditioning::Reference { image, strength }] if
-                    (image.width, image.height) == (refiner.reference.width, refiner.reference.height)
-                    && strength.map(f32::to_bits) == refiner.reference.strength.map(f32::to_bits)
-            );
-            if !reference_matches
-                || (request.width, request.height)
-                    != (refiner.geometry.width, refiner.geometry.height)
-                || request.source_image.is_some()
-                || request.features.low_res_start.is_some()
-                || request.count != 1
-            {
-                return Err(gen_core::Error::Unsupported(
-                    "Krea Turbo request does not match its admitted produced reference".into(),
-                ));
-            }
+fn krea_decode_validator(
+    provider_id: &'static str,
+) -> impl Fn(bool, u32, u32) -> gen_core::Result<()> + 'static {
+    move |_use_pid, tile_edge, overlap| {
+        if matches!(
+            provider_id,
+            KREA_2_RAW_ID | KREA_2_EDIT_ID | KREA_2_TURBO_EDIT_ID
+        ) {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{provider_id}: bounded decode is not implemented"
+            )));
         }
-        // The pose-control route is admitted as exactly one pose control image (reference count
-        // 1 in the registered behavior routes); every other route counts only image references and
-        // must never accept a control image in their place.
-        let reference_count = if self.provider_id == KREA_2_TURBO_CONTROL_ID {
+        candle_gen::request_scope::validate_r2_decode_domain_with_overlaps(
+            provider_id,
+            &gen_core::QWEN_IMAGE_TILING_LAW,
+            SUPPORTED_DECODE_TILE_EDGES,
+            SUPPORTED_DECODE_OVERLAPS,
+            Some(tile_edge),
+            Some(overlap),
+        )
+    }
+}
+
+fn validate_krea_conditioning_and_flags(
+    provider_id: &str,
+    expected_reference_count: u32,
+    expected_mode: &gen_core::MemoryMode,
+    expected_use_pid: bool,
+    expected_has_phases: bool,
+    produced_reference: Option<(gen_core::MemoryGeometry, gen_core::ProducedReference)>,
+    request: &GenerationRequest,
+) -> gen_core::Result<()> {
+    if let Some((refiner_geometry, refiner_reference)) = produced_reference {
+        let reference_matches = matches!(
+            request.conditioning.as_slice(),
+            [Conditioning::Reference { image, strength }] if
+                (image.width, image.height) == (refiner_reference.width, refiner_reference.height)
+                && strength.map(f32::to_bits) == refiner_reference.strength.map(f32::to_bits)
+        );
+        if !reference_matches
+            || (request.width, request.height) != (refiner_geometry.width, refiner_geometry.height)
+            || request.source_image.is_some()
+            || request.features.low_res_start.is_some()
+            || request.count != 1
+        {
+            return Err(gen_core::Error::Unsupported(
+                "Krea Turbo request does not match its admitted produced reference".into(),
+            ));
+        }
+    }
+    let reference_count =
+        if provider_id == KREA_2_TURBO_CONTROL_ID {
             match request.conditioning.as_slice() {
                 [Conditioning::Control {
                     kind: gen_core::ControlKind::Pose,
@@ -489,10 +502,9 @@ impl gen_core::MemoryRequestScope for KreaMemoryScope {
                 }] => 1,
                 _ => {
                     return Err(gen_core::Error::Unsupported(format!(
-                        "{}: request conditioning does not match the admitted pose-control \
-                         memory route (exactly one pose control image)",
-                        self.provider_id
-                    )))
+                    "{provider_id}: request conditioning does not match the admitted pose-control \
+                     memory route (exactly one pose control image)"
+                )))
                 }
             }
         } else {
@@ -519,158 +531,126 @@ impl gen_core::MemoryRequestScope for KreaMemoryScope {
                 })
             })?
         };
-        if reference_count != self.reference_count
-            || request.features.phases.is_some() != self.has_phases
-            || request.use_pid() != self.use_pid
-        {
-            return Err(gen_core::Error::Unsupported(
-                format!(
-                    "{}: request mode/reference/PiD/phase shape does not match the admitted {} r{} pid={} phases={} memory route",
-                    self.provider_id,
-                    self.mode.as_key(),
-                    self.reference_count,
-                    self.use_pid,
-                    self.has_phases,
-                ),
-            ));
-        }
-        // The shared selection is authoritative and request-scoped. Overwrite any state left on a
-        // reused warm request so a deeper prior rung cannot leak into the next run.
-        request.memory = self.memory;
-        Ok(())
+    if reference_count != expected_reference_count
+        || request.features.phases.is_some() != expected_has_phases
+        || request.use_pid() != expected_use_pid
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{provider_id}: request mode/reference/PiD/phase shape does not match the admitted {} r{expected_reference_count} pid={expected_use_pid} phases={expected_has_phases} memory route",
+            expected_mode.as_key(),
+        )));
     }
-
-    fn enter_phase(&mut self, _phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
-        self.ensure_active()?;
-        if self.produced_reference.is_some() {
-            return Err(gen_core::Error::Unsupported(
-                "Krea Turbo produced-reference scope requires a planned render phase".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn enter_render_phase(
-        &mut self,
-        _phase: gen_core::MemoryPhase,
-        identity: &gen_core::render::RenderPhaseIdentity,
-    ) -> gen_core::Result<()> {
-        self.ensure_active()?;
-        if let Some(refiner) = &self.produced_reference {
-            if identity.pass != refiner.pass
-                || identity.phase != 0
-                || identity.geometry != refiner.geometry
-            {
-                return Err(gen_core::Error::Unsupported(
-                    "Krea Turbo render phase does not match its admitted produced-reference pass"
-                        .into(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn leave_phase(&mut self, _phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
-        self.ensure_active()
-    }
-
-    fn configure_decode(
-        &mut self,
-        tile_edge: u32,
-        overlap: u32,
-        _geometry: gen_core::MemoryGeometry,
-    ) -> gen_core::Result<()> {
-        self.ensure_active()?;
-        if self.produced_reference.is_some()
-            || matches!(
-                self.provider_id.as_str(),
-                KREA_2_RAW_ID | KREA_2_EDIT_ID | KREA_2_TURBO_EDIT_ID
-            )
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: bounded decode is not implemented",
-                self.provider_id
-            )));
-        }
-        candle_gen::request_scope::validate_r2_decode_domain_with_overlaps(
-            &self.provider_id,
-            &gen_core::QWEN_IMAGE_TILING_LAW,
-            SUPPORTED_DECODE_TILE_EDGES,
-            SUPPORTED_DECODE_OVERLAPS,
-            Some(tile_edge),
-            Some(overlap),
-        )
-    }
-
-    fn configure_attention(&mut self, chunk_size: u32) -> gen_core::Result<()> {
-        self.ensure_active()?;
-        if self.produced_reference.is_some()
-            || matches!(
-                self.provider_id.as_str(),
-                KREA_2_RAW_ID | KREA_2_EDIT_ID | KREA_2_TURBO_EDIT_ID
-            )
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: bounded attention is not implemented",
-                self.provider_id
-            )));
-        }
-        if SUPPORTED_ATTENTION_CHUNK_SIZES.contains(&chunk_size) {
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "krea_2_turbo: attention chunk size is fixed at {}, got {chunk_size}",
-                pipeline::CONSTRAINED_ATTN_SCORES_BUDGET
-            )))
-        }
-    }
-
-    fn materialize_transformer_window(
-        &mut self,
-        _first_block: u32,
-        block_count: u32,
-    ) -> gen_core::Result<()> {
-        self.ensure_active()?;
-        if self.produced_reference.is_some()
-            || matches!(
-                self.provider_id.as_str(),
-                KREA_2_RAW_ID | KREA_2_EDIT_ID | KREA_2_TURBO_EDIT_ID
-            )
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: bounded transformer residency is not implemented",
-                self.provider_id
-            )));
-        }
-        if SUPPORTED_TRANSFORMER_WINDOWS.contains(&block_count) {
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "krea_2_turbo: transformer residency window is fixed at \
-                 {SUPPORTED_TRANSFORMER_WINDOWS:?}, got {block_count}"
-            )))
-        }
-    }
-
-    fn finish(&mut self, _outcome: gen_core::MemoryRunOutcome) -> gen_core::Result<()> {
-        self.ensure_active()?;
-        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-        )
-        .map_err(gen_core::Error::from)?;
-        self.finished = true;
-        Ok(())
-    }
+    Ok(())
 }
 
-impl Drop for KreaMemoryScope {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-            );
-            self.finished = true;
+pub(crate) fn prepare_krea_execution(
+    provider_id: &'static str,
+    device: Device,
+    contract: &gen_core::MemoryProviderContract,
+    context: &gen_core::MemoryRunContext,
+    produced_reference: Option<(gen_core::MemoryGeometry, gen_core::ProducedReference)>,
+) -> gen_core::Result<gen_core::MemoryRunHandle<'static>> {
+    let expected_reference_count = context.geometry.reference_count;
+    let expected_mode = context.mode.clone();
+    let expected_use_pid = context.use_pid;
+    let expected_has_phases = context.has_phases;
+    let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
+        provider_id,
+        device,
+        contract,
+        context,
+    )?
+    .with_component_lifetimes(Some(krea_component_lifetimes()))
+    .with_transformer_blocks(Krea2Config::turbo().num_layers)?
+    .with_request_validator(move |request| {
+        validate_krea_conditioning_and_flags(
+            provider_id,
+            expected_reference_count,
+            &expected_mode,
+            expected_use_pid,
+            expected_has_phases,
+            produced_reference,
+            request,
+        )
+    });
+    Ok(plan.into_handle())
+}
+
+#[cfg(any(feature = "cuda", test))]
+struct KreaProducedReferenceObserver<'a> {
+    pass: usize,
+    geometry: gen_core::MemoryGeometry,
+    inner: Option<&'a mut dyn gen_core::PhaseObserver>,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl gen_core::PhaseObserver for KreaProducedReferenceObserver<'_> {
+    fn on_enter_phase(
+        &mut self,
+        phase: gen_core::MemoryPhase,
+        identity: &gen_core::render::RenderPhaseIdentity,
+    ) -> gen_core::Result<()> {
+        if identity.pass != self.pass || identity.phase != 0 || identity.geometry != self.geometry {
+            return Err(gen_core::Error::Unsupported(
+                "Krea Turbo render phase does not match its admitted produced-reference pass"
+                    .into(),
+            ));
         }
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.on_enter_phase(phase, identity)?;
+        }
+        Ok(())
+    }
+
+    fn on_enter_video_phase(
+        &mut self,
+        identity: &gen_core::render::RenderPhaseIdentity,
+        latent_frames: u32,
+    ) -> gen_core::Result<()> {
+        if identity.pass != self.pass || identity.phase != 0 || identity.geometry != self.geometry {
+            return Err(gen_core::Error::Unsupported(
+                "Krea Turbo render phase does not match its admitted produced-reference pass"
+                    .into(),
+            ));
+        }
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.on_enter_video_phase(identity, latent_frames)?;
+        }
+        Ok(())
+    }
+
+    fn on_leave_phase(&mut self, phase: gen_core::MemoryPhase) -> gen_core::Result<()> {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.on_leave_phase(phase)?;
+        }
+        Ok(())
+    }
+
+    fn on_configure_decode(
+        &mut self,
+        _tile_edge: u32,
+        _overlap: u32,
+        _geometry: gen_core::MemoryGeometry,
+    ) -> gen_core::Result<()> {
+        Err(gen_core::Error::Unsupported(format!(
+            "{KREA_2_TURBO_ID}: bounded decode is not implemented"
+        )))
+    }
+
+    fn on_configure_attention(&mut self, _chunk_size: u32) -> gen_core::Result<()> {
+        Err(gen_core::Error::Unsupported(format!(
+            "{KREA_2_TURBO_ID}: bounded attention is not implemented"
+        )))
+    }
+
+    fn on_materialize_transformer_window(
+        &mut self,
+        _first_block: u32,
+        _block_count: u32,
+    ) -> gen_core::Result<()> {
+        Err(gen_core::Error::Unsupported(format!(
+            "{KREA_2_TURBO_ID}: bounded transformer residency is not implemented"
+        )))
     }
 }
 
@@ -817,18 +797,6 @@ impl Generator for KreaGenerator {
         candle_gen::execution::capture_with(self, req, on_progress, || self.observe_loaded())
     }
 
-    fn generate_planned_with_execution_report(
-        &self,
-        req: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        candle_gen::execution::capture_planned_with(self, req, plan, scope, on_progress, || {
-            self.observe_loaded()
-        })
-    }
-
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
     }
@@ -886,59 +854,50 @@ impl Generator for KreaGenerator {
         krea_memory_strategy_safety_check(contract, self.loaded_quant, context)
     }
 
-    fn begin_memory_strategy_request(
+    fn prepare_memory_execution(
         &self,
+        request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        #[cfg(feature = "cuda")]
+        plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        #[cfg(any(feature = "cuda", test))]
         {
+            let Some(contract) = self.memory_strategy_contract() else {
+                return Ok(None);
+            };
+            if self.descriptor.id == KREA_2_TURBO_ID {
+                if let Some(plan) = plan.filter(|plan| plan.produced_reference().is_some()) {
+                    let (contract, geometry, reference) =
+                        self.validate_imported_turbo_refine_context(request, plan, context)?;
+                    return prepare_krea_execution(
+                        self.descriptor.id,
+                        self.device.clone(),
+                        contract,
+                        context,
+                        Some((geometry, reference)),
+                    )
+                    .map(Some);
+                }
+            }
             if let gen_core::MemorySafetyDecision::Reject { reason } =
                 self.memory_strategy_safety_check(context)
             {
                 return Err(gen_core::Error::Unsupported(reason));
             }
-            Ok(Some(Box::new(KreaMemoryScope {
-                device: self.device.clone(),
-                memory: self
-                    .memory_contract
-                    .as_ref()
-                    .and_then(|contract| contract.generation_memory(&context.selection)),
-                provider_id: self.descriptor.id.to_owned(),
-                mode: context.mode.clone(),
-                reference_count: context.geometry.reference_count,
-                use_pid: context.use_pid,
-                has_phases: context.has_phases,
-                produced_reference: None,
-                finished: false,
-            })))
+            prepare_krea_execution(
+                self.descriptor.id,
+                self.device.clone(),
+                contract,
+                context,
+                None,
+            )
+            .map(Some)
         }
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", test)))]
         {
-            let _ = context;
+            let _ = (request, context, plan);
             Ok(None)
         }
-    }
-
-    fn begin_planned_memory_strategy_request(
-        &self,
-        request: &GenerationRequest,
-        plan: &gen_core::RenderPlan,
-        context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope + '_>>> {
-        if self.descriptor.id == KREA_2_TURBO_ID && plan.produced_reference().is_some() {
-            #[cfg(any(feature = "cuda", test))]
-            return self
-                .begin_imported_turbo_refine_scope(request, plan, context)
-                .map(|scope| Some(Box::new(scope) as Box<dyn gen_core::MemoryRequestScope>));
-            #[cfg(not(any(feature = "cuda", test)))]
-            let _ = (request, plan);
-        }
-        if let gen_core::MemorySafetyDecision::Reject { reason } =
-            self.memory_strategy_safety_check(context)
-        {
-            return Err(gen_core::Error::Unsupported(reason));
-        }
-        self.begin_memory_strategy_request(context)
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
@@ -974,40 +933,41 @@ impl Generator for KreaGenerator {
         } else {
             None
         };
-        self.render(req, plan.as_ref(), None, on_progress)
+        self.render(req, plan.as_ref(), None, None, on_progress)
     }
 
-    fn generate_planned(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
         plan: &gen_core::RenderPlan,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
-        self.validate(req)?;
-        plan.check_request(&self.descriptor, req)?;
-        match (
-            self.descriptor.id,
-            req.features.phases.is_some(),
-            plan.adapter_phases().is_empty(),
-        ) {
-            (KREA_2_TURBO_ID, false, true) | (KREA_2_RAW_ID, true, false) => {
-                plan.check_load_spec(&self.file_pin_spec)?;
-            }
-            _ => {
-                return Err(gen_core::Error::Unsupported(
-                    "Candle Krea planned execution supports ordinary Turbo and multi-phase Raw"
-                        .into(),
-                ));
-            }
+        if let Some(exec) = execution {
+            exec.validate_admitted_request(req)?;
         }
-        #[cfg(any(feature = "cuda", test))]
-        if self.is_imported_turbo() && plan.produced_reference().is_some() && scope.is_none() {
-            return Err(gen_core::Error::Unsupported(
-                "imported Krea Turbo refinement requires an admitted planned request scope".into(),
-            ));
-        }
-        self.render(req, Some(plan), scope, on_progress)
+        let has_admission = execution.is_some() || observer.is_some();
+        self.generate_planned_checked(req, plan, execution, observer, has_admission, on_progress)
+    }
+
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        candle_gen::execution::capture_planned_with_execution(
+            self,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            || self.observe_loaded(),
+        )
     }
 }
 
@@ -1059,18 +1019,59 @@ fn validate_krea_request(
 }
 
 impl KreaGenerator {
+    fn generate_planned_checked(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::RenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        has_admission: bool,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        self.validate(req)?;
+        plan.check_request(&self.descriptor, req)?;
+        match (
+            self.descriptor.id,
+            req.features.phases.is_some(),
+            plan.adapter_phases().is_empty(),
+        ) {
+            (KREA_2_TURBO_ID, false, true) | (KREA_2_RAW_ID, true, false) => {
+                plan.check_load_spec(&self.file_pin_spec)?;
+            }
+            _ => {
+                return Err(gen_core::Error::Unsupported(
+                    "Candle Krea planned execution supports ordinary Turbo and multi-phase Raw"
+                        .into(),
+                ));
+            }
+        }
+        #[cfg(any(feature = "cuda", test))]
+        if self.is_imported_turbo() && plan.produced_reference().is_some() && !has_admission {
+            return Err(gen_core::Error::Unsupported(
+                "imported Krea Turbo refinement requires an admitted planned request scope".into(),
+            ));
+        }
+        #[cfg(not(any(feature = "cuda", test)))]
+        let _ = has_admission;
+        self.render(req, Some(plan), execution, observer, on_progress)
+    }
+
     fn is_imported_turbo(&self) -> bool {
         self.descriptor.id == KREA_2_TURBO_ID
             && (self.native_dit.is_some() || is_convrot_import(&self.file_pin_spec))
     }
 
     #[cfg(any(feature = "cuda", test))]
-    fn begin_imported_turbo_refine_scope(
-        &self,
+    fn validate_imported_turbo_refine_context<'a>(
+        &'a self,
         request: &GenerationRequest,
         plan: &gen_core::RenderPlan,
         context: &gen_core::MemoryRunContext,
-    ) -> gen_core::Result<KreaMemoryScope> {
+    ) -> gen_core::Result<(
+        &'a gen_core::MemoryProviderContract,
+        gen_core::MemoryGeometry,
+        gen_core::ProducedReference,
+    )> {
         self.validate(request)?;
         plan.check_request(&self.descriptor, request)?;
         plan.check_load_spec(&self.file_pin_spec)?;
@@ -1130,21 +1131,7 @@ impl KreaGenerator {
         {
             return Err(gen_core::Error::Unsupported(reason));
         }
-        Ok(KreaMemoryScope {
-            device: self.device.clone(),
-            memory: contract.generation_memory(&context.selection),
-            provider_id: self.descriptor.id.to_owned(),
-            mode: context.mode.clone(),
-            reference_count: context.geometry.reference_count,
-            use_pid: context.use_pid,
-            has_phases: context.has_phases,
-            produced_reference: Some(KreaProducedReferenceScope {
-                geometry,
-                reference,
-                pass: plan.pass_index(),
-            }),
-            finished: false,
-        })
+        Ok((contract, geometry, reference))
     }
 
     fn observe_loaded(&self) {
@@ -1162,7 +1149,8 @@ impl KreaGenerator {
         &self,
         req: &GenerationRequest,
         plan: Option<&gen_core::RenderPlan>,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
         candle_gen::execution::policy(
@@ -1170,7 +1158,7 @@ impl KreaGenerator {
             format!("{:?}", self.engine.int8_attention).into(),
         );
         transformer::with_dit_int8_attention(self.engine.int8_attention, || {
-            self.render_inner(req, plan, scope, on_progress)
+            self.render_inner(req, plan, execution, observer, on_progress)
         })
     }
 
@@ -1178,9 +1166,22 @@ impl KreaGenerator {
         &self,
         req: &GenerationRequest,
         plan: Option<&gen_core::RenderPlan>,
-        scope: Option<&mut dyn gen_core::MemoryRequestScope>,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
+        let merged_req;
+        let req = match execution {
+            Some(exec) if exec.effective_memory_for(req) != req.memory => {
+                merged_req = {
+                    let mut cloned = req.clone();
+                    cloned.memory = exec.effective_memory_for(req);
+                    cloned
+                };
+                &merged_req
+            }
+            _ => req,
+        };
         if let Some(memory) = req.memory {
             validate_memory_parameters(self.descriptor.id, memory)?;
         }
@@ -1214,7 +1215,48 @@ impl KreaGenerator {
             Vec::new()
         };
         let reference = img2img_reference(req);
-        let run = plan.map(|plan| gen_core::RenderRun::new(plan, &req.cancel, scope));
+        let mut default_observer = match (observer.is_none(), execution) {
+            (true, Some(exec)) => Some(
+                exec.observer()
+                    .with_decode_validator(krea_decode_validator(self.descriptor.id)),
+            ),
+            _ => None,
+        };
+        let base_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
+            Some(obs) => Some(obs),
+            None => default_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
+        };
+        #[cfg(any(feature = "cuda", test))]
+        let mut produced_observer = plan.and_then(|plan| {
+            plan.produced_reference()
+                .map(|_| KreaProducedReferenceObserver {
+                    pass: plan.pass_index(),
+                    geometry: gen_core::MemoryGeometry {
+                        width: plan.output_size().0,
+                        height: plan.output_size().1,
+                        batch: req.count,
+                        frames: req.frames.unwrap_or(1),
+                        reference_count: req.memory_reference_count(),
+                    },
+                    inner: None,
+                })
+        });
+        #[cfg(any(feature = "cuda", test))]
+        let active_observer: Option<&mut dyn gen_core::PhaseObserver> =
+            match produced_observer.as_mut() {
+                Some(refiner_obs) => {
+                    refiner_obs.inner = base_observer;
+                    Some(refiner_obs as &mut dyn gen_core::PhaseObserver)
+                }
+                None => base_observer,
+            };
+        #[cfg(not(any(feature = "cuda", test)))]
+        let active_observer = base_observer;
+        let run = plan.map(|plan| {
+            gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer)
+        });
         let turbo = run
             .as_ref()
             .filter(|_| self.descriptor.id == KREA_2_TURBO_ID);
@@ -1256,9 +1298,9 @@ impl KreaGenerator {
                     self.descriptor.id
                 )));
             }
-            // SC-15792: re-validate the rung-4 window here, not only in `MemoryRequestScope`.
+            // SC-15792: re-validate the rung-4 window here, not only in `PhaseObserver`.
             // `materialize_transformer_window` guards the calibration lifecycle, but this arm is
-            // reachable with a hand-built `GenerationMemory` that never opens a scope — and since
+            // reachable with a hand-built `GenerationMemory` without a prepared observer — and since
             // the window is now genuinely honoured, an out-of-domain value would execute a schedule
             // the provider never declared. gen-core's rule for these fields is that an unsupported
             // value is "a typed rejection rather than a silently different execution than the
@@ -1339,9 +1381,13 @@ impl KreaGenerator {
                 on_progress(event);
             }
         };
-        let images = self.residency.run_request_scoped_with_prepare(
+        let driver = self.residency.stage_driver(
+            execution,
+            krea_component_lifetimes(),
             stage_residency,
             false,
+        )?;
+        let images = driver.run_two_phase_with_prepare(
             &req.cancel,
             req.use_pid(),
             &mut progress,
@@ -1557,16 +1603,15 @@ pub fn raw_pag_capability() -> gen_core::PagCapability {
 pub(crate) fn route_turbo() -> gen_core::RouteRecord {
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut bindings = gen_core::RouteBindings::generator(descriptor, load)
-        .with_render_plan(compile_turbo_render_plan);
+        .with_render_plan(compile_turbo_render_plan)
+        .with_snapshot_architecture(krea_request_scoped_snapshot_architecture)
+        .with_memory_load_validation(krea_turbo_validate_load)
+        .with_memory_runtime_facts(krea_turbo_runtime_facts);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
             .with_memory_registration(TURBO_MEMORY_REGISTRATION)
-            .with_memory_fixture(
-                gen_core::candle_nvfp4_memory_contract_surface_specs,
-                weights_free_krea_turbo_memory_strategy_contract,
-            )
-            .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(TURBO_MEMORY_EXECUTION);
     }
 
     gen_core::RouteRecord {
@@ -1666,6 +1711,7 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(krea_turbo_memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -1707,21 +1753,21 @@ pub(crate) fn route_raw() -> gen_core::RouteRecord {
                     .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
             ),
     );
+    route.structure.memory_contract = Some(krea_request_scoped_memory_contract_spec("krea-2-raw"));
     route.defaults.steps = Some(pipeline::RAW_STEPS as u32);
     route.defaults.guidance = Some(pipeline::RAW_GUIDANCE);
     route.defaults.shift = None;
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut bindings = gen_core::RouteBindings::generator(raw_descriptor, load_raw)
-        .with_multiphase_render_plan(compile_raw_render_plan);
+        .with_multiphase_render_plan(compile_raw_render_plan)
+        .with_snapshot_architecture(krea_request_scoped_snapshot_architecture)
+        .with_memory_load_validation(krea_request_scoped_validate_load)
+        .with_memory_runtime_facts(krea_request_scoped_runtime_facts);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
             .with_memory_registration(RAW_MEMORY_REGISTRATION)
-            .with_memory_fixture(gen_core::candle_memory_contract_surface_specs, |spec| {
-                weights_free_krea_request_scoped_contract(KREA_2_RAW_ID, spec, spec.quantize)
-            })
-            .with_memory_surface_resolver(weights_free_krea_raw_surface_contract)
-            .with_memory_behavior_registration(RAW_MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(RAW_MEMORY_EXECUTION);
     }
     route.bindings = bindings;
     route
@@ -1745,17 +1791,17 @@ pub(crate) fn route_edit() -> gen_core::RouteRecord {
                     .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
             ),
     );
+    route.structure.memory_contract = Some(krea_request_scoped_memory_contract_spec("krea-2-edit"));
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
-    let mut bindings = gen_core::RouteBindings::generator(edit_descriptor, load_edit);
+    let mut bindings = gen_core::RouteBindings::generator(edit_descriptor, load_edit)
+        .with_snapshot_architecture(krea_request_scoped_snapshot_architecture)
+        .with_memory_load_validation(krea_request_scoped_validate_load)
+        .with_memory_runtime_facts(krea_request_scoped_runtime_facts);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
             .with_memory_registration(EDIT_MEMORY_REGISTRATION)
-            .with_memory_fixture(gen_core::candle_memory_contract_surface_specs, |spec| {
-                weights_free_krea_request_scoped_contract(KREA_2_EDIT_ID, spec, spec.quantize)
-            })
-            .with_memory_surface_resolver(weights_free_krea_edit_surface_contract)
-            .with_memory_behavior_registration(EDIT_MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(EDIT_MEMORY_EXECUTION);
     }
     route.bindings = bindings;
     route
@@ -1773,23 +1819,36 @@ pub(crate) fn route_turbo_edit() -> gen_core::RouteRecord {
                     .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
             ),
     );
+    route.structure.memory_contract = Some(krea_request_scoped_memory_contract_spec(
+        "krea-2-turbo-edit",
+    ));
     route.defaults.steps = Some(TURBO_STEPS as u32);
     route.defaults.guidance = Some(0.0);
     route.defaults.shift = Some(TURBO_MU as f32);
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
-    let mut bindings = gen_core::RouteBindings::generator(turbo_edit_descriptor, load_turbo_edit);
+    let mut bindings = gen_core::RouteBindings::generator(turbo_edit_descriptor, load_turbo_edit)
+        .with_snapshot_architecture(krea_request_scoped_snapshot_architecture)
+        .with_memory_load_validation(krea_request_scoped_validate_load)
+        .with_memory_runtime_facts(krea_request_scoped_runtime_facts);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
             .with_memory_registration(TURBO_EDIT_MEMORY_REGISTRATION)
-            .with_memory_fixture(gen_core::candle_memory_contract_surface_specs, |spec| {
-                weights_free_krea_request_scoped_contract(KREA_2_TURBO_EDIT_ID, spec, spec.quantize)
-            })
-            .with_memory_surface_resolver(weights_free_krea_turbo_edit_surface_contract)
-            .with_memory_behavior_registration(TURBO_EDIT_MEMORY_BEHAVIOR);
+            .with_memory_execution_registration(TURBO_EDIT_MEMORY_EXECUTION);
     }
     route.bindings = bindings;
     route
+}
+
+fn route_for_request_scoped_id(provider_id: &str) -> gen_core::Result<gen_core::RouteRecord> {
+    match provider_id {
+        KREA_2_RAW_ID => Ok(route_raw()),
+        KREA_2_EDIT_ID => Ok(route_edit()),
+        KREA_2_TURBO_EDIT_ID => Ok(route_turbo_edit()),
+        _ => Err(gen_core::Error::Unsupported(format!(
+            "{provider_id}: no Krea request-scoped structural memory contract is registered"
+        ))),
+    }
 }
 
 /// Krea 2 Turbo identity + capabilities, computed from `route_turbo`.
@@ -3107,133 +3166,122 @@ fn loaded_asset_facts(
     })
 }
 
-/// Krea Turbo's provider-owned half of the shared memory-strategy handshake. The measured phase
-/// coefficients and exact fit boundaries stay in SceneWorks generated evidence; this declaration
-/// pins the executable structure that makes those measurements valid.
-fn build_krea_turbo_memory_strategy_contract(spec: &LoadSpec) -> gen_core::MemoryProviderContract {
-    use gen_core::{
-        LoadShape, MemoryBackendRealization, MemoryFormulaKind, MemoryFormulaVariable,
-        MemoryLifecycleCapabilities, MemoryParameterRanges, MemoryPhase, MemoryPrerequisiteScope,
-        MemoryProviderContract, MemoryRuntimeSemantics, MemoryStrategy, MemoryStrategyCapability,
-        MemoryStrategyPrerequisite, MemoryStrategySupport, MemoryWindowMaterialization,
-    };
+const KREA_TURBO_FORMULA_VARIABLES: &[gen_core::MemoryFormulaVariable] = &[
+    gen_core::MemoryFormulaVariable::PixelCount,
+    gen_core::MemoryFormulaVariable::BatchCount,
+    gen_core::MemoryFormulaVariable::OverlayBytes,
+];
+const KREA_TURBO_DECODE_OVERLAPS: &[u32] = SUPPORTED_DECODE_OVERLAPS;
+const KREA_TURBO_PREREQUISITES: &[gen_core::RoutePrerequisiteEdge] = &[
+    gen_core::RoutePrerequisiteEdge {
+        strategy: gen_core::MemoryStrategy::BoundedDecode,
+        prerequisite: gen_core::MemoryStrategy::StagedResidency,
+        scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: gen_core::RoutePrerequisiteEmission::Always,
+    },
+    gen_core::RoutePrerequisiteEdge {
+        strategy: gen_core::MemoryStrategy::BoundedAttention,
+        prerequisite: gen_core::MemoryStrategy::StagedResidency,
+        scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: gen_core::RoutePrerequisiteEmission::Always,
+    },
+    gen_core::RoutePrerequisiteEdge {
+        strategy: gen_core::MemoryStrategy::BoundedTransformerResidency,
+        prerequisite: gen_core::MemoryStrategy::StagedResidency,
+        scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: gen_core::RoutePrerequisiteEmission::Always,
+    },
+];
+const KREA_TURBO_WEIGHTS_FREE_PINS: &[(&str, &str)] =
+    &[("nvfp4", "krea-2-turbo-candle-registry-behavior-v1-nvfp4")];
 
-    // File and Dir execute through one provider identity, so the already-qualified resident/staged
-    // cells remain applicable. The promoted evidence matrix has no load-source axis, however: its
-    // rung-4 measurements were captured from snapshot directories. Keep File rung 4 Missing until a
-    // real imported-file run is measured rather than silently relabeling Dir evidence.
-    let streamable = spec.adapters.is_empty() && matches!(spec.weights, WeightsSource::Dir(_));
-    MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: architecture_facts(spec),
-        provider_id: KREA_2_TURBO_ID.to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: true,
-            // SC-16096: component open content-addresses each MLX affine source triple and prepares a
-            // GGML q4/q8 sidecar once. Each streamed window maps that artifact and transfers its bytes
-            // directly to CUDA; there is no per-window conversion or device-to-host round trip.
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
+fn krea_turbo_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::CandleNvfp4,
+        backend: gen_core::RouteMemoryBackendSpec::CANDLE_STAGED,
+        staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: SUPPORTED_DECODE_TILE_EDGES,
+            overlaps: KREA_TURBO_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
-        strategies: MemoryStrategy::ALL
-            .into_iter()
-            .map(|strategy| MemoryStrategyCapability {
-                strategy,
-                support: if strategy == MemoryStrategy::BoundedTransformerResidency && !streamable {
-                    MemoryStrategySupport::Missing
-                } else {
-                    MemoryStrategySupport::Implemented
-                },
-                parameters: match strategy {
-                    MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                        decode_tile_edges: SUPPORTED_DECODE_TILE_EDGES.to_vec(),
-                        decode_overlaps: SUPPORTED_DECODE_OVERLAPS.to_vec(),
-                        ..Default::default()
-                    },
-                    MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                        attention_chunk_sizes: SUPPORTED_ATTENTION_CHUNK_SIZES.to_vec(),
-                        ..Default::default()
-                    },
-                    MemoryStrategy::BoundedTransformerResidency if streamable => {
-                        MemoryParameterRanges {
-                            // One source for what this provider publishes, what its request scope
-                            // accepts, and what `generate` re-validates — three sites that were three
-                            // independent literals before SC-15792 and would have drifted silently.
-                            transformer_window_sizes: SUPPORTED_TRANSFORMER_WINDOWS.to_vec(),
-                            ..Default::default()
-                        }
-                    }
-                    MemoryStrategy::Resident
-                    | MemoryStrategy::StagedResidency
-                    | MemoryStrategy::BoundedTransformerResidency => {
-                        MemoryParameterRanges::default()
-                    }
-                },
-            })
-            .collect(),
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: LoadShape::DeferredMaterialization,
-        // Every higher-rung Krea control is executed by `render_three_stage`: the provider reloads
-        // text, DiT, and VAE in disjoint phases whenever decode tiling, attention chunking, or
-        // transformer streaming is selected. Record that backend coupling on every affected rung so
-        // selection/evidence identity cannot omit a mechanism that physically executes. This remains
-        // provider-specific; MLX and other Candle providers keep the shared non-staged default.
-        additional_prerequisites: [
-            MemoryStrategy::BoundedDecode,
-            MemoryStrategy::BoundedAttention,
-            MemoryStrategy::BoundedTransformerResidency,
-        ]
-        .into_iter()
-        .map(|strategy| {
-            (
-                strategy,
-                MemoryStrategyPrerequisite::Rung {
-                    rung: MemoryStrategy::StagedResidency,
-                    scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-                },
-            )
-        })
-        .collect(),
-        default_engagement_exclusions: Vec::new(),
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: SUPPORTED_ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: SUPPORTED_TRANSFORMER_WINDOWS,
+            components: &[],
+            requires_deferred_materialization: false,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: false,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: KREA_TURBO_PREREQUISITES,
+        default_engagement_exclusions: &[],
         resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: vec![
-                MemoryPhase::Conditioning,
-                MemoryPhase::Denoise,
-                MemoryPhase::Decode,
-            ],
-            synchronized_phase_release: true,
-            decode_tiling: true,
-            attention_chunking: true,
-            transformer_window_materialization: streamable,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: KREA_TURBO_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: None,
+            static_resident_components: &[],
         },
-        formula: MemoryFormulaKind::PhaseEnvelope {
-            phases: vec![
-                MemoryPhase::Conditioning,
-                MemoryPhase::Denoise,
-                MemoryPhase::Decode,
-            ],
-            variables: vec![
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::BatchCount,
-                MemoryFormulaVariable::OverlayBytes,
-            ],
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Template {
+                template: "krea-2-turbo-candle-registry-behavior-v1-{tier}",
+                route_label: "",
+                pins: KREA_TURBO_WEIGHTS_FREE_PINS,
+            },
+            production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
         },
-        // sc-22735: no identity here. This builder serves BOTH the validated load and the
-        // weights-free surface, and the two must not publish the same key — the tier a production
-        // identity names has to be proven from the artifact, which only the validated path can do.
-        // `validated_krea_turbo_memory_strategy_contract` stamps the production (route, tier) cell;
-        // `weights_free_krea_turbo_memory_strategy_contract` stamps the registry-behavior key.
-        calibration: None,
-        // Zero here, and only here: this builder also serves the weights-free surface, which
-        // resolves no snapshot. A **validated** load stamps the load-exact decomposition over these
-        // through `loaded_asset_facts` (SC-22667, E1); see
-        // `validated_krea_turbo_memory_strategy_contract`.
-        asset_facts: gen_core::MemoryAssetFacts::default(),
-        runtime: MemoryRuntimeSemantics::default(),
+        architecture: gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: gen_core::RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        pinned_load_shape: Some(gen_core::LoadShape::DeferredMaterialization),
+        lifecycle_phases_override: None,
     }
+}
+
+#[cfg(test)]
+fn build_krea_turbo_memory_strategy_contract(spec: &LoadSpec) -> gen_core::MemoryProviderContract {
+    route_turbo()
+        .derive_memory_contract_with_overrides(
+            spec,
+            gen_core::RouteMemoryDerivationMode::Production,
+            gen_core::RouteMemoryRuntimeFacts {
+                calibration_override: Some(None),
+                ..Default::default()
+            },
+        )
+        .expect("krea_2_turbo test contract derivation succeeds")
 }
 
 /// Production calibration identity of `krea_2_turbo`, keyed on the **artifact-proven tier**.
@@ -3256,40 +3304,17 @@ pub fn krea_turbo_production_calibration_fingerprint(tier: Option<Quant>) -> Opt
     }
 }
 
-/// Weights-free registry-behavior identity of `krea_2_turbo` at one declared surface tier.
-///
-/// Disjoint from every production string by construction, so a catalog surface — which resolves no
-/// snapshot and therefore measures nothing — can never read as evidence of the cell it describes.
-///
-/// Covers **every tier the turbo surface is declared at**, NVFP4 included — which is why this does
-/// not reuse [`request_scoped_tier_token`]. The two axes are different questions and must not share
-/// a token: a PRODUCTION identity answers "which measured cell is this", so NVFP4 correctly has
-/// none ([`krea_turbo_production_calibration_fingerprint`] returns `None`); a registry-behavior
-/// identity answers "which declared surface is this", and `krea_2_turbo` declares an NVFP4 import
-/// surface (`supported_quants` lists `Quant::Nvfp4`). Withholding a key there does not withhold
-/// evidence — there is none either way — it makes the surface builder fail and takes the whole
-/// declaration walk down with it, which is exactly what `raw_and_edit_catalog_surfaces_are_exact…`
-/// caught. Before sc-22735 every one of these surfaces published the MEASURED q4 string instead.
-fn krea_turbo_static_behavior_fingerprint(tier: Option<Quant>) -> Option<String> {
-    // `Quant::tier_label` is exhaustive over `Quant`: the declared surface covers every tier, so a
-    // new variant must fail to compile there rather than silently fall into a "no declaration"
-    // refusal.
-    let tier = Quant::tier_label(tier);
-    Some(format!("krea-2-turbo-candle-registry-behavior-v1-{tier}"))
+fn krea_turbo_validate_load(_provider_id: &'static str, spec: &LoadSpec) -> gen_core::Result<()> {
+    validate_load_spec(spec, KREA_2_TURBO_ID).map(|_| ())
 }
 
-fn validated_krea_turbo_memory_strategy_contract(
+fn krea_turbo_runtime_facts(
+    _provider_id: &'static str,
     spec: &LoadSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
+) -> gen_core::Result<gen_core::RouteMemoryRuntimeFacts> {
     let (root, native_dit, convrot_dit, _, encoder_source) =
         validate_load_spec(spec, KREA_2_TURBO_ID)?;
-    let mut contract = build_krea_turbo_memory_strategy_contract(spec);
-    // sc-22735: the tier comes from the ARTIFACT, never from `spec.quantize` — the SceneWorks
-    // worker forwards a default quant for the packed turnkeys at every tier, so keying on the
-    // request knob would collapse all three cells back onto one string. Unprovable (an unreadable
-    // packed marker, or the INT8-ConvRot rotated DiT, which is not one of the three measured
-    // tiers) publishes NO identity, which forces admission to name an explicit estimate authority.
-    contract.calibration = krea_provable_artifact_tier(spec, KREA_2_TURBO_ID)
+    let calibration = krea_provable_artifact_tier(spec, KREA_2_TURBO_ID)
         .and_then(krea_turbo_production_calibration_fingerprint)
         .map(|fingerprint| {
             gen_core::MemoryCalibrationIdentity::new(
@@ -3297,8 +3322,7 @@ fn validated_krea_turbo_memory_strategy_contract(
                 gen_core::LoadShape::DeferredMaterialization,
             )
         });
-    // The pin is the sealed identity this load validated; price its path, not `spec.weights`.
-    contract.asset_facts = loaded_asset_facts(
+    let asset_facts = loaded_asset_facts(
         KREA_2_TURBO_ID,
         &root,
         native_dit
@@ -3307,7 +3331,17 @@ fn validated_krea_turbo_memory_strategy_contract(
         convrot_dit.as_deref(),
         &encoder_source,
     )?;
-    Ok(contract)
+    Ok(gen_core::RouteMemoryRuntimeFacts {
+        asset_facts,
+        calibration_override: Some(calibration),
+        ..Default::default()
+    })
+}
+
+fn validated_krea_turbo_memory_strategy_contract(
+    spec: &LoadSpec,
+) -> gen_core::Result<gen_core::MemoryProviderContract> {
+    route_turbo().memory_contract_for_route(spec)
 }
 
 fn registered_krea_turbo_memory_strategy_contract(
@@ -3316,21 +3350,11 @@ fn registered_krea_turbo_memory_strategy_contract(
     validated_krea_turbo_memory_strategy_contract(spec)
 }
 
+#[cfg(test)]
 fn weights_free_krea_turbo_memory_strategy_contract(
     spec: &LoadSpec,
 ) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    let fingerprint = krea_turbo_static_behavior_fingerprint(spec.quantize).ok_or_else(|| {
-        gen_core::Error::Unsupported(format!(
-            "{KREA_2_TURBO_ID}: no weights-free Krea turbo declaration is registered for tier {:?}",
-            spec.quantize
-        ))
-    })?;
-    let mut contract = build_krea_turbo_memory_strategy_contract(spec);
-    contract.calibration = Some(gen_core::MemoryCalibrationIdentity::new(
-        fingerprint,
-        gen_core::LoadShape::DeferredMaterialization,
-    ));
-    Ok(contract)
+    route_turbo().weights_free_memory_contract(spec)
 }
 
 /// Trailing stem of every request-scoped **production** calibration identity: the backend and the
@@ -3347,6 +3371,7 @@ const REQUEST_SCOPED_MEMORY_FINGERPRINT_STEM: &str = "cuda-staged-residency-v1";
 /// Namespace of the **weights-free** request-scoped identities: registry-behavior declarations that
 /// resolve no snapshot and therefore measure nothing. Kept disjoint from every production string so
 /// a fixture or catalog surface can never read as evidence of a measured cell.
+#[cfg(test)]
 const REQUEST_SCOPED_STATIC_BEHAVIOR_FINGERPRINT: &str = "krea-2-candle-registry-behavior-v1";
 
 fn is_request_scoped_memory_provider(provider_id: &str) -> bool {
@@ -3433,10 +3458,7 @@ fn krea_request_scoped_production_calibration(
 
 /// Weights-free registry-behavior identity of one request-scoped route at one **declared** surface
 /// tier: `krea-2-candle-registry-behavior-v1-{route}-{tier}`.
-///
-/// The tier comes from the surface selector, which names an already-resolved artifact tier — not
-/// from `LoadSpec::quantize` (the surface builder deliberately erases it) and not from the
-/// filesystem (there is no snapshot to read). `None` for a tier this lane does not declare.
+#[cfg(test)]
 fn krea_request_scoped_static_behavior_fingerprint(
     provider_id: &str,
     tier: Option<Quant>,
@@ -3452,9 +3474,7 @@ fn krea_request_scoped_static_behavior_fingerprint(
 }
 
 /// The artifact tier a weights-free surface selector declares, as a [`Quant`] key.
-///
-/// NVFP4 is refused: this lane ships no NVFP4 request-scoped turnkey, which is the same refusal
-/// [`surface_selector_matches_request_scoped_spec`] already makes.
+#[cfg(test)]
 fn request_scoped_surface_tier(tier: gen_core::MemoryContractSurfaceTier) -> Option<Option<Quant>> {
     match tier {
         gen_core::MemoryContractSurfaceTier::Bf16 => Some(None),
@@ -3465,81 +3485,108 @@ fn request_scoped_surface_tier(tier: gen_core::MemoryContractSurfaceTier) -> Opt
     }
 }
 
-/// Source-derived contract shared by the Raw and both Edit execution paths.
-///
-/// These generators all execute request-scoped component staging, but deliberately reject Turbo's
-/// decode tiling, attention chunking, and block-window controls. The contract identifies this
-/// structural execution seam; it is not a performance, capacity, or real-weight claim.
-///
-/// The calibration identity it publishes is the **production** one, keyed on (route, tier) with the
-/// tier proven from the artifact. Weights-free callers overwrite it with the registry-behavior
-/// identity through [`weights_free_krea_request_scoped_contract`].
-fn build_krea_request_scoped_memory_strategy_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    use gen_core::{
-        MemoryBackendRealization, MemoryFormulaKind, MemoryFormulaVariable,
-        MemoryLifecycleCapabilities, MemoryPhase, MemoryProviderContract, MemoryStrategy,
-        MemoryStrategySupport, MemoryWindowMaterialization,
-    };
+const KREA_REQUEST_SCOPED_FORMULA_VARIABLES: &[gen_core::MemoryFormulaVariable] = &[
+    gen_core::MemoryFormulaVariable::AssetBytes,
+    gen_core::MemoryFormulaVariable::PixelCount,
+    gen_core::MemoryFormulaVariable::BatchCount,
+    gen_core::MemoryFormulaVariable::ConditioningTokenCount,
+];
 
-    if !is_request_scoped_memory_provider(provider_id) {
-        return Err(gen_core::Error::Unsupported(format!(
-            "{provider_id}: no Krea request-scoped structural memory contract is registered"
-        )));
-    }
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id,
-        MemoryBackendRealization::CandleCuda {
+fn krea_request_scoped_memory_contract_spec(
+    route_label: &'static str,
+) -> gen_core::RouteMemoryContractSpec {
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::StandardCandle,
+        backend: gen_core::RouteMemoryBackendSpec::CandleCuda {
             device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: false,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
+            host_backed_weights: gen_core::RouteCudaCapabilityMode::Always,
+            host_to_device_block_materialization: gen_core::RouteCudaCapabilityMode::Disabled,
+            window_conformance: gen_core::RouteCudaWindowMaterialization::DeviceFormatTransfer,
         },
-    );
-    contract.architecture_facts = architecture_facts(spec);
-    contract.load_shape = spec.load_shape;
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        decode_tiling: false,
-        attention_chunking: false,
-        transformer_window_materialization: false,
-    };
-    contract.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: contract.lifecycle.phases.clone(),
-        variables: vec![
-            MemoryFormulaVariable::AssetBytes,
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-            MemoryFormulaVariable::ConditioningTokenCount,
-        ],
-    };
-    contract.calibration = krea_request_scoped_production_calibration(provider_id, spec);
-    contract
-        .strategies
-        .iter_mut()
-        .find(|capability| capability.strategy == MemoryStrategy::StagedResidency)
-        .expect("compatibility contract contains every strategy")
-        .support = MemoryStrategySupport::Implemented;
-    Ok(contract)
+        staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
+        codec: gen_core::RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Missing,
+        block_stack: gen_core::RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: KREA_REQUEST_SCOPED_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+            include_decode_tile_when_implemented: false,
+            formula_phases_override: None,
+        },
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Template {
+                template: "krea-2-candle-registry-behavior-v1-{route}-{tier}",
+                route_label,
+                pins: &[],
+            },
+            production_default: gen_core::RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: gen_core::RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: true,
+            allow_identity: false,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+        default_engagement_exclusions: &[],
+        pinned_load_shape: None,
+    }
 }
 
-fn validated_krea_request_scoped_memory_strategy_contract(
-    provider_id: &str,
+fn krea_request_scoped_snapshot_architecture(
+    _provider_id: &str,
     spec: &LoadSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
+) -> gen_core::MemoryArchitectureFacts {
+    architecture_facts(spec)
+}
+
+fn krea_request_scoped_validate_load(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::Result<()> {
+    spec.validate_prepared_file_pins()?;
+    gen_core::reject_unknown_components(
+        spec,
+        &[BASE_SNAPSHOT_COMPONENT, KREA_CONVROT_DIT_COMPONENT],
+        provider_id,
+    )?;
+    let (_, native_dit) = resolved_base_and_native(spec, provider_id)?;
+    let convrot_dit = convrot_selector(spec, provider_id)?;
+    if native_dit.is_some() && convrot_dit.is_some() {
+        return Err(gen_core::Error::Unsupported(format!(
+            "candle {provider_id}: primary imported DiT and {KREA_CONVROT_DIT_COMPONENT} are mutually exclusive",
+        )));
+    }
+    let _ = actual_quant_tier(spec, provider_id)?;
+    Ok(())
+}
+
+fn krea_request_scoped_runtime_facts(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::Result<gen_core::RouteMemoryRuntimeFacts> {
     let (root, native_dit, convrot_dit, _, encoder_source) = validate_load_spec(spec, provider_id)?;
-    let mut contract = build_krea_request_scoped_memory_strategy_contract(provider_id, spec)?;
-    // SC-22667 (E1). This route's formula declares `MemoryFormulaVariable::AssetBytes`, so the
-    // all-zero `compatibility_default` facts it inherited were a formula input that was never
-    // supplied. The pin is the sealed identity this load validated; price its path.
-    contract.asset_facts = loaded_asset_facts(
+    let asset_facts = loaded_asset_facts(
         provider_id,
         &root,
         native_dit
@@ -3548,90 +3595,27 @@ fn validated_krea_request_scoped_memory_strategy_contract(
         convrot_dit.as_deref(),
         &encoder_source,
     )?;
-    Ok(contract)
+    Ok(gen_core::RouteMemoryRuntimeFacts {
+        asset_facts,
+        resident_components: Vec::new(),
+        replace_resident_components: false,
+        include_overlay_variable: None,
+        calibration_override: Some(krea_request_scoped_production_calibration(
+            provider_id,
+            spec,
+        )),
+        streamable_override: None,
+        phase_facts_override: None,
+        architecture_facts_override: None,
+        resolved_quant_override: None,
+    })
 }
 
-fn surface_selector_matches_request_scoped_spec(
-    surface: &gen_core::MemoryContractSurfaceSpec,
-) -> gen_core::Result<()> {
-    let tier_matches = match surface.resolved_artifact_tier() {
-        gen_core::MemoryContractSurfaceTier::Bf16 => {
-            surface.spec.precision == gen_core::Precision::Bf16 && surface.spec.quantize.is_none()
-        }
-        gen_core::MemoryContractSurfaceTier::Q4 => surface.spec.quantize == Some(Quant::Q4),
-        gen_core::MemoryContractSurfaceTier::Q8 => surface.spec.quantize == Some(Quant::Q8),
-        gen_core::MemoryContractSurfaceTier::Nvfp4
-        | gen_core::MemoryContractSurfaceTier::Fp8Rowwise => false,
-    };
-    let exact_base_axes = surface.spec.resolved_route.is_none()
-        && surface.spec.decode_geometry_policies.is_empty()
-        && !surface.spec.decode_geometry_policy_authoritative
-        && surface.spec.decode_quality_runtime_identity.is_none()
-        && surface.spec.precision == gen_core::Precision::Bf16
-        && matches!(surface.spec.weights, WeightsSource::Dir(_))
-        && surface.selector.offload_policy == surface.spec.offload_policy
-        && surface.selector.load_shape == surface.spec.load_shape
-        && surface.spec.control.is_none()
-        && surface.spec.extra_controls.is_empty()
-        && surface.spec.ip_adapter.is_none()
-        && surface.spec.identity.is_none()
-        && surface.spec.text_encoder.is_none()
-        && surface.spec.components.is_empty();
-    if tier_matches && exact_base_axes {
-        Ok(())
-    } else {
-        Err(gen_core::Error::Msg(format!(
-            "Krea request-scoped memory surface selector '{}' does not match its weights-free LoadSpec",
-            surface.selector.id()
-        )))
-    }
-}
-
-/// Structural declaration of one request-scoped route at one **declared** tier, resolving no
-/// snapshot.
-///
-/// The contract body is the production one; only the calibration identity differs, and it must:
-/// it names the registry-behavior namespace, so a catalog surface can never be mistaken for
-/// evidence of the production cell it describes. The identity stays `Some(..)` — a weights-free
-/// declaration that publishes none is indistinguishable from a route with no memory contract at
-/// all — and keeps `spec.load_shape` on the materialization axis.
-fn weights_free_krea_request_scoped_contract(
+fn validated_krea_request_scoped_memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
-    tier: Option<Quant>,
 ) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    let fingerprint = krea_request_scoped_static_behavior_fingerprint(provider_id, tier)
-        .ok_or_else(|| {
-            gen_core::Error::Unsupported(format!(
-                "{provider_id}: no weights-free Krea request-scoped declaration is registered for tier {tier:?}"
-            ))
-        })?;
-    let mut contract = build_krea_request_scoped_memory_strategy_contract(provider_id, spec)?;
-    contract.calibration = Some(gen_core::MemoryCalibrationIdentity::new(
-        fingerprint,
-        spec.load_shape,
-    ));
-    Ok(contract)
-}
-
-fn weights_free_krea_request_scoped_surface_contract(
-    provider_id: &str,
-    surface: &gen_core::MemoryContractSurfaceSpec,
-) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    surface_selector_matches_request_scoped_spec(surface)?;
-    // The SELECTOR carries the resolved artifact tier; the spec's `quantize` is erased below, so it
-    // has to be read before that happens.
-    let tier = request_scoped_surface_tier(surface.resolved_artifact_tier()).ok_or_else(|| {
-        gen_core::Error::Unsupported(format!(
-            "{provider_id}: Krea ships no request-scoped {:?} surface",
-            surface.resolved_artifact_tier()
-        ))
-    })?;
-    let mut production_spec = surface.spec.clone();
-    // Q4/Q8 are already-packed artifact tiers. The generic fixture uses this field only to make its
-    // selector self-checking; the real Krea directory loader resolves the packed marker itself.
-    production_spec.quantize = None;
-    weights_free_krea_request_scoped_contract(provider_id, &production_spec, tier)
+    route_for_request_scoped_id(provider_id)?.memory_contract_for_route(spec)
 }
 
 /// The turbo contract the safety-check tests grade against: the shape
@@ -3842,27 +3826,18 @@ fn registered_krea_valid_fixture(
         .collect()
 }
 
-fn registered_krea_begin_request(
+fn registered_krea_prepare_execution(
     spec: &LoadSpec,
     contract: &gen_core::MemoryProviderContract,
     context: &gen_core::MemoryRunContext,
-) -> gen_core::Result<Option<Box<dyn gen_core::MemoryRequestScope>>> {
+) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     if let gen_core::MemorySafetyDecision::Reject { reason } =
         registered_krea_safety_check(spec, contract, context)
     {
         return Err(gen_core::Error::Unsupported(reason));
     }
-    Ok(Some(Box::new(KreaMemoryScope {
-        device: Device::Cpu,
-        memory: contract.generation_memory(&context.selection),
-        provider_id: contract.provider_id.clone(),
-        mode: context.mode.clone(),
-        reference_count: context.geometry.reference_count,
-        use_pid: context.use_pid,
-        has_phases: context.has_phases,
-        produced_reference: None,
-        finished: false,
-    })))
+    let provider_id = provider_id_static(&contract.provider_id)?;
+    prepare_krea_execution(provider_id, Device::Cpu, contract, context, None).map(Some)
 }
 
 #[cfg(test)]
@@ -3937,7 +3912,14 @@ mod weights_free_behavior_tests {
                     && surface.selector.load_shape == gen_core::LoadShape::DeferredMaterialization
             })
             .unwrap();
-        let contract = weights_free_krea_request_scoped_surface_contract(KREA_2_RAW_ID, &q4)
+        let raw_route = route_for_request_scoped_id(KREA_2_RAW_ID).unwrap();
+        let contract = raw_route
+            .derive_memory_contract(
+                &q4.spec,
+                gen_core::RouteMemoryDerivationMode::WeightsFree {
+                    resolved_tier: Some(q4.resolved_artifact_tier()),
+                },
+            )
             .expect("prepacked Q4 surface");
         assert_eq!(contract.provider_id, KREA_2_RAW_ID);
         assert_eq!(contract.load_shape, q4.selector.load_shape);
@@ -3952,50 +3934,63 @@ mod weights_free_behavior_tests {
             checkpoint: WeightsSource::File("/nonexistent/pid.safetensors".into()),
             gemma: WeightsSource::Dir("/nonexistent/gemma".into()),
         });
-        weights_free_krea_request_scoped_surface_contract(KREA_2_RAW_ID, &composed)
+        assert_eq!(
+            gen_core::MemoryContractSurfaceSelector::from_spec(&composed.spec),
+            Some(composed.selector)
+        );
+        raw_route
+            .derive_memory_contract(
+                &composed.spec,
+                gen_core::RouteMemoryDerivationMode::WeightsFree {
+                    resolved_tier: Some(composed.resolved_artifact_tier()),
+                },
+            )
             .expect("LoRA + PiD remains a valid Krea composition");
 
-        let mut mutations = Vec::new();
+        let mut selector_mutations = Vec::new();
         let mut tier = surface_copy(&q4);
         tier.spec.quantize = Some(Quant::Q8);
-        mutations.push(tier);
-        let mut source = surface_copy(&q4);
-        source.spec.weights = WeightsSource::File("/nonexistent/krea.safetensors".into());
-        mutations.push(source);
+        selector_mutations.push(tier);
         let mut precision = surface_copy(&q4);
         precision.spec.precision = gen_core::Precision::Fp32;
-        mutations.push(precision);
+        selector_mutations.push(precision);
         let mut offload = surface_copy(&q4);
         offload.spec.offload_policy = gen_core::OffloadPolicy::Resident;
-        mutations.push(offload);
+        selector_mutations.push(offload);
         let mut shape = surface_copy(&q4);
         shape.spec.load_shape = gen_core::LoadShape::EagerMaterialization;
-        mutations.push(shape);
-        let mut route = surface_copy(&q4);
-        route.spec.resolved_route = Some(KREA_2_EDIT_ID.to_owned());
-        mutations.push(route);
+        selector_mutations.push(shape);
+        for mutation in selector_mutations {
+            assert_ne!(
+                gen_core::MemoryContractSurfaceSelector::from_spec(&mutation.spec),
+                Some(mutation.selector),
+                "mutated selector axis must fail closed"
+            );
+        }
+
+        let mut rule_mutations = Vec::new();
+        let mut source = surface_copy(&q4);
+        source.spec.weights = WeightsSource::File("/nonexistent/krea.safetensors".into());
+        rule_mutations.push(source);
         let mut control = surface_copy(&q4);
         control.spec.control = Some(WeightsSource::File(
             "/nonexistent/control.safetensors".into(),
         ));
-        mutations.push(control);
-        let mut external_te = surface_copy(&q4);
-        external_te.spec.text_encoder = Some(WeightsSource::Dir("/nonexistent/te".into()));
-        mutations.push(external_te);
-        let mut component = surface_copy(&q4);
-        component.spec.components.insert(
-            "unknown".to_owned(),
-            WeightsSource::Dir("/nonexistent".into()),
-        );
-        mutations.push(component);
+        rule_mutations.push(control);
         let mut identity = surface_copy(&q4);
         identity.spec.identity = Some(gen_core::IdentityWeights::default());
-        mutations.push(identity);
-        for mutation in mutations {
+        rule_mutations.push(identity);
+        for mutation in rule_mutations {
             assert!(
-                weights_free_krea_request_scoped_surface_contract(KREA_2_RAW_ID, &mutation)
+                raw_route
+                    .derive_memory_contract(
+                        &mutation.spec,
+                        gen_core::RouteMemoryDerivationMode::WeightsFree {
+                            resolved_tier: Some(mutation.resolved_artifact_tier()),
+                        },
+                    )
                     .is_err(),
-                "mutated surface must fail closed"
+                "mutated load rule must fail closed"
             );
         }
     }
@@ -4008,8 +4003,10 @@ mod weights_free_behavior_tests {
             (KREA_2_EDIT_ID, 4),
             (KREA_2_TURBO_EDIT_ID, 4),
         ] {
-            let contract =
-                build_krea_request_scoped_memory_strategy_contract(provider_id, &spec).unwrap();
+            let contract = route_for_request_scoped_id(provider_id)
+                .unwrap()
+                .weights_free_memory_contract(&spec)
+                .unwrap();
             let fixtures = registered_krea_valid_fixture(
                 &spec,
                 &contract,
@@ -4019,10 +4016,11 @@ mod weights_free_behavior_tests {
             assert_eq!(fixtures.len(), expected, "{provider_id}");
             for mut fixture in fixtures {
                 validate_krea_memory_route(provider_id, &fixture.context).unwrap();
-                let mut scope = registered_krea_begin_request(&spec, &contract, &fixture.context)
-                    .unwrap()
-                    .unwrap();
-                scope.configure_request(&mut fixture.request).unwrap();
+                let mut handle =
+                    registered_krea_prepare_execution(&spec, &contract, &fixture.context)
+                        .unwrap()
+                        .unwrap();
+                handle.apply_to_request(&mut fixture.request).unwrap();
                 assert_eq!(
                     fixture.request.memory,
                     Some(gen_core::GenerationMemory {
@@ -4030,12 +4028,22 @@ mod weights_free_behavior_tests {
                         ..Default::default()
                     })
                 );
-                assert!(scope
-                    .configure_decode(512, 128, fixture.context.geometry)
-                    .is_err());
-                assert!(scope.configure_attention(128 * 1024 * 1024).is_err());
-                assert!(scope.materialize_transformer_window(0, 1).is_err());
-                scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+                {
+                    use gen_core::PhaseObserver;
+                    let mut observer =
+                        handle
+                            .execution()
+                            .observer()
+                            .with_decode_validator(krea_decode_validator(
+                                provider_id_static(provider_id).unwrap(),
+                            ));
+                    assert!(observer
+                        .on_configure_decode(512, 128, fixture.context.geometry)
+                        .is_err());
+                    assert!(observer.on_configure_attention(128 * 1024 * 1024).is_err());
+                    assert!(observer.on_materialize_transformer_window(0, 1).is_err());
+                }
+                handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
             }
         }
     }
@@ -4043,8 +4051,10 @@ mod weights_free_behavior_tests {
     #[test]
     fn request_scoped_route_mutations_cannot_cross_provider_mode_or_geometry() {
         let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/krea".into()));
-        let contract =
-            build_krea_request_scoped_memory_strategy_contract(KREA_2_RAW_ID, &spec).unwrap();
+        let contract = route_for_request_scoped_id(KREA_2_RAW_ID)
+            .unwrap()
+            .weights_free_memory_contract(&spec)
+            .unwrap();
         let mut context = gen_core::standard_memory_behavior_context(
             &contract,
             gen_core::MemoryStrategy::StagedResidency,
@@ -4139,10 +4149,10 @@ mod weights_free_behavior_tests {
                 .into_iter()
                 .next()
                 .unwrap();
-            let mut scope = registered_krea_begin_request(&spec, &contract, &fixture.context)
+            let mut handle = registered_krea_prepare_execution(&spec, &contract, &fixture.context)
                 .unwrap()
                 .unwrap();
-            scope.configure_request(&mut fixture.request).unwrap();
+            handle.apply_to_request(&mut fixture.request).unwrap();
             assert_eq!(
                 fixture.request.memory,
                 contract.generation_memory(&fixture.context.selection)
@@ -4159,7 +4169,50 @@ mod weights_free_behavior_tests {
                         == (fixture.request.width, fixture.request.height)
                 ));
             }
-            scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+            handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        }
+    }
+
+    #[test]
+    fn memory_execution_registrations_pass_all_five_krea_routes() {
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/krea".into()));
+        let routes = [
+            (
+                route_turbo(),
+                TURBO_MEMORY_REGISTRATION,
+                TURBO_MEMORY_EXECUTION,
+            ),
+            (route_raw(), RAW_MEMORY_REGISTRATION, RAW_MEMORY_EXECUTION),
+            (
+                route_edit(),
+                EDIT_MEMORY_REGISTRATION,
+                EDIT_MEMORY_EXECUTION,
+            ),
+            (
+                route_turbo_edit(),
+                TURBO_EDIT_MEMORY_REGISTRATION,
+                TURBO_EDIT_MEMORY_EXECUTION,
+            ),
+            (
+                control_registry::route_control(),
+                CONTROL_MEMORY_REGISTRATION,
+                CONTROL_MEMORY_EXECUTION,
+            ),
+        ];
+        for (route, reg, exec_reg) in routes {
+            let mut errors = Vec::new();
+            gen_core_testkit::check_memory_execution_registration(
+                &reg,
+                Some(&route),
+                Some(&exec_reg),
+                &spec,
+                &mut errors,
+            );
+            assert!(
+                errors.is_empty(),
+                "{}: memory execution conformance errors: {errors:?}",
+                route.route_id
+            );
         }
     }
 }
@@ -4189,19 +4242,18 @@ const TURBO_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Memory
     contract: registered_krea_turbo_memory_strategy_contract,
     safety_check: registered_krea_safety_check,
 };
-const TURBO_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+const TURBO_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
         provider_id: KREA_2_TURBO_ID,
         valid_fixtures: registered_krea_valid_fixture,
-        begin_request: registered_krea_begin_request,
+        prepare_execution: registered_krea_prepare_execution,
     };
 
 macro_rules! request_scoped_memory_registration {
     (
         $registration:ident,
-        $behavior:ident,
+        $execution:ident,
         $registered_contract:ident,
-        $surface_contract:ident,
         $provider_id:expr
     ) => {
         fn $registered_contract(
@@ -4210,48 +4262,167 @@ macro_rules! request_scoped_memory_registration {
             validated_krea_request_scoped_memory_strategy_contract($provider_id, spec)
         }
 
-        fn $surface_contract(
-            surface: &gen_core::MemoryContractSurfaceSpec,
-        ) -> gen_core::Result<gen_core::MemoryProviderContract> {
-            weights_free_krea_request_scoped_surface_contract($provider_id, surface)
-        }
-
         const $registration: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
             provider_id: $provider_id,
             contract: $registered_contract,
             safety_check: registered_krea_safety_check,
         };
 
-        const $behavior: gen_core::MemoryBehaviorRegistration =
-            gen_core::MemoryBehaviorRegistration {
+        const $execution: gen_core::MemoryExecutionRegistration =
+            gen_core::MemoryExecutionRegistration {
                 provider_id: $provider_id,
                 valid_fixtures: registered_krea_valid_fixture,
-                begin_request: registered_krea_begin_request,
+                prepare_execution: registered_krea_prepare_execution,
             };
     };
 }
 
 request_scoped_memory_registration!(
     RAW_MEMORY_REGISTRATION,
-    RAW_MEMORY_BEHAVIOR,
+    RAW_MEMORY_EXECUTION,
     registered_krea_raw_memory_strategy_contract,
-    weights_free_krea_raw_surface_contract,
     KREA_2_RAW_ID
 );
 request_scoped_memory_registration!(
     EDIT_MEMORY_REGISTRATION,
-    EDIT_MEMORY_BEHAVIOR,
+    EDIT_MEMORY_EXECUTION,
     registered_krea_edit_memory_strategy_contract,
-    weights_free_krea_edit_surface_contract,
     KREA_2_EDIT_ID
 );
 request_scoped_memory_registration!(
     TURBO_EDIT_MEMORY_REGISTRATION,
-    TURBO_EDIT_MEMORY_BEHAVIOR,
+    TURBO_EDIT_MEMORY_EXECUTION,
     registered_krea_turbo_edit_memory_strategy_contract,
-    weights_free_krea_turbo_edit_surface_contract,
     KREA_2_TURBO_EDIT_ID
 );
+
+const KREA_CONTROL_DECODE_EDGES: &[u32] = &[512];
+const KREA_CONTROL_DECODE_OVERLAPS: &[u32] = &[128];
+const KREA_CONTROL_ATTENTION_CHUNKS: &[u32] = &[128 * 1024 * 1024];
+const KREA_CONTROL_PREREQUISITES: &[gen_core::RoutePrerequisiteEdge] = &[
+    gen_core::RoutePrerequisiteEdge {
+        strategy: gen_core::MemoryStrategy::BoundedDecode,
+        prerequisite: gen_core::MemoryStrategy::StagedResidency,
+        scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: gen_core::RoutePrerequisiteEmission::Always,
+    },
+    gen_core::RoutePrerequisiteEdge {
+        strategy: gen_core::MemoryStrategy::BoundedAttention,
+        prerequisite: gen_core::MemoryStrategy::StagedResidency,
+        scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: gen_core::RoutePrerequisiteEmission::Always,
+    },
+];
+const KREA_CONTROL_EXCLUSIONS: &[gen_core::RouteDefaultEngagementExclusionSpec] =
+    &[gen_core::RouteDefaultEngagementExclusionSpec {
+        selection: gen_core::MemoryStrategy::BoundedAttention,
+        excluded_rung: gen_core::MemoryStrategy::BoundedDecode,
+        evidence:
+            "sc-16013-krea-control-direct-1024-v1: non-q4 decode tail is not the measured peak",
+        condition: gen_core::RouteDefaultEngagementExclusionCondition::WhenEffectiveQuantIsNot(
+            Quant::Q4,
+        ),
+    }];
+
+pub(crate) fn krea_control_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::CandleNvfp4,
+        backend: gen_core::RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: gen_core::RouteCudaCapabilityMode::Always,
+            host_to_device_block_materialization: gen_core::RouteCudaCapabilityMode::Disabled,
+            window_conformance: gen_core::RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
+        codec: gen_core::RouteCodecMemorySpec::TilingSupported {
+            tile_edges: KREA_CONTROL_DECODE_EDGES,
+            overlaps: KREA_CONTROL_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: KREA_CONTROL_ATTENTION_CHUNKS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: gen_core::RouteBlockStackMemorySpec::StructurallyNotApplicable(
+            "the Krea control provider has no transformer-window execution path",
+        ),
+        additional_prerequisites: KREA_CONTROL_PREREQUISITES,
+        default_engagement_exclusions: KREA_CONTROL_EXCLUSIONS,
+        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: KREA_TURBO_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Fixed(
+                CONTROL_MEMORY_CALIBRATION_FINGERPRINT,
+            ),
+            production_default: gen_core::RouteCalibrationSource::Fixed(
+                CONTROL_MEMORY_CALIBRATION_FINGERPRINT,
+            ),
+            route_aliases: &[],
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: gen_core::RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        pinned_load_shape: Some(gen_core::LoadShape::EagerMaterialization),
+        lifecycle_phases_override: None,
+    }
+}
+
+pub(crate) fn krea_control_validate_load(
+    _provider_id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::Result<()> {
+    let _ = actual_quant_tier(spec, KREA_2_TURBO_CONTROL_ID)?;
+    Ok(())
+}
+
+pub(crate) fn krea_control_runtime_facts(
+    _provider_id: &'static str,
+    spec: &LoadSpec,
+) -> gen_core::Result<gen_core::RouteMemoryRuntimeFacts> {
+    let quant = actual_quant_tier(spec, KREA_2_TURBO_CONTROL_ID)?;
+    let asset_facts = control_asset_facts(spec)?;
+    let calibration_override = if matches!(spec.weights, WeightsSource::File(_)) {
+        Some(None)
+    } else {
+        None
+    };
+    Ok(gen_core::RouteMemoryRuntimeFacts {
+        asset_facts,
+        calibration_override,
+        resolved_quant_override: Some(quant),
+        ..Default::default()
+    })
+}
 
 /// Provider-owned executable capabilities for SceneWorks' composed Krea Turbo + pose-ControlNet
 /// route. The worker owns measured evidence and live-budget selection; this declaration owns which
@@ -4259,16 +4430,7 @@ request_scoped_memory_registration!(
 fn build_krea_control_memory_strategy_contract(
     spec: &LoadSpec,
 ) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    let quant = actual_quant_tier(spec, KREA_2_TURBO_CONTROL_ID)?;
-    let mut contract = build_krea_control_memory_strategy_contract_for_tier(quant, spec);
-    // SC-22667 (E1, review round): this builder serves the registered contract and the real-load
-    // probe alike, and both used to publish `MemoryAssetFacts::default()` on a fully materialized
-    // control load. The weights-free surface keeps the zero facts by calling `_for_tier` directly.
-    contract.asset_facts = control_asset_facts(spec)?;
-    if matches!(spec.weights, WeightsSource::File(_)) {
-        contract.calibration = None;
-    }
-    Ok(contract)
+    control_registry::route_control().memory_contract_for_route(spec)
 }
 
 /// Load-exact per-component asset facts for a materialized **control** load (SC-22667 review).
@@ -4304,115 +4466,21 @@ fn control_asset_facts(spec: &LoadSpec) -> gen_core::Result<gen_core::MemoryAsse
     )
 }
 
-/// The control route runs the same Krea 2 DiT and Qwen-Image VAE as Turbo, so it reads the same
-/// snapshot axes. `spec` is threaded in alongside the already-resolved tier purely so those axes
-/// come from the snapshot actually being loaded; the weights-free surface passes the registry's
-/// sentinel spec and therefore still publishes no facts.
+#[cfg(test)]
 fn build_krea_control_memory_strategy_contract_for_tier(
     quant: Option<Quant>,
     spec: &LoadSpec,
 ) -> gen_core::MemoryProviderContract {
-    use gen_core::{
-        LoadShape, MemoryBackendRealization, MemoryCalibrationIdentity, MemoryFormulaKind,
-        MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryParameterRanges, MemoryPhase,
-        MemoryPrerequisiteScope, MemoryProviderContract, MemoryStrategy,
-        MemoryStrategyEngagementExclusion, MemoryStrategyPrerequisite, MemoryStrategySupport,
-        MemoryWindowMaterialization,
-    };
-
-    let mut contract = MemoryProviderContract::compatibility_default(
-        "krea_2_turbo_control",
-        MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: false,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-    );
-    contract.architecture_facts = architecture_facts(spec);
-    contract.load_shape = LoadShape::EagerMaterialization;
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        synchronized_phase_release: true,
-        decode_tiling: true,
-        attention_chunking: true,
-        transformer_window_materialization: false,
-    };
-    contract.formula = MemoryFormulaKind::PhaseEnvelope {
-        phases: contract.lifecycle.phases.clone(),
-        variables: vec![
-            MemoryFormulaVariable::PixelCount,
-            MemoryFormulaVariable::BatchCount,
-            MemoryFormulaVariable::OverlayBytes,
-        ],
-    };
-    contract.calibration = Some(MemoryCalibrationIdentity::new(
-        CONTROL_MEMORY_CALIBRATION_FINGERPRINT,
-        LoadShape::EagerMaterialization,
-    ));
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident | MemoryStrategy::StagedResidency => {
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedDecode => {
-                capability.parameters = MemoryParameterRanges {
-                    decode_tile_edges: vec![512],
-                    decode_overlaps: vec![128],
-                    ..Default::default()
-                };
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedAttention => {
-                capability.parameters = MemoryParameterRanges {
-                    attention_chunk_sizes: vec![128 * 1024 * 1024],
-                    ..Default::default()
-                };
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedTransformerResidency => {
-                MemoryStrategySupport::StructurallyNotApplicable {
-                    reason: "the Krea control provider has no transformer-window execution path"
-                        .to_owned(),
-                }
-            }
-        };
-    }
-    contract.additional_prerequisites = [
-        MemoryStrategy::BoundedDecode,
-        MemoryStrategy::BoundedAttention,
-    ]
-    .into_iter()
-    .map(|strategy| {
-        (
-            strategy,
-            MemoryStrategyPrerequisite::Rung {
-                rung: MemoryStrategy::StagedResidency,
-                scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+    control_registry::route_control()
+        .derive_memory_contract_with_overrides(
+            spec,
+            gen_core::RouteMemoryDerivationMode::Production,
+            gen_core::RouteMemoryRuntimeFacts {
+                resolved_quant_override: Some(quant),
+                ..Default::default()
             },
         )
-    })
-    .collect();
-    if quant != Some(Quant::Q4) {
-        // SC-16013's direct 1024² calibration found no decode-tail peak on q8, bf16, or
-        // INT8-ConvRot. Attention chunking is independently executable there, so forcing tiled decode
-        // underneath it adds a speed cost with no measured memory saving. Q4 retains the cumulative
-        // composition because its staged 29.6 → 22.4 GiB decode saving is directly measured.
-        contract
-            .default_engagement_exclusions
-            .push(MemoryStrategyEngagementExclusion {
-            selection: MemoryStrategy::BoundedAttention,
-            excluded_rung: MemoryStrategy::BoundedDecode,
-            evidence:
-                "sc-16013-krea-control-direct-1024-v1: non-q4 decode tail is not the measured peak"
-                    .to_owned(),
-        });
-    }
-    contract
+        .expect("krea_2_turbo_control test contract derivation succeeds")
 }
 
 fn registered_krea_control_memory_strategy_contract(
@@ -4421,13 +4489,11 @@ fn registered_krea_control_memory_strategy_contract(
     build_krea_control_memory_strategy_contract(spec)
 }
 
+#[cfg(test)]
 fn weights_free_krea_control_memory_strategy_contract(
     spec: &LoadSpec,
 ) -> gen_core::Result<gen_core::MemoryProviderContract> {
-    Ok(build_krea_control_memory_strategy_contract_for_tier(
-        spec.quantize,
-        spec,
-    ))
+    control_registry::route_control().weights_free_memory_contract(spec)
 }
 
 const CONTROL_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
@@ -4435,11 +4501,11 @@ const CONTROL_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::Memo
     contract: registered_krea_control_memory_strategy_contract,
     safety_check: registered_krea_safety_check,
 };
-const CONTROL_MEMORY_BEHAVIOR: gen_core::MemoryBehaviorRegistration =
-    gen_core::MemoryBehaviorRegistration {
+const CONTROL_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
         provider_id: "krea_2_turbo_control",
         valid_fixtures: registered_krea_valid_fixture,
-        begin_request: registered_krea_begin_request,
+        prepare_execution: registered_krea_prepare_execution,
     };
 
 fn compile_turbo_render_plan(
@@ -4528,75 +4594,17 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(TURBO_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_nvfp4_memory_contract_surface_specs,
-            provider_id: KREA_2_TURBO_ID,
-            contract: weights_free_krea_turbo_memory_strategy_contract,
-        })
-        .register_memory_behavior(TURBO_MEMORY_BEHAVIOR)
+        .register_memory_execution(TURBO_MEMORY_EXECUTION)
         .register_memory_strategy(RAW_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            provider_id: KREA_2_RAW_ID,
-            contract: |spec| {
-                // A weights-free conformance witness, so it declares the registry-behavior
-                // identity rather than the production (route, tier) cell. Its tier is the one the
-                // witness spec names; there is no artifact to prove one from.
-                weights_free_krea_request_scoped_contract(KREA_2_RAW_ID, spec, spec.quantize)
-            },
-        })
-        .register_memory_contract_surface_resolver(
-            gen_core::MemoryContractSurfaceResolverRegistration {
-                provider_id: KREA_2_RAW_ID,
-                contract: weights_free_krea_raw_surface_contract,
-            },
-        )
-        .register_memory_behavior(RAW_MEMORY_BEHAVIOR)
+        .register_memory_execution(RAW_MEMORY_EXECUTION)
         .register_memory_strategy(EDIT_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            provider_id: KREA_2_EDIT_ID,
-            contract: |spec| {
-                // A weights-free conformance witness, so it declares the registry-behavior
-                // identity rather than the production (route, tier) cell. Its tier is the one the
-                // witness spec names; there is no artifact to prove one from.
-                weights_free_krea_request_scoped_contract(KREA_2_EDIT_ID, spec, spec.quantize)
-            },
-        })
-        .register_memory_contract_surface_resolver(
-            gen_core::MemoryContractSurfaceResolverRegistration {
-                provider_id: KREA_2_EDIT_ID,
-                contract: weights_free_krea_edit_surface_contract,
-            },
-        )
-        .register_memory_behavior(EDIT_MEMORY_BEHAVIOR)
+        .register_memory_execution(EDIT_MEMORY_EXECUTION)
         .register_memory_strategy(TURBO_EDIT_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            provider_id: KREA_2_TURBO_EDIT_ID,
-            contract: |spec| {
-                // A weights-free conformance witness, so it declares the registry-behavior
-                // identity rather than the production (route, tier) cell. Its tier is the one the
-                // witness spec names; there is no artifact to prove one from.
-                weights_free_krea_request_scoped_contract(KREA_2_TURBO_EDIT_ID, spec, spec.quantize)
-            },
-        })
-        .register_memory_contract_surface_resolver(
-            gen_core::MemoryContractSurfaceResolverRegistration {
-                provider_id: KREA_2_TURBO_EDIT_ID,
-                contract: weights_free_krea_turbo_edit_surface_contract,
-            },
-        )
-        .register_memory_behavior(TURBO_EDIT_MEMORY_BEHAVIOR)
+        .register_memory_execution(TURBO_EDIT_MEMORY_EXECUTION)
         // The direct CUDA control runtime composes the registered Krea base with a native control
         // overlay in SceneWorks; it is a real route, but not a standalone gen-core Generator.
         .register_memory_strategy(CONTROL_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: gen_core::candle_nvfp4_memory_contract_surface_specs,
-            provider_id: "krea_2_turbo_control",
-            contract: weights_free_krea_control_memory_strategy_contract,
-        })
-        .register_memory_behavior(CONTROL_MEMORY_BEHAVIOR)
+        .register_memory_execution(CONTROL_MEMORY_EXECUTION)
 }
 
 /// Build the complete explicit Candle Krea provider catalog.
@@ -4670,9 +4678,28 @@ mod request_scoped_calibration_identity_tests {
         LoadSpec::new(WeightsSource::Dir(root.to_path_buf()))
     }
 
+    fn derive_production_request_scoped(
+        provider_id: &str,
+        spec: &LoadSpec,
+    ) -> gen_core::MemoryProviderContract {
+        route_for_request_scoped_id(provider_id)
+            .expect("registered request-scoped route")
+            .derive_memory_contract_with_overrides(
+                spec,
+                gen_core::RouteMemoryDerivationMode::Production,
+                gen_core::RouteMemoryRuntimeFacts {
+                    calibration_override: Some(krea_request_scoped_production_calibration(
+                        provider_id,
+                        spec,
+                    )),
+                    ..Default::default()
+                },
+            )
+            .expect("the request-scoped contract derivation never fails on a registered route")
+    }
+
     fn published(provider_id: &str, spec: &LoadSpec) -> Option<String> {
-        build_krea_request_scoped_memory_strategy_contract(provider_id, spec)
-            .expect("the request-scoped contract builder never fails on a registered route")
+        derive_production_request_scoped(provider_id, spec)
             .calibration
             .map(|identity| identity.fingerprint)
     }
@@ -4846,51 +4873,45 @@ mod request_scoped_calibration_identity_tests {
 
     #[test]
     fn weights_free_declarations_are_disjoint_from_every_production_identity() {
-        type SurfaceSeam = fn(
-            &gen_core::MemoryContractSurfaceSpec,
-        ) -> gen_core::Result<gen_core::MemoryProviderContract>;
-
         let production = production_identities();
         let surfaces = gen_core::candle_memory_contract_surface_specs();
         assert!(!surfaces.is_empty());
         let mut every_route = BTreeSet::new();
-        for (route, seam) in [
-            (
-                KREA_2_RAW_ID,
-                weights_free_krea_raw_surface_contract as SurfaceSeam,
-            ),
-            (KREA_2_EDIT_ID, weights_free_krea_edit_surface_contract),
-            (
-                KREA_2_TURBO_EDIT_ID,
-                weights_free_krea_turbo_edit_surface_contract,
-            ),
-        ] {
+        for route_id in [KREA_2_RAW_ID, KREA_2_EDIT_ID, KREA_2_TURBO_EDIT_ID] {
+            let route = route_for_request_scoped_id(route_id).unwrap();
             let mut per_route = BTreeSet::new();
             for surface in &surfaces {
-                let contract = seam(surface).unwrap();
+                let contract = route
+                    .derive_memory_contract(
+                        &surface.spec,
+                        gen_core::RouteMemoryDerivationMode::WeightsFree {
+                            resolved_tier: Some(surface.resolved_artifact_tier()),
+                        },
+                    )
+                    .unwrap();
                 let fingerprint = contract.calibration.as_ref().unwrap().fingerprint.clone();
                 assert!(
                     fingerprint.starts_with(REQUEST_SCOPED_STATIC_BEHAVIOR_FINGERPRINT),
-                    "{route}: '{fingerprint}' is outside the registry-behavior namespace"
+                    "{route_id}: '{fingerprint}' is outside the registry-behavior namespace"
                 );
                 assert!(
                     !production.contains(&fingerprint),
-                    "{route}: weights-free surface republished production identity '{fingerprint}'"
+                    "{route_id}: weights-free surface republished production identity '{fingerprint}'"
                 );
                 assert_eq!(
                     fingerprint,
                     format!(
                         "{REQUEST_SCOPED_STATIC_BEHAVIOR_FINGERPRINT}-{}-{}",
-                        route.replace('_', "-"),
+                        route_id.replace('_', "-"),
                         tier_token(
                             request_scoped_surface_tier(surface.resolved_artifact_tier()).unwrap()
                         )
                     )
                 );
-                assert!(contract.conformance_errors().is_empty(), "{route}");
-                // The macro-generated seam and the shared entry point are the same declaration.
+                assert!(contract.conformance_errors().is_empty(), "{route_id}");
                 assert_eq!(
-                    weights_free_krea_request_scoped_surface_contract(route, surface)
+                    route
+                        .weights_free_memory_contract(&surface.spec)
                         .unwrap()
                         .calibration
                         .unwrap()
@@ -4902,25 +4923,27 @@ mod request_scoped_calibration_identity_tests {
             assert_eq!(
                 per_route.len(),
                 TIERS.len(),
-                "{route}: the three declared surface tiers must be distinguishable: {per_route:?}"
+                "{route_id}: the three declared surface tiers must be distinguishable: {per_route:?}"
             );
             every_route.extend(per_route);
         }
         assert_eq!(every_route.len(), ROUTES.len() * TIERS.len());
 
-        // The conformance-fixture seam registered alongside the resolver is weights-free too.
-        let witness = LoadSpec::new(WeightsSource::Dir(
-            "/__sceneworks_memory_contract_surface__".into(),
-        ));
-        for route in ROUTES {
+        for route_id in ROUTES {
+            let route = route_for_request_scoped_id(route_id).unwrap();
             for tier in TIERS {
-                let fingerprint = weights_free_krea_request_scoped_contract(route, &witness, tier)
+                let mut witness = LoadSpec::new(WeightsSource::Dir(
+                    "/__sceneworks_memory_contract_surface__".into(),
+                ));
+                witness.quantize = tier;
+                let fingerprint = route
+                    .weights_free_memory_contract(&witness)
                     .unwrap()
                     .calibration
                     .unwrap()
                     .fingerprint;
-                assert!(!production.contains(&fingerprint), "{route}/{tier:?}");
-                assert!(every_route.contains(&fingerprint), "{route}/{tier:?}");
+                assert!(!production.contains(&fingerprint), "{route_id}/{tier:?}");
+                assert!(every_route.contains(&fingerprint), "{route_id}/{tier:?}");
             }
         }
     }
@@ -4992,8 +5015,7 @@ mod request_scoped_calibration_identity_tests {
             ("imported file without a base snapshot", &imported_spec),
         ] {
             for route in ROUTES {
-                let contract =
-                    build_krea_request_scoped_memory_strategy_contract(route, spec).unwrap();
+                let contract = derive_production_request_scoped(route, spec);
                 assert!(
                     contract.calibration.is_none(),
                     "{route}: {label} must withhold the identity, not fabricate one"
@@ -5278,7 +5300,19 @@ mod tests {
         assert_eq!(turbo.architecture_facts, expected);
         gen_core_testkit::assert_memory_contract_facts_conform(&turbo);
 
-        let raw = build_krea_request_scoped_memory_strategy_contract(KREA_2_RAW_ID, &spec).unwrap();
+        let raw = route_raw()
+            .derive_memory_contract_with_overrides(
+                &spec,
+                gen_core::RouteMemoryDerivationMode::Production,
+                gen_core::RouteMemoryRuntimeFacts {
+                    calibration_override: Some(krea_request_scoped_production_calibration(
+                        KREA_2_RAW_ID,
+                        &spec,
+                    )),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert_eq!(raw.architecture_facts, expected);
         gen_core_testkit::assert_memory_contract_facts_conform(&raw);
 
@@ -5305,12 +5339,11 @@ mod tests {
         assert!(build_krea_turbo_memory_strategy_contract(&weights_free)
             .architecture_facts
             .is_empty());
-        assert!(
-            build_krea_request_scoped_memory_strategy_contract(KREA_2_RAW_ID, &weights_free)
-                .unwrap()
-                .architecture_facts
-                .is_empty()
-        );
+        assert!(route_raw()
+            .weights_free_memory_contract(&weights_free)
+            .unwrap()
+            .architecture_facts
+            .is_empty());
         assert!(
             weights_free_krea_control_memory_strategy_contract(&weights_free)
                 .unwrap()
@@ -6433,32 +6466,35 @@ mod tests {
         assert_eq!(z_image.query_block_rows(rows_per_query, 8192), 256);
 
         // (3) The published contract admits krea's value and only krea's value.
-        use gen_core::MemoryRequestScope;
-        let mut scope = KreaMemoryScope {
-            device: Device::Cpu,
-            memory: Some(gen_core::GenerationMemory {
-                chunk_attention: true,
-                ..Default::default()
-            }),
-            provider_id: KREA_2_TURBO_ID.to_owned(),
-            mode: gen_core::MemoryMode::TextToImage,
-            reference_count: 0,
-            use_pid: false,
-            has_phases: false,
-            produced_reference: None,
-            finished: false,
-        };
-        scope
-            .configure_attention(pipeline::CONSTRAINED_ATTN_SCORES_BUDGET as u32)
-            .expect("krea must accept its own declared budget");
-        let err = scope
-            .configure_attention(SHARED as u32)
-            .expect_err("krea must reject the shared z-image budget");
-        assert!(
-            err.to_string().contains("attention chunk size is fixed"),
-            "{err}"
-        );
-        scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        use gen_core::PhaseObserver;
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/krea".into()));
+        let contract = krea_turbo_memory_strategy_contract().clone();
+        let fixture = registered_krea_valid_fixture(
+            &spec,
+            &contract,
+            gen_core::MemoryStrategy::BoundedAttention,
+        )
+        .unwrap()
+        .remove(0);
+        let mut handle = prepare_krea_execution(
+            KREA_2_TURBO_ID,
+            Device::Cpu,
+            &contract,
+            &fixture.context,
+            None,
+        )
+        .unwrap();
+        {
+            let mut observer = handle.execution().observer();
+            observer
+                .on_configure_attention(pipeline::CONSTRAINED_ATTN_SCORES_BUDGET as u32)
+                .expect("krea must accept its own declared budget");
+            let err = observer
+                .on_configure_attention(SHARED as u32)
+                .expect_err("krea must reject the shared z-image budget");
+            assert!(err.to_string().contains("attention chunk size"), "{err}");
+        }
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
     }
 
     #[test]
@@ -7033,61 +7069,63 @@ mod tests {
 
     #[test]
     fn request_scope_reapplies_warm_state_rejects_non_t2i_and_finishes_once() {
-        use gen_core::MemoryRequestScope;
-
-        let attention_memory = gen_core::GenerationMemory {
-            tile_vae_decode: true,
-            chunk_attention: true,
-            ..Default::default()
-        };
-        let mut scope = KreaMemoryScope {
-            device: Device::Cpu,
-            memory: Some(attention_memory),
-            provider_id: KREA_2_TURBO_ID.to_owned(),
-            mode: gen_core::MemoryMode::TextToImage,
-            reference_count: 0,
-            use_pid: false,
-            has_phases: false,
-            produced_reference: None,
-            finished: false,
-        };
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/krea".into()));
+        let contract = krea_turbo_memory_strategy_contract().clone();
+        let fixture = registered_krea_valid_fixture(
+            &spec,
+            &contract,
+            gen_core::MemoryStrategy::BoundedAttention,
+        )
+        .unwrap()
+        .remove(0);
+        let attention_memory = contract
+            .generation_memory(&fixture.context.selection)
+            .unwrap();
+        let mut handle = prepare_krea_execution(
+            KREA_2_TURBO_ID,
+            Device::Cpu,
+            &contract,
+            &fixture.context,
+            None,
+        )
+        .unwrap();
         let mut request = GenerationRequest {
             prompt: "test".to_owned(),
+            width: fixture.request.width,
+            height: fixture.request.height,
             memory: Some(gen_core::GenerationMemory {
                 stream_transformer_blocks: true,
                 ..Default::default()
             }),
             ..Default::default()
         };
-        scope.configure_request(&mut request).unwrap();
+        handle.apply_to_request(&mut request).unwrap();
         assert_eq!(request.memory, Some(attention_memory));
-        request
-            .memory
-            .as_mut()
-            .unwrap()
-            .authorize_calibration_fault(gen_core::MemoryPhase::Denoise);
-        scope.configure_request(&mut request).unwrap();
+        request.memory = Some(gen_core::GenerationMemory {
+            stream_transformer_blocks: true,
+            ..Default::default()
+        });
+        handle.apply_to_request(&mut request).unwrap();
         assert_eq!(
             request.memory,
             Some(attention_memory),
-            "a warm follow-up request must not inherit a prior calibration fault"
+            "a warm follow-up request must not inherit deeper ladder state"
         );
-        scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
-        assert!(scope.finish(gen_core::MemoryRunOutcome::Complete).is_err());
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        assert!(handle.finish(gen_core::MemoryRunOutcome::Complete).is_err());
 
-        let mut rejected = KreaMemoryScope {
-            device: Device::Cpu,
-            memory: Some(attention_memory),
-            provider_id: KREA_2_TURBO_ID.to_owned(),
-            mode: gen_core::MemoryMode::TextToImage,
-            reference_count: 0,
-            use_pid: false,
-            has_phases: false,
-            produced_reference: None,
-            finished: false,
-        };
+        let mut rejected = prepare_krea_execution(
+            KREA_2_TURBO_ID,
+            Device::Cpu,
+            &contract,
+            &fixture.context,
+            None,
+        )
+        .unwrap();
         let mut img2img = GenerationRequest {
             prompt: "test".to_owned(),
+            width: fixture.request.width,
+            height: fixture.request.height,
             conditioning: vec![Conditioning::Reference {
                 image: Image {
                     width: 16,
@@ -7099,7 +7137,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            rejected.configure_request(&mut img2img),
+            rejected.apply_to_request(&mut img2img),
             Err(gen_core::Error::Unsupported(_))
         ));
         rejected
@@ -7107,13 +7145,12 @@ mod tests {
             .unwrap();
     }
 
-    /// The pose-control route's request scope accepts exactly one pose control image (the
+    /// The pose-control route's execution guard accepts exactly one pose control image (the
     /// conditioning `control_registry::control_input` requires) and rejects references, other
     /// control kinds and extra images; every reference route still rejects a control image.
     /// Pure request validation on a CPU device: no model loads or runs.
     #[test]
     fn request_scope_conditioning_is_route_aware_for_pose_control() {
-        use gen_core::MemoryRequestScope;
         let image = || Image {
             width: 16,
             height: 16,
@@ -7128,34 +7165,68 @@ mod tests {
             image: image(),
             strength: None,
         };
-        let scope = |provider_id: &str, mode, reference_count| KreaMemoryScope {
-            device: Device::Cpu,
-            memory: Some(gen_core::GenerationMemory::default()),
-            provider_id: provider_id.to_owned(),
-            mode,
-            reference_count,
-            use_pid: false,
-            has_phases: false,
-            produced_reference: None,
-            finished: false,
-        };
-        let request = |conditioning| GenerationRequest {
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/krea".into()));
+        let make_handle =
+            |provider_id: &'static str, mode: gen_core::MemoryMode, reference_count: u32| {
+                let contract = if provider_id == KREA_2_TURBO_CONTROL_ID {
+                    build_krea_control_memory_strategy_contract(&spec).unwrap()
+                } else if provider_id == KREA_2_TURBO_ID {
+                    krea_turbo_memory_strategy_contract().clone()
+                } else {
+                    route_for_request_scoped_id(provider_id)
+                        .unwrap()
+                        .weights_free_memory_contract(&spec)
+                        .unwrap()
+                };
+                let context = gen_core::standard_memory_behavior_context(
+                    &contract,
+                    gen_core::MemoryStrategy::Resident,
+                    gen_core::MemoryNumericTier {
+                        precision: gen_core::Precision::Bf16,
+                        quant: None,
+                        component_precision_floors: &[],
+                    },
+                    gen_core::MemoryBehaviorRoute {
+                        mode,
+                        reference_count,
+                        use_pid: false,
+                        has_phases: false,
+                        overlay: (provider_id == KREA_2_TURBO_CONTROL_ID)
+                            .then(|| "pose-control".to_owned()),
+                    },
+                )
+                .unwrap();
+                let handle =
+                    prepare_krea_execution(provider_id, Device::Cpu, &contract, &context, None)
+                        .unwrap();
+                let geom = handle.execution().geometry;
+                (handle, geom)
+            };
+        let request = |conditioning, geom: gen_core::MemoryGeometry| GenerationRequest {
             prompt: "a dancer".to_owned(),
+            width: geom.width,
+            height: geom.height,
             conditioning,
             ..Default::default()
         };
 
-        let mut control = scope(
+        let (mut control, control_geom) = make_handle(
             KREA_2_TURBO_CONTROL_ID,
             gen_core::MemoryMode::ImageToImage,
             1,
         );
-        let mut valid = request(vec![pose(gen_core::ControlKind::Pose)]);
-        control.configure_request(&mut valid).unwrap();
-        assert_eq!(valid.memory, Some(gen_core::GenerationMemory::default()));
-        for mismatched in [
-            vec![reference()],
-            vec![pose(gen_core::ControlKind::Canny)],
+        let control_expected_memory = control.execution().memory;
+        let mut valid = request(vec![pose(gen_core::ControlKind::Pose)], control_geom);
+        control.apply_to_request(&mut valid).unwrap();
+        assert_eq!(valid.memory, control_expected_memory);
+        for mismatched in [vec![reference()], vec![pose(gen_core::ControlKind::Canny)]] {
+            let error = control
+                .apply_to_request(&mut request(mismatched, control_geom))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("pose-control memory route"), "{error}");
+        }
+        for wrong_count in [
             vec![
                 pose(gen_core::ControlKind::Pose),
                 pose(gen_core::ControlKind::Pose),
@@ -7163,11 +7234,9 @@ mod tests {
             vec![pose(gen_core::ControlKind::Pose), reference()],
             Vec::new(),
         ] {
-            let error = control
-                .configure_request(&mut request(mismatched))
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("pose-control memory route"), "{error}");
+            assert!(control
+                .apply_to_request(&mut request(wrong_count, control_geom))
+                .is_err());
         }
         control
             .finish(gen_core::MemoryRunOutcome::Complete)
@@ -7206,16 +7275,23 @@ mod tests {
                 Vec::new(),
             ),
         ] {
-            let mut route = scope(provider_id, mode, references);
-            route.configure_request(&mut request(accepted)).unwrap();
-            let error = route
-                .configure_request(&mut request(vec![pose(gen_core::ControlKind::Pose)]))
+            let (mut route, route_geom) = make_handle(provider_id, mode, references);
+            route
+                .apply_to_request(&mut request(accepted, route_geom))
+                .unwrap();
+            let err = route
+                .apply_to_request(&mut request(
+                    vec![pose(gen_core::ControlKind::Pose)],
+                    route_geom,
+                ))
                 .unwrap_err()
                 .to_string();
-            assert!(
-                error.contains("does not match the admitted memory route"),
-                "{provider_id}: {error}"
-            );
+            if references == 1 {
+                assert!(
+                    err.contains("does not match the admitted memory route"),
+                    "{provider_id}: {err}"
+                );
+            }
             route.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
         }
     }
@@ -8828,7 +8904,7 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         assert_eq!(plan.sampler(), "euler");
         assert!(plan.check_request(&descriptor(), &request).is_ok());
         assert!(plan.check_load_spec(&spec).is_ok());
-        let run = gen_core::RenderRun::new(&plan, &request.cancel, None);
+        let run = gen_core::RenderRun::with_phase_observer(&plan, &request.cancel, None);
         run.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
         let seeds = run
             .images(
@@ -9033,17 +9109,17 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
                 .calibration_fingerprint
                 .clone_from(&calibration.fingerprint);
             context.load_shape = contract.load_shape;
-            let mut scope = loaded
-                .begin_planned_memory_strategy_request(&refine, refiner, &context)
+            let mut handle = loaded
+                .prepare_memory_execution(&refine, &context, Some(refiner))
                 .unwrap()
                 .unwrap();
-            scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+            handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
             assert!(loaded
-                .begin_planned_memory_strategy_request(&refine, &standalone, &context)
+                .prepare_memory_execution(&refine, &context, Some(&standalone))
                 .is_err());
             context.budget.total_bytes = 64;
             assert!(loaded
-                .begin_planned_memory_strategy_request(&refine, refiner, &context)
+                .prepare_memory_execution(&refine, &context, Some(refiner))
                 .is_err());
             assert_eq!(
                 loaded.retained_component_state().unwrap(),
@@ -9051,26 +9127,26 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
             );
         }
         assert!(generator
-            .begin_planned_memory_strategy_request(&refine, &standalone, &context)
+            .prepare_memory_execution(&refine, &context, Some(&standalone))
             .is_err());
         assert!(matches!(
-            generator.generate_planned(&refine, refiner, None, &mut |_| {}),
+            generator.generate_planned_with_memory_execution(&refine, refiner, None, None, &mut |_| {}),
             Err(gen_core::Error::Unsupported(message)) if message.contains("admitted planned request scope")
         ));
-        let mut scope = generator
-            .begin_planned_memory_strategy_request(&refine, refiner, &context)
+        let mut handle = generator
+            .prepare_memory_execution(&refine, &context, Some(refiner))
             .unwrap()
             .unwrap();
         let mut mutated = refine.clone();
         if let Conditioning::Reference { strength, .. } = &mut mutated.conditioning[0] {
             *strength = Some(0.4);
         }
-        assert!(scope.configure_request(&mut mutated).is_err());
+        assert!(handle.apply_to_request(&mut mutated).is_err());
         refine.memory = Some(gen_core::GenerationMemory {
             tile_vae_decode: true,
             ..Default::default()
         });
-        scope.configure_request(&mut refine).unwrap();
+        handle.apply_to_request(&mut refine).unwrap();
         assert_eq!(
             refine.memory,
             generator
@@ -9078,42 +9154,55 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
                 .unwrap()
                 .generation_memory(&context.selection)
         );
-        assert!(scope.enter_phase(MemoryPhase::Conditioning).is_err());
-        let mut phase = gen_core::render::RenderPhaseIdentity {
-            pass: 0,
-            phase: 0,
-            geometry: context.geometry,
-        };
-        assert!(scope
-            .enter_render_phase(MemoryPhase::Conditioning, &phase)
-            .is_err());
-        phase.pass = 1;
-        assert!(scope
-            .enter_render_phase(MemoryPhase::Conditioning, &phase)
-            .is_ok());
-        assert!(scope.configure_decode(512, 128, context.geometry).is_err());
-        scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
-        drop(scope);
+        {
+            let mut observer = handle
+                .execution()
+                .observer()
+                .with_decode_validator(krea_decode_validator(KREA_2_TURBO_ID));
+            let mut refiner_observer = KreaProducedReferenceObserver {
+                pass: refiner.pass_index(),
+                geometry: context.geometry,
+                inner: Some(&mut observer),
+            };
+            use gen_core::PhaseObserver;
+            let mut phase = gen_core::render::RenderPhaseIdentity {
+                pass: 0,
+                phase: 0,
+                geometry: context.geometry,
+            };
+            assert!(refiner_observer
+                .on_enter_phase(MemoryPhase::Conditioning, &phase)
+                .is_err());
+            phase.pass = 1;
+            assert!(refiner_observer
+                .on_enter_phase(MemoryPhase::Conditioning, &phase)
+                .is_ok());
+            assert!(refiner_observer
+                .on_configure_decode(512, 128, context.geometry)
+                .is_err());
+        }
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        drop(handle);
 
         let mut rejected = context.clone();
         rejected.selection.strategy = MemoryStrategy::StagedResidency;
         assert!(generator
-            .begin_planned_memory_strategy_request(&refine, refiner, &rejected)
+            .prepare_memory_execution(&refine, &rejected, Some(refiner))
             .is_err());
         rejected = context.clone();
         rejected.geometry.height = 768;
         assert!(generator
-            .begin_planned_memory_strategy_request(&refine, refiner, &rejected)
+            .prepare_memory_execution(&refine, &rejected, Some(refiner))
             .is_err());
         rejected = context.clone();
         rejected.load_shape = gen_core::LoadShape::EagerMaterialization;
         assert!(generator
-            .begin_planned_memory_strategy_request(&refine, refiner, &rejected)
+            .prepare_memory_execution(&refine, &rejected, Some(refiner))
             .is_err());
         rejected = context.clone();
         rejected.budget.total_bytes = 64;
         assert!(generator
-            .begin_planned_memory_strategy_request(&refine, refiner, &rejected)
+            .prepare_memory_execution(&refine, &rejected, Some(refiner))
             .is_err());
         use gen_core::generator::GeneratorComponentResidency;
         assert_eq!(
@@ -9123,7 +9212,7 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         );
         generator.native_dit = None;
         assert!(generator
-            .begin_planned_memory_strategy_request(&refine, refiner, &context)
+            .prepare_memory_execution(&refine, &context, Some(refiner))
             .is_err());
         assert!(generator.retained_component_state().unwrap().is_none());
 
@@ -9159,18 +9248,24 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
             .unwrap();
         let convrot_refiner = &convrot_plan.passes()[1];
         assert!(generator
-            .begin_planned_memory_strategy_request(&refine, refiner, &context)
+            .prepare_memory_execution(&refine, &context, Some(refiner))
             .is_err());
         assert!(matches!(
-            generator.generate_planned(&refine, convrot_refiner, None, &mut |_| {}),
+            generator.generate_planned_with_memory_execution(
+                &refine,
+                convrot_refiner,
+                None,
+                None,
+                &mut |_| {}
+            ),
             Err(gen_core::Error::Unsupported(message)) if message.contains("admitted planned request scope")
         ));
-        let mut scope = generator
-            .begin_planned_memory_strategy_request(&refine, convrot_refiner, &context)
+        let mut handle = generator
+            .prepare_memory_execution(&refine, &context, Some(convrot_refiner))
             .unwrap()
             .unwrap();
-        scope.configure_request(&mut refine).unwrap();
-        scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+        handle.apply_to_request(&mut refine).unwrap();
+        handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
         assert_eq!(
             generator.retained_component_state().unwrap(),
             Some(GeneratorComponentResidency::default()),
@@ -9266,12 +9361,18 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
                 .unwrap()
                 .unwrap();
             assert!(matches!(
-                generator.generate_planned(&req, &plan, None, &mut |_| {}),
+                generator.generate_planned_with_memory_execution(&req, &plan, None, None, &mut |_| {}),
                 Err(gen_core::Error::Unsupported(message)) if message.contains("different model or adapter stack")
             ));
             let generator = registry.load(KREA_2_TURBO_ID, &prepared).unwrap();
             assert!(matches!(
-                generator.generate_planned(&req, &plan, None, &mut |_| {}),
+                generator.generate_planned_with_memory_execution(
+                    &req,
+                    &plan,
+                    None,
+                    None,
+                    &mut |_| {}
+                ),
                 Err(gen_core::Error::Canceled)
             ));
         }

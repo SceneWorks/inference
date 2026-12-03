@@ -427,7 +427,7 @@ pub(crate) fn tower_layer_of(name: &str) -> Option<usize> {
 }
 
 /// The keys and read price of every decoder layer of the tower, from its shards' headers (shared
-/// with [`crate::ios_pricing`]).
+/// with [`crate::quantum_pricing`]).
 /// Per decoder layer, its `(file key, built key)` pairs; and its read price.
 pub(crate) type TowerInventory = (Vec<Vec<(String, String)>>, Vec<crate::stream::BlockRead>);
 
@@ -1248,7 +1248,7 @@ impl IrisTextEncoder {
         let start = window.prefix_len as i32;
         let real = window.window_tokens() as i32;
         // Guarded at the worst caption length the window admits: the price is then one figure
-        // per tower, which the request-independent iOS pricing (`crate::ios_pricing`) states.
+        // per tower, which the request-independent iOS pricing (`crate::quantum_pricing`) states.
         let states =
             mlx_gen::ios_quantum::run(quanta::CONDITIONING, self.conditioning_guard(), || {
                 self.conditioning_body(&states, start, real)

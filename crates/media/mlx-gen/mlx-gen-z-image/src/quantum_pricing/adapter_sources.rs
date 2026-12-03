@@ -12,7 +12,7 @@ use mlx_gen::adapters::loader::source_facts::{
 };
 use mlx_gen::adapters::{AdaptableHost, Adapter, LokrFactors};
 use mlx_gen::gen_core::{LoadSpec, WeightsSource};
-use mlx_gen::ios_pricing::{IosPhase, IosPricing, IosWindowPrice};
+use mlx_gen::ios_pricing::{IosPhase, IosQuantumProgram, IosQuantumWindowSpec};
 use mlx_gen::ios_quantum::Backend;
 use mlx_gen::{Error, Result};
 use mlx_rs::Dtype;
@@ -26,13 +26,13 @@ pub(super) struct AdapterPricingFailure {
     pub error: Error,
     pub source_prefix: AdapterSourcePrefix,
     pub attempted_case_id: Option<u64>,
-    pub committed: Vec<IosWindowPrice>,
+    pub committed: Vec<IosQuantumWindowSpec>,
 }
 
 pub(super) struct AdapterPricingReport {
-    pub pricing: IosPricing,
+    pub program: IosQuantumProgram,
     pub source_summary: AdapterSourceSummary,
-    pub refusal_prefixes: Vec<(u64, Vec<IosWindowPrice>)>,
+    pub refusal_prefixes: Vec<(u64, Vec<IosQuantumWindowSpec>)>,
 }
 
 impl AdapterPricingFailure {
@@ -131,7 +131,7 @@ impl AdapterPricingFailure {
                 &[
                     ("ordinal", ordinal as u64),
                     ("phase", phase),
-                    ("resident_bytes", window.resident_bytes),
+                    ("resident_bytes", window.structural_bytes),
                     ("held_bytes", window.held_bytes),
                     ("scratch_bytes", window.scratch_bytes),
                 ],
@@ -145,9 +145,9 @@ impl AdapterPricingFailure {
 /// preserves every prior commit and never commits/replays the current prefix as a second case.
 #[derive(Default)]
 struct AdapterCasePrices {
-    committed: BTreeMap<u64, Vec<IosWindowPrice>>,
-    refusal_prefixes: Vec<(u64, Vec<IosWindowPrice>)>,
-    pricing: IosPricing,
+    committed: BTreeMap<u64, Vec<IosQuantumWindowSpec>>,
+    refusal_prefixes: Vec<(u64, Vec<IosQuantumWindowSpec>)>,
+    program: IosQuantumProgram,
     last_refused_prefix: Option<AdapterSourcePrefix>,
 }
 
@@ -155,7 +155,7 @@ impl AdapterCasePrices {
     fn consume(
         &mut self,
         case: &AdapterSourceCase,
-        price: impl FnOnce() -> Result<IosPricing>,
+        price: impl FnOnce() -> Result<IosQuantumProgram>,
     ) -> Result<()> {
         if self.committed.contains_key(&case.case_id) {
             return Err(Error::Msg("adapter source case delivered twice".into()));
@@ -168,9 +168,9 @@ impl AdapterCasePrices {
         }
         self.committed.insert(case.case_id, windows.clone());
         for window in windows {
-            self.pricing.take_window(window);
+            self.program.take_window(window);
         }
-        self.pricing.absent_phases.extend(local.absent_phases);
+        self.program.absent_phases.extend(local.absent_phases);
         Ok(())
     }
 
@@ -182,7 +182,7 @@ impl AdapterCasePrices {
         match visited {
             Ok(summary) if summary.enumeration_complete && summary.complete_cases != 0 => {
                 Ok(AdapterPricingReport {
-                    pricing: self.pricing,
+                    program: self.program,
                     source_summary: summary,
                     refusal_prefixes: self.refusal_prefixes,
                 })
@@ -517,7 +517,7 @@ pub(super) fn load_windows(
     quanta: &[Priced],
     ledger: &Ledger,
     staged: bool,
-) -> Result<Vec<IosWindowPrice>> {
+) -> Result<Vec<IosQuantumWindowSpec>> {
     let last_load = quanta
         .iter()
         .rev()
@@ -541,7 +541,7 @@ pub(super) fn load_windows(
             &model.facts,
             IosPhase::Load,
             mlx_gen::adapters::loader::ADAPTER_LOAD_QUANTUM,
-            crate::ios_pricing::WindowPoint {
+            crate::quantum_pricing::WindowPoint {
                 point: 0,
                 structural,
                 staged,
@@ -565,7 +565,7 @@ pub(super) fn load_windows(
         ));
         // The existing before_load floor and constructor source union belong to this SAME file
         // history. No independent upper is subtracted or multiplied by captured/local handles.
-        window.resident_bytes = base_resident
+        window.structural_bytes = base_resident
             .checked_add(prior)
             .ok_or_else(|| Error::Msg("adapter load resident overflow".into()))?;
         window.held_bytes = last_load
@@ -592,7 +592,7 @@ pub(super) fn load_windows(
             "z-image/adapter-source/case-{}/file-{file}/header-refusal-prefix",
             case.case_id
         ));
-        window.resident_bytes = base_resident
+        window.structural_bytes = base_resident
             .checked_add(ledger.held()?)
             .ok_or_else(|| Error::Msg("header-refusal carry overflow".into()))?;
         window.held_bytes = last_load
@@ -665,7 +665,7 @@ pub(super) fn decorate(
     case: &AdapterSourceCase,
     ledger: &Ledger,
     quanta: &[Priced],
-    pricing: &mut IosPricing,
+    program: &mut IosQuantumProgram,
     route: &Route,
 ) -> Result<()> {
     let facts = &model.facts;
@@ -676,7 +676,7 @@ pub(super) fn decorate(
         .iter()
         .map(|(target, _)| facts.quantization_position(1, target))
         .collect::<Result<Vec<_>>>()?;
-    for window in &mut pricing.windows {
+    for window in &mut program.windows {
         if window.phase == IosPhase::Load {
             continue;
         }
@@ -736,8 +736,8 @@ pub(super) fn decorate(
         }
         // Each alternative cold/recurrent/zero/late/serial window is priced independently, never
         // by a mutable cursor over an already-enveloped/sorted collection of unrelated histories.
-        window.resident_bytes = window
-            .resident_bytes
+        window.structural_bytes = window
+            .structural_bytes
             .checked_add(held)
             .and_then(|n| n.checked_add(before))
             .ok_or_else(|| Error::Msg("adapter retained union overflow".into()))?;
@@ -751,7 +751,7 @@ pub(super) fn decorate(
     // separate from staging/native Data release. Output/recurrent families are generated upstream,
     // not by replaying requested N or multiplying a local adapter payload by window count.
     for window in load_windows(model, case, quanta, ledger, route.execution.stage_residency)? {
-        pricing.take_window(window);
+        program.take_window(window);
     }
     Ok(())
 }
@@ -770,13 +770,11 @@ pub(super) fn price_request(
                 "Z adapter source pricing requires snapshot directory".into(),
             ));
         };
-        let mut headers = mlx_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(
-            root.join("transformer"),
-        )
-        .map_err(Error::from)?
-        .into_iter()
-        .map(|h| (h.name.clone(), h))
-        .collect::<BTreeMap<_, _>>();
+        let mut headers =
+            mlx_gen::ios_pricing::inventory::HeaderInventory::read_raw(&root.join("transformer"))?
+                .into_iter()
+                .map(|h| (h.name.clone(), h))
+                .collect::<BTreeMap<_, _>>();
         crate::loader::remap_transformer_header_keys(&mut headers);
         let cfg = model.facts.dit_cfg.clone();
         let kohya = crate::transformer::adapter_header_targets(&cfg, false)
@@ -821,7 +819,7 @@ pub(super) fn price_request(
             let mut ledger = Ledger::default();
             ledger.apply(&case.prefix)?;
             install_metadata(model, case, &mut previous)?;
-            let mut local = IosPricing::default();
+            let mut local = IosQuantumProgram::default();
             model.visit_quanta(route, Backend::Metal, &mut |quanta| {
                 if matches!(case.outcome, AdapterSourceOutcome::Refused(_)) {
                     for window in load_windows(
@@ -867,7 +865,7 @@ pub(super) fn price_before_existing_guard(
     route: &Route,
     sampling: &mlx_gen::sampler::flow_sampling::ResolvedFlowControls,
     initial_width: u64,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     let mut component_spec = req.spec.clone();
     component_spec.adapters.clear(); // ONLY base component metadata extraction; not the request
     let facts = Facts::from_spec(req.provider, &component_spec)?;
@@ -889,7 +887,7 @@ pub(super) fn price_before_existing_guard(
     // Keep SAME existing public guard until source-case native/consumer qualification. The report
     // contains actual ADAPTER_LOAD/first-use/disabled/capture-local unions for private conformance;
     // it is not treated as native/process/physical evidence or a successful admission envelope.
-    let _priced_windows = report.pricing;
+    let _priced_windows = report.program;
     let _refused_prefixes = report.refusal_prefixes;
     Err(Error::Unsupported(format!(
         "{}: iOS pricing does not price LoRA/LoKr adapter residuals",
@@ -1185,15 +1183,15 @@ mod source_ledger_tests {
         }
     }
 
-    fn prior_windows() -> Vec<IosWindowPrice> {
+    fn prior_windows() -> Vec<IosQuantumWindowSpec> {
         [(11, 13, 17), (19, 23, 29)]
             .into_iter()
             .enumerate()
-            .map(|(index, (resident, held, scratch))| IosWindowPrice {
+            .map(|(index, (resident, held, scratch))| IosQuantumWindowSpec {
                 phase: IosPhase::Load,
                 class: Some(format!("independent-case0-window{index}")),
                 label: mlx_gen::adapters::loader::ADAPTER_LOAD_QUANTUM.into(),
-                resident_bytes: resident,
+                structural_bytes: resident,
                 held_bytes: held,
                 scratch_bytes: scratch,
                 basis: None,
@@ -1202,8 +1200,8 @@ mod source_ledger_tests {
             .collect()
     }
 
-    fn local_prices() -> IosPricing {
-        let mut local = IosPricing::default();
+    fn local_prices() -> IosQuantumProgram {
+        let mut local = IosQuantumProgram::default();
         for window in prior_windows() {
             local.take_window(window);
         }
@@ -1484,7 +1482,7 @@ mod source_ledger_tests {
         }
         const CHILD: &str = "ZIMAGE_ADAPTER_ABORT_DIAGNOSTIC_HOST_CHILD";
         const DONE: &str = "ZIMAGE_ADAPTER_ABORT_DIAGNOSTIC_HOST_DONE";
-        const FQN: &str="ios_pricing::adapter_sources::source_ledger_tests::actual_legacy_listener_enabled_and_disabled_preserves_typed_causes";
+        const FQN: &str="quantum_pricing::adapter_sources::source_ledger_tests::actual_legacy_listener_enabled_and_disabled_preserves_typed_causes";
         if std::env::var_os(CHILD).is_none() {
             let dir = tempfile::tempdir().unwrap();
             let marker = dir.path().join("done");
@@ -1593,7 +1591,7 @@ mod native_source_proofs {
 
     const CHILD: &str = "ZIMAGE_ADAPTER_SOURCE_FACTORY_CPU_CHILD";
     const DONE: &str = "ZIMAGE_ADAPTER_SOURCE_FACTORY_CPU_DONE";
-    const FQN: &str = "ios_pricing::adapter_sources::native_source_proofs::native_unfused_sources_match_all_families_and_constructor_variants";
+    const FQN: &str = "quantum_pricing::adapter_sources::native_source_proofs::native_unfused_sources_match_all_families_and_constructor_variants";
 
     struct Completion;
     impl Drop for Completion {

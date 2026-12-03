@@ -358,51 +358,6 @@ pub struct MemoryRegistration {
         fn(&LoadSpec, &MemoryProviderContract, &MemoryRunContext) -> MemorySafetyDecision,
 }
 
-/// Provider-owned, weights-free contract fixture paired with a [`MemoryRegistration`].
-///
-/// Catalog conformance uses this factory when required model assets are unavailable. Production
-/// registry resolution never consults it and continues to call [`MemoryRegistration::contract`].
-/// The fixture must preserve the route declaration and inject zero asset facts without filesystem
-/// traversal.
-#[derive(Clone, Copy)]
-pub struct MemoryContractFixtureRegistration {
-    pub provider_id: &'static str,
-    pub contract: fn(&LoadSpec) -> Result<MemoryProviderContract>,
-    /// Complete, weights-free registry-load surface for this provider.
-    ///
-    /// A caller-selected `LoadSpec` is not a contract inventory: it can hide a rung whose
-    /// availability changes with numeric tier, residency policy, or materialization shape.  The
-    /// provider therefore owns an explicit finite witness set.  Catalog dumps and conformance walk
-    /// every witness; they never substitute one convenient default spec.
-    pub surface_specs: fn() -> Vec<MemoryContractSurfaceSpec>,
-}
-
-/// Optional selector-aware resolver for a [`MemoryContractFixtureRegistration`].
-///
-/// Most providers can construct a weights-free contract from the witness [`LoadSpec`] alone. A
-/// prepacked provider cannot: `LoadSpec::quantize` means "pack this dense source at load time", while
-/// [`MemoryContractSurfaceSelector::tier`] names the already-resolved artifact tier. Those are
-/// deliberately different production shapes. Registering this additive resolver lets such a
-/// provider consume the explicit selector tier without overloading `LoadSpec::quantize` or teaching
-/// a downstream capability consumer a provider-specific interpretation.
-#[derive(Clone, Copy)]
-pub struct MemoryContractSurfaceResolverRegistration {
-    pub provider_id: &'static str,
-    pub contract: fn(&MemoryContractSurfaceSpec) -> Result<MemoryProviderContract>,
-}
-
-/// Explicit, weights-free proof that a [`MemoryRegistration`] has no optimized contract surface.
-///
-/// Resident-only providers still participate in the reconciliation gate: they must publish this
-/// typed witness rather than disappearing from the inventory by omission. Every declared selector
-/// is constructed and checked to ensure all non-resident strategies remain [`MemoryStrategySupport::Missing`].
-#[derive(Clone, Copy)]
-pub struct ResidentOnlyMemoryContractRegistration {
-    pub provider_id: &'static str,
-    pub contract: fn(&LoadSpec) -> Result<MemoryProviderContract>,
-    pub surface_specs: fn() -> Vec<MemoryContractSurfaceSpec>,
-}
-
 /// Provider-owned, weights-free executable fixture for one implemented memory strategy.
 ///
 /// The request is intentionally provider-owned: edit/control routes can supply their real mode and
@@ -430,10 +385,9 @@ impl MemoryBehaviorFixture {
     /// [`MemoryGeometry::frames`](crate::MemoryGeometry) is a concrete frame count, while
     /// [`GenerationRequest::frames`](crate::GenerationRequest::frames) is optional, where `None`
     /// means *unstated* and delegates to the provider's own default clip length — every consumer
-    /// resolves it as `request.frames.unwrap_or(<that provider's default>)`, which is
-    /// `default_frames` in `MlxRequestScopeCore::configure_request` and
-    /// `CandleRequestScopeCore::configure_request`, and `1` in, for example,
-    /// `candle_gen_flux2::memory_strategy`. A shared builder cannot know that per-provider default,
+    /// Resolves it as `request.frames.unwrap_or(self.default_frames)` (`default_frames` on
+    /// [`PreparedMemoryExecution`](crate::PreparedMemoryExecution), typically `1`, as in
+    /// `candle_gen_flux2::memory_strategy`). A shared builder cannot know that per-provider default,
     /// so it *states* the geometry's count instead of delegating: `Some(frames)` re-reads as the
     /// admitted geometry for every provider, whereas `None` would only do so for one whose default
     /// happens to equal the geometry. A geometry of zero frames states no clip length at all and no
@@ -483,24 +437,23 @@ impl MemoryBehaviorFixture {
     }
 }
 
-pub type MemoryBehaviorBeginRequest = fn(
+pub type MemoryBehaviorPrepareExecution = fn(
     &LoadSpec,
     &MemoryProviderContract,
     &crate::MemoryRunContext,
-) -> Result<Option<Box<dyn crate::MemoryRequestScope>>>;
+) -> Result<Option<crate::MemoryRunHandle<'static>>>;
 
-/// Additive executable conformance seam paired by `provider_id` with a [`MemoryRegistration`].
-/// Existing resident-only adopters need no behavior registration; every provider advertising an
-/// optimized implemented rung must register one.
+/// Executable conformance seam paired by `provider_id` with a [`MemoryRegistration`]
+/// returning [`MemoryRunHandle`](crate::MemoryRunHandle) (`SW-7014`).
 #[derive(Clone, Copy)]
-pub struct MemoryBehaviorRegistration {
+pub struct MemoryExecutionRegistration {
     pub provider_id: &'static str,
     pub valid_fixtures: fn(
         &LoadSpec,
         &MemoryProviderContract,
         crate::MemoryStrategy,
     ) -> Result<Vec<MemoryBehaviorFixture>>,
-    pub begin_request: MemoryBehaviorBeginRequest,
+    pub prepare_execution: MemoryBehaviorPrepareExecution,
 }
 
 /// Provider-owned, weights-free activation measurements for one registered generator route.
