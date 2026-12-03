@@ -2,10 +2,11 @@
 # A RATCHET, not a zero-gate: --check-baseline fails only when a count RISES or a new
 # flagged file appears. See that script's header for why zero is not the target and
 # why the total is a triage inbox size rather than a defect count.
-# 296 assertion(s) across 72 file(s); 3140 .rs file(s) scanned.
+# 290 assertion(s) across 70 file(s); 4532 .rs file(s) scanned.
 crates/audio/candle-audio-acestep/src/model.rs: 5
 crates/audio/candle-audio-acestep/src/text.rs: 2
 crates/audio/candle-audio-acestep/tests/conformance.rs: 1
+crates/audio/candle-audio-catalog/tests/audio_runner_reconciliation.rs: 6
 crates/audio/candle-audio-chatterbox/src/s3tokenizer.rs: 11
 crates/audio/candle-audio-chatterbox/tests/conformance.rs: 3
 crates/audio/candle-audio-mmaudio/src/generator.rs: 4
@@ -30,11 +31,9 @@ crates/audio/candle-audio-stable-audio-3/tests/provider.rs: 4
 crates/audio/candle-audio-stable-audio-3/tests/reference_audio.rs: 4
 crates/audio/candle-audio-stable-audio-3/tests/same_oracle.rs: 1
 crates/audio/candle-audio/src/harness.rs: 19
-# SW-7200: stub-constant durations (DraftTime, draft_ms/total_ms) and the wall_ms key; no wall clock is compared.
 crates/contracts/core-llm/core-llm-testkit/src/speculative.rs: 5
 crates/contracts/core-llm/src/report.rs: 2
 crates/contracts/core-llm/src/template.rs: 1
-crates/contracts/gen-core-h3/src/veda/workspace.rs: 3
 crates/contracts/gen-core-ltx/src/duration_head.rs: 15
 crates/contracts/gen-core-ltx/src/ltx_checkpoint.rs: 9
 crates/contracts/gen-core-telemetry/src/lib.rs: 2
@@ -65,14 +64,12 @@ crates/media/mlx-gen/mlx-gen-ltx/tests/vae_decode_sweep.rs: 4
 crates/media/mlx-gen/mlx-gen-minimax-h3/src/cost.rs: 2
 crates/media/mlx-gen/mlx-gen-minimax-h3/src/denoise/geometry.rs: 4
 crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs: 1
-crates/media/mlx-gen/mlx-gen-minimax-h3/src/pipeline.rs: 17
+crates/media/mlx-gen/mlx-gen-minimax-h3/src/pipeline.rs: 11
 crates/media/mlx-gen/mlx-gen-minimax-h3/tests/adaln_evict_memory.rs: 2
 crates/media/mlx-gen/mlx-gen-minimax-h3/tests/dit_parity.rs: 2
-crates/media/mlx-gen/mlx-gen-minimax-h3/tests/duration_sweep_real.rs: 9
+crates/media/mlx-gen/mlx-gen-minimax-h3/tests/duration_sweep_real.rs: 8
 crates/media/mlx-gen/mlx-gen-minimax-h3/tests/first_light.rs: 1
 crates/media/mlx-gen/mlx-gen-wan/src/pipeline/tests.rs: 3
 crates/media/mlx-gen/src/diagnostics.rs: 1
 crates/media/mlx-gen/src/memory_probe.rs: 32
-# Pristine regex-syntax 0.8.11 error.rs:285 compares diagnostic strings only.
-# expected_msg matches the conservative _ms token; no wall clock is read. Keep upstream bytes.
 vendor/clip-regex/regex-syntax/src/error.rs: 1
