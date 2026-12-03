@@ -1187,6 +1187,36 @@ mod tests {
             "clearing cancel after failed prepare must still fail closed until finalized"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn structured_load_spec_constructors_preserve_non_utf8_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::path::PathBuf;
+
+        let raw = PathBuf::from(OsString::from_vec(b"/tmp/model-\xff\xfe.gguf".to_vec()));
+        assert!(raw.to_str().is_none(), "fixture must be non-UTF-8");
+
+        let from_ctor = LoadSpec::from_weights_source(crate::WeightsSource::File(raw.clone()));
+        assert!(from_ctor.source.is_empty());
+        assert_eq!(from_ctor.source_path(), raw.as_path());
+        assert_eq!(
+            from_ctor.resolved_weights_source(),
+            crate::WeightsSource::File(raw.clone())
+        );
+        assert!(from_ctor.verify_source_pins().is_ok());
+
+        let with_builder =
+            LoadSpec::default().with_weights_source(crate::WeightsSource::Dir(raw.clone()));
+        assert!(with_builder.source.is_empty());
+        assert_eq!(with_builder.source_path(), raw.as_path());
+        assert_eq!(
+            with_builder.resolved_weights_source(),
+            crate::WeightsSource::Dir(raw)
+        );
+        assert!(with_builder.verify_source_pins().is_ok());
+    }
 }
 
 /// How a provider should load a model. Backend-neutral: the provider interprets `source` (a
@@ -1309,10 +1339,15 @@ impl LoadSpec {
         }
     }
 
-    /// Construct a dense load from a structured [`crate::WeightsSource`], populating both
-    /// [`weights_source`](Self::weights_source) and [`source`](Self::source) consistently.
+    /// Construct a dense load from a structured [`crate::WeightsSource`], populating
+    /// [`weights_source`](Self::weights_source) and mirroring valid UTF-8 paths into
+    /// [`source`](Self::source) (leaving `source` empty for non-UTF-8 paths).
     pub fn from_weights_source(source: crate::source::WeightsSource) -> Self {
-        let source_str = source.as_path().to_string_lossy().into_owned();
+        let source_str = source
+            .as_path()
+            .to_str()
+            .map(str::to_owned)
+            .unwrap_or_default();
         Self {
             source: source_str,
             weights_source: Some(source),
@@ -1321,10 +1356,15 @@ impl LoadSpec {
     }
 
     /// Associate a structured [`crate::WeightsSource`] with this load spec. When
-    /// [`source`](Self::source) is empty, it is populated from `source.as_path()`.
+    /// [`source`](Self::source) is empty and `source.as_path()` is valid UTF-8, `source` is
+    /// populated from it; non-UTF-8 paths leave `source` empty.
     pub fn with_weights_source(mut self, source: crate::source::WeightsSource) -> Self {
         if self.source.is_empty() {
-            self.source = source.as_path().to_string_lossy().into_owned();
+            self.source = source
+                .as_path()
+                .to_str()
+                .map(str::to_owned)
+                .unwrap_or_default();
         }
         self.weights_source = Some(source);
         self

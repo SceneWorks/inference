@@ -217,7 +217,11 @@ pub use resource::{
     tiled_prefill_activation_bytes, LlmMemoryGeometry, AVAILABLE_MEMORY_OVERRIDE,
 };
 pub use schedule::{Scheduler, SeqId, SeqSpec};
-pub use seal::{ArtifactSeal, PreparedFilePins, PreparedSourcePins, SourceSeal};
+pub use seal::{
+    ArtifactDigestAttestation, ArtifactIdentityAttestation, ArtifactSeal, ArtifactSealAcquisition,
+    ArtifactSealProgress, ArtifactSealProgressState, PreparedFilePins, PreparedSourcePins,
+    SingleFlight, SingleFlightGuard, SourceSeal,
+};
 pub use source::{FileStatFingerprint, OffloadPolicy, ResolvedFileIdentity, WeightsSource};
 pub use speculative::tree::{
     build_lattice_tree, ngram_propose_tree, resolve_tree_verify, resolve_tree_verify_with,

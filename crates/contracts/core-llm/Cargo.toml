@@ -39,10 +39,12 @@ minijinja-contrib = { version = "2", features = ["pycompat"] }
 
 # NO tensor dependency and NO gen-ai dependency — this crate must build standalone on any platform.
 
-# In-process host-availability probes for request/load admission (sc-27306, sc-27311, sc-27317):
-# the Mach VM statistics query on macOS and GlobalMemoryStatusEx on Windows, instead of spawning
-# `vm_stat` / `powershell.exe` by bare name. Both are OS bindings, not tensor dependencies.
-[target.'cfg(target_os = "macos")'.dependencies]
+# In-process host-availability probes for request/load admission (sc-27306, sc-27311, sc-27317)
+# and volume identity for persisted seal digests (`seal.rs`):
+# the Mach VM statistics query and statfs/getattrlist on macOS, statvfs on other Unix, and
+# GlobalMemoryStatusEx on Windows, instead of spawning `vm_stat` / `powershell.exe` by bare name.
+# Both are OS bindings, not tensor dependencies.
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
