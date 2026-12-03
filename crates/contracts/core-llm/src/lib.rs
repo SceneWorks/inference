@@ -186,9 +186,9 @@ pub use registry::{
 };
 pub use report::{
     prefix_budget_fallback, AdaptiveCostSummary, AdaptiveEventKind, AdaptiveSpeculativeEvent,
-    AdaptiveSpeculativeReport, BackendCapabilities, CudaGraphsReport, DecodeDraft, DecodeReport,
-    DraftReport, DraftTime, FeatureSupport, FusedTally, LoadReport, PathReport,
-    PrefixCheckpointReport, ProjectionReport, TreeVerifyReport,
+    AdaptiveSpeculativeReport, BackendCapabilities, CudaGraphsReport, DecodeDraft,
+    DecodePhaseTimings, DecodeReport, DraftReport, DraftTime, FeatureSupport, FusedTally,
+    LoadReport, PathReport, PrefixCheckpointReport, ProjectionReport, TreeVerifyReport,
 };
 pub use request::{
     HostSampleReason, LoadSpec, MtpMode, PrefixCheckpointMode, PrefixCheckpointPolicy,

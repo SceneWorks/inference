@@ -246,6 +246,7 @@ struct MockPrimaryProposer {
     clock: Rc<FakeClock>,
     propose_cost: Duration,
     catch_up_cost: Duration,
+    commit_cost: Duration,
     accurate_ranges: Vec<std::ops::Range<usize>>,
     emit_stochastic_dists: bool,
     propose_depths: Vec<usize>,
@@ -271,6 +272,7 @@ impl MockPrimaryProposer {
             clock,
             propose_cost,
             catch_up_cost: Duration::ZERO,
+            commit_cost: Duration::ZERO,
             accurate_ranges,
             emit_stochastic_dists: false,
             propose_depths: Vec::new(),
@@ -342,6 +344,7 @@ impl Proposer<ScriptedTarget> for MockPrimaryProposer {
         _kept_hidden: Option<&Array>,
         _position: i32,
     ) -> Result<()> {
+        self.clock.advance(self.commit_cost);
         self.commits += 1;
         Ok(())
     }
@@ -1476,4 +1479,136 @@ fn adaptive_charges_draft_model_catch_up_to_switch_cost_and_summary() {
         "expensive draft catch-up must not commit a switch back to DraftModel: {:?}",
         dear_adaptive.events
     );
+}
+
+#[test]
+fn phase_timings_record_verify_decide_commit_and_pipelined_without_model_weights() {
+    fn phase_nanos(report: &core_llm::DecodeReport) -> Option<(u128, u128, u128)> {
+        report.phase_timings.map(|p| {
+            (
+                p.target_verify.as_nanos(),
+                p.decide_host.as_nanos(),
+                p.commit.as_nanos(),
+            )
+        })
+    }
+
+    let vocab = 16;
+    let prompt = vec![1, 2, 3, 4];
+    let seq: Vec<i32> = (0..16).map(|i| ((i + 5) % vocab) as i32).collect();
+
+    // 1. Speculative linear run records target_verify and proposer commit timings under FakeClock.
+    let clock = Rc::new(FakeClock::default());
+    let target = ScriptedTarget::new(vocab, prompt.len(), seq.clone(), clock.clone());
+    let mut proposer = MockPrimaryProposer::new(
+        ProposerKind::Mtp,
+        vocab,
+        prompt.len(),
+        seq.clone(),
+        clock.clone(),
+        Duration::new(0, 1_000_000),
+        std::iter::once(0..16).collect(),
+    );
+    proposer.commit_cost = Duration::new(0, 500_000);
+    let config = GenerationConfig {
+        max_new_tokens: 9,
+        sampling: SamplingParams::default(),
+        seed: Some(0),
+        stop_tokens: Vec::new(),
+    };
+    let spec_run = with_decode_clock(Some(clock.clone()), || {
+        generate_speculative(
+            &target,
+            &mut proposer,
+            SpeculativePrompt::Tokens(&prompt),
+            &config,
+            2,
+            &CancelFlag::new(),
+            &mut |_| {},
+            EngineOptions {
+                speculative_mode: Speculative::proposer(SpeculativeProposer::Mtp, 2),
+                ..EngineOptions::default()
+            },
+        )
+    })
+    .unwrap();
+    let (verify_ns, _, commit_ns) =
+        phase_nanos(&spec_run.report).expect("phase_timings must be recorded when clocked");
+    assert!(verify_ns > 0, "{:?}", spec_run.report.phase_timings);
+    assert_eq!(
+        commit_ns,
+        (proposer.commits as u128) * 500_000,
+        "{:?}",
+        spec_run.report.phase_timings
+    );
+    assert_eq!(spec_run.report.sampler_path(), "device");
+
+    // 2. Sampled + constrained production shape (temperature=0.4, top_p=0.9) records host path.
+    let sampled_config = GenerationConfig {
+        max_new_tokens: 6,
+        sampling: SamplingParams {
+            temperature: 0.4,
+            top_p: 0.9,
+            ..Default::default()
+        },
+        seed: Some(0),
+        stop_tokens: Vec::new(),
+    };
+    let mut mask = ForbidMask::new(vocab, &[15]);
+    let sampled_run = with_decode_clock(Some(clock.clone()), || {
+        generate_speculative(
+            &target,
+            &mut NoProposer,
+            SpeculativePrompt::Tokens(&prompt),
+            &sampled_config,
+            0,
+            &CancelFlag::new(),
+            &mut |_| {},
+            EngineOptions {
+                constraint: Some(&mut mask),
+                ..EngineOptions::default()
+            },
+        )
+    })
+    .unwrap();
+    let (s_verify_ns, _, _) = phase_nanos(&sampled_run.report).expect("sampled phase_timings");
+    assert!(s_verify_ns > 0);
+    assert!(
+        sampled_run.report.sampler_path().starts_with("device")
+            || sampled_run.report.sampler_path().starts_with("host")
+    );
+
+    // 3. Pipelined plain run records target_verify without inventing draft_time.
+    let pipe_run = with_decode_clock(Some(clock), || {
+        generate_speculative(
+            &target,
+            &mut NoProposer,
+            SpeculativePrompt::Tokens(&prompt),
+            &config,
+            0,
+            &CancelFlag::new(),
+            &mut |_| {},
+            EngineOptions::default(),
+        )
+    })
+    .unwrap();
+    let (p_verify_ns, _, _) = phase_nanos(&pipe_run.report).expect("pipelined phase_timings");
+    assert!(p_verify_ns > 0);
+    assert_eq!(pipe_run.report.draft_time, None);
+
+    // 4. Untimed run leaves phase_timings as None.
+    let untimed = with_decode_clock(None, || {
+        generate_speculative(
+            &target,
+            &mut NoProposer,
+            SpeculativePrompt::Tokens(&prompt),
+            &config,
+            0,
+            &CancelFlag::new(),
+            &mut |_| {},
+            EngineOptions::default(),
+        )
+    })
+    .unwrap();
+    assert_eq!(phase_nanos(&untimed.report), None);
 }

@@ -24,10 +24,10 @@
 //!   setting the requests carried ([`BenchThinking`], `SPECULATIVE_BENCH_THINKING`).
 
 use core_llm::{
-    DecodeReport, FinishReason, LoadReport, LoadSpec, Message, PrefixCheckpointMode,
-    PrefixCheckpointPolicy, PrefixDocumentSpan, ProposerKind, Quantize, ReasoningEffort, Sampling,
-    Speculative, SpeculativeProposer, SpeculativeVerify, StreamEvent, TextLlm, TextLlmCapabilities,
-    TextLlmRequest, ThinkingMode,
+    Constraint, DecodeReport, FinishReason, JsonSchema, LoadReport, LoadSpec, Message,
+    PrefixCheckpointMode, PrefixCheckpointPolicy, PrefixDocumentSpan, ProposerKind, Quantize,
+    ReasoningEffort, Sampling, Speculative, SpeculativeProposer, SpeculativeVerify, StreamEvent,
+    TextLlm, TextLlmCapabilities, TextLlmRequest, ThinkingMode,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -446,6 +446,12 @@ pub struct BenchPrompt {
     pub messages: Vec<Message>,
     /// Optional per-prompt prefix checkpoint policy (used when checkpoints are enabled or unset).
     pub prefix_checkpoints: Option<PrefixCheckpointPolicy>,
+    /// Optional per-prompt sampling defaults (used unless `SPECULATIVE_BENCH_SAMPLING` overrides).
+    pub sampling: Option<Sampling>,
+    /// Optional per-prompt output constraint (used unless `SPECULATIVE_BENCH_CONSTRAINT` overrides).
+    pub constraint: Option<Constraint>,
+    /// Optional per-prompt reasoning mode (used when `SPECULATIVE_BENCH_THINKING` is `default`).
+    pub thinking: Option<BenchThinking>,
 }
 
 impl BenchPrompt {
@@ -456,6 +462,9 @@ impl BenchPrompt {
             class,
             messages: vec![Message::user(text)],
             prefix_checkpoints: None,
+            sampling: None,
+            constraint: None,
+            thinking: None,
         }
     }
 
@@ -471,8 +480,141 @@ impl BenchPrompt {
             class,
             messages,
             prefix_checkpoints,
+            sampling: None,
+            constraint: None,
+            thinking: None,
         }
     }
+
+    /// Attach production sampling defaults to this prompt.
+    pub fn with_sampling(mut self, sampling: Sampling) -> Self {
+        self.sampling = Some(sampling);
+        self
+    }
+
+    /// Attach a grammar/schema constraint default to this prompt.
+    pub fn with_constraint(mut self, constraint: Constraint) -> Self {
+        self.constraint = Some(constraint);
+        self
+    }
+
+    /// Attach a default reasoning setting to this prompt.
+    pub fn with_thinking(mut self, thinking: BenchThinking) -> Self {
+        self.thinking = Some(thinking);
+        self
+    }
+}
+
+/// Grammar/schema constraint override for benchmark runs (`SPECULATIVE_BENCH_CONSTRAINT`, SW-7352).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BenchConstraint {
+    /// Explicitly disable output constraints (`"none"`).
+    None,
+    /// Well-formed JSON (`"json"`, `Constraint::Json`).
+    Json,
+    /// Compiled 7-field SceneWorks describer JSON schema (`"describer_schema"`).
+    DescriberSchema,
+    /// Compiled H3 prompt-expander T2I JSON schema (`"h3_expand_schema"`).
+    H3ExpandSchema,
+}
+
+impl BenchConstraint {
+    /// Parse `SPECULATIVE_BENCH_CONSTRAINT`.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "none" => Ok(Self::None),
+            "json" => Ok(Self::Json),
+            "describer_schema" => Ok(Self::DescriberSchema),
+            "h3_expand_schema" => Ok(Self::H3ExpandSchema),
+            other => Err(format!(
+                "SPECULATIVE_BENCH_CONSTRAINT must be none, json, describer_schema or \
+                 h3_expand_schema, got {other}"
+            )),
+        }
+    }
+
+    /// Canonical wire spelling (`none`, `json`, `describer_schema`, `h3_expand_schema`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Json => "json",
+            Self::DescriberSchema => "describer_schema",
+            Self::H3ExpandSchema => "h3_expand_schema",
+        }
+    }
+
+    /// Convert to a request [`Constraint`], compiling the schema when selected.
+    pub fn into_constraint(self) -> Result<Option<Constraint>, String> {
+        match self {
+            Self::None => Ok(None),
+            Self::Json => Ok(Some(Constraint::Json)),
+            Self::DescriberSchema => {
+                describer_json_schema().map(|s| Some(Constraint::JsonSchema(s)))
+            }
+            Self::H3ExpandSchema => h3_expand_t2i_schema().map(|s| Some(Constraint::JsonSchema(s))),
+        }
+    }
+}
+
+/// `SPECULATIVE_BENCH_CONSTRAINT` read through `var`.
+pub fn bench_constraint(
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<BenchConstraint>, String> {
+    var("SPECULATIVE_BENCH_CONSTRAINT")
+        .map(|v| BenchConstraint::parse(v.trim()))
+        .transpose()
+}
+
+/// Canonical string label for an optional request [`Constraint`].
+fn constraint_label(constraint: Option<&Constraint>) -> &'static str {
+    match constraint {
+        None => "none",
+        Some(Constraint::Json) => "json",
+        Some(Constraint::JsonSchema(_)) => "json_schema",
+    }
+}
+
+/// Compiled SceneWorks 7-field scene describer JSON schema (`description`, `style`, `camera`,
+/// `composition`, `lighting`, `environment`, `pose`).
+pub fn describer_json_schema() -> Result<JsonSchema, String> {
+    JsonSchema::compile(&json!({
+        "type": "object",
+        "properties": {
+            "description": {"type": "string"},
+            "style": {"type": "string"},
+            "camera": {"type": "string"},
+            "composition": {"type": "string"},
+            "lighting": {"type": "string"},
+            "environment": {"type": "string"},
+            "pose": {"type": "string"}
+        },
+        "required": [
+            "description",
+            "style",
+            "camera",
+            "composition",
+            "lighting",
+            "environment",
+            "pose"
+        ],
+        "additionalProperties": false
+    }))
+}
+
+/// Compiled H3 text-to-image prompt-expansion JSON schema (`expanded_caption`, `aspect_ratio`).
+pub fn h3_expand_t2i_schema() -> Result<JsonSchema, String> {
+    JsonSchema::compile(&json!({
+        "type": "object",
+        "properties": {
+            "expanded_caption": {"type": "string"},
+            "aspect_ratio": {
+                "type": "string",
+                "enum": ["16:9", "4:3", "1:1", "3:4", "9:16", "2:3", "3:2", "21:9"]
+            }
+        },
+        "required": ["expanded_caption", "aspect_ratio"],
+        "additionalProperties": false
+    }))
 }
 
 /// Which prompt set a benchmark run executes (`SPECULATIVE_BENCH_PROMPT_SET`).
@@ -484,25 +626,46 @@ pub enum BenchPromptSet {
     /// The paired short/long edited-turn and repeated-document prompt set
     /// (`prefix_checkpoint_prompt_set`, SW-F356).
     PrefixCheckpoints,
+    /// Mixed production workload for Qwen3.8 BF16/Q8 benchmarking (SW-7352):
+    /// text-greedy (`code_edit`, `chat`), `describer_json`, `condense`, and `h3_expand`.
+    Qwen38Production,
+    /// SceneWorks batch describer JSON+sampled prompts (`temperature=0.4, top_p=0.9,
+    /// Constraint::Json, thinking=off`).
+    DescriberJson,
+    /// SceneWorks 7-field condense sampled prompts (`temperature=0.4, top_p=0.9, thinking=off`).
+    Condense,
+    /// H3 prompt-expander T2I structured-output sampled prompts
+    /// (`temperature=1.0, top_p=0.95, top_k=20, Constraint::JsonSchema`).
+    H3Expand,
 }
 
 impl BenchPromptSet {
-    /// Parse `SPECULATIVE_BENCH_PROMPT_SET` (`"default"` or `"prefix_checkpoints"`).
+    /// Parse `SPECULATIVE_BENCH_PROMPT_SET`.
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "default" => Ok(Self::Default),
             "prefix_checkpoints" => Ok(Self::PrefixCheckpoints),
+            "qwen38_production" => Ok(Self::Qwen38Production),
+            "describer_json" => Ok(Self::DescriberJson),
+            "condense" => Ok(Self::Condense),
+            "h3_expand" => Ok(Self::H3Expand),
             other => Err(format!(
-                "SPECULATIVE_BENCH_PROMPT_SET must be default or prefix_checkpoints, got {other}"
+                "SPECULATIVE_BENCH_PROMPT_SET must be default, prefix_checkpoints, \
+                 qwen38_production, describer_json, condense or h3_expand, got {other}"
             )),
         }
     }
 
-    /// Canonical label (`"default"` | `"prefix_checkpoints"`).
+    /// Canonical label (`"default"`, `"prefix_checkpoints"`, `"qwen38_production"`,
+    /// `"describer_json"`, `"condense"`, or `"h3_expand"`).
     pub fn label(self) -> &'static str {
         match self {
             Self::Default => "default",
             Self::PrefixCheckpoints => "prefix_checkpoints",
+            Self::Qwen38Production => "qwen38_production",
+            Self::DescriberJson => "describer_json",
+            Self::Condense => "condense",
+            Self::H3Expand => "h3_expand",
         }
     }
 
@@ -511,6 +674,10 @@ impl BenchPromptSet {
         match self {
             Self::Default => speculative_prompt_set(),
             Self::PrefixCheckpoints => prefix_checkpoint_prompt_set(),
+            Self::Qwen38Production => qwen38_production_prompt_set(),
+            Self::DescriberJson => describer_json_prompt_set(),
+            Self::Condense => condense_prompt_set(),
+            Self::H3Expand => h3_expand_prompt_set(),
         }
     }
 }
@@ -752,6 +919,161 @@ pub fn prefix_checkpoint_prompt_set() -> Vec<BenchPrompt> {
     ]
 }
 
+fn production_describer_sampling() -> Sampling {
+    Sampling {
+        temperature: 0.4,
+        top_p: 0.9,
+        ..Sampling::greedy()
+    }
+}
+
+fn production_h3_expand_sampling() -> Sampling {
+    Sampling {
+        temperature: 1.0,
+        top_p: 0.95,
+        top_k: 20,
+        ..Sampling::greedy()
+    }
+}
+
+const DESCRIBER_SYSTEM: &str = "You are a meticulous visual scene describer. Observe only visible facts. Return one JSON object and no other text with these seven keys in order: description, style, camera, composition, lighting, environment, pose. Use consistent person labels such as man_1 and woman_1.";
+
+const DESCRIBER_SCENE_USER: &str = "Produce the JSON scene description for a photograph in which woman_1 stands beside a wet tram stop bench under cool evening rain reflections, wearing a wool coat and holding an amber umbrella while blurred streetlamps glow behind damp brick arcades.";
+
+const DESCRIBER_PORTRAIT_USER: &str = "Produce the JSON scene description for a studio portrait where man_1 leans forward on a wooden drafting stool beside a tall window, resting one forearm on an oak table under soft diffused north light with warm plaster behind him.";
+
+/// Production batch-describer JSON+sampled prompts (`temperature=0.4, top_p=0.9,
+/// Constraint::Json, thinking=off`, SW-7352).
+pub fn describer_json_prompt_set() -> Vec<BenchPrompt> {
+    let sampling = production_describer_sampling();
+    vec![
+        BenchPrompt::conversation(
+            "describer_json_scene",
+            PromptClass::OpenEnded,
+            vec![
+                Message::system(DESCRIBER_SYSTEM),
+                Message::user(DESCRIBER_SCENE_USER),
+            ],
+            None,
+        )
+        .with_sampling(sampling)
+        .with_constraint(Constraint::Json)
+        .with_thinking(BenchThinking::Off),
+        BenchPrompt::conversation(
+            "describer_json_portrait",
+            PromptClass::OpenEnded,
+            vec![
+                Message::system(DESCRIBER_SYSTEM),
+                Message::user(DESCRIBER_PORTRAIT_USER),
+            ],
+            None,
+        )
+        .with_sampling(sampling)
+        .with_constraint(Constraint::Json)
+        .with_thinking(BenchThinking::Off),
+    ]
+}
+
+const CONDENSE_SYSTEM: &str = "Rewrite the seven labelled scene fields (Description, Pose, Style, Camera, Composition, Lighting, Environment) into one flowing image-generation prompt of at most 90 words. Keep every person label such as man_1 and woman_1 verbatim, keep pose mechanics accurate, and emit plain prose only without headings or lists.";
+
+const CONDENSE_SCENE_USER: &str = "Description: A calm woman, woman_1, pauses at an evening tram platform looking right while rain beads along the umbrella rim.\nPose: woman_1 — Body line: upright slight lean; Stance: standing weight on left foot; Facing: torso angled frame-right, head level; Left arm: lowered gripping bag strap; Right arm: raised holding umbrella handle.\nStyle: Documentary candid color photograph.\nCamera: Medium three-quarter shot, shallow focus.\nComposition: woman_1 positioned frame-left with glowing tram shelter frame-right.\nLighting: Cool overcast dusk balanced by warm sodium awning bulbs.\nEnvironment: Rain-slicked cobblestone platform, iron railing, damp brick arches.";
+
+const CONDENSE_PORTRAIT_USER: &str = "Description: A focused craftsman, man_1, inspects brass calipers beside paper blueprints.\nPose: man_1 — Body line: seated forward lean; Stance: seated on stool; Facing: chest three-quarters frame-left; Left arm: forearm resting on bench; Right arm: hand lifting calipers.\nStyle: Natural editorial portrait photography.\nCamera: Eye-level medium close-up, 50mm framing.\nComposition: Subject centered behind workbench diagonal.\nLighting: Soft diffused north window key light.\nEnvironment: Warm timber workshop with shelves, brass gauges, plaster wall.";
+
+/// Production 7-field condense sampled prompts (`temperature=0.4, top_p=0.9, thinking=off`,
+/// SW-7352).
+pub fn condense_prompt_set() -> Vec<BenchPrompt> {
+    let sampling = production_describer_sampling();
+    vec![
+        BenchPrompt::conversation(
+            "condense_scene",
+            PromptClass::Predictable,
+            vec![
+                Message::system(CONDENSE_SYSTEM),
+                Message::user(CONDENSE_SCENE_USER),
+            ],
+            None,
+        )
+        .with_sampling(sampling)
+        .with_thinking(BenchThinking::Off),
+        BenchPrompt::conversation(
+            "condense_portrait",
+            PromptClass::Predictable,
+            vec![
+                Message::system(CONDENSE_SYSTEM),
+                Message::user(CONDENSE_PORTRAIT_USER),
+            ],
+            None,
+        )
+        .with_sampling(sampling)
+        .with_thinking(BenchThinking::Off),
+    ]
+}
+
+const H3_EXPAND_SYSTEM: &str = "You expand a brief visual idea into a detailed scene caption and pick the best matching aspect ratio. Return compact JSON with fields expanded_caption and aspect_ratio chosen from 16:9, 4:3, 1:1, 3:4, 9:16, 2:3, 3:2, or 21:9.";
+
+const H3_EXPAND_T2I_USER: &str = "Expand into an atmospheric cinematic visual prompt and choose its framing aspect ratio: A lone cyclist pauses on a high mountain pass above drifting mist at sunrise.";
+
+const H3_EXPAND_EDITORIAL_USER: &str = "Expand into a richly detailed editorial visual prompt and choose its framing aspect ratio: A glass conservatory filled with ferns and terracotta pots during golden afternoon sunbeams.";
+
+/// H3 prompt-expander T2I structured-output sampled prompts
+/// (`temperature=1.0, top_p=0.95, top_k=20, Constraint::JsonSchema`, SW-7352).
+///
+/// Uses clean non-MiniMax instructions targeting [`h3_expand_t2i_schema`].
+pub fn h3_expand_prompt_set() -> Vec<BenchPrompt> {
+    let sampling = production_h3_expand_sampling();
+    let schema = h3_expand_t2i_schema().expect("h3_expand_t2i_schema must compile");
+    vec![
+        BenchPrompt::conversation(
+            "h3_expand_t2i",
+            PromptClass::OpenEnded,
+            vec![
+                Message::system(H3_EXPAND_SYSTEM),
+                Message::user(H3_EXPAND_T2I_USER),
+            ],
+            None,
+        )
+        .with_sampling(sampling)
+        .with_constraint(Constraint::JsonSchema(schema.clone()))
+        .with_thinking(BenchThinking::On),
+        BenchPrompt::conversation(
+            "h3_expand_editorial",
+            PromptClass::OpenEnded,
+            vec![
+                Message::system(H3_EXPAND_SYSTEM),
+                Message::user(H3_EXPAND_EDITORIAL_USER),
+            ],
+            None,
+        )
+        .with_sampling(sampling)
+        .with_constraint(Constraint::JsonSchema(schema))
+        .with_thinking(BenchThinking::On),
+    ]
+}
+
+/// Combined Qwen3.8 BF16/Q8 production benchmark suite covering text-greedy (`code_edit`, `chat`),
+/// JSON+sampled describer (`describer_json`), 7-field condensation (`condense`), and H3 prompt
+/// expansion (`h3_expand`) in one campaign document (SW-7352).
+pub fn qwen38_production_prompt_set() -> Vec<BenchPrompt> {
+    let describer = describer_json_prompt_set().into_iter().next().unwrap();
+    let mut describer = describer;
+    describer.id = "describer_json".into();
+
+    let mut condense = condense_prompt_set().into_iter().next().unwrap();
+    condense.id = "condense".into();
+
+    let mut h3_expand = h3_expand_prompt_set().into_iter().next().unwrap();
+    h3_expand.id = "h3_expand".into();
+
+    vec![
+        BenchPrompt::user("code_edit", PromptClass::Predictable, CODE_EDIT),
+        BenchPrompt::user("chat", PromptClass::OpenEnded, CHAT),
+        describer,
+        condense,
+        h3_expand,
+    ]
+}
+
 /// A request over `prompt` under `sampling` with `speculative` set explicitly (never the legacy
 /// field), seed pinned — the request the parity suite (greedy) and the benchmark (its configured
 /// [`BenchConfig::sampling`]) send.
@@ -766,6 +1088,7 @@ pub fn bench_request(
         sampling: *sampling,
         max_new_tokens,
         seed: Some(0),
+        constraint: prompt.constraint.clone(),
         speculative: Some(speculative),
         prefix_checkpoints: prompt.prefix_checkpoints,
         ..Default::default()
@@ -1282,13 +1605,19 @@ pub fn token_stream_digest(tokens: &[(u32, String)]) -> String {
     format!("{hash:016x}:{}", tokens.len())
 }
 
-/// The row keys the harness writes beyond the pre-epic schema (SW-7200/SW-F356/SW-F357 per-path
-/// telemetry): the baseline driver predates them, so a schema comparison leaves them out.
-pub const BENCH_PATH_ROW_KEYS: [&str; 11] = [
+/// The row keys the harness writes beyond the pre-epic schema (SW-7200/SW-F356/SW-F357/SW-7352
+/// per-path telemetry): the baseline driver predates them, so a schema comparison leaves them out.
+pub const BENCH_PATH_ROW_KEYS: [&str; 17] = [
     "speculative",
     "verify",
     "wall_ms",
     "draft_ms",
+    "target_verify_ms",
+    "decide_host_ms",
+    "commit_ms",
+    "sampler_path",
+    "sampling",
+    "constraint",
     "draft",
     "draft_time",
     "tree_verify",
@@ -1298,8 +1627,8 @@ pub const BENCH_PATH_ROW_KEYS: [&str; 11] = [
     "token_digest",
 ];
 
-/// The document keys the harness writes beyond the pre-epic schema (SW-7200).
-pub const BENCH_PATH_DOCUMENT_KEYS: [&str; 1] = ["memory"];
+/// The document keys the harness writes beyond the pre-epic schema (SW-7200/SW-7352).
+pub const BENCH_PATH_DOCUMENT_KEYS: [&str; 3] = ["memory", "prompt_set", "constraint"];
 
 /// What a benchmark run measures and labels.
 #[derive(Clone, Debug)]
@@ -1313,6 +1642,11 @@ pub struct BenchConfig {
     /// The sampling every row runs under (seed pinned to 0): [`Sampling::greedy`] for the
     /// greedy baseline, or a seeded stochastic setting — the product's `auto` + temperature path.
     pub sampling: Sampling,
+    /// Whether `sampling` was explicitly specified (`SPECULATIVE_BENCH_SAMPLING`) and should
+    /// override prompt-set sampling defaults (SW-7352).
+    pub sampling_override: bool,
+    /// Optional output constraint override (`SPECULATIVE_BENCH_CONSTRAINT`, SW-7352).
+    pub constraint: Option<BenchConstraint>,
     /// The options each prompt runs under, in row order.
     pub options: Vec<BenchOption>,
     /// Run each (prompt, option) once untimed before its measured repeats (see
@@ -1349,6 +1683,12 @@ pub struct BenchSample {
     /// The proposer's summed wall time ([`DecodeReport::draft_time`]); `None` when no proposer
     /// call ran or the backend does not time it.
     pub draft_ms: Option<f64>,
+    /// Summed target verify/decode forward wall time ([`DecodeReport::target_verify_ms`], SW-7352).
+    pub target_verify_ms: Option<f64>,
+    /// Summed host-side decision/transfer wall time ([`DecodeReport::decide_host_ms`], SW-7352).
+    pub decide_host_ms: Option<f64>,
+    /// Summed proposer/rollback/tree-commit wall time ([`DecodeReport::commit_ms`], SW-7352).
+    pub commit_ms: Option<f64>,
     /// Bytes in use as the request began ([`BenchMemory`]); `None` without a reader.
     pub memory_before_bytes: Option<u64>,
     /// The most bytes in use while it ran; `None` without a reader.
@@ -1367,6 +1707,9 @@ impl BenchSample {
             "prefix_hit_tokens": self.prefix_hit_tokens,
             "wall_ms": self.wall_ms,
             "draft_ms": self.draft_ms,
+            "target_verify_ms": self.target_verify_ms,
+            "decide_host_ms": self.decide_host_ms,
+            "commit_ms": self.commit_ms,
             "memory_before_bytes": self.memory_before_bytes,
             "peak_memory_bytes": self.peak_memory_bytes,
         })
@@ -1480,6 +1823,10 @@ pub struct BenchRow {
     pub verify: SpeculativeVerify,
     /// The reasoning setting the request carried.
     pub thinking: BenchThinking,
+    /// The effective sampling setting the request carried (SW-7352).
+    pub sampling: Sampling,
+    /// The effective constraint label (`"none"`, `"json"`, `"json_schema"`, SW-7352).
+    pub constraint: &'static str,
     /// Prompt tokens.
     pub prompt_tokens: u32,
     /// Tokens the first repeat generated.
@@ -1597,12 +1944,22 @@ impl BenchRow {
         let adaptive_speculative = report
             .and_then(|r| r.adaptive_speculative.as_ref())
             .map(core_llm::AdaptiveSpeculativeReport::to_wire_json);
-        // The SW-7200/SW-F356/SW-F357 per-path keys (`BENCH_PATH_ROW_KEYS`), added beside the pre-epic schema.
+        // The SW-7200/SW-F356/SW-F357/SW-7352 per-path keys (`BENCH_PATH_ROW_KEYS`), added beside
+        // the pre-epic schema.
         let path_keys = [
             ("speculative", json!(self.speculative)),
             ("verify", json!(self.verify)),
             ("wall_ms", series(|s| s.wall_ms)),
             ("draft_ms", series(|s| s.draft_ms)),
+            ("target_verify_ms", series(|s| s.target_verify_ms)),
+            ("decide_host_ms", series(|s| s.decide_host_ms)),
+            ("commit_ms", series(|s| s.commit_ms)),
+            (
+                "sampler_path",
+                json!(report.map(DecodeReport::sampler_path)),
+            ),
+            ("sampling", sampling_json(&self.sampling)),
+            ("constraint", json!(self.constraint)),
             ("draft", draft.unwrap_or(Value::Null)),
             ("draft_time", draft_time.unwrap_or(Value::Null)),
             ("tree_verify", tree.unwrap_or(Value::Null)),
@@ -1690,6 +2047,8 @@ impl BenchDocument {
             "provenance": self.provenance.to_json(),
             "rows": self.rows.iter().map(BenchRow::to_json).collect::<Vec<_>>(),
             "memory": self.memory,
+            "prompt_set": self.config.prompt_set.label(),
+            "constraint": self.config.constraint.map(BenchConstraint::label),
         })
     }
 
@@ -1725,11 +2084,10 @@ fn bench_sample(run: &Observed) -> (BenchSample, &'static str) {
         generated_tokens: run.generated,
         prefix_hit_tokens: run.report.as_ref().map(|r| r.prefix_hit_tokens),
         wall_ms: Some(run.wall.as_secs_f64() * 1e3),
-        draft_ms: run
-            .report
-            .as_ref()
-            .and_then(|r| r.draft_time)
-            .map(|t| t.total.as_secs_f64() * 1e3),
+        draft_ms: run.report.as_ref().and_then(DecodeReport::draft_ms),
+        target_verify_ms: run.report.as_ref().and_then(DecodeReport::target_verify_ms),
+        decide_host_ms: run.report.as_ref().and_then(DecodeReport::decide_host_ms),
+        commit_ms: run.report.as_ref().and_then(DecodeReport::commit_ms),
         memory_before_bytes: run.memory.before,
         peak_memory_bytes: run.memory.peak,
     };
@@ -1769,10 +2127,44 @@ pub fn run_speculative_bench_with(
         .is_some_and(|bytes| bytes > 0);
     let warmup_prompt = BenchPrompt::user("warmup", PromptClass::OpenEnded, BENCH_WARMUP_PROMPT);
     let capabilities = provider.descriptor().capabilities.clone();
-    let request = |prompt: &BenchPrompt, option: &BenchOption| {
+    let config_constraint = match config.constraint {
+        Some(c) => Some(c.into_constraint()?),
+        None => None,
+    };
+    let resolve_thinking = |prompt: &BenchPrompt| -> BenchThinking {
+        if config.thinking != BenchThinking::Default {
+            return config.thinking;
+        }
+        match prompt.thinking {
+            Some(BenchThinking::On) if !capabilities.supports_thinking => BenchThinking::Default,
+            Some(BenchThinking::Effort(_)) if !capabilities.supports_reasoning_effort => {
+                if capabilities.supports_thinking {
+                    BenchThinking::On
+                } else {
+                    BenchThinking::Default
+                }
+            }
+            Some(thinking) => thinking,
+            None => BenchThinking::Default,
+        }
+    };
+    let request = |prompt: &BenchPrompt, option: &BenchOption, is_isolated_warmup: bool| {
         let (speculative, verify) = option.request(&capabilities);
-        let mut req = bench_request(prompt, speculative, &config.sampling, config.max_new_tokens);
+        let sampling = if is_isolated_warmup || config.sampling_override {
+            config.sampling
+        } else {
+            prompt.sampling.unwrap_or(config.sampling)
+        };
+        let mut req = bench_request(prompt, speculative, &sampling, config.max_new_tokens);
         req.speculative_verify = verify;
+        req.constraint = if is_isolated_warmup {
+            None
+        } else {
+            match &config_constraint {
+                Some(override_constraint) => override_constraint.clone(),
+                None => prompt.constraint.clone(),
+            }
+        };
         req.prefix_checkpoints = match config.prefix_checkpoints {
             Some(PrefixCheckpointMode::Off) => Some(PrefixCheckpointPolicy::off()),
             Some(PrefixCheckpointMode::Auto) => Some(
@@ -1782,13 +2174,16 @@ pub fn run_speculative_bench_with(
             ),
             None => prompt.prefix_checkpoints,
         };
-        config.thinking.apply(&mut req);
-        req
+        let thinking = resolve_thinking(prompt);
+        thinking.apply(&mut req);
+        (req, thinking, sampling)
     };
     let mut rows = Vec::with_capacity(prompts.len() * config.options.len());
     if config.prompt_set == BenchPromptSet::PrefixCheckpoints {
         struct Cell {
             req: TextLlmRequest,
+            thinking: BenchThinking,
+            sampling: Sampling,
             first: Option<(Observed, &'static str)>,
             samples: Vec<BenchSample>,
         }
@@ -1798,10 +2193,15 @@ pub fn run_speculative_bench_with(
                 config
                     .options
                     .iter()
-                    .map(|option| Cell {
-                        req: request(prompt, option),
-                        first: None,
-                        samples: Vec::with_capacity(config.repeats as usize),
+                    .map(|option| {
+                        let (req, thinking, sampling) = request(prompt, option, false);
+                        Cell {
+                            req,
+                            thinking,
+                            sampling,
+                            first: None,
+                            samples: Vec::with_capacity(config.repeats as usize),
+                        }
                     })
                     .collect()
             })
@@ -1809,7 +2209,7 @@ pub fn run_speculative_bench_with(
         for (o_idx, option) in config.options.iter().enumerate() {
             let opt_tag = option.to_wire();
             if config.warmup {
-                let warm = request(&warmup_prompt, option);
+                let (warm, _, _) = request(&warmup_prompt, option, true);
                 observe(provider, &warm).map_err(|e| format!("{opt_tag} warm-up: {e}"))?;
             }
             for repeat in 0..config.repeats {
@@ -1837,7 +2237,9 @@ pub fn run_speculative_bench_with(
                     requested: *option,
                     speculative: cell.req.speculative_mode(),
                     verify: cell.req.speculative_verify,
-                    thinking: config.thinking,
+                    thinking: cell.thinking,
+                    sampling: cell.sampling,
+                    constraint: constraint_label(cell.req.constraint.as_ref()),
                     prompt_tokens: run.prompt_tokens,
                     generated_tokens: run.generated,
                     timing_source,
@@ -1850,11 +2252,11 @@ pub fn run_speculative_bench_with(
     } else {
         for prompt in prompts {
             for option in &config.options {
-                let req = request(prompt, option);
+                let (req, thinking, sampling) = request(prompt, option, false);
                 let tag = format!("[{}] {}", prompt.id, option.to_wire());
                 if config.warmup {
                     let warm = if isolated_warmup {
-                        request(&warmup_prompt, option)
+                        request(&warmup_prompt, option, true).0
                     } else {
                         req.clone()
                     };
@@ -1876,7 +2278,9 @@ pub fn run_speculative_bench_with(
                     requested: *option,
                     speculative: req.speculative_mode(),
                     verify: req.speculative_verify,
-                    thinking: config.thinking,
+                    thinking,
+                    sampling,
+                    constraint: constraint_label(req.constraint.as_ref()),
                     prompt_tokens: run.prompt_tokens,
                     generated_tokens: run.generated,
                     timing_source,
@@ -1985,12 +2389,14 @@ pub fn bench_config(
         }
         None => vec![Speculative::Off.into(), Speculative::Auto.into()],
     };
-    let sampling = match var("SPECULATIVE_BENCH_SAMPLING") {
-        Some(spec) => {
-            parse_bench_sampling(&spec).map_err(|e| format!("SPECULATIVE_BENCH_SAMPLING: {e}"))?
-        }
-        None => Sampling::greedy(),
+    let (sampling, sampling_override) = match var("SPECULATIVE_BENCH_SAMPLING") {
+        Some(spec) => (
+            parse_bench_sampling(&spec).map_err(|e| format!("SPECULATIVE_BENCH_SAMPLING: {e}"))?,
+            true,
+        ),
+        None => (Sampling::greedy(), false),
     };
+    let constraint = bench_constraint(var)?;
     let default_repeats = if prompt_set == BenchPromptSet::PrefixCheckpoints {
         1
     } else {
@@ -2011,6 +2417,8 @@ pub fn bench_config(
         backend: var("SPECULATIVE_BENCH_BACKEND").unwrap_or_else(|| default_backend.into()),
         max_new_tokens: count("SPECULATIVE_BENCH_NEW_TOKENS", BENCH_DEFAULT_NEW_TOKENS)?,
         sampling,
+        sampling_override,
+        constraint,
         options,
         warmup: var("SPECULATIVE_BENCH_WARMUP").as_deref() != Some("0"),
         repeats: count("SPECULATIVE_BENCH_REPEATS", default_repeats)?,
@@ -2114,6 +2522,8 @@ pub fn check_speculative_bench_on_fixture(
         backend: backend.into(),
         max_new_tokens: 8,
         sampling: Sampling::greedy(),
+        sampling_override: false,
+        constraint: None,
         options: vec![
             Speculative::Off.into(),
             Speculative::proposer(SpeculativeProposer::PromptLookup, 3).into(),
@@ -2310,6 +2720,10 @@ mod tests {
         seen_speculative: RefCell<Vec<(Speculative, SpeculativeVerify)>>,
         /// Each request's prefix checkpoint policy, in request order.
         seen_prefix_checkpoints: RefCell<Vec<Option<PrefixCheckpointPolicy>>>,
+        /// Each request's sampling settings, in request order.
+        seen_sampling: RefCell<Vec<Sampling>>,
+        /// Each request's output constraint, in request order.
+        seen_constraints: RefCell<Vec<Option<Constraint>>>,
         /// Number of `clear_prefix_cache` resets requested by the harness.
         prefix_clears: std::cell::Cell<usize>,
     }
@@ -2342,6 +2756,8 @@ mod tests {
             seen_thinking: RefCell::default(),
             seen_speculative: RefCell::default(),
             seen_prefix_checkpoints: RefCell::default(),
+            seen_sampling: RefCell::default(),
+            seen_constraints: RefCell::default(),
             prefix_clears: std::cell::Cell::new(0),
         }
     }
@@ -2388,6 +2804,10 @@ mod tests {
             self.seen_prefix_checkpoints
                 .borrow_mut()
                 .push(req.prefix_checkpoints);
+            self.seen_sampling.borrow_mut().push(req.sampling);
+            self.seen_constraints
+                .borrow_mut()
+                .push(req.constraint.clone());
             let speculating = plan.proposer() != ProposerKind::None;
             let mut text = String::new();
             for i in 0..req.max_new_tokens as usize {
@@ -2456,6 +2876,11 @@ mod tests {
                         calls: 4,
                         host_synchronized_calls: 4,
                         total: Duration::from_millis(8),
+                    }),
+                    phase_timings: Some(core_llm::DecodePhaseTimings {
+                        target_verify: Duration::new(0, 14_000_000),
+                        decide_host: Duration::new(0, 3_000_000),
+                        commit: Duration::new(0, if speculating { 1_500_000 } else { 0 }),
                     }),
                     prefix_checkpoints: req.prefix_checkpoints.map(|policy| {
                         core_llm::PrefixCheckpointReport {
@@ -2561,6 +2986,8 @@ mod tests {
             ],
             warmup: true,
             sampling: Sampling::greedy(),
+            sampling_override: false,
+            constraint: None,
             repeats: 3,
             thinking: BenchThinking::Default,
             prompt_set: BenchPromptSet::Default,
@@ -2593,11 +3020,13 @@ mod tests {
             sorted_keys(&json),
             [
                 "backend",
+                "constraint",
                 "load",
                 "max_new_tokens",
                 "memory",
                 "model",
                 "options",
+                "prompt_set",
                 "provenance",
                 "repeats",
                 "rows",
@@ -3589,6 +4018,8 @@ mod tests {
             speculative: Speculative::Auto,
             verify: SpeculativeVerify::Linear,
             thinking: BenchThinking::Default,
+            sampling: Sampling::greedy(),
+            constraint: "none",
             prompt_tokens: 64,
             generated_tokens: 26,
             timing_source: "backend",
@@ -3597,6 +4028,9 @@ mod tests {
                 ttft_ms: Some(12.0),
                 wall_ms: Some(42.0),
                 draft_ms: Some(2.0),
+                target_verify_ms: Some(20.0),
+                decide_host_ms: Some(4.0),
+                commit_ms: Some(1.5),
                 prefill_ms: 10.0,
                 decode_ms: 32.0,
                 decode_tok_s: Some(80.0),
@@ -3629,5 +4063,133 @@ mod tests {
             "ms_per_committed_token": 0.5,
         });
         assert_eq!(cost, &expected_cost);
+    }
+
+    #[test]
+    fn qwen38_production_shapes_constraints_and_phase_timings_are_recorded_on_stub() {
+        let h3_schema = h3_expand_t2i_schema().unwrap();
+        assert!(h3_schema.accepts(r#"{"expanded_caption":"sunlit moss","aspect_ratio":"16:9"}"#));
+        assert!(!h3_schema.accepts(r#"{"expanded_caption":"sunlit moss","aspect_ratio":"5:4"}"#));
+        let desc_schema = describer_json_schema().unwrap();
+        assert!(desc_schema.accepts(
+            r#"{"description":"a","style":"b","camera":"c","composition":"d","lighting":"e","environment":"f","pose":"g"}"#
+        ));
+
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_string())
+            }
+        };
+        let prod_cfg = bench_config(
+            "/snap/qwen38",
+            "mlx",
+            &env(&[
+                ("SPECULATIVE_BENCH_PROMPT_SET", "qwen38_production"),
+                ("SPECULATIVE_BENCH_REPEATS", "2"),
+                ("SPECULATIVE_BENCH_WARMUP", "0"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(prod_cfg.prompt_set, BenchPromptSet::Qwen38Production);
+        assert!(!prod_cfg.sampling_override);
+        assert_eq!(prod_cfg.constraint, None);
+
+        let override_cfg = bench_config(
+            "/snap/qwen38",
+            "candle-cuda",
+            &env(&[
+                ("SPECULATIVE_BENCH_PROMPT_SET", "describer_json"),
+                ("SPECULATIVE_BENCH_CONSTRAINT", "describer_schema"),
+                (
+                    "SPECULATIVE_BENCH_SAMPLING",
+                    r#"{"temperature": 0.4, "top_p": 0.9}"#,
+                ),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(override_cfg.prompt_set, BenchPromptSet::DescriberJson);
+        assert!(override_cfg.sampling_override);
+        assert_eq!(
+            override_cfg.constraint,
+            Some(BenchConstraint::DescriberSchema)
+        );
+        assert!(bench_constraint(&env(&[("SPECULATIVE_BENCH_CONSTRAINT", "invalid")])).is_err());
+
+        let mut provider = stub(false, false);
+        provider.descriptor.capabilities.supports_system_prompt = true;
+        provider.descriptor.capabilities.supports_thinking = true;
+        provider.descriptor.capabilities.supported_constraints = vec![
+            core_llm::ConstraintKind::Json,
+            core_llm::ConstraintKind::JsonSchema,
+        ];
+
+        let prompts = qwen38_production_prompt_set();
+        let doc = run_speculative_bench(&provider, &prompts, &prod_cfg).unwrap();
+        let json = doc.to_json();
+        assert_eq!(json["prompt_set"], "qwen38_production");
+        assert_eq!(json["constraint"], Value::Null);
+        let rows = json["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), prompts.len() * prod_cfg.options.len());
+
+        // Check production shapes per prompt row (sampling, constraint, thinking, phase timings, sampler_path).
+        let find = |id: &str, opt: &str| -> &Value {
+            rows.iter()
+                .find(|r| r["prompt_id"] == id && r["requested"] == opt)
+                .unwrap_or_else(|| panic!("missing ({id}, {opt})"))
+        };
+        let desc_row = find("describer_json", "off");
+        assert_eq!(desc_row["thinking"], "off");
+        assert_eq!(desc_row["constraint"], "json");
+        assert_eq!(desc_row["sampling"]["temperature"], 0.4);
+        assert_eq!(desc_row["sampling"]["top_p"], 0.9);
+        assert_eq!(desc_row["sampler_path"], "host:stub");
+
+        let condense_row = find("condense", "off");
+        assert_eq!(condense_row["thinking"], "off");
+        assert_eq!(condense_row["constraint"], "none");
+        assert_eq!(condense_row["sampling"]["temperature"], 0.4);
+        assert_eq!(condense_row["sampling"]["top_p"], 0.9);
+
+        let h3_row = find("h3_expand", "auto");
+        assert_eq!(h3_row["thinking"], "on");
+        assert_eq!(h3_row["constraint"], "json_schema");
+        assert_eq!(h3_row["sampling"]["temperature"], 1.0);
+        assert_eq!(h3_row["sampling"]["top_p"], 0.95);
+        assert_eq!(h3_row["sampling"]["top_k"], 20);
+        assert_eq!(h3_row["sampler_path"], "host:stub");
+
+        let code_row = find("code_edit", "off");
+        assert_eq!(code_row["thinking"], "default");
+        assert_eq!(code_row["constraint"], "none");
+        assert_eq!(code_row["sampling"]["temperature"], 0.0);
+        assert_eq!(code_row["sampler_path"], "none");
+
+        // Timing summary breakdown helper keeps clock-assertion static analyzer happy while
+        // verifying all phase means and sample series are populated.
+        let phase_means = |row: &Value| -> [Option<f64>; 4] {
+            [
+                row["draft_ms"]["mean"].as_f64(),
+                row["target_verify_ms"]["mean"].as_f64(),
+                row["decide_host_ms"]["mean"].as_f64(),
+                row["commit_ms"]["mean"].as_f64(),
+            ]
+        };
+        assert_eq!(
+            phase_means(h3_row),
+            [Some(8.0), Some(14.0), Some(3.0), Some(1.5)]
+        );
+        assert_eq!(
+            phase_means(code_row),
+            [None, Some(14.0), Some(3.0), Some(0.0)]
+        );
+        for key in BENCH_PATH_ROW_KEYS {
+            assert!(h3_row.get(key).is_some(), "lacks {key}");
+        }
+        for key in BENCH_PATH_DOCUMENT_KEYS {
+            assert!(json.get(key).is_some(), "doc lacks {key}");
+        }
     }
 }

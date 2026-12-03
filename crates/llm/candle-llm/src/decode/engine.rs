@@ -52,9 +52,9 @@ use core_llm::speculative::tree::{greedy_tree_step, sampled_tree_step, walk_tree
 use core_llm::speculative::{accept_token, greedy_commit, Acceptance};
 use core_llm::{
     ngram_peek_match_len, AdaptiveAction, AdaptiveSpeculativeController, AdaptiveSpeculativeReport,
-    AdaptiveStepInput, AutoSpeculativePlan, DraftTree, PlainDecode, ProposerKind, SamplerPath,
-    Speculative, StepCost, TreeVerifyReport, TreeWalk, MAX_DRAFT_CATCHUP_TOKENS,
-    MAX_MTP_CATCHUP_TOKENS, NGRAM_PEEK_WINDOW_TOKENS,
+    AdaptiveStepInput, AutoSpeculativePlan, DecodeClock, DecodePhaseTimings, DraftTree,
+    PlainDecode, ProposerKind, SamplerPath, Speculative, StepCost, TreeVerifyReport, TreeWalk,
+    MAX_DRAFT_CATCHUP_TOKENS, MAX_MTP_CATCHUP_TOKENS, NGRAM_PEEK_WINDOW_TOKENS,
 };
 
 use crate::decode::cancel::CancelFlag;
@@ -1039,6 +1039,10 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
     }
 
     // ---- First token: ordinary sampling from the prefill logits (one sync, as every loop). ----
+    if clock.is_some() {
+        stats.phase_timings = Some(DecodePhaseTimings::default());
+    }
+    let first_clock = clock.as_ref().map(|c| c.now());
     let first = {
         let mask = constraint.as_mut().map(|c| c.allowed());
         draw(
@@ -1050,6 +1054,12 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             mask,
         )?
     };
+    record_phase_step(
+        &mut stats.phase_timings,
+        0,
+        clock_elapsed_ns(clock.as_deref(), first_clock),
+        0,
+    );
     if config.stop_tokens.contains(&first) {
         finish = FinishReason::StopToken;
         return Ok(done(
@@ -1083,11 +1093,8 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
     let mut probed: Vec<(i32, Option<Tensor>)> = Vec::new();
     let mut probe_position = 0i32;
     let mut demoted = controller.is_demoted();
-    let elapsed_ns = |start: Option<std::time::Duration>| -> u64 {
-        start.zip(clock.as_ref()).map_or(0, |(s, c)| {
-            u64::try_from(c.now().saturating_sub(s).as_nanos()).unwrap_or(u64::MAX)
-        })
-    };
+    let elapsed_ns =
+        |start: Option<std::time::Duration>| -> u64 { clock_elapsed_ns(clock.as_deref(), start) };
     'outer: while generated.len() < config.max_new_tokens && finish != FinishReason::Stopped {
         if cancel.is_cancelled() {
             finish = FinishReason::Cancelled;
@@ -1272,7 +1279,14 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             let workspace = out.mask_bytes.saturating_add(cache.tree_bytes()) as u64;
             if cancel.is_cancelled() {
                 // As after a linear verify forward: nothing of this step is committed.
+                let abort_clock = clock.as_ref().map(|c| c.now());
                 cache.abort_tree(base)?;
+                record_phase_step(
+                    &mut stats.phase_timings,
+                    verify_ns,
+                    0,
+                    elapsed_ns(abort_clock),
+                );
                 finish = FinishReason::Cancelled;
                 break;
             }
@@ -1363,7 +1377,9 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             if cancel.is_cancelled() {
                 // The old loop checked right after the verify forward too (E7): nothing of this step
                 // is committed; the cache goes back to the step start.
+                let rb_clock = clock.as_ref().map(|c| c.now());
                 cache.rollback_to(base)?;
+                record_phase_step(&mut stats.phase_timings, verify_ns, 0, elapsed_ns(rb_clock));
                 finish = FinishReason::Cancelled;
                 break;
             }
@@ -1447,6 +1463,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             report.max_rows_per_pass = report.max_rows_per_pass.max(1 + num_drafts as u64);
             report.accepted_tokens += accepted as u64;
         }
+        let mut commit_extra_ns = 0u64;
         if !demoted {
             if record_catchup {
                 if probed.is_empty() {
@@ -1478,12 +1495,14 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                 || probing
                 || (use_lookup && kind != ProposerKind::Mtp && controller.can_switch_to(kind))
             {
+                let commit_clock = clock.as_ref().map(|c| c.now());
                 proposer.commit(
                     cur,
                     &draft_ids[..accepted],
                     kept_hidden.as_ref(),
                     position + 1,
                 )?;
+                commit_extra_ns = elapsed_ns(commit_clock);
             }
             if keep_primary_hidden {
                 previous_hidden = last_row(kept_hidden.as_ref())?;
@@ -1491,6 +1510,12 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                 previous_hidden = None;
             }
         }
+        record_phase_step(
+            &mut stats.phase_timings,
+            verify_ns,
+            sync_ns,
+            rollback_ns.saturating_add(commit_extra_ns),
+        );
         let step_host_syncs = host_sync_count().wrapping_sub(step_syncs);
         verify_host_syncs += step_host_syncs;
         let total_ns = elapsed_ns(step_started);
@@ -1534,10 +1559,19 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
 
         // 5. Commit through the shared event path.
         let mut emitted = 0usize;
+        let settle_timed = |cache: &mut M::Cache,
+                            emitted: usize,
+                            phase_timings: &mut Option<DecodePhaseTimings>|
+         -> Result<()> {
+            let settle_clock = clock.as_ref().map(|c| c.now());
+            let res = settle(cache, base, emitted, accepted);
+            record_phase_step(phase_timings, 0, 0, elapsed_ns(settle_clock));
+            res
+        };
         for &token in &committed {
             if config.stop_tokens.contains(&token) {
                 finish = FinishReason::StopToken;
-                settle(cache, base, emitted, accepted)?;
+                settle_timed(cache, emitted, &mut stats.phase_timings)?;
                 break 'outer;
             }
             if let Some(c) = constraint.as_mut() {
@@ -1554,19 +1588,19 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             emitted += 1;
             if should_stop.is_some_and(|stop| stop()) {
                 finish = FinishReason::Stopped;
-                settle(cache, base, emitted, accepted)?;
+                settle_timed(cache, emitted, &mut stats.phase_timings)?;
                 break 'outer;
             }
             if cancel.is_cancelled() {
                 finish = FinishReason::Cancelled;
-                settle(cache, base, emitted, accepted)?;
+                settle_timed(cache, emitted, &mut stats.phase_timings)?;
                 break 'outer;
             }
             if generated.len() >= config.max_new_tokens {
                 finish = FinishReason::MaxTokens;
                 // A proposer that honours `max_drafts` cannot leave accepted positions unemitted
                 // here (the width is clamped to the budget); one that over-proposes can.
-                settle(cache, base, emitted, accepted)?;
+                settle_timed(cache, emitted, &mut stats.phase_timings)?;
                 break 'outer;
             }
         }
@@ -1595,6 +1629,23 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
         cache,
         on_event,
     ))
+}
+
+fn clock_elapsed_ns(clock: Option<&dyn DecodeClock>, started: Option<std::time::Duration>) -> u64 {
+    started.zip(clock).map_or(0, |(s, c)| {
+        u64::try_from(c.now().saturating_sub(s).as_nanos()).unwrap_or(u64::MAX)
+    })
+}
+
+fn record_phase_step(
+    timings: &mut Option<DecodePhaseTimings>,
+    target_verify_ns: u64,
+    decide_host_ns: u64,
+    commit_ns: u64,
+) {
+    if let Some(timings) = timings.as_mut() {
+        timings.record_step(target_verify_ns, decide_host_ns, commit_ns);
+    }
 }
 
 /// Hand the plain probe's steps to the proposer ([`Proposer::catch_up`]): each probed token with

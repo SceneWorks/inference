@@ -156,7 +156,15 @@ PATHS_SCHEMA = "sceneworks.decode-speedups.paths/1"
 RUNS = ("epic", "baseline")
 FORMATS = ("bf16", "q8", "q4", "nvfp4")
 THINKING = ("default", "off", "on", "xhigh", "medium", "low")
-PROMPT_SETS = ("default", "prefix_checkpoints")
+PROMPT_SETS = (
+    "default",
+    "prefix_checkpoints",
+    "qwen38_production",
+    "describer_json",
+    "condense",
+    "h3_expand",
+)
+CONSTRAINTS = ("none", "json", "describer_schema", "h3_expand_schema")
 PREFIX_CHECKPOINTS = ("off", "auto")
 DEFAULT_PROCESS_REPEATS = 3
 CANDLE_SWITCHES = (
@@ -201,6 +209,7 @@ ROW_KEYS = {
     "without_mtp",
     "memory_cap_gib",
     "prompt_set",
+    "constraint",
     "prefix_checkpoints",
 }
 ROW_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
@@ -524,6 +533,15 @@ def plan_row(
         knobs["SPECULATIVE_BENCH_PROMPT_SET"] = prompt_set
         if prompt_set != "default":
             epic_only.append("prompt_set")
+    if "constraint" in row:
+        constraint = _text(row["constraint"], f"{tag}: constraint")
+        if constraint not in CONSTRAINTS:
+            raise MatrixError(
+                f"{tag}: constraint must be one of {list(CONSTRAINTS)}, got {constraint!r}"
+            )
+        knobs["SPECULATIVE_BENCH_CONSTRAINT"] = constraint
+        if constraint != "none":
+            epic_only.append("constraint")
     if "prefix_checkpoints" in row:
         checkpoints = _text(row["prefix_checkpoints"], f"{tag}: prefix_checkpoints")
         if checkpoints not in PREFIX_CHECKPOINTS:
@@ -535,7 +553,8 @@ def plan_row(
     if "baseline" in runs and epic_only:
         raise MatrixError(
             f"{tag}: {epic_only} cannot run on the pre-epic baseline (no draft models, companion "
-            "heads, prefix cache or prefix checkpoints there); give the row runs [\"epic\"]"
+            "heads, prefix cache, custom prompt sets, constraints or prefix checkpoints there); "
+            'give the row runs ["epic"]'
         )
 
     switches = row.get("switches", {})
@@ -1595,6 +1614,7 @@ def document_config(process: Process) -> dict[str, Any]:
     """What must be equal for two documents' timings to be compared."""
     doc = process.document
     provenance = doc.get("provenance") or {}
+    env = process.row_entry.get("env") or {}
     return {
         "model": doc.get("model"),
         "snapshot": process.label.get("snapshot_identity"),
@@ -1611,6 +1631,8 @@ def document_config(process: Process) -> dict[str, Any]:
             name: (value or {}).get("env")
             for name, value in (provenance.get("switches") or {}).items()
         },
+        "prompt_set": doc.get("prompt_set") or env.get("SPECULATIVE_BENCH_PROMPT_SET") or "default",
+        "constraint": doc.get("constraint") or env.get("SPECULATIVE_BENCH_CONSTRAINT") or "none",
         "prefix_checkpoints": _prefix_checkpoints_mode(process),
         "prompts": sorted({(r.get("prompt_id"), r.get("class")) for r in doc.get("rows") or []}),
     }
@@ -2096,17 +2118,25 @@ def _token_identity(
     documents without a digest, and non-greedy sampling, are not judged."""
     checked, mismatches = 0, []
     for on, off, _ in pairs:
-        temperature = (on[0].document.get("sampling") or {}).get("temperature")
-        # Greedy exactly as the runtime defines it (`Sampling::is_greedy`: temperature <= 0);
-        # a missing or non-numeric temperature is not judged.
-        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
-            continue
-        if temperature > 0.0:
-            continue
         by_cell: dict[tuple[str, str], dict[str, list[str]]] = {}
+        non_greedy: set[tuple[str, str]] = set()
         for side, processes in (("on", on), ("off", off)):
             for process in processes:
+                doc_sampling = process.document.get("sampling")
+                doc_sampling = doc_sampling if isinstance(doc_sampling, dict) else {}
                 for (prompt_id, option), row in rows_by_key(process)[0].items():
+                    row_sampling = row.get("sampling")
+                    sampling = row_sampling if isinstance(row_sampling, dict) else doc_sampling
+                    temperature = sampling.get("temperature")
+                    # Greedy exactly as the runtime defines it (`Sampling::is_greedy`: temperature <= 0);
+                    # a missing, non-numeric, or positive per-row/document temperature is not judged.
+                    if (
+                        isinstance(temperature, bool)
+                        or not isinstance(temperature, (int, float))
+                        or temperature > 0.0
+                    ):
+                        non_greedy.add((prompt_id, option))
+                        continue
                     digest = row.get("token_digest")
                     if isinstance(digest, str):
                         label = f"{process.campaign}/{process.row}:{side}"
@@ -2114,6 +2144,8 @@ def _token_identity(
                             label
                         )
         for (prompt_id, option), digests in sorted(by_cell.items()):
+            if (prompt_id, option) in non_greedy:
+                continue
             checked += 1
             if len(digests) > 1:
                 mismatches.append(
@@ -2407,6 +2439,107 @@ def _adaptive_telemetry(processes: list[Process], prompt_id: str, option: str) -
     return _summarize_adaptive_blocks(blocks)
 
 
+_PHASE_TIMING_FIELDS = (
+    "draft_ms",
+    "target_verify_ms",
+    "decide_host_ms",
+    "commit_ms",
+)
+
+
+def _row_phase_timings(
+    row: dict[str, Any], samples: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Extract phase timing means (`draft_ms`, `target_verify_ms`, `decide_host_ms`, `commit_ms`)
+    and `sampler_path` from one document row (or its context-filtered `samples`)."""
+    raw_samples = row.get("samples") or []
+    selected = samples if samples is not None else raw_samples
+    out: dict[str, Any] = {}
+    for field in _PHASE_TIMING_FIELDS:
+        vals = [v for v in (_number(s.get(field)) for s in selected) if v is not None]
+        if vals:
+            out[field] = _mean(vals)
+        elif samples is None or len(selected) == len(raw_samples):
+            out[field] = _number((row.get(field) or {}).get("mean"))
+        else:
+            out[field] = None
+    sampler = row.get("sampler_path")
+    if not isinstance(sampler, str) or not sampler:
+        sampler = row.get("sampler")
+    out["sampler_path"] = sampler if isinstance(sampler, str) and sampler else None
+    return out
+
+
+def _process_phase_summary(
+    processes: list[Process], prompt_id: str, option: str
+) -> dict[str, Any] | None:
+    """Mean phase timing breakdown and distinct sampler paths across `processes` for one cell."""
+    per_proc = []
+    samplers: set[str] = set()
+    constraints: set[str] = set()
+    for process in processes:
+        table, _ = rows_by_key(process)
+        row = table.get((prompt_id, option))
+        if not row:
+            continue
+        metrics = _row_phase_timings(row)
+        per_proc.append(metrics)
+        if metrics["sampler_path"]:
+            samplers.add(metrics["sampler_path"])
+        if isinstance(row.get("constraint"), str) and row.get("constraint"):
+            constraints.add(row["constraint"])
+    if not per_proc:
+        return None
+    summary: dict[str, Any] = {
+        field: _mean([m[field] for m in per_proc if m[field] is not None])
+        for field in _PHASE_TIMING_FIELDS
+    }
+    if all(summary[field] is None for field in _PHASE_TIMING_FIELDS) and not samplers:
+        return None
+    summary["sampler_paths"] = sorted(samplers)
+    if constraints:
+        summary["constraints"] = sorted(constraints)
+    return summary
+
+
+def phase_timing_summaries(groups: dict[tuple[str, str], list[Process]]) -> list[dict[str, Any]]:
+    """Per-cell decode-phase timing and `sampler_path` summary across epic processes (SW-7352)."""
+    out: list[dict[str, Any]] = []
+    for (_, _), processes in sorted(groups.items()):
+        epic = sorted((p for p in processes if p.run == "epic"), key=lambda p: p.index)
+        if not epic:
+            continue
+        config = document_config(epic[0])
+        backend = epic[0].document.get("backend")
+        model = family_label(epic[0])
+        tier = row_tier(epic[0])
+        row_label = f"{epic[0].campaign}/{epic[0].row}"
+        for prompt_id, prompt_class in config["prompts"]:
+            for option in config["options"]:
+                summary = _process_phase_summary(epic, prompt_id, option)
+                if not summary or all(summary[f] is None for f in _PHASE_TIMING_FIELDS):
+                    continue
+                first_row = rows_by_key(epic[0])[0].get((prompt_id, option)) or {}
+                out.append(
+                    {
+                        "backend": backend,
+                        "model": model,
+                        "tier": tier,
+                        "row": row_label,
+                        "prompt_id": prompt_id,
+                        "class": prompt_class,
+                        "option": option,
+                        "prompt_set": config["prompt_set"],
+                        "sampling": first_row.get("sampling") or epic[0].document.get("sampling"),
+                        "constraint": first_row.get("constraint") or config["constraint"],
+                        "decode_tok_s": _mean(metric_values(epic, prompt_id, option, "decode_tok_s")),
+                        "wall_ms": _mean(metric_values(epic, prompt_id, option, "wall_ms")),
+                        **summary,
+                    }
+                )
+    return out
+
+
 def _row_ratio_mean(processes: list[Process], prompt_id: str, option: str, field: str) -> float | None:
     vals = []
     for process in processes:
@@ -2504,6 +2637,10 @@ def adaptive_speculative_paired(
                     "peak_memory_bytes": {
                         "auto": series(metric_values(epic, prompt_id, "auto", "peak_memory_bytes")),
                         "off": series(metric_values(epic, prompt_id, "off", "peak_memory_bytes")),
+                    },
+                    "phase_timings": {
+                        "auto": _process_phase_summary(epic, prompt_id, "auto"),
+                        "off": _process_phase_summary(epic, prompt_id, "off"),
                     },
                     "adaptive_speculative": _adaptive_telemetry(epic, prompt_id, "auto"),
                 }
@@ -2737,6 +2874,23 @@ def markdown_report(report: dict[str, Any]) -> str:
                     f"{_cmp_adaptive(vba['wall_ms'], 1)} | {_cmp_adaptive(vba['ttft_ms'], 1)} | "
                     f"{_cmp_adaptive(vba['decode_tok_s'], 2)} |"
                 )
+    if report.get("phase_timings"):
+        lines += [
+            "",
+            "## Decode phase timings (SW-7352)",
+            "",
+            "| backend | tier | row | prompt | option | constraint | sampler | decode tok/s | wall ms | draft ms | target verify ms | decide host ms | commit ms |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        ]
+        for item in report["phase_timings"]:
+            samplers = ",".join(item.get("sampler_paths") or []) or "—"
+            lines.append(
+                f"| {item['backend']} | {item['tier']} | {item['row']} | {item['prompt_id']} | "
+                f"`{item['option']}` | {item.get('constraint') or 'none'} | {samplers} | "
+                f"{_fmt(item.get('decode_tok_s'), 2)} | {_fmt(item.get('wall_ms'), 1)} | "
+                f"{_fmt(item.get('draft_ms'), 2)} | {_fmt(item.get('target_verify_ms'), 2)} | "
+                f"{_fmt(item.get('decide_host_ms'), 2)} | {_fmt(item.get('commit_ms'), 2)} |"
+            )
     if report.get("incomplete"):
         lines += [
             "",
@@ -2911,6 +3065,7 @@ def compare_campaigns(
         "defaults": defaults,
         "prefix_checkpoints": prefix_checkpoints_paired(groups, max_noise),
         "adaptive_speculative": adaptive_speculative_paired(groups, max_noise),
+        "phase_timings": phase_timing_summaries(groups),
         "incomplete": incomplete,
         "notes": notes,
     }
@@ -2923,7 +3078,7 @@ def compare_campaigns(
 # own document (the in-process pair); rows that measured the same target, tier and context in one
 # host session (a DSpine process and a DFlash2 process, say) meet through those `off` ratios.
 
-_TIERS = re.compile(r"q\d+|bf16|nvfp4")
+_TIERS = re.compile(r"(?:candle-)?(?P<tier>q\d+|bf16|nvfp4)(?:-full)?")
 
 
 def path_label(row: dict[str, Any]) -> str:
@@ -2947,13 +3102,14 @@ def path_label(row: dict[str, Any]) -> str:
 
 def row_tier(process: Process) -> str:
     """The target's tier: the load-time format, else (a prepared snapshot loaded as stored) the
-    snapshot's tier folder (``…/q4``), else ``bf16``."""
+    snapshot's tier folder (``…/q4``, ``…/q8-full``, ``…/candle-q8-full``), else ``bf16``."""
     fmt = process.row_entry.get("format") or "bf16"
     if fmt != "bf16":
         return fmt
     path = str((process.row_entry.get("snapshot") or {}).get("path") or "")
     leaf = re.split(r"[/\\]", path.rstrip("/\\"))[-1] if path else ""
-    return leaf if _TIERS.fullmatch(leaf) else "bf16"
+    matched = _TIERS.fullmatch(leaf)
+    return matched.group("tier") if matched else "bf16"
 
 
 def _mean(values: list[float]) -> float | None:
@@ -2995,7 +3151,8 @@ def path_measurement(row: dict[str, Any], context: str) -> dict[str, Any] | None
     draft_time = row.get("draft_time") or {}
     tree = row.get("tree_verify") or {}
     decode_ms = _mean(values("decode_ms"))
-    draft_ms = _mean(values("draft_ms"))
+    phase = _row_phase_timings(row, samples)
+    draft_ms = phase["draft_ms"]
     added = [
         peak - before
         for peak, before in (
@@ -3014,6 +3171,10 @@ def path_measurement(row: dict[str, Any], context: str) -> dict[str, Any] | None
         "accepted_per_tree_pass": _number(tree.get("accepted_per_tree_pass")),
         "rows_per_pass": _number(tree.get("rows_per_pass")),
         "draft_ms": draft_ms,
+        "target_verify_ms": phase["target_verify_ms"],
+        "decide_host_ms": phase["decide_host_ms"],
+        "commit_ms": phase["commit_ms"],
+        "sampler_path": phase["sampler_path"],
         "draft_ms_per_pass": _number(draft_time.get("per_call_ms")),
         "draft_share_of_decode": draft_ms / decode_ms if draft_ms is not None and decode_ms else None,
         "draft_time_host_synchronized": (
@@ -3063,7 +3224,8 @@ def paths_report(directories: list[Path]) -> dict[str, Any]:
                 "thinking": (document.get("thinking") or {}).get("setting"),
                 "sampling": document.get("sampling"),
                 "prefix_cache_bytes": env.get("SPECULATIVE_BENCH_PREFIX_CACHE_BYTES", "0"),
-                "prompt_set": env.get("SPECULATIVE_BENCH_PROMPT_SET", "default"),
+                "prompt_set": document.get("prompt_set") or env.get("SPECULATIVE_BENCH_PROMPT_SET", "default"),
+                "constraint": document.get("constraint") or env.get("SPECULATIVE_BENCH_CONSTRAINT", "none"),
                 "prefix_checkpoints": _prefix_checkpoints_mode(process) or "default",
             }
             load = document.get("load") or {}
@@ -3172,10 +3334,21 @@ def summarize_paths(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         "tokens_per_pass",
                         "accepted_per_tree_pass",
                         "rows_per_pass",
+                        "draft_ms",
+                        "target_verify_ms",
+                        "decide_host_ms",
+                        "commit_ms",
                         "draft_ms_per_pass",
                         "draft_share_of_decode",
                     )
                 },
+                "sampler_paths": sorted(
+                    {
+                        str(e["measurement"]["sampler_path"])
+                        for e in bucket
+                        if e["measurement"].get("sampler_path")
+                    }
+                ),
                 "draft_time_host_synchronized": all(
                     e["measurement"]["draft_time_host_synchronized"] is not False for e in bucket
                 ),
@@ -3284,9 +3457,15 @@ def paths_markdown(report: dict[str, Any]) -> str:
     tables: dict[str, list[dict[str, Any]]] = {}
     for entry in report["summary"]:
         group = entry["group"]
+        shape_suffix = []
+        if group.get("prompt_set", "default") != "default":
+            shape_suffix.append(f"prompt_set {group['prompt_set']}")
+        if group.get("constraint", "none") != "none":
+            shape_suffix.append(f"constraint {group['constraint']}")
         title = (
             f"{group['backend']} · {group['model']} · {group['tier']} · {entry['context']} context · "
             f"{group['max_new_tokens']} tokens · thinking {group['thinking']}"
+            + (f" · {' · '.join(shape_suffix)}" if shape_suffix else "")
         )
         tables.setdefault(title, []).append(entry)
     for title, rows in tables.items():
@@ -3363,6 +3542,24 @@ def paths_markdown(report: dict[str, Any]) -> str:
                     f"{_fmt(ad.get('initial_depth'), 1)} -> {_fmt(ad.get('final_depth'), 1)} | "
                     f"{_fmt(ad.get('depth_changes'), 1)} | {_fmt(ad.get('proposer_switches'), 1)} | "
                     f"{ms_tok} | {plain_r} |"
+                )
+        if any(
+            any(r.get(f) is not None for f in _PHASE_TIMING_FIELDS) or r.get("sampler_paths")
+            for r in rows
+        ):
+            lines += [
+                "",
+                "### Decode phase timings",
+                "",
+                "| path | sampler | draft ms | target verify ms | decide host ms | commit ms |",
+                "|---|---|---|---|---|---|",
+            ]
+            for row in rows:
+                samplers = ",".join(row.get("sampler_paths") or []) or "—"
+                lines.append(
+                    f"| {row['path']} | {samplers} | {_fmt(row.get('draft_ms'), 2)} | "
+                    f"{_fmt(row.get('target_verify_ms'), 2)} | {_fmt(row.get('decide_host_ms'), 2)} | "
+                    f"{_fmt(row.get('commit_ms'), 2)} |"
                 )
     if report["auto_inputs"]:
         lines += [
