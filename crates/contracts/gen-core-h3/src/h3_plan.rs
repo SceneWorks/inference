@@ -38,6 +38,7 @@ use gen_core::{
     Result, TransformerComponent, VedaRequest,
 };
 
+use crate::h3_image_refmod::request_image_slots;
 use crate::h3_keyframe::{resolve_keyframe_canvas, resolve_keyframe_slots};
 use crate::h3_memory::{
     resolve_request_frames, validate_request_geometry, NativeBackend, NativeRows,
@@ -911,7 +912,8 @@ impl H3RenderPlan {
 
         let streamed_window = H3StreamedWindowPolicy::from_request_memory(req)?;
         let footprint = H3MemoryFootprintSpec::streamed_default(domain, &envelope, false);
-        let ref_tokens: usize = refs
+        let slots = request_image_slots(req)?;
+        let native_tokens: usize = refs
             .iter()
             .map(|r| {
                 let (rw, rh) = reference_vae_size(r.width, r.height);
@@ -920,7 +922,7 @@ impl H3RenderPlan {
             .sum();
 
         Self::build(H3RenderPlanInput {
-            route: if refs.is_empty() {
+            route: if slots.is_empty() {
                 H3RouteKind::ImageT2i
             } else {
                 H3RouteKind::ImageEdit
@@ -934,9 +936,9 @@ impl H3RenderPlan {
             video_shift: 1.0,
             audio_shift: 1.0,
             seed: req.seed.unwrap_or(1),
-            condition_video_tokens: ref_tokens,
+            condition_video_tokens: native_tokens + slots.refmod_tokens(),
             condition_audio_rows: 0,
-            reference_count: refs.len(),
+            reference_count: slots.len(),
             min_generation_area: Some(MIN_GENERATION_AREA_DEFAULT),
             image_sampler: Some(sampler.name().to_owned()),
             image_scheduler: Some(scheduler.name().to_owned()),

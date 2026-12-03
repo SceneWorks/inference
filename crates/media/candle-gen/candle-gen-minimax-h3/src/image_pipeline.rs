@@ -289,9 +289,8 @@ pub fn reference_condition_rows(
 }
 
 /// Seeded standard-normal noise for an edit's per-reference draws, on the host `StdRng` stream
-/// H3 uses: the posterior sample (`stream` 0) and the conditioning augmentation (`stream` 1) of
-/// reference `index`, each its own seed so no two draws share a stream and none disturbs the
-/// generated image's noise.
+/// H3 uses: the posterior sample (`REFERENCE_POSTERIOR_STREAM`) and the conditioning augmentation
+/// (`REFERENCE_AUG_STREAM`) of reference slot `index`, each seeded by `reference_noise_seed`.
 pub fn reference_noise(
     seed: u64,
     stream: u64,
@@ -299,10 +298,7 @@ pub fn reference_noise(
     shape: &[usize],
     device: &Device,
 ) -> Result<Tensor> {
-    let seed = seed
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add(stream.wrapping_mul(1 << 32))
-        .wrapping_add(index as u64 + 1);
+    let seed = candle_gen::gen_core::h3_image::reference_noise_seed(seed, stream, index);
     candle_gen::execution::stream("h3_image_reference_noise", seed);
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let n = shape.iter().product();
