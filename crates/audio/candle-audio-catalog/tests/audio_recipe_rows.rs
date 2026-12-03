@@ -119,10 +119,16 @@ fn audio_routes_close_cleanly_without_stale_missing_render_plan_or_false_image_r
 
     for record in records {
         let route_id = record.route_id;
+        let structure_from_to_feature = record.to_feature_route_structure();
         let structure_from_record = FeatureRouteStructure::from_route_record(record);
         let desc = record.compute_descriptor();
         let planner = provider_registry.render_plan_registration(route_id);
         let structure_from_desc = FeatureRouteStructure::from_descriptor_and_plan(&desc, planner);
+
+        assert_eq!(
+            structure_from_to_feature, structure_from_record,
+            "{route_id}: RouteRecord::to_feature_route_structure() must equal FeatureRouteStructure::from_route_record()"
+        );
 
         // Descriptor-and-plan path and RouteRecord path must agree on audio trajectory flags,
         // R3 bounded-attention support, and pre-load step count.
@@ -222,6 +228,18 @@ fn audio_routes_close_cleanly_without_stale_missing_render_plan_or_false_image_r
         // R3 `bounded_attention` and `head_chunked_attention` apply on audio ONLY where
         // `MemoryStrategy::BoundedAttention` is explicitly implemented (`yue2`).
         let expects_r3 = route_id == "yue2";
+        assert_eq!(
+            structure_from_to_feature.supports_bounded_attention, expects_r3,
+            "{route_id}: to_feature_route_structure().supports_bounded_attention must be true only on yue2"
+        );
+        assert_eq!(
+            structure_from_record.supports_bounded_attention, expects_r3,
+            "{route_id}: from_route_record().supports_bounded_attention must be true only on yue2"
+        );
+        assert_eq!(
+            structure_from_desc.supports_bounded_attention, expects_r3,
+            "{route_id}: from_descriptor_and_plan().supports_bounded_attention must be true only on yue2"
+        );
         for r3_id in [BoundedAttentionFeature::ID, HeadChunkedAttentionFeature::ID] {
             assert_eq!(
                 apps_from_record[r3_id].applicable, expects_r3,
@@ -245,6 +263,11 @@ fn audio_routes_close_cleanly_without_stale_missing_render_plan_or_false_image_r
 
         if expected_diffusion.contains(route_id) {
             retained_ids.insert(route_id);
+            assert!(
+                !structure_from_to_feature.supports_bounded_attention
+                    && !structure_from_record.supports_bounded_attention,
+                "{route_id}: diffusion/flow audio route must have supports_bounded_attention == false"
+            );
             assert!(structure_from_record.supports_audio_denoise_runner());
             assert!(structure_from_record.is_retained_for_eng16_audio_chain_acceptance());
             assert_eq!(

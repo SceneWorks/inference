@@ -70,7 +70,13 @@ pub fn assemble_capabilities_export(
 
     let mut feature_routes = export_feature_routes(catalog.media());
     if let Some(audio) = catalog.audio() {
-        feature_routes.extend(export_feature_routes(audio));
+        for (id, route) in export_feature_routes(audio) {
+            let previous = feature_routes.insert(id, route);
+            debug_assert!(
+                previous.is_none(),
+                "validated RuntimeCatalog must enforce cross-lane feature_route uniqueness"
+            );
+        }
     }
 
     let mut llm_models = BTreeMap::new();

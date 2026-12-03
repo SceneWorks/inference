@@ -2612,15 +2612,7 @@ impl FeatureRouteStructure {
     /// Derive structural route facts purely from a primary [`crate::RouteRecord`] declaration
     /// without any hardcoded model-ID table or string-matching heuristics (`HOOK-4`, `AP5`, `REG-2`).
     pub fn from_route_record(record: &crate::RouteRecord) -> Self {
-        let mut structure = record.to_feature_route_structure();
-        if matches!(record.modality, Modality::Audio | Modality::Vector) {
-            structure.supports_bounded_attention = record
-                .structure
-                .residency
-                .request_memory_strategies
-                .contains(&crate::MemoryStrategy::BoundedAttention);
-        }
-        structure
+        record.to_feature_route_structure()
     }
 
     /// Derive structural route facts from a [`ModelDescriptor`] and its optional pre-load
@@ -2706,12 +2698,18 @@ impl FeatureRouteStructure {
                             }],
                             ..noise_req
                         };
-                        if let Ok(Some(plan)) = (planner.compile)(&base_spec, &sync_req) {
-                            has_render_plan = true;
-                            has_packed_image_trajectory = false;
-                            default_executed_steps = u32::try_from(plan.executed_steps()).ok();
-                            pixel_stride = None;
-                            token_width = None;
+                        match (planner.compile)(&base_spec, &sync_req) {
+                            Ok(Some(plan)) => {
+                                has_render_plan = true;
+                                has_packed_image_trajectory = false;
+                                default_executed_steps = u32::try_from(plan.executed_steps()).ok();
+                                pixel_stride = None;
+                                token_width = None;
+                            }
+                            Ok(None) => {
+                                has_render_plan = false;
+                            }
+                            Err(_) => {}
                         }
                     }
                 }
@@ -8499,9 +8497,11 @@ mod tests {
                 provider_id: route.route_id,
                 compile: compile_fn,
             };
+            let to_feature = route.to_feature_route_structure();
             let from_record = FeatureRouteStructure::from_route_record(&route);
             let from_desc = FeatureRouteStructure::from_descriptor_and_plan(&desc, Some(&planner));
 
+            assert_eq!(to_feature, from_record);
             assert!(from_record.has_render_plan);
             assert!(from_desc.has_render_plan);
             assert!(!from_record.has_packed_image_trajectory);
@@ -8597,5 +8597,44 @@ mod tests {
             synthetic_full_route().audio_recipe_row_classification(),
             None
         );
+
+        // 4. Audio RouteRecord::to_feature_route_structure ignores spatial stride/width even if
+        //    size_floor/codec fields are set, and VideoSync probe returning Ok(None) sets
+        //    has_render_plan = false.
+        let mut audio_with_grid = t2a_route();
+        audio_with_grid.limits.size_floor = crate::SizeFloor::RangeCheckedOnGrid { multiple: 16 };
+        audio_with_grid.structure.latent_codec.pixel_stride = Some(16);
+        audio_with_grid.structure.latent_codec.token_width = Some(64);
+        let guarded = audio_with_grid.to_feature_route_structure();
+        assert_eq!(guarded.pixel_stride, None);
+        assert_eq!(guarded.token_width, None);
+        assert!(!guarded.supports_bounded_attention);
+        assert_eq!(
+            guarded,
+            FeatureRouteStructure::from_route_record(&audio_with_grid)
+        );
+
+        fn vsync_none_compile(
+            _spec: &LoadSpec,
+            req: &GenerationRequest,
+        ) -> Result<Option<RenderPlan>> {
+            if req.conditioning.is_empty() {
+                Err(Error::Unsupported("VideoSync required".into()))
+            } else {
+                Ok(None)
+            }
+        }
+        let vsync_desc_val = vsync_route().compute_descriptor();
+        let vsync_none_planner = RenderPlanRegistration {
+            provider_id: "sample_audio_vsync",
+            compile: vsync_none_compile,
+        };
+        let vsync_none_struct = FeatureRouteStructure::from_descriptor_and_plan(
+            &vsync_desc_val,
+            Some(&vsync_none_planner),
+        );
+        assert!(!vsync_none_struct.has_render_plan);
+        assert_eq!(vsync_none_struct.pixel_stride, None);
+        assert_eq!(vsync_none_struct.token_width, None);
     }
 }
