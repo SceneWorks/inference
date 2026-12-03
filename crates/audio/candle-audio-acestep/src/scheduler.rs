@@ -17,54 +17,48 @@
 //! The Euler update is `x ← x + v·(σ_{k+1} − σ_k)`.
 
 use candle_audio::candle_core::{Result as CandleResult, Tensor};
+use candle_audio::runner::FlowMatchSchedule as SharedFlowMatchSchedule;
 
 /// Turbo's guidance-distilled default shift.
 pub const DEFAULT_SHIFT: f64 = 3.0;
 
-/// The precomputed σ ladder for one denoise run: `steps` shifted sigmas plus the terminal `0.0`.
+/// The precomputed σ ladder for one denoise run: `steps` shifted sigmas plus the terminal `0.0`,
+/// backed by [`candle_audio::runner::FlowMatchSchedule`].
 #[derive(Debug, Clone)]
 pub struct FlowMatchSchedule {
-    sigmas: Vec<f64>,
+    inner: SharedFlowMatchSchedule,
 }
 
 impl FlowMatchSchedule {
     /// Build the schedule for `steps` inference steps with the given flow `shift`
     /// (`shift = 1.0` is the identity map `σ_k = s_k`).
     pub fn new(steps: usize, shift: f64) -> Self {
-        let steps = steps.max(1);
-        let mut sigmas: Vec<f64> = (0..steps)
-            .map(|i| {
-                // linspace(1, 0, steps+1)[i] = 1 − i/steps.
-                let s = 1.0 - (i as f64) / (steps as f64);
-                if (shift - 1.0).abs() < f64::EPSILON {
-                    s
-                } else {
-                    shift * s / (1.0 + (shift - 1.0) * s)
-                }
-            })
-            .collect();
-        sigmas.push(0.0); // terminal boundary the scheduler appends.
-        Self { sigmas }
+        Self {
+            inner: SharedFlowMatchSchedule::descending(steps, 0.0, shift, true, 1),
+        }
+    }
+
+    pub fn as_shared(&self) -> &SharedFlowMatchSchedule {
+        &self.inner
     }
 
     pub fn num_steps(&self) -> usize {
-        self.sigmas.len() - 1
+        self.inner.num_steps()
     }
 
     /// σ at step `k` (`k ≤ steps`; `σ_steps = 0`).
     pub fn sigma(&self, k: usize) -> f64 {
-        self.sigmas[k]
+        self.inner.sigma(k)
     }
 
     /// The DiT conditioning timestep at step `k` — `σ_k` itself (ACE-Step's `[0, 1]` frame).
     pub fn timestep(&self, k: usize) -> f64 {
-        self.sigmas[k]
+        self.inner.timestep(k)
     }
 
     /// One Euler flow-match update: `x + v·(σ_{k+1} − σ_k)`.
     pub fn step(&self, v: &Tensor, sample: &Tensor, k: usize) -> CandleResult<Tensor> {
-        let dt = self.sigmas[k + 1] - self.sigmas[k];
-        sample + v.affine(dt, 0.0)?
+        self.inner.euler_step_affine(v, sample, k)
     }
 }
 

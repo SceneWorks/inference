@@ -32,13 +32,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use candle_audio::gen_core::{
-    self, AudioEditMode, AudioTrack, ConditioningKind, GenerationOutput, GenerationRequest,
-    Generator, LoadSpec, Modality, ModelDescriptor, Progress, StepSupport, WeightsSource,
+    self, AudioEditMode, AudioPassPricing, AudioPassSpec, AudioScheduleDirection, AudioStream,
+    AudioTrack, ConditioningKind, GenerationOutput, GenerationReport, GenerationRequest, Generator,
+    LoadSpec, Modality, ModelDescriptor, PhaseObserver, PreparedMemoryExecution, Progress,
+    RenderPlan, StepSupport, WeightsSource,
 };
 use candle_audio::{AudioError, Result as AudioResult};
 
 use crate::pipeline::{
-    AceStepPipeline, EditParams, EditTask, PipelineProgress, SynthesisParams, DEFAULT_SECONDS,
+    AceStepPipeline, EditParams, EditTask, SynthesisParams, COVER_SFT_STEPS, DEFAULT_SECONDS,
     DEFAULT_STEPS,
 };
 use crate::scheduler::DEFAULT_SHIFT;
@@ -215,6 +217,10 @@ pub fn route() -> gen_core::RouteRecord {
                 supports_negative_prompt: false,
                 ..Default::default()
             },
+            sampling: gen_core::SamplingSurface {
+                samplers: vec!["flow-match-euler"],
+                ..Default::default()
+            },
             denoiser: gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new(
                 "acestep_v15_dit",
             )),
@@ -286,13 +292,105 @@ pub fn route() -> gen_core::RouteRecord {
         defaults: gen_core::RouteDefaults {
             steps: Some(DEFAULT_STEPS as u32),
             shift: Some(DEFAULT_SHIFT as f32),
+            sampler: Some("flow-match-euler"),
             audio_sample_rate: Some(SAMPLE_RATE),
             audio_language: Some("en"),
             ..Default::default()
         },
         bindings: gen_core::RouteBindings::generator(descriptor, load)
+            .with_render_plan(compile_render_plan)
             .with_memory_registration(crate::weight_plan::MEMORY_REGISTRATION),
     }
+}
+
+/// Native Oobleck VAE hop length (`48_000 Hz / 25 Hz = 1920 samples/latent`) and acoustic dim.
+const OOBLECK_HOP_LENGTH: usize = 1920;
+const LATENTS_PER_SECOND: f64 = 25.0;
+const ACOUSTIC_LATENT_CHANNELS: u32 = 64;
+
+/// Pre-load [`RenderPlan`] compiler for `acestep_v15_turbo` (`SW-7019`).
+pub fn compile_render_plan(
+    spec: &LoadSpec,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<RenderPlan>> {
+    let desc = descriptor();
+    validate_request(&desc, req)?;
+    let audio = req.audio.clone().unwrap_or_default();
+    let shift = req
+        .scheduler_shift
+        .map(|s| s as f64)
+        .unwrap_or(DEFAULT_SHIFT);
+
+    let (steps, latent_frames, denoised_duration_secs, output_duration_secs) = if let Some(edit) =
+        req.audio_edit()
+    {
+        let src = edit.audio;
+        let src_ch = src.channels.max(1) as usize;
+        let src_frames = src.samples.len() / src_ch;
+        let l_src = src_frames.div_ceil(OOBLECK_HOP_LENGTH).max(1);
+        let src_secs = (src_frames as f32 / SAMPLE_RATE as f32).max(0.04);
+        match edit.mode {
+            AudioEditMode::Cover => (
+                COVER_SFT_STEPS,
+                l_src,
+                (l_src as f32 / LATENTS_PER_SECOND as f32).max(0.04),
+                src_secs,
+            ),
+            AudioEditMode::Extend => {
+                let steps = req.steps.unwrap_or(DEFAULT_STEPS as u32) as usize;
+                let end_secs = edit
+                    .region
+                    .and_then(|r| r.end_secs)
+                    .unwrap_or(src_secs)
+                    .max(0.04);
+                let target_len = (end_secs as f64 * LATENTS_PER_SECOND).ceil().max(1.0) as usize;
+                let dur = (target_len as f32 / LATENTS_PER_SECOND as f32).max(0.04);
+                (steps, target_len, dur, dur)
+            }
+            AudioEditMode::Inpaint | AudioEditMode::Repaint => {
+                let steps = req.steps.unwrap_or(DEFAULT_STEPS as u32) as usize;
+                (
+                    steps,
+                    l_src,
+                    (l_src as f32 / LATENTS_PER_SECOND as f32).max(0.04),
+                    src_secs,
+                )
+            }
+        }
+    } else {
+        let steps = req.steps.unwrap_or(DEFAULT_STEPS as u32) as usize;
+        let seconds = audio.target_duration.unwrap_or(DEFAULT_SECONDS).max(0.1);
+        let latent_frames = (seconds as f64 * LATENTS_PER_SECOND).ceil().max(1.0) as usize;
+        let denoised_secs = (latent_frames as f32 / LATENTS_PER_SECOND as f32).max(0.04);
+        (steps, latent_frames, denoised_secs, seconds)
+    };
+
+    let schedule = candle_audio::runner::FlowMatchSchedule::descending(steps, 0.0, shift, true, 1);
+    let stream = AudioStream {
+        sample_rate: SAMPLE_RATE,
+        channels: CHANNELS,
+        latent_frames,
+        latent_channels: ACOUSTIC_LATENT_CHANNELS,
+        output_duration_secs,
+        denoised_duration_secs,
+    };
+    let pricing = AudioPassPricing::flow_euler(steps, 1, &stream);
+    let plan = RenderPlan::audio(
+        &desc,
+        req,
+        AudioPassSpec {
+            sampler: "flow-match-euler",
+            scheduler: "flow-match-shifted",
+            direction: AudioScheduleDirection::Descending,
+            sigmas: schedule.sigmas_f32(),
+            executed_steps: steps,
+            guidance: 1.0,
+            stream,
+            pricing,
+        },
+    )?
+    .bind_load(spec);
+    Ok(Some(plan))
 }
 
 /// ACE-Step's identity + capabilities — computed from `route` without loading weights.
@@ -411,6 +509,7 @@ pub(crate) fn validate_request(
 /// + Oobleck VAE) is built on first use and cached; `load` does no file I/O beyond argument checks.
 pub struct AceStepGenerator {
     descriptor: ModelDescriptor,
+    loaded_spec: LoadSpec,
     root: PathBuf,
     /// The optional sft Cover snapshot dir (the [`COVER_COMPONENT_ID`] component), staged by the caller
     /// in [`LoadSpec::components`] when Cover is provisioned. `None` ⇒ text2music + the region edit
@@ -494,6 +593,7 @@ pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
     };
     Ok(Box::new(AceStepGenerator {
         descriptor: descriptor(),
+        loaded_spec: spec.clone(),
         root,
         sft_cover_root,
         pipeline: Mutex::new(None),
@@ -526,11 +626,14 @@ impl Generator for AceStepGenerator {
         validate_request(&self.descriptor, req)
     }
 
-    fn generate(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
+        plan: &RenderPlan,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<GenerationOutput> {
+    ) -> gen_core::Result<GenerationReport> {
         self.validate(req)?;
         if req.cancel.is_cancelled() {
             return Err(gen_core::Error::Canceled);
@@ -558,105 +661,118 @@ impl Generator for AceStepGenerator {
                 time_signature: None,
                 vocal_language: audio.language.clone(),
             },
-            seed: req.seed.unwrap_or_else(gen_core::default_seed),
+            seed: plan.base_seed(),
         };
 
         let pipeline = self.pipeline()?;
-        let total = params.steps as u32;
-        let cancel = req.cancel.clone();
-        let probe = move || cancel.is_cancelled();
-        let mut progress = |p: PipelineProgress| match p {
-            PipelineProgress::EncodingPrompt => {
-                on_progress(Progress::Loading(gen_core::LoadPhase::EncodingPrompt))
-            }
-            PipelineProgress::PromptEncodingComplete => {
-                on_progress(Progress::PromptEncodingComplete)
-            }
-            PipelineProgress::Step(k) => on_progress(Progress::Step {
-                current: k as u32,
-                total,
-            }),
-            PipelineProgress::Decoding => on_progress(Progress::Decoding),
-        };
-
-        // Prompted source-audio editing: a request carrying an `AudioEdit` conditioning dispatches
-        // to the edit path — the mask-conditioned region tasks (Inpaint/Repaint/Extend, sc-12847)
-        // or the whole-clip Cover restyle (sc-13251); otherwise this is plain text-to-music.
-        let samples = if let Some(edit) = req.audio_edit() {
-            let source = edit.audio.samples.clone();
-            let source_channels = edit.audio.channels as usize;
-            match edit.mode {
-                AudioEditMode::Cover => {
-                    // Cover pulls the staged sft FSQ modules AND the non-distilled sft cover DiT (both
-                    // lazily loaded + cached) from the caller-provisioned `sft_cover` component dir and
-                    // restyles the whole clip from the new prompt. The component's presence was already
-                    // checked above (fail-fast), so this resolves the path it staged.
-                    let sft_root = self.cover_snapshot_root()?;
-                    let (tok_w, tok_c, det_w, det_c) = cover_module_paths(sft_root);
-                    let cover = pipeline
-                        .cover_modules(&tok_w, &tok_c, &det_w, &det_c)
-                        .map_err(gen_core::Error::from)?;
-                    let dit_shards = cover_dit_shards(sft_root).map_err(gen_core::Error::from)?;
-                    let cover_dit = pipeline
-                        .cover_dit(&dit_shards)
-                        .map_err(gen_core::Error::from)?;
-                    pipeline
-                        .cover(
-                            &req.prompt,
-                            &source,
-                            source_channels,
-                            &params,
-                            &cover,
-                            &cover_dit,
-                            &mut progress,
-                            &probe,
-                        )
-                        .map_err(gen_core::Error::from)?
+        let route_record = route();
+        let edit_source = req.audio_edit().map(|e| e.audio.samples.as_slice());
+        candle_audio::runner::run_audio_render_plan(
+            &route_record,
+            &self.loaded_spec,
+            &self.descriptor,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            |progress| {
+                if let Some(edit) = req.audio_edit() {
+                    let source = edit.audio.samples.as_slice();
+                    let source_channels = edit.audio.channels as usize;
+                    match edit.mode {
+                        AudioEditMode::Cover => {
+                            let sft_root = self.cover_snapshot_root()?;
+                            let (tok_w, tok_c, det_w, det_c) = cover_module_paths(sft_root);
+                            let cover = pipeline.cover_modules(&tok_w, &tok_c, &det_w, &det_c)?;
+                            let dit_shards = cover_dit_shards(sft_root)?;
+                            let cover_dit = pipeline.cover_dit(&dit_shards)?;
+                            pipeline.prepare_cover(
+                                &req.prompt,
+                                source,
+                                source_channels,
+                                &params,
+                                &cover,
+                                cover_dit,
+                                progress,
+                                &req.cancel,
+                            )
+                        }
+                        region_mode => {
+                            let task = match region_mode {
+                                AudioEditMode::Inpaint => EditTask::Inpaint,
+                                AudioEditMode::Repaint => EditTask::Repaint,
+                                AudioEditMode::Extend => EditTask::Extend,
+                                AudioEditMode::Cover => unreachable!("cover handled above"),
+                            };
+                            let (region_start_secs, region_end_secs) = edit
+                                .region
+                                .map(|r| (r.start_secs, r.end_secs))
+                                .unwrap_or((0.0, None));
+                            let eparams = EditParams {
+                                task,
+                                region_start_secs,
+                                region_end_secs,
+                                base: params.clone(),
+                            };
+                            pipeline.prepare_edit(
+                                &req.prompt,
+                                source,
+                                source_channels,
+                                &eparams,
+                                progress,
+                                &req.cancel,
+                            )
+                        }
+                    }
+                } else {
+                    pipeline.prepare_synthesize(&req.prompt, &params, progress, &req.cancel)
                 }
-                region_mode => {
-                    let task = match region_mode {
-                        AudioEditMode::Inpaint => EditTask::Inpaint,
-                        AudioEditMode::Repaint => EditTask::Repaint,
-                        AudioEditMode::Extend => EditTask::Extend,
-                        AudioEditMode::Cover => unreachable!("cover handled above"),
-                    };
-                    let (region_start_secs, region_end_secs) = edit
-                        .region
-                        .map(|r| (r.start_secs, r.end_secs))
-                        .unwrap_or((0.0, None));
-                    let eparams = EditParams {
-                        task,
-                        region_start_secs,
-                        region_end_secs,
-                        base: params,
-                    };
-                    pipeline
-                        .edit(
-                            &req.prompt,
-                            &source,
-                            source_channels,
-                            &eparams,
-                            &mut progress,
-                            &probe,
-                        )
-                        .map_err(gen_core::Error::from)?
-                }
-            }
-        } else {
-            pipeline
-                .synthesize(&req.prompt, &params, &mut progress, &probe)
-                .map_err(gen_core::Error::from)?
-        };
+            },
+            |seed, prepared| pipeline.seeded_noise_with(prepared.latent_len, seed),
+            |_seed, prepared, initial, progress| {
+                pipeline.denoise_prepared(prepared, initial, progress, &req.cancel)
+            },
+            |_seed, prepared, latents, _progress| {
+                let samples =
+                    pipeline.decode_prepared(prepared, &latents, edit_source, &req.cancel)?;
+                Ok(AudioTrack {
+                    samples,
+                    sample_rate: SAMPLE_RATE,
+                    channels: CHANNELS,
+                    // ACE-Step 1.5 text-to-music emits a single stereo mix; stem separation is a distinct
+                    // audio-to-audio task (the reference "extract"/"lego" modes require input audio), so
+                    // no stems are produced here — the additive surface is left empty rather than faked.
+                    stems: Vec::new(),
+                })
+            },
+        )
+    }
 
-        Ok(GenerationOutput::Audio(AudioTrack {
-            samples,
-            sample_rate: SAMPLE_RATE,
-            channels: CHANNELS,
-            // ACE-Step 1.5 text-to-music emits a single stereo mix; stem separation is a distinct
-            // audio-to-audio task (the reference "extract"/"lego" modes require input audio), so
-            // no stems are produced here — the additive surface is left empty rather than faked.
-            stems: Vec::new(),
-        }))
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &RenderPlan,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        candle_audio::execution::capture_planned(self, req, plan, execution, observer, on_progress)
+    }
+
+    fn generate(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
+        let plan = compile_render_plan(&self.loaded_spec, req)?
+            .ok_or_else(|| gen_core::Error::Unsupported(format!("{MODEL_ID}: no render plan")))?
+            .bind_load(&self.loaded_spec);
+        let report =
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)?;
+        report.output.ok_or_else(|| {
+            gen_core::Error::Msg(format!("{MODEL_ID}: render plan produced no audio output"))
+        })
     }
 }
 

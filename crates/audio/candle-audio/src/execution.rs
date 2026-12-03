@@ -266,6 +266,22 @@ pub fn capture<G: Generator + ?Sized>(
         g.generate_with_report(r, &mut |v| callback(|| p(v)))
     })
 }
+/// Capture a planned audio generator execution under [`gen_core::RenderPlan`] and
+/// [`gen_core::PreparedMemoryExecution`] (`SW-7019`).
+pub fn capture_planned<G: Generator + ?Sized>(
+    g: &G,
+    r: &GenerationRequest,
+    plan: &gen_core::RenderPlan,
+    execution: Option<&gen_core::PreparedMemoryExecution>,
+    observer: Option<&mut dyn gen_core::PhaseObserver>,
+    p: &mut dyn FnMut(Progress),
+) -> gen_core::Result<CompletedGeneration> {
+    capture_report(g.descriptor(), &r.cancel, || {
+        g.generate_planned_with_memory_execution(r, plan, execution, observer, &mut |v| {
+            callback(|| p(v))
+        })
+    })
+}
 /// Default audio streaming emits a terminal chunk while preserving ordinary report artifacts.
 /// A cancellation from the terminal sink must still prevent a completed report from escaping.
 pub fn capture_terminal_streaming<G: Generator + ?Sized>(

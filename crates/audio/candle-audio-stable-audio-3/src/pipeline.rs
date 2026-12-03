@@ -1,6 +1,7 @@
 //! Connected Stable Audio 3 inference pipeline, shared by every registered variant.
 
 use candle_audio::candle_core::{DType, Device, Tensor};
+use candle_audio::gen_core::{CancelFlag, Progress};
 use candle_audio::{AudioError, Result};
 
 use crate::config::{ConditionerConfig, DiffusionObjective, ModelConfig};
@@ -14,7 +15,7 @@ use crate::sampler::{
     DitConditioning, InitMix, InjectedNoise, NoiseSource, ProgressCallback, SampleDitArgs,
     SampleGeometry, SamplerKind, SeededNoise, LATENT_DOWNSAMPLING,
 };
-use crate::t5gemma::T5GemmaConditioner;
+use crate::t5gemma::{ConditioningOutput, T5GemmaConditioner};
 use crate::weights::{SnapshotKind, SnapshotLayout};
 
 pub const SAMPLE_RATE: u32 = 44_100;
@@ -22,7 +23,7 @@ pub const CHANNELS: usize = 2;
 pub const LATENT_CHANNELS: usize = 256;
 
 #[derive(Clone, Copy)]
-enum ReferenceInputValidation {
+pub(crate) enum ReferenceInputValidation {
     Required,
     Complete,
 }
@@ -1138,12 +1139,34 @@ pub struct SynthesisRequest<'a> {
     pub parameters: SynthesisParameters,
 }
 
-/// The per-request callbacks every synthesis entry point takes (sc-27262): sampler-step progress
-/// `(step, total)`, the switch to decoding, and the cooperative cancellation probe.
-pub struct SynthesisHooks<'a> {
-    pub on_progress: &'a mut dyn FnMut(usize, usize),
-    pub on_decoding: &'a mut dyn FnMut(),
-    pub is_canceled: &'a dyn Fn() -> bool,
+/// Prepared SA3 pass state crossing `MemoryPhase::Conditioning` into `MemoryPhase::Denoise`
+/// and `MemoryPhase::Decode` under [`candle_audio::runner::run_audio_render_plan`].
+///
+/// Holds the frozen request-local [`SeededNoise`] stream (after draw #1 initial noise and any
+/// optional SAME source encode) so the shared runner threads the exact same stream through
+/// sampling and SAME decoding with zero draw-order drift.
+pub(crate) struct PreparedSa3Encode<'a> {
+    pub(crate) geometry: SampleGeometry,
+    pub(crate) initial: Tensor,
+    pub(crate) init_latents: Option<Tensor>,
+    pub(crate) local: Tensor,
+    pub(crate) edit_state: Option<(Vec<f32>, EditGeometry)>,
+    pub(crate) order: Option<ReferenceDrawOrder>,
+    pub(crate) positive: ConditioningOutput,
+    pub(crate) negative: Option<ConditioningOutput>,
+    pub(crate) padding: Tensor,
+    pub(crate) reference: Option<ReferenceAudio<'a>>,
+    pub(crate) parameters: SynthesisParameters,
+    noise: std::cell::RefCell<Option<SeededNoise>>,
+}
+
+impl PreparedSa3Encode<'_> {
+    pub(crate) fn take_noise(&self) -> Result<SeededNoise> {
+        self.noise
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| AudioError::Msg("SA3 noise stream already consumed".into()))
+    }
 }
 
 /// One interleaved source clip to conform and encode (the shared half of [`ReferenceAudio`] and
@@ -1152,17 +1175,6 @@ struct SourceClip<'a> {
     samples: &'a [f32],
     sample_rate: u32,
     channels: u16,
-}
-
-/// What [`StableAudio3Pipeline::sample`] receives from the source-encode stage: the restyle init
-/// latents and the reference they were encoded from (two forwarded halves of one decision — see
-/// [`reference_halves_agree`]), and the `[1, 257, latent_length]` local conditioning (exactly zero
-/// on the text-only and restyle paths, the masked source on the edit path; built by the caller so
-/// the construction is reachable — and gated — without weights).
-struct SampleSource<'a> {
-    init_latents: Option<&'a Tensor>,
-    local: &'a Tensor,
-    reference: Option<&'a ReferenceAudio<'a>>,
 }
 
 /// A loaded, connected text-to-stereo-audio graph.
@@ -1184,30 +1196,24 @@ impl StableAudio3Pipeline {
             .map(crate::model::Variant::descriptor)
             .unwrap_or_else(crate::model::descriptor)
     }
+
     fn capture_native<T>(
         &self,
-        hooks: SynthesisHooks<'_>,
-        operation: impl FnOnce(SynthesisHooks<'_>) -> Result<T>,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
+        operation: impl FnOnce(&mut dyn FnMut(Progress), &CancelFlag) -> Result<T>,
         output: impl FnOnce(&T) -> Option<candle_audio::execution::NativeOutput>,
     ) -> Result<candle_audio::execution::CompletedNative<T>> {
         let descriptor = self.native_descriptor();
         candle_audio::execution::capture_native(
             &descriptor,
-            hooks.is_canceled,
+            &|| cancel.is_cancelled(),
             || {
                 if self.execution_variant.is_none() {
                     candle_audio::execution::unavailable("native SA3 custom geometry does not identify a registered provider variant");
                 }
-                let mut progress = |step, total| {
-                    candle_audio::execution::callback(|| (hooks.on_progress)(step, total))
-                };
-                let mut decoding = || candle_audio::execution::callback(|| (hooks.on_decoding)());
-                let canceled = || candle_audio::execution::callback(hooks.is_canceled);
-                operation(SynthesisHooks {
-                    on_progress: &mut progress,
-                    on_decoding: &mut decoding,
-                    is_canceled: &canceled,
-                })
+                let mut progress = |event| candle_audio::execution::callback(|| on_progress(event));
+                operation(&mut progress, cancel)
             },
             output,
         )
@@ -1310,7 +1316,8 @@ impl StableAudio3Pipeline {
     pub fn synthesize(
         &self,
         request: SynthesisRequest<'_>,
-        hooks: SynthesisHooks<'_>,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> Result<Vec<f32>> {
         Ok(self
             .synthesize_traced(
@@ -1318,8 +1325,8 @@ impl StableAudio3Pipeline {
                 None,
                 None,
                 ReferenceInputValidation::Required,
-                hooks,
-                &mut |_| {},
+                on_progress,
+                cancel,
             )?
             .0)
     }
@@ -1329,11 +1336,13 @@ impl StableAudio3Pipeline {
     pub fn synthesize_with_execution_report(
         &self,
         request: SynthesisRequest<'_>,
-        hooks: SynthesisHooks<'_>,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> Result<candle_audio::execution::CompletedNative<Vec<f32>>> {
         self.capture_native(
-            hooks,
-            |hooks| self.synthesize(request, hooks),
+            on_progress,
+            cancel,
+            |on_progress, cancel| self.synthesize(request, on_progress, cancel),
             |value| {
                 Some(candle_audio::execution::NativeOutput::pcm(
                     value,
@@ -1362,15 +1371,16 @@ impl StableAudio3Pipeline {
         &self,
         request: SynthesisRequest<'_>,
         reference: Option<ReferenceAudio<'_>>,
-        hooks: SynthesisHooks<'_>,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> Result<(Vec<f32>, Option<ReferenceDrawOrder>)> {
         self.synthesize_traced(
             request,
             reference,
             None,
             ReferenceInputValidation::Required,
-            hooks,
-            &mut |_| {},
+            on_progress,
+            cancel,
         )
     }
 
@@ -1380,12 +1390,16 @@ impl StableAudio3Pipeline {
         &self,
         request: SynthesisRequest<'_>,
         reference: Option<ReferenceAudio<'_>>,
-        hooks: SynthesisHooks<'_>,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> Result<candle_audio::execution::CompletedNative<(Vec<f32>, Option<ReferenceDrawOrder>)>>
     {
         self.capture_native(
-            hooks,
-            |hooks| self.synthesize_with_reference_traced(request, reference, hooks),
+            on_progress,
+            cancel,
+            |on_progress, cancel| {
+                self.synthesize_with_reference_traced(request, reference, on_progress, cancel)
+            },
             |value| {
                 Some(candle_audio::execution::NativeOutput::pcm(
                     &value.0,
@@ -1424,14 +1438,15 @@ impl StableAudio3Pipeline {
         &self,
         request: SynthesisRequest<'_>,
         conditioning: ForwardedConditioning<'_>,
-        hooks: SynthesisHooks<'_>,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> Result<Vec<f32>> {
         self.synthesize_conditioned_with_validation(
             request,
             conditioning,
             ReferenceInputValidation::Required,
-            hooks,
-            &mut |_| {},
+            on_progress,
+            cancel,
         )
     }
 
@@ -1441,11 +1456,15 @@ impl StableAudio3Pipeline {
         &self,
         request: SynthesisRequest<'_>,
         conditioning: ForwardedConditioning<'_>,
-        hooks: SynthesisHooks<'_>,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> Result<candle_audio::execution::CompletedNative<Vec<f32>>> {
         self.capture_native(
-            hooks,
-            |hooks| self.synthesize_conditioned(request, conditioning, hooks),
+            on_progress,
+            cancel,
+            |on_progress, cancel| {
+                self.synthesize_conditioned(request, conditioning, on_progress, cancel)
+            },
             |value| {
                 Some(candle_audio::execution::NativeOutput::pcm(
                     value,
@@ -1456,21 +1475,28 @@ impl StableAudio3Pipeline {
         )
     }
 
-    /// Production request route after [`crate::model::validate_request`] has checked source shape
-    /// and finiteness. Kept crate-private so direct pipeline callers retain defensive validation.
-    pub(crate) fn synthesize_conditioned_validated(
+    /// Production request route preparation after [`crate::model::validate_request`] has checked
+    /// source shape and finiteness. Kept crate-private so direct pipeline callers retain defensive
+    /// validation while the shared runner drives `Conditioning -> Denoise -> Decode`.
+    pub(crate) fn prepare_conditioned_validated<'a>(
         &self,
         request: SynthesisRequest<'_>,
-        conditioning: ValidatedForwardedConditioning<'_>,
-        hooks: SynthesisHooks<'_>,
-        on_encoding: &mut dyn FnMut(candle_audio::gen_core::Progress),
-    ) -> Result<Vec<f32>> {
-        self.synthesize_conditioned_with_validation(
+        conditioning: ValidatedForwardedConditioning<'a>,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
+    ) -> Result<PreparedSa3Encode<'a>> {
+        let conditioning = conditioning.into_inner();
+        conditioning.check()?;
+        let ForwardedConditioning {
+            reference, edit, ..
+        } = conditioning;
+        self.prepare_pass(
             request,
-            conditioning.into_inner(),
+            reference,
+            edit,
             ReferenceInputValidation::Complete,
-            hooks,
-            on_encoding,
+            on_progress,
+            cancel,
         )
     }
 
@@ -1479,8 +1505,8 @@ impl StableAudio3Pipeline {
         request: SynthesisRequest<'_>,
         conditioning: ForwardedConditioning<'_>,
         reference_validation: ReferenceInputValidation,
-        hooks: SynthesisHooks<'_>,
-        on_encoding: &mut dyn FnMut(candle_audio::gen_core::Progress),
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> Result<Vec<f32>> {
         conditioning.check()?;
         let ForwardedConditioning {
@@ -1492,8 +1518,8 @@ impl StableAudio3Pipeline {
                 reference,
                 edit,
                 reference_validation,
-                hooks,
-                on_encoding,
+                on_progress,
+                cancel,
             )?
             .0)
     }
@@ -1505,15 +1531,16 @@ impl StableAudio3Pipeline {
         &self,
         request: SynthesisRequest<'_>,
         edit: AudioEdit<'_>,
-        hooks: SynthesisHooks<'_>,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> Result<(Vec<f32>, Option<ReferenceDrawOrder>)> {
         self.synthesize_traced(
             request,
             None,
             Some(edit),
             ReferenceInputValidation::Required,
-            hooks,
-            &mut |_| {},
+            on_progress,
+            cancel,
         )
     }
 
@@ -1523,12 +1550,16 @@ impl StableAudio3Pipeline {
         &self,
         request: SynthesisRequest<'_>,
         edit: AudioEdit<'_>,
-        hooks: SynthesisHooks<'_>,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> Result<candle_audio::execution::CompletedNative<(Vec<f32>, Option<ReferenceDrawOrder>)>>
     {
         self.capture_native(
-            hooks,
-            |hooks| self.synthesize_with_edit_traced(request, edit, hooks),
+            on_progress,
+            cancel,
+            |on_progress, cancel| {
+                self.synthesize_with_edit_traced(request, edit, on_progress, cancel)
+            },
             |value| {
                 Some(candle_audio::execution::NativeOutput::pcm(
                     &value.0,
@@ -1539,20 +1570,17 @@ impl StableAudio3Pipeline {
         )
     }
 
-    /// The one synthesis body: text-only, restyle, or bounded edit.
-    ///
-    /// Deliberately a single function rather than one per mode. The frozen draw order (initial
-    /// sampler noise **first**, then any source encode) and the decode/finish tail are invariants of
-    /// all three paths, and a second copy of them is a second place for them to drift.
-    fn synthesize_traced(
+    /// Prepare conditioning, frozen request-local noise stream (draw #1 = initial latent noise),
+    /// optional SAME source encode, and T5Gemma prompt embeddings.
+    pub(crate) fn prepare_pass<'a>(
         &self,
         request: SynthesisRequest<'_>,
-        reference: Option<ReferenceAudio<'_>>,
+        reference: Option<ReferenceAudio<'a>>,
         edit: Option<AudioEdit<'_>>,
         reference_validation: ReferenceInputValidation,
-        mut hooks: SynthesisHooks<'_>,
-        on_encoding: &mut dyn FnMut(candle_audio::gen_core::Progress),
-    ) -> Result<(Vec<f32>, Option<ReferenceDrawOrder>)> {
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
+    ) -> Result<PreparedSa3Encode<'a>> {
         let parameters = request.parameters;
         candle_audio::execution::runtime(&self.device, self.dtypes.root);
         candle_audio::execution::runtime(&self.device, self.dtypes.text);
@@ -1560,8 +1588,8 @@ impl StableAudio3Pipeline {
             "sa3",
             serde_json::json!({"parameters":format!("{parameters:?}"),"chunked":self.execution_chunked,"chunk_parameters":format!("{:?}",SameChunkingParameters::default()),"adapters":self.execution_adapters}),
         );
-        let is_canceled = hooks.is_canceled;
-        canceled(is_canceled)?;
+        let is_canceled = || cancel.is_cancelled();
+        canceled(&is_canceled)?;
         if reference.is_some() && edit.is_some() {
             return Err(AudioError::Msg(
                 "reference audio and audio editing cannot be combined in one request".into(),
@@ -1613,7 +1641,7 @@ impl StableAudio3Pipeline {
                 &geometry,
                 &mut noise,
                 reference_validation,
-                is_canceled,
+                &is_canceled,
             )?;
             init_latents = Some(latents);
             order = Some(ReferenceDrawOrder {
@@ -1631,7 +1659,7 @@ impl StableAudio3Pipeline {
                 &geometry,
                 &mut noise,
                 reference_validation,
-                is_canceled,
+                &is_canceled,
             )?;
             order = Some(ReferenceDrawOrder {
                 draws_after_initial_noise,
@@ -1661,27 +1689,142 @@ impl StableAudio3Pipeline {
                 .is_some_and(|(_, resolved)| edit_retained_latent_count(resolved) > 0),
             tensor_has_nonzero(&local)?,
         )?;
-        let (sampled, padding) = self.sample(
-            &request,
-            &geometry,
-            &initial,
-            SampleSource {
-                init_latents: init_latents.as_ref(),
-                local: &local,
-                // The reference itself, not a scalar derived here: `sample` runs
-                // `sampler_strength_for` separately at each of its two consumer sites, so no single
-                // expression feeds both sides of the sampler's schedule/strength cross-check. See
-                // that function. Dropping this field while keeping `init_latents` above is rejected
-                // by `reference_halves_agree`.
-                reference: reference.as_ref(),
-            },
-            &mut noise,
-            &mut hooks,
-            on_encoding,
+        // `init_latents` and `reference` are two forwarded halves of one decision.
+        reference_halves_agree(init_latents.is_some(), reference.is_some())?;
+        let (positive, negative) =
+            candle_audio::gen_core::with_prompt_encoding(on_progress, || {
+                let positive = self
+                    .conditioner
+                    .encode_with_cancel(&[request.prompt.to_owned()], &is_canceled)?;
+                canceled(&is_canceled)?;
+                let negative = request
+                    .negative_prompt
+                    .map(|prompt| {
+                        self.conditioner
+                            .encode_with_cancel(&[prompt.to_owned()], &is_canceled)
+                    })
+                    .transpose()?;
+                canceled(&is_canceled)?;
+                Ok::<_, AudioError>((positive, negative))
+            })?;
+        if local.dims() != [1, 1 + LATENT_CHANNELS, geometry.latent_length] {
+            return Err(AudioError::Msg(format!(
+                "local conditioning has shape {:?}, expected [1,{},{}]",
+                local.dims(),
+                1 + LATENT_CHANNELS,
+                geometry.latent_length
+            )));
+        }
+        let padding = padding_mask(
+            &geometry.valid_lengths,
+            geometry.latent_length,
+            &self.device,
         )?;
-        canceled(is_canceled)?;
-        (hooks.on_decoding)();
+        Ok(PreparedSa3Encode {
+            geometry,
+            initial,
+            init_latents,
+            local,
+            edit_state,
+            order,
+            positive,
+            negative,
+            padding,
+            reference,
+            parameters,
+            noise: std::cell::RefCell::new(Some(noise)),
+        })
+    }
 
+    /// Run rectified-flow sampling over a prepared pass, checking `cancel` and emitting
+    /// `Progress::Step` on every sampler step.
+    pub(crate) fn denoise_prepared<N: NoiseSource>(
+        &self,
+        prepared: &PreparedSa3Encode<'_>,
+        noise: &mut N,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
+    ) -> Result<Tensor> {
+        let is_canceled = || cancel.is_cancelled();
+        canceled(&is_canceled)?;
+        // Re-check both forwarded halves at the sampling boundary.
+        reference_halves_agree(
+            prepared.init_latents.is_some(),
+            prepared.reference.is_some(),
+        )?;
+        let parameters = prepared.parameters;
+        let seconds = Tensor::new(&[parameters.duration_secs], &self.device)?;
+        let diffusion = match &self.config.model {
+            ModelConfig::Diffusion(model) => model,
+            ModelConfig::Autoencoder(_) => unreachable!("validated full snapshot"),
+        };
+        // The init noise level: `1.0` on the text-to-audio path, `1.0 - retention` on the reference
+        // path. The schedule's first sigma must equal the strength handed to the DiT call below,
+        // which the sampler enforces (`initialized_start`). The two sites call
+        // `sampler_strength_for` separately rather than sharing a local on purpose — see that
+        // function.
+        let schedule = build_schedule(
+            parameters.steps,
+            sampler_strength_for(prepared.reference.as_ref()),
+            &inference_shift(&diffusion.diffusion),
+            prepared.geometry.effective_lengths.as_deref(),
+            prepared.geometry.latent_length,
+        )?;
+        let total = parameters.steps as u32;
+        let mut progress = |step: &crate::sampler::SampleStep| -> Result<()> {
+            canceled(&is_canceled)?;
+            on_progress(Progress::Step {
+                current: (step.index + 1) as u32,
+                total,
+            });
+            Ok(())
+        };
+        let sampled = sample_dit(
+            &self.dit,
+            SampleDitArgs {
+                init: Some(InitMix {
+                    init_latents: prepared.init_latents.as_ref(),
+                    // Recomputed, not read from a binding shared with `build_schedule` above: an
+                    // edit to this expression alone leaves it disagreeing with `schedule[0]`,
+                    // which `initialized_start` rejects.
+                    strength: sampler_strength_for(prepared.reference.as_ref()),
+                }),
+                is_canceled: Some(&is_canceled),
+                ..SampleDitArgs::new(
+                    parameters.sampler,
+                    &schedule,
+                    DitConditioning {
+                        positive_prompt: &prepared.positive.embeddings,
+                        negative_prompt: prepared.negative.as_ref().map(|value| &value.embeddings),
+                        negative_prompt_mask: prepared
+                            .negative
+                            .as_ref()
+                            .map(|value| &value.attention_mask),
+                        seconds_total: &seconds,
+                        local_conditioning: &prepared.local,
+                        padding: Some(&prepared.padding),
+                    },
+                    parameters.guidance,
+                )
+            },
+            &prepared.initial,
+            noise,
+            Some(&mut progress as &mut ProgressCallback<'_>),
+        )?;
+        Ok(sampled.latents)
+    }
+
+    /// Decode sampled latents with SAME, apply padding/crop/clamp, and stitch outside any edit
+    /// region.
+    pub(crate) fn decode_prepared(
+        &self,
+        prepared: &PreparedSa3Encode<'_>,
+        sampled: &Tensor,
+        noise: &mut SeededNoise,
+        cancel: &CancelFlag,
+    ) -> Result<Vec<f32>> {
+        let is_canceled = || cancel.is_cancelled();
+        canceled(&is_canceled)?;
         let diffusion = match &self.config.model {
             ModelConfig::Diffusion(model) => model,
             ModelConfig::Autoencoder(_) => unreachable!("validated full snapshot"),
@@ -1689,21 +1832,56 @@ impl StableAudio3Pipeline {
         // The full small-variant config owns the default-on outer chunking decision. The same
         // request-local stream has already produced initial latents and every Pingpong draw.
         let decoded = self.same.decode_audio_with_request_rng(
-            &sampled,
+            sampled,
             SameChunkingPolicy::full_model_decode(diffusion.pretransform.chunked, None),
             SameChunkingParameters::default(),
-            &mut noise,
-            is_canceled,
+            noise,
+            &is_canceled,
         )?;
-        let audio = self.finish(decoded, &padding, parameters.duration_secs, is_canceled)?;
+        let audio = self.finish(
+            decoded,
+            &prepared.padding,
+            prepared.parameters.duration_secs,
+            &is_canceled,
+        )?;
         // Frozen upstream stops one line above: it regenerates and decodes the whole clip. This
         // repository's `AudioEdit` contract promises the rest of the clip is preserved, so the
         // canonical prepared source goes back over everything outside the region, bit-exactly.
-        let audio = match &edit_state {
-            Some((prepared, resolved)) => stitch_outside_region(&audio, prepared, resolved)?,
+        let audio = match &prepared.edit_state {
+            Some((source_pcm, resolved)) => stitch_outside_region(&audio, source_pcm, resolved)?,
             None => audio,
         };
-        Ok((audio, order))
+        Ok(audio)
+    }
+
+    /// The one synthesis body: text-only, restyle, or bounded edit.
+    ///
+    /// Deliberately a single function rather than one per mode. The frozen draw order (initial
+    /// sampler noise **first**, then any source encode) and the decode/finish tail are invariants of
+    /// all three paths, and a second copy of them is a second place for them to drift.
+    fn synthesize_traced(
+        &self,
+        request: SynthesisRequest<'_>,
+        reference: Option<ReferenceAudio<'_>>,
+        edit: Option<AudioEdit<'_>>,
+        reference_validation: ReferenceInputValidation,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
+    ) -> Result<(Vec<f32>, Option<ReferenceDrawOrder>)> {
+        let prepared = self.prepare_pass(
+            request,
+            reference,
+            edit,
+            reference_validation,
+            on_progress,
+            cancel,
+        )?;
+        let mut noise = prepared.take_noise()?;
+        let sampled = self.denoise_prepared(&prepared, &mut noise, on_progress, cancel)?;
+        canceled(&|| cancel.is_cancelled())?;
+        on_progress(Progress::Decoding);
+        let audio = self.decode_prepared(&prepared, &sampled, &mut noise, cancel)?;
+        Ok((audio, prepared.order))
     }
 
     /// Conform and SAME-encode one source clip onto this request's own stream.
@@ -1770,7 +1948,8 @@ impl StableAudio3Pipeline {
         initial: &Tensor,
         pingpong_noises: Vec<Tensor>,
         decode_noises: &[SameDecodeChunkNoise],
-        mut hooks: SynthesisHooks<'_>,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> Result<(Tensor, Vec<f32>)> {
         let parameters = request.parameters;
         candle_audio::execution::runtime(&self.device, self.dtypes.root);
@@ -1779,8 +1958,8 @@ impl StableAudio3Pipeline {
             "sa3",
             serde_json::json!({"parameters":format!("{parameters:?}"),"chunked":self.execution_chunked,"chunk_parameters":format!("{:?}",SameChunkingParameters::default()),"adapters":self.execution_adapters}),
         );
-        let is_canceled = hooks.is_canceled;
-        canceled(is_canceled)?;
+        let is_canceled = || cancel.is_cancelled();
+        canceled(&is_canceled)?;
         let geometry = self.geometry(parameters.duration_secs)?;
         if initial.dims() != [1, LATENT_CHANNELS, geometry.latent_length] {
             return Err(AudioError::Msg(format!(
@@ -1802,21 +1981,42 @@ impl StableAudio3Pipeline {
             self.dtypes.root,
             &self.device,
         )?;
-        let (sampled, padding) = self.sample(
-            &request,
-            &geometry,
-            &initial,
-            SampleSource {
-                init_latents: None,
-                local: &local,
-                // No reference: the replay path is text-only, and `sampler_strength_for` turns
-                // that into the `1.0` this call used to spell out as a literal.
-                reference: None,
-            },
-            &mut noise,
-            &mut hooks,
-            &mut |_| {},
+        let (positive, negative) =
+            candle_audio::gen_core::with_prompt_encoding(on_progress, || {
+                let positive = self
+                    .conditioner
+                    .encode_with_cancel(&[request.prompt.to_owned()], &is_canceled)?;
+                canceled(&is_canceled)?;
+                let negative = request
+                    .negative_prompt
+                    .map(|prompt| {
+                        self.conditioner
+                            .encode_with_cancel(&[prompt.to_owned()], &is_canceled)
+                    })
+                    .transpose()?;
+                canceled(&is_canceled)?;
+                Ok::<_, AudioError>((positive, negative))
+            })?;
+        let padding = padding_mask(
+            &geometry.valid_lengths,
+            geometry.latent_length,
+            &self.device,
         )?;
+        let prepared = PreparedSa3Encode {
+            geometry,
+            initial,
+            init_latents: None,
+            local,
+            edit_state: None,
+            order: None,
+            positive,
+            negative,
+            padding,
+            reference: None,
+            parameters,
+            noise: std::cell::RefCell::new(None),
+        };
+        let sampled = self.denoise_prepared(&prepared, &mut noise, on_progress, cancel)?;
         if noise.draws() != parameters.steps {
             return Err(AudioError::Msg(format!(
                 "controlled Pingpong replay consumed {} draws, expected {}",
@@ -1824,8 +2024,8 @@ impl StableAudio3Pipeline {
                 parameters.steps
             )));
         }
-        canceled(is_canceled)?;
-        (hooks.on_decoding)();
+        canceled(&is_canceled)?;
+        on_progress(Progress::Decoding);
         let diffusion = match &self.config.model {
             ModelConfig::Diffusion(model) => model,
             ModelConfig::Autoencoder(_) => unreachable!("validated full snapshot"),
@@ -1836,7 +2036,12 @@ impl StableAudio3Pipeline {
             SameChunkingParameters::default(),
             decode_noises,
         )?;
-        let audio = self.finish(decoded, &padding, parameters.duration_secs, is_canceled)?;
+        let audio = self.finish(
+            decoded,
+            &prepared.padding,
+            parameters.duration_secs,
+            &is_canceled,
+        )?;
         Ok((sampled, audio))
     }
 
@@ -1848,12 +2053,21 @@ impl StableAudio3Pipeline {
         initial: &Tensor,
         pingpong_noises: Vec<Tensor>,
         decode_noises: &[SameDecodeChunkNoise],
-        hooks: SynthesisHooks<'_>,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> Result<candle_audio::execution::CompletedNative<(Tensor, Vec<f32>)>> {
         self.capture_native(
-            hooks,
-            |hooks| {
-                self.synthesize_controlled(request, initial, pingpong_noises, decode_noises, hooks)
+            on_progress,
+            cancel,
+            |on_progress, cancel| {
+                self.synthesize_controlled(
+                    request,
+                    initial,
+                    pingpong_noises,
+                    decode_noises,
+                    on_progress,
+                    cancel,
+                )
             },
             |value| {
                 Some(candle_audio::execution::NativeOutput::pcm(
@@ -1963,122 +2177,6 @@ impl StableAudio3Pipeline {
                 ))
             },
         )
-    }
-
-    /// `source.reference` is the request's reference itself rather than a pre-computed `strength`,
-    /// on purpose — see `sampler_strength_for`.
-    #[allow(clippy::too_many_arguments)]
-    fn sample<N: NoiseSource>(
-        &self,
-        request: &SynthesisRequest<'_>,
-        geometry: &SampleGeometry,
-        initial: &Tensor,
-        source: SampleSource<'_>,
-        noise: &mut N,
-        hooks: &mut SynthesisHooks<'_>,
-        on_encoding: &mut dyn FnMut(candle_audio::gen_core::Progress),
-    ) -> Result<(Tensor, Tensor)> {
-        let &SynthesisRequest {
-            prompt,
-            negative_prompt,
-            parameters,
-        } = request;
-        let SampleSource {
-            init_latents,
-            local,
-            reference,
-        } = source;
-        let is_canceled = hooks.is_canceled;
-        // `init_latents` and `reference` are two forwarded halves of one decision: the caller
-        // encodes the source *because* there is a reference, and the strength that decides what to
-        // do with the encode is derived from that same reference below. Dropping either half at the
-        // call site while keeping the other is a one-token edit that the weight-free suite cannot
-        // see (`sample` needs weights). Dropping `reference` alone is the worse of the two — the
-        // source is still encoded, strength becomes `1.0`, and the restyle silently degrades to
-        // plain text-to-audio. This makes both halves fail closed instead.
-        reference_halves_agree(init_latents.is_some(), reference.is_some())?;
-        let (positive, negative) =
-            candle_audio::gen_core::with_prompt_encoding(on_encoding, || {
-                let positive = self
-                    .conditioner
-                    .encode_with_cancel(&[prompt.to_owned()], is_canceled)?;
-                canceled(is_canceled)?;
-                let negative = negative_prompt
-                    .map(|prompt| {
-                        self.conditioner
-                            .encode_with_cancel(&[prompt.to_owned()], is_canceled)
-                    })
-                    .transpose()?;
-                canceled(is_canceled)?;
-                Ok::<_, AudioError>((positive, negative))
-            })?;
-
-        let seconds = Tensor::new(&[parameters.duration_secs], &self.device)?;
-        if local.dims() != [1, 1 + LATENT_CHANNELS, geometry.latent_length] {
-            return Err(AudioError::Msg(format!(
-                "local conditioning has shape {:?}, expected [1,{},{}]",
-                local.dims(),
-                1 + LATENT_CHANNELS,
-                geometry.latent_length
-            )));
-        }
-        let padding = padding_mask(
-            &geometry.valid_lengths,
-            geometry.latent_length,
-            &self.device,
-        )?;
-        let diffusion = match &self.config.model {
-            ModelConfig::Diffusion(model) => model,
-            ModelConfig::Autoencoder(_) => unreachable!("validated full snapshot"),
-        };
-        // The init noise level: `1.0` on the text-to-audio path, `1.0 - retention` on the reference
-        // path. The schedule's first sigma must equal the strength handed to the DiT call below,
-        // which the sampler enforces (`initialized_start`). The two sites call
-        // `sampler_strength_for` separately rather than sharing a local on purpose — see that
-        // function.
-        let schedule = build_schedule(
-            parameters.steps,
-            sampler_strength_for(reference),
-            &inference_shift(&diffusion.diffusion),
-            geometry.effective_lengths.as_deref(),
-            geometry.latent_length,
-        )?;
-        let total = parameters.steps;
-        let mut progress = |step: &crate::sampler::SampleStep| -> Result<()> {
-            canceled(is_canceled)?;
-            (hooks.on_progress)(step.index + 1, total);
-            Ok(())
-        };
-        let sampled = sample_dit(
-            &self.dit,
-            SampleDitArgs {
-                init: Some(InitMix {
-                    init_latents,
-                    // Recomputed, not read from a binding shared with `build_schedule` above: an
-                    // edit to this expression alone leaves it disagreeing with `schedule[0]`,
-                    // which `initialized_start` rejects.
-                    strength: sampler_strength_for(reference),
-                }),
-                is_canceled: Some(is_canceled),
-                ..SampleDitArgs::new(
-                    parameters.sampler,
-                    &schedule,
-                    DitConditioning {
-                        positive_prompt: &positive.embeddings,
-                        negative_prompt: negative.as_ref().map(|value| &value.embeddings),
-                        negative_prompt_mask: negative.as_ref().map(|value| &value.attention_mask),
-                        seconds_total: &seconds,
-                        local_conditioning: local,
-                        padding: Some(&padding),
-                    },
-                    parameters.guidance,
-                )
-            },
-            initial,
-            noise,
-            Some(&mut progress as &mut ProgressCallback<'_>),
-        )?;
-        Ok((sampled.latents, padding))
     }
 
     fn geometry(&self, duration_secs: f32) -> Result<SampleGeometry> {

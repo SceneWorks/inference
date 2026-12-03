@@ -35,19 +35,21 @@ use std::sync::{Arc, Mutex};
 
 use candle_audio::candle_core::Device;
 use candle_audio::gen_core::{
-    self, AdapterSpec, AudioEditMode, AudioTrack, Conditioning, ConditioningKind, GenerationOutput,
-    GenerationRequest, Generator, LoadSpec, Modality, ModelDescriptor, OffloadPolicy, Precision,
-    Progress, StepSupport, WeightsSource,
+    self, AdapterSpec, AudioEditMode, AudioPassPricing, AudioPassSpec, AudioScheduleDirection,
+    AudioStream, AudioTrack, Conditioning, ConditioningKind, GenerationOutput, GenerationReport,
+    GenerationRequest, Generator, LoadSpec, Modality, ModelDescriptor, OffloadPolicy,
+    PhaseObserver, Precision, PreparedMemoryExecution, Progress, RenderLoadBinding, RenderPlan,
+    StepSupport, WeightsSource,
 };
 use sha2::{Digest, Sha256};
 
-use crate::config::DiffusionObjective;
+use crate::config::{DiffusionObjective, DistributionShiftConfig, ModelConfig, StableAudioConfig};
 use crate::dit::Guidance;
 use crate::pipeline::{
     AudioEdit, EditRegionSecs, ForwardedConditioning, ReferenceAudio, StableAudio3Pipeline,
-    SynthesisHooks, SynthesisParameters, SynthesisRequest, ValidatedForwardedConditioning,
-    VariantGeometry, BASE_DEFAULT_GUIDANCE, BASE_DEFAULT_STEPS, CHANNELS, DEFAULT_GUIDANCE,
-    DEFAULT_STEPS, SAMPLE_RATE,
+    SynthesisParameters, SynthesisRequest, ValidatedForwardedConditioning, VariantGeometry,
+    BASE_DEFAULT_GUIDANCE, BASE_DEFAULT_STEPS, CHANNELS, DEFAULT_GUIDANCE, DEFAULT_STEPS,
+    LATENT_CHANNELS, SAMPLE_RATE,
 };
 use crate::sampler::SamplerKind;
 use crate::weights::SnapshotLayout;
@@ -1026,17 +1028,23 @@ pub const PROVIDER_COMPONENTS: &[gen_core::ProviderComponents] = &[
 /// Primary typed route declaration for a Stable Audio 3 variant (`REG-1`, `AP5`).
 pub fn route_for(variant: Variant) -> gen_core::RouteRecord {
     let bindings = match variant {
-        Variant::SmallMusic => gen_core::RouteBindings::generator(descriptor, load),
-        Variant::SmallSfx => gen_core::RouteBindings::generator(sfx_descriptor, sfx_load),
-        Variant::Medium => gen_core::RouteBindings::generator(medium_descriptor, medium_load),
+        Variant::SmallMusic => gen_core::RouteBindings::generator(descriptor, load)
+            .with_render_plan(compile_render_plan),
+        Variant::SmallSfx => gen_core::RouteBindings::generator(sfx_descriptor, sfx_load)
+            .with_render_plan(sfx_compile_render_plan),
+        Variant::Medium => gen_core::RouteBindings::generator(medium_descriptor, medium_load)
+            .with_render_plan(medium_compile_render_plan),
         Variant::SmallMusicBase => {
             gen_core::RouteBindings::generator(music_base_descriptor, music_base_load)
+                .with_render_plan(music_base_compile_render_plan)
         }
         Variant::SmallSfxBase => {
             gen_core::RouteBindings::generator(sfx_base_descriptor, sfx_base_load)
+                .with_render_plan(sfx_base_compile_render_plan)
         }
         Variant::MediumBase => {
             gen_core::RouteBindings::generator(medium_base_descriptor, medium_base_load)
+                .with_render_plan(medium_base_compile_render_plan)
         }
     };
     let (dit_id, codec_id) = match variant {
@@ -1211,6 +1219,164 @@ pub fn sfx_base_descriptor() -> ModelDescriptor {
 
 pub fn medium_base_descriptor() -> ModelDescriptor {
     descriptor_for(Variant::MediumBase)
+}
+
+fn resolve_plan_shift(spec: &LoadSpec) -> crate::sampler::DistributionShift {
+    if let WeightsSource::Dir(root) = &spec.weights {
+        let cfg_path = root.join("model_config.json");
+        if cfg_path.is_file() {
+            if let Ok(config) = StableAudioConfig::from_path(&cfg_path) {
+                if let ModelConfig::Diffusion(model) = config.model {
+                    return crate::sampler::inference_shift(&model.diffusion);
+                }
+            }
+        }
+    }
+    crate::sampler::DistributionShift::from(&DistributionShiftConfig::sampling_default())
+}
+
+fn sampler_name(kind: SamplerKind) -> &'static str {
+    match kind {
+        SamplerKind::Pingpong => "pingpong",
+        SamplerKind::Euler => "euler",
+        SamplerKind::Rk4 => "rk4",
+        SamplerKind::Dpmpp => "dpmpp",
+    }
+}
+
+/// Compile a pre-load [`RenderPlan`] for one registered Stable Audio 3 variant (`SW-7019`).
+///
+/// Reconciles exact rectified-flow schedule sigmas, partial-strength reference retention
+/// (including the `strength == 1.0` zero-step no-DiT short circuit), multi-region audio-edit
+/// duration rules, and [`crate::sampler::resource_estimate`] pricing before weights are loaded.
+pub fn compile_render_plan_for(
+    variant: Variant,
+    spec: &LoadSpec,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<RenderPlan>> {
+    let desc = descriptor_for(variant);
+    validate_request(variant, &desc, req)?;
+    let parameters = synthesis_parameters(variant, req);
+    let geometry = crate::sampler::adapt_sample_size_for_max(
+        variant.shape().sample_size,
+        &[Some(parameters.duration_secs as f64)],
+        crate::sampler::DEFAULT_DURATION_PADDING,
+    )
+    .map_err(gen_core::Error::from)?;
+    let reference = reference_audio_for(req);
+    let strength = crate::pipeline::sampler_strength_for(reference.as_ref());
+    let shift = resolve_plan_shift(spec);
+    let stream = AudioStream {
+        sample_rate: SAMPLE_RATE,
+        channels: CHANNELS as u16,
+        output_duration_secs: parameters.duration_secs,
+        denoised_duration_secs: geometry.sample_size as f32 / SAMPLE_RATE as f32,
+        latent_frames: geometry.latent_length,
+        latent_channels: LATENT_CHANNELS as u32,
+    };
+    let cfg_branches = if parameters.guidance.cfg_scale == 1.0 {
+        1
+    } else {
+        2
+    };
+    let (executed_steps, sigmas, pricing) = if reference.is_some() && strength == 0.0 {
+        (
+            0usize,
+            vec![0.0f32],
+            AudioPassPricing::rectified_flow(0, 0, cfg_branches, 0, 0, 0, &stream),
+        )
+    } else {
+        let schedule = crate::sampler::build_schedule(
+            parameters.steps,
+            strength,
+            &shift,
+            geometry.effective_lengths.as_deref(),
+            geometry.latent_length,
+        )
+        .map_err(gen_core::Error::from)?;
+        let sigmas = match schedule {
+            crate::sampler::Schedule::Shared(values) => values,
+            crate::sampler::Schedule::PerExample(mut rows) => rows.swap_remove(0),
+        };
+        let est = crate::sampler::resource_estimate(
+            parameters.sampler,
+            parameters.steps,
+            1,
+            LATENT_CHANNELS * geometry.latent_length,
+        )
+        .map_err(gen_core::Error::from)?;
+        (
+            parameters.steps,
+            sigmas,
+            AudioPassPricing::rectified_flow(
+                parameters.steps,
+                est.model_calls,
+                cfg_branches,
+                est.full_latent_noise_draws,
+                est.schedule_device_elements,
+                est.seeded_noise_device_elements,
+                &stream,
+            ),
+        )
+    };
+    let plan = RenderPlan::audio(
+        &desc,
+        req,
+        AudioPassSpec {
+            sampler: sampler_name(parameters.sampler),
+            scheduler: "rectified-flow-shifted",
+            direction: AudioScheduleDirection::Descending,
+            sigmas,
+            executed_steps,
+            guidance: parameters.guidance.cfg_scale as f32,
+            stream,
+            pricing,
+        },
+    )?
+    .bind_load(spec);
+    Ok(Some(plan))
+}
+
+pub fn compile_render_plan(
+    spec: &LoadSpec,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<RenderPlan>> {
+    compile_render_plan_for(Variant::SmallMusic, spec, req)
+}
+
+pub fn sfx_compile_render_plan(
+    spec: &LoadSpec,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<RenderPlan>> {
+    compile_render_plan_for(Variant::SmallSfx, spec, req)
+}
+
+pub fn medium_compile_render_plan(
+    spec: &LoadSpec,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<RenderPlan>> {
+    compile_render_plan_for(Variant::Medium, spec, req)
+}
+
+pub fn music_base_compile_render_plan(
+    spec: &LoadSpec,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<RenderPlan>> {
+    compile_render_plan_for(Variant::SmallMusicBase, spec, req)
+}
+
+pub fn sfx_base_compile_render_plan(
+    spec: &LoadSpec,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<RenderPlan>> {
+    compile_render_plan_for(Variant::SmallSfxBase, spec, req)
+}
+
+pub fn medium_base_compile_render_plan(
+    spec: &LoadSpec,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<RenderPlan>> {
+    compile_render_plan_for(Variant::MediumBase, spec, req)
 }
 
 fn verify_file_pin(
@@ -2056,6 +2222,7 @@ pub fn synthesis_parameters(variant: Variant, request: &GenerationRequest) -> Sy
 pub struct StableAudio3Generator {
     variant: Variant,
     descriptor: ModelDescriptor,
+    loaded_spec: LoadSpec,
     root: PathBuf,
     /// The caller's adapter stack, parsed and matched exactly once on the host at load time.
     ///
@@ -2162,6 +2329,7 @@ pub fn load_variant(expected: Variant, spec: &LoadSpec) -> gen_core::Result<Stab
     Ok(StableAudio3Generator {
         variant: expected,
         descriptor: descriptor_for(expected),
+        loaded_spec: spec.clone(),
         root,
         adapter_plan,
         pipeline: Mutex::new(None),
@@ -2265,6 +2433,85 @@ impl Generator for StableAudio3Generator {
         validate_request(self.variant, &self.descriptor, request)
     }
 
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &RenderPlan,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        candle_audio::execution::capture_planned(self, req, plan, execution, observer, on_progress)
+    }
+
+    fn generate_planned_with_memory_execution(
+        &self,
+        request: &GenerationRequest,
+        plan: &RenderPlan,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationReport> {
+        self.validate(request)?;
+        plan.check_request(&self.descriptor, request)?;
+        plan.check_load(&RenderLoadBinding::from_spec(&self.loaded_spec))?;
+        if request.cancel.is_cancelled() {
+            return Err(gen_core::Error::Canceled);
+        }
+        // Candle's shared Metal graph is not safe to execute concurrently: command-buffer
+        // interleaving can change the resulting PCM even when every request owns its RNG stream.
+        // Serialize graph execution while keeping all stochastic state request-local.
+        let _generation = candle_audio::lock_recover(&self.generation);
+        let mut parameters = synthesis_parameters(self.variant, request);
+        parameters.seed = plan.base_seed();
+        let pipeline = self.pipeline(&request.cancel)?;
+        // Both conditioning paths resolve through a function that is reachable — and gated —
+        // without weights, because `generate` is not: `reference_audio_for` carries the one
+        // retention → `init_noise_level` conversion (sc-14547), `audio_edit_for` carries the one
+        // mode + region → `[start, end)` resolution (sc-14548). The combination is refused in
+        // `validate` above, so at most one of these is `Some`.
+        // Each `..._for(request)` below is one token wide, and substituting either for `None` is a
+        // silent, complete feature deletion that no weight-free lane can see, because this method
+        // needs weights. So the resolved values travel bundled with the request facts they were
+        // resolved from, and `prepare_conditioned_validated` re-checks the pair on the far side of
+        // the boundary.
+        let conditioning = validated_conditioning_for(request);
+        let synth_req = SynthesisRequest {
+            prompt: &request.prompt,
+            negative_prompt: request.negative_prompt.as_deref(),
+            parameters,
+        };
+        let route = route_for(self.variant);
+        let cancel = &request.cancel;
+        candle_audio::runner::run_audio_render_plan(
+            &route,
+            &self.loaded_spec,
+            &self.descriptor,
+            request,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            |progress| {
+                pipeline.prepare_conditioned_validated(synth_req, conditioning, progress, cancel)
+            },
+            |_seed, prepared| prepared.take_noise(),
+            |_seed, prepared, mut noise, progress| {
+                let sampled = pipeline.denoise_prepared(prepared, &mut noise, progress, cancel)?;
+                Ok((sampled, noise))
+            },
+            |_seed, prepared, (sampled, mut noise), _progress| {
+                let samples = pipeline.decode_prepared(prepared, &sampled, &mut noise, cancel)?;
+                Ok(AudioTrack {
+                    samples,
+                    sample_rate: SAMPLE_RATE,
+                    channels: CHANNELS as u16,
+                    stems: Vec::new(),
+                })
+            },
+        )
+    }
+
     fn generate(
         &self,
         request: &GenerationRequest,
@@ -2274,56 +2521,22 @@ impl Generator for StableAudio3Generator {
         if request.cancel.is_cancelled() {
             return Err(gen_core::Error::Canceled);
         }
-        // Candle's shared Metal graph is not safe to execute concurrently: command-buffer
-        // interleaving can change the resulting PCM even when every request owns its RNG stream.
-        // Serialize graph execution while keeping all stochastic state request-local.
-        let _generation = candle_audio::lock_recover(&self.generation);
-        let parameters = synthesis_parameters(self.variant, request);
-        let pipeline = self.pipeline(&request.cancel)?;
-        let cancel = request.cancel.clone();
-        let progress = std::cell::RefCell::new(on_progress);
-        let mut step_progress = |current: usize, total: usize| {
-            (progress.borrow_mut())(Progress::Step {
-                current: current as u32,
-                total: total as u32,
-            });
-        };
-        let mut encoding = |event| (progress.borrow_mut())(event);
-        let mut decoding = || (progress.borrow_mut())(Progress::Decoding);
-        // Both conditioning paths resolve through a function that is reachable — and gated —
-        // without weights, because `generate` is not: `reference_audio_for` carries the one
-        // retention → `init_noise_level` conversion (sc-14547), `audio_edit_for` carries the one
-        // mode + region → `[start, end)` resolution (sc-14548). The combination is refused in
-        // `validate` above, so at most one of these is `Some`.
-        // Each `..._for(request)` below is one token wide, and substituting either for `None` is a
-        // silent, complete feature deletion that no weight-free lane can see, because this method
-        // needs weights. So the resolved values travel bundled with the request facts they were
-        // resolved from, and `synthesize_conditioned` re-checks the pair on the far side of the
-        // boundary — an earlier revision checked them here and left the call's own argument list
-        // unguarded, which is the same shape one seam further along. There is deliberately no
-        // `match` selecting a synthesis method: that one entry point takes the whole receipt and
-        // decides internally, so there is no arm for an edit to be routed into.
-        let conditioning = validated_conditioning_for(request);
-        let samples = pipeline.synthesize_conditioned_validated(
-            SynthesisRequest {
-                prompt: &request.prompt,
-                negative_prompt: request.negative_prompt.as_deref(),
-                parameters,
+        let plan = compile_render_plan_for(self.variant, &self.loaded_spec, request)?.ok_or_else(
+            || {
+                gen_core::Error::Unsupported(format!(
+                    "{}: render plan compilation unavailable",
+                    self.descriptor.id
+                ))
             },
-            conditioning,
-            SynthesisHooks {
-                on_progress: &mut step_progress,
-                on_decoding: &mut decoding,
-                is_canceled: &|| cancel.is_cancelled(),
-            },
-            &mut encoding,
         )?;
-        Ok(GenerationOutput::Audio(AudioTrack {
-            samples,
-            sample_rate: SAMPLE_RATE,
-            channels: CHANNELS as u16,
-            stems: Vec::new(),
-        }))
+        self.generate_planned_with_memory_execution(request, &plan, None, None, on_progress)?
+            .output
+            .ok_or_else(|| {
+                gen_core::Error::Msg(format!(
+                    "{}: audio runner returned no output",
+                    self.descriptor.id
+                ))
+            })
     }
 }
 
