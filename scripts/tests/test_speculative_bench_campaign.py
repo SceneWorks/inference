@@ -3139,4 +3139,56 @@ class Bf16AndProductionShapeCampaignTests(unittest.TestCase):
             )
             self.assertEqual(campaign.row_tier(proc), expected, (path, fmt))
 
+    def test_token_identity_respects_per_row_sampling_in_mixed_production_prompt_set(self) -> None:
+        """SW-7352: qwen38_production mixes document-level greedy prompts (code_edit/chat) with
+        per-row stochastic prompts (describer_json/condense/h3_expand). `_token_identity` must
+        judge only the greedy cells and ignore stochastic row overrides."""
+
+        def make_proc(side: str, stochastic_digest: str, greedy_digest: str) -> campaign.Process:
+            return campaign.Process(
+                "camp",
+                f"row-{side}",
+                "epic",
+                0,
+                {
+                    "sampling": {"temperature": 0.0, "top_p": 1.0},
+                    "rows": [
+                        {
+                            "prompt_id": "code_edit",
+                            "requested": "off",
+                            "token_digest": greedy_digest,
+                        },
+                        {
+                            "prompt_id": "describer_json",
+                            "requested": "off",
+                            "sampling": {"temperature": 0.4, "top_p": 0.9},
+                            "token_digest": stochastic_digest,
+                        },
+                        {
+                            "prompt_id": "h3_expand",
+                            "requested": "off",
+                            "sampling": {"temperature": 1.0, "top_p": 0.95},
+                            "token_digest": stochastic_digest,
+                        },
+                    ],
+                },
+                {},
+                {},
+            )
+
+        # Stochastic rows diverge across twins, greedy row matches -> 1 checked cell, 0 mismatches.
+        ok = campaign._token_identity(
+            [([make_proc("on", "aaa", "same")], [make_proc("off", "bbb", "same")], [])]
+        )
+        self.assertEqual(ok, {"checked_cells": 1, "mismatches": []})
+
+        # Greedy row diverges -> caught as 1 mismatch while stochastic rows remain unjudged.
+        bad = campaign._token_identity(
+            [([make_proc("on", "aaa", "g1")], [make_proc("off", "bbb", "g2")], [])]
+        )
+        self.assertEqual(bad["checked_cells"], 1)
+        self.assertEqual(len(bad["mismatches"]), 1)
+        self.assertIn("code_edit [off]", bad["mismatches"][0])
+
+
 

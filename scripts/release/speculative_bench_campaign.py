@@ -2118,17 +2118,25 @@ def _token_identity(
     documents without a digest, and non-greedy sampling, are not judged."""
     checked, mismatches = 0, []
     for on, off, _ in pairs:
-        temperature = (on[0].document.get("sampling") or {}).get("temperature")
-        # Greedy exactly as the runtime defines it (`Sampling::is_greedy`: temperature <= 0);
-        # a missing or non-numeric temperature is not judged.
-        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
-            continue
-        if temperature > 0.0:
-            continue
         by_cell: dict[tuple[str, str], dict[str, list[str]]] = {}
+        non_greedy: set[tuple[str, str]] = set()
         for side, processes in (("on", on), ("off", off)):
             for process in processes:
+                doc_sampling = process.document.get("sampling")
+                doc_sampling = doc_sampling if isinstance(doc_sampling, dict) else {}
                 for (prompt_id, option), row in rows_by_key(process)[0].items():
+                    row_sampling = row.get("sampling")
+                    sampling = row_sampling if isinstance(row_sampling, dict) else doc_sampling
+                    temperature = sampling.get("temperature")
+                    # Greedy exactly as the runtime defines it (`Sampling::is_greedy`: temperature <= 0);
+                    # a missing, non-numeric, or positive per-row/document temperature is not judged.
+                    if (
+                        isinstance(temperature, bool)
+                        or not isinstance(temperature, (int, float))
+                        or temperature > 0.0
+                    ):
+                        non_greedy.add((prompt_id, option))
+                        continue
                     digest = row.get("token_digest")
                     if isinstance(digest, str):
                         label = f"{process.campaign}/{process.row}:{side}"
@@ -2136,6 +2144,8 @@ def _token_identity(
                             label
                         )
         for (prompt_id, option), digests in sorted(by_cell.items()):
+            if (prompt_id, option) in non_greedy:
+                continue
             checked += 1
             if len(digests) > 1:
                 mismatches.append(
