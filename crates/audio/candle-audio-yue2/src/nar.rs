@@ -532,6 +532,32 @@ pub struct NarOptions {
     pub offload_ar: bool,
 }
 
+impl NarOptions {
+    /// Derive [`NarOptions`] from the shared [`gen_core::residency::ComponentLifetimes`] plan
+    /// (`SW-7018`).
+    pub fn from_component_lifetimes(
+        lifetimes: &candle_audio::residency::ComponentLifetimes,
+        query_tile: QueryTile,
+    ) -> Self {
+        Self {
+            query_tile,
+            offload_ar: crate::weight_plan::ar_offload_enabled(lifetimes),
+        }
+    }
+
+    /// The shared [`gen_core::residency::ComponentLifetimes`] represented by `self.offload_ar`.
+    pub fn component_lifetimes(&self) -> candle_audio::residency::ComponentLifetimes {
+        crate::weight_plan::yue2_component_lifetimes(self.offload_ar)
+    }
+
+    /// The [`gen_core::residency::ComponentResidencyPolicy`] for `"yue2_3b_ar"`.
+    pub fn ar_residency_policy(&self) -> candle_audio::residency::ComponentResidencyPolicy {
+        self.component_lifetimes()
+            .policy_for("yue2_3b_ar")
+            .unwrap_or(candle_audio::residency::ComponentResidencyPolicy::KeepResident)
+    }
+}
+
 impl Default for NarOptions {
     /// Upstream's defaults off CUDA: 256-row query tiles, no offload.
     fn default() -> Self {

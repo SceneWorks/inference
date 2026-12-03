@@ -26,9 +26,10 @@
 
 use candle_audio::candle_core::{DType, Device, Result as CandleResult, Tensor, D};
 use candle_audio::ops::{repeat_kv, rope_tables};
+use candle_audio::{linear, linear_b, Linear};
 use candle_nn::{
-    conv1d, conv_transpose1d, linear, linear_b, rms_norm, Conv1d, Conv1dConfig, ConvTranspose1d,
-    ConvTranspose1dConfig, Linear, Module, RmsNorm, VarBuilder,
+    conv1d, conv_transpose1d, rms_norm, Conv1d, Conv1dConfig, ConvTranspose1d,
+    ConvTranspose1dConfig, Module, RmsNorm, VarBuilder,
 };
 
 use crate::config::TransformerConfig;

@@ -53,11 +53,12 @@ use std::path::Path;
 
 use candle_audio::candle_core::{DType, Device, Result as CandleResult, Tensor, D};
 use candle_audio::dsp::DirectRdft;
+use candle_audio::{linear, Linear};
 use candle_audio::{AudioError, Result};
 use candle_nn::ops::sigmoid;
 use candle_nn::{
-    batch_norm, conv1d, conv1d_no_bias, conv2d_no_bias, linear, BatchNorm, BatchNormConfig, Conv1d,
-    Conv1dConfig, Conv2d, Conv2dConfig, Linear, Module, ModuleT, VarBuilder,
+    batch_norm, conv1d, conv1d_no_bias, conv2d_no_bias, BatchNorm, BatchNormConfig, Conv1d,
+    Conv1dConfig, Conv2d, Conv2dConfig, Module, ModuleT, VarBuilder,
 };
 
 use crate::config::S3_SR;

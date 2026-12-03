@@ -38,8 +38,8 @@ use std::path::Path;
 
 use candle_audio::candle_core::{DType, Device, Result as CandleResult, Tensor};
 use candle_audio::ops::{repeat_kv, rope_tables};
-use candle_audio::{AudioError, Result};
-use candle_nn::{linear, linear_b, rms_norm, Linear, Module, RmsNorm, VarBuilder};
+use candle_audio::{linear, linear_b, AudioError, Linear, Result};
+use candle_nn::{rms_norm, Module, RmsNorm, VarBuilder};
 use serde::Deserialize;
 
 /// Shared transformer hyperparameters for the pooler / detokenizer stacks (the fields both

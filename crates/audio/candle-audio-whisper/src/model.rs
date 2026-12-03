@@ -115,7 +115,7 @@ pub fn descriptor() -> TranscriberDescriptor {
 /// `transcribe` and reused across requests (the sibling providers' lazy-load discipline).
 struct LoadedModel {
     model: Whisper,
-    tied_head: Option<candle_nn::Linear>,
+    tied_head: Option<candle_audio::Linear>,
     tokenizer: Tokenizer,
     config: Config,
 }
@@ -152,8 +152,21 @@ impl WhisperTranscriber {
         )
         .map_err(|e| AudioError::Msg(format!("whisper: loading {TOKENIZER_FILE}: {e}")))?;
         let weights = self.root.join(WEIGHTS_FILE);
-        let vb = candle_audio::weights::mmap_var_builder(&[weights], DTYPE, &device)
-            .map_err(AudioError::from)?;
+        let plan = crate::weight_plan::whisper_weight_plan();
+        let cancel = gen_core::CancelFlag::new();
+        let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+            &plan,
+            "whisper",
+            std::slice::from_ref(&weights),
+            None,
+            &cancel,
+            &mut hooks,
+            || {
+                candle_audio::weights::mmap_var_builder(&[&weights], DTYPE, &device)
+                    .map_err(AudioError::from)
+            },
+        )?;
         let model = Whisper::load(&vb, config.clone()).map_err(AudioError::from)?;
         let tied_head = candle_audio::weights::native_tied_head(
             &vb,

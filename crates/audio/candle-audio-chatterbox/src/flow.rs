@@ -27,11 +27,11 @@
 //! 3)` and the whole estimator preserves the mel time axis.
 
 use candle_audio::candle_core::{DType, Device, Result as CandleResult, Tensor, D};
+use candle_audio::{linear, linear_no_bias, Linear};
 use candle_audio::{AudioError, Result};
 use candle_nn::ops::softmax_last_dim;
 use candle_nn::{
-    conv1d, embedding, layer_norm, linear, Conv1d, Conv1dConfig, Embedding, LayerNorm, Linear,
-    Module, VarBuilder,
+    conv1d, embedding, layer_norm, Conv1d, Conv1dConfig, Embedding, LayerNorm, Module, VarBuilder,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -194,9 +194,9 @@ struct SelfAttention {
 impl SelfAttention {
     fn load(vb: VarBuilder) -> CandleResult<Self> {
         Ok(Self {
-            to_q: candle_nn::linear_no_bias(DEC_CH, TB_INNER, vb.pp("to_q"))?,
-            to_k: candle_nn::linear_no_bias(DEC_CH, TB_INNER, vb.pp("to_k"))?,
-            to_v: candle_nn::linear_no_bias(DEC_CH, TB_INNER, vb.pp("to_v"))?,
+            to_q: linear_no_bias(DEC_CH, TB_INNER, vb.pp("to_q"))?,
+            to_k: linear_no_bias(DEC_CH, TB_INNER, vb.pp("to_k"))?,
+            to_v: linear_no_bias(DEC_CH, TB_INNER, vb.pp("to_v"))?,
             to_out: linear(TB_INNER, DEC_CH, vb.pp("to_out").pp("0"))?,
         })
     }

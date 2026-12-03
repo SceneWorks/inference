@@ -12,8 +12,8 @@
 use std::path::Path;
 
 use candle_audio::candle_core::{DType, Device, IndexOp, Tensor};
+use candle_audio::{linear, Linear};
 use candle_audio::{AudioError, Result};
-use candle_nn::{linear, Linear, Module};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 
@@ -60,15 +60,29 @@ impl KokoroPipeline {
                 root.display()
             )));
         }
-        let source = candle_audio::weights::is_safetensors(&pth)
-            .then(|| {
-                candle_audio::weights::normalized_state_builder(
-                    &pth,
-                    candle_audio::candle_core::DType::F32,
-                    device,
-                )
-            })
-            .transpose()?;
+        let plan = crate::weight_plan::kokoro_weight_plan();
+        let cancel = candle_audio::gen_core::CancelFlag::new();
+        let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+        let (source, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+            &plan,
+            "kokoro_model",
+            std::slice::from_ref(&pth),
+            None,
+            &cancel,
+            &mut hooks,
+            || {
+                candle_audio::weights::is_safetensors(&pth)
+                    .then(|| {
+                        candle_audio::weights::normalized_state_builder(
+                            &pth,
+                            candle_audio::candle_core::DType::F32,
+                            device,
+                        )
+                    })
+                    .transpose()
+                    .map_err(AudioError::from)
+            },
+        )?;
         let section = |name: &str| match &source {
             Some(vb) => Ok(vb.pp(name)),
             None => section_var_builder(&pth, name, device),

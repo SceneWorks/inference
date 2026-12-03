@@ -18,11 +18,11 @@ use crate::Error;
 /// Queries per attention chunk.
 const ATTENTION_QUERY_CHUNK: usize = 512;
 
-/// A linear layer with its weight stored transposed (`[in, out]`) for row-major matmul.
+/// A dense linear layer routed through the shared `candle-layers` [`candle_audio::Linear`]
+/// (`AdaptLinear`) spine (`SW-7018`).
 #[derive(Clone, Debug)]
 pub(crate) struct Linear {
-    weight_t: Tensor,
-    bias: Option<Tensor>,
+    inner: candle_audio::Linear,
 }
 
 impl Linear {
@@ -31,31 +31,20 @@ impl Linear {
         bias: Option<Tensor>,
         device: &Device,
     ) -> Result<Self, Error> {
+        let weight = weight.contiguous()?.to_device(device)?;
+        let bias = bias.map(|b| b.to_device(device)).transpose()?;
         Ok(Self {
-            weight_t: weight.t()?.contiguous()?.to_device(device)?,
-            bias: bias.map(|b| b.to_device(device)).transpose()?,
+            inner: candle_audio::Linear::new(weight, bias),
         })
     }
 
     pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor, Error> {
-        let dims = x.dims().to_vec();
-        let (rows, features) = (
-            dims[..dims.len() - 1].iter().product::<usize>(),
-            dims[dims.len() - 1],
-        );
-        let flat = x.contiguous()?.reshape((rows, features))?;
-        let mut out = __model_proof_output!(flat.matmul(&self.weight_t))?;
-        if let Some(b) = &self.bias {
-            out = __model_proof_output!(out.broadcast_add(b))?;
-        }
-        let mut shape = dims;
-        let last = shape.len() - 1;
-        shape[last] = self.weight_t.dim(1)?;
-        Ok(out.reshape(shape)?)
+        Ok(__model_proof_output!(self.inner.forward(x))?)
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        self.weight_t.elem_count() * 4 + self.bias.as_ref().map_or(0, |b| b.elem_count() * 4)
+        let (out_f, in_f) = self.inner.base_shape();
+        out_f * in_f * 4 + self.inner.bias().map_or(0, |b| b.elem_count() * 4)
     }
 }
 

@@ -41,9 +41,8 @@ use candle_audio::codec::{
     AudioCodecDescriptor, AudioCodecKind, AudioLatentCodec, CancelFlag, AUDIO_CODEC_TILING_LAW,
 };
 use candle_audio::{dsp, neural_codec, AudioError, Result};
-use candle_nn::{
-    Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, Linear, Module, VarBuilder,
-};
+use candle_audio::{linear, Linear};
+use candle_nn::{Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, Module, VarBuilder};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rand_distr::StandardNormal;
@@ -301,7 +300,7 @@ impl ConvRnnF0Predictor {
                 vb.pp("condnet").pp(2 * i),
             )?);
         }
-        let classifier = candle_nn::linear(BASE_CH, 1, vb.pp("classifier"))?;
+        let classifier = linear(BASE_CH, 1, vb.pp("classifier"))?;
         Ok(Self {
             condnet,
             classifier,

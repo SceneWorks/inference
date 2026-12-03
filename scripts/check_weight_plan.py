@@ -47,6 +47,11 @@ CATALOGS: tuple[tuple[str, str, str], ...] = (
         "candle_gen_",
         "crates/media/candle-gen",
     ),
+    (
+        "crates/audio/candle-audio-catalog/src/lib.rs",
+        "candle_audio_",
+        "crates/audio",
+    ),
 )
 
 # Embedder-only crates registered via `register_image_embedder` / `register_text_embedder` rather
@@ -153,7 +158,7 @@ def _find_owning_crate_dir(path: Path, root: Path) -> Path | None:
         if parent == root:
             return None
         if (parent / "Cargo.toml").is_file() or (parent / "src").is_dir():
-            if parent.name.startswith(("mlx-gen-", "candle-gen-")):
+            if parent.name.startswith(("mlx-gen-", "candle-gen-", "candle-audio-")):
                 return parent
     return None
 
@@ -162,15 +167,21 @@ def check(root: Path = ROOT) -> list[str]:
     """Scan `root` for declarative WeightPlan coverage and ad-hoc remap regressions."""
     violations: list[str] = []
 
-    # 1. Every active provider crate registered in MLX / Candle catalogs must own a valid
-    #    declarative `weight_plan` module.
+    # 1. Every active provider crate registered in MLX / Candle media & audio catalogs (plus
+    #    crate-API audio providers listed in `CRATE_API_PROVIDERS`) must own a valid declarative
+    #    `weight_plan` module (`SW-6993`, `SW-7018`).
     for catalog_rel, crate_prefix, crates_base_rel in CATALOGS:
         catalog_path = root / catalog_rel
         if not catalog_path.is_file():
             continue
         prod = _prod_code(catalog_path.read_text(encoding="utf-8"))
         pattern = re.compile(rf"\b({crate_prefix}[a-z0-9_]+)(?:::[a-z0-9_]+)*::register_[a-z0-9_]+\s*\(")
-        registered_crates = sorted({m.group(1).replace("_", "-") for m in pattern.finditer(prod)})
+        discovered = {m.group(1).replace("_", "-") for m in pattern.finditer(prod)}
+        crate_api = re.search(r"\bpub\s+const\s+CRATE_API_PROVIDERS\b[^;]*;", prod)
+        if crate_api:
+            for m in re.finditer(rf"\b({crate_prefix}[a-z0-9_]+)::", crate_api.group(0)):
+                discovered.add(m.group(1).replace("_", "-"))
+        registered_crates = sorted(discovered)
         for crate_name in registered_crates:
             crate_dir = root / crates_base_rel / crate_name
             if not crate_dir.is_dir():
@@ -253,7 +264,7 @@ def main() -> int:
     if not violations:
         print(
             "WeightPlan structural guard OK "
-            "(all active MLX/Candle provider crates declare WeightPlan; "
+            "(all active MLX/Candle media and audio provider crates declare WeightPlan; "
             "0 unmigrated ad-hoc remap files)"
         )
     return 1 if violations else 0

@@ -283,6 +283,8 @@ def _crate_key(rel: str) -> str | None:
         if parts[3] == "src":
             return f"{parts[1]}/{parts[2]}"
         return f"{parts[1]}/{parts[2]}/{parts[3]}"
+    if len(parts) >= 3 and parts[0] == "crates" and parts[1] == "audio":
+        return f"{parts[1]}/{parts[2]}"
     return None
 
 
@@ -368,10 +370,11 @@ def check(root: Path = ROOT) -> list[str]:
                     f"`{m_fn.group(1)}` must only live in `{CANONICAL_MEMORY_DERIVE}` (`SW-7013`)"
                 )
 
-        if not rel.startswith("crates/media/"):
+        if not rel.startswith(("crates/media/", "crates/audio/")):
             continue
 
-        # 2. `hand-authored-provider-contract` in `crates/media/**` production code.
+        # 2. `hand-authored-provider-contract` in `crates/media/**` and `crates/audio/**`
+        # production code (`MEM-2`, `SW-7018`).
         for m_lit in STRUCT_LITERAL_START.finditer(mask):
             if _is_return_type_brace(mask, m_lit.start()):
                 continue
@@ -430,12 +433,13 @@ def check(root: Path = ROOT) -> list[str]:
             except ValueError:
                 continue
             body = mask[brace : close + 1]
-            if WITH_MEMORY_BINDING.search(body) is None:
+            is_audio_route = rel.startswith("crates/audio/")
+            if not is_audio_route and WITH_MEMORY_BINDING.search(body) is None:
                 continue
             if MEMORY_CONTRACT_SOME.search(body) is None or MEMORY_CONTRACT_NONE.search(body) is not None:
                 violations.append(
                     f"{rel}:{_line_no(mask, m_rr.start())}: [route-memory-contract-derivation] "
-                    "`RouteRecord` attaching `.with_*memory*` must declare `memory_contract: Some(...)` (`E1` / `MEM-1`)"
+                    "`RouteRecord` must declare `memory_contract: Some(...)` (`E1` / `MEM-1` / `SW-7018`)"
                 )
 
     for crate, site in sorted(crate_with_memory.items()):

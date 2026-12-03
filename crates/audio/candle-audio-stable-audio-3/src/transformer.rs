@@ -5,7 +5,8 @@
 
 use candle_audio::candle_core::{bail, DType, Device, Result, Tensor, D};
 use candle_audio::ops::repeat_kv;
-use candle_nn::{linear, linear_b, linear_no_bias, Init, Linear, Module, VarBuilder};
+use candle_audio::{linear, linear_b, linear_no_bias, Linear};
+use candle_nn::{Init, VarBuilder};
 
 use crate::config::{FeedForwardConfig, NormConfig, NormType, QkNorm};
 

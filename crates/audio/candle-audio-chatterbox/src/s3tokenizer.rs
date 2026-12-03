@@ -55,10 +55,10 @@ use std::path::Path;
 
 use candle_audio::candle_core::{DType, Device, Result as CandleResult, Tensor};
 use candle_audio::{dsp, AudioError, Result};
+use candle_audio::{linear, linear_no_bias, Linear};
 use candle_nn::ops::softmax_last_dim;
 use candle_nn::{
-    conv1d, conv1d_no_bias, layer_norm, linear, linear_no_bias, Conv1d, Conv1dConfig, LayerNorm,
-    Linear, Module, VarBuilder,
+    conv1d, conv1d_no_bias, layer_norm, Conv1d, Conv1dConfig, LayerNorm, Module, VarBuilder,
 };
 
 use crate::config::{S3TokenizerConfig, S3_HOP, S3_SR, S3_TOKEN_RATE};

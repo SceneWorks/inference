@@ -194,8 +194,10 @@ pub fn route() -> gen_core::RouteRecord {
                 supported_quants: SUPPORTED_QUANTS,
                 required_components: REQUIRED_COMPONENTS,
                 supports_ar_load_controls: true,
+                plan: Some(crate::weight_plan::yue2_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::weight_plan::yue2_memory_contract_spec()),
             audio: gen_core::AudioSurface {
                 sample_rates: vec![SAMPLE_RATE],
                 supports_symbolic_song: true,
@@ -220,7 +222,8 @@ pub fn route() -> gen_core::RouteRecord {
             audio_sample_rate: Some(SAMPLE_RATE),
             ..Default::default()
         },
-        bindings: gen_core::RouteBindings::generator(descriptor, load),
+        bindings: gen_core::RouteBindings::generator(descriptor, load)
+            .with_memory_registration(crate::weight_plan::MEMORY_REGISTRATION),
     }
 }
 
@@ -662,23 +665,22 @@ pub fn memory_options(
         (true, Some(core)) => DecodeOptions::tiled(core as usize)
             .map_err(|e| invalid(format!("memory.decode_tile_edge: {e}")))?,
     };
+    let lifetimes = crate::weight_plan::yue2_component_lifetimes(stage_residency);
     Ok(Some(EngineOptions {
-        nar: NarOptions {
-            query_tile,
-            offload_ar: stage_residency,
-        },
+        nar: NarOptions::from_component_lifetimes(&lifetimes, query_tile),
         decode,
     }))
 }
 
-/// The engine's own memory controls for `spec`: the offload policy's AR offload, the historical
-/// query tiles and the production decode tiling.
+/// The engine's own memory controls for `spec`: the offload policy's AR offload derived via
+/// shared [`candle_audio::residency::ComponentLifetimes`], the historical query tiles and the
+/// production decode tiling.
 pub fn engine_options(spec: &LoadSpec) -> EngineOptions {
+    let lifetimes = crate::weight_plan::yue2_component_lifetimes(
+        spec.offload_policy == OffloadPolicy::Sequential,
+    );
     EngineOptions {
-        nar: NarOptions {
-            offload_ar: spec.offload_policy == OffloadPolicy::Sequential,
-            ..NarOptions::default()
-        },
+        nar: NarOptions::from_component_lifetimes(&lifetimes, QueryTile::Upstream),
         decode: DecodeOptions::production(),
     }
 }

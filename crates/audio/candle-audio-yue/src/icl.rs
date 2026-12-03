@@ -41,7 +41,8 @@ use candle_audio::candle_core::{Device, Module, Tensor, D};
 use candle_audio::gen_core::{self, AudioTrack, CancelFlag};
 use candle_audio::neural_codec::{resolve_weight_norm, rvq_encode, DacEncoder};
 use candle_audio::AudioError;
-use candle_nn::{Conv1d, Conv1dConfig, Linear};
+use candle_audio::Linear;
+use candle_nn::{Conv1d, Conv1dConfig};
 
 use crate::codec::{CHECKPOINT, DECODER_RATES, SAMPLE_RATE};
 use crate::config::{Assets, IclReference, IclTracks};

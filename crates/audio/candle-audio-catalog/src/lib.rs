@@ -1709,4 +1709,111 @@ mod tests {
             "Candle audio descriptor conformance sweep failed"
         );
     }
+
+    /// SW-7018 (`ENG-14`, `E1`, `WGT-1`, `MEM-1`, `MEM-2`): every registered audio generator
+    /// declares a valid [`gen_core::WeightPlan`], a route-derived [`gen_core::RouteMemoryContractSpec`],
+    /// and a conforming [`gen_core::residency::ComponentLifetimes`] / [`gen_core::PreparedExecutionObserver`],
+    /// and all 15 audio provider crates expose valid declarative `WeightPlan`s.
+    #[test]
+    fn every_audio_provider_adopts_weight_plan_residency_and_derived_memory_contracts() {
+        let registry = super::provider_registry().unwrap();
+        let routes = registry.route_records();
+        assert_eq!(
+            routes.len(),
+            21,
+            "expected all 21 Candle audio generator routes"
+        );
+        let dummy_spec = super::gen_core::LoadSpec::new(super::gen_core::WeightsSource::Dir(
+            std::path::PathBuf::from("/nonexistent-audio-catalog"),
+        ));
+
+        for route in routes {
+            let plan = route
+                .structure
+                .weight_plan
+                .plan
+                .as_ref()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "audio route `{}` must declare structure.weight_plan.plan (SW-7018)",
+                        route.route_id
+                    )
+                });
+            plan.validate_definition().unwrap_or_else(|err| {
+                panic!(
+                    "audio route `{}` has invalid WeightPlan: {err}",
+                    route.route_id
+                )
+            });
+            assert!(
+                route.structure.memory_contract.is_some(),
+                "audio route `{}` must declare structure.memory_contract (SW-7018)",
+                route.route_id
+            );
+            let contract = route
+                .weights_free_memory_contract(&dummy_spec)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "audio route `{}` weights-free memory contract derivation failed: {err}",
+                        route.route_id
+                    )
+                });
+            assert_eq!(contract.provider_id, route.route_id);
+            assert_eq!(
+                contract.conformance_errors(),
+                Vec::<String>::new(),
+                "audio route `{}` derived memory contract failed conformance",
+                route.route_id
+            );
+            let lifetimes = candle_audio::residency::component_lifetimes_for_route(route);
+            assert!(
+                !lifetimes.edges.is_empty(),
+                "audio route `{}` must declare component lifetimes",
+                route.route_id
+            );
+            let _observer = candle_audio::residency::prepared_audio_execution_observer(
+                route,
+                &dummy_spec,
+                None,
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "audio route `{}` failed to build PreparedExecutionObserver: {err}",
+                    route.route_id
+                )
+            });
+        }
+
+        // Registry-wide computed memory contract surfaces validate all 21 audio routes (20
+        // resident-only routes checked for clean conformance + yue2's 6 non-resident surfaces).
+        let surfaces = registry.memory_contract_surfaces().unwrap();
+        assert!(
+            surfaces.iter().any(|s| s.contract.provider_id == "yue2"),
+            "expected yue2 computed memory contract surfaces in audio catalog"
+        );
+
+        // Non-generator / crate-API audio provider crates also expose valid WeightPlans.
+        for (name, plan) in [
+            (
+                "chatterbox-ve",
+                candle_audio_chatterbox_ve::weight_plan::chatterbox_ve_weight_plan(),
+            ),
+            ("clap", candle_audio_clap::weight_plan::clap_weight_plan()),
+            (
+                "openvoice",
+                candle_audio_openvoice::weight_plan::openvoice_weight_plan(),
+            ),
+            (
+                "whisper",
+                candle_audio_whisper::weight_plan::whisper_weight_plan(),
+            ),
+            (
+                "sheetsage2",
+                candle_audio_sheetsage2::weight_plan::sheetsage2_weight_plan(),
+            ),
+        ] {
+            plan.validate_definition()
+                .unwrap_or_else(|err| panic!("audio crate `{name}` WeightPlan invalid: {err}"));
+        }
+    }
 }

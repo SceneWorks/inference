@@ -1,0 +1,276 @@
+//! Declarative [`WeightPlan`], route-derived [`RouteMemoryContractSpec`], and shared
+//! [`ComponentLifetimes`] helpers for YuE2 (`SW-7018`, `E1`, `WGT-1`, `MEM-1`, `MEM-2`).
+
+use std::path::PathBuf;
+
+use candle_audio::gen_core::{
+    CancelFlag, LoadShape, LoadSpec, MemoryFormulaVariable, MemoryPhase, MemoryProviderContract,
+    MemoryRegistration, MemoryRunContext, MemorySafetyDecision, Quant, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
+    RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease,
+};
+use candle_audio::residency::{
+    component_lifetimes_for_route, default_audio_memory_safety, ComponentLifetimes,
+    ComponentResidencyPolicy, ResidencyPhaseKind, AUDIO_QUANTIZED_EAGER_SELECTORS,
+};
+use candle_audio::weight_plan::{
+    audio_component_plan, execute_audio_weight_lifecycle_for_paths, BlockLayout, ComponentPlan,
+    ComponentTier, NoopLifecycleHooks, PlannedDtype, WeightPlan, WeightPlanReceipt,
+};
+use candle_audio::Result;
+
+use crate::provider::{route, PROVIDER_ID};
+
+/// YuE2-3B Mixture-of-Transformers (AR + NAR) component plan.
+pub fn yue2_mot_component_plan() -> ComponentPlan {
+    audio_component_plan(
+        "mot_backbone",
+        true,
+        None,
+        "yue2-3b-mot-candle-v1",
+        PlannedDtype::Bf16,
+        ComponentTier::follow_selected(),
+        BlockLayout::IndexedBlocks {
+            prefix: "model.layers.".into(),
+            count: 28,
+            streamable: false,
+        },
+        &[],
+    )
+}
+
+/// YuE2 Oobleck VAE component plan (standard or legacy decoder, always F32).
+pub fn yue2_vae_component_plan() -> ComponentPlan {
+    audio_component_plan(
+        "vae",
+        true,
+        None,
+        "yue2-oobleck-vae-candle-v1",
+        PlannedDtype::F32,
+        ComponentTier::dense_only(
+            "yue2-vae-f32-floor",
+            "YuE2 Oobleck VAE runs dense in F32 across all MoT quantization tiers",
+        ),
+        BlockLayout::Monolithic,
+        &[],
+    )
+}
+
+/// Complete declarative [`WeightPlan`] for YuE2.
+pub fn yue2_weight_plan() -> WeightPlan {
+    WeightPlan::new(
+        "yue2_candle",
+        vec![yue2_mot_component_plan(), yue2_vae_component_plan()],
+    )
+}
+
+/// Execute the 10-stage Candle [`WeightPlan`] lifecycle over a resolved YuE2 `.safetensors` file.
+pub fn execute_yue2_safetensors_lifecycle<T>(
+    component_id: &str,
+    path: PathBuf,
+    selected_tier: Option<Quant>,
+    load: impl FnOnce() -> Result<T>,
+) -> Result<(T, WeightPlanReceipt)> {
+    let plan = yue2_weight_plan();
+    let dir = path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let cancel = CancelFlag::new();
+    let mut hooks = NoopLifecycleHooks;
+    execute_audio_weight_lifecycle_for_paths(
+        &plan,
+        component_id,
+        &dir,
+        &[path],
+        selected_tier,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| load(),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |v, receipt| Ok((v, receipt)),
+    )
+}
+
+const YUE2_DECODE_TILE_EDGES: &[u32] = &[256, 512, 1024];
+const YUE2_DECODE_OVERLAPS: &[u32] = &[16];
+const YUE2_ATTENTION_CHUNK_SIZES: &[u32] = &[256, 512, 1024];
+const YUE2_LIFECYCLE_PHASES: &[MemoryPhase] = &[
+    MemoryPhase::Conditioning,
+    MemoryPhase::Denoise,
+    MemoryPhase::Decode,
+];
+const YUE2_FORMULA_VARS: &[MemoryFormulaVariable] = &[MemoryFormulaVariable::AssetBytes];
+
+/// Declarative [`RouteMemoryContractSpec`] for YuE2 covering Rung 1 (`StagedResidency` /
+/// `offload_ar`), Rung 2 (`BoundedDecode` / halo-crop VAE tiling), and Rung 3
+/// (`BoundedAttention` / query-tiled acoustic attention).
+pub fn yue2_memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::Custom(AUDIO_QUANTIZED_EAGER_SELECTORS),
+        backend: RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: RouteCudaCapabilityMode::Always,
+            host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
+            window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: RouteStagedResidencyMode::FromResidencySurface,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::WhenStagedImplemented,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: YUE2_DECODE_TILE_EDGES,
+            overlaps: YUE2_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: YUE2_ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::EagerOnly,
+        additional_prerequisites: &[],
+        default_engagement_exclusions: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::AssetBytesPlusHeadroom,
+            base_variables: YUE2_FORMULA_VARS,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: false,
+            include_decode_tile_when_implemented: true,
+            include_overlay_when_resident_overlay_present: false,
+            formula_phases_override: None,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::None,
+            production_default: RouteCalibrationSource::None,
+            route_aliases: &[],
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: false,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: true,
+        },
+        pinned_load_shape: Some(LoadShape::EagerMaterialization),
+        lifecycle_phases_override: Some(YUE2_LIFECYCLE_PHASES),
+    }
+}
+
+/// Derive typed [`ComponentLifetimes`] for YuE2 from the route's [`gen_core::ResidencySurface`],
+/// toggling `"yue2_3b_ar"` between `DropAfterPhase(AudioSynthesize)` (staged `offload_ar`) and
+/// `KeepResident` (resident baseline).
+pub fn yue2_component_lifetimes(stage_residency: bool) -> ComponentLifetimes {
+    let base = component_lifetimes_for_route(&route());
+    if stage_residency {
+        base
+    } else {
+        base.as_resident()
+    }
+}
+
+/// True when `lifetimes` requests shedding the AR component during the acoustic stage
+/// (`offload_ar`).
+pub fn ar_offload_enabled(lifetimes: &ComponentLifetimes) -> bool {
+    matches!(
+        lifetimes.policy_for("yue2_3b_ar"),
+        Some(ComponentResidencyPolicy::DropAfterPhase(
+            ResidencyPhaseKind::AudioSynthesize
+        ))
+    )
+}
+
+fn memory_contract(spec: &LoadSpec) -> candle_audio::gen_core::Result<MemoryProviderContract> {
+    route().memory_contract_for_route(spec)
+}
+
+fn memory_safety(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> MemorySafetyDecision {
+    default_audio_memory_safety(spec, contract, context)
+}
+
+pub(crate) const MEMORY_REGISTRATION: MemoryRegistration = MemoryRegistration {
+    provider_id: PROVIDER_ID,
+    contract: memory_contract,
+    safety_check: memory_safety,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_audio::gen_core::{MemoryStrategy, OffloadPolicy, WeightsSource};
+
+    #[test]
+    fn yue2_route_carries_valid_weight_plan_and_computed_memory_contract_surfaces() {
+        let r = route();
+        let plan = r.structure.weight_plan.plan.as_ref().unwrap();
+        plan.validate_definition().unwrap();
+        candle_audio::gen_core::verify_route_conformance(&r).unwrap();
+
+        let surfaces = r.derive_memory_contract_surfaces().unwrap();
+        assert_eq!(surfaces.len(), 6, "bf16/q8/q4 x resident/sequential");
+        let has = |contract: &MemoryProviderContract, strat: MemoryStrategy| {
+            contract.capability(strat).is_some_and(|c| {
+                c.support == candle_audio::residency::MemoryStrategySupport::Implemented
+            })
+        };
+        for s in &surfaces {
+            assert!(s.contract.conformance_errors().is_empty());
+            assert!(has(&s.contract, MemoryStrategy::BoundedDecode));
+            assert!(has(&s.contract, MemoryStrategy::BoundedAttention));
+            let expected_staged = s.selector.offload_policy == OffloadPolicy::Sequential;
+            assert_eq!(
+                has(&s.contract, MemoryStrategy::StagedResidency),
+                expected_staged
+            );
+        }
+
+        let staged = yue2_component_lifetimes(true);
+        assert!(ar_offload_enabled(&staged));
+        let resident = yue2_component_lifetimes(false);
+        assert!(!ar_offload_enabled(&resident));
+
+        let mut spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from("/nonexistent-yue2")));
+        spec.offload_policy = OffloadPolicy::Sequential;
+        let obs = candle_audio::residency::prepared_audio_execution_observer(
+            &r,
+            &spec,
+            Some(&candle_audio::residency::GenerationMemory {
+                stage_residency: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            obs.execution().selection.strategy,
+            MemoryStrategy::StagedResidency
+        );
+    }
+}

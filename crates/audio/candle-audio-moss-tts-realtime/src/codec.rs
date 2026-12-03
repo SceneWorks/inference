@@ -58,8 +58,9 @@ use candle_audio::candle_core::{DType, Device, IndexOp, Module, Result as Candle
 use candle_audio::codec::{
     AudioCodecDescriptor, AudioCodecKind, AudioLatentCodec, AUDIO_BOUNDED_TILING_LAW,
 };
+use candle_audio::{linear_no_bias, Linear};
 use candle_audio::{AudioError, Result};
-use candle_nn::{Conv1d, Conv1dConfig, LayerNorm, Linear, VarBuilder};
+use candle_nn::{Conv1d, Conv1dConfig, LayerNorm, VarBuilder};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -576,7 +577,7 @@ impl CodecLayer {
             Ok(LayerNorm::new(w, b, 1e-5))
         };
         let lin = |vbp: VarBuilder, out: usize, inp: usize| -> CandleResult<Linear> {
-            candle_nn::linear_no_bias(inp, out, vbp)
+            linear_no_bias(inp, out, vbp)
         };
         Ok(Self {
             norm1: ln("norm1")?,
@@ -730,7 +731,7 @@ impl CodecStage {
     fn load(spec: &StageSpec, context: usize, module: &str, vb: &VarBuilder) -> CandleResult<Self> {
         let vb_s = vb.pp(format!("{module}.{}", spec.index));
         let input_proj = if spec.d_model != spec.input_dim {
-            Some(candle_nn::linear_no_bias(
+            Some(linear_no_bias(
                 spec.input_dim,
                 spec.d_model,
                 vb_s.pp("input_proj"),
@@ -739,7 +740,7 @@ impl CodecStage {
             None
         };
         let output_proj = if spec.d_model != spec.output_dim {
-            Some(candle_nn::linear_no_bias(
+            Some(linear_no_bias(
                 spec.d_model,
                 spec.output_dim,
                 vb_s.pp("output_proj"),

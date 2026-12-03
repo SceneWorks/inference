@@ -178,6 +178,23 @@ class WeightPlanGuardTests(unittest.TestCase):
         self.assertEqual(len(violations), 1, violations)
         self.assertIn("[stale-embedder-exemption]", violations[0])
 
+    def test_missing_weight_plan_in_audio_provider_and_crate_api_provider_fails(self) -> None:
+        root = self.tree(
+            {
+                "crates/audio/candle-audio-catalog/src/lib.rs": (
+                    "pub const CRATE_API_PROVIDERS: &[&str] = &[candle_audio_api::ID];\n"
+                    "pub fn register_providers(r: B) -> B {\n"
+                    "    candle_audio_demo::register_providers(r)\n"
+                    "}\n"
+                ),
+                "crates/audio/candle-audio-demo/src/lib.rs": "pub fn register_providers() {}\n",
+                "crates/audio/candle-audio-api/src/lib.rs": "pub const ID: &str = \"api\";\n",
+            }
+        )
+        violations = guard.check(root)
+        self.assertEqual(len(violations), 2, violations)
+        self.assertTrue(all("[missing-weight-plan]" in v for v in violations))
+
 
 if __name__ == "__main__":
     unittest.main()

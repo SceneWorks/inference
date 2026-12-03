@@ -52,9 +52,10 @@ use candle_audio::codec::{
 };
 use candle_audio::neural_codec::{resolve_weight_norm, rvq_dequantize};
 use candle_audio::vocos::{hann_window, Vocos, VocosConfig};
+use candle_audio::{linear_b, Linear};
 use candle_audio::{AudioError, Result};
 use candle_nn::{
-    Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, LayerNorm, Linear, VarBuilder,
+    Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, LayerNorm, VarBuilder,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -142,7 +143,7 @@ fn load_decode_tensors(ckpt: &Path) -> Result<HashMap<String, Tensor>> {
 // --------------------------------------------------------------------------------------------
 
 fn linear(vb: &VarBuilder, name: &str, out: usize, inp: usize, bias: bool) -> CandleResult<Linear> {
-    candle_nn::linear_b(inp, out, bias, vb.pp(name))
+    linear_b(inp, out, bias, vb.pp(name))
 }
 
 fn layer_norm(vb: &VarBuilder, name: &str, dim: usize, eps: f64) -> CandleResult<LayerNorm> {

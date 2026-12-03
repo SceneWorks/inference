@@ -9,8 +9,8 @@ use std::path::Path;
 use candle_audio::candle_core::{
     bail, DType, Device, DeviceLocation, Result as CandleResult, Tensor, D,
 };
-use candle_audio::{AudioError, Result as AudioResult};
-use candle_nn::{linear_b, Init, Linear, Module, VarBuilder};
+use candle_audio::{linear_b, AudioError, Linear, Result as AudioResult};
+use candle_nn::{Init, VarBuilder};
 use serde::Deserialize;
 use tokenizers::Tokenizer;
 

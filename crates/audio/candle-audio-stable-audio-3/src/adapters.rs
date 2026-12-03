@@ -71,9 +71,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use candle_audio::adapt::{fold_ordered_adapters, AdaptLinear, OrderedFoldOp};
 use candle_audio::candle_core::safetensors::BufferedSafetensors;
 use candle_audio::candle_core::{DType, Device, Tensor};
-use candle_audio::gen_core::{AdapterKind, AdapterSpec};
+use candle_audio::gen_core::adapter_routing::{
+    families::stable_audio_3_alias_table, resolve_adapter_install_policy, AdapterInstallEntry,
+    AdapterInstallPlan, AdapterInstallRequest, AdapterResolution, AdapterRoutingError,
+    AdapterWeightKind, CanonicalAdapterRouter, CanonicalAdapterSurface, OrderedAdapterFold,
+};
+use candle_audio::gen_core::{
+    AdapterInstallPolicy, AdapterKind, AdapterSpec, AdapterSurface, CanonicalAdapterRouting,
+};
 use candle_audio::{AudioError, Result};
 
 /// Extensions that are pickle containers, refused by [`AdapterSource::classify`].
@@ -159,6 +167,66 @@ impl AdapterType {
             Self::DoraCols | Self::Bora | Self::DoraColsXs | Self::BoraXs
         )
     }
+
+    /// Shared backend-neutral [`AdapterWeightKind`] classification (`WGT-3`, `SW-7018`).
+    pub const fn weight_kind(self) -> AdapterWeightKind {
+        match self {
+            Self::Lora | Self::LoraXs => AdapterWeightKind::Lora,
+            Self::DoraRows | Self::DoraCols | Self::DoraRowsXs | Self::DoraColsXs => {
+                AdapterWeightKind::Dora
+            }
+            Self::Bora | Self::BoraXs => AdapterWeightKind::Bora,
+        }
+    }
+}
+
+/// Canonical merge-only [`AdapterSurface`] declared by all six Stable Audio 3 routes (`WGT-3`).
+///
+/// `install_policy` defaults to [`AdapterInstallPolicy::FusedMerge`] for parity,
+/// `supports_residual_switch` is `false` (merge-only routes structurally refuse per-phase runtime
+/// scales under `DEC-13`), and `supports_ordered_fold` is `true` for non-commutative DoRA/BoRA/-XS
+/// stacks.
+pub fn sa3_adapter_surface() -> AdapterSurface {
+    AdapterSurface::lora_only(AdapterInstallPolicy::FusedMerge).with_routing(
+        CanonicalAdapterRouting::new(
+            "stable-audio-3-candle",
+            "transformer",
+            stable_audio_3_alias_table(),
+            false,
+        )
+        .with_canonical_prefixes(ADAPTABLE_PREFIXES.iter().copied()),
+    )
+}
+
+/// Build the shared [`CanonicalAdapterRouter`] over a checkpoint's adaptable target weight keys
+/// (`WGT-3`, `SW-7018`).
+pub fn canonical_router_for_targets(
+    targets: &BTreeMap<String, Vec<usize>>,
+) -> CanonicalAdapterRouter {
+    let surface = CanonicalAdapterSurface::from_logical_keys(
+        "stable-audio-3-candle",
+        "transformer",
+        targets.keys().map(String::as_str),
+        true,
+    );
+    CanonicalAdapterRouter::new(surface, stable_audio_3_alias_table(), true)
+}
+
+/// Resolve the [`AdapterInstallPlan`] and [`OrderedAdapterFold`] for a Stable Audio 3 adapter
+/// request through the shared [`resolve_adapter_install_policy`] contract (`WGT-3`, `DEC-13`).
+pub fn resolve_install_plan(
+    route_id: &str,
+    specs: &[AdapterSpec],
+    detected_kinds: &[AdapterWeightKind],
+    feature_needs_runtime_scales: bool,
+) -> std::result::Result<AdapterInstallPlan, AdapterRoutingError> {
+    let request = AdapterInstallRequest::from_specs(
+        route_id,
+        specs,
+        detected_kinds,
+        feature_needs_runtime_scales,
+    );
+    resolve_adapter_install_policy(&sa3_adapter_surface(), &request)
 }
 
 /// Resolve a declared type string, including the legacy `dora` / `dora-xs` aliases.
@@ -418,10 +486,23 @@ pub struct AdapterOp {
     pub adapter_index: usize,
 }
 
-/// The complete resolved stack: for each target key, the ops to fold in request order.
-#[derive(Clone, Debug, Default)]
+/// The complete resolved stack: for each target key, the ops to fold in request order, backed by
+/// the shared [`AdapterInstallPlan`] / [`OrderedAdapterFold`] (`WGT-3`, `SW-7018`).
+#[derive(Clone, Debug)]
 pub struct AdapterPlan {
     by_target: BTreeMap<String, Vec<AdapterOp>>,
+    install_plan: AdapterInstallPlan,
+}
+
+impl Default for AdapterPlan {
+    fn default() -> Self {
+        let install_plan = resolve_install_plan(crate::model::MODEL_ID, &[], &[], false)
+            .expect("empty SA3 adapter install plan is always valid");
+        Self {
+            by_target: BTreeMap::new(),
+            install_plan,
+        }
+    }
 }
 
 impl AdapterPlan {
@@ -442,6 +523,16 @@ impl AdapterPlan {
     /// How many folds this plan performs in total, across every target.
     pub fn op_count(&self) -> usize {
         self.by_target.values().map(Vec::len).sum()
+    }
+
+    /// The compiled [`AdapterInstallPlan`] produced by [`resolve_adapter_install_policy`].
+    pub fn install_plan(&self) -> &AdapterInstallPlan {
+        &self.install_plan
+    }
+
+    /// The deterministic [`OrderedAdapterFold`] governing non-commutative DoRA/BoRA/-XS folds.
+    pub fn ordered_fold(&self) -> &OrderedAdapterFold {
+        &self.install_plan.ordered_fold
     }
 
     /// Copy an already-parsed and already-matched plan onto the compute device.
@@ -477,45 +568,64 @@ impl AdapterPlan {
             }
             by_target.insert(key.clone(), transferred);
         }
-        Ok(Self { by_target })
+        Ok(Self {
+            by_target,
+            install_plan: self.install_plan.clone(),
+        })
     }
 
     /// Resolve loaded adapters against a checkpoint's adaptable targets, in request order.
     ///
-    /// # What this refuses, and why each refusal is loud
-    ///
-    /// * A module naming a key that is not an adaptable target — `no_target_matched`. This is the
-    ///   key-mapping-mismatch case: the alternative is an adapter that loads, runs, and changes
-    ///   nothing.
-    /// * A module naming a target the adapter's **own** filters exclude. `include`/`exclude` come
-    ///   from the adapter's metadata and describe the module set it was trained over, so a module
-    ///   outside that set is an internal contradiction in the file, not a caller's subsetting
-    ///   choice. Refusing it is what makes "every adapter tensor consumed exactly once" checkable.
-    /// * Zero matched targets. Reachable **only** through this function's own public signature,
-    ///   with a hand-built module-less [`LoadedAdapter`]: on every shipped path the per-module rule
-    ///   above is strictly stronger — an unmatched module returns early, so a loop that completes
-    ///   has `matched >= 1` — and [`load_adapter`] never yields a module-less adapter in the first
-    ///   place, because `finish_modules` refuses one. It is kept as a refusal rather than a
-    ///   `debug_assert!` precisely because `build` is public and its input is caller-constructed;
-    ///   `a_module_less_adapter_is_refused_by_build` is the case that holds it live.
-    /// * A factor whose shape disagrees with the target weight.
-    ///
-    /// A `scale == 0.0` adapter is **fully loaded and fully validated** — it reaches here and every
-    /// check above runs — and then contributes no ops. Validation is not the thing being skipped;
-    /// arithmetic is.
+    /// Routes module stems through the shared [`CanonicalAdapterRouter`] (data-driven alias table +
+    /// canonical target surface) and orders folds through [`OrderedAdapterFold`] (`WGT-3`).
     pub fn build(
         adapters: &[LoadedAdapter],
         targets: &BTreeMap<String, Vec<usize>>,
     ) -> Result<Self> {
+        let router = canonical_router_for_targets(targets);
+        let install_request = AdapterInstallRequest {
+            route_id: crate::model::MODEL_ID.to_owned(),
+            entries: adapters
+                .iter()
+                .map(|adapter| AdapterInstallEntry {
+                    request_slot: adapter.spec_index,
+                    label: adapter.path.display().to_string(),
+                    weight_kind: adapter.kind.weight_kind(),
+                    scale: adapter.scale,
+                    pass_scales: None,
+                    moe_expert: None,
+                })
+                .collect(),
+            needs_runtime_scales: false,
+            moe_expert: None,
+            expert_order: None,
+        };
+        let install_plan = resolve_adapter_install_policy(&sa3_adapter_surface(), &install_request)
+            .map_err(|err| unsupported(err.to_string()))?;
+
         let mut by_target: BTreeMap<String, Vec<AdapterOp>> = BTreeMap::new();
-        for adapter in adapters {
-            // `adapter.spec_index`, never `enumerate()`: zero-scale entries remain in this single
-            // validation pass but contribute no op, so later live entries retain their request
-            // positions.
-            let adapter_index = adapter.spec_index;
+        for step in &install_plan.ordered_fold.steps {
+            let adapter = &adapters[step.execution_index];
+            let adapter_index = step.request_slot;
             let mut matched = 0usize;
             for (key, module) in &adapter.modules {
-                let Some(shape) = targets.get(key) else {
+                let raw_stem = key.strip_suffix(".weight").unwrap_or(key.as_str());
+                let resolved_key = match router.resolve_stem(raw_stem) {
+                    AdapterResolution::Matched(resolved) => {
+                        resolved[0].canonical_weight_key.clone()
+                    }
+                    AdapterResolution::Foreign | AdapterResolution::Unmatched => {
+                        return Err(AudioError::Msg(format!(
+                            "no_target_matched: adapter {} module {key:?} names a key that is not an \
+                             adaptable Stable Audio 3 target. Adaptable targets are 2-D Linear and 3-D \
+                             Conv1d `.weight` tensors under {ADAPTABLE_PREFIXES:?}; the checkpoint has \
+                             {} of them.",
+                            adapter.path.display(),
+                            targets.len()
+                        )));
+                    }
+                };
+                let Some(shape) = targets.get(&resolved_key) else {
                     return Err(AudioError::Msg(format!(
                         "no_target_matched: adapter {} module {key:?} names a key that is not an \
                          adaptable Stable Audio 3 target. Adaptable targets are 2-D Linear and 3-D \
@@ -525,17 +635,17 @@ impl AdapterPlan {
                         targets.len()
                     )));
                 };
-                if !passes_filters(key, &adapter.include, &adapter.exclude) {
+                if !passes_filters(&resolved_key, &adapter.include, &adapter.exclude) {
                     return Err(AudioError::Msg(format!(
-                        "no_target_matched: adapter {} carries a module for {key:?} but its own \
+                        "no_target_matched: adapter {} carries a module for {resolved_key:?} but its own \
                          include/exclude filters exclude that key, so its tensors would never be \
                          consumed",
                         adapter.path.display()
                     )));
                 }
-                validate_module_against_target(adapter, key, module, shape)?;
+                validate_module_against_target(adapter, &resolved_key, module, shape)?;
                 if adapter.scale != 0.0 {
-                    by_target.entry(key.clone()).or_default().push(AdapterOp {
+                    by_target.entry(resolved_key).or_default().push(AdapterOp {
                         kind: adapter.kind,
                         effective_scale: (adapter.alpha as f64 / adapter.rank as f64)
                             * adapter.scale as f64,
@@ -555,7 +665,10 @@ impl AdapterPlan {
                 )));
             }
         }
-        Ok(Self { by_target })
+        Ok(Self {
+            by_target,
+            install_plan,
+        })
     }
 }
 
@@ -738,12 +851,27 @@ pub fn apply_adapter_ops(base: &Tensor, ops: &[AdapterOp]) -> Result<Tensor> {
     Ok(weight.reshape(original_shape)?.to_dtype(original_dtype)?)
 }
 
-fn fold_one(
+/// Fold a stack of ops into one [`AdaptLinear`] in strict request order via the shared
+/// [`AdaptLinear::fold_dense_ordered`] seam (`WGT-3`, `SW-7018`).
+pub fn apply_adapter_ops_to_linear(linear: &mut AdaptLinear, ops: &[AdapterOp]) -> Result<()> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let (out_features, in_features) = linear.base_shape();
+    for op in ops {
+        let current = linear.try_weight()?.to_dtype(DType::F32)?;
+        let fold_op = build_ordered_fold_op(&current, op, out_features, in_features)?;
+        linear.fold_dense_ordered(&[fold_op])?;
+    }
+    Ok(())
+}
+
+fn build_ordered_fold_op(
     weight: &Tensor,
     op: &AdapterOp,
     out_features: usize,
     in_features: usize,
-) -> Result<Tensor> {
+) -> Result<OrderedFoldOp> {
     let scale = op.effective_scale as f32;
     let delta = if op.kind.is_xs() {
         // U and V are the base weight's own top-`rank` singular vectors — recomputed here rather
@@ -773,49 +901,34 @@ fn fold_one(
             .to_dtype(DType::F32)?;
         b.matmul(&a)?
     };
-    let mut adapted = (weight + (delta * scale as f64)?)?;
-
-    // The magnitudes rescale the *adapted* weight, so the strength sits inside the normalization —
-    // this is precisely why the family does not commute.
-    if op.kind.uses_row_magnitude() {
-        let magnitude = op
-            .module
-            .magnitude_r
-            .as_ref()
-            .expect("validated: row type carries magnitude_r")
-            .to_dtype(DType::F32)?
-            .reshape((out_features, 1))?;
-        let norm = row_norm(&adapted)?;
-        adapted = adapted.broadcast_div(&norm)?.broadcast_mul(&magnitude)?;
-    }
-    if op.kind.uses_col_magnitude() {
-        let magnitude = op
-            .module
-            .magnitude_c
-            .as_ref()
-            .expect("validated: column type carries magnitude_c")
-            .to_dtype(DType::F32)?
-            .reshape((1, in_features))?;
-        let norm = col_norm(&adapted)?;
-        adapted = adapted.broadcast_div(&norm)?.broadcast_mul(&magnitude)?;
-    }
-    Ok(adapted)
+    Ok(OrderedFoldOp::MagnitudeNormalizedDelta {
+        delta,
+        scale,
+        row_magnitude: op.kind.uses_row_magnitude().then(|| {
+            op.module
+                .magnitude_r
+                .as_ref()
+                .expect("validated: row type carries magnitude_r")
+                .clone()
+        }),
+        col_magnitude: op.kind.uses_col_magnitude().then(|| {
+            op.module
+                .magnitude_c
+                .as_ref()
+                .expect("validated: column type carries magnitude_c")
+                .clone()
+        }),
+    })
 }
 
-/// `[out, 1]` Euclidean norm of each row, floored away from zero.
-///
-/// The floor is `f32::MIN_POSITIVE` rather than a tuned epsilon: a genuinely zero row makes the
-/// normalized direction undefined, and dividing by the smallest positive normal yields a finite
-/// (if enormous) value that the subsequent magnitude multiply scales back, whereas dividing by
-/// zero yields `NaN` that propagates through the entire checkpoint.
-fn row_norm(weight: &Tensor) -> Result<Tensor> {
-    let squared = weight.sqr()?.sum_keepdim(1)?.sqrt()?;
-    Ok(squared.clamp(f32::MIN_POSITIVE, f32::INFINITY)?)
-}
-
-fn col_norm(weight: &Tensor) -> Result<Tensor> {
-    let squared = weight.sqr()?.sum_keepdim(0)?.sqrt()?;
-    Ok(squared.clamp(f32::MIN_POSITIVE, f32::INFINITY)?)
+fn fold_one(
+    weight: &Tensor,
+    op: &AdapterOp,
+    out_features: usize,
+    in_features: usize,
+) -> Result<Tensor> {
+    let fold_op = build_ordered_fold_op(weight, op, out_features, in_features)?;
+    Ok(fold_ordered_adapters(weight, &[fold_op])?)
 }
 
 /// The base weight's top-`rank` singular bases, as `(U [out, rank], V [in, rank])` F32 tensors.
@@ -1056,9 +1169,17 @@ pub fn validate_spec_shape(spec: &AdapterSpec) -> Result<()> {
         )));
     }
     if spec.pass_scales.is_some() {
+        // Route per-phase runtime-scale refusal through the shared `gen-core` merge-only gate
+        // (`DEC-13`, `WGT-3`) so merge-only routes fail structurally in one place.
+        let err = resolve_install_plan(
+            crate::model::MODEL_ID,
+            std::slice::from_ref(spec),
+            &[],
+            true,
+        )
+        .expect_err("merge-only SA3 route must structurally refuse pass_scales");
         return Err(unsupported(format!(
-            "adapter {} sets `pass_scales`, which is LTX-2.3's per-denoise-stage schedule; Stable \
-             Audio 3 runs a single-pass denoise and folds adapters at load time",
+            "adapter {} sets `pass_scales` ({err})",
             spec.path.display()
         )));
     }
@@ -1291,12 +1412,11 @@ fn load_peft(path: &Path, scale: f32, device: &Device) -> Result<LoadedAdapter> 
     let file = read_adapter_safetensors(&weights_path)?;
     let names: Vec<String> = file.tensors().into_iter().map(|(name, _)| name).collect();
 
+    let alias_table = stable_audio_3_alias_table();
+    let empty_kohya = BTreeMap::new();
     let mut staged: BTreeMap<String, BTreeMap<String, Tensor>> = BTreeMap::new();
     for name in &names {
-        let stripped = name
-            .strip_prefix("base_model.model.")
-            .unwrap_or(name.as_str());
-        let (head, tail) = stripped.rsplit_once('.').ok_or_else(|| {
+        let (head, tail) = name.rsplit_once('.').ok_or_else(|| {
             AudioError::Msg(format!(
                 "{} has unparseable tensor {name:?}",
                 weights_path.display()
@@ -1304,7 +1424,7 @@ fn load_peft(path: &Path, scale: f32, device: &Device) -> Result<LoadedAdapter> 
         })?;
         // PEFT spells factors as `<module>.lora_A.weight`; the magnitudes and the -xs core reuse
         // the same shape so the whole family round-trips through a PEFT directory.
-        let (stem, factor) = if tail == "weight" {
+        let (raw_stem, factor) = if tail == "weight" {
             head.rsplit_once('.').ok_or_else(|| {
                 AudioError::Msg(format!(
                     "{} has tensor {name:?} with no factor segment",
@@ -1321,16 +1441,26 @@ fn load_peft(path: &Path, scale: f32, device: &Device) -> Result<LoadedAdapter> 
                 weights_path.display()
             )));
         }
+        // Normalize PEFT wrapper prefixes (`base_model.model.`) via the shared data-driven alias
+        // table (`WGT-3`); foreign stems (e.g. `pretransform.`, `t5gemma`) keep their stem here so
+        // `AdapterPlan::build` reports `no_target_matched` consistently with native files.
+        let canonical_stem = match alias_table.resolve_stem(raw_stem, &empty_kohya) {
+            AdapterResolution::Matched(resolved) => resolved[0].canonical_module.clone(),
+            AdapterResolution::Foreign | AdapterResolution::Unmatched => raw_stem
+                .strip_prefix("base_model.model.")
+                .unwrap_or(raw_stem)
+                .to_owned(),
+        };
         let tensor = file.load(name, device)?;
         finite_or_err(&weights_path, name, &tensor)?;
         if staged
-            .entry(format!("{stem}.weight"))
+            .entry(format!("{canonical_stem}.weight"))
             .or_default()
             .insert(factor.to_string(), tensor)
             .is_some()
         {
             return Err(AudioError::Msg(format!(
-                "{} declares factor {factor:?} for {stem:?} more than once",
+                "{} declares factor {factor:?} for {canonical_stem:?} more than once",
                 weights_path.display()
             )));
         }
@@ -1550,5 +1680,128 @@ mod invocation_tests {
         assert!(plan.is_empty());
         assert_eq!(loads.get(), specs.len(), "each adapter must load once");
         assert_eq!(builds.get(), 1, "the complete stack must be planned once");
+    }
+
+    #[test]
+    fn shared_router_and_merge_only_install_policy_enforce_wgt3_contracts() {
+        let mut targets = BTreeMap::new();
+        targets.insert("model.layers.0.self_attn.to_q.weight".into(), vec![4, 4]);
+        targets.insert(
+            "conditioner.conditioners.seconds_total.embedder.embedding.1.weight".into(),
+            vec![4, 4],
+        );
+        let router = canonical_router_for_targets(&targets);
+        assert_eq!(
+            router
+                .resolve_stem("base_model.model.model.layers.0.self_attn.to_q")
+                .single_module(),
+            Some("model.layers.0.self_attn.to_q")
+        );
+        assert_eq!(
+            router
+                .resolve_stem("conditioner.conditioners.seconds_total.embedder.embedding.1")
+                .single_module(),
+            Some("conditioner.conditioners.seconds_total.embedder.embedding.1")
+        );
+        assert_eq!(
+            router.resolve_stem("pretransform.model.encoder.conv_in"),
+            AdapterResolution::Foreign
+        );
+        assert_eq!(
+            router.resolve_stem("t5gemma.encoder.layers.0.self_attn.q_proj"),
+            AdapterResolution::Foreign
+        );
+
+        let specs = [
+            AdapterSpec::new(PathBuf::from("dora.safetensors"), 1.0, AdapterKind::Lora),
+            AdapterSpec::new(PathBuf::from("bora.safetensors"), 0.75, AdapterKind::Lora),
+        ];
+        let plan = resolve_install_plan(
+            crate::model::MODEL_ID,
+            &specs,
+            &[AdapterWeightKind::Dora, AdapterWeightKind::Bora],
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan.declared_policy, AdapterInstallPolicy::FusedMerge);
+        assert_eq!(plan.effective_policy, AdapterInstallPolicy::FusedMerge);
+        assert!(plan.ordered_fold.requires_strict_order);
+        let steps: &[candle_audio::gen_core::adapter_routing::OrderedAdapterStep] =
+            &plan.ordered_fold.steps;
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].execution_index, 0);
+        assert_eq!(steps[0].weight_kind, AdapterWeightKind::Dora);
+        assert_eq!(steps[1].execution_index, 1);
+        assert_eq!(steps[1].weight_kind, AdapterWeightKind::Bora);
+
+        // Merge-only route structurally refuses per-phase runtime scales (DEC-13).
+        let err = resolve_install_plan(
+            crate::model::MODEL_ID,
+            &specs,
+            &[AdapterWeightKind::Lora, AdapterWeightKind::Lora],
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AdapterRoutingError::RuntimeScalesUnsupportedOnMergeOnlyRoute { .. }
+            ),
+            "expected structural merge-only refusal, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn adapt_linear_ordered_fold_preserves_non_commutativity_and_determinism() {
+        let dev = Device::Cpu;
+        let base = Tensor::from_vec(vec![1.0f32, 0.5, -0.5, 1.5], (2, 2), &dev).unwrap();
+        let make_op = |kind: AdapterType,
+                       a: [f32; 2],
+                       b: [f32; 2],
+                       mr: Option<[f32; 2]>,
+                       mc: Option<[f32; 2]>| AdapterOp {
+            kind,
+            effective_scale: 1.0,
+            rank: 1,
+            module: AdapterModule {
+                a: Some(Tensor::from_vec(a.to_vec(), (1, 2), &dev).unwrap()),
+                b: Some(Tensor::from_vec(b.to_vec(), (2, 1), &dev).unwrap()),
+                m: None,
+                magnitude_r: mr.map(|v| Tensor::from_vec(v.to_vec(), (2,), &dev).unwrap()),
+                magnitude_c: mc.map(|v| Tensor::from_vec(v.to_vec(), (2,), &dev).unwrap()),
+            },
+            adapter_index: 0,
+        };
+        let dora = make_op(
+            AdapterType::DoraRows,
+            [0.4, -0.3],
+            [0.7, 0.2],
+            Some([2.0, 1.2]),
+            None,
+        );
+        let bora = make_op(
+            AdapterType::Bora,
+            [-0.2, 0.6],
+            [0.3, -0.8],
+            Some([1.3, 1.8]),
+            Some([0.9, 1.6]),
+        );
+
+        let mut ab = AdaptLinear::new(base.clone(), None);
+        apply_adapter_ops_to_linear(&mut ab, &[dora.clone(), bora.clone()]).unwrap();
+        let w_ab = ab.try_weight().unwrap().to_vec2::<f32>().unwrap();
+
+        let mut ba = AdaptLinear::new(base.clone(), None);
+        apply_adapter_ops_to_linear(&mut ba, &[bora.clone(), dora.clone()]).unwrap();
+        let w_ba = ba.try_weight().unwrap().to_vec2::<f32>().unwrap();
+
+        assert_ne!(w_ab, w_ba, "DoRA/BoRA ordered fold must not commute");
+
+        let mut ab_again = AdaptLinear::new(base, None);
+        apply_adapter_ops_to_linear(&mut ab_again, &[dora, bora]).unwrap();
+        assert_eq!(
+            w_ab,
+            ab_again.try_weight().unwrap().to_vec2::<f32>().unwrap()
+        );
     }
 }

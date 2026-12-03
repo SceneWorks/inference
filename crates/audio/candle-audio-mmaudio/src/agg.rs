@@ -7,7 +7,8 @@
 //! `activation=nn.GELU()` (erf) are transcribed from MMAudio's `transf_enc_layer_kwargs`.
 
 use candle_audio::candle_core::{Result as CResult, Tensor, D};
-use candle_nn::{layer_norm, linear, LayerNorm, Linear, Module, VarBuilder};
+use candle_audio::{linear, Linear};
+use candle_nn::{layer_norm, LayerNorm, Module, VarBuilder};
 
 use crate::config;
 use crate::preprocess::softmax_last;

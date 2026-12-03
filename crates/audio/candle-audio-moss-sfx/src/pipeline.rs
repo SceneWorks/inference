@@ -183,10 +183,24 @@ impl MossSfxPipeline {
             .map_err(|e| AudioError::Msg(format!("build qwen3 text encoder: {e}")))?;
 
         let dit_path = root.join("transformer/diffusion_pytorch_model.safetensors");
-        let vb = candle_audio::weights::mmap_var_builder(
+        let plan = crate::weight_plan::moss_sfx_weight_plan();
+        let cancel = candle_audio::gen_core::CancelFlag::new();
+        let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+            &plan,
+            "dit",
             std::slice::from_ref(&dit_path),
-            DType::F32,
-            device,
+            None,
+            &cancel,
+            &mut hooks,
+            || {
+                candle_audio::weights::mmap_var_builder(
+                    std::slice::from_ref(&dit_path),
+                    DType::F32,
+                    device,
+                )
+                .map_err(AudioError::from)
+            },
         )
         .map_err(|e| AudioError::Msg(format!("mmap {}: {e}", dit_path.display())))?;
         let dit = DiT::new(&config.dit, vb)

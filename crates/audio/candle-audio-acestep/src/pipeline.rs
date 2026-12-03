@@ -187,8 +187,23 @@ fn safetensors_shards(dir: &Path, stem: &str) -> Result<Vec<PathBuf>> {
 }
 
 fn mmap_vb(paths: &[PathBuf], device: &Device) -> Result<VarBuilder<'static>> {
-    candle_audio::weights::mmap_var_builder(paths, DType::F32, device)
-        .map_err(|e| AudioError::Msg(format!("mmap safetensors: {e}")))
+    let plan = crate::weight_plan::acestep_weight_plan();
+    let cancel = candle_audio::gen_core::CancelFlag::new();
+    let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+    let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+        &plan,
+        "dit",
+        paths,
+        None,
+        &cancel,
+        &mut hooks,
+        || {
+            candle_audio::weights::mmap_var_builder(paths, DType::F32, device)
+                .map_err(AudioError::from)
+        },
+    )
+    .map_err(|e| AudioError::Msg(format!("mmap safetensors: {e}")))?;
+    Ok(vb)
 }
 
 impl AceStepPipeline {
