@@ -170,7 +170,10 @@ aggregate BF16 drift remains printed rather than treated as identity evidence.
 (`lora.safetensors`) to the original SFT transformer. These modes use the shared
 flow sampler and scheduler choices: Euler or ER-SDE with training grid, Simple,
 Beta, Normal, or SGM Uniform. Defaults are 8 steps, guidance 1 and shift 5.
-The FP32 mode upcasts the original SFT parent; neither mode uses the legacy
+The FP32 mode upcasts the original SFT parent. The BF16 mode rounds the FP32 LoRA
+residual to BF16 before adding it, like `turbo4_bf16`. Neither mode uses the legacy
 DMD time replacements, dataspace matrix, step codes or merged transformer.
 The existing `unmerged_bf16` and `full_fp32` wires retain their legacy DMD
-execution for saved recipes. No artifact revision or digest changes are required.
+execution for saved recipes, and `unmerged_bf16` still sums in FP32 because its
+recurrence degrades visibly when the residual is rounded. No artifact revision or
+digest changes are required.

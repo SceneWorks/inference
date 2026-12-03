@@ -134,6 +134,11 @@ impl MossImageAcceleration {
             Self::Off | Self::Dmd(MossDmdPrecision::FullFp32) | Self::Turbo4Fp32 => None,
         }
     }
+    /// Whether the [`Self::unmerged_lora`] residual is rounded to the backbone's BF16 before it is
+    /// added. The data-space recurrence degrades visibly when rounded, so it sums in FP32.
+    pub fn rounds_lora_residual(self) -> bool {
+        matches!(self, Self::Turbo4Bf16 | Self::Turbo8Bf16)
+    }
     pub fn is_full_fp32(self) -> bool {
         matches!(
             self,
@@ -1334,6 +1339,26 @@ mod execution_receipt_tests {
                     assert!(serde_json::from_str::<MossImageExecutionReport>(&wire).is_ok());
                 }
             }
+        }
+    }
+    #[test]
+    fn only_bf16_flow_turbos_round_the_lora_residual() {
+        for (mode, rounds) in [
+            (MossImageAcceleration::Off, false),
+            (
+                MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16),
+                false,
+            ),
+            (
+                MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32),
+                false,
+            ),
+            (MossImageAcceleration::Turbo4Fp32, false),
+            (MossImageAcceleration::Turbo4Bf16, true),
+            (MossImageAcceleration::Turbo8Fp32, false),
+            (MossImageAcceleration::Turbo8Bf16, true),
+        ] {
+            assert_eq!(mode.rounds_lora_residual(), rounds, "{mode:?}");
         }
     }
     #[test]

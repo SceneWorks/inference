@@ -94,7 +94,8 @@ struct Linear {
     residuals: Vec<crate::adapters::Residual>,
     residuals_frozen: bool,
     /// Round the low-rank delta to the base dtype and add it there, as the published edit and
-    /// four-step loaders do. The eight-step modes promote the sum to FP32 instead.
+    /// four-step loaders do. Distillation modes choose through
+    /// `MossImageAcceleration::rounds_lora_residual`; otherwise the sum is promoted to FP32.
     low_rank_in_base_dtype: bool,
     edit_fused_bias: bool,
 }
