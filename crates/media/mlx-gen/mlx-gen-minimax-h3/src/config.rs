@@ -16,6 +16,7 @@
 //! tensor shapes by [`crate::vae`]'s loader (a LayerNorm would need a `norm1.bias` the checkpoint
 //! does not have; a non-gated FFN would need a `[inner, dim]` rather than `[2·inner, dim]` `w1`).
 
+use gen_core_h3::h3_refmod::RefModVaeFolder;
 use mlx_gen::{Error, Result};
 
 /// Latent channel count (`latent_channels` / `z_channels`).
@@ -412,6 +413,22 @@ impl MiniMaxH3VaeConfig {
         Ok(cfg)
     }
 
+    /// Parse the VAE config of the snapshot folder a RefMod extractor encodes from (SW-7370).
+    ///
+    /// A RefMod is always a MiniMax-H3 **video**-VAE latent, so MiniMax-H3-Image's config, which has
+    /// no temporal chunk plan, takes the video VAE's [`CLIP_LENGTH`] and [`TOKEN_DROP`]. Every other
+    /// field the encode half reads is the same in both published configs.
+    pub fn from_refmod_json(text: &str, folder: RefModVaeFolder) -> Result<Self> {
+        match folder {
+            RefModVaeFolder::Video => Self::from_diffusers_json(text),
+            RefModVaeFolder::Image => Ok(Self {
+                clip_length: CLIP_LENGTH,
+                token_drop: TOKEN_DROP,
+                ..Self::from_image_diffusers_json(text)?
+            }),
+        }
+    }
+
     /// Reject configs the decoder cannot express.
     pub fn validate(&self) -> Result<()> {
         if self.latents_mean.len() != self.latent_channels as usize
@@ -704,6 +721,43 @@ mod tests {
         .expect_err("6 rotated dims cannot split over 2 axes")
         .to_string();
         assert!(msg.contains("multiple of 4"), "{msg}");
+    }
+
+    /// SW-7370: the image config a RefMod extractor reads differs from the video VAE's only in its
+    /// decoder; every field the encode half and the temporal plan read is the video VAE's.
+    #[test]
+    fn the_refmod_config_is_the_video_encoder_from_either_folder() {
+        let video = MiniMaxH3VaeConfig::default();
+        let image =
+            MiniMaxH3VaeConfig::from_refmod_json(IMAGE_DIFFUSERS_JSON, RefModVaeFolder::Image)
+                .unwrap();
+        assert_eq!((image.clip_length, image.token_drop), (17, 3));
+        assert_eq!(
+            MiniMaxH3VaeConfig {
+                num_layers: video.num_layers,
+                num_heads: video.num_heads,
+                rope_dim_ratio: video.rope_dim_ratio,
+                decoder_layout: video.decoder_layout,
+                ..image
+            },
+            video
+        );
+        let video_json = IMAGE_DIFFUSERS_JSON
+            .replace("AutoencoderKLMiniMaxH3Image", "AutoencoderKLMiniMaxH3")
+            .replace(
+                "\"decoder_num_layers\": 24, \"decoder_num_attention_heads\": 16",
+                "\"decoder_num_layers\": 36, \"decoder_num_attention_heads\": 32",
+            )
+            .replace(
+                "\"decoder_rope_dim_ratio\": 0.5",
+                "\"clip_length\": 17, \"token_drop\": 3, \"decoder_rope_dim_ratio\": 0.75",
+            );
+        assert_eq!(
+            MiniMaxH3VaeConfig::from_refmod_json(&video_json, RefModVaeFolder::Video).unwrap(),
+            video
+        );
+        // Each folder's config is parsed as its own class.
+        assert!(MiniMaxH3VaeConfig::from_refmod_json(&video_json, RefModVaeFolder::Image).is_err());
     }
 
     #[test]
