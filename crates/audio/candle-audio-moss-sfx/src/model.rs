@@ -34,8 +34,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use candle_audio::gen_core::{
-    self, AudioTrack, GenerationOutput, GenerationRequest, Generator, LoadSpec, Modality,
-    ModelDescriptor, Progress, StepSupport, WeightsSource,
+    self, AudioPassPricing, AudioPassSpec, AudioScheduleDirection, AudioStream, AudioTrack,
+    GenerationOutput, GenerationReport, GenerationRequest, Generator, LoadSpec, Modality,
+    ModelDescriptor, PhaseObserver, PreparedMemoryExecution, Progress, RenderPlan, StepSupport,
+    WeightsSource,
 };
 
 use crate::pipeline::{
@@ -107,6 +109,7 @@ pub fn route() -> gen_core::RouteRecord {
                 ..Default::default()
             },
             sampling: gen_core::SamplingSurface {
+                samplers: vec!["flow-match-euler"],
                 supports_guidance: true,
                 ..Default::default()
             },
@@ -172,13 +175,65 @@ pub fn route() -> gen_core::RouteRecord {
             steps: Some(DEFAULT_STEPS as u32),
             guidance: Some(DEFAULT_CFG_SCALE),
             shift: Some(5.0),
+            sampler: Some("flow-match-euler"),
             audio_sample_rate: Some(SAMPLE_RATE),
             audio_language: Some("en"),
             ..Default::default()
         },
         bindings: gen_core::RouteBindings::generator(descriptor, load)
+            .with_render_plan(compile_render_plan)
             .with_memory_registration(crate::weight_plan::MEMORY_REGISTRATION),
     }
+}
+
+/// Pre-load [`RenderPlan`] compiler for `moss_sfx_v2` (`SW-7019`).
+pub fn compile_render_plan(
+    spec: &LoadSpec,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<RenderPlan>> {
+    let desc = descriptor();
+    validate_request(&desc, req)?;
+    let audio = req.audio.clone().unwrap_or_default();
+    let requested_seconds = audio.target_duration.unwrap_or(DEFAULT_SECONDS);
+    let rounded_seconds = crate::text::round_seconds(requested_seconds);
+    if rounded_seconds <= 0.0 {
+        return Err(gen_core::Error::Msg(format!(
+            "{MODEL_ID}: seconds must be > 0 after 0.1 s rounding (got {rounded_seconds})"
+        )));
+    }
+    let steps = req.steps.unwrap_or(DEFAULT_STEPS as u32) as usize;
+    let shift = req.scheduler_shift.map(|s| s as f64).unwrap_or(5.0);
+    let cfg_scale = req.guidance.unwrap_or(DEFAULT_CFG_SCALE);
+    let schedule =
+        candle_audio::runner::FlowMatchSchedule::descending(steps, 0.0, shift, true, 1000);
+    let denoise_seconds = MAX_DURATION_SECS as u32;
+    let latent_frames = denoise_seconds as usize * SAMPLE_RATE as usize / crate::vae::HOP_LENGTH;
+    let stream = AudioStream {
+        sample_rate: SAMPLE_RATE,
+        channels: 1,
+        latent_frames,
+        latent_channels: crate::vae::LATENT_DIM as u32,
+        output_duration_secs: rounded_seconds,
+        denoised_duration_secs: denoise_seconds as f32,
+    };
+    let cfg_branches = if cfg_scale != 1.0 { 2 } else { 1 };
+    let pricing = AudioPassPricing::flow_euler(steps, cfg_branches, &stream)?;
+    let plan = RenderPlan::audio(
+        &desc,
+        req,
+        AudioPassSpec {
+            sampler: "flow-match-euler",
+            scheduler: "flow-match-shifted",
+            direction: AudioScheduleDirection::Descending,
+            sigmas: schedule.sigmas_f32(),
+            executed_steps: steps,
+            guidance: cfg_scale,
+            stream,
+            pricing,
+        },
+    )?
+    .bind_load(spec);
+    Ok(Some(plan))
 }
 
 /// MOSS-SoundEffect's identity + capabilities — computed from `route` without loading weights.
@@ -236,6 +291,7 @@ pub(crate) fn validate_request(
 /// checks (the sibling providers' lazy-load discipline).
 pub struct MossSfxGenerator {
     descriptor: ModelDescriptor,
+    loaded_spec: LoadSpec,
     root: PathBuf,
     pipeline: Mutex<Option<Arc<MossSfxPipeline>>>,
 }
@@ -283,6 +339,7 @@ pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
     }
     Ok(Box::new(MossSfxGenerator {
         descriptor: descriptor(),
+        loaded_spec: spec.clone(),
         root,
         pipeline: Mutex::new(None),
     }))
@@ -314,14 +371,21 @@ impl Generator for MossSfxGenerator {
         validate_request(&self.descriptor, req)
     }
 
-    fn generate(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
+        plan: &RenderPlan,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<GenerationOutput> {
+    ) -> gen_core::Result<GenerationReport> {
         self.validate(req)?;
-        // Pre-generate cancellation seam (sc-11128 class): consult the flag before ANY heavy
-        // work — pipeline build, text encode, and denoise all come after this.
+        candle_audio::runner::validate_audio_plan_pre_load(
+            plan,
+            &self.descriptor,
+            req,
+            &self.loaded_spec,
+        )?;
         if req.cancel.is_cancelled() {
             return Err(gen_core::Error::Canceled);
         }
@@ -332,36 +396,75 @@ impl Generator for MossSfxGenerator {
             cfg_scale: req.guidance.unwrap_or(DEFAULT_CFG_SCALE),
             sigma_shift: req.scheduler_shift.map(|s| s as f64),
             negative_prompt: req.negative_prompt.clone().unwrap_or_default(),
-            seed: req.seed.unwrap_or_else(gen_core::default_seed),
+            seed: plan.base_seed(),
         };
 
         let pipeline = self.pipeline()?;
-        let total = params.steps as u32;
-        let cancel = req.cancel.clone();
-        let probe = move || cancel.is_cancelled();
-        let mut progress = |p: crate::pipeline::PipelineProgress| match p {
-            crate::pipeline::PipelineProgress::EncodingPrompt => {
-                on_progress(Progress::Loading(gen_core::LoadPhase::EncodingPrompt))
-            }
-            crate::pipeline::PipelineProgress::PromptEncodingComplete => {
-                on_progress(Progress::PromptEncodingComplete)
-            }
-            crate::pipeline::PipelineProgress::Step(k) => on_progress(Progress::Step {
-                current: k as u32,
-                total,
-            }),
-            crate::pipeline::PipelineProgress::Decoding => on_progress(Progress::Decoding),
-        };
-        let samples = pipeline
-            .synthesize(&req.prompt, &params, &mut progress, &probe)
-            .map_err(gen_core::Error::from)?;
+        let route_record = route();
+        candle_audio::runner::run_audio_render_plan(
+            &route_record,
+            &self.loaded_spec,
+            &self.descriptor,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            |progress| {
+                let (rounded, latent_len, requested_samples) =
+                    pipeline.resolve_geometry(params.seconds)?;
+                let (ctx_pos, ctx_neg) =
+                    pipeline.encode_prompts(&req.prompt, rounded, &params, progress)?;
+                Ok((latent_len, requested_samples, ctx_pos, ctx_neg))
+            },
+            |seed, (latent_len, _, _, _)| pipeline.init_latents(*latent_len, seed),
+            |_seed, (latent_len, _, ctx_pos, ctx_neg), initial, progress| {
+                pipeline.denoise_latents(
+                    initial,
+                    *latent_len,
+                    ctx_pos,
+                    ctx_neg.as_ref(),
+                    &params,
+                    progress,
+                    &req.cancel,
+                )
+            },
+            |_seed, (_, requested_samples, _, _), latents, _progress| {
+                let samples = pipeline.decode_audio(&latents, *requested_samples, &req.cancel)?;
+                Ok(AudioTrack {
+                    samples,
+                    sample_rate: SAMPLE_RATE,
+                    channels: 1,
+                    ..Default::default()
+                })
+            },
+        )
+    }
 
-        Ok(GenerationOutput::Audio(AudioTrack {
-            samples,
-            sample_rate: SAMPLE_RATE,
-            channels: 1,
-            ..Default::default()
-        }))
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &RenderPlan,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        candle_audio::execution::capture_planned(self, req, plan, execution, observer, on_progress)
+    }
+
+    fn generate(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
+        let plan = compile_render_plan(&self.loaded_spec, req)?
+            .ok_or_else(|| gen_core::Error::Unsupported(format!("{MODEL_ID}: no render plan")))?
+            .bind_load(&self.loaded_spec);
+        let report =
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)?;
+        report.output.ok_or_else(|| {
+            gen_core::Error::Msg(format!("{MODEL_ID}: render plan produced no audio output"))
+        })
     }
 }
 
@@ -456,13 +559,15 @@ mod tests {
         let mut r = audio_req(AudioParams::default());
         r.scheduler_shift = Some(0.0);
         assert!(validate_request(&d, &r).is_err());
-        // An explicit sampler name: no sampler surface is advertised → typed Unsupported.
+        // Unadvertised sampler name `"euler"` is rejected (accepted sampler surface is `"flow-match-euler"`).
         let mut r = audio_req(AudioParams::default());
         r.sampler = Some("euler".into());
         assert!(matches!(
             validate_request(&d, &r),
             Err(gen_core::Error::Unsupported(_))
         ));
+        r.sampler = Some("flow-match-euler".into());
+        assert!(validate_request(&d, &r).is_ok());
         // Empty prompt is rejected.
         let mut r = audio_req(AudioParams::default());
         r.prompt = "  ".into();
@@ -510,5 +615,47 @@ mod tests {
         };
         let err = g.generate(&req, &mut |_| {}).unwrap_err();
         assert!(!matches!(err, gen_core::Error::Canceled));
+    }
+
+    #[test]
+    fn planned_generate_rejects_mismatched_plan_or_load_spec_before_pipeline_load() {
+        let dir_tmp = tempfile::tempdir().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir(dir_tmp.path().to_path_buf()));
+        let other_spec = LoadSpec::new(WeightsSource::Dir(dir_tmp.path().join("other-snapshot")));
+        let g = load(&spec).unwrap();
+        let req = GenerationRequest {
+            prompt: "rain on tin roof".into(),
+            ..Default::default()
+        };
+        let other_req = GenerationRequest {
+            prompt: "thunder clap".into(),
+            ..Default::default()
+        };
+
+        // Plan compiled for a different request must fail with Unsupported before touching disk.
+        let mismatched_req_plan = compile_render_plan(&spec, &other_req).unwrap().unwrap();
+        let err = g
+            .generate_planned_with_memory_execution(
+                &req,
+                &mismatched_req_plan,
+                None,
+                None,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(err, gen_core::Error::Unsupported(_)));
+
+        // Plan bound to a different LoadSpec must fail with Unsupported before touching disk.
+        let mismatched_load_plan = compile_render_plan(&other_spec, &req).unwrap().unwrap();
+        let err = g
+            .generate_planned_with_memory_execution(
+                &req,
+                &mismatched_load_plan,
+                None,
+                None,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(err, gen_core::Error::Unsupported(_)));
     }
 }

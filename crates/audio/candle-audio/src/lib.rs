@@ -109,6 +109,7 @@ pub mod ops;
 pub mod prepare;
 pub mod qwen3;
 pub mod residency;
+pub mod runner;
 pub mod sampling;
 pub mod vocos;
 pub mod wav;

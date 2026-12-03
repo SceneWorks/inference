@@ -57,7 +57,7 @@ const _: fn() = || {
 use candle_audio_stable_audio_3::candle_audio::candle_core::{DType, Device};
 use candle_audio_stable_audio_3::gen_core::WeightsSource;
 use candle_audio_stable_audio_3::pipeline::{
-    ComputeDTypes, StableAudio3Pipeline, SynthesisHooks, SynthesisParameters, SynthesisRequest,
+    ComputeDTypes, StableAudio3Pipeline, SynthesisParameters, SynthesisRequest,
 };
 use candle_audio_stable_audio_3::sampler::SamplerKind;
 use candle_audio_stable_audio_3::weights::SnapshotLayout;
@@ -258,6 +258,7 @@ fn render_all(variant: Variant, env: &str, device: &Device, root: DType) -> Vec<
     )
     .unwrap_or_else(|error| panic!("load {} at root {root:?}: {error}", variant.model_id()));
     assert_eq!(pipeline.dtypes().root, root);
+    let cancel = candle_audio::gen_core::CancelFlag::new();
     SEEDS
         .iter()
         .map(|&seed| {
@@ -268,11 +269,8 @@ fn render_all(variant: Variant, env: &str, device: &Device, root: DType) -> Vec<
                         negative_prompt: None,
                         parameters: parameters(seed),
                     },
-                    SynthesisHooks {
-                        on_progress: &mut |_, _| {},
-                        on_decoding: &mut || {},
-                        is_canceled: &|| false,
-                    },
+                    &mut |_| {},
+                    &cancel,
                 )
                 .unwrap_or_else(|error| panic!("synthesize at root {root:?}: {error}"))
         })

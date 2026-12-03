@@ -16,6 +16,8 @@ use candle_audio::candle_core::{DType, Device, Tensor, D};
 use candle_audio::gen_core::safetensors_shards::{
     resolve_safetensors_shards, snapshot_shard_roots,
 };
+use candle_audio::gen_core::{CancelFlag, Progress};
+use candle_audio::runner::{run_tensor_flow_euler, EulerUpdateOp};
 use candle_audio::{AudioError, Result};
 use candle_nn::VarBuilder;
 use rand::rngs::StdRng;
@@ -95,36 +97,6 @@ pub const DEFAULT_STEPS: usize = 8;
 /// turbo-tuned value, typ. 8) is overridden for Cover so the sft DiT is never under-sampled.
 pub const COVER_SFT_STEPS: usize = 24;
 
-/// Pipeline-level progress events, mapped by the provider onto `gen_core::Progress`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PipelineProgress {
-    /// Text conditioning is about to be encoded.
-    EncodingPrompt,
-    /// The logical text-encoding call returned without forcing lazy device work.
-    PromptEncodingComplete,
-    Step(usize),
-    Decoding,
-}
-
-/// Adapt the universal prompt lifecycle to this pipeline's existing progress callback.
-pub(crate) fn with_prompt_encoding<T>(
-    progress: &mut dyn FnMut(PipelineProgress),
-    encode: impl FnOnce() -> candle_audio::Result<T>,
-) -> candle_audio::Result<T> {
-    candle_audio::gen_core::with_prompt_encoding(
-        &mut |event| match event {
-            candle_audio::gen_core::Progress::Loading(
-                candle_audio::gen_core::LoadPhase::EncodingPrompt,
-            ) => progress(PipelineProgress::EncodingPrompt),
-            candle_audio::gen_core::Progress::PromptEncodingComplete => {
-                progress(PipelineProgress::PromptEncodingComplete)
-            }
-            _ => unreachable!("prompt lifecycle helper emits only prompt boundaries"),
-        },
-        encode,
-    )
-}
-
 /// Which ACE-Step region-edit task a prompted edit drives (sc-12847). The gen-core
 /// [`AudioEditMode`](candle_audio::gen_core::AudioEditMode) maps onto this at the provider boundary
 /// for the region tasks; `Cover` is a whole-clip restyle handled by the separate
@@ -155,6 +127,34 @@ pub struct EditParams {
     /// Shared sampling knobs (steps / shift / lyrics / metadata / seed). `base.seconds` is unused
     /// for edits (durations come from the source length / region).
     pub base: SynthesisParams,
+}
+
+/// Prepared ACE-Step conditioning state carried from `MemoryPhase::Conditioning` into
+/// `MemoryPhase::Denoise` and `MemoryPhase::Decode`.
+pub(crate) struct PreparedAceStepPass {
+    pub(crate) context_latents: Tensor,
+    pub(crate) ctx: Tensor,
+    pub(crate) latent_len: usize,
+    pub(crate) denoise_params: SynthesisParams,
+    pub(crate) cover_dit: Option<Arc<DiT>>,
+    pub(crate) postprocess: AceStepPostprocess,
+}
+
+pub(crate) enum AceStepPostprocess {
+    Synthesize {
+        seconds: f32,
+    },
+    Edit {
+        task: EditTask,
+        src_ch: usize,
+        src_frames: usize,
+        w0: usize,
+        w1: usize,
+        target_len: usize,
+    },
+    Cover {
+        src_frames: usize,
+    },
 }
 
 /// The loaded pipeline (all components resident, f32). The VAE encoder is resident too so a source
@@ -360,7 +360,7 @@ impl AceStepPipeline {
     }
 
     /// Seeded standard-normal initial latents `[1, latent_len, acoustic]`.
-    fn seeded_noise_with(&self, latent_len: usize, seed: u64) -> Result<Tensor> {
+    pub(crate) fn seeded_noise_with(&self, latent_len: usize, seed: u64) -> Result<Tensor> {
         let acoustic = self.config.transformer.audio_acoustic_hidden_dim;
         let n = latent_len * acoustic;
         candle_audio::execution::runtime(&self.device, DType::F32);
@@ -377,30 +377,25 @@ impl AceStepPipeline {
         )?)
     }
 
-    /// Synthesize one clip → interleaved stereo PCM in `[-1, 1]`.
-    pub fn synthesize(
+    pub(crate) fn prepare_synthesize(
         &self,
         prompt: &str,
         params: &SynthesisParams,
-        on_progress: &mut dyn FnMut(PipelineProgress),
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<Vec<f32>> {
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
+    ) -> Result<PreparedAceStepPass> {
         let acoustic = self.config.transformer.audio_acoustic_hidden_dim;
         let seconds = params.seconds.max(0.1);
         let latent_len = self.latent_length(seconds).max(1);
-
-        if cancel() {
+        if cancel.is_cancelled() {
             return Err(AudioError::Canceled);
         }
-
-        let ctx = with_prompt_encoding(on_progress, || {
+        let ctx = candle_audio::gen_core::with_prompt_encoding(on_progress, || {
             let ctx_raw =
                 self.encode_context(prompt, &params.lyrics, &params.metadata, params.seconds)?;
             let ctx = self.dit.embed_context(&ctx_raw)?;
-            Ok(ctx)
+            Ok::<_, AudioError>(ctx)
         })?;
-
-        // Text-to-music context latents: [src_latents(silence) | chunk_mask(ones)].
         let src_latents = self
             .condition
             .src_latents(latent_len, &self.device)
@@ -410,160 +405,29 @@ impl AceStepPipeline {
             &[&src_latents, &chunk_mask],
             candle_audio::candle_core::D::Minus1,
         )?;
-
-        let latents = self
-            .denoise(
-                &self.dit,
-                &context_latents,
-                &ctx,
-                latent_len,
-                params,
-                on_progress,
-                cancel,
-            )?
-            .ok_or(AudioError::Canceled)?;
-
-        on_progress(PipelineProgress::Decoding);
-        let (interleaved, channels) = self
-            .decode_to_interleaved(&latents, cancel)?
-            .ok_or(AudioError::Canceled)?;
-
-        // Crop to the requested duration and peak-normalize to −1 dBFS (reference two-stage norm).
-        let sample_rate = self.config.vae.sampling_rate as f64;
-        let want =
-            ((sample_rate * seconds as f64).round() as usize * channels).min(interleaved.len());
-        let mut out = interleaved[..want].to_vec();
-        peak_normalize(&mut out);
-        Ok(out)
+        Ok(PreparedAceStepPass {
+            context_latents,
+            ctx,
+            latent_len,
+            denoise_params: params.clone(),
+            cover_dit: None,
+            postprocess: AceStepPostprocess::Synthesize { seconds },
+        })
     }
 
-    /// Complete this native call with same-attempt execution metadata, retaining its original output.
-    #[allow(clippy::too_many_arguments)]
-    pub fn synthesize_with_execution_report(
-        &self,
-        prompt: &str,
-        params: &SynthesisParams,
-        on_progress: &mut dyn FnMut(PipelineProgress),
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<candle_audio::execution::CompletedNative<Vec<f32>>> {
-        candle_audio::execution::capture_native(
-            &crate::model::descriptor(),
-            cancel,
-            || {
-                self.synthesize(
-                    prompt,
-                    params,
-                    &mut |value| candle_audio::execution::callback(|| on_progress(value)),
-                    &|| candle_audio::execution::callback(cancel),
-                )
-            },
-            |value| {
-                Some(candle_audio::execution::NativeOutput::pcm(
-                    value,
-                    crate::model::SAMPLE_RATE,
-                    crate::model::CHANNELS,
-                ))
-            },
-        )
-    }
-
-    /// The shared flow-matching denoise loop: seeded noise → `steps` Euler updates driven by
-    /// `context_latents` (`[1, T, 2·acoustic]`) → final latents `[1, T, acoustic]`. Returns `None`
-    /// on cancellation (checked before generate, at every step, and between DiT blocks). Both the
-    /// text-to-music path and the edit path share this — the only difference between them is how
-    /// `context_latents` is built.
-    #[allow(clippy::too_many_arguments)]
-    fn denoise(
-        &self,
-        dit: &DiT,
-        context_latents: &Tensor,
-        ctx: &Tensor,
-        latent_len: usize,
-        params: &SynthesisParams,
-        on_progress: &mut dyn FnMut(PipelineProgress),
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<Option<Tensor>> {
-        let shift = if params.shift > 0.0 {
-            params.shift
-        } else {
-            DEFAULT_SHIFT
-        };
-        let schedule = FlowMatchSchedule::new(params.steps, shift);
-        let mut latents = self.seeded_noise_with(latent_len, params.seed)?;
-        candle_audio::execution::schedule(
-            "flow-match-euler",
-            &(0..=schedule.num_steps())
-                .map(|k| schedule.sigma(k))
-                .collect::<Vec<_>>(),
-            "velocity",
-        );
-        candle_audio::execution::sampling(
-            "flow-match-euler",
-            serde_json::json!({"steps":schedule.num_steps()}),
-        );
-        candle_audio::execution::policy(
-            "synthesis",
-            serde_json::json!({"seconds_bits":params.seconds.to_bits(),"latent_length":latent_len,"shift_bits":shift.to_bits()}),
-        );
-        for k in 0..schedule.num_steps() {
-            if cancel() {
-                return Ok(None);
-            }
-            let t = schedule.timestep(k);
-            let v = match dit.forward(&latents, context_latents, t, ctx, cancel)? {
-                Some(v) => v,
-                None => return Ok(None),
-            };
-            latents = schedule.step(&v, &latents, k)?;
-            on_progress(PipelineProgress::Step(k + 1));
-        }
-        Ok(Some(latents))
-    }
-
-    /// Decode final latents `[1, T, acoustic]` to interleaved PCM, returning `(samples, channels)`.
-    /// Returns `None` on cancellation.
-    fn decode_to_interleaved(
-        &self,
-        latents: &Tensor,
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<Option<(Vec<f32>, usize)>> {
-        if cancel() {
-            return Ok(None);
-        }
-        // Decode: [1, T, acoustic] → [1, acoustic, T] → Oobleck → [1, channels, samples].
-        let audio_latents = latents.transpose(1, 2)?.contiguous()?;
-        let audio = match self.vae.decode(&audio_latents, cancel)? {
-            Some(a) => a,
-            None => return Ok(None),
-        };
-        let channels = self.vae.audio_channels();
-        Ok(Some((interleave(&audio, channels)?, channels)))
-    }
-
-    /// Prompted source-audio editing (sc-12847): latent-encode `source` (interleaved PCM at the
-    /// model's native rate, `source_channels` channels), build the ACE-Step mask-conditioned
-    /// `context_latents` for the task (source outside the window, silence inside, the per-frame
-    /// chunk mask marking the generate region), denoise, decode, and **stitch** the regenerated
-    /// window back into the original waveform with an equal-power crossfade.
-    ///
-    /// The generation mechanism is the faithful ACE-Step `repaint` recipe (mask + reference latents
-    /// fed as `context_latents`; no in-loop latent blending — the model is natively mask-conditioned,
-    /// diffusers `pipeline_ace_step.py`). The waveform stitch is the preservation guarantee layered
-    /// on top: samples strictly outside the region are the *original* source (bit-preserved, no VAE
-    /// round-trip), only the region carries new audio, and the crossfade — placed entirely inside
-    /// the window — hides the seam without touching the untouched span.
-    pub fn edit(
+    pub(crate) fn prepare_edit(
         &self,
         prompt: &str,
         source: &[f32],
         source_channels: usize,
         params: &EditParams,
-        on_progress: &mut dyn FnMut(PipelineProgress),
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<Vec<f32>> {
-        if cancel() {
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
+    ) -> Result<PreparedAceStepPass> {
+        if cancel.is_cancelled() {
             return Err(AudioError::Canceled);
         }
+        let probe = || cancel.is_cancelled();
         let hop = self.config.vae.hop_length();
         let out_channels = self.vae.audio_channels();
         let src_ch = source_channels.max(1);
@@ -571,28 +435,28 @@ impl AceStepPipeline {
         if src_frames == 0 {
             return Err(AudioError::Msg("acestep edit: empty source audio".into()));
         }
-
-        // 1. Source waveform → planar [1, out_channels, N_pad] (padded to a hop multiple) → latents.
         let planar = self.source_to_planar(source, src_ch, out_channels, hop)?;
         let src_lat = self
             .vae_encoder
-            .encode(&planar, cancel)?
-            .ok_or(AudioError::Canceled)?; // [1, L_src, acoustic]
+            .encode(&planar, &probe)?
+            .ok_or(AudioError::Canceled)?;
         let l_src = src_lat.dim(1)?;
-
-        // 2. Target latent length + generate window [w0, w1) in latent frames.
         let (target_len, w0, w1) = self.edit_window(params, src_frames, l_src)?;
         candle_audio::execution::policy(
             "acestep-edit",
-            serde_json::json!({"task":format!("{:?}",params.task),"target_latents":target_len,"window_start":w0,"window_end":w1,"preserve_outside_window":true,"crossfade":"equal-power-inside-window"}),
+            serde_json::json!({
+                "task": format!("{:?}", params.task),
+                "target_latents": target_len,
+                "window_start": w0,
+                "window_end": w1,
+                "preserve_outside_window": true,
+                "crossfade": "equal-power-inside-window",
+            }),
         );
-
-        // 3. src_latents: original source outside the window, silence inside; silence tail past the
-        //    source length (extend). Mirrors the reference `torch.where(chunk_mask>0.5, silence, src)`.
         let silence = self
             .condition
             .src_latents(target_len, &self.device)
-            .map_err(AudioError::from)?; // [1, target_len, acoustic]
+            .map_err(AudioError::from)?;
         let base_src = if l_src >= target_len {
             src_lat.narrow(1, 0, target_len)?
         } else {
@@ -612,14 +476,12 @@ impl AceStepPipeline {
         let refs: Vec<&Tensor> = parts.iter().collect();
         let src_full = Tensor::cat(&refs, 1)?;
 
-        // 4. chunk_mask: 1 inside the window (generate), 0 outside (keep source).
         let acoustic = self.config.transformer.audio_acoustic_hidden_dim;
         let mask = self.window_mask(target_len, w0, w1, acoustic)?;
         let context_latents =
             Tensor::cat(&[&src_full, &mask], candle_audio::candle_core::D::Minus1)?;
 
-        // 5. Condition context (prompt + lyrics + metadata) — identical to text-to-music.
-        let ctx = with_prompt_encoding(on_progress, || {
+        let ctx = candle_audio::gen_core::with_prompt_encoding(on_progress, || {
             let ctx_raw = self.encode_context(
                 prompt,
                 &params.base.lyrics,
@@ -627,41 +489,313 @@ impl AceStepPipeline {
                 params.base.seconds,
             )?;
             let ctx = self.dit.embed_context(&ctx_raw)?;
-            Ok(ctx)
+            Ok::<_, AudioError>(ctx)
         })?;
-
-        // 6. Denoise + decode (turbo DiT — Inpaint/Repaint/Extend keep the fast distilled path).
-        let latents = self
-            .denoise(
-                &self.dit,
-                &context_latents,
-                &ctx,
+        Ok(PreparedAceStepPass {
+            context_latents,
+            ctx,
+            latent_len: target_len,
+            denoise_params: params.base.clone(),
+            cover_dit: None,
+            postprocess: AceStepPostprocess::Edit {
+                task: params.task,
+                src_ch,
+                src_frames,
+                w0,
+                w1,
                 target_len,
-                &params.base,
-                on_progress,
-                cancel,
-            )?
-            .ok_or(AudioError::Canceled)?;
-        on_progress(PipelineProgress::Decoding);
-        let (mut generated, gen_ch) = self
-            .decode_to_interleaved(&latents, cancel)?
-            .ok_or(AudioError::Canceled)?;
-        // -1 dBFS, matching the loudness a source clip typically carries so the stitched region sits
-        // at the same level as the preserved surroundings.
-        peak_normalize(&mut generated);
+            },
+        })
+    }
 
-        // 7. Stitch the regenerated window back into the original waveform.
-        let gen_frames = generated.len() / gen_ch;
-        let out_frames = match params.task {
-            EditTask::Extend => (target_len * hop).min(gen_frames),
-            EditTask::Inpaint | EditTask::Repaint => src_frames.min(gen_frames),
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_cover(
+        &self,
+        prompt: &str,
+        source: &[f32],
+        source_channels: usize,
+        params: &SynthesisParams,
+        cover: &CoverModules,
+        cover_dit: Arc<DiT>,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
+    ) -> Result<PreparedAceStepPass> {
+        if cancel.is_cancelled() {
+            return Err(AudioError::Canceled);
+        }
+        let probe = || cancel.is_cancelled();
+        let hop = self.config.vae.hop_length();
+        let out_channels = self.vae.audio_channels();
+        let acoustic = self.config.transformer.audio_acoustic_hidden_dim;
+        let src_ch = source_channels.max(1);
+        let src_frames = source.len() / src_ch;
+        if src_frames == 0 {
+            return Err(AudioError::Msg("acestep cover: empty source audio".into()));
+        }
+        let planar = self.source_to_planar(source, src_ch, out_channels, hop)?;
+        let src_lat = self
+            .vae_encoder
+            .encode(&planar, &probe)?
+            .ok_or(AudioError::Canceled)?;
+        let latent_length = src_lat.dim(1)?;
+        if cancel.is_cancelled() {
+            return Err(AudioError::Canceled);
+        }
+        let silence = self
+            .condition
+            .src_latents(cover.pool_window_size().max(1), &self.device)
+            .map_err(AudioError::from)?;
+        let quantized = cover.tokenizer.tokenize(&src_lat, &silence)?;
+        let detok = cover.detokenizer.forward(&quantized)?;
+        let detok_len = detok.dim(1)?;
+        let src_latents = if detok_len >= latent_length {
+            detok.narrow(1, 0, latent_length)?
+        } else {
+            let pad = self
+                .condition
+                .src_latents(latent_length - detok_len, &self.device)
+                .map_err(AudioError::from)?;
+            Tensor::cat(&[&detok, &pad], 1)?
         };
-        let f0 = w0 * hop;
-        let f1 = (w1 * hop).min(out_frames);
-        let xfade = crossfade_frames(f0, f1);
-        Ok(stitch(
-            source, src_ch, &generated, gen_ch, out_frames, f0, f1, xfade,
-        ))
+        if cancel.is_cancelled() {
+            return Err(AudioError::Canceled);
+        }
+        let chunk_mask = Tensor::ones((1, latent_length, acoustic), DType::F32, &self.device)?;
+        let context_latents = Tensor::cat(&[&src_latents, &chunk_mask], D::Minus1)?;
+
+        let ctx = candle_audio::gen_core::with_prompt_encoding(on_progress, || {
+            let ctx_raw =
+                self.encode_context(prompt, &params.lyrics, &params.metadata, params.seconds)?;
+            let ctx = cover_dit.embed_context(&ctx_raw)?;
+            Ok::<_, AudioError>(ctx)
+        })?;
+        candle_audio::execution::policy(
+            "acestep-cover",
+            serde_json::json!({"dit":"sft","steps":COVER_SFT_STEPS,"guidance":1,"whole_clip":true}),
+        );
+        let cover_params = SynthesisParams {
+            steps: COVER_SFT_STEPS,
+            ..params.clone()
+        };
+        Ok(PreparedAceStepPass {
+            context_latents,
+            ctx,
+            latent_len: latent_length,
+            denoise_params: cover_params,
+            cover_dit: Some(cover_dit),
+            postprocess: AceStepPostprocess::Cover { src_frames },
+        })
+    }
+
+    pub(crate) fn denoise_prepared(
+        &self,
+        prepared: &PreparedAceStepPass,
+        initial: Tensor,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
+    ) -> Result<Tensor> {
+        let dit = prepared.cover_dit.as_deref().unwrap_or(&self.dit);
+        self.denoise_with_initial(
+            dit,
+            initial,
+            &prepared.context_latents,
+            &prepared.ctx,
+            prepared.latent_len,
+            &prepared.denoise_params,
+            on_progress,
+            cancel,
+        )
+    }
+
+    pub(crate) fn decode_prepared(
+        &self,
+        prepared: &PreparedAceStepPass,
+        latents: &Tensor,
+        source: Option<&[f32]>,
+        cancel: &CancelFlag,
+    ) -> Result<Vec<f32>> {
+        let (mut generated, gen_ch) = self
+            .decode_to_interleaved(latents, cancel)?
+            .ok_or(AudioError::Canceled)?;
+        match prepared.postprocess {
+            AceStepPostprocess::Synthesize { seconds } => {
+                let sample_rate = self.config.vae.sampling_rate as f64;
+                let want =
+                    ((sample_rate * seconds as f64).round() as usize * gen_ch).min(generated.len());
+                generated.truncate(want);
+                peak_normalize(&mut generated);
+                Ok(generated)
+            }
+            AceStepPostprocess::Edit {
+                task,
+                src_ch,
+                src_frames,
+                w0,
+                w1,
+                target_len,
+            } => {
+                let source = source.ok_or_else(|| {
+                    AudioError::Msg("acestep edit: source PCM required for stitch".into())
+                })?;
+                let hop = self.config.vae.hop_length();
+                peak_normalize(&mut generated);
+                let gen_frames = generated.len() / gen_ch;
+                let out_frames = match task {
+                    EditTask::Extend => (target_len * hop).min(gen_frames),
+                    EditTask::Inpaint | EditTask::Repaint => src_frames.min(gen_frames),
+                };
+                let f0 = w0 * hop;
+                let f1 = (w1 * hop).min(out_frames);
+                let xfade = crossfade_frames(f0, f1);
+                Ok(stitch(
+                    source, src_ch, &generated, gen_ch, out_frames, f0, f1, xfade,
+                ))
+            }
+            AceStepPostprocess::Cover { src_frames } => {
+                peak_normalize(&mut generated);
+                let gen_frames = generated.len() / gen_ch;
+                let out_frames = src_frames.min(gen_frames);
+                generated.truncate(out_frames * gen_ch);
+                Ok(generated)
+            }
+        }
+    }
+
+    /// Synthesize one clip → interleaved stereo PCM in `[-1, 1]`.
+    pub fn synthesize(
+        &self,
+        prompt: &str,
+        params: &SynthesisParams,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
+    ) -> Result<Vec<f32>> {
+        let prepared = self.prepare_synthesize(prompt, params, on_progress, cancel)?;
+        let initial = self.seeded_noise_with(prepared.latent_len, params.seed)?;
+        let latents = self.denoise_prepared(&prepared, initial, on_progress, cancel)?;
+        on_progress(Progress::Decoding);
+        self.decode_prepared(&prepared, &latents, None, cancel)
+    }
+
+    /// Complete this native call with same-attempt execution metadata, retaining its original output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_with_execution_report(
+        &self,
+        prompt: &str,
+        params: &SynthesisParams,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
+    ) -> Result<candle_audio::execution::CompletedNative<Vec<f32>>> {
+        let is_canceled = || cancel.is_cancelled();
+        candle_audio::execution::capture_native(
+            &crate::model::descriptor(),
+            &is_canceled,
+            || {
+                self.synthesize(
+                    prompt,
+                    params,
+                    &mut |value| candle_audio::execution::callback(|| on_progress(value)),
+                    cancel,
+                )
+            },
+            |value| {
+                Some(candle_audio::execution::NativeOutput::pcm(
+                    value,
+                    crate::model::SAMPLE_RATE,
+                    crate::model::CHANNELS,
+                ))
+            },
+        )
+    }
+
+    /// The shared flow-matching denoise loop via `candle_audio::runner`: seeded noise → `steps`
+    /// Euler updates driven by `context_latents` (`[1, T, 2·acoustic]`) → final latents
+    /// `[1, T, acoustic]`.
+    #[allow(clippy::too_many_arguments)]
+    fn denoise_with_initial(
+        &self,
+        dit: &DiT,
+        initial: Tensor,
+        context_latents: &Tensor,
+        ctx: &Tensor,
+        latent_len: usize,
+        params: &SynthesisParams,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
+    ) -> Result<Tensor> {
+        let shift = if params.shift > 0.0 {
+            params.shift
+        } else {
+            DEFAULT_SHIFT
+        };
+        let schedule = FlowMatchSchedule::new(params.steps, shift);
+        candle_audio::execution::sampling(
+            "flow-match-euler",
+            serde_json::json!({"steps": schedule.num_steps()}),
+        );
+        candle_audio::execution::policy(
+            "synthesis",
+            serde_json::json!({
+                "seconds_bits": params.seconds.to_bits(),
+                "latent_length": latent_len,
+                "shift_bits": shift.to_bits(),
+            }),
+        );
+        let (final_latents, _state) = run_tensor_flow_euler(
+            "acestep_flow_euler",
+            "flow-match-euler",
+            schedule.as_shared(),
+            EulerUpdateOp::AffineDt,
+            1,
+            initial,
+            params.seed,
+            cancel,
+            on_progress,
+            |_k, cur, t, cancel| {
+                let probe = || cancel.is_cancelled();
+                dit.forward(cur, context_latents, t, ctx, &probe)?
+                    .ok_or(AudioError::Canceled)
+            },
+        )?;
+        Ok(final_latents)
+    }
+
+    /// Decode final latents `[1, T, acoustic]` to interleaved PCM, returning `(samples, channels)`.
+    /// Returns `None` on cancellation.
+    fn decode_to_interleaved(
+        &self,
+        latents: &Tensor,
+        cancel: &CancelFlag,
+    ) -> Result<Option<(Vec<f32>, usize)>> {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let probe = || cancel.is_cancelled();
+        // Decode: [1, T, acoustic] → [1, acoustic, T] → Oobleck → [1, channels, samples].
+        let audio_latents = latents.transpose(1, 2)?.contiguous()?;
+        let audio = match self.vae.decode(&audio_latents, &probe)? {
+            Some(a) => a,
+            None => return Ok(None),
+        };
+        let channels = self.vae.audio_channels();
+        Ok(Some((interleave(&audio, channels)?, channels)))
+    }
+
+    /// Prompted source-audio editing (sc-12847).
+    pub fn edit(
+        &self,
+        prompt: &str,
+        source: &[f32],
+        source_channels: usize,
+        params: &EditParams,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
+    ) -> Result<Vec<f32>> {
+        let prepared =
+            self.prepare_edit(prompt, source, source_channels, params, on_progress, cancel)?;
+        let initial = self.seeded_noise_with(prepared.latent_len, params.base.seed)?;
+        let latents = self.denoise_prepared(&prepared, initial, on_progress, cancel)?;
+        on_progress(Progress::Decoding);
+        self.decode_prepared(&prepared, &latents, Some(source), cancel)
     }
 
     /// Complete this native call with same-attempt execution metadata, retaining its original output.
@@ -672,12 +806,13 @@ impl AceStepPipeline {
         source: &[f32],
         source_channels: usize,
         params: &EditParams,
-        on_progress: &mut dyn FnMut(PipelineProgress),
-        cancel: &dyn Fn() -> bool,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> Result<candle_audio::execution::CompletedNative<Vec<f32>>> {
+        let is_canceled = || cancel.is_cancelled();
         candle_audio::execution::capture_native(
             &crate::model::descriptor(),
-            cancel,
+            &is_canceled,
             || {
                 self.edit(
                     prompt,
@@ -685,7 +820,7 @@ impl AceStepPipeline {
                     source_channels,
                     params,
                     &mut |value| candle_audio::execution::callback(|| on_progress(value)),
-                    &|| candle_audio::execution::callback(cancel),
+                    cancel,
                 )
             },
             |value| {
@@ -699,26 +834,7 @@ impl AceStepPipeline {
     }
 
     /// Prompted-audio **Cover** (sc-13251): restyle a whole source clip from a NEW prompt while
-    /// preserving its musical structure — the ACE-Step `cover` task. Faithful to the diffusers
-    /// v0.39.0 `prepare_src_latents(task_type="cover")` recipe:
-    ///
-    /// ```text
-    ///   src_lat      = vae.encode(source)                          # [1, L@25Hz, 64] (mean)
-    ///   quantized, _ = audio_tokenizer.tokenize(src_lat, silence)  # [1, L/5@5Hz, hidden]
-    ///   src_latents  = audio_token_detokenizer(quantized)[:, :L]   # [1, L@25Hz, 64]
-    ///   chunk_mask   = ones                                        # generate the WHOLE clip
-    ///   context      = [src_latents | chunk_mask]                  # DiT conditioning
-    /// ```
-    ///
-    /// The FSQ round-trip is a lossy structural bottleneck (levels `[8,8,8,5,5,5]`, 25 Hz → 5 Hz →
-    /// 25 Hz): it discards fine timbre but keeps the source's melodic/tonal content, and the new
-    /// prompt supplies the new timbre through the DiT cross-attention context. The restyle denoise
-    /// runs on the **non-distilled sft cover DiT** (`cover_dit`) — the ACE-Step reference's ACTUAL
-    /// cover model — at guidance 1 over [`COVER_SFT_STEPS`] steps (the distilled 8-step turbo DiT
-    /// does not preserve the source's melodic content per-source; sc-13251). It reuses this pipeline's
-    /// turbo text-encoder / condition-encoder / VAE / FSQ (identical architecture), so
-    /// Inpaint/Repaint/Extend + text-to-music keep the turbo DiT untouched. Unlike repaint there is no
-    /// waveform stitch: the whole clip is regenerated (restyled), cropped to the source duration.
+    /// preserving its musical structure — the ACE-Step `cover` task.
     #[allow(clippy::too_many_arguments)]
     pub fn cover(
         &self,
@@ -727,102 +843,24 @@ impl AceStepPipeline {
         source_channels: usize,
         params: &SynthesisParams,
         cover: &CoverModules,
-        cover_dit: &DiT,
-        on_progress: &mut dyn FnMut(PipelineProgress),
-        cancel: &dyn Fn() -> bool,
+        cover_dit: Arc<DiT>,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> Result<Vec<f32>> {
-        if cancel() {
-            return Err(AudioError::Canceled);
-        }
-        let hop = self.config.vae.hop_length();
-        let out_channels = self.vae.audio_channels();
-        let acoustic = self.config.transformer.audio_acoustic_hidden_dim;
-        let src_ch = source_channels.max(1);
-        let src_frames = source.len() / src_ch;
-        if src_frames == 0 {
-            return Err(AudioError::Msg("acestep cover: empty source audio".into()));
-        }
-
-        // 1. Source waveform → planar → VAE latents [1, L, acoustic] (deterministic mean).
-        let planar = self.source_to_planar(source, src_ch, out_channels, hop)?;
-        let src_lat = self
-            .vae_encoder
-            .encode(&planar, cancel)?
-            .ok_or(AudioError::Canceled)?;
-        let latent_length = src_lat.dim(1)?;
-        if cancel() {
-            return Err(AudioError::Canceled);
-        }
-
-        // 2. FSQ round-trip: tokenize (25 Hz → 5 Hz) → detokenize (5 Hz → 25 Hz), cropped to L.
-        let silence = self
-            .condition
-            .src_latents(cover.pool_window_size().max(1), &self.device)
-            .map_err(AudioError::from)?;
-        let quantized = cover.tokenizer.tokenize(&src_lat, &silence)?;
-        let detok = cover.detokenizer.forward(&quantized)?; // [1, num_patches*pw, acoustic]
-        let detok_len = detok.dim(1)?;
-        let src_latents = if detok_len >= latent_length {
-            detok.narrow(1, 0, latent_length)?
-        } else {
-            // The detokenizer emits ceil(L/pw)*pw ≥ L frames, so this pad is defensive only.
-            let pad = self
-                .condition
-                .src_latents(latent_length - detok_len, &self.device)
-                .map_err(AudioError::from)?;
-            Tensor::cat(&[&detok, &pad], 1)?
-        };
-        if cancel() {
-            return Err(AudioError::Canceled);
-        }
-
-        // 3. chunk_mask = ones (regenerate the whole clip); context = [src_latents | mask].
-        let chunk_mask = Tensor::ones((1, latent_length, acoustic), DType::F32, &self.device)?;
-        let context_latents = Tensor::cat(&[&src_latents, &chunk_mask], D::Minus1)?;
-
-        // 4. Condition context from the NEW prompt (special-token timbre, like text-to-music). The
-        //    context is embedded by the sft cover DiT (its `condition_embedder` weights differ from
-        //    turbo's), then consumed by that same DiT below.
-        let ctx = with_prompt_encoding(on_progress, || {
-            let ctx_raw =
-                self.encode_context(prompt, &params.lyrics, &params.metadata, params.seconds)?;
-            let ctx = cover_dit.embed_context(&ctx_raw)?;
-            Ok(ctx)
-        })?;
-
-        // 5. Denoise through the non-distilled sft cover DiT (guidance 1, multi-step — the reference's
-        //    actual cover model, which preserves the source's melodic content the distilled 8-step
-        //    turbo DiT cannot). The turbo-tuned request `steps` is overridden to the sft cover regime.
-        candle_audio::execution::policy(
-            "acestep-cover",
-            serde_json::json!({"dit":"sft","steps":COVER_SFT_STEPS,"guidance":1,"whole_clip":true}),
-        );
-        let cover_params = SynthesisParams {
-            steps: COVER_SFT_STEPS,
-            ..params.clone()
-        };
-        let latents = self
-            .denoise(
-                cover_dit,
-                &context_latents,
-                &ctx,
-                latent_length,
-                &cover_params,
-                on_progress,
-                cancel,
-            )?
-            .ok_or(AudioError::Canceled)?;
-        on_progress(PipelineProgress::Decoding);
-        let (mut generated, gen_ch) = self
-            .decode_to_interleaved(&latents, cancel)?
-            .ok_or(AudioError::Canceled)?;
-        peak_normalize(&mut generated);
-
-        // 6. Crop to the source duration (whole clip restyled — no stitch).
-        let gen_frames = generated.len() / gen_ch;
-        let out_frames = src_frames.min(gen_frames);
-        generated.truncate(out_frames * gen_ch);
-        Ok(generated)
+        let prepared = self.prepare_cover(
+            prompt,
+            source,
+            source_channels,
+            params,
+            cover,
+            cover_dit,
+            on_progress,
+            cancel,
+        )?;
+        let initial = self.seeded_noise_with(prepared.latent_len, params.seed)?;
+        let latents = self.denoise_prepared(&prepared, initial, on_progress, cancel)?;
+        on_progress(Progress::Decoding);
+        self.decode_prepared(&prepared, &latents, None, cancel)
     }
 
     /// Complete this native call with same-attempt execution metadata, retaining its original output.
@@ -834,13 +872,14 @@ impl AceStepPipeline {
         source_channels: usize,
         params: &SynthesisParams,
         cover: &CoverModules,
-        cover_dit: &DiT,
-        on_progress: &mut dyn FnMut(PipelineProgress),
-        cancel: &dyn Fn() -> bool,
+        cover_dit: Arc<DiT>,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> Result<candle_audio::execution::CompletedNative<Vec<f32>>> {
+        let is_canceled = || cancel.is_cancelled();
         candle_audio::execution::capture_native(
             &crate::model::descriptor(),
-            cancel,
+            &is_canceled,
             || {
                 self.cover(
                     prompt,
@@ -850,7 +889,7 @@ impl AceStepPipeline {
                     cover,
                     cover_dit,
                     &mut |value| candle_audio::execution::callback(|| on_progress(value)),
-                    &|| candle_audio::execution::callback(cancel),
+                    cancel,
                 )
             },
             |value| {
@@ -1317,12 +1356,14 @@ mod prompt_progress_tests {
             let trace = RefCell::new(Vec::new());
             let mut progress = |event| {
                 trace.borrow_mut().push(match event {
-                    PipelineProgress::EncodingPrompt => "encoding",
-                    PipelineProgress::PromptEncodingComplete => "yielded",
+                    Progress::Loading(candle_audio::gen_core::LoadPhase::EncodingPrompt) => {
+                        "encoding"
+                    }
+                    Progress::PromptEncodingComplete => "yielded",
                     _ => panic!("prompt stage must not emit generation steps"),
                 })
             };
-            let result = with_prompt_encoding(&mut progress, || {
+            let result = candle_audio::gen_core::with_prompt_encoding(&mut progress, || {
                 trace.borrow_mut().push("encoder-call");
                 if canceled {
                     Err(candle_audio::AudioError::Canceled)

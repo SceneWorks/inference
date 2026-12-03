@@ -95,7 +95,7 @@ fn assembly_matches_reference_waveform() {
             cfg,
             steps,
             &mut |_| {},
-            &|| false,
+            &candle_audio_mmaudio::gen_core::CancelFlag::new(),
         )
         .expect("candle assembly synthesize_from_features");
 

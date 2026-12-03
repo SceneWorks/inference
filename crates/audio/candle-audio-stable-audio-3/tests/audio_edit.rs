@@ -77,7 +77,7 @@ use candle_audio_stable_audio_3::pipeline::{
     edit_local_conditioning, edit_local_conditioning_is_present, edit_region_latents,
     edit_region_samples, edit_retained_latent_count, merge_edit_regions, prepare_reference_pcm,
     resampled_frame_count, stitch_outside_region, tensor_has_nonzero, AudioEdit, EditGeometry,
-    EditRegionSecs, EditSpan, SynthesisHooks, SynthesisRequest, SAMPLE_RATE,
+    EditRegionSecs, EditSpan, SynthesisRequest, SAMPLE_RATE,
 };
 use candle_audio_stable_audio_3::sampler::{
     adapt_sample_size_for_max, SampleGeometry, DEFAULT_DURATION_PADDING, LATENT_DOWNSAMPLING,
@@ -1797,6 +1797,7 @@ fn real_edit_initial_sampler_noise_precedes_the_source_encode() {
             guidance: Default::default(),
             seed: 11,
         };
+        let cancel = candle_audio::gen_core::CancelFlag::new();
         let (samples, order) = pipeline
             .synthesize_with_edit_traced(
                 SynthesisRequest {
@@ -1813,11 +1814,8 @@ fn real_edit_initial_sampler_noise_precedes_the_source_encode() {
                         end_secs: 2.0,
                     }],
                 },
-                SynthesisHooks {
-                    on_progress: &mut |_, _| {},
-                    on_decoding: &mut || {},
-                    is_canceled: &|| false,
-                },
+                &mut |_| {},
+                &cancel,
             )
             .unwrap_or_else(|error| panic!("{id}: {error}"));
         assert_eq!(

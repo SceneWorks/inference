@@ -149,8 +149,10 @@ pub use render::video_plan::{
     VideoPlanRegistration, VideoReferenceLayout, VideoRenderPlan,
 };
 pub use render::{
-    MultiPassRenderPlan, PlannedPassRequest, ProducedReference, RenderLoadBinding, RenderPlan,
-    RenderPlanRegistration, RenderRun, RenderStage,
+    AudioConditioningBinding, AudioEditRegionBinding, AudioInputs, AudioPass, AudioPassPricing,
+    AudioPassSpec, AudioScheduleDirection, AudioStream, MultiPassRenderPlan, PlannedPassRequest,
+    ProducedReference, RenderLoadBinding, RenderPlan, RenderPlanRegistration, RenderRun,
+    RenderStage,
 };
 pub mod residency;
 pub mod route;

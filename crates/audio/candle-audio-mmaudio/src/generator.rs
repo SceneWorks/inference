@@ -32,10 +32,13 @@ use std::sync::{Arc, Mutex};
 
 use candle_audio::candle_core::{Device, Result as CResult, Tensor};
 use candle_audio::gen_core::{
-    self, reject_unknown_components, require_component, AudioTrack, Conditioning, ConditioningKind,
-    GenerationOutput, GenerationRequest, Generator, Image, LoadSpec, Modality, ModelDescriptor,
-    Progress, StepSupport, WeightsSource,
+    self, reject_unknown_components, require_component, AudioPassPricing, AudioPassSpec,
+    AudioScheduleDirection, AudioStream, AudioTrack, CancelFlag, Conditioning, ConditioningKind,
+    GenerationOutput, GenerationReport, GenerationRequest, Generator, Image, LoadSpec, Modality,
+    ModelDescriptor, PhaseObserver, PreparedMemoryExecution, Progress, RenderPlan, StepSupport,
+    WeightsSource,
 };
+use candle_audio::runner::{run_tensor_flow_euler, EulerUpdateOp, FlowMatchSchedule};
 use candle_audio::{AudioError, Result as AudioResult};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
@@ -117,6 +120,7 @@ pub fn route() -> gen_core::RouteRecord {
                 ..Default::default()
             },
             sampling: gen_core::SamplingSurface {
+                samplers: vec!["mmaudio-euler"],
                 supports_guidance: true,
                 ..Default::default()
             },
@@ -182,13 +186,85 @@ pub fn route() -> gen_core::RouteRecord {
         defaults: gen_core::RouteDefaults {
             steps: Some(DEFAULT_STEPS),
             guidance: Some(DEFAULT_CFG),
+            sampler: Some("mmaudio-euler"),
             audio_sample_rate: Some(SAMPLE_RATE),
             audio_language: Some("en"),
             ..Default::default()
         },
         bindings: gen_core::RouteBindings::generator(descriptor, load)
+            .with_render_plan(compile_render_plan)
             .with_memory_registration(crate::weight_plan::MEMORY_REGISTRATION_16K),
     }
+}
+
+/// Shared pre-load [`RenderPlan`] compiler for both `mmaudio_small_16k` and `mmaudio_large_44k`
+/// (`SW-7019`).
+pub(crate) fn compile_mmaudio_render_plan(
+    desc: &ModelDescriptor,
+    req: &GenerationRequest,
+    sample_rate: u32,
+    latent_channels: u32,
+    seq_lengths_fn: fn(f32) -> (usize, usize, usize),
+) -> gen_core::Result<Option<RenderPlan>> {
+    validate_request(desc, req)?;
+    let frames = video_sync_frames(req)?.ok_or_else(|| {
+        gen_core::Error::Msg(format!(
+            "{}: a VideoSync clip is required (video→audio Foley conditions on frames)",
+            desc.id
+        ))
+    })?;
+    let fps = req.fps.ok_or_else(|| {
+        gen_core::Error::Msg(format!(
+            "{}: a VideoSync clip requires a frame rate on req.fps",
+            desc.id
+        ))
+    })? as f32;
+    let clip_secs = frames.len() as f32 / fps;
+    let duration = effective_duration(req, clip_secs);
+    let (latent_frames, _clip_seq_len, _sync_seq_len) = seq_lengths_fn(duration);
+    let steps = req.steps.unwrap_or(DEFAULT_STEPS) as usize;
+    let cfg = req.guidance.unwrap_or(DEFAULT_CFG);
+    let schedule = FlowMatchSchedule::ascending_unit(steps);
+    let stream = AudioStream {
+        sample_rate,
+        channels: 1,
+        latent_frames: latent_frames.max(1),
+        latent_channels,
+        output_duration_secs: duration,
+        denoised_duration_secs: duration,
+    };
+    let cfg_branches = if (cfg as f64) < 1.0 { 1 } else { 2 };
+    let pricing = AudioPassPricing::flow_euler(steps, cfg_branches, &stream)?;
+    let plan = RenderPlan::audio(
+        desc,
+        req,
+        AudioPassSpec {
+            sampler: "mmaudio-euler",
+            scheduler: "uniform-ode",
+            direction: AudioScheduleDirection::Ascending,
+            sigmas: schedule.sigmas_f32(),
+            executed_steps: steps,
+            guidance: cfg,
+            stream,
+            pricing,
+        },
+    )?;
+    Ok(Some(plan))
+}
+
+/// Pre-load [`RenderPlan`] compiler for `mmaudio_small_16k` (`SW-7019`).
+pub fn compile_render_plan(
+    spec: &LoadSpec,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<RenderPlan>> {
+    Ok(compile_mmaudio_render_plan(
+        &descriptor(),
+        req,
+        SAMPLE_RATE,
+        mmdit::Config::small_16k().latent_dim as u32,
+        seq_lengths,
+    )?
+    .map(|plan| plan.bind_load(spec)))
 }
 
 /// MMAudio's identity + capabilities — computed from `route` without loading weights.
@@ -365,35 +441,131 @@ pub struct MmAudioPipeline {
     device: Device,
 }
 
-/// One synthesis progress event (mirrors the sibling providers' `PipelineProgress`).
-pub enum PipelineProgress {
-    /// CLIP text conditioning is about to be encoded.
-    EncodingPrompt,
-    /// The logical text-encoding call returned without forcing lazy device work.
-    PromptEncodingComplete,
-    /// Euler step `k` of `total` completed.
-    Step(usize),
-    /// The DiT finished; the 16k decoder (VAE + BigVGAN) is running.
-    Decoding,
+/// Encoded visual + text + sync conditioning bundle shared by both MMAudio 16k and 44k pipelines.
+pub(crate) struct EncodedMmAudioFeatures {
+    pub(crate) latent_seq_len: usize,
+    pub(crate) clip_feat: Tensor,
+    pub(crate) sync_feat: Tensor,
+    pub(crate) text_feat: Tensor,
+    pub(crate) neg_text_feat: Tensor,
 }
 
-/// Adapt the universal prompt lifecycle to this pipeline's existing progress callback.
-pub(crate) fn with_prompt_encoding<T>(
-    progress: &mut dyn FnMut(PipelineProgress),
-    encode: impl FnOnce() -> candle_audio::Result<T>,
-) -> candle_audio::Result<T> {
-    candle_audio::gen_core::with_prompt_encoding(
-        &mut |event| match event {
-            candle_audio::gen_core::Progress::Loading(
-                candle_audio::gen_core::LoadPhase::EncodingPrompt,
-            ) => progress(PipelineProgress::EncodingPrompt),
-            candle_audio::gen_core::Progress::PromptEncodingComplete => {
-                progress(PipelineProgress::PromptEncodingComplete)
-            }
-            _ => unreachable!("prompt lifecycle helper emits only prompt boundaries"),
-        },
-        encode,
-    )
+/// Shared CLIP visual/text + Synchformer feature extraction used by both 16k and 44k pipelines.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_mmaudio_features(
+    clip: &DfnClipEncoder,
+    sync: &SynchformerVisualEncoder,
+    device: &Device,
+    frames: &[Image],
+    src_fps: f32,
+    duration: f32,
+    prompt: &str,
+    negative_prompt: &str,
+    seq_lengths_fn: fn(f32) -> (usize, usize, usize),
+    on_progress: &mut dyn FnMut(Progress),
+    cancel: &CancelFlag,
+) -> AudioResult<EncodedMmAudioFeatures> {
+    let (latent_seq_len, clip_seq_len, sync_seq_len) = seq_lengths_fn(duration);
+
+    let clip_rgb = resample_frames(frames, src_fps, CLIP_FPS, clip_seq_len)?;
+    let sync_rgb_count = (duration * SYNC_FPS).floor() as usize;
+    let sync_rgb = resample_frames(frames, src_fps, SYNC_FPS, sync_rgb_count)?;
+
+    let clip_input = clip::frames_to_clip_input(&clip_rgb, device)?;
+    let clip_feat = clip.encode_image(&clip_input)?.unsqueeze(0)?;
+
+    let (text_feat, neg_text_feat) = gen_core::with_prompt_encoding(on_progress, || {
+        let encode_text = |text: &str| -> AudioResult<Tensor> {
+            let row = clip::tokenize_str(text).to_vec();
+            let tokens = clip::tokenize(&[row], device)?;
+            Ok(clip.encode_text(&tokens)?)
+        };
+        let text_feat = encode_text(prompt)?;
+        let neg_text_feat = encode_text(negative_prompt)?;
+        Ok::<_, AudioError>((text_feat, neg_text_feat))
+    })?;
+    if cancel.is_cancelled() {
+        return Err(AudioError::Canceled);
+    }
+
+    let segments = preprocess::frames_to_segments(&sync_rgb, device)?;
+    let feat = sync.encode(&segments)?;
+    let (s, per_seg, d) = feat.dims3()?;
+    let sync_feat = feat.reshape((1, s * per_seg, d))?;
+
+    check_seq(&clip_feat, 1, clip_seq_len, "clip")?;
+    check_seq(&sync_feat, 1, sync_seq_len, "sync")?;
+
+    Ok(EncodedMmAudioFeatures {
+        latent_seq_len,
+        clip_feat,
+        sync_feat,
+        text_feat,
+        neg_text_feat,
+    })
+}
+
+/// Shared MM-DiT Euler/CFG flow-matching ODE driver for BOTH `mmaudio_small_16k` and
+/// `mmaudio_large_44k` (`SW-7019`, `AP9`, `MIG-2`), routed through `candle_audio::runner`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn denoise_mmdit_ode(
+    dit_lock: &Mutex<mmdit::MmAudioDit>,
+    clip_feat: &Tensor,
+    sync_feat: &Tensor,
+    text_feat: &Tensor,
+    neg_text_feat: &Tensor,
+    x0: &Tensor,
+    cfg: f64,
+    steps: usize,
+    seed: u64,
+    on_progress: &mut dyn FnMut(Progress),
+    cancel: &CancelFlag,
+) -> AudioResult<Tensor> {
+    let latent_seq_len = x0.dim(1)?;
+    let clip_seq_len = clip_feat.dim(1)?;
+    let sync_seq_len = sync_feat.dim(1)?;
+
+    let mut dit = lock_recover(dit_lock);
+    dit.update_seq_lengths(latent_seq_len, clip_seq_len, sync_seq_len)
+        .map_err(AudioError::from)?;
+
+    let cond = dit
+        .preprocess_conditions(clip_feat, sync_feat, text_feat)
+        .map_err(AudioError::from)?;
+    let empty = dit
+        .empty_conditions_with_text(1, neg_text_feat)
+        .map_err(AudioError::from)?;
+
+    candle_audio::execution::runtime(x0.device(), x0.dtype());
+    candle_audio::execution::sampling(
+        "mmaudio-euler",
+        candle_audio::execution::json!({"cfg_bits": cfg.to_bits(), "steps": steps}),
+    );
+    candle_audio::execution::policy(
+        "conditioning",
+        candle_audio::execution::json!({
+            "latent_shape": x0.dims(),
+            "clip_shape": clip_feat.dims(),
+            "sync_shape": sync_feat.dims(),
+            "text_shape": text_feat.dims(),
+        }),
+    );
+
+    let schedule = FlowMatchSchedule::ascending_unit(steps);
+    let evals_per_step = if cfg < 1.0 { 1 } else { 2 };
+    let (x, _state) = run_tensor_flow_euler(
+        "mmaudio_ode_euler",
+        "mmaudio-euler",
+        &schedule,
+        EulerUpdateOp::MulDt,
+        evals_per_step,
+        x0.clone(),
+        seed,
+        cancel,
+        on_progress,
+        |_i, cur, t, _cancel| cfg_flow(&dit, cur, t, &cond, &empty, cfg).map_err(AudioError::from),
+    )?;
+    dit.unnormalize(&x).map_err(AudioError::from)
 }
 
 impl MmAudioPipeline {
@@ -428,9 +600,52 @@ impl MmAudioPipeline {
         &self.device
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_features(
+        &self,
+        frames: &[Image],
+        src_fps: f32,
+        duration: f32,
+        prompt: &str,
+        negative_prompt: &str,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
+    ) -> AudioResult<EncodedMmAudioFeatures> {
+        encode_mmaudio_features(
+            &self.clip,
+            &self.sync,
+            &self.device,
+            frames,
+            src_fps,
+            duration,
+            prompt,
+            negative_prompt,
+            seq_lengths,
+            on_progress,
+            cancel,
+        )
+    }
+
+    pub(crate) fn decode_latent(
+        &self,
+        latent: &Tensor,
+        cancel: &CancelFlag,
+    ) -> AudioResult<Vec<f32>> {
+        if cancel.is_cancelled() {
+            return Err(AudioError::Canceled);
+        }
+        // The VAE consumes (B, latent_dim, N); the DiT emits (B, N, latent_dim) (reference decode()
+        // transposes before the VAE).
+        let latent = latent.transpose(1, 2)?.contiguous()?;
+        let wav = self
+            .decoder
+            .latent_to_waveform(&latent)
+            .map_err(AudioError::from)?; // (1, 1, S)
+        Ok(wav.flatten_all()?.to_vec1()?)
+    }
+
     /// Encode the frames + prompt, reconfigure the DiT for the clip's duration, run the Euler /
-    /// CFG sampler from a `seed`-seeded Gaussian prior, and decode to a 16 kHz waveform. `probe`
-    /// returns `true` to cancel (checked before/each step/before decode); `progress` reports steps.
+    /// CFG sampler from a `seed`-seeded Gaussian prior, and decode to a 16 kHz waveform.
     #[allow(clippy::too_many_arguments)]
     pub fn synthesize(
         &self,
@@ -442,48 +657,34 @@ impl MmAudioPipeline {
         steps: usize,
         cfg: f64,
         seed: u64,
-        progress: &mut dyn FnMut(PipelineProgress),
-        probe: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> AudioResult<Vec<f32>> {
-        let (latent_seq_len, clip_seq_len, sync_seq_len) = seq_lengths(duration);
-        let dev = &self.device;
-
-        // --- conditioners -------------------------------------------------------------------
-        let clip_rgb = resample_frames(frames, src_fps, CLIP_FPS, clip_seq_len)?;
-        let sync_rgb_count = (duration * SYNC_FPS).floor() as usize;
-        let sync_rgb = resample_frames(frames, src_fps, SYNC_FPS, sync_rgb_count)?;
-
-        let clip_feat = self.encode_clip_visual(&clip_rgb)?; // (1, clip_seq_len, 1024)
-        let (text_feat, neg_text_feat) = with_prompt_encoding(progress, || {
-            let text_feat = self.encode_text(prompt)?; // (1, 77, 1024)
-            let neg_text_feat = self.encode_text(negative_prompt)?; // (1, 77, 1024)
-            Ok((text_feat, neg_text_feat))
-        })?;
-        if probe() {
-            return Err(AudioError::Canceled);
-        }
-        let sync_feat = self.encode_sync(&sync_rgb)?; // (1, sync_seq_len, 768)
-        check_seq(&clip_feat, 1, clip_seq_len, "clip")?;
-        check_seq(&sync_feat, 1, sync_seq_len, "sync")?;
-
-        // --- prior noise, seeded deterministically ------------------------------------------
+        let encoded = self.encode_features(
+            frames,
+            src_fps,
+            duration,
+            prompt,
+            negative_prompt,
+            progress,
+            cancel,
+        )?;
         let x0 = seeded_prior(
             seed,
-            latent_seq_len,
+            encoded.latent_seq_len,
             mmdit::Config::small_16k().latent_dim,
-            dev,
+            &self.device,
         )?;
-
         self.synthesize_from_features(
-            &clip_feat,
-            &sync_feat,
-            &text_feat,
-            &neg_text_feat,
+            &encoded.clip_feat,
+            &encoded.sync_feat,
+            &encoded.text_feat,
+            &encoded.neg_text_feat,
             &x0,
             cfg,
             steps,
             progress,
-            probe,
+            cancel,
         )
     }
 
@@ -499,12 +700,13 @@ impl MmAudioPipeline {
         steps: usize,
         cfg: f64,
         seed: u64,
-        progress: &mut dyn FnMut(PipelineProgress),
-        probe: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> AudioResult<candle_audio::execution::CompletedNative<Vec<f32>>> {
+        let is_canceled = || cancel.is_cancelled();
         candle_audio::execution::capture_native(
             &descriptor(),
-            probe,
+            &is_canceled,
             || {
                 self.synthesize(
                     frames,
@@ -516,7 +718,7 @@ impl MmAudioPipeline {
                     cfg,
                     seed,
                     &mut |value| candle_audio::execution::callback(|| progress(value)),
-                    &|| candle_audio::execution::callback(probe),
+                    cancel,
                 )
             },
             |value| {
@@ -531,10 +733,7 @@ impl MmAudioPipeline {
 
     /// The **injectable assembly core** (the sc-12843 wiring): from already-encoded conditioning
     /// features + a prior `x0`, reconfigure the DiT to the features' sequence lengths, run the
-    /// Euler / CFG flow-matching sampler (reference `flow_matching.py` + `ode_wrapper`), and decode
-    /// latent → mel → 16 kHz waveform. Split out so the end-to-end **reference-parity** harness can
-    /// inject the reference's own dumped features + prior noise, isolating this assembly from the
-    /// (separately parity-verified) encoders and from torch-vs-Rust RNG.
+    /// shared Euler / CFG flow-matching runner, and decode latent → mel → 16 kHz waveform.
     #[allow(clippy::too_many_arguments)]
     pub fn synthesize_from_features(
         &self,
@@ -545,69 +744,27 @@ impl MmAudioPipeline {
         x0: &Tensor,            // (1, latent_seq_len, 20)
         cfg: f64,
         steps: usize,
-        progress: &mut dyn FnMut(PipelineProgress),
-        probe: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> AudioResult<Vec<f32>> {
-        let latent_seq_len = x0.dim(1)?;
-        let clip_seq_len = clip_feat.dim(1)?;
-        let sync_seq_len = sync_feat.dim(1)?;
-
-        let mut dit = lock_recover(&self.dit);
-        dit.update_seq_lengths(latent_seq_len, clip_seq_len, sync_seq_len)
-            .map_err(AudioError::from)?;
-
-        // --- Euler / CFG flow-matching sampler (reference flow_matching.py, ode_wrapper) -----
-        let cond = dit
-            .preprocess_conditions(clip_feat, sync_feat, text_feat)
-            .map_err(AudioError::from)?;
-        let empty = dit
-            .empty_conditions_with_text(1, neg_text_feat)
-            .map_err(AudioError::from)?;
-
-        candle_audio::execution::runtime(x0.device(), x0.dtype());
-        candle_audio::execution::sampling(
-            "mmaudio-euler",
-            candle_audio::execution::json!({"cfg_bits":cfg.to_bits(),"steps":steps}),
-        );
-        candle_audio::execution::schedule(
-            "mmaudio-euler",
-            &(0..=steps)
-                .map(|i| i as f64 / steps as f64)
-                .collect::<Vec<_>>(),
-            "velocity",
-        );
-        candle_audio::execution::policy(
-            "conditioning",
-            candle_audio::execution::json!({"latent_shape":x0.dims(),"clip_shape":clip_feat.dims(),"sync_shape":sync_feat.dims(),"text_shape":text_feat.dims()}),
-        );
-        let mut x = x0.clone();
-        for i in 0..steps {
-            if probe() {
-                return Err(AudioError::Canceled);
-            }
-            let t = i as f64 / steps as f64;
-            let dt = (i + 1) as f64 / steps as f64 - t;
-            let flow = cfg_flow(&dit, &x, t, &cond, &empty, cfg).map_err(AudioError::from)?;
-            x = (x + (flow * dt)?).map_err(AudioError::from)?;
-            progress(PipelineProgress::Step(i + 1));
-        }
-        let latent = dit.unnormalize(&x).map_err(AudioError::from)?; // (1, N, 20)
-        drop(dit);
-
-        // --- decode: latent -> mel -> 16 kHz waveform ---------------------------------------
-        if probe() {
+        let latent = denoise_mmdit_ode(
+            &self.dit,
+            clip_feat,
+            sync_feat,
+            text_feat,
+            neg_text_feat,
+            x0,
+            cfg,
+            steps,
+            0,
+            progress,
+            cancel,
+        )?;
+        if cancel.is_cancelled() {
             return Err(AudioError::Canceled);
         }
-        progress(PipelineProgress::Decoding);
-        // The VAE consumes (B, latent_dim, N); the DiT emits (B, N, latent_dim) (reference decode()
-        // transposes before the VAE).
-        let latent = latent.transpose(1, 2)?.contiguous()?;
-        let wav = self
-            .decoder
-            .latent_to_waveform(&latent)
-            .map_err(AudioError::from)?; // (1, 1, S)
-        let samples: Vec<f32> = wav.flatten_all()?.to_vec1()?;
-        Ok(samples)
+        progress(Progress::Decoding);
+        self.decode_latent(&latent, cancel)
     }
 
     /// Complete this native call with same-attempt execution metadata, retaining its original output.
@@ -621,12 +778,13 @@ impl MmAudioPipeline {
         x0: &Tensor,            // (1, latent_seq_len, 20)
         cfg: f64,
         steps: usize,
-        progress: &mut dyn FnMut(PipelineProgress),
-        probe: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> AudioResult<candle_audio::execution::CompletedNative<Vec<f32>>> {
+        let is_canceled = || cancel.is_cancelled();
         candle_audio::execution::capture_native(
             &descriptor(),
-            probe,
+            &is_canceled,
             || {
                 candle_audio::execution::unavailable("native MMAudio feature route consumes caller-supplied initial noise without a frozen noise identity");
                 self.synthesize_from_features(
@@ -638,7 +796,7 @@ impl MmAudioPipeline {
                     cfg,
                     steps,
                     &mut |value| candle_audio::execution::callback(|| progress(value)),
-                    &|| candle_audio::execution::callback(probe),
+                    cancel,
                 )
             },
             |value| {
@@ -649,25 +807,6 @@ impl MmAudioPipeline {
                 ))
             },
         )
-    }
-
-    fn encode_clip_visual(&self, frames: &[FrameView<'_>]) -> AudioResult<Tensor> {
-        let input = clip::frames_to_clip_input(frames, &self.device)?; // (M, 3, 384, 384)
-        let feat = self.clip.encode_image(&input)?; // (M, 1024)
-        Ok(feat.unsqueeze(0)?) // (1, M, 1024)
-    }
-
-    fn encode_text(&self, text: &str) -> AudioResult<Tensor> {
-        let row = clip::tokenize_str(text).to_vec();
-        let tokens = clip::tokenize(&[row], &self.device)?; // (1, 77)
-        Ok(self.clip.encode_text(&tokens)?) // (1, 77, 1024)
-    }
-
-    fn encode_sync(&self, frames: &[FrameView<'_>]) -> AudioResult<Tensor> {
-        let segments = preprocess::frames_to_segments(frames, &self.device)?; // (S, 3, 16, 224, 224)
-        let feat = self.sync.encode(&segments)?; // (S, 8, 768)
-        let (s, per_seg, d) = feat.dims3()?;
-        Ok(feat.reshape((1, s * per_seg, d))?) // (1, sync_seq_len, 768)
     }
 }
 
@@ -735,6 +874,7 @@ struct ComponentSources {
 /// beyond argument checks (the sibling providers' lazy-load discipline).
 pub struct MmAudioGenerator {
     descriptor: ModelDescriptor,
+    loaded_spec: LoadSpec,
     components: ComponentSources,
     pipeline: Mutex<Option<Arc<MmAudioPipeline>>>,
 }
@@ -788,6 +928,7 @@ pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
     }
     Ok(Box::new(MmAudioGenerator {
         descriptor: descriptor(),
+        loaded_spec: spec.clone(),
         components: ComponentSources {
             clip,
             sync,
@@ -825,14 +966,21 @@ impl Generator for MmAudioGenerator {
         validate_request(&self.descriptor, req)
     }
 
-    fn generate(
+    fn generate_planned_with_memory_execution(
         &self,
         req: &GenerationRequest,
+        plan: &RenderPlan,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<GenerationOutput> {
+    ) -> gen_core::Result<GenerationReport> {
         self.validate(req)?;
-        // Pre-generate cancellation seam: consult the flag before ANY heavy work (pipeline build,
-        // encode, denoise all come after this).
+        candle_audio::runner::validate_audio_plan_pre_load(
+            plan,
+            &self.descriptor,
+            req,
+            &self.loaded_spec,
+        )?;
         if req.cancel.is_cancelled() {
             return Err(gen_core::Error::Canceled);
         }
@@ -844,50 +992,92 @@ impl Generator for MmAudioGenerator {
         let fps = req.fps.expect("validate ensured req.fps is present") as f32;
         let clip_secs = frames.len() as f32 / fps;
         let duration = effective_duration(req, clip_secs);
-
         let steps = req.steps.unwrap_or(DEFAULT_STEPS) as usize;
         let cfg = req.guidance.unwrap_or(DEFAULT_CFG) as f64;
-        let seed = req.seed.unwrap_or_else(gen_core::default_seed);
         let negative = req.negative_prompt.clone().unwrap_or_default();
 
         let pipeline = self.pipeline()?;
-        let total = steps as u32;
-        let cancel = req.cancel.clone();
-        let probe = move || cancel.is_cancelled();
-        let mut progress = |p: PipelineProgress| match p {
-            PipelineProgress::EncodingPrompt => {
-                on_progress(Progress::Loading(gen_core::LoadPhase::EncodingPrompt))
-            }
-            PipelineProgress::PromptEncodingComplete => {
-                on_progress(Progress::PromptEncodingComplete)
-            }
-            PipelineProgress::Step(k) => on_progress(Progress::Step {
-                current: k as u32,
-                total,
-            }),
-            PipelineProgress::Decoding => on_progress(Progress::Decoding),
-        };
-        let samples = pipeline
-            .synthesize(
-                frames,
-                fps,
-                duration,
-                &req.prompt,
-                &negative,
-                steps,
-                cfg,
-                seed,
-                &mut progress,
-                &probe,
-            )
-            .map_err(gen_core::Error::from)?;
+        let route_record = route();
+        candle_audio::runner::run_audio_render_plan(
+            &route_record,
+            &self.loaded_spec,
+            &self.descriptor,
+            req,
+            plan,
+            execution,
+            observer,
+            on_progress,
+            |progress| {
+                pipeline.encode_features(
+                    frames,
+                    fps,
+                    duration,
+                    &req.prompt,
+                    &negative,
+                    progress,
+                    &req.cancel,
+                )
+            },
+            |seed, encoded| {
+                seeded_prior(
+                    seed,
+                    encoded.latent_seq_len,
+                    mmdit::Config::small_16k().latent_dim,
+                    pipeline.device(),
+                )
+                .map_err(AudioError::from)
+            },
+            |seed, encoded, x0, progress| {
+                denoise_mmdit_ode(
+                    &pipeline.dit,
+                    &encoded.clip_feat,
+                    &encoded.sync_feat,
+                    &encoded.text_feat,
+                    &encoded.neg_text_feat,
+                    &x0,
+                    cfg,
+                    steps,
+                    seed,
+                    progress,
+                    &req.cancel,
+                )
+            },
+            |_seed, _encoded, latent, _progress| {
+                let samples = pipeline.decode_latent(&latent, &req.cancel)?;
+                Ok(AudioTrack {
+                    samples,
+                    sample_rate: SAMPLE_RATE,
+                    channels: 1,
+                    ..Default::default()
+                })
+            },
+        )
+    }
 
-        Ok(GenerationOutput::Audio(AudioTrack {
-            samples,
-            sample_rate: SAMPLE_RATE,
-            channels: 1,
-            ..Default::default()
-        }))
+    fn generate_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &RenderPlan,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        candle_audio::execution::capture_planned(self, req, plan, execution, observer, on_progress)
+    }
+
+    fn generate(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
+        let plan = compile_render_plan(&self.loaded_spec, req)?
+            .ok_or_else(|| gen_core::Error::Unsupported(format!("{MODEL_ID}: no render plan")))?
+            .bind_load(&self.loaded_spec);
+        let report =
+            self.generate_planned_with_memory_execution(req, &plan, None, None, on_progress)?;
+        report.output.ok_or_else(|| {
+            gen_core::Error::Msg(format!("{MODEL_ID}: render plan produced no audio output"))
+        })
     }
 }
 
@@ -1158,6 +1348,46 @@ mod tests {
         let err = g.generate(&req, &mut |_| {}).unwrap_err();
         assert!(!matches!(err, gen_core::Error::Canceled));
     }
+
+    #[test]
+    fn planned_generate_rejects_mismatched_plan_or_load_spec_before_pipeline_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = staged_spec(&tmp);
+        let other_spec = staged_spec(&tmp).with_component(
+            "dit",
+            WeightsSource::File("/nonexistent/other-dit.pth".into()),
+        );
+        let g = load(&spec).unwrap();
+        let req = foley_req(foley_frames(8, 16, 16, 0), 8);
+        let mut other_req = foley_req(foley_frames(8, 16, 16, 0), 8);
+        other_req.prompt = "thunderstorm over water".into();
+
+        // Mismatched request plan must fail with Unsupported before touching disk/pipeline.
+        let mismatched_req_plan = compile_render_plan(&spec, &other_req).unwrap().unwrap();
+        let err = g
+            .generate_planned_with_memory_execution(
+                &req,
+                &mismatched_req_plan,
+                None,
+                None,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(err, gen_core::Error::Unsupported(_)));
+
+        // Mismatched LoadSpec binding must fail with Unsupported before touching disk/pipeline.
+        let mismatched_load_plan = compile_render_plan(&other_spec, &req).unwrap().unwrap();
+        let err = g
+            .generate_planned_with_memory_execution(
+                &req,
+                &mismatched_load_plan,
+                None,
+                None,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(err, gen_core::Error::Unsupported(_)));
+    }
 }
 
 #[cfg(test)]
@@ -1171,12 +1401,14 @@ mod prompt_progress_tests {
             let trace = RefCell::new(Vec::new());
             let mut progress = |event| {
                 trace.borrow_mut().push(match event {
-                    PipelineProgress::EncodingPrompt => "encoding",
-                    PipelineProgress::PromptEncodingComplete => "yielded",
+                    Progress::Loading(candle_audio::gen_core::LoadPhase::EncodingPrompt) => {
+                        "encoding"
+                    }
+                    Progress::PromptEncodingComplete => "yielded",
                     _ => panic!("prompt stage must not emit generation steps"),
                 })
             };
-            let result = with_prompt_encoding(&mut progress, || {
+            let result = candle_audio::gen_core::with_prompt_encoding(&mut progress, || {
                 trace.borrow_mut().push("encoder-call");
                 if canceled {
                     Err(candle_audio::AudioError::Canceled)
