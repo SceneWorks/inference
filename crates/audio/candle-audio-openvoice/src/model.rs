@@ -389,6 +389,7 @@ impl AudioTransform for OpenVoiceTransform {
 /// converter snapshot directory (see module docs); adapters/quantization/control overlays are
 /// rejected — refusing is more honest than silently dropping.
 pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn AudioTransform>> {
+    spec.validate_prepared_file_pins()?;
     let root = match &spec.weights {
         WeightsSource::Dir(p) => p.clone(),
         WeightsSource::File(_) => {

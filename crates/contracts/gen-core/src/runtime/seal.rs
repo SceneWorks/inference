@@ -137,6 +137,45 @@ impl PreparedFilePins {
     pub fn keys(&self) -> impl Iterator<Item = &PathBuf> {
         self.pins.iter().map(|(path, _)| path)
     }
+
+    /// Convert this prepared pin set into a portable [`core_llm::PreparedSourcePins`] without
+    /// re-hashing any pinned file (XL-2 axis 5).
+    pub fn to_llm_pins(&self) -> core_llm::PreparedSourcePins {
+        core_llm::PreparedSourcePins::from_parts(
+            self.prepared,
+            self.finalized,
+            self.pins
+                .iter()
+                .map(|(path, seal)| (path.clone(), seal.to_llm_seal()))
+                .collect(),
+        )
+    }
+}
+
+impl From<&PreparedFilePins> for core_llm::PreparedSourcePins {
+    fn from(pins: &PreparedFilePins) -> Self {
+        pins.to_llm_pins()
+    }
+}
+
+impl ArtifactSeal {
+    /// Convert this seal into a portable [`core_llm::SourceSeal`] without re-hashing (XL-2 axis 5).
+    pub fn to_llm_seal(&self) -> core_llm::SourceSeal {
+        core_llm::SourceSeal::from_parts(
+            self.loader_path.clone(),
+            self.canonical_target_path.clone(),
+            self.path_component_fingerprints.clone(),
+            self.entry_fingerprint.clone(),
+            self.target_fingerprint.clone(),
+            self.sha256,
+        )
+    }
+}
+
+impl From<&ArtifactSeal> for core_llm::SourceSeal {
+    fn from(seal: &ArtifactSeal) -> Self {
+        seal.to_llm_seal()
+    }
 }
 
 /// Everything [`ArtifactSeal::ensure_unchanged`] compares, captured before the content read.

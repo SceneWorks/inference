@@ -713,6 +713,7 @@ impl Generator for ChatterboxGenerator {
 /// (so callers — e.g. the conformance test — can reach [`ChatterboxGenerator::speech_tokens`]).
 /// [`load`] wraps this behind the `dyn Generator` trait object.
 pub fn load_generator(spec: &LoadSpec) -> gen_core::Result<ChatterboxGenerator> {
+    spec.validate_prepared_file_pins()?;
     let root = match &spec.weights {
         WeightsSource::Dir(p) => p.clone(),
         WeightsSource::File(_) => {

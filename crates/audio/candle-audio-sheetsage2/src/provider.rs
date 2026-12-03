@@ -303,6 +303,9 @@ impl Transcriber {
     /// Load from the verified cover closure (offline; reads only the verified paths) onto `device`:
     /// the CPU (validated) or CUDA; a Metal device is refused ([`check_device`]).
     pub fn load(closure: &VerifiedClosure, device: &Device) -> Result<Self, Error> {
+        if candle_audio::gen_core::core_llm::check_load_canceled().is_err() {
+            return Err(Error::Canceled);
+        }
         check_device(device)?;
         if closure.closure() != Closure::Cover {
             return Err(Error::Closure(
@@ -323,6 +326,9 @@ impl Transcriber {
                 .map(std::path::Path::to_path_buf)
                 .ok_or_else(|| Error::Closure(format!("{file} was not verified")))
         };
+        if candle_audio::gen_core::core_llm::check_load_canceled().is_err() {
+            return Err(Error::Canceled);
+        }
         let (ss2_config, ss2_config_sha) = read_json(&path(ss2, "config.json")?)?;
         let (mert_config, mert_config_sha) = read_json(&path(mert, "config.json")?)?;
         check_parent_pin(&ss2_config)?;
@@ -354,6 +360,17 @@ impl Transcriber {
             identity,
             device,
         )
+    }
+
+    /// Cooperative-cancel counterpart to [`Self::load`], polling `cancel` before and between
+    /// closure checkpoint reads.
+    pub fn load_with_cancel(
+        closure: &VerifiedClosure,
+        device: &Device,
+        cancel: &candle_audio::gen_core::CancelFlag,
+    ) -> Result<Self, Error> {
+        let _guard = candle_audio::gen_core::core_llm::install_load_cancel(Some(cancel.clone()));
+        Self::load(closure, device)
     }
 
     /// Load from explicit closure files (tiny fixtures and tests). `identity` records what they
@@ -395,8 +412,24 @@ impl Transcriber {
         &self,
         source: &SourceAudio,
         settings: &TranscriptionSettings,
+        progress: impl FnMut(Progress) -> Result<(), Error>,
+    ) -> Result<Transcription, Error> {
+        let cancel = candle_audio::gen_core::CancelFlag::new();
+        self.transcribe_with_cancel(source, settings, &cancel, progress)
+    }
+
+    /// Cooperative-cancel counterpart to [`Self::transcribe`], checking `cancel` before encoding,
+    /// per window, and on every autoregressive decode step.
+    pub fn transcribe_with_cancel(
+        &self,
+        source: &SourceAudio,
+        settings: &TranscriptionSettings,
+        cancel: &candle_audio::gen_core::CancelFlag,
         mut progress: impl FnMut(Progress) -> Result<(), Error>,
     ) -> Result<Transcription, Error> {
+        if cancel.is_cancelled() {
+            return Err(Error::Canceled);
+        }
         let model = &self.loaded;
         let rate = model.config().sampling_rate as u32;
         let minimum = model.config().backbone.minimum_input_samples();
@@ -416,6 +449,9 @@ impl Transcriber {
         let plan = stitcher.plan().to_vec();
         let window_samples = model.config().window_samples();
         for (index, window) in plan.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(Error::Canceled);
+            }
             progress(Progress::Encoding {
                 window: index + 1,
                 windows: plan.len(),
@@ -431,6 +467,9 @@ impl Transcriber {
             let memory = model.encode(&segment)?;
             let stop = stitcher.stop_time(index);
             let tokens = model.generate(&memory, &prefix, max_len, Some(stop), |step| {
+                if cancel.is_cancelled() {
+                    return Err(Error::Canceled);
+                }
                 if (step.position + 1) % 64 == 0 {
                     progress(Progress::Decoding {
                         window: index + 1,
@@ -441,6 +480,9 @@ impl Transcriber {
                 Ok(())
             })?;
             stitcher.accept(index, tokens, prefix_len)?;
+        }
+        if cancel.is_cancelled() {
+            return Err(Error::Canceled);
         }
         progress(Progress::Notation)?;
         Transcription::build(

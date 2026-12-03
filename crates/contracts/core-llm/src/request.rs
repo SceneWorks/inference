@@ -1022,6 +1022,54 @@ mod tests {
             PrefixCheckpointPolicy::off()
         );
     }
+
+    #[test]
+    fn load_spec_unifies_weights_source_cancel_and_source_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("model.gguf");
+        std::fs::write(&file, b"synthetic-gguf-header").unwrap();
+
+        let ws = crate::WeightsSource::File(file.clone());
+        let mut spec = LoadSpec::from_weights_source(ws.clone());
+        assert_eq!(spec.resolved_weights_source(), ws);
+        assert_eq!(spec.source_path(), file.as_path());
+        assert!(spec.verify_source_pins().is_ok());
+
+        // Mismatched `source` and `weights_source` fails closed.
+        let mismatched = LoadSpec::dense("/other/path").with_weights_source(ws.clone());
+        assert!(matches!(
+            mismatched.verify_source_pins(),
+            Err(crate::Error::InvalidRequest(_))
+        ));
+
+        // Prepare file pins and verify pre-tamper pass, cancel refusal, and post-tamper refusal.
+        spec.prepare_file_sources().unwrap();
+        assert!(spec.prepared_pins.as_ref().unwrap().is_finalized());
+        assert!(spec.verify_source_pins().is_ok());
+
+        let cancel = CancelFlag::new();
+        let cancel_spec = spec.clone().with_cancel(cancel.clone());
+        cancel.cancel();
+        assert!(matches!(
+            cancel_spec.verify_source_pins(),
+            Err(crate::Error::Canceled)
+        ));
+
+        let seal = crate::SourceSeal::pin(&file).unwrap();
+        let sealed_spec = LoadSpec::from_weights_source(ws).with_source_seal(seal);
+        assert!(sealed_spec.verify_source_pins().is_ok());
+
+        // Tamper file on disk -> both `source_seal` and `prepared_pins` fail closed.
+        std::fs::write(&file, b"tampered-gguf-payload-bytes").unwrap();
+        assert!(matches!(
+            sealed_spec.verify_source_pins(),
+            Err(crate::Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            spec.verify_source_pins(),
+            Err(crate::Error::Unsupported(_))
+        ));
+    }
 }
 
 /// How a provider should load a model. Backend-neutral: the provider interprets `source` (a
@@ -1092,6 +1140,21 @@ pub struct LoadSpec {
     /// the base checkpoint unadapted; `Some(...)` requires an unquantized dense base and fails
     /// closed on config, geometry, or completeness errors prior to native allocation.
     pub adapter: Option<crate::adapter::LlmAdapterSpec>,
+    /// Optional structured local weight source unified with `gen_core::WeightsSource` (XL-2 axis 4).
+    /// `None` preserves legacy [`source`](Self::source) string classification; `Some(...)` carries
+    /// an explicit `Dir` / `File` path while keeping `source` populated for source compatibility.
+    pub weights_source: Option<crate::source::WeightsSource>,
+    /// Optional cooperative load-time cancellation flag unified with `gen_core::CancelFlag`
+    /// (XL-2 axis 1). When set and cancelled, weight loaders abort with [`crate::Error::Canceled`]
+    /// before reading weights or at shard/tensor boundaries.
+    pub cancel: Option<CancelFlag>,
+    /// Optional portable single-file source seal (XL-2 axis 5) binding [`source`](Self::source) to
+    /// its exact lexical/target stat fingerprint and SHA-256 digest before and after weight reads.
+    pub source_seal: Option<crate::seal::SourceSeal>,
+    /// Optional caller-prepared multi-file pin set unified with `gen_core::PreparedFilePins`
+    /// (XL-2 axis 5). When present in prepared mode, loads enforce finalization, coverage of
+    /// configured single-file sources, and pre/post-read stat integrity before serving weights.
+    pub prepared_pins: Option<crate::seal::PreparedSourcePins>,
 }
 
 /// Load-time quantization request.
@@ -1122,7 +1185,165 @@ impl LoadSpec {
             draft_source: None,
             draft_quantize: None,
             adapter: None,
+            weights_source: None,
+            cancel: None,
+            source_seal: None,
+            prepared_pins: None,
         }
+    }
+
+    /// Construct a dense load from a structured [`crate::WeightsSource`], populating both
+    /// [`weights_source`](Self::weights_source) and [`source`](Self::source) consistently.
+    pub fn from_weights_source(source: crate::source::WeightsSource) -> Self {
+        let source_str = source.as_path().to_string_lossy().into_owned();
+        Self {
+            source: source_str,
+            weights_source: Some(source),
+            ..Self::default()
+        }
+    }
+
+    /// Associate a structured [`crate::WeightsSource`] with this load spec. When
+    /// [`source`](Self::source) is empty, it is populated from `source.as_path()`.
+    pub fn with_weights_source(mut self, source: crate::source::WeightsSource) -> Self {
+        if self.source.is_empty() {
+            self.source = source.as_path().to_string_lossy().into_owned();
+        }
+        self.weights_source = Some(source);
+        self
+    }
+
+    /// Attach a cooperative load-time [`CancelFlag`] (unified with `gen_core::CancelFlag`).
+    pub fn with_cancel(mut self, cancel: CancelFlag) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Attach a portable single-file [`crate::SourceSeal`] for [`source`](Self::source).
+    pub fn with_source_seal(mut self, seal: crate::seal::SourceSeal) -> Self {
+        self.source_seal = Some(seal);
+        self
+    }
+
+    /// Attach a caller-prepared [`crate::PreparedSourcePins`] set for this load.
+    pub fn with_prepared_pins(mut self, pins: crate::seal::PreparedSourcePins) -> Self {
+        self.prepared_pins = Some(pins);
+        self
+    }
+
+    /// Return the effective local source path: [`weights_source`](Self::weights_source) when set,
+    /// otherwise [`source`](Self::source).
+    pub fn source_path(&self) -> &std::path::Path {
+        self.weights_source
+            .as_ref()
+            .map(crate::source::WeightsSource::as_path)
+            .unwrap_or_else(|| std::path::Path::new(&self.source))
+    }
+
+    /// Return the resolved structured [`crate::WeightsSource`]: explicit
+    /// [`weights_source`](Self::weights_source) when present, otherwise classified from
+    /// [`source`](Self::source) via [`crate::WeightsSource::from_path`].
+    pub fn resolved_weights_source(&self) -> crate::source::WeightsSource {
+        self.weights_source
+            .clone()
+            .unwrap_or_else(|| crate::source::WeightsSource::from_path(&self.source))
+    }
+
+    /// Return `Err(Error::Canceled)` when [`cancel`](Self::cancel) has been tripped.
+    #[inline]
+    pub fn check_canceled(&self) -> crate::Result<()> {
+        if let Some(cancel) = &self.cancel {
+            cancel.check()?;
+        }
+        Ok(())
+    }
+
+    /// Collect all configured single-file local paths on this load spec (primary `source` when it
+    /// is a file, plus any file-shaped `projector_source`, `mtp_head_source`, `draft_source`, or
+    /// `adapter` source).
+    pub fn configured_file_sources(&self) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        let primary = self.resolved_weights_source();
+        if let crate::source::WeightsSource::File(path) = primary {
+            if !path.as_os_str().is_empty() && !path.is_dir() {
+                files.push(path);
+            }
+        }
+        for opt in [
+            self.projector_source.as_deref(),
+            self.mtp_head_source.as_deref(),
+            self.draft_source.as_deref(),
+            self.adapter.as_ref().map(|a| a.source.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let p = std::path::Path::new(opt);
+            if !opt.is_empty() && p.is_file() {
+                files.push(p.to_path_buf());
+            }
+        }
+        files
+    }
+
+    /// Pin every configured single-file source on this load spec and finalize
+    /// [`prepared_pins`](Self::prepared_pins), polling [`cancel`](Self::cancel).
+    pub fn prepare_file_sources(&mut self) -> crate::Result<()> {
+        self.check_canceled()?;
+        let mut pins = self
+            .prepared_pins
+            .take()
+            .unwrap_or_else(crate::seal::PreparedSourcePins::prepared);
+        if pins.is_finalized() {
+            let required = self.configured_file_sources();
+            pins.validate_for_files(&required, self.cancel.as_ref())?;
+            self.prepared_pins = Some(pins);
+            return Ok(());
+        }
+        for file in self.configured_file_sources() {
+            let abs = std::path::absolute(&file)?;
+            if let Some(existing) = pins.get(&abs) {
+                existing.verify_unchanged_with_cancel(self.cancel.as_ref())?;
+            } else {
+                let seal = crate::seal::SourceSeal::pin_with_cancel(&file, self.cancel.as_ref())?;
+                pins.insert(seal)?;
+            }
+        }
+        pins.finalize();
+        self.prepared_pins = Some(pins);
+        Ok(())
+    }
+
+    /// Enforce load-time cancellation, `source`/`weights_source` consistency, and any attached
+    /// [`source_seal`](Self::source_seal) or [`prepared_pins`](Self::prepared_pins) before or after
+    /// weight reads.
+    pub fn verify_source_pins(&self) -> crate::Result<()> {
+        self.check_canceled()?;
+        if let Some(ws) = &self.weights_source {
+            if !self.source.is_empty() && std::path::Path::new(&self.source) != ws.as_path() {
+                return Err(crate::Error::InvalidRequest(format!(
+                    "LoadSpec source mismatch: source=`{}` disagrees with weights_source=`{}`",
+                    self.source,
+                    ws.as_path().display()
+                )));
+            }
+        }
+        if let Some(seal) = &self.source_seal {
+            let expected = std::path::absolute(self.source_path())?;
+            if seal.loader_path() != expected {
+                return Err(crate::Error::Unsupported(format!(
+                    "source_seal path mismatch: LoadSpec names {}, seal names {}",
+                    expected.display(),
+                    seal.loader_path().display()
+                )));
+            }
+            seal.verify_unchanged_with_cancel(self.cancel.as_ref())?;
+        }
+        if let Some(pins) = &self.prepared_pins {
+            let required = self.configured_file_sources();
+            pins.validate_for_files(&required, self.cancel.as_ref())?;
+        }
+        Ok(())
     }
 
     /// Associate an exact multimodal projector artifact with this model load.

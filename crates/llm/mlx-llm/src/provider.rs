@@ -1150,7 +1150,7 @@ enum DraftPlan {
     /// No draft named.
     None,
     /// Admitted beside the target: load it from this spec.
-    Load(LoadSpec),
+    Load(Box<LoadSpec>),
     /// Refused before loading (unpriceable, or no room beside the target).
     Refused(DraftReport),
 }
@@ -1177,7 +1177,7 @@ impl DraftPlan {
         };
         Ok(
             match core_llm::admit_draft_load(target_required, draft_required, available)? {
-                None => DraftPlan::Load(draft_spec),
+                None => DraftPlan::Load(Box::new(draft_spec)),
                 Some(why) => DraftPlan::Refused(DraftReport::refused(source, why)),
             },
         )
@@ -1199,6 +1199,10 @@ fn draft_load_spec(spec: &LoadSpec, source: &str) -> LoadSpec {
         draft_quantize: spec.draft_quantize,
         mtp_head_source: None,
         adapter: None,
+        weights_source: None,
+        cancel: spec.cancel.clone(),
+        source_seal: None,
+        prepared_pins: None,
     }
 }
 
@@ -1875,8 +1879,10 @@ impl LlamaProvider {
     }
 
     fn load_inner(spec: &LoadSpec, materialize_campaign_weights: bool) -> CoreResult<Self> {
+        let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
+        spec.verify_source_pins()?;
         if spec.projector_source.is_some()
-            && Path::new(&spec.source).extension().and_then(|v| v.to_str()) != Some("gguf")
+            && spec.source_path().extension().and_then(|v| v.to_str()) != Some("gguf")
         {
             return Err(CoreError::Unsupported(
                 "[mlx-llama] projector_source is only valid for a separable Prism GGUF model; \
@@ -1988,6 +1994,7 @@ impl LlamaProvider {
             DraftPlan::Refused(report) => provider.load_report.record_draft(report),
             DraftPlan::Load(draft_spec) => provider.attach_draft(&draft_spec),
         }
+        spec.verify_source_pins()?;
         failed_load_fence.disarm();
         Ok(provider)
     }

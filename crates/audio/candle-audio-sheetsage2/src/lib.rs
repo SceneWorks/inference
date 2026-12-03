@@ -126,6 +126,9 @@ pub enum Error {
     /// The cover generator failed.
     #[error("generation: {0}")]
     Generation(String),
+    /// Cooperative cancellation requested via [`candle_audio::gen_core::CancelFlag`].
+    #[error("cancelled")]
+    Canceled,
     /// A tensor operation failed.
     #[error("candle: {0}")]
     Candle(#[from] candle_core::Error),

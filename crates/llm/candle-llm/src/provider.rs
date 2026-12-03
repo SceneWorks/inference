@@ -1239,6 +1239,10 @@ fn draft_load_spec(spec: &LoadSpec, source: &str) -> LoadSpec {
         draft_quantize: spec.draft_quantize,
         mtp_head_source: None,
         adapter: None,
+        weights_source: None,
+        cancel: spec.cancel.clone(),
+        source_seal: None,
+        prepared_pins: None,
     }
 }
 
@@ -1873,6 +1877,8 @@ impl LlamaProvider {
     /// shards). Either way the decoder architecture is dispatched (Llama / Mistral / Qwen3) and the
     /// projections are optionally quantized on load per `spec.quantize`.
     pub fn load(spec: &LoadSpec) -> CoreResult<Self> {
+        let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
+        spec.verify_source_pins()?;
         if spec.projector_source.is_some() && !crate::gguf::is_gguf_path(&spec.source) {
             return Err(CoreError::Load("an external projector is only valid with a GGUF language checkpoint; safetensors vision must be embedded".into()));
         }
@@ -2059,6 +2065,7 @@ impl LlamaProvider {
             }
         }
         provider.note_graph_refusal(cuda_graphs, &device);
+        spec.verify_source_pins()?;
         failed_load_fence.disarm();
         Ok(provider)
     }

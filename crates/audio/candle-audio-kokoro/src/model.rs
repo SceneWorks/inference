@@ -278,6 +278,7 @@ fn voice_variant(voice: &str, language: Option<&str>) -> EnglishVariant {
 /// snapshot directory (see module docs); adapters/quantization/control overlays are rejected —
 /// refusing is more honest than silently dropping.
 pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
+    spec.validate_prepared_file_pins()?;
     let root = match &spec.weights {
         WeightsSource::Dir(p) => p.clone(),
         WeightsSource::File(_) => {

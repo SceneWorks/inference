@@ -248,6 +248,7 @@ impl AudioEmbedder for ClapEmbedder {
 
 /// Construct the provider from a [`LoadSpec`] (a pinned-SHA snapshot directory).
 pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn AudioEmbedder>> {
+    spec.validate_prepared_file_pins()?;
     let root = match &spec.weights {
         WeightsSource::Dir(p) => p.clone(),
         WeightsSource::File(_) => {

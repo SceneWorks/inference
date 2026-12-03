@@ -137,7 +137,20 @@ impl CandleStage2Lm {
     /// [`candle_llm::select_device`]); `tier` asserts Q8/Q4 as in
     /// [`crate::snapshot::lm_load_spec`] (a dense directory is quantized on load).
     pub fn load(dir: &std::path::Path, tier: Option<Tier>) -> gen_core::Result<Self> {
-        let spec = crate::snapshot::lm_load_spec(dir, tier);
+        Self::load_with_cancel(dir, tier, candle_llm::core_llm::active_load_cancel())
+    }
+
+    /// Cooperative-cancel counterpart to [`Self::load`], threading `cancel` straight into
+    /// `candle-llm`'s `LoadSpec`.
+    pub fn load_with_cancel(
+        dir: &std::path::Path,
+        tier: Option<Tier>,
+        cancel: Option<gen_core::CancelFlag>,
+    ) -> gen_core::Result<Self> {
+        if let Some(flag) = &cancel {
+            flag.check()?;
+        }
+        let spec = crate::snapshot::lm_load_spec_with_cancel(dir, tier, cancel);
         let provider = LlamaProvider::load(&spec).map_err(crate::snapshot::lm_load_error)?;
         let model = provider.into_causal_lm().ok_or_else(|| {
             gen_core::Error::Unsupported(format!(

@@ -424,6 +424,7 @@ fn resolve(
     variant: Variant,
     spec: &LoadSpec,
 ) -> gen_core::Result<(Assets, Option<crate::config::Tier>)> {
+    spec.validate_prepared_file_pins()?;
     let id = variant.id();
     let stage1 = match &spec.weights {
         WeightsSource::Dir(p) => p.clone(),

@@ -12,6 +12,8 @@ keywords = ["llm", "inference", "serving", "contract", "multimodal"]
 categories = ["science"]
 
 [dependencies]
+# Shared request-local I/O progress reporting (zero dependencies, tensor-free).
+sceneworks-load-progress = { workspace = true }
 # Error plumbing.
 thiserror = { workspace = true }
 # HF tokenizers (the same Rust core `transformers` wraps) — host-side text<->ids. `onig` only (no
@@ -44,7 +46,7 @@ minijinja-contrib = { version = "2", features = ["pycompat"] }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
 
 [features]
 model-inference-proof = []

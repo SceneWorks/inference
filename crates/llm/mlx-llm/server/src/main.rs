@@ -97,14 +97,11 @@ impl Args {
     fn load_spec(&self) -> LoadSpec {
         LoadSpec {
             source: self.model.clone(),
-            projector_source: None,
             quantize: self.quantize,
-            cuda_graphs: None,
             mtp_head_source: self.mtp_head.clone(),
             prefix_cache_bytes: self.prefix_cache_bytes,
             draft_source: self.draft_model.clone(),
-            draft_quantize: None,
-            adapter: None,
+            ..LoadSpec::default()
         }
     }
 }

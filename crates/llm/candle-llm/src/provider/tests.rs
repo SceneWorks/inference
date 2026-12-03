@@ -1480,14 +1480,8 @@ fn the_spliced_prompt_readmission_prices_the_graph_workspace_when_the_runner_is_
 fn nvfp4_spec(source: &str) -> core_llm::LoadSpec {
     core_llm::LoadSpec {
         source: source.into(),
-        projector_source: None,
         quantize: Some(core_llm::Quantize::Nvfp4),
-        cuda_graphs: None,
-        mtp_head_source: None,
-        prefix_cache_bytes: None,
-        draft_source: None,
-        draft_quantize: None,
-        adapter: None,
+        ..core_llm::LoadSpec::default()
     }
 }
 

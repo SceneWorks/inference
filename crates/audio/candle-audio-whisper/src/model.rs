@@ -313,6 +313,7 @@ fn detected_language_code(decoder: &WhisperDecoder, token: u32) -> Option<String
 /// directory (see module docs); adapters/quantization/control overlays are rejected — refusing is
 /// more honest than silently dropping.
 pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn Transcriber>> {
+    spec.validate_prepared_file_pins()?;
     let root = match &spec.weights {
         WeightsSource::Dir(p) => p.clone(),
         WeightsSource::File(_) => {

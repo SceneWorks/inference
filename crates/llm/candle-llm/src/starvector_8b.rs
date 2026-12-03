@@ -177,13 +177,15 @@ pub(crate) fn quantize_gate(spec: &LoadSpec) -> CoreResult<()> {
 
 impl CandleStarVector8bProvider {
     pub fn load(spec: &LoadSpec) -> CoreResult<Self> {
+        let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
+        spec.verify_source_pins()?;
         if spec.adapter.is_some() {
             return Err(CoreError::Unsupported(
                 "candle-starvector-8b does not support LoRA adapters (`LoadSpec::adapter`)".into(),
             ));
         }
         quantize_gate(spec)?;
-        let dir = Path::new(&spec.source);
+        let dir = spec.source_path();
         validate_snapshot(dir).map_err(to_core)?;
         let device = crate::device::select_eager_device().map_err(to_core)?;
         let weights = Weights::from_dir(dir, &device).map_err(to_core)?;
@@ -204,6 +206,7 @@ impl CandleStarVector8bProvider {
             &starvector,
             tokenizer.encode(SVG_PROMPT, false)?.len(),
         )?;
+        spec.verify_source_pins()?;
         Ok(Self {
             descriptor,
             starvector,

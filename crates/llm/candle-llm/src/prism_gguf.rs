@@ -98,8 +98,11 @@ pub(crate) struct RawGguf {
 
 impl RawGguf {
     pub fn open(path: &Path) -> Result<Self> {
+        core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
         let file = std::fs::File::open(path)?;
         let file_len = file.metadata()?.len();
+        load_progress::LoadActivityContext::capture()
+            .register_files([(path.to_path_buf(), file_len)]);
         let progress = load_progress::reader::SourceProgress::new(path, Some(file_len));
         let _operation = progress.operation();
         let mut file = progress.reader(file)?;
@@ -192,6 +195,7 @@ impl RawGguf {
     }
 
     pub fn read_tensor(&mut self, name: &str) -> Result<Vec<u8>> {
+        core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
         let info = self
             .tensors
             .get(name)

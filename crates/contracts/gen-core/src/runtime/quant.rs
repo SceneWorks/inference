@@ -147,24 +147,10 @@ pub enum Precision {
     Fp32,
 }
 
-/// Component-residency strategy for a load (epic 10765 Phase 1, sc-10769/sc-10821). The default keeps
-/// every model component resident for the whole generation (fast, cross-request cached). `Sequential`
-/// asks a provider that supports it to load→use→DROP each heavy component in phase order (text encoder →
-/// transformer/UNet → VAE) so peak VRAM is bounded to the largest single working set instead of the sum,
-/// letting a small card run a model that would OOM resident — at the cost of the cross-request weight
-/// cache. Advisory, never an error: a provider that has not wired it treats `Sequential` as `Resident`.
-/// Whether a given engine actually honors it is not FLUX/backend-specific — it is advertised per model
-/// via [`Capabilities::supports_sequential_offload`](crate::generator::Capabilities::supports_sequential_offload),
-/// which a consumer reads to tell "bounds peak memory here" from "no-op fallback" (sc-11126).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum OffloadPolicy {
-    /// All components co-resident for the whole generation (today's behavior). Fast; keeps the cache.
-    #[default]
-    Resident,
-    /// Load→use→drop each heavy component in phase order to minimize peak VRAM. Advisory: a provider
-    /// that has not wired it falls back to `Resident`.
-    Sequential,
-}
+/// Component-residency strategy for a load (epic 10765 Phase 1, sc-10769/sc-10821).
+/// Unified canonically with [`core_llm::OffloadPolicy`] (and `mlx_llm::residency::EncoderResidency`,
+/// SW-7020 / AP9).
+pub use core_llm::OffloadPolicy;
 
 /// How model weights are materialized within an already-loaded generator (SC-15998).
 ///

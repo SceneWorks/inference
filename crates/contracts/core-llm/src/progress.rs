@@ -6,6 +6,21 @@
 
 use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::Arc};
 
+/// Which component or prompt-encoding phase is active during staged/sequential execution.
+///
+/// Shared canonically between `core-llm` and `gen-core` (re-exported as `gen_core::LoadPhase`,
+/// XL-2 axis 2) so media, audio, and LLM callers share one phase vocabulary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LoadPhase {
+    /// Prompt/reference encoding is executing; emitted after I/O completes.
+    EncodingPrompt,
+    /// The phase-A prompt encoder (text or vision-language), loaded first and dropped before the
+    /// render bundle materializes.
+    TextEncoder,
+    /// The heavy render bundle — the transformer/U-Net, the VAE, and any control/PiD overlay.
+    Renderer,
+}
+
 /// Backend-neutral work currently executing for a text request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GenerationPhase {
@@ -15,6 +30,17 @@ pub enum GenerationPhase {
     Prefilling,
     /// Sampling or decoding the continuation after prompt work completes.
     Generating,
+}
+
+impl GenerationPhase {
+    /// Map this text-generation phase onto the shared [`LoadPhase`] vocabulary when a direct
+    /// counterpart exists (`EncodingPrompt` -> `Some(LoadPhase::EncodingPrompt)`).
+    pub const fn to_load_phase(self) -> Option<LoadPhase> {
+        match self {
+            Self::EncodingPrompt => Some(LoadPhase::EncodingPrompt),
+            Self::Prefilling | Self::Generating => None,
+        }
+    }
 }
 
 /// A request's optional progress sink, retained by clones of the request.

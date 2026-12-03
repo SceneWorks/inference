@@ -77,7 +77,12 @@ impl GgufCheckpoint {
     /// applied by the caller via [`crate::CausalLm::from_weights_with`], exactly as for a
     /// safetensors load.
     pub fn open(path: impl AsRef<Path>, device: &Device) -> Result<Self> {
+        core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
         let path = path.as_ref();
+        if let Ok(meta) = std::fs::metadata(path) {
+            load_progress::LoadActivityContext::capture()
+                .register_files([(path.to_path_buf(), meta.len())]);
+        }
         let mut file = std::fs::File::open(path)
             .map_err(|e| Error::Msg(format!("gguf: open {}: {e}", path.display())))?;
         let content = Content::read_with_path(&mut file, path)
@@ -113,6 +118,7 @@ impl GgufCheckpoint {
         let mut names: Vec<&String> = content.tensor_infos.keys().collect();
         names.sort();
         for name in names {
+            core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
             let Some(hf_key) = remap_key(name) else {
                 if !is_ignorable(name) {
                     unmapped.push(name.clone());

@@ -1174,6 +1174,7 @@ pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
 
 /// [`load`], returning the concrete generator (and so its [`Yue2Engine`]).
 pub fn load_generator(spec: &LoadSpec) -> gen_core::Result<Yue2Generator> {
+    spec.validate_prepared_file_pins()?;
     let (dirs, generation, tier) = resolve_spec(spec)?;
     let (device, dtype, vae_dtype) = device_and_dtypes(spec)?;
     let ar = match spec.yue2_ar_mode {
