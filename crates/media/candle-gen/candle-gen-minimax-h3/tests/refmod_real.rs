@@ -6,11 +6,15 @@
 //! |---|---|---|
 //! | the identity preset (encode, short edge 1024, 8192 tokens) extracts a finite, non-constant, deterministic RefMod from real `vae/`, and the artifact round-trips its bytes | `real_weight_refmod_identity_extraction_is_deterministic_and_portable` | `minimax-h3` slice |
 //! | an ordered image + video + animated-image set with per-source masks extracts in pooled and refined mode at the planned geometry, and refinement moves the latent | `real_weight_refmod_mixed_media_pooled_and_refined_extraction` | `minimax-h3` slice |
+//! | the same sources extract to the same artifact bytes and metadata from MiniMax-H3's `vae/` and MiniMax-H3-Image's `vae_diffusers/` (stills; a still + clip set, pooled and refined) | `real_weight_refmod_extraction_is_identical_from_the_h3_image_encoder` | the two VAE folders, staged by the registered proof |
 //! | a real RefMod measurably conditions a seeded render on both the base and the reference route; zero strength equals no RefMod; a repeated seed reproduces within the measured noise floor | `real_weight_refmod_conditions_seeded_renders` | slice + `minimax-h3-dit` + `minimax-h3-text-encoder` |
 //!
 //! Inputs (environment):
 //!
 //! * `MINIMAX_H3_SNAPSHOT` (required) — the snapshot root holding `vae/`, `tokenizer/`, ….
+//! * `MINIMAX_H3_REFMOD_VIDEO_VAE` + `MINIMAX_H3_REFMOD_IMAGE_VAE` — the MiniMax-H3 `vae/` and the
+//!   MiniMax-H3-Image `vae_diffusers/` folder; read by the encoder-equality case (SW-7370) only, which
+//!   reads no other input. The `model-inference-proofs` profile downloads and binds both.
 //! * `MINIMAX_H3_REFMOD_DIT`, `MINIMAX_H3_REFMOD_TE` (optional) — staged tier components; the snapshot's own
 //!   `transformer/` and `text_encoder/` otherwise. Runs on `candle_gen::default_device()`: CUDA on a
 //!   `--features cuda` build.
@@ -73,6 +77,12 @@ fn snapshot() -> PathBuf {
         root.display()
     );
     root
+}
+
+/// The snapshot root around the VAE folder `key` names.
+fn vae_folder_root(key: &str) -> PathBuf {
+    let folder = env_path(key).unwrap_or_else(|| panic!("{key}=<VAE folder>"));
+    folder.parent().expect("a snapshot root").to_path_buf()
 }
 
 fn out_dir() -> Option<PathBuf> {
@@ -341,7 +351,11 @@ fn write_summary(name: &str, value: serde_json::Value) {
 }
 
 fn extractor() -> Box<dyn RefModExtractor> {
-    load_refmod_extractor(&LoadSpec::new(WeightsSource::Dir(snapshot())))
+    extractor_at(snapshot())
+}
+
+fn extractor_at(root: PathBuf) -> Box<dyn RefModExtractor> {
+    load_refmod_extractor(&LoadSpec::new(WeightsSource::Dir(root)))
         .expect("load the RefMod extractor")
 }
 
@@ -474,6 +488,77 @@ fn real_weight_refmod_mixed_media_pooled_and_refined_extraction() {
     );
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED refmod_real::real_weight_refmod_mixed_media_pooled_and_refined_extraction");
+}
+
+/// SW-7370: MiniMax-H3-Image's `vae_diffusers/` holds the same encoder as MiniMax-H3's `vae/`, so
+/// the same sources must give the same artifact, byte for byte, metadata included. Always on
+/// synthetic plates: this is an equality of two loads, not a likeness check.
+#[test]
+#[ignore = "SW-7370: needs MINIMAX_H3_REFMOD_VIDEO_VAE (vae/) and MINIMAX_H3_REFMOD_IMAGE_VAE (vae_diffusers/); model inference; explicit model-proof workflow"]
+fn real_weight_refmod_extraction_is_identical_from_the_h3_image_encoder() {
+    use gen_core_h3::h3_refmod::{refmod_vae_folder, RefModVaeFolder};
+    let roots = [
+        vae_folder_root("MINIMAX_H3_REFMOD_VIDEO_VAE"),
+        vae_folder_root("MINIMAX_H3_REFMOD_IMAGE_VAE"),
+    ];
+    assert_eq!(
+        roots
+            .each_ref()
+            .map(|root| refmod_vae_folder(root).unwrap()),
+        [RefModVaeFolder::Video, RefModVaeFolder::Image],
+        "each side must read its own folder"
+    );
+    let (w, h) = (640u32, 384u32);
+    let stills = || {
+        vec![
+            RefModSource::image("large still", plate(1536, 2048, 1)),
+            RefModSource::image("still", plate(768, 1024, 3)),
+        ]
+    };
+    // 34 frames span two 17-frame encoder clips, so the temporal chunk plan runs on both configs.
+    let mixed = || {
+        vec![
+            RefModSource::image("still", plate(w, h, 4)),
+            RefModSource::video("clip", moving_clip(34, w, h, 5), 24.0),
+        ]
+    };
+    // One extractor at a time, so the two VAEs are never resident together.
+    let [video, image] = roots.map(|root| {
+        let extractor = extractor_at(root);
+        [
+            (
+                "identity",
+                stills(),
+                RefModRecipe::identity("sw7370-identity"),
+            ),
+            ("pooled", mixed(), RefModRecipe::pooled("sw7370-pooled")),
+            ("refined", mixed(), RefModRecipe::refined("sw7370-refined")),
+        ]
+        .map(|(what, sources, recipe)| (what, extract(&*extractor, sources, None, recipe)))
+    });
+    let mut digests = serde_json::Map::new();
+    for ((what, video), (_, image)) in video.iter().zip(&image) {
+        assert_plausible_latent(video, what);
+        assert_eq!(video.meta, image.meta, "{what}: metadata");
+        let sha = assert_portable(video, &format!("sw7370_{what}_video_encoder_candle"));
+        assert_eq!(
+            sha,
+            assert_portable(image, &format!("sw7370_{what}_image_encoder_candle")),
+            "{what}: the two encoders must give the same artifact bytes"
+        );
+        digests.insert(
+            what.to_string(),
+            serde_json::json!({"shape": video.latent.shape(), "artifact_sha256": sha}),
+        );
+    }
+    write_summary(
+        "encoder_equality_candle",
+        serde_json::json!({
+            "backend": "candle-cuda", "images": "synthetic", "identical": true, "artifacts": digests,
+        }),
+    );
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED refmod_real::real_weight_refmod_extraction_is_identical_from_the_h3_image_encoder");
 }
 
 fn frames_of(output: GenerationOutput) -> Vec<Image> {
