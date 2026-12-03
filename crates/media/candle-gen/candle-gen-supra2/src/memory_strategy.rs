@@ -57,7 +57,7 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             allow_pid_when_clean_base: false,
             allow_identity: false,
             allow_external_text_encoder: false,
-            allow_named_components: false,
+            allow_named_components: true,
         },
         lifecycle_phases_override: Some(&[]),
         default_engagement_exclusions: &[],
@@ -166,6 +166,17 @@ mod tests {
         let mut q = spec.clone();
         q.quantize = Some(Quant::Q4);
         assert!(route.weights_free_memory_contract(&q).is_err());
+        let with_components = spec
+            .clone()
+            .with_component(
+                gen_core_checkpoint::supra2::TEXT_ENCODER_COMPONENT,
+                WeightsSource::Dir("/nonexistent-flan-t5".into()),
+            )
+            .with_component(
+                gen_core_checkpoint::supra2::VAE_COMPONENT,
+                WeightsSource::Dir("/nonexistent-sd-vae".into()),
+            );
+        assert!(route.weights_free_memory_contract(&with_components).is_ok());
         let specs = route.memory_contract_surface_specs().unwrap();
         assert!(!specs.is_empty());
         assert!(specs
