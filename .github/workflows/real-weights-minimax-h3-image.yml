@@ -17,7 +17,10 @@ name: Real-weight validation (MiniMax-H3-Image)
 #   over a candle-converted q4 tier and load the MLX-trained adapter through the Candle H3-Image
 #   install; then back on the Mac load the Candle-trained adapter through the MLX install;
 # * `minimax-h3-image-train-cuda` — the same without the MLX trainer gates: the Candle trainer
-#   gates, then the Candle-trained adapter loaded on MLX.
+#   gates, then the Candle-trained adapter loaded on MLX;
+# * `minimax-h3-image-refmod` — SW-7366: each backend renders a synthetic subject, extracts every
+#   kind of RefMod from it and renders H3-Image from each (`-mlx` / `-cuda` run one backend). The
+#   identity scores are reported, never gated.
 #
 # Moved out of `real-weights.yml` (which is at its size budget) unchanged: same job ids, names,
 # runners, scripts under `scripts/ci/real-weights/<job>/`, MODEL_INFERENCE_CASE_FQN proofs and
@@ -457,6 +460,62 @@ jobs:
           path: ${{ runner.temp }}/minimax-h3-image-candle-trained-lora
       - name: Load the Candle-trained adapter on the real image DiT
         run: source scripts/ci/real-weights/mlx-minimax-h3-image-train-load/load-the-candle-trained-adapter.sh
+
+  # SW-7366: H3-Image renders from RefMods (tests/h3_image_refmod_real.rs over the shared
+  # gen_core_testkit::h3_image_refmod_probe). Every reference is rendered or drawn by the run itself,
+  # so the artifact holds no supplied image. Either Mac may take the MLX job: it fetches what is missing.
+  mlx-minimax-h3-image-refmod:
+    name: MLX H3-Image RefMod identity probe
+    if: github.event_name == 'workflow_dispatch' && (inputs.profile == 'minimax-h3-image-refmod' || inputs.profile == 'minimax-h3-image-refmod-mlx')
+    defaults:
+      run:
+        shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 9000 -- /bin/bash -e {0}
+    runs-on: [self-hosted, macOS, ARM64, rw-mage]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+      - name: Materialize the probe weights
+        run: source scripts/ci/real-weights/mlx-minimax-h3-image-refmod/materialize-the-probe-weights.sh
+      - name: Set up the MLX build environment
+        run: source scripts/ci/real-weights/mlx-minimax-h3-image-refmod/set-up-the-mlx-build-environment.sh
+      - name: Run the RefMod identity probe
+        run: source scripts/ci/real-weights/mlx-minimax-h3-image-refmod/run-the-refmod-identity-probe.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with:
+          name: minimax-h3-image-refmod-mlx
+          path: ${{ runner.temp }}/minimax-h3-image-refmod
+
+  candle-minimax-h3-image-refmod:
+    name: Candle H3-Image RefMod identity probe (CUDA)
+    if: github.event_name == 'workflow_dispatch' && (inputs.profile == 'minimax-h3-image-refmod' || inputs.profile == 'minimax-h3-image-refmod-cuda')
+    runs-on: [self-hosted, windows, cuda, real-weights]
+    timeout-minutes: 360
+    env:
+      CANDLE_GEN_MODELS_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
+      CUDA_COMPUTE_CAP: "80"
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.12.3"
+          enable-cache: false
+      - name: Install reviewed CPython 3.12
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-minimax-h3-image-refmod\install-reviewed-cpython-3-12.cmd
+      - uses: ./.github/actions/setup-rust
+      - name: Run the RefMod identity probe
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-minimax-h3-image-refmod\run-the-refmod-identity-probe.cmd
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with:
+          name: minimax-h3-image-refmod-cuda
+          path: ${{ runner.temp }}/minimax-h3-image-refmod
 
   # SW-7104 (requirement E28): convert the DiT and PE q8/q4 tiers at this commit and publish them to
   # the SceneWorks Hugging Face repositories the SceneWorks manifest names, after Michael's go-ahead

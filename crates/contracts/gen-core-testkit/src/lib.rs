@@ -45,6 +45,7 @@ pub mod audio_embedder;
 pub mod audio_generator;
 pub mod audio_transform;
 pub mod captioner;
+pub mod h3_image_refmod_probe;
 pub mod h3_memory;
 pub mod host;
 pub mod memory_strategy;

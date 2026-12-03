@@ -75,7 +75,7 @@ fn h3_text_encoder(vision: bool) -> PathBuf {
 }
 
 /// The dense bf16 load, deferred so every rung (rung 4 included) is on the ladder.
-fn bf16_spec(vision: bool, adapters: Vec<AdapterSpec>) -> LoadSpec {
+pub(crate) fn bf16_spec(vision: bool, adapters: Vec<AdapterSpec>) -> LoadSpec {
     let mut spec = LoadSpec::new(WeightsSource::Dir(image_snapshot()));
     spec.load_shape = LoadShape::DeferredMaterialization;
     spec.components.insert(
@@ -86,7 +86,7 @@ fn bf16_spec(vision: bool, adapters: Vec<AdapterSpec>) -> LoadSpec {
     spec
 }
 
-fn load(spec: &LoadSpec) -> Box<dyn Generator> {
+pub(crate) fn load(spec: &LoadSpec) -> Box<dyn Generator> {
     let registry = mlx_gen_minimax_h3::h3_image::register_providers(
         mlx_gen::gen_core::ProviderRegistryBuilder::new(),
     )
@@ -163,15 +163,20 @@ fn save(image: &Image, name: &str) {
 }
 
 /// One admitted render and what admission chose for it.
-struct Admitted {
-    image: Image,
-    admission: ImageAdmission,
+pub(crate) struct Admitted {
+    pub(crate) image: Image,
+    pub(crate) admission: ImageAdmission,
     memory: Option<GenerationMemory>,
+    /// Render wall time, load excluded.
+    pub(crate) seconds: f64,
+    /// The render's MLX allocator peak.
+    pub(crate) peak_bytes: u64,
+    pub(crate) execution: mlx_gen::gen_core::generator::ExecutionIdentity,
 }
 
 /// Admit `req` against `budget` on the loaded generator's own contract, render it at the admitted
 /// selection, and print its run record. `label` names the record and the PNG.
-fn render_admitted(
+pub(crate) fn render_admitted(
     label: &str,
     spec: &LoadSpec,
     mut req: GenerationRequest,
@@ -181,18 +186,7 @@ fn render_admitted(
     let contract = generator.memory_strategy_contract().unwrap().clone();
     let tier = mlx_gen::request_scope::loaded_tier(spec);
     let facts = ImageMemoryFacts::resolve(spec).unwrap();
-    let references = mlx_gen::gen_core::h3_image::edit_reference_images(&req.conditioning)
-        .unwrap()
-        .iter()
-        .map(|r| (r.width, r.height))
-        .collect();
-    let shape = ImageRequestShape {
-        width: req.width,
-        height: req.height,
-        count: 1,
-        prompt_tokens: None,
-        references,
-    };
+    let shape = ImageRequestShape::from_request(&req).unwrap();
     let admission = admit(&contract, &facts, &shape, tier, budget)
         .unwrap_or_else(|e| panic!("{label}: admission refused the request: {e}"));
     req.memory = contract.generation_memory(&admission.estimate.selection);
@@ -201,8 +195,8 @@ fn render_admitted(
     mlx_rs::memory::reset_peak_memory();
     let started = std::time::Instant::now();
     let mut steps = 0u32;
-    let out = generator
-        .generate(&req, &mut |p| {
+    let done = generator
+        .generate_with_execution_report(&req, &mut |p| {
             if let mlx_gen::gen_core::Progress::Step { current, .. } = p {
                 steps = current;
             }
@@ -210,7 +204,7 @@ fn render_admitted(
         .unwrap_or_else(|e| panic!("{label}: the render failed: {e}"));
     let seconds = started.elapsed().as_secs_f64();
     let peak = mlx_rs::memory::get_peak_memory() as u64;
-    let GenerationOutput::Images(mut images) = out else {
+    let Some(GenerationOutput::Images(mut images)) = done.generation.output else {
         panic!("minimax_h3_image must return images");
     };
     assert_eq!(images.len(), 1);
@@ -252,6 +246,9 @@ fn render_admitted(
         image,
         admission,
         memory: req.memory,
+        seconds,
+        peak_bytes: peak,
+        execution: done.execution,
     }
 }
 
@@ -551,7 +548,7 @@ fn h3_image_refuses_the_unsupported_requests() {
 
 /// `MINIMAX_H3_IMAGE_COMMUNITY_LORAS`: `;`-separated `name=path` entries, each a community
 /// H3-Image LoRA file from the Hub (the `minimax-h3-image-community-lora-*` rows).
-fn community_loras() -> Vec<(String, PathBuf)> {
+pub(crate) fn community_loras() -> Vec<(String, PathBuf)> {
     let raw = std::env::var("MINIMAX_H3_IMAGE_COMMUNITY_LORAS").unwrap_or_default();
     let loras: Vec<(String, PathBuf)> = raw
         .split(';')
@@ -576,7 +573,7 @@ fn community_loras() -> Vec<(String, PathBuf)> {
     loras
 }
 
-fn lora(path: &Path) -> AdapterSpec {
+pub(crate) fn lora(path: &Path) -> AdapterSpec {
     AdapterSpec::new(path.to_path_buf(), 1.0, AdapterKind::Lora)
 }
 
