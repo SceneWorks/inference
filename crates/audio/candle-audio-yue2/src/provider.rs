@@ -66,7 +66,8 @@
 //! | `attention_chunk_size` | with `chunk_attention` only: at most this many score elements (`heads × rows × keys`) per attention call ([`QueryTile::ScoreElements`]); it must hold a row at the model's full context, `heads × positions` ([`Yue2Engine::attention_bounds`]) |
 //! | `tile_vae_decode` | the halo/crop tiled decode (the production path) |
 //! | `decode_tile_edge` | with `tile_vae_decode` only: the tile core in **latent frames**, `1..=1024` (one frame is 1920 samples, 40 ms). [`DecodeOptions::for_memory_budget_gib`]`(b)`[`.core_frames()`](DecodeOptions::core_frames) is the core for a decode memory budget of `b` GiB |
-//! | anything else | `stream_transformer_blocks`, the transformer window, `decode_overlap` and calibration fault injection are refused as `Unsupported`; the execution domains are refused by the shared floor |
+//! | `decode_overlap` | with `tile_vae_decode` only: must equal [`crate::vae::DEFAULT_HALO_FRAMES`] (`16`); any other overlap value is refused as `Unsupported` |
+//! | anything else | `stream_transformer_blocks`, the transformer window and calibration fault injection are refused as `Unsupported`; the execution domains are refused by the shared floor |
 //!
 //! # Results and progress
 //!
@@ -194,8 +195,10 @@ pub fn route() -> gen_core::RouteRecord {
                 supported_quants: SUPPORTED_QUANTS,
                 required_components: REQUIRED_COMPONENTS,
                 supports_ar_load_controls: true,
+                plan: Some(crate::weight_plan::yue2_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::weight_plan::yue2_memory_contract_spec()),
             audio: gen_core::AudioSurface {
                 sample_rates: vec![SAMPLE_RATE],
                 supports_symbolic_song: true,
@@ -220,7 +223,8 @@ pub fn route() -> gen_core::RouteRecord {
             audio_sample_rate: Some(SAMPLE_RATE),
             ..Default::default()
         },
-        bindings: gen_core::RouteBindings::generator(descriptor, load),
+        bindings: gen_core::RouteBindings::generator(descriptor, load)
+            .with_memory_registration(crate::weight_plan::MEMORY_REGISTRATION),
     }
 }
 
@@ -613,7 +617,6 @@ pub fn memory_options(
             "memory.transformer_window_component",
             transformer_window_component.is_some(),
         ),
-        ("memory.decode_overlap", decode_overlap.is_some()),
         ("memory.graph_eval_cadence", graph_eval_cadence.is_some()),
         ("memory.ffn_chunk", ffn_chunk.is_some()),
         ("memory.cfg_batching", cfg_batching.is_some()),
@@ -627,7 +630,7 @@ pub fn memory_options(
             return Err(refuse(
                 field,
                 "YuE2 honours stage_residency, chunk_attention / attention_chunk_size and \
-                 tile_vae_decode / decode_tile_edge only",
+                 tile_vae_decode / decode_tile_edge (fixed 16-frame halo overlap) only",
             ));
         }
     }
@@ -640,6 +643,20 @@ pub fn memory_options(
         return Err(invalid(
             "memory.decode_tile_edge is read only with memory.tile_vae_decode",
         ));
+    }
+    if let Some(overlap) = decode_overlap {
+        if !tile_vae_decode {
+            return Err(invalid(
+                "memory.decode_overlap is read only with memory.tile_vae_decode",
+            ));
+        }
+        let fixed_halo = crate::vae::DEFAULT_HALO_FRAMES as u32;
+        if overlap != fixed_halo {
+            return Err(refuse(
+                "memory.decode_overlap",
+                &format!("YuE2 uses a fixed {fixed_halo}-frame VAE halo overlap (got {overlap})"),
+            ));
+        }
     }
     let query_tile = match (chunk_attention, attention_chunk_size) {
         (false, _) => base.nar.query_tile,
@@ -662,23 +679,22 @@ pub fn memory_options(
         (true, Some(core)) => DecodeOptions::tiled(core as usize)
             .map_err(|e| invalid(format!("memory.decode_tile_edge: {e}")))?,
     };
+    let lifetimes = crate::weight_plan::yue2_component_lifetimes(stage_residency);
     Ok(Some(EngineOptions {
-        nar: NarOptions {
-            query_tile,
-            offload_ar: stage_residency,
-        },
+        nar: NarOptions::from_component_lifetimes(&lifetimes, query_tile),
         decode,
     }))
 }
 
-/// The engine's own memory controls for `spec`: the offload policy's AR offload, the historical
-/// query tiles and the production decode tiling.
+/// The engine's own memory controls for `spec`: the offload policy's AR offload derived via
+/// shared [`candle_audio::residency::ComponentLifetimes`], the historical query tiles and the
+/// production decode tiling.
 pub fn engine_options(spec: &LoadSpec) -> EngineOptions {
+    let lifetimes = crate::weight_plan::yue2_component_lifetimes(
+        spec.offload_policy == OffloadPolicy::Sequential,
+    );
     EngineOptions {
-        nar: NarOptions {
-            offload_ar: spec.offload_policy == OffloadPolicy::Sequential,
-            ..NarOptions::default()
-        },
+        nar: NarOptions::from_component_lifetimes(&lifetimes, QueryTile::Upstream),
         decode: DecodeOptions::production(),
     }
 }

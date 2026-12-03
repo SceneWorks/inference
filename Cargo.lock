@@ -185,6 +185,7 @@ version = "0.0.0"
 dependencies = [
  "candle-checkpoint",
  "candle-core",
+ "candle-layers",
  "candle-nn",
  "libc",
  "sceneworks-gen-core",

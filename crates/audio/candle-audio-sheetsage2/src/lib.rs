@@ -84,6 +84,7 @@ pub mod provider;
 pub mod pyfmt;
 pub mod review;
 pub mod tokenizer;
+pub mod weight_plan;
 
 pub use candle_audio::candle_core;
 

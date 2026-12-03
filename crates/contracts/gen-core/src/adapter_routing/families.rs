@@ -1086,7 +1086,20 @@ pub fn bernini_alias_table() -> AdapterAliasTable {
     table
 }
 
-/// Stable Audio 3 DiT canonical alias table.
+/// Stable Audio 3 DiT + registered conditioner canonical alias table (`WGT-3`, `SW-7018`).
+///
+/// Canonical SA3 module stems live under `model.` (DiT) and `conditioner.` (registered
+/// conditioner stack). PEFT checkpoints wrap them with `base_model.model.`, while `pretransform.`
+/// (SAME autoencoder) and `t5gemma` / `text_encoder` / `lora_te` are rejected as foreign.
 pub fn stable_audio_3_alias_table() -> AdapterAliasTable {
-    standard_dit_alias_table("stable-audio-3-canonical-v1", &["lora_transformer_"])
+    let mut reject = foreign_text_encoder_matchers();
+    reject.push(KeyMatcher::prefix("pretransform."));
+    reject.push(KeyMatcher::contains("t5gemma"));
+    AdapterAliasTable::new("stable-audio-3-canonical-v1")
+        .with_strip_prefixes(["base_model.model."])
+        .with_reject_foreign(reject)
+        .with_rules(vec![AdapterAliasRule::KohyaFlattened {
+            prefix: "lora_transformer_".into(),
+            allow_original_sd_sdxl: false,
+        }])
 }

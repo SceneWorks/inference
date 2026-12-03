@@ -8,8 +8,9 @@ use std::sync::Mutex;
 use candle_audio::candle_core::{DType, Device, Tensor};
 use candle_audio::gen_core::runtime::{LoadSpec, WeightsSource};
 use candle_audio::gen_core::{self, AudioEmbedder, AudioEmbedderDescriptor};
+use candle_audio::{linear, Linear};
 use candle_audio::{AudioError, Result as AudioResult};
-use candle_nn::{linear, Linear, Module, VarBuilder};
+use candle_nn::VarBuilder;
 use tokenizers::Tokenizer;
 
 use crate::audio::AudioTower;
@@ -148,9 +149,22 @@ impl ClapEmbedder {
         )
         .map_err(|e| AudioError::Msg(format!("{MODEL_ID}: tokenizer load failed: {e}")))?;
 
-        // Load the whole pickle checkpoint as f32.
-        let vb = candle_audio::weights::state_builder(&weights, None, DType::F32, &device)
-            .map_err(AudioError::from)?;
+        // Load the checkpoint through the shared 10-stage WeightPlan lifecycle driver (`SW-7018`).
+        let plan = crate::weight_plan::clap_weight_plan();
+        let cancel = gen_core::CancelFlag::new();
+        let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+            &plan,
+            "clap",
+            std::slice::from_ref(&weights),
+            None,
+            &cancel,
+            &mut hooks,
+            || {
+                candle_audio::weights::state_builder(&weights, None, DType::F32, &device)
+                    .map_err(AudioError::from)
+            },
+        )?;
 
         let audio_tower = AudioTower::load(vb.pp("audio_model").pp("audio_encoder"), &device)
             .map_err(AudioError::from)?;

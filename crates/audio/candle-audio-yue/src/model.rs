@@ -135,8 +135,10 @@ pub fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[Quant::Q4, Quant::Q8],
                 required_components: REQUIRED_COMPONENTS,
+                plan: Some(crate::weight_plan::yue_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::weight_plan::yue_memory_contract_spec()),
             audio: gen_core::AudioSurface {
                 sample_rates: vec![SAMPLE_RATE],
                 languages: variant.language.codes().to_vec(),
@@ -163,7 +165,8 @@ pub fn route_for(variant: Variant) -> gen_core::RouteRecord {
             audio_language: variant.language.codes().first().copied(),
             ..Default::default()
         },
-        bindings,
+        bindings: bindings
+            .with_memory_registration(crate::weight_plan::memory_registration_for(variant)),
     }
 }
 

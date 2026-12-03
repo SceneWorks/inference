@@ -52,7 +52,7 @@ impl BackboneCache {
 pub struct Backbone {
     /// Per-channel embeddings: `embeds[0]` over the text vocab, `embeds[1..]` over the codebook vocab.
     embeds: Vec<Embedding>,
-    native_heads: Vec<Option<candle_nn::Linear>>,
+    native_heads: Vec<Option<candle_audio::Linear>>,
     layers: Vec<Layer>,
     norm: RmsNorm,
     head_dim: usize,

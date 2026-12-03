@@ -42,14 +42,14 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use candle_audio::candle_core::{DType, Device, Module, Tensor};
+use candle_audio::candle_core::{DType, Device, Tensor};
 use candle_audio::codec::{
     AudioCodecDescriptor, AudioCodecKind, AudioLatentCodec, AUDIO_BOUNDED_TILING_LAW,
 };
 use candle_audio::gen_core::{self, CancelFlag};
 use candle_audio::neural_codec::{resolve_weight_norm, rvq_dequantize, DacDecoder};
 use candle_audio::AudioError;
-use candle_nn::Linear;
+use candle_audio::Linear;
 
 use crate::config::Assets;
 use crate::tokens::{CodecFrames, CODEBOOK_SIZE, FRAMES_PER_SECOND, NUM_CODEBOOKS};
@@ -152,7 +152,22 @@ impl XcodecDecoder {
     /// the semantic branch and the encoders are never paged in. Widths come from the tensors and
     /// are cross-checked (codebook size, codebook width → `fc_post2` → decoder input).
     pub fn load(checkpoint: &Path, device: &Device) -> Result<Self, AudioError> {
-        let source = candle_audio::weights::AudioCheckpoint::open(checkpoint, device)?;
+        let plan = crate::weight_plan::yue_weight_plan();
+        let cancel = candle_audio::gen_core::CancelFlag::new();
+        let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+        let paths = [checkpoint.to_path_buf()];
+        let (source, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+            &plan,
+            "xcodec_vocos",
+            &paths,
+            None,
+            &cancel,
+            &mut hooks,
+            || {
+                candle_audio::weights::AudioCheckpoint::open(checkpoint, device)
+                    .map_err(AudioError::from)
+            },
+        )?;
         let names = source.names();
         let vb = source.builder(DType::F32, device);
         let load = |name: &str| {

@@ -62,9 +62,40 @@ pub use gen_core;
 // (audio-backend-strategy.md; enforced by `runtime-catalog::validate_audio`), so only the
 // generator macro is re-exported — a provider needing another kind belongs in a media family.
 pub use gen_core::register_generators;
-// Re-export the candle backend so provider crates share this crate's exact candle build.
+// Re-export the candle backend and shared layer spine so provider crates share one candle build
+// and the shared `candle_layers::adapt::Linear` (`AdaptLinear`) spine (`SW-7018`, `E1`, `BACK-1`).
 pub use candle_checkpoint;
 pub use candle_core;
+pub use candle_layers;
+pub use candle_layers::adapt::{self, AdaptLinear, Linear};
+
+/// Biased dense linear projection on the shared `candle-layers` spine (`SW-7018`).
+pub fn linear(
+    in_dim: usize,
+    out_dim: usize,
+    vb: candle_nn::VarBuilder,
+) -> candle_core::Result<Linear> {
+    AdaptLinear::linear(in_dim, out_dim, vb)
+}
+
+/// Bias-less dense linear projection on the shared `candle-layers` spine (`SW-7018`).
+pub fn linear_no_bias(
+    in_dim: usize,
+    out_dim: usize,
+    vb: candle_nn::VarBuilder,
+) -> candle_core::Result<Linear> {
+    AdaptLinear::linear_no_bias(in_dim, out_dim, vb)
+}
+
+/// Optionally biased dense linear projection on the shared `candle-layers` spine (`SW-7018`).
+pub fn linear_b(
+    in_dim: usize,
+    out_dim: usize,
+    bias: bool,
+    vb: candle_nn::VarBuilder,
+) -> candle_core::Result<Linear> {
+    AdaptLinear::linear_b(in_dim, out_dim, bias, vb)
+}
 
 use thiserror::Error;
 
@@ -77,9 +108,11 @@ pub mod oobleck;
 pub mod ops;
 pub mod prepare;
 pub mod qwen3;
+pub mod residency;
 pub mod sampling;
 pub mod vocos;
 pub mod wav;
+pub mod weight_plan;
 pub mod weights;
 
 // Test-support helpers shared across the candle audio provider crates. Feature-gated so it never
@@ -147,6 +180,16 @@ impl From<gen_core::Error> for AudioError {
     fn from(e: gen_core::Error) -> Self {
         match e {
             gen_core::Error::Canceled => AudioError::Canceled,
+            other => AudioError::Msg(other.to_string()),
+        }
+    }
+}
+
+impl From<candle_layers::CandleError> for AudioError {
+    fn from(e: candle_layers::CandleError) -> Self {
+        match e {
+            candle_layers::CandleError::Canceled => AudioError::Canceled,
+            candle_layers::CandleError::Candle(c) => AudioError::Candle(c),
             other => AudioError::Msg(other.to_string()),
         }
     }

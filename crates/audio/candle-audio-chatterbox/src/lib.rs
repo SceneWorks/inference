@@ -75,6 +75,7 @@ pub mod s3gen;
 pub mod s3tokenizer;
 pub mod t3;
 pub mod text;
+pub mod weight_plan;
 
 pub use campplus::Campplus;
 pub use config::{S3GenConfig, S3TokenizerConfig, T3Config};

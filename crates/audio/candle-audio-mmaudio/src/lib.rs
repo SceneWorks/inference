@@ -108,6 +108,7 @@ pub mod output;
 pub mod preprocess;
 pub mod sync;
 pub mod vae;
+pub mod weight_plan;
 
 pub use clip::DfnClipEncoder;
 pub use mmdit::{Conditions, Config as MmDitConfig, MmAudioDit};

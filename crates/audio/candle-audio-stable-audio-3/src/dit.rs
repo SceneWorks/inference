@@ -5,7 +5,8 @@
 //! unregistered: sampler, identity, and catalog composition belong to later stories.
 
 use candle_audio::candle_core::{bail, DType, Device, Result, Tensor, D};
-use candle_nn::{linear, linear_no_bias, Linear, Module, VarBuilder};
+use candle_audio::{linear, linear_no_bias, Linear};
+use candle_nn::VarBuilder;
 
 use crate::config::{
     ConditionerConfig, DiffusionModelConfig, DiffusionObjective, FourierFeaturesType,

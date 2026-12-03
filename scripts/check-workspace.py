@@ -1269,6 +1269,7 @@ ENGINE_TO_LAYER_SPINE = {
     "mlx-gen": "mlx-layers",
     "mlx-llm": "mlx-layers",
     "candle-gen": "candle-layers",
+    "candle-audio": "candle-layers",
     "candle-llm": "candle-layers",
 }
 LLM_ENGINE_PACKAGES = ("mlx-llm", "candle-llm")

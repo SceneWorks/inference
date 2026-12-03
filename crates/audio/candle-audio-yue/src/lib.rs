@@ -62,6 +62,7 @@ pub mod stages;
 pub mod tokenizer;
 pub mod tokens;
 pub mod vocoder;
+pub mod weight_plan;
 
 mod stub;
 

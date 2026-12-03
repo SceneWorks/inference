@@ -1510,6 +1510,82 @@ impl AdaptLinear {
         }
     }
 
+    /// A dense `[out, in]` projection with optional bias, matching `candle_nn::linear_b` (`BACK-1`,
+    /// `SW-7018`).
+    pub fn linear_b(
+        in_dim: usize,
+        out_dim: usize,
+        bias: bool,
+        vb: VarBuilder,
+    ) -> candle_core::Result<Self> {
+        if bias {
+            Self::linear(in_dim, out_dim, vb)
+        } else {
+            Self::linear_no_bias(in_dim, out_dim, vb)
+        }
+    }
+
+    /// Construct a dense [`AdaptLinear`] directly from a 2-D `[out, in]` weight tensor and
+    /// optional `[out]` bias tensor (`SW-7018`).
+    pub fn new(weight: Tensor, bias: Option<Tensor>) -> Self {
+        Self::from(CandleNnLinear::new(weight, bias))
+    }
+
+    /// Construct a checkpoint-native [`AdaptLinear`] without eagerly decoding its operand
+    /// (`SW-7018`).
+    pub fn from_native(
+        projection: std::sync::Arc<dyn candle_nn::linear::NativeLinearWeight>,
+        bias: Option<Tensor>,
+    ) -> Self {
+        let (out_dim, in_dim) = projection.dims();
+        Self::from_dense(
+            CandleNnLinear::from_native(projection, bias),
+            in_dim,
+            out_dim,
+        )
+    }
+
+    /// Infer geometry from `vb`'s `"weight"` (and optional `"bias"`) without decoding a native
+    /// checkpoint operand (`SW-7018`).
+    pub fn from_var_builder(vb: &VarBuilder<'_>, bias: bool) -> candle_core::Result<Self> {
+        crate::stored_ggml::guard_dense_vb(vb)?;
+        let layer = CandleNnLinear::from_var_builder(vb, bias)?;
+        let (out_features, in_features) = layer.weight_dims()?;
+        Ok(Self::from_dense(layer, in_features, out_features))
+    }
+
+    /// Read the `(out_features, in_features)` weight geometry without decoding a native operand
+    /// (`SW-7018`).
+    pub fn weight_dims(&self) -> candle_core::Result<(usize, usize)> {
+        Ok((self.out_features, self.in_features))
+    }
+
+    /// Read the underlying dense weight tensor when this projection holds a dense base.
+    pub fn try_weight(&self) -> candle_core::Result<&Tensor> {
+        match &self.base {
+            Base::Dense(l) => l.try_weight(),
+            _ => candle_core::bail!(
+                "{}: try_weight requires a dense base",
+                self.admission_subject()
+            ),
+        }
+    }
+
+    /// Read the underlying dense weight reference when this projection holds a dense base.
+    pub fn weight(&self) -> Option<&Tensor> {
+        self.dense_base().map(CandleNnLinear::weight)
+    }
+
+    /// Read the optional bias tensor when this projection holds a dense base.
+    pub fn bias(&self) -> Option<&Tensor> {
+        self.dense_base().and_then(CandleNnLinear::bias)
+    }
+
+    /// True when the dense base wraps a checkpoint-native linear operand.
+    pub fn is_native(&self) -> bool {
+        self.dense_base().is_some_and(CandleNnLinear::is_native)
+    }
+
     /// Bias-less **dense** `[out, in]` projection from `{name}.weight` (a component that never packs,
     /// e.g. Anima's conditioner q/k/v/o — dense bf16 in every tier).
     pub fn dense(vb: &VarBuilder, name: &str) -> candle_core::Result<Self> {
@@ -2253,8 +2329,10 @@ impl AdaptLinear {
 
 impl From<CandleNnLinear> for AdaptLinear {
     fn from(linear: CandleNnLinear) -> Self {
-        let dims = linear.weight().dims();
-        let (out_dim, in_dim) = (dims[0], dims[1]);
+        let (out_dim, in_dim) = linear.weight_dims().unwrap_or_else(|_| {
+            let dims = linear.weight().dims();
+            (dims[0], dims[1])
+        });
         Self::from_dense(linear, in_dim, out_dim)
     }
 }
@@ -2705,6 +2783,89 @@ pub fn apply_bora_low_rank_fold(
     Ok(w_new.to_dtype(orig_dtype)?)
 }
 
+/// Pure weight-space additive + axis-magnitude normalized fold (`WGT-3`, `SW-7018`):
+///
+/// ```text
+/// W'     = W + scale * delta
+/// if row_magnitude: W' = (W' / clamp(||W'||_row, f32::MIN_POSITIVE, +inf)) * row_magnitude
+/// if col_magnitude: W' = (W' / clamp(||W'||_col, f32::MIN_POSITIVE, +inf)) * col_magnitude
+/// ```
+///
+/// Used by Stable Audio 3's eight-type adapter family (LoRA, DoRA-rows, DoRA-cols, BoRA
+/// rows-then-cols, and all four `-xs` variants) so non-commutative row/column magnitude folds
+/// execute through the shared [`fold_ordered_adapters`] seam in `F32` and cast back to
+/// `base_weight.dtype()`.
+pub fn apply_magnitude_normalized_fold(
+    base_weight: &Tensor,
+    delta: &Tensor,
+    scale: f32,
+    row_magnitude: Option<&Tensor>,
+    col_magnitude: Option<&Tensor>,
+) -> Result<Tensor> {
+    if !scale.is_finite() {
+        return Err(CandleError::Msg(format!(
+            "MagnitudeNormalizedDelta: non-finite scale ({scale})"
+        )));
+    }
+    let (out_f, in_f) = base_weight.dims2().map_err(|_| {
+        CandleError::Msg(format!(
+            "MagnitudeNormalizedDelta: expected 2-D base weight, got {:?}",
+            base_weight.dims()
+        ))
+    })?;
+    if delta.dims() != [out_f, in_f] {
+        return Err(CandleError::Msg(format!(
+            "MagnitudeNormalizedDelta: delta {:?} does not match base [{out_f}, {in_f}]",
+            delta.dims()
+        )));
+    }
+    let orig_dtype = base_weight.dtype();
+    let dev = base_weight.device();
+    let w = base_weight.to_dtype(DType::F32)?;
+    let d = delta.to_dtype(DType::F32)?.to_device(dev)?;
+    let mut adapted = (w + (d * f64::from(scale))?)?;
+
+    if let Some(mag_r) = row_magnitude {
+        if mag_r.elem_count() != out_f {
+            return Err(CandleError::Msg(format!(
+                "MagnitudeNormalizedDelta: row_magnitude has {} elements, expected out_features={out_f}",
+                mag_r.elem_count()
+            )));
+        }
+        let magnitude = mag_r
+            .to_dtype(DType::F32)?
+            .to_device(dev)?
+            .reshape((out_f, 1))?;
+        let norm = adapted
+            .sqr()?
+            .sum_keepdim(1)?
+            .sqrt()?
+            .clamp(f32::MIN_POSITIVE, f32::INFINITY)?;
+        adapted = adapted.broadcast_div(&norm)?.broadcast_mul(&magnitude)?;
+    }
+
+    if let Some(mag_c) = col_magnitude {
+        if mag_c.elem_count() != in_f {
+            return Err(CandleError::Msg(format!(
+                "MagnitudeNormalizedDelta: col_magnitude has {} elements, expected in_features={in_f}",
+                mag_c.elem_count()
+            )));
+        }
+        let magnitude = mag_c
+            .to_dtype(DType::F32)?
+            .to_device(dev)?
+            .reshape((1, in_f))?;
+        let norm = adapted
+            .sqr()?
+            .sum_keepdim(0)?
+            .sqrt()?
+            .clamp(f32::MIN_POSITIVE, f32::INFINITY)?;
+        adapted = adapted.broadcast_div(&norm)?.broadcast_mul(&magnitude)?;
+    }
+
+    Ok(adapted.to_dtype(orig_dtype)?)
+}
+
 /// One step in a deterministic ordered weight fold (`WGT-3`).
 #[derive(Clone)]
 pub enum OrderedFoldOp {
@@ -2734,6 +2895,14 @@ pub enum OrderedFoldOp {
         bora_a: Tensor,
         bora_b: Tensor,
         scale: f32,
+    },
+    /// Non-commutative additive delta with optional row and/or column L2 magnitude rescaling
+    /// (Stable Audio 3 DoRA-rows, DoRA-cols, BoRA, and `-xs` variants; `WGT-3`, `SW-7018`).
+    MagnitudeNormalizedDelta {
+        delta: Tensor,
+        scale: f32,
+        row_magnitude: Option<Tensor>,
+        col_magnitude: Option<Tensor>,
     },
 }
 
@@ -2808,6 +2977,18 @@ pub fn fold_ordered_adapters(base_weight: &Tensor, ops: &[OrderedFoldOp]) -> Res
                 bora_b,
                 scale,
             } => apply_bora_low_rank_fold(&current, bora_a, bora_b, *scale)?,
+            OrderedFoldOp::MagnitudeNormalizedDelta {
+                delta,
+                scale,
+                row_magnitude,
+                col_magnitude,
+            } => apply_magnitude_normalized_fold(
+                &current,
+                delta,
+                *scale,
+                row_magnitude.as_ref(),
+                col_magnitude.as_ref(),
+            )?,
         };
     }
     Ok(current)
@@ -3398,6 +3579,55 @@ mod tests {
         #[cfg(feature = "model-inference-proof")]
         println!(
             "\nMODEL_INFERENCE_BODY_COMPLETED adapt::tests::f32_lora_preserving_precision_over_bf16_external_base_matches_peft_f32"
+        );
+    }
+
+    #[test]
+    fn magnitude_normalized_ordered_fold_is_non_commutative_and_deterministic() {
+        let dev = Device::Cpu;
+        let base = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (2, 2), &dev).unwrap();
+        let d1 = Tensor::from_vec(vec![0.5f32, -0.25, 0.1, 0.4], (2, 2), &dev).unwrap();
+        let d2 = Tensor::from_vec(vec![-0.3f32, 0.6, 0.2, -0.5], (2, 2), &dev).unwrap();
+        let mr1 = Tensor::from_vec(vec![2.0f32, 3.0], (2,), &dev).unwrap();
+        let mc2 = Tensor::from_vec(vec![1.5f32, 2.5], (2,), &dev).unwrap();
+
+        let op1 = OrderedFoldOp::MagnitudeNormalizedDelta {
+            delta: d1,
+            scale: 1.0,
+            row_magnitude: Some(mr1),
+            col_magnitude: None,
+        };
+        let op2 = OrderedFoldOp::MagnitudeNormalizedDelta {
+            delta: d2,
+            scale: 1.0,
+            row_magnitude: None,
+            col_magnitude: Some(mc2),
+        };
+
+        let mut lin_ab = AdaptLinear::new(base.clone(), None);
+        lin_ab
+            .fold_dense_ordered(&[op1.clone(), op2.clone()])
+            .unwrap();
+        let ab = lin_ab.try_weight().unwrap().to_vec2::<f32>().unwrap();
+
+        let mut lin_ba = AdaptLinear::new(base.clone(), None);
+        lin_ba
+            .fold_dense_ordered(&[op2.clone(), op1.clone()])
+            .unwrap();
+        let ba = lin_ba.try_weight().unwrap().to_vec2::<f32>().unwrap();
+
+        assert_ne!(ab, ba, "DoRA/BoRA ordered fold must be non-commutative");
+
+        // Repeat AB to prove deterministic fold output.
+        let mut lin_ab_repeat = AdaptLinear::new(base, None);
+        lin_ab_repeat.fold_dense_ordered(&[op1, op2]).unwrap();
+        assert_eq!(
+            ab,
+            lin_ab_repeat
+                .try_weight()
+                .unwrap()
+                .to_vec2::<f32>()
+                .unwrap()
         );
     }
 }

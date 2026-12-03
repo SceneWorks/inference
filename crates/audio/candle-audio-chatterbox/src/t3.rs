@@ -13,9 +13,10 @@
 //! `generate` loop), and samples deterministically from a seeded RNG (the gen-core seed law).
 
 use candle_audio::candle_core::{DType, Device, Result as CandleResult, Tensor};
+use candle_audio::{linear, linear_no_bias, Linear};
 use candle_nn::{
-    embedding, layer_norm, linear, linear_no_bias, ops::softmax_last_dim, rms_norm, Embedding,
-    LayerNorm, Linear, Module, RmsNorm, VarBuilder,
+    embedding, layer_norm, ops::softmax_last_dim, rms_norm, Embedding, LayerNorm, Module, RmsNorm,
+    VarBuilder,
 };
 use rand::rngs::StdRng;
 use rand::Rng;

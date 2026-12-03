@@ -38,8 +38,8 @@ use std::path::Path;
 
 use candle_audio::candle_core::{DType, Device, Result as CandleResult, Tensor};
 use candle_audio::ops::{repeat_kv, rope_tables};
-use candle_audio::{AudioError, Result};
-use candle_nn::{linear, linear_b, rms_norm, Linear, Module, RmsNorm, VarBuilder};
+use candle_audio::{linear, linear_b, AudioError, Linear, Result};
+use candle_nn::{rms_norm, Module, RmsNorm, VarBuilder};
 use serde::Deserialize;
 
 /// Shared transformer hyperparameters for the pooler / detokenizer stacks (the fields both
@@ -339,7 +339,7 @@ pub struct AudioTokenizer {
 impl AudioTokenizer {
     pub fn load(weights: &Path, cfg: &TokenizerConfig, device: &Device) -> Result<Self> {
         cfg.validate()?;
-        let vb = load_vb(weights, device)?;
+        let vb = load_vb("audio_tokenizer", weights, device)?;
         let audio_acoustic_proj = linear(
             cfg.audio_acoustic_hidden_dim,
             cfg.hidden_size,
@@ -415,7 +415,7 @@ pub struct AudioTokenDetokenizer {
 impl AudioTokenDetokenizer {
     pub fn load(weights: &Path, cfg: &TokenizerConfig, device: &Device) -> Result<Self> {
         cfg.validate()?;
-        let vb = load_vb(weights, device)?;
+        let vb = load_vb("audio_token_detokenizer", weights, device)?;
         let h = cfg.hidden_size;
         let embed_tokens = linear(h, h, vb.pp("embed_tokens"))
             .map_err(|e| AudioError::Msg(format!("acestep detokenizer embed: {e}")))?;
@@ -474,10 +474,27 @@ impl AudioTokenDetokenizer {
     }
 }
 
-/// mmap a single-file component safetensors into an f32 [`VarBuilder`].
-fn load_vb(weights: &Path, device: &Device) -> Result<VarBuilder<'static>> {
-    candle_audio::weights::mmap_var_builder(&[weights], DType::F32, device)
-        .map_err(|e| AudioError::Msg(format!("mmap {}: {e}", weights.display())))
+/// mmap a single-file component safetensors into an f32 [`VarBuilder`] through the shared
+/// declarative [`WeightPlan`] 10-stage lifecycle driver (`SW-7018`).
+fn load_vb(component_id: &str, weights: &Path, device: &Device) -> Result<VarBuilder<'static>> {
+    let plan = crate::weight_plan::acestep_weight_plan();
+    let cancel = candle_audio::gen_core::CancelFlag::new();
+    let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+    let paths = [weights.to_path_buf()];
+    let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+        &plan,
+        component_id,
+        &paths,
+        None,
+        &cancel,
+        &mut hooks,
+        || {
+            candle_audio::weights::mmap_var_builder(&[weights], DType::F32, device)
+                .map_err(AudioError::from)
+        },
+    )
+    .map_err(|e| AudioError::Msg(format!("mmap {}: {e}", weights.display())))?;
+    Ok(vb)
 }
 
 #[cfg(test)]

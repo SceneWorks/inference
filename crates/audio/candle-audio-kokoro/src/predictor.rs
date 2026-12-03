@@ -12,7 +12,8 @@
 
 use candle_audio::candle_core::{IndexOp, Tensor};
 use candle_audio::Result;
-use candle_nn::{conv1d, linear, Conv1d, Conv1dConfig, Linear, Module, VarBuilder};
+use candle_audio::{linear, Linear};
+use candle_nn::{conv1d, Conv1d, Conv1dConfig, Module, VarBuilder};
 
 use crate::nn::{AdaLayerNorm, AdainResBlk1d, BiLstm};
 

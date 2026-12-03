@@ -200,8 +200,22 @@ pub fn load_vae_from_pth(weights: &Path, device: &Device) -> Result<MelVaeDecode
             weights.display()
         )));
     }
-    let vb = candle_audio::weights::state_builder(weights, None, DType::F32, device)
-        .map_err(AudioError::from)?;
+    let plan = crate::weight_plan::mmaudio_weight_plan();
+    let cancel = candle_audio::gen_core::CancelFlag::new();
+    let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+    let paths = [weights.to_path_buf()];
+    let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+        &plan,
+        "vae",
+        &paths,
+        None,
+        &cancel,
+        &mut hooks,
+        || {
+            candle_audio::weights::state_builder(weights, None, DType::F32, device)
+                .map_err(AudioError::from)
+        },
+    )?;
     MelVaeDecoder::load(vb).map_err(AudioError::from)
 }
 
@@ -214,9 +228,27 @@ pub fn load_bigvgan_from_pth(weights: &Path, device: &Device) -> Result<BigVganV
             weights.display()
         )));
     }
-    let vb =
-        candle_audio::weights::state_builder(weights, Some(BIGVGAN_STATE_KEY), DType::F32, device)
-            .map_err(AudioError::from)?;
+    let plan = crate::weight_plan::mmaudio_weight_plan();
+    let cancel = candle_audio::gen_core::CancelFlag::new();
+    let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+    let paths = [weights.to_path_buf()];
+    let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+        &plan,
+        "vocoder",
+        &paths,
+        None,
+        &cancel,
+        &mut hooks,
+        || {
+            candle_audio::weights::state_builder(
+                weights,
+                Some(BIGVGAN_STATE_KEY),
+                DType::F32,
+                device,
+            )
+            .map_err(AudioError::from)
+        },
+    )?;
     BigVganVocoder::load(vb).map_err(AudioError::from)
 }
 
@@ -241,8 +273,22 @@ pub fn load_vae_44k_from_pth(weights: &Path, device: &Device) -> Result<MelVaeDe
             weights.display()
         )));
     }
-    let vb = candle_audio::weights::state_builder(weights, None, DType::F32, device)
-        .map_err(AudioError::from)?;
+    let plan = crate::weight_plan::mmaudio_weight_plan();
+    let cancel = candle_audio::gen_core::CancelFlag::new();
+    let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+    let paths = [weights.to_path_buf()];
+    let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+        &plan,
+        "vae",
+        &paths,
+        None,
+        &cancel,
+        &mut hooks,
+        || {
+            candle_audio::weights::state_builder(weights, None, DType::F32, device)
+                .map_err(AudioError::from)
+        },
+    )?;
     MelVaeDecoder::load_with_config(vb, vae::Config::vae_44k()).map_err(AudioError::from)
 }
 
@@ -256,13 +302,27 @@ pub fn load_bigvgan_v2_from_pth(weights: &Path, device: &Device) -> Result<BigVg
             weights.display()
         )));
     }
-    let vb = candle_audio::weights::state_builder(
-        weights,
-        Some(BIGVGAN_V2_STATE_KEY),
-        DType::F32,
-        device,
-    )
-    .map_err(AudioError::from)?;
+    let plan = crate::weight_plan::mmaudio_weight_plan();
+    let cancel = candle_audio::gen_core::CancelFlag::new();
+    let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+    let paths = [weights.to_path_buf()];
+    let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+        &plan,
+        "vocoder",
+        &paths,
+        None,
+        &cancel,
+        &mut hooks,
+        || {
+            candle_audio::weights::state_builder(
+                weights,
+                Some(BIGVGAN_V2_STATE_KEY),
+                DType::F32,
+                device,
+            )
+            .map_err(AudioError::from)
+        },
+    )?;
     BigVganVocoder::load_with_config(vb, bigvgan::Config::bigvgan_v2_44khz_128band_512x())
         .map_err(AudioError::from)
 }

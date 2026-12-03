@@ -2223,6 +2223,7 @@ class LayerSpineEdgeTests(unittest.TestCase):
             "mlx-gen": ["mlx-layers", "mlx-llm", "sceneworks-gen-core"],
             "candle-llm": ["candle-layers", "candle-quant-kernels", "core-llm"],
             "candle-gen": ["candle-layers", "candle-quant-kernels", "sceneworks-gen-core"],
+            "candle-audio": ["candle-layers", "sceneworks-gen-core"],
             "mlx-gen-sana": ["mlx-gen"],
             "candle-gen-sana": ["candle-gen"],
             "mlx-gen-ios-catalog": ["mlx-gen", "mlx-gen-sana"],

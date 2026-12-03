@@ -1086,12 +1086,15 @@ pub fn route_for(variant: Variant) -> gen_core::RouteRecord {
             adapters: gen_core::AdapterSurface::lora_only(
                 gen_core::AdapterInstallPolicy::FusedMerge,
             )
-            .with_routing(gen_core::CanonicalAdapterRouting::new(
-                "stable-audio-3-candle",
-                "transformer",
-                gen_core::adapter_routing::families::stable_audio_3_alias_table(),
-                false,
-            )),
+            .with_routing(
+                gen_core::CanonicalAdapterRouting::new(
+                    "stable-audio-3-candle",
+                    "transformer",
+                    gen_core::adapter_routing::families::stable_audio_3_alias_table(),
+                    false,
+                )
+                .with_canonical_prefixes(crate::adapters::ADAPTABLE_PREFIXES.iter().copied()),
+            ),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -1114,8 +1117,10 @@ pub fn route_for(variant: Variant) -> gen_core::RouteRecord {
             },
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
+                plan: Some(crate::weight_plan::sa3_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::weight_plan::sa3_memory_contract_spec()),
             audio: gen_core::AudioSurface {
                 sample_rates: vec![SAMPLE_RATE],
                 edit_modes: vec![
@@ -1150,7 +1155,8 @@ pub fn route_for(variant: Variant) -> gen_core::RouteRecord {
             audio_sample_rate: Some(SAMPLE_RATE),
             ..Default::default()
         },
-        bindings,
+        bindings: bindings
+            .with_memory_registration(crate::weight_plan::memory_registration_for(variant)),
     }
 }
 

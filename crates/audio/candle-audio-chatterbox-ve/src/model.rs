@@ -83,10 +83,24 @@ impl ChatterboxVoiceEmbedder {
             )));
         }
         let device = candle_audio::default_device()?;
-        let vb = candle_audio::weights::mmap_var_builder(
+        let plan = crate::weight_plan::chatterbox_ve_weight_plan();
+        let cancel = gen_core::CancelFlag::new();
+        let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+            &plan,
+            "voice_encoder",
             std::slice::from_ref(&self.weights),
-            DType::F32,
-            &device,
+            None,
+            &cancel,
+            &mut hooks,
+            || {
+                candle_audio::weights::mmap_var_builder(
+                    std::slice::from_ref(&self.weights),
+                    DType::F32,
+                    &device,
+                )
+                .map_err(candle_audio::AudioError::from)
+            },
         )
         .map_err(|e| gen_core::Error::Msg(format!("{MODEL_ID}: loading {WEIGHTS_FILE}: {e}")))?;
         let built = Arc::new(

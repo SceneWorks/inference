@@ -18,8 +18,28 @@ impl Weights {
     /// Load every tensor of `path` onto the CPU (float32 is required downstream; nothing is cast
     /// here, so the LoRA merge sees the stored values).
     pub fn load(label: &'static str, path: &Path) -> Result<Self, Error> {
-        let tensors = candle_audio::candle_core::safetensors::load(path, &Device::Cpu)
-            .map_err(|e| Error::Config(format!("{label}: cannot read {}: {e}", path.display())))?;
+        let plan = crate::weight_plan::sheetsage2_weight_plan();
+        let component_id = if label.contains("mert") || label.contains("MERT") {
+            "mert_v2"
+        } else {
+            "sheetsage2_decoder"
+        };
+        let cancel = candle_audio::gen_core::CancelFlag::new();
+        let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+        let paths = [path.to_path_buf()];
+        let (tensors, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+            &plan,
+            component_id,
+            &paths,
+            None,
+            &cancel,
+            &mut hooks,
+            || {
+                candle_audio::candle_core::safetensors::load(path, &Device::Cpu)
+                    .map_err(candle_audio::AudioError::from)
+            },
+        )
+        .map_err(|e| Error::Config(format!("{label}: cannot read {}: {e}", path.display())))?;
         Ok(Self { label, tensors })
     }
 

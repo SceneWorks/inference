@@ -66,6 +66,7 @@ pub mod decode;
 pub mod model;
 pub mod prepare;
 pub mod sampling;
+pub mod weight_plan;
 
 pub use model::{
     descriptor, load, load_generator, provider_registry, register_providers, CODEC_CHECKPOINT_FILE,

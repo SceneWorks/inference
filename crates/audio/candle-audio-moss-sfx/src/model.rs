@@ -141,8 +141,10 @@ pub fn route() -> gen_core::RouteRecord {
             },
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
+                plan: Some(crate::weight_plan::moss_sfx_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::weight_plan::moss_sfx_memory_contract_spec()),
             audio: gen_core::AudioSurface {
                 sample_rates: vec![SAMPLE_RATE],
                 voices: vec![],
@@ -174,7 +176,8 @@ pub fn route() -> gen_core::RouteRecord {
             audio_language: Some("en"),
             ..Default::default()
         },
-        bindings: gen_core::RouteBindings::generator(descriptor, load),
+        bindings: gen_core::RouteBindings::generator(descriptor, load)
+            .with_memory_registration(crate::weight_plan::MEMORY_REGISTRATION),
     }
 }
 

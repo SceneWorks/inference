@@ -206,10 +206,11 @@ impl candle_nn::var_builder::SimpleBackend for AudioCheckpoint {
     }
 }
 
-/// Resolve a Linear whose geometry comes from its checkpoint. Native builders use the original
-/// descriptors while plain builders preserve the actual dense weight and optional bias.
-pub fn checkpoint_linear(vb: &VarBuilder, bias: bool) -> candle_core::Result<candle_nn::Linear> {
-    candle_nn::Linear::from_var_builder(vb, bias)
+/// Resolve a Linear on the shared `candle-layers` spine whose geometry comes from its checkpoint.
+/// Native builders use the original descriptors while plain builders preserve the actual dense
+/// weight and optional bias.
+pub fn checkpoint_linear(vb: &VarBuilder, bias: bool) -> candle_core::Result<crate::Linear> {
+    crate::AdaptLinear::from_var_builder(vb, bias)
 }
 
 /// A tied token matrix needs coefficients for embedding lookup and may also carry a native
@@ -219,10 +220,10 @@ pub fn native_tied_head(
     key: &str,
     rows: usize,
     cols: usize,
-) -> candle_core::Result<Option<candle_nn::Linear>> {
+) -> candle_core::Result<Option<crate::Linear>> {
     Ok(vb
         .native_linear_weight_with_shape(key, Some((rows, cols)))?
-        .map(|weight| candle_nn::Linear::from_native(weight, None)))
+        .map(|weight| crate::AdaptLinear::from_native(weight, None)))
 }
 
 /// Resolve an optional safetensors export beside a published Torch artifact. Existing original

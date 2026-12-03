@@ -250,8 +250,10 @@ pub fn route() -> gen_core::RouteRecord {
                 // ([`COVER_COMPONENT_ID`] = `sft_cover`, read only for a Cover request), NOT a
                 // hard requirement — text2music + the region edit modes load without it.
                 required_components: &[],
+                plan: Some(crate::weight_plan::acestep_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::weight_plan::acestep_memory_contract_spec()),
             audio: gen_core::AudioSurface {
                 sample_rates: vec![SAMPLE_RATE],
                 voices: vec![],
@@ -288,7 +290,8 @@ pub fn route() -> gen_core::RouteRecord {
             audio_language: Some("en"),
             ..Default::default()
         },
-        bindings: gen_core::RouteBindings::generator(descriptor, load),
+        bindings: gen_core::RouteBindings::generator(descriptor, load)
+            .with_memory_registration(crate::weight_plan::MEMORY_REGISTRATION),
     }
 }
 

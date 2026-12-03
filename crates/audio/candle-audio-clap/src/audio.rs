@@ -11,10 +11,8 @@
 
 use crate::config;
 use candle_audio::candle_core::{DType, Device, Result, Tensor, D};
-use candle_nn::{
-    conv2d, layer_norm, linear, linear_no_bias, Conv2d, Conv2dConfig, LayerNorm, Linear, Module,
-    VarBuilder,
-};
+use candle_audio::{linear, linear_no_bias, Linear};
+use candle_nn::{conv2d, layer_norm, Conv2d, Conv2dConfig, LayerNorm, Module, VarBuilder};
 
 /// Pairwise relative-position index for a `window × window` grid, flattened `[WW*WW]` — the buffer
 /// `ClapAudioSelfAttention` registers (and does not save), recomputed here.

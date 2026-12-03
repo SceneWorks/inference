@@ -186,9 +186,24 @@ fn safetensors_shards(dir: &Path, stem: &str) -> Result<Vec<PathBuf>> {
     resolve_safetensors_shards(dir, stem, &roots).map_err(|e| AudioError::Msg(e.to_string()))
 }
 
-fn mmap_vb(paths: &[PathBuf], device: &Device) -> Result<VarBuilder<'static>> {
-    candle_audio::weights::mmap_var_builder(paths, DType::F32, device)
-        .map_err(|e| AudioError::Msg(format!("mmap safetensors: {e}")))
+fn mmap_vb(component_id: &str, paths: &[PathBuf], device: &Device) -> Result<VarBuilder<'static>> {
+    let plan = crate::weight_plan::acestep_weight_plan();
+    let cancel = candle_audio::gen_core::CancelFlag::new();
+    let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+    let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+        &plan,
+        component_id,
+        paths,
+        None,
+        &cancel,
+        &mut hooks,
+        || {
+            candle_audio::weights::mmap_var_builder(paths, DType::F32, device)
+                .map_err(AudioError::from)
+        },
+    )
+    .map_err(|e| AudioError::Msg(format!("mmap safetensors: {e}")))?;
+    Ok(vb)
 }
 
 impl AceStepPipeline {
@@ -206,8 +221,11 @@ impl AceStepPipeline {
         .map_err(|e| AudioError::Msg(format!("load {}: {e}", tokenizer_path.display())))?;
 
         let te_shards = safetensors_shards(&root.join("text_encoder"), "model")?;
-        let text_encoder = crate::qwen::load(&config.text_encoder, mmap_vb(&te_shards, device)?)
-            .map_err(|e| AudioError::Msg(format!("build qwen text encoder: {e}")))?;
+        let text_encoder = crate::qwen::load(
+            &config.text_encoder,
+            mmap_vb("text_encoder", &te_shards, device)?,
+        )
+        .map_err(|e| AudioError::Msg(format!("build qwen text encoder: {e}")))?;
 
         let ce_path = root.join("condition_encoder/diffusion_pytorch_model.safetensors");
         let ce_path = if ce_path.is_file() {
@@ -219,12 +237,12 @@ impl AceStepPipeline {
         let condition = ConditionEncoder::new_with_fixed_timbre_frames(
             &config.condition,
             timbre_frames,
-            mmap_vb(&[ce_path], device)?,
+            mmap_vb("condition_encoder", &[ce_path], device)?,
         )
         .map_err(|e| AudioError::Msg(format!("build condition encoder: {e}")))?;
 
         let dit_shards = safetensors_shards(&root.join("transformer"), "diffusion_pytorch_model")?;
-        let dit = DiT::new(&config.transformer, mmap_vb(&dit_shards, device)?)
+        let dit = DiT::new(&config.transformer, mmap_vb("dit", &dit_shards, device)?)
             .map_err(|e| AudioError::Msg(format!("build acestep DiT: {e}")))?;
 
         let vae_path = root.join("vae").join(VAE_FILE);
@@ -280,8 +298,11 @@ impl AceStepPipeline {
         if let Some(d) = guard.as_ref() {
             return Ok(d.clone());
         }
-        let dit = DiT::new(&self.config.transformer, mmap_vb(dit_shards, &self.device)?)
-            .map_err(|e| AudioError::Msg(format!("build acestep sft cover DiT: {e}")))?;
+        let dit = DiT::new(
+            &self.config.transformer,
+            mmap_vb("dit", dit_shards, &self.device)?,
+        )
+        .map_err(|e| AudioError::Msg(format!("build acestep sft cover DiT: {e}")))?;
         let built = Arc::new(dit);
         *guard = Some(built.clone());
         Ok(built)
@@ -1062,7 +1083,7 @@ mod tests {
         shard_index(&dir, "model.safetensors");
         let shards = safetensors_shards(&dir, "model").unwrap();
         assert_eq!(
-            mmap_vb(&shards, &Device::Cpu)
+            mmap_vb("text_encoder", &shards, &Device::Cpu)
                 .unwrap()
                 .get((1,), "x")
                 .unwrap()
@@ -1076,7 +1097,7 @@ mod tests {
         shard_index(&dir, "nested/part.bin");
         let nested = safetensors_shards(&dir, "model").unwrap();
         assert_eq!(
-            mmap_vb(&nested, &Device::Cpu)
+            mmap_vb("text_encoder", &nested, &Device::Cpu)
                 .unwrap()
                 .get((1,), "x")
                 .unwrap()
@@ -1128,7 +1149,7 @@ mod tests {
             shard_index(&cache_dir, "model.safetensors");
             let shards = safetensors_shards(&cache_dir, "model").unwrap();
             assert_eq!(
-                mmap_vb(&shards, &Device::Cpu)
+                mmap_vb("text_encoder", &shards, &Device::Cpu)
                     .unwrap()
                     .get((1,), "x")
                     .unwrap()
@@ -1153,7 +1174,7 @@ mod tests {
         .unwrap();
         let shards = safetensors_shards(&dir, "diffusion_pytorch_model").unwrap();
         assert_eq!(
-            mmap_vb(&shards, &Device::Cpu)
+            mmap_vb("dit", &shards, &Device::Cpu)
                 .unwrap()
                 .get((1,), "x")
                 .unwrap()

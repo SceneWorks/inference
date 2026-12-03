@@ -25,7 +25,8 @@
 use candle_core::{DType, Device, Result as CandleResult, Tensor};
 
 use crate::ops::repeat_kv;
-use candle_nn::{embedding, linear_b, rms_norm, Embedding, Linear, Module, RmsNorm, VarBuilder};
+use crate::{linear_b, Linear};
+use candle_nn::{embedding, rms_norm, Embedding, Module, RmsNorm, VarBuilder};
 
 /// The per-block hyperparameters common to a Qwen3 decoder layer.
 #[derive(Debug, Clone, Copy)]

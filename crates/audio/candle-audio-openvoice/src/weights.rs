@@ -49,16 +49,31 @@ pub fn load_state_dict(pth: &Path, device: &Device) -> Result<HashMap<String, Te
 /// A [`VarBuilder`] over the resolved state dict, rooted at the top (`dec.*`, `enc_q.*`, `flow.*`,
 /// `ref_enc.*`), on `device` (f32 — the checkpoint's dtype).
 pub fn state_var_builder(pth: &Path, device: &Device) -> Result<VarBuilder<'static>> {
-    if candle_audio::weights::is_safetensors(pth) {
-        let vb = candle_audio::weights::normalized_state_builder(pth, DType::F32, device)?;
-        return Ok(if vb.contains_tensor("model.ref_enc.proj.weight") {
-            vb.pp("model")
-        } else {
-            vb
-        });
-    }
-    let tensors = load_state_dict(pth, device)?;
-    Ok(VarBuilder::from_tensors(tensors, DType::F32, device))
+    let plan = crate::weight_plan::openvoice_weight_plan();
+    let cancel = candle_audio::gen_core::CancelFlag::new();
+    let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+    let paths = [pth.to_path_buf()];
+    let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+        &plan,
+        "converter",
+        &paths,
+        None,
+        &cancel,
+        &mut hooks,
+        || {
+            if candle_audio::weights::is_safetensors(pth) {
+                let vb = candle_audio::weights::normalized_state_builder(pth, DType::F32, device)?;
+                return Ok(if vb.contains_tensor("model.ref_enc.proj.weight") {
+                    vb.pp("model")
+                } else {
+                    vb
+                });
+            }
+            let tensors = load_state_dict(pth, device)?;
+            Ok(VarBuilder::from_tensors(tensors, DType::F32, device))
+        },
+    )?;
+    Ok(vb)
 }
 
 #[cfg(test)]
