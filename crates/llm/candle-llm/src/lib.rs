@@ -67,6 +67,10 @@ mod starvector_common;
 pub use candle_layers;
 pub use core_llm;
 
+/// Whether this build runs decode attention on FlashAttention-2 (the `flash-attn` feature). Such a
+/// build keeps every model on the legacy CUDA stream and never captures CUDA graphs.
+pub const FLASH_ATTN_COMPILED: bool = cfg!(feature = "flash-attn");
+
 pub use backend::{backend_capabilities, nvfp4_support};
 pub use config::{Architecture, ModelConfig, RopeScaling};
 pub use core_llm::{

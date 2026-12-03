@@ -27,6 +27,15 @@ pub use runtime_catalog::{
     VideoDecodeMemoryProfile,
 };
 
+// A `candle-llm` flash build never captures CUDA graphs, for any model (SenseNova-Loop-9B decodes ~6x
+// slower). Cargo unifies features, so one media crate forwarding `candle-llm/flash-attn` does that to
+// the whole bundle. Checked at compile time because pull requests compile this lane but do not run it.
+#[cfg(not(feature = "flash-attn"))]
+const _: () = assert!(
+    !candle_llm::FLASH_ATTN_COMPILED,
+    "a dependency enables `candle-llm/flash-attn`, which turns CUDA graphs off for every language model"
+);
+
 #[cfg(feature = "media")]
 /// Resolve a provider-owned conservative VAE decode profile for contract-safe memory composition.
 pub fn conservative_video_decode_memory_profile(
@@ -619,18 +628,6 @@ mod tests {
                 "yue2",
                 "dummy-audio"
             ]
-        );
-    }
-
-    /// The media lane's flash kernels must not reach the language models' build: a `candle-llm` flash
-    /// build refuses CUDA graphs, silently, for every model (SenseNova-Loop-9B decodes ~6x slower).
-    /// Any crate in the bundle that forwards `candle-llm/flash-attn` unifies it in and fails here.
-    #[cfg(not(feature = "flash-attn"))]
-    #[test]
-    fn media_flash_attention_leaves_cuda_graphs_on_for_language_models() {
-        assert_eq!(
-            candle_llm::device::CudaStreamKind::resolve(None, true),
-            candle_llm::device::CudaStreamKind::Own
         );
     }
 
