@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use half::f16;
@@ -41,6 +42,15 @@ enum Rows {
 }
 
 impl Rows {
+    /// Where `row`, of `width` values, lies in the shard's mapping.
+    fn stored(&self, row: usize, width: usize) -> (&Mmap, Range<usize>) {
+        let (map, len) = match self {
+            Rows::Bf16(map) => (map, width * 2),
+            Rows::Blocks(format, map) => (map, format.row_bytes(width)),
+        };
+        (map, row * len..(row + 1) * len)
+    }
+
     fn decode(&self, row: usize, out: &mut [f32]) {
         match self {
             Rows::Bf16(bytes) => {
@@ -156,9 +166,41 @@ impl RowBlocks {
 
 /// Reads at least this many rows are split over threads.
 const PARALLEL_ROWS: usize = 256;
-/// Enough simultaneous page reads to keep an SSD busy. Almost all of a cold prompt's time here is
-/// waiting for the disk, so this does not follow the core count.
+/// Enough threads to keep an SSD busy. Almost all of a cold prompt's time here is waiting for the
+/// disk, so this does not follow the core count.
 const READ_THREADS: usize = 16;
+/// Rows whose pages one thread asks for before it waits for the first of them.
+const READ_AHEAD_ROWS: usize = 256;
+
+/// Ask the operating system to read these parts of the mappings, all at once and without waiting.
+/// Touching a page that is not in memory reads that page alone and waits for it, so the rows of a
+/// token would take one disk access after the other. This only saves time: a refusal changes
+/// nothing about what a later access reads.
+#[cfg(unix)]
+fn start_reading<'a>(parts: impl Iterator<Item = (&'a Mmap, Range<usize>)>) {
+    for (map, bytes) in parts {
+        let _ = map.advise_range(memmap2::Advice::WillNeed, bytes.start, bytes.len());
+    }
+}
+
+#[cfg(windows)]
+fn start_reading<'a>(parts: impl Iterator<Item = (&'a Mmap, Range<usize>)>) {
+    use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let ranges: Vec<_> = parts
+        .map(|(map, bytes)| WIN32_MEMORY_RANGE_ENTRY {
+            VirtualAddress: map[bytes.clone()].as_ptr() as *mut _,
+            NumberOfBytes: bytes.len(),
+        })
+        .collect();
+    // SAFETY: `ranges` holds as many entries as the call is told, each inside a live mapping, and
+    // the call only reads them.
+    unsafe { PrefetchVirtualMemory(GetCurrentProcess(), ranges.len(), ranges.as_ptr(), 0) };
+}
+
+#[cfg(not(any(unix, windows)))]
+fn start_reading<'a>(_: impl Iterator<Item = (&'a Mmap, Range<usize>)>) {}
 
 impl NgramTable {
     /// Open the table of the `table`-th entry of [`NgramConfig::layers`](super::NgramConfig) in the
@@ -256,6 +298,9 @@ impl NgramTable {
 
     /// Read `rows` in order, back to back: `rows.len() * row_width()` values. Pass what
     /// [`NgramHasher::rows`] returned; consecutive rows of one token then form its lookup.
+    ///
+    /// The disk reads them together, so pass the rows of everything the next forward runs in one
+    /// call. Each lies in one page, or rarely two.
     pub fn read(&self, rows: &[u64]) -> Result<Vec<f32>> {
         if let Some(row) = rows.iter().find(|&&row| row >= self.rows) {
             return Err(Error::Msg(format!(
@@ -281,14 +326,27 @@ impl NgramTable {
     }
 
     fn decode(&self, rows: &[u64], values: &mut [f32]) {
-        for (&row, out) in rows.iter().zip(values.chunks_exact_mut(self.row_width)) {
+        let find = |row: u64| {
             let shard = self.shards.partition_point(|shard| shard.first_row <= row) - 1;
             let shard = &self.shards[shard];
-            shard.rows.decode((row - shard.first_row) as usize, out);
-            if let (Some(format), Rows::Bf16(_)) = (self.rounding, &shard.rows) {
-                let mut blocks = vec![0; format.row_bytes(out.len())];
-                format.encode(out, &mut blocks);
-                format.decode(&blocks, out);
+            (&shard.rows, (row - shard.first_row) as usize)
+        };
+        for (rows, values) in rows
+            .chunks(READ_AHEAD_ROWS)
+            .zip(values.chunks_mut(READ_AHEAD_ROWS * self.row_width))
+        {
+            start_reading(rows.iter().map(|&row| {
+                let (shard, row) = find(row);
+                shard.stored(row, self.row_width)
+            }));
+            for (&row, out) in rows.iter().zip(values.chunks_exact_mut(self.row_width)) {
+                let (shard, row) = find(row);
+                shard.decode(row, out);
+                if let (Some(format), Rows::Bf16(_)) = (self.rounding, shard) {
+                    let mut blocks = vec![0; format.row_bytes(out.len())];
+                    format.encode(out, &mut blocks);
+                    format.decode(&blocks, out);
+                }
             }
         }
     }
@@ -656,7 +714,7 @@ impl Tensor {
                 .len(self.len as usize)
                 .map(&file)
         }?;
-        // Rows are scattered over the table, so reading ahead of one only fills memory.
+        // Rows are scattered over the table, so reading past one only fills memory.
         #[cfg(unix)]
         map.advise(memmap2::Advice::Random)?;
         Ok(map)
