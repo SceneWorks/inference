@@ -98,8 +98,16 @@ pub fn native_mtp_plan(
         }
     };
     Ok(NativeMtp::Fallback(format!(
-        "mtp: {why}; the model loaded without its MTP head"
+        "mtp: {why}; {NATIVE_MTP_DROPPED}"
     )))
+}
+
+const NATIVE_MTP_DROPPED: &str = "the model loaded without its MTP head";
+
+/// The load fallback for a native head that could run but does not fit beside its target, which
+/// does (`refusal` is the load's with the head).
+pub fn native_mtp_not_admitted(refusal: &Error) -> String {
+    format!("mtp: no room for the head ({refusal}); {NATIVE_MTP_DROPPED}")
 }
 
 /// A companion head's safetensors payload under `dir` — the model-agnostic half of a backend's

@@ -1618,8 +1618,8 @@ pub mod adaptive;
 pub mod tree;
 
 pub use adaptive::{
-    ngram_peek_match_len, resolve_auto_candidates, withdraws_auto_draft_model, AdaptiveAction,
-    AdaptiveCostSummary, AdaptiveEventKind, AdaptiveSpeculativeController,
+    ngram_peek_match_len, resolve_auto_candidates, withdraws_auto_draft_model, withdraws_mtp,
+    AdaptiveAction, AdaptiveCostSummary, AdaptiveEventKind, AdaptiveSpeculativeController,
     AdaptiveSpeculativeEvent, AdaptiveSpeculativeReport, AdaptiveStepInput, AdaptiveStepPlan,
     AutoCandidate, AutoCandidateContext, AutoSpeculativePlan, StepCost, ADAPTIVE_COOLDOWN_VERIFIES,
     ADAPTIVE_GROW_ACCEPTANCE_RATIO, ADAPTIVE_LOOKUP_DRY_STEPS, ADAPTIVE_LOOKUP_TRIGGER_MATCHES,
@@ -1628,7 +1628,7 @@ pub use adaptive::{
     ADAPTIVE_SWITCH_IMPROVEMENT_MARGIN, ADAPTIVE_TREE_DISABLE_ACCEPTANCE_RATIO,
     ADAPTIVE_TREE_GROW_ACCEPTANCE_RATIO, ADAPTIVE_TREE_SHRINK_ACCEPTANCE_RATIO,
     ADAPTIVE_UNTIMED_SWITCH_GAIN, AUTO_DRAFT_MODEL_NOT_ADMITTED, MAX_DRAFT_CATCHUP_TOKENS,
-    MAX_MTP_CATCHUP_TOKENS, NGRAM_PEEK_WINDOW_TOKENS,
+    MAX_MTP_CATCHUP_TOKENS, MTP_NOT_ADMITTED, NGRAM_PEEK_WINDOW_TOKENS,
 };
 
 #[cfg(test)]
