@@ -15,6 +15,8 @@ use crate::decode::ConstraintMask;
 use core_llm_testkit::qwen4::{tensor_bytes, write_headers};
 use core_llm_testkit::qwen4::{tensor_shapes, TensorShapes};
 
+mod block_draft;
+
 fn testdata(name: &str) -> std::path::PathBuf {
     std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/qwen4")).join(name)
 }
@@ -251,21 +253,13 @@ fn the_published_config_is_claimed_and_a_changed_one_is_not() {
 #[test]
 fn what_qwen4_does_not_support_yet_is_refused_by_name() {
     let dir = snapshot();
-    let source = dir.path().display().to_string();
-    // A companion predictor and a block draft leave the model loaded without them.
+    // A companion predictor leaves the model loaded without it.
     let headless = snapshot_with(|tensors| tensors.retain(|name, _| !is_mtp_tensor(name)));
     let mut provider = load(headless.path());
     provider.attach_mtp_head(Some(dir.path()));
-    provider.attach_block_draft(
-        &LoadSpec::dense(source.clone()),
-        core_llm::BlockDraftFormat::DFlash2,
-    );
     let fallbacks = provider.load_report().unwrap().fallbacks;
-    assert_eq!(fallbacks.len(), 3, "{fallbacks:?}");
-    assert!(
-        fallbacks[1..].iter().all(|why| why.contains("Qwen4")),
-        "{fallbacks:?}"
-    );
+    assert_eq!(fallbacks.len(), 2, "{fallbacks:?}");
+    assert!(fallbacks[1].contains("Qwen4"), "{fallbacks:?}");
 
     // A ModelOpt conversion would be written without the lookup table.
     let out = dir.path().join("out");
