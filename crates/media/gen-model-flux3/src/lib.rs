@@ -10,6 +10,7 @@
 
 pub mod dit;
 pub mod pipeline;
+pub mod training;
 
 use gen_backend::{DType, LayerBackend};
 use gen_core_flux3::DitConfig;
@@ -20,6 +21,10 @@ pub use dit::{
 pub use pipeline::{
     flux3_driver_support, image_ids, Flux3BaseDriver, Flux3FlowMapDriver, Flux3FlowMapForward,
     ReferenceTokens, TextTokens,
+};
+pub use training::{
+    flow_match_pair, flow_matching_loss, flow_matching_loss_and_grads, Flux3TrainBackend,
+    Flux3TrainModel,
 };
 
 /// FLUX.3-specific kernel/storage extension trait over [`LayerBackend`].
@@ -183,12 +188,14 @@ pub trait Flux3Backend: LayerBackend {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
 
     use gen_backend::{
-        promote_dtype, ActivationKind, ConvLayout, DType, ExecPolicy, LayerBackend, NormDtype,
-        OpMode, PatchOrder, RopeDtype, RopeStyle, RotationAxes, TensorBackend,
+        promote_dtype, ActivationKind, AutodiffBackend, ConvLayout, DType, ExecPolicy,
+        LayerBackend, NormDtype, OpMode, ParameterSet, PatchOrder, RopeDtype, RopeStyle,
+        RotationAxes, TensorBackend, TrainableParam,
     };
     use gen_core::driver::conformance::{verify_driver_conformance, ConformanceCase};
     use gen_core::driver::{DriverRunState, FamilyDriver, SliceInput, StepHooks};
@@ -280,12 +287,14 @@ mod tests {
 
     type PagCallLog = Arc<RefCell<Vec<(usize, Option<Vec<(usize, usize)>>)>>>;
     type BoundsLog = Arc<RefCell<Vec<Vec<(usize, usize)>>>>;
+    type OpModeLog = Arc<RefCell<Vec<OpMode>>>;
 
     #[derive(Clone, Default)]
     struct MetaBackend {
         mode: Cell<OpMode>,
         pag_calls: PagCallLog,
         attn_bounds: BoundsLog,
+        attn_modes: OpModeLog,
         materializes: Arc<AtomicUsize>,
     }
 
@@ -815,12 +824,87 @@ mod tests {
         ) -> Result<MetaTensor> {
             let [_b, h, n, d] = [q.dims[0], q.dims[1], q.dims[2], q.dims[3]];
             self.attn_bounds.borrow_mut().push(bounds.to_vec());
+            self.attn_modes.borrow_mut().push(self.mode.get());
             self.pag_calls
                 .borrow_mut()
                 .push((n, pag_image_placements.map(|p| p.to_vec())));
             Ok(MetaTensor {
                 dims: vec![n, h * d],
                 dtype: compute,
+            })
+        }
+    }
+
+    impl AutodiffBackend for MetaBackend {
+        type GradStore = BTreeMap<String, MetaTensor>;
+
+        fn compute_loss_and_grads<M: ParameterSet<Self>, F>(
+            &self,
+            model: &mut M,
+            mut loss_fn: F,
+        ) -> Result<(f32, Self::GradStore)>
+        where
+            F: FnMut(&Self, &M) -> Result<MetaTensor>,
+        {
+            let orig = model.named_params();
+            if orig.is_empty() {
+                return Err(Error::Unsupported(
+                    "meta autodiff: ParameterSet returned no trainable parameters".into(),
+                ));
+            }
+            let loss = self.with_op_mode(OpMode::Composable, || {
+                let updated: Vec<(&str, MetaTensor)> = orig
+                    .iter()
+                    .map(|p| (p.name.as_str(), p.tensor.clone()))
+                    .collect();
+                model.update_params(&updated)?;
+                let loss = loss_fn(self, model)?;
+                if loss.dims != [1] || loss.dtype != DType::F32 {
+                    return Err(Error::Msg(format!(
+                        "meta autodiff: expected scalar F32 loss [1], got {:?} {:?}",
+                        loss.dims, loss.dtype
+                    )));
+                }
+                let orig_refs: Vec<(&str, MetaTensor)> = orig
+                    .iter()
+                    .map(|p| (p.name.as_str(), p.tensor.clone()))
+                    .collect();
+                model.update_params(&orig_refs)?;
+                Ok(1.0f32)
+            })?;
+            let grads = orig
+                .into_iter()
+                .map(|p| (p.name, p.tensor))
+                .collect::<BTreeMap<_, _>>();
+            Ok((loss, grads))
+        }
+
+        fn grad_of(
+            &self,
+            grads: &Self::GradStore,
+            name: &str,
+            _tensor: &MetaTensor,
+        ) -> Result<Option<MetaTensor>> {
+            Ok(grads.get(name).cloned())
+        }
+
+        fn checkpointed<F>(&self, body: F) -> Result<MetaTensor>
+        where
+            F: FnOnce() -> Result<MetaTensor>,
+        {
+            self.with_op_mode(OpMode::Composable, body)
+        }
+    }
+
+    impl Flux3TrainBackend for MetaBackend {
+        fn sqr(&self, x: &MetaTensor) -> Result<MetaTensor> {
+            Ok(x.clone())
+        }
+
+        fn mean_all(&self, x: &MetaTensor) -> Result<MetaTensor> {
+            Ok(MetaTensor {
+                dims: vec![1],
+                dtype: x.dtype,
             })
         }
     }
@@ -1218,5 +1302,143 @@ mod tests {
             |_| {},
         )
         .is_err());
+    }
+
+    struct MetaTrainModel {
+        dit: Flux3Dit<MetaBackend>,
+        updates_seen: Vec<Vec<String>>,
+    }
+
+    impl ParameterSet<MetaBackend> for MetaTrainModel {
+        fn named_params(&self) -> Vec<TrainableParam<MetaTensor>> {
+            vec![
+                TrainableParam {
+                    name: "content_mode_blocks.image.0.q_proj.lora_A.weight".into(),
+                    tensor: MetaTensor {
+                        dims: vec![4, 128],
+                        dtype: DType::F32,
+                    },
+                },
+                TrainableParam {
+                    name: "content_mode_blocks.image.0.q_proj.lora_B.weight".into(),
+                    tensor: MetaTensor {
+                        dims: vec![128, 4],
+                        dtype: DType::F32,
+                    },
+                },
+            ]
+        }
+
+        fn update_params(&mut self, updates: &[(&str, MetaTensor)]) -> Result<()> {
+            self.updates_seen
+                .push(updates.iter().map(|(k, _)| (*k).to_string()).collect());
+            Ok(())
+        }
+    }
+
+    impl Flux3TrainModel<MetaBackend> for MetaTrainModel {
+        fn dit(&self) -> &Flux3Dit<MetaBackend> {
+            &self.dit
+        }
+    }
+
+    #[test]
+    fn training_forward_and_loss_contract_uses_composable_mode_and_refuses_invalid_inputs() {
+        let backend = MetaBackend::default();
+        let base_cfg = tiny_cfg(false);
+        let dit = meta_dit(backend.clone(), &base_cfg, DType::BF16);
+        let flow_dit = meta_dit(backend.clone(), &tiny_cfg(true), DType::BF16);
+
+        let clean = MetaTensor {
+            dims: vec![6, 16],
+            dtype: DType::F32,
+        };
+        let noise = MetaTensor {
+            dims: vec![6, 16],
+            dtype: DType::F32,
+        };
+        let bad_shape = MetaTensor {
+            dims: vec![4, 16],
+            dtype: DType::F32,
+        };
+        assert!(training::flow_match_pair(&backend, &clean, &bad_shape, 0.5).is_err());
+        assert!(training::flow_match_pair(&backend, &clean, &noise, f32::NAN).is_err());
+        let (x_t, target) = training::flow_match_pair(&backend, &clean, &noise, 0.5).unwrap();
+        assert_eq!(x_t.dims, vec![6, 16]);
+        assert_eq!(target.dims, vec![6, 16]);
+
+        let txt = MetaTensor {
+            dims: vec![3, 64],
+            dtype: DType::BF16,
+        };
+        let ids_txt = vec![[0.0; 4]; 3];
+        let ids_img = vec![[0.0; 4]; 6];
+        let sample = [SampleTokens {
+            text: &txt,
+            text_ids: &ids_txt,
+            image: &x_t,
+            image_ids: &ids_img,
+            image_cond: None,
+            timestep: 0.5,
+            target_timestep: None,
+        }];
+
+        // Inference `forward` stays Fused; `forward_training` enters `OpMode::Composable` and restores.
+        assert_eq!(backend.current_op_mode(), OpMode::Fused);
+        let _pred = dit.forward(&sample).unwrap();
+        let attn_count_after_infer = backend.attn_modes.borrow().len();
+        assert!(backend
+            .attn_modes
+            .borrow()
+            .iter()
+            .all(|&m| m == OpMode::Fused));
+
+        let _pred_train = dit.forward_training(&sample).unwrap();
+        assert_eq!(backend.current_op_mode(), OpMode::Fused);
+        let modes = backend.attn_modes.borrow();
+        assert!(modes.len() > attn_count_after_infer);
+        assert!(modes[attn_count_after_infer..]
+            .iter()
+            .all(|&m| m == OpMode::Composable));
+        drop(modes);
+
+        // Flow-map checkpoints cannot be trained.
+        assert!(flow_dit.forward_training(&sample).is_err());
+        assert_eq!(backend.current_op_mode(), OpMode::Fused);
+
+        // Loss contract checks.
+        for bad_weight in [-0.5_f32, f32::NAN, f32::INFINITY] {
+            assert!(training::flow_matching_loss(&dit, &sample, &target, bad_weight).is_err());
+        }
+        assert!(training::flow_matching_loss(&dit, &sample, &bad_shape, 1.0).is_err());
+        let loss_tensor = training::flow_matching_loss(&dit, &sample, &target, 1.0).unwrap();
+        assert_eq!(loss_tensor.dims, vec![1]);
+        assert_eq!(loss_tensor.dtype, DType::F32);
+
+        // Full generic loss_and_grads seam passes ParameterSet updates and retrieves grads.
+        let mut model = MetaTrainModel {
+            dit,
+            updates_seen: Vec::new(),
+        };
+        assert!(training::flow_matching_loss_and_grads(
+            &backend, &mut model, &sample, &target, -1.0
+        )
+        .is_err());
+        let (scalar_loss, grads) =
+            training::flow_matching_loss_and_grads(&backend, &mut model, &sample, &target, 1.0)
+                .unwrap();
+        assert_eq!(scalar_loss, 1.0);
+        // Forward substitution + post-step restore both visited update_params.
+        assert_eq!(model.updates_seen.len(), 2);
+        assert_eq!(backend.current_op_mode(), OpMode::Fused);
+        let a_grad = backend
+            .grad_of(
+                &grads,
+                "content_mode_blocks.image.0.q_proj.lora_A.weight",
+                &clean,
+            )
+            .unwrap()
+            .expect("lora_A grad present");
+        assert_eq!(a_grad.dims, vec![4, 128]);
     }
 }

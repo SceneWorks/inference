@@ -67,6 +67,162 @@
       ]
     },
     {
+      "package": "candle-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "training_parity::shared_adamw_matches_torch_on_identical_source_gradients",
+      "source": "crates/media/candle-gen/candle-gen-flux3/tests/training_parity.rs",
+      "reason": "Two-step shared AdamW update parity over identical source-oracle FLUX3 gradients across all 108 LoRA factors.",
+      "platforms": [
+        "darwin",
+        "linux",
+        "win32"
+      ]
+    },
+    {
+      "package": "candle-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "training_checkpoint::real_saved_checkpoint_resumes_optimizer_then_adapter_reloads_with_effect_and_zero_identity",
+      "source": "crates/media/candle-gen/candle-gen-flux3/tests/training_checkpoint.rs",
+      "reason": "Saves full FLUX3 training checkpoint after step 0, resumes optimizer state for next step vs uninterrupted execution, and validates reloaded adapter effect and zero-scale identity.",
+      "platforms": [
+        "darwin",
+        "linux",
+        "win32"
+      ]
+    },
+    {
+      "package": "candle-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "training_checkpoint::interrupted_gradient_accumulation_is_saved_and_resumed_without_reset",
+      "source": "crates/media/candle-gen/candle-gen-flux3/tests/training_checkpoint.rs",
+      "reason": "Verifies mid-accumulation FLUX3 checkpoint save and resume preserves pending gradients cleanly across next optimizer step while refusing identity mismatches.",
+      "platforms": [
+        "darwin",
+        "linux",
+        "win32"
+      ]
+    },
+    {
+      "package": "candle-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "training_checkpoint::mismatched_identity_and_corrupted_state_are_refused_before_mutating_factors",
+      "source": "crates/media/candle-gen/candle-gen-flux3/tests/training_checkpoint.rs",
+      "reason": "Verifies FLUX3 resume refuses dataset/LR/policy mismatches and corrupted checkpoint digests before touching model factors or optimizer moments.",
+      "platforms": [
+        "darwin",
+        "linux",
+        "win32"
+      ]
+    },
+    {
+      "package": "candle-gen-flux3",
+      "kind": "lib",
+      "target": "candle_gen_flux3",
+      "test": "training::runner::tests::each_workflow_steps_exactly_the_factors_its_native_graph_reaches",
+      "source": "crates/media/candle-gen/candle-gen-flux3/src/training/runner.rs",
+      "reason": "Proves Workflow::Captioned vs Workflow::PairedEdit trains and steps exactly the reachable FLUX3 LoRA factors on the backend-generic graph.",
+      "platforms": [
+        "darwin",
+        "linux",
+        "win32"
+      ]
+    },
+    {
+      "package": "candle-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "dit_parity::single_sample_forward_matches_upstream_in_fp32",
+      "source": "crates/media/candle-gen/candle-gen-flux3/tests/dit_parity.rs",
+      "reason": "Tiny source-derived FLUX3 DiT F32 single-sample forward pass parity against pinned upstream velocity golden.",
+      "platforms": [
+        "darwin",
+        "linux",
+        "win32"
+      ]
+    },
+    {
+      "package": "candle-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "dit_parity::two_sample_pack_matches_upstream_in_fp32",
+      "source": "crates/media/candle-gen/candle-gen-flux3/tests/dit_parity.rs",
+      "reason": "Tiny source-derived FLUX3 DiT F32 two-sample packed forward pass parity confirming per-sample isolation against upstream golden.",
+      "platforms": [
+        "darwin",
+        "linux",
+        "win32"
+      ]
+    },
+    {
+      "package": "candle-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "dit_parity::single_sample_forward_matches_upstream_in_bf16",
+      "source": "crates/media/candle-gen/candle-gen-flux3/tests/dit_parity.rs",
+      "reason": "Tiny source-derived FLUX3 DiT BF16 single-sample forward pass parity against upstream BF16-autocast golden on host device.",
+      "platforms": [
+        "darwin",
+        "linux",
+        "win32"
+      ]
+    },
+    {
+      "package": "candle-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "dit_parity::ordered_reference_edits_match_frozen_source",
+      "source": "crates/media/candle-gen/candle-gen-flux3/tests/dit_parity.rs",
+      "reason": "FLUX3 ordered reference edit conditioning and CFG/flow-map forward parity against frozen upstream reference goldens.",
+      "platforms": [
+        "darwin",
+        "linux",
+        "win32"
+      ]
+    },
+    {
+      "package": "candle-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "dit_parity::base_cfg_and_explicit_adapter_identity_match_frozen_source",
+      "source": "crates/media/candle-gen/candle-gen-flux3/tests/dit_parity.rs",
+      "reason": "FLUX3 undistilled base CFG DiT forward and explicit zero-scale adapter identity parity against frozen upstream source golden.",
+      "platforms": [
+        "darwin",
+        "linux",
+        "win32"
+      ]
+    },
+    {
+      "package": "candle-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "e2e_parity::generate_matches_upstream_from_injected_noise",
+      "source": "crates/media/candle-gen/candle-gen-flux3/tests/e2e_parity.rs",
+      "reason": "FLUX3 end-to-end F32 text-encode, Euler flow-map denoise, and AE decode parity against upstream injected-noise golden.",
+      "platforms": [
+        "darwin",
+        "linux",
+        "win32"
+      ]
+    },
+    {
+      "package": "candle-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "e2e_parity::bf16_release_policy_matches_upstream_autocast_loop",
+      "source": "crates/media/candle-gen/candle-gen-flux3/tests/e2e_parity.rs",
+      "reason": "FLUX3 end-to-end BF16 release autocast sampling loop parity against frozen upstream BF16 trajectory on host device.",
+      "platforms": [
+        "darwin",
+        "linux",
+        "win32"
+      ]
+    },
+    {
       "package": "candle-gen-iris",
       "kind": "test",
       "target": "integration",
@@ -1227,6 +1383,127 @@
       "test": "training::trainer::tests::trained_export_loads_through_the_public_base_provider_and_changes_generation",
       "source": "crates/media/mlx-gen/mlx-gen-flux3/src/training/trainer.rs",
       "reason": "Five model-training microsteps, export/reload, then three three-step renders compare bare/adapted/zero-scale public provider output and all 54 applied projections.",
+      "platforms": [
+        "darwin"
+      ]
+    },
+    {
+      "package": "mlx-gen-flux3",
+      "kind": "lib",
+      "target": "mlx_gen_flux3",
+      "test": "training::trainer::tests::each_workflow_steps_exactly_the_factors_its_graph_reaches",
+      "source": "crates/media/mlx-gen/mlx-gen-flux3/src/training/trainer.rs",
+      "reason": "Proves Workflow::Captioned vs Workflow::PairedEdit trains and steps exactly the reachable FLUX3 LoRA factors on the backend-generic MLX graph.",
+      "platforms": [
+        "darwin"
+      ]
+    },
+    {
+      "package": "mlx-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "training_parity::corrected_adamw_matches_identical_torch_gradients",
+      "source": "crates/media/mlx-gen/mlx-gen-flux3/tests/training_parity.rs",
+      "reason": "Two-step MLX SourceAdamW update parity over identical source-oracle FLUX3 gradients across all 108 LoRA factors.",
+      "platforms": [
+        "darwin"
+      ]
+    },
+    {
+      "package": "mlx-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "training_checkpoint::saved_checkpoint_resumes_corrected_optimizer_and_adapter_reloads_with_effect",
+      "source": "crates/media/mlx-gen/mlx-gen-flux3/tests/training_checkpoint.rs",
+      "reason": "Saves full FLUX3 training checkpoint on MLX, resumes optimizer state for next step vs uninterrupted execution, and validates reloaded adapter effect and zero-scale identity.",
+      "platforms": [
+        "darwin"
+      ]
+    },
+    {
+      "package": "mlx-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "training_checkpoint::partial_accumulation_roundtrips_and_identity_mismatch_refuses_without_reset",
+      "source": "crates/media/mlx-gen/mlx-gen-flux3/tests/training_checkpoint.rs",
+      "reason": "Verifies mid-accumulation MLX FLUX3 checkpoint save and resume preserves pending gradients across next optimizer step and refuses identity/policy mismatches.",
+      "platforms": [
+        "darwin"
+      ]
+    },
+    {
+      "package": "mlx-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "dit_parity::single_sample_forward_matches_upstream_in_fp32",
+      "source": "crates/media/mlx-gen/mlx-gen-flux3/tests/dit_parity.rs",
+      "reason": "Tiny source-derived MLX FLUX3 DiT F32 single-sample forward pass parity against pinned upstream velocity golden.",
+      "platforms": [
+        "darwin"
+      ]
+    },
+    {
+      "package": "mlx-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "dit_parity::two_sample_pack_matches_upstream_in_fp32",
+      "source": "crates/media/mlx-gen/mlx-gen-flux3/tests/dit_parity.rs",
+      "reason": "Tiny source-derived MLX FLUX3 DiT F32 two-sample packed forward pass parity confirming per-sample isolation against upstream golden.",
+      "platforms": [
+        "darwin"
+      ]
+    },
+    {
+      "package": "mlx-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "dit_parity::single_sample_forward_matches_upstream_in_bf16",
+      "source": "crates/media/mlx-gen/mlx-gen-flux3/tests/dit_parity.rs",
+      "reason": "Tiny source-derived MLX FLUX3 DiT BF16 single-sample forward pass parity against upstream BF16-autocast golden.",
+      "platforms": [
+        "darwin"
+      ]
+    },
+    {
+      "package": "mlx-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "dit_parity::ordered_reference_edits_match_frozen_source",
+      "source": "crates/media/mlx-gen/mlx-gen-flux3/tests/dit_parity.rs",
+      "reason": "MLX FLUX3 ordered reference edit conditioning and CFG/flow-map forward parity against frozen upstream reference goldens.",
+      "platforms": [
+        "darwin"
+      ]
+    },
+    {
+      "package": "mlx-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "dit_parity::base_cfg_and_explicit_adapter_identity_match_frozen_source",
+      "source": "crates/media/mlx-gen/mlx-gen-flux3/tests/dit_parity.rs",
+      "reason": "MLX FLUX3 undistilled base CFG DiT forward and explicit zero-scale adapter identity parity against frozen upstream source golden.",
+      "platforms": [
+        "darwin"
+      ]
+    },
+    {
+      "package": "mlx-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "e2e_parity::generate_matches_upstream_from_injected_noise",
+      "source": "crates/media/mlx-gen/mlx-gen-flux3/tests/e2e_parity.rs",
+      "reason": "MLX FLUX3 end-to-end F32 text-encode, Euler flow-map denoise, and AE decode parity against upstream injected-noise golden.",
+      "platforms": [
+        "darwin"
+      ]
+    },
+    {
+      "package": "mlx-gen-flux3",
+      "kind": "test",
+      "target": "integration",
+      "test": "e2e_parity::bf16_release_policy_matches_upstream_autocast_loop",
+      "source": "crates/media/mlx-gen/mlx-gen-flux3/tests/e2e_parity.rs",
+      "reason": "MLX FLUX3 end-to-end BF16 release autocast sampling loop parity against frozen upstream BF16 trajectory.",
       "platforms": [
         "darwin"
       ]

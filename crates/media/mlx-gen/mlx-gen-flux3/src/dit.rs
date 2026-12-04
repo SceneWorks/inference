@@ -2,7 +2,9 @@
 //! over the single backend-generic [`gen_model_flux3::Flux3Dit`] graph (`SGA Pilot B`, `SW-7024`).
 
 use gen_core_flux3::{rope_cos_sin, DitConfig, TIMESTEP_EMBED_DIM, TIMESTEP_MAX_PERIOD};
-use gen_model_flux3::{check_ref_time_pair, BlockParts, Flux3Backend, Flux3DitParts, MlpParts};
+use gen_model_flux3::{
+    check_ref_time_pair, BlockParts, Flux3Backend, Flux3DitParts, Flux3TrainBackend, MlpParts,
+};
 use mlx_gen::backend::{from_mlx_dtype, to_mlx_dtype, MlxLayerBackend};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -21,6 +23,19 @@ pub type SampleTokens<'a> = gen_model_flux3::SampleTokens<'a, Array>;
 pub(crate) struct MlxFlux3Backend(pub MlxLayerBackend);
 
 gen_backend::delegate_layer_backend!(MlxFlux3Backend => MlxLayerBackend);
+gen_backend::delegate_autodiff_backend!(MlxFlux3Backend => MlxLayerBackend);
+
+impl Flux3TrainBackend for MlxFlux3Backend {
+    #[inline]
+    fn sqr(&self, x: &Array) -> Result<Array> {
+        Ok(x.square()?)
+    }
+
+    #[inline]
+    fn mean_all(&self, x: &Array) -> Result<Array> {
+        Ok(x.mean(None)?)
+    }
+}
 
 fn with_i32_spans<R>(spans: &[(usize, usize)], f: impl FnOnce(&[(i32, i32)]) -> R) -> R {
     let mut stack = [(0i32, 0i32); 8];
@@ -325,6 +340,12 @@ impl Flux3Dit {
     /// Velocity prediction for the image tokens of every sample, `[Σ Ni, image_in_channels]`.
     pub fn forward(&self, samples: &[SampleTokens<'_>]) -> Result<Array> {
         self.0.forward(samples)
+    }
+
+    /// Differentiable training forward pass under [`gen_backend::OpMode::Composable`]
+    /// (`WGT-4`: single shared graph).
+    pub fn forward_training(&self, samples: &[SampleTokens<'_>]) -> Result<Array> {
+        self.0.forward_training(samples)
     }
 
     /// As [`Self::forward`] with optional Perturbed-Attention Guidance over `flux3_blocks`.

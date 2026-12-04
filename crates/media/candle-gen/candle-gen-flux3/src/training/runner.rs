@@ -357,8 +357,12 @@ impl SourceTrainingSession for CandleSession {
                 let noise = Tensor::from_vec(data, example.latent.shape(), &Device::Cpu)?
                     .to_device(self.graph.dit.device())?;
                 let clean = example.latent.to_device(self.graph.dit.device())?;
-                let image = ((clean.clone() * (1.0 - sigma) as f64)? + (&noise * sigma as f64)?)?;
-                let target = noise.sub(&clean)?;
+                let (image, target) = gen_model_flux3::flow_match_pair(
+                    self.graph.dit.inner().backend(),
+                    &clean,
+                    &noise,
+                    sigma,
+                )?;
                 let mut caption = NativeRng::keyed(self.seed, "caption-dropout", stream);
                 let choice = caption_choice(
                     caption.uniform(),
@@ -399,14 +403,15 @@ impl SourceTrainingSession for CandleSession {
                     .weighting
                     .loss_weight(sigma)
                     .map_err(Error::from)?;
-                let loss = self.graph.loss(&samples, &target, weight as f64)?;
                 // Source Accelerator.backward: divide by CONFIGURED N, including short tails.
                 let scale =
                     gen_core_flux3::training::policy::accumulation_loss_scale(self.accumulation)
                         .map_err(Error::from)?
                         / indices.len() as f32;
-                let gradients = (&loss * scale as f64)?.backward()?;
-                raw_loss += loss.to_scalar::<f32>()? / indices.len() as f32;
+                let (scaled_loss, gradients) =
+                    self.graph
+                        .loss_and_grads(&samples, &target, weight * scale)?;
+                raw_loss += scaled_loss / scale / indices.len() as f32;
                 accumulate_grads(&mut self.pending, gradients, &vars)?;
             }
             check(flag)?;

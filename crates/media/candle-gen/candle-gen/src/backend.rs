@@ -5,10 +5,11 @@
 //! `AttentionOp::attend_bhsd_budgeted`, and bit-identical F32 LayerNorm / patchify semantics.
 
 use gen_backend::{
-    promote_dtype, ActivationKind, ConvLayout, DType, LayerBackend, NormDtype, OpMode, PatchOrder,
-    RopeDtype, RopeStyle, RotationAxes, TensorBackend,
+    promote_dtype, ActivationKind, AutodiffBackend, ConvLayout, DType, LayerBackend, NormDtype,
+    OpMode, ParameterSet, PatchOrder, RopeDtype, RopeStyle, RotationAxes, TensorBackend,
 };
 
+use crate::candle_core::backprop::GradStore;
 use crate::candle_core::{DType as CandleDType, Device, Tensor, D};
 use crate::candle_layers::adapt::AdaptLinear;
 use crate::candle_layers::attention::AttentionOp;
@@ -489,6 +490,46 @@ impl LayerBackend for CandleLayerBackend {
             rot_dims,
             dtype,
         )?)
+    }
+}
+
+impl AutodiffBackend for CandleLayerBackend {
+    type GradStore = GradStore;
+
+    fn compute_loss_and_grads<M: ParameterSet<Self>, F>(
+        &self,
+        model: &mut M,
+        mut loss_fn: F,
+    ) -> Result<(f32, Self::GradStore)>
+    where
+        F: FnMut(&Self, &M) -> Result<Tensor>,
+    {
+        let loss = self.with_op_mode(OpMode::Composable, || loss_fn(self, model))?;
+        let grads = loss.backward()?;
+        let loss_f32 = if loss.dtype() == CandleDType::F32 {
+            loss
+        } else {
+            loss.to_dtype(CandleDType::F32)?
+        };
+        Ok((loss_f32.to_scalar::<f32>()?, grads))
+    }
+
+    #[inline]
+    fn grad_of(
+        &self,
+        grads: &Self::GradStore,
+        _name: &str,
+        tensor: &Tensor,
+    ) -> Result<Option<Tensor>> {
+        Ok(grads.get(tensor).cloned())
+    }
+
+    #[inline]
+    fn checkpointed<F>(&self, body: F) -> Result<Tensor>
+    where
+        F: FnOnce() -> Result<Tensor>,
+    {
+        self.with_op_mode(OpMode::Composable, body)
     }
 }
 
