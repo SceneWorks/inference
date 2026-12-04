@@ -843,6 +843,136 @@ fn a_lookup_table_is_never_loaded() {
     }
 }
 
+/// The shape the published checkpoint gives the tensor `name`, of a layer or a vision block by its
+/// name within it.
+#[cfg(unix)]
+fn published_shape(name: &str) -> Vec<u64> {
+    let (head, tail) = name.rsplit_once('.').unwrap();
+    let bias = tail == "bias";
+    let shape: &[u64] = match head {
+        "lm_head" | "model.language_model.embed_tokens" => &[248_320, 2048],
+        "mlp.experts" if tail == "gate_up_proj" => &[256, 1024, 2048],
+        "mlp.experts" => &[256, 2048, 512],
+        "mlp.gate" => &[256, 2048],
+        "mlp.shared_expert.down_proj" => &[2048, 512],
+        "mlp.shared_expert.gate_proj" | "mlp.shared_expert.up_proj" => &[512, 2048],
+        "mlp.shared_expert_gate" => &[1, 2048],
+        "linear_attn" => &[32],
+        "linear_attn.in_proj_a" | "linear_attn.in_proj_b" => &[32, 2048],
+        "linear_attn.in_proj_qkv" => &[8192, 2048],
+        "linear_attn.in_proj_z" => &[4096, 2048],
+        "linear_attn.conv1d" => &[8192, 1, 4],
+        "linear_attn.norm" => &[128],
+        "linear_attn.out_proj" => &[2048, 4096],
+        "self_attn.indexer.index_qk_proj" => &[640, 2048],
+        "self_attn.indexer.k_layernorm" | "self_attn.indexer.q_layernorm" => &[128],
+        "self_attn.k_norm" | "self_attn.q_norm" => &[256],
+        "self_attn.k_proj" | "self_attn.v_proj" => &[512, 2048],
+        "self_attn.o_proj" => &[2048, 4096],
+        "self_attn.q_proj" => &[8192, 2048],
+        "ple.conv1d" => &[8192, 1, 4],
+        "ple.key_proj" => &[8192, 2048],
+        "ple.value_proj" => &[2048, 2048],
+        "ple.norm_conv" | "ple.norm_key" | "ple.norm_query" => &[8192],
+        "attn.proj" => &[1152, 1152],
+        "attn.qkv" => &[3456, 1152],
+        "mlp.linear_fc1" => &[4304, 1152],
+        "mlp.linear_fc2" => &[1152, 4304],
+        "norm1" | "norm2" | "model.visual.merger.norm" => &[1152],
+        "model.visual.merger.linear_fc1" => &[4608, 4608],
+        "model.visual.merger.linear_fc2" => &[2048, 4608],
+        "model.visual.patch_embed.proj" => &[1152, 3, 2, 16, 16],
+        "model.visual.pos_embed" => &[2304, 1152],
+        _ if head.ends_with("block_inject_weight") => &[4, 8192],
+        _ if head.ends_with("input_mix_weight_down") => &[256, 8192],
+        _ if head.ends_with("input_mix_weight_up") => &[8192, 256],
+        _ if head.ends_with("hc_norm") => &[8192],
+        _ => panic!("{name}"),
+    };
+    shape[..if bias { 1 } else { shape.len() }].to_vec()
+}
+
+/// The published checkpoint as far as its admission reads it: the config, and the header of every
+/// tensor over a hole in a sparse file. It leaves out the MTP head, which only a load that drafts
+/// with it holds. The names are the tiny checkpoint's, whose layers alternate the same way.
+#[cfg(unix)]
+fn published_headers() -> tempfile::TempDir {
+    use std::io::Write;
+    let (dir, tiny) = taken_apart();
+    std::fs::copy(testdata("config.json"), dir.path().join("config.json")).unwrap();
+    let (mut header, mut end) = (serde_json::Map::new(), 0);
+    let mut put = |name: String, shape: Vec<u64>| {
+        let start = end;
+        end += 2 * shape.iter().product::<u64>();
+        header.insert(
+            name,
+            json!({"dtype": "BF16", "shape": shape, "data_offsets": [start, end]}),
+        );
+    };
+    for name in tiny.keys() {
+        let numbered = ["model.language_model.layers.", "model.visual.blocks."]
+            .into_iter()
+            .find_map(|stack| {
+                let (index, part) = name.strip_prefix(stack)?.split_once('.')?;
+                Some((stack, index.parse::<usize>().unwrap(), part))
+            });
+        match numbered {
+            _ if name.starts_with("mtp.") => {}
+            Some((_, _, part)) if part.starts_with("ple.ple_embedding.") => {}
+            None => put(name.clone(), published_shape(name)),
+            Some((_, _, part)) if part.starts_with("ple.") => {
+                put(name.clone(), published_shape(part));
+            }
+            Some(("model.visual.blocks.", 0, part)) => {
+                for block in 0..27 {
+                    let name = format!("model.visual.blocks.{block}.{part}");
+                    put(name, published_shape(part));
+                }
+            }
+            Some((stack @ "model.language_model.layers.", kind @ (0 | 3), part)) => {
+                for layer in (0..40).filter(|layer| (layer % 4 == 3) == (kind == 3)) {
+                    put(format!("{stack}{layer}.{part}"), published_shape(part));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    put(
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight".into(),
+        vec![1 << 36, 8],
+    );
+    let header = serde_json::Value::from(header).to_string();
+    let mut file = std::fs::File::create(dir.path().join("model.safetensors")).unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes())
+        .unwrap();
+    file.write_all(header.as_bytes()).unwrap();
+    file.set_len(8 + header.len() as u64 + end).unwrap();
+    dir
+}
+
+/// The published model is admitted at what it holds, its weights without the lookup table, plus the
+/// headroom that covers the copies a load makes of one layer's experts and of the vision tower.
+#[cfg(unix)]
+#[test]
+fn the_published_checkpoint_is_admitted_at_its_weights_without_the_table() {
+    const WEIGHTS: u64 = 70_968_356_576;
+    const LAYER_EXPERTS: u64 = 1_610_612_736;
+    const VISION_TOWER: u64 = 893_142_496;
+    let dir = published_headers();
+    let price = LlamaProvider::load_memory_estimate(&spec_at(dir.path(), None), true).unwrap();
+    let mut header = [0; 8];
+    let mut file = std::fs::File::open(dir.path().join("model.safetensors")).unwrap();
+    std::io::Read::read_exact(&mut file, &mut header).unwrap();
+    assert_eq!(
+        price.payload_bytes,
+        8 + u64::from_le_bytes(header) + WEIGHTS
+    );
+    let device = price.device_required_bytes.unwrap();
+    println!("{} bytes held, {device} admitted", price.payload_bytes);
+    assert!(device > WEIGHTS + LAYER_EXPERTS + 2 * VISION_TOWER);
+    assert!(device < WEIGHTS / 4 * 5 + (1 << 30), "{device}");
+}
+
 /// And it decodes: the rows it reads are holes, so the reply is that of a small table of zeros.
 #[cfg(unix)]
 #[test]

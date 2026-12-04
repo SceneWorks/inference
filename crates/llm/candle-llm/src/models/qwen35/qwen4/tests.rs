@@ -252,37 +252,39 @@ fn rewritten(
     (dir, weights)
 }
 
-/// transformers saves a fine-tuned model with one tensor per expert and projection.
+/// What transformers saves of a fine-tuned model: one tensor per expert and projection.
+fn one_tensor_per_expert(tensors: &mut HashMap<String, Tensor>) {
+    let fused: Vec<String> = tensors
+        .keys()
+        .filter(|name| name.contains(".mlp.experts."))
+        .cloned()
+        .collect();
+    assert_eq!(fused.len(), 2 * 9);
+    for name in fused {
+        let tensor = tensors.remove(&name).unwrap();
+        let (stem, projection) = name.rsplit_once('.').unwrap();
+        for expert in 0..4 {
+            let one = tensor.get(expert).unwrap();
+            let mut put = |projection: &str, t: Tensor| {
+                let name = format!("{stem}.{expert}.{projection}.weight");
+                tensors.insert(name, t.force_contiguous().unwrap());
+            };
+            match projection {
+                "down_proj" => put("down_proj", one),
+                _ => {
+                    put("gate_proj", one.narrow(0, 0, 16).unwrap());
+                    put("up_proj", one.narrow(0, 16, 16).unwrap());
+                }
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_checkpoint_with_one_tensor_per_expert_is_the_same_model() {
     let (_guard, device) = proof_device();
-    let (_dir, weights) = rewritten(&device, |tensors| {
-        let fused: Vec<String> = tensors
-            .keys()
-            .filter(|name| name.contains(".mlp.experts."))
-            .cloned()
-            .collect();
-        assert_eq!(fused.len(), 2 * 9);
-        for name in fused {
-            let tensor = tensors.remove(&name).unwrap();
-            let (stem, projection) = name.rsplit_once('.').unwrap();
-            for expert in 0..4 {
-                let one = tensor.get(expert).unwrap();
-                let mut put = |projection: &str, t: Tensor| {
-                    let name = format!("{stem}.{expert}.{projection}.weight");
-                    tensors.insert(name, t.force_contiguous().unwrap());
-                };
-                match projection {
-                    "down_proj" => put("down_proj", one),
-                    _ => {
-                        put("gate_proj", one.narrow(0, 0, 16).unwrap());
-                        put("up_proj", one.narrow(0, 16, 16).unwrap());
-                    }
-                }
-            }
-        }
-    });
+    let (_dir, weights) = rewritten(&device, one_tensor_per_expert);
     let model = model(&weights, DType::F32);
     let reference = reference();
     let tokens = ids_of(&reference, "long");
@@ -333,6 +335,29 @@ fn the_embedding_gives_the_same_rows_from_system_memory() {
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::the_embedding_gives_the_same_rows_from_system_memory");
+}
+
+/// The experts are nine tenths of the published checkpoint and the model holds copies of them, so a
+/// load frees each layer's once the layer is built.
+#[test]
+fn a_load_frees_the_expert_tensors_it_copied() {
+    let sources = |weights: &Weights| {
+        let decoder =
+            |name: &&str| name.contains("language_model") && name.contains(".mlp.experts.");
+        weights.keys().filter(decoder).count()
+    };
+    let fused = |_: &mut HashMap<String, Tensor>| {};
+    for (per_layer, edit) in [
+        (2, &fused as &dyn Fn(&mut HashMap<String, Tensor>)),
+        (3 * 4, &one_tensor_per_expert),
+    ] {
+        let (_dir, mut weights) = rewritten(&Device::Cpu, edit);
+        assert_eq!(sources(&weights), 8 * per_layer);
+        let prefix = "model.language_model";
+        let cfg = tiny_config();
+        Qwen35Model::from_weights_format_consuming(&mut weights, prefix, cfg, None).unwrap();
+        assert_eq!(sources(&weights), 0);
+    }
 }
 
 /// Returning to an earlier position restores everything a draft changed: the n-gram history, the
