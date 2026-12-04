@@ -579,7 +579,8 @@ fn price_source_rows(
 /// tensors (E6, sc-24140): exactly the tensors the loader stores in `format`, chosen by the
 /// loader's own rule — for a `CausalLm` the layer projections
 /// ([`quantizes_layer_tensor`](crate::models::llama::quantizes_layer_tensor) under
-/// [`decoder_root`](crate::models::llama::decoder_root)) and, under NVFP4, the head; for the
+/// [`decoder_root`](crate::models::llama::decoder_root)) and the head
+/// ([`head_source_key`](crate::models::llama::head_source_key)) under NVFP4 or stored packed; for the
 /// qwen3_5 hybrid [`quantizes_tensor`](crate::models::qwen35::quantizes_tensor) over the decoder
 /// and a configured MTP, and the head under every format — each at the bytes the quantizer
 /// allocates for its shape ([`CopyFormat::projection_bytes`]). A tied head is quantized from a
@@ -616,10 +617,6 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                 let Some((_, layer, suffix)) = split_layer_key(key) else {
                     continue;
                 };
-                let fused = matches!(
-                    suffix,
-                    "self_attn.qkv_proj.weight" | "mlp.gate_up_proj.weight"
-                );
                 // A stored GGML block tensor (a prepared Q4 / Q8 snapshot, sc-19375) is rebuilt
                 // as `QTensor`s on the device — a fused one part by part — while its source
                 // bytes stay on the host ([`stored_block_bytes`]).
@@ -629,11 +626,9 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                 );
                 let stem = key.strip_suffix(".weight").unwrap_or(key);
                 if let (None, Some(scales)) = (stored, tensors.get(&format!("{stem}.scales"))) {
-                    // A fused triple is refused by the loader; an unfused one is repacked.
-                    if !fused {
-                        let biases = tensors.get(&format!("{stem}.biases"));
-                        add(affine_q8_repack_bytes(format, tensor, scales, biases)?)?;
-                    }
+                    // Repacked whole, a fused `qkv_proj` / `gate_up_proj` included.
+                    let biases = tensors.get(&format!("{stem}.biases"));
+                    add(affine_q8_repack_bytes(format, tensor, scales, biases)?)?;
                     continue;
                 }
                 let Some((rows, cols)) = stored
@@ -677,17 +672,28 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                     add(format.projection_bytes(part, cols)?)?;
                 }
             }
-            // `CausalLm` quantizes its head only under NVFP4; a tied head from the embedding.
-            if format == CopyFormat::Nvfp4 {
-                let head = if cfg.tie_word_embeddings {
-                    format!("{root}.embed_tokens.weight")
-                } else {
-                    "lm_head.weight".to_string()
-                };
-                if let Some((rows, cols)) = tensors.get(&head).and_then(TensorHeader::dims2) {
+            // `CausalLm` quantizes a dense head only under NVFP4, and repacks one stored as an
+            // affine triple or as GGML blocks; a tied head is built from the embedding.
+            let head = llama::head_source_key(cfg, |key| tensors.contains_key(key));
+            if let Some((head, tensor)) = tensors.get_key_value(&head) {
+                let stem = head.strip_suffix(".weight").unwrap_or(head);
+                if let Some(scales) = tensors.get(&format!("{stem}.scales")) {
+                    let biases = tensors.get(&format!("{stem}.biases"));
+                    add(affine_q8_repack_bytes(format, tensor, scales, biases)?)?;
+                } else if let Some((dtype, rows, cols)) =
+                    crate::primitives::quant::ggml_block_storage(
+                        tensor.dtype == "U8",
+                        &tensor.shape,
+                    )
+                {
+                    add(ggml_device_bytes(
+                        (rows as u64).checked_mul(cols as u64)?,
+                        dtype,
+                    )?)?;
+                } else if let (CopyFormat::Nvfp4, Some((rows, cols))) = (format, tensor.dims2()) {
                     // A tied head is a copy; the embedding itself stays dense.
                     if !cfg.tie_word_embeddings && !format.keeps_dense(rows, cols) {
-                        consumed.insert("lm_head.weight");
+                        consumed.insert(head.as_str());
                     }
                     add(format.projection_bytes(rows, cols)?)?;
                 }

@@ -369,7 +369,9 @@ mod tests {
                         .is_none()
                 );
                 // The generic closure API must retain its actual custom math;
-                // it is deliberately not routed through the standard owner.
+                // it is deliberately not routed through the standard owner. The
+                // closure stays on the tape: a detached one is replaced by the
+                // composable softmax so that gradients survive.
                 let custom =
                     with_training_attention_mode(TrainingAttentionMode::Reference, || {
                         crate::fused_attention::training_sdpa_budgeted_bhsd(
@@ -378,7 +380,7 @@ mod tests {
                             &vr,
                             scale,
                             None,
-                            |scores| scores.zeros_like(),
+                            |scores| scores * 0.,
                             budget,
                         )
                     })?;

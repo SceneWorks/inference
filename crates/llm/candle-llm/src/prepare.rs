@@ -260,6 +260,20 @@ fn prepare_hf(spec: &PrepareSpec, quantize_remaining: bool) -> Result<PrepareRep
         keys.extend(header.into_iter().map(|(k, _)| k));
     }
     keys.remove("__metadata__");
+    // An MLX-affine source holds packed U32 codes: blocks quantized from the code words would write
+    // a snapshot of noise. Refuse before any write, as for ModelOpt above.
+    if let Some(stem) = keys
+        .iter()
+        .filter_map(|key| key.strip_suffix(".scales"))
+        .filter(|stem| keys.contains(&format!("{stem}.weight")))
+        .min()
+    {
+        return Err(Error::Unsupported(format!(
+            "prepare: {} is already quantized (`{stem}` is an MLX affine triple); prepare Q4 / Q8 \
+             from the original dense snapshot",
+            src.display()
+        )));
+    }
     let selection = QuantizedTensors::from_config(&config, |key| keys.contains(key))?;
     let remaining =
         match (&selection, quantize_remaining) {
@@ -898,6 +912,47 @@ mod tests {
                 .unwrap()
                 .passthrough
         );
+    }
+
+    /// A Q4/Q8 prepare of an MLX-affine source is refused by name before anything is written:
+    /// quantizing the packed U32 code words would store noise.
+    #[test]
+    fn a_quantized_prepare_refuses_an_mlx_affine_source_without_writing() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let config = serde_json::json!({
+            "architectures": ["LlamaForCausalLM"], "model_type": "llama",
+            "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 1,
+            "num_attention_heads": 2, "num_key_value_heads": 1, "vocab_size": 8,
+            "rms_norm_eps": 1e-5, "rope_theta": 10000.0,
+            "quantization": {"bits": 8, "group_size": 32}
+        });
+        std::fs::write(src.join("config.json"), config.to_string()).unwrap();
+        std::fs::write(src.join("tokenizer.json"), "{}").unwrap();
+        let stem = "model.layers.0.self_attn.q_proj";
+        let group = Tensor::ones((32, 1), DType::F32, &Device::Cpu).unwrap();
+        let tensors = HashMap::from([
+            (
+                format!("{stem}.weight"),
+                Tensor::zeros((32, 8), DType::U32, &Device::Cpu).unwrap(),
+            ),
+            (format!("{stem}.scales"), group.clone()),
+            (format!("{stem}.biases"), group),
+        ]);
+        save_safetensors(&tensors, &src.join("model.safetensors")).unwrap();
+
+        let out = root.path().join("out");
+        for q in [Quantize::Q4, Quantize::Q8] {
+            let err = prepare(&PrepareSpec::quantized(&src, &out, q))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(stem) && err.contains("already quantized"),
+                "{err}"
+            );
+            assert!(!out.exists(), "nothing is written on refusal");
+        }
     }
 
     /// sc-19375: the preparer stores blocks for exactly the tensors the loader quantizes and load
