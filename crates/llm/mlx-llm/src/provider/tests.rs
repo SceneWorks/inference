@@ -1322,11 +1322,11 @@ fn speculative_requests_emit_the_off_tokens_and_off_is_the_plain_loop() {
     println!("MODEL_INFERENCE_BODY_COMPLETED provider::tests::speculative_requests_emit_the_off_tokens_and_off_is_the_plain_loop");
 }
 
-/// sc-24446 (E5): `auto` reaches the engine with its acceptance monitor and an explicit
+/// sc-24446 (E5), SW-7237: `auto` reaches the engine with its adaptive controller and an explicit
 /// proposer does not. The synthetic hybrid's random MTP head never drafts a token the target
-/// accepts, so `auto` (MTP at the recommended depth) is demoted after its first window and
-/// the report says where, while the same proposer asked for explicitly runs to the end; both
-/// stream exactly `off`'s tokens.
+/// accepts and its reply repeats itself, so `auto` (MTP at the recommended depth) turns to prompt
+/// lookup and the report says so, while the same proposer asked for explicitly runs to the end;
+/// both stream exactly `off`'s tokens.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn auto_is_demoted_and_an_explicit_proposer_is_not() {
@@ -1351,23 +1351,15 @@ fn auto_is_demoted_and_an_explicit_proposer_is_not() {
         (auto.proposer, asked.proposer),
         (ProposerKind::Mtp, ProposerKind::Mtp)
     );
-    assert_eq!(
-        (auto.accepted_tokens, asked.accepted_tokens),
-        (0, 0),
-        "the fixture head never pays"
-    );
-    assert_eq!(
-        auto.speculative_demoted_at,
-        Some(1 + u64::from(core_llm::ACCEPTANCE_PROBE_VERIFIES)),
-        "{auto:?}"
-    );
+    assert_eq!(asked.accepted_tokens, 0, "the fixture head never pays");
     assert_eq!(asked.speculative_demoted_at, None, "{asked:?}");
-    assert!(
-        auto.proposed_tokens < asked.proposed_tokens,
-        "auto stopped proposing: {} vs {}",
-        auto.proposed_tokens,
-        asked.proposed_tokens
-    );
+    let ended = |report: &core_llm::DecodeReport| {
+        let adaptive = report.adaptive_speculative.as_ref().unwrap();
+        (adaptive.adaptive, adaptive.final_proposer)
+    };
+    assert_eq!(ended(&auto), (true, ProposerKind::PromptLookup), "{auto:?}");
+    assert_eq!(ended(&asked), (false, ProposerKind::Mtp), "{asked:?}");
+    assert!(auto.accepted_tokens > 0 && auto.verify_steps < asked.verify_steps);
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED provider::tests::auto_is_demoted_and_an_explicit_proposer_is_not");
 }
@@ -2877,7 +2869,14 @@ fn a_qwen35_second_turn_restores_the_boundary_state_and_matches_a_cold_run() {
         let held = provider.prefix_cache_resident_bytes();
         assert!(held > 0 && held <= estimate, "{held} > {estimate}");
 
-        for next in ["t5 t7", "t8 t2 t6"] {
+        // The second turn finds the first one's conversation. Asking something else after the same
+        // reply finds what the turn before it kept: that reply too.
+        let replied = chat(
+            vec![user.clone(), Message::assistant(out1.text.clone())],
+            speculative,
+        );
+        let replied = rendered_ids(&provider, &replied, false).len();
+        for (next, reused) in [("t5 t7", boundary), ("t8 t2 t6", replied)] {
             let turn = chat(
                 vec![
                     user.clone(),
@@ -2889,7 +2888,7 @@ fn a_qwen35_second_turn_restores_the_boundary_state_and_matches_a_cold_run() {
             let (out, ids) = run(&provider, &turn);
             let report = out.decode.unwrap();
             assert_eq!(
-                report.prefix_hit_tokens, boundary as u64,
+                report.prefix_hit_tokens, reused as u64,
                 "{speculative:?}: restored at the boundary"
             );
             assert_eq!(report.prefix_cache.path, "hit");
@@ -5757,11 +5756,9 @@ fn a_request_reclaims_the_prefix_cache_up_to_the_admission_boundary() {
             1,
             "reclaimed"
         );
-        assert_eq!(
-            provider.prefix.borrow().len(),
-            1,
-            "only this request's entry"
-        );
+        // The two prompts open alike, so the evicted entry was the one this request matched: it
+        // was held to the last, and the request runs without keeping one of its own.
+        assert!(provider.prefix.borrow().is_empty());
     }
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED provider::tests::a_request_reclaims_the_prefix_cache_up_to_the_admission_boundary");

@@ -1167,11 +1167,7 @@ fn stochastic_speculation_is_seeded() {
     assert_eq!(a.output.tokens.len(), 20);
     assert_accounting("stochastic lookup", &a, &stochastic(20));
     assert!(a.stats.accepted <= a.stats.proposed);
-    assert!(
-        a.report.sampler.starts_with("host:"),
-        "{}",
-        a.report.sampler
-    );
+    assert_eq!(a.report.sampler, "device");
     crate::model_inference_device::record_model_inference_device();
     println!(
         "MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::stochastic_speculation_is_seeded"
@@ -1328,6 +1324,35 @@ fn greedy_draft_model_is_the_plain_loop_on_every_cache_pairing() {
     println!("MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::greedy_draft_model_is_the_plain_loop_on_every_cache_pairing");
 }
 
+/// The distribution each host draft of `proposal` was drawn from after `history`: shaped from the
+/// draft's own logits, which stay on the device.
+fn draft_distributions(
+    proposal: &Proposal,
+    history: &[i32],
+    config: &GenerationConfig,
+) -> Vec<(i32, Vec<(i32, f32)>)> {
+    let Drafts::Host(drafts) = &proposal.drafts else {
+        panic!("a stochastic proposal returns host drafts");
+    };
+    assert_eq!(
+        proposal.device_draft_logits.len(),
+        drafts.len(),
+        "one row of logits per draft"
+    );
+    let mut before = history.to_vec();
+    drafts
+        .iter()
+        .zip(&proposal.device_draft_logits)
+        .map(|(&token, logits)| {
+            let q = MlxSampler::from_config(config)
+                .distribution(logits, &before, None)
+                .unwrap();
+            before.push(token);
+            (token, q)
+        })
+        .collect()
+}
+
 /// sc-24436 E1: a stochastic draft hands the engine the proposal distribution `q` each draft
 /// was drawn from — one per draft, each containing its draft — so the exact rejection rule
 /// compares the target's `p` against the draft's own `q`; seeded runs reproduce.
@@ -1359,33 +1384,24 @@ fn a_stochastic_draft_model_reports_one_q_per_draft_and_is_seeded() {
     };
     let proposal = proposer.propose(&target, &ctx, &mut draft_sampler).unwrap();
     assert_eq!(proposal.drafts.len(), 4);
-    assert_eq!(
-        proposal.dists.len(),
-        proposal.drafts.len(),
-        "one q per draft"
-    );
-    let host_drafts = match &proposal.drafts {
-        Drafts::Host(d) => d.as_slice(),
-        Drafts::Device(_) => panic!("stochastic proposal returns host drafts"),
-    };
-    for (i, (token, q)) in host_drafts.iter().zip(&proposal.dists).enumerate() {
+    let drawn = draft_distributions(&proposal, &history, &config);
+    let mut before = history.clone();
+    for (i, (token, q)) in drawn.iter().enumerate() {
         assert!(
             q.iter().any(|&(t, w)| t == *token && w > 0.0),
             "{token} in {q:?}"
         );
         // Each `q` is the draft model's own shaped distribution at its position: the
         // sampler's distribution over a fresh draft prefill of everything before the draft.
-        let mut before = history.clone();
-        before.extend_from_slice(&host_drafts[..i]);
         let expected = MlxSampler::from_config(&config)
             .distribution(&last_logits(&draft, &before), &before, None)
             .unwrap();
         assert_distribution_eq(q, &expected, &format!("q of draft {i}"));
+        before.push(*token);
     }
     assert!(
-        proposal.dists.iter().any(|q| q.len() > 1),
-        "a stochastic draft is not a point mass: {:?}",
-        proposal.dists
+        drawn.iter().any(|(_, q)| q.len() > 1),
+        "a stochastic draft is not a point mass: {drawn:?}"
     );
     // The prompt, `cur` and all but the last draft are in the draft cache.
     assert_eq!(proposer.draft_forwards, 1 + 4);
@@ -3870,8 +3886,8 @@ fn a_timed_pipelined_run_demotes_on_a_measured_loss_or_its_static_threshold() {
     println!("MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::a_timed_pipelined_run_demotes_on_a_measured_loss_or_its_static_threshold");
 }
 
-/// A clock that moves a fixed tick at every reading: every timed step measures the same
-/// (`r = 1`), whatever the target.
+/// A clock that moves a fixed tick at every reading, whatever the target: a step costs what its
+/// phases read, and a step that drafts reads more than a plain one.
 #[derive(Default)]
 struct TickClock(std::cell::Cell<std::time::Duration>);
 
@@ -3883,11 +3899,10 @@ impl core_llm::DecodeClock for TickClock {
     }
 }
 
-/// The real MTP head through a timed run (the head is bound to its own model, so a
-/// [`TickClock`] times it: every step the same, `r = 1`): the plain probe, the head caught up
-/// on the probed tokens, its proposals — the plain loop's tokens throughout. Accepting nothing
-/// at `r = 1` breaks even (measured gain 1.0), so on the unpipelined path the measured gain
-/// keeps the head where the static 0.725 would have demoted it.
+/// The real MTP head through a timed run (the head is bound to its own model, so a [`TickClock`]
+/// times it): the plain probe, the head caught up on the probed tokens, its proposals — the plain
+/// loop's tokens throughout, and (the random head never pays) a measured demotion at the end of its
+/// first window.
 #[ignore = "model inference; explicit model-proof workflow"]
 #[test]
 fn a_timed_mtp_head_catches_up_after_the_probe() {
@@ -3911,21 +3926,17 @@ fn a_timed_mtp_head_catches_up_after_the_probe() {
         run.report.accepted_tokens, 0,
         "fixture premise: the random head never pays"
     );
-    assert_eq!(run.report.speculative_demoted_at, None);
+    assert_eq!(
+        run.report.speculative_demoted_at,
+        Some((1 + PROBE + WINDOW) as u64)
+    );
     let d = run.report.speculative_monitor.unwrap();
     assert_eq!(
         (d.basis, d.demoted),
-        (core_llm::DemotionBasis::Measured, false)
+        (core_llm::DemotionBasis::Measured, true)
     );
-    assert!(d.mean_accepted_length() < 0.725);
-    // Every step after the probe proposed its two drafts (but the budget-clamped last two).
-    let speculative = run.report.verify_steps - PROBE as u64;
-    assert_eq!(
-        run.report.proposed_tokens,
-        2 * (speculative - 2) + 1,
-        "{:?}",
-        run.report
-    );
+    // Every step between the probe and the demotion proposed its two drafts.
+    assert_eq!(run.report.proposed_tokens, 2 * WINDOW as u64);
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::a_timed_mtp_head_catches_up_after_the_probe");
 }
@@ -4022,14 +4033,14 @@ fn the_mtp_head_caught_up_on_plain_steps_matches_one_stepped_through_them() {
     };
     let (a, b, c) = (next(&mut caught), next(&mut stepped), next(&mut skipped));
     let close = |x: &Proposal, y: &Proposal| {
-        let drafts_match = match (&x.drafts, &y.drafts) {
-            (Drafts::Host(a), Drafts::Host(b)) => a == b,
-            _ => false,
-        };
-        drafts_match
-            && x.dists.len() == y.dists.len()
-            && x.dists.iter().zip(&y.dists).all(|(p, q)| {
-                p.len() == q.len()
+        let (x, y) = (
+            draft_distributions(x, &history, &config),
+            draft_distributions(y, &history, &config),
+        );
+        x.len() == y.len()
+            && x.iter().zip(&y).all(|((a, p), (b, q))| {
+                a == b
+                    && p.len() == q.len()
                     && p.iter()
                         .zip(q)
                         .all(|(&(t, w), &(u, v))| t == u && (w - v).abs() < 1e-4)
