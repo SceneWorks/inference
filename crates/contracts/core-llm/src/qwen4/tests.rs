@@ -553,7 +553,7 @@ fn replies_split_as_the_reference_parser_splits_them() {
         if golden["starts_in_reasoning"] == true {
             thinking.push("<think>");
         }
-        let mut calls = ToolCallSegmenter::new(&tools);
+        let mut calls = ToolCallSegmenter::qwen4(&tools);
         let (mut reasoning, mut content) = (String::new(), String::new());
         for end in 1..=ids.len() {
             let text = tokenizer.decode(&ids[..end], true).unwrap();
