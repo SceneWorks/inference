@@ -4088,10 +4088,10 @@ fn real_proposers_keep_their_state_across_a_pause() {
     println!("MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::real_proposers_keep_their_state_across_a_pause");
 }
 
-/// A proposer that drafts for its own model, on that model [`Timed`].
+/// A proposer that drafts for its own target, on that target [`Timed`].
 pub(crate) struct TimedHead<P>(pub(crate) P);
 
-impl<P: Proposer<Qwen35Model>> Proposer<Timed<'_, Qwen35Model>> for TimedHead<P> {
+impl<T: SpeculativeTarget, P: Proposer<T>> Proposer<Timed<'_, T>> for TimedHead<P> {
     fn kind(&self) -> ProposerKind {
         self.0.kind()
     }
@@ -4100,7 +4100,7 @@ impl<P: Proposer<Qwen35Model>> Proposer<Timed<'_, Qwen35Model>> for TimedHead<P>
     }
     fn warm(
         &mut self,
-        target: &Timed<'_, Qwen35Model>,
+        target: &Timed<'_, T>,
         prompt: &[i32],
         hidden: Option<&Array>,
     ) -> Result<Option<Array>> {
@@ -4108,7 +4108,7 @@ impl<P: Proposer<Qwen35Model>> Proposer<Timed<'_, Qwen35Model>> for TimedHead<P>
     }
     fn propose(
         &mut self,
-        target: &Timed<'_, Qwen35Model>,
+        target: &Timed<'_, T>,
         ctx: &ProposeContext<'_>,
         sampler: &mut DraftSampler<'_, '_>,
     ) -> Result<Proposal> {
@@ -4116,7 +4116,7 @@ impl<P: Proposer<Qwen35Model>> Proposer<Timed<'_, Qwen35Model>> for TimedHead<P>
     }
     fn commit(
         &mut self,
-        target: &Timed<'_, Qwen35Model>,
+        target: &Timed<'_, T>,
         anchor: i32,
         accepted: &[i32],
         hidden: Option<&Array>,
@@ -4127,7 +4127,7 @@ impl<P: Proposer<Qwen35Model>> Proposer<Timed<'_, Qwen35Model>> for TimedHead<P>
     }
     fn catch_up(
         &mut self,
-        target: &Timed<'_, Qwen35Model>,
+        target: &Timed<'_, T>,
         tokens: &[i32],
         preceding_hidden: Option<&Array>,
         position: i32,

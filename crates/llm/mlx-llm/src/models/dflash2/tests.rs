@@ -90,6 +90,7 @@ fn the_tiny_dflash2_draft_fits_the_tiny_target() {
     assert_eq!(cfg.format, core_llm::BlockDraftFormat::DFlash2);
     assert!(cfg
         .mismatches(&core_llm::BlockDraftTarget {
+            family: core_llm::BlockDraftFamily::Qwen35,
             hidden_size: 64,
             num_layers: 4,
             vocab_size: TINY_VOCAB,
