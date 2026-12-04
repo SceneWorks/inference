@@ -370,12 +370,18 @@ impl<T> H3ImageStepRows<T> {
 }
 
 /// Device bytes a denoising-step curve adds to a render of `reference_rows` slot rows and
-/// `image_rows` generated rows of `features` values: the blurred latents, the blurred rows and the
-/// mixed rows (one `f32` copy of the reference rows each), and the re-assembled packed rows of one
-/// evaluation.
-pub fn image_step_curve_bytes(reference_rows: u64, image_rows: u64, features: u64) -> u64 {
+/// `image_rows` generated rows of `features` values. Four `f32` copies of the reference rows are live
+/// at once: the clean rows, the blurred rows, the mixed rows, and those in the re-assembled packed
+/// rows of one evaluation, which also copy the generated rows. `holds_blurred_latents` adds a fifth
+/// for a backend that keeps the blurred latents through the denoise.
+pub fn image_step_curve_bytes(
+    reference_rows: u64,
+    image_rows: u64,
+    features: u64,
+    holds_blurred_latents: bool,
+) -> u64 {
     reference_rows
-        .saturating_mul(4)
+        .saturating_mul(4 + u64::from(holds_blurred_latents))
         .saturating_add(image_rows)
         .saturating_mul(features)
         .saturating_mul(4)

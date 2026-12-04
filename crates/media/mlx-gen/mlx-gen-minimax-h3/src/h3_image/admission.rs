@@ -866,6 +866,8 @@ pub fn estimate(
                 rows.slots(),
                 rows.image,
                 b.video_patch_dim() as u64,
+                // Held until the last image: each one packs its own rows from them.
+                true,
             )
         } else {
             0
@@ -1610,7 +1612,8 @@ mod tests {
         let with = estimate(&c, &facts, &shape(2, fade), &selection).unwrap();
         let without = estimate(&c, &facts, &shape(2, None), &selection).unwrap();
         // Two 1024 references are 2 x 1024 rows, a 4096 image 16,384, each 96 f32 values.
-        let want = (4 * 2 * 1024 + 16_384) * 96 * 4;
+        // Five copies: the blurred latents are held through the denoise.
+        let want = (5 * 2 * 1024 + 16_384) * 96 * 4;
         for (a, b) in with.phases.iter().zip(&without.phases) {
             let added = if a.phase == MemoryPhase::Denoise {
                 want

@@ -80,6 +80,7 @@ use crate::spatial_tiling::SpatialTiling;
 use crate::text_encoder::{
     MiniMaxH3TeConfig, MiniMaxH3TextEncoder, MiniMaxH3Tokenizer, LM_PREFIX, VISION_PREFIX,
 };
+use gen_core_h3::h3_image_refmod::H3ImageStepRows;
 
 /// The published provider id.
 pub const IMAGE_MODEL_ID: &str = "minimax_h3_image";
@@ -523,37 +524,79 @@ pub fn reference_condition_rows(
     Ok(mlx_rs::ops::concatenate_axis(&rows, 1)?)
 }
 
-/// Append each RefMod slot's latent, `[1, 24, h, w]` like an encoded native reference's, to the
-/// native `latents`. `blur` also returns the blur of every slot's latent, natives first.
-fn extend_with_refmod_latents(
-    latents: &mut Vec<Array>,
-    slots: &gen_core_h3::h3_image_refmod::H3ImageSlots,
-    conditioning: &[mlx_gen::gen_core::Conditioning],
-    blur: bool,
-) -> Result<Option<Vec<Array>>> {
-    let to_device = |l: &mlx_gen::gen_core::refmod::RefModLatentTensor| {
-        Array::from_slice(
-            l.data(),
-            &[1, l.channels() as i32, l.height() as i32, l.width() as i32],
-        )
-    };
-    let refmods = slots.refmod_latents(conditioning, blur)?;
-    let blurred = refmods
-        .blurred
-        .map(|blurred| -> Result<Vec<Array>> {
-            let mut all = latents
-                .iter()
-                .map(|l| {
-                    let blurred = crate::step_curve::blurred_latent(&l.expand_dims(2)?)?;
-                    Ok(blurred.squeeze_axes(&[2])?)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            all.extend(blurred.iter().map(to_device));
-            Ok(all)
-        })
-        .transpose()?;
-    latents.extend(refmods.clean.iter().map(to_device));
-    Ok(blurred)
+/// Every reference slot's latent, `[1, 24, h, w]`, in packed order: the native references' encoded
+/// ones, then the RefMods' stored ones. Under a denoising-step curve it also holds each latent's blur
+/// and the curve's mix per step, so a render cannot have one without the other.
+struct SlotLatents {
+    clean: Vec<Array>,
+    curve: Option<(Vec<Array>, Vec<f32>)>,
+}
+
+impl SlotLatents {
+    fn new(
+        natives: Vec<Array>,
+        slots: &gen_core_h3::h3_image_refmod::H3ImageSlots,
+        conditioning: &[mlx_gen::gen_core::Conditioning],
+        timesteps: &[f32],
+    ) -> Result<Self> {
+        let to_device = |l: &mlx_gen::gen_core::refmod::RefModLatentTensor| {
+            Array::from_slice(
+                l.data(),
+                &[1, l.channels() as i32, l.height() as i32, l.width() as i32],
+            )
+        };
+        let mixes = slots.remixed_steps(timesteps);
+        let refmods = slots.refmod_latents(conditioning, mixes.is_some())?;
+        let curve = refmods
+            .blurred
+            .zip(mixes)
+            .map(|(blurred, mixes)| -> Result<_> {
+                let mut all = natives
+                    .iter()
+                    .map(|l| {
+                        let blurred = crate::step_curve::blurred_latent(&l.expand_dims(2)?)?;
+                        Ok(blurred.squeeze_axes(&[2])?)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                all.extend(blurred.iter().map(to_device));
+                Ok((all, mixes))
+            })
+            .transpose()?;
+        let mut clean = natives;
+        clean.extend(refmods.clean.iter().map(to_device));
+        Ok(Self { clean, curve })
+    }
+
+    /// The image seeded `seed`'s packed rows, and its reference rows per step under a curve. The slots'
+    /// rows lead the packed image stream, noised to 0.999 with one draw per slot after the generated
+    /// image's own `noise`; the blurred rows take the same draws.
+    fn pack(
+        &self,
+        noise: Array,
+        seed: u64,
+        patch: [i32; 3],
+    ) -> Result<(Array, Option<H3ImageStepRows<Array>>)> {
+        if self.clean.is_empty() {
+            return Ok((noise, None));
+        }
+        let aug = self
+            .clean
+            .iter()
+            .enumerate()
+            .map(|(i, l)| reference_noise(seed, REFERENCE_AUG_STREAM, i, l.shape()))
+            .collect::<Result<Vec<_>>>()?;
+        let clean = reference_condition_rows(&self.clean, &aug, patch)?;
+        let packed = mlx_rs::ops::concatenate_axis(&[clean.clone(), noise], 1)?;
+        let step_rows = match &self.curve {
+            None => None,
+            Some((blurred, mixes)) => Some(H3ImageStepRows::new(
+                clean,
+                reference_condition_rows(blurred, &aug, patch)?,
+                mixes.clone(),
+            )),
+        };
+        Ok((packed, step_rows))
+    }
 }
 
 /// Drop a component and drain MLX's allocator cache (H3's retried drain).
@@ -830,7 +873,6 @@ impl MiniMaxH3Image {
             .map_err(|r| Error::from(mlx_gen::gen_core::Error::from(r)))?;
         let schedule = SigmaSchedule::h3_image(scheduler)?;
         let slots = gen_core_h3::h3_image_refmod::request_image_slots(req)?;
-        let step_mixes = slots.remixed_steps(schedule.timesteps());
         if !slots.is_empty() {
             let image_seeds: Vec<u64> = (0..count)
                 .map(|n| seed.wrapping_add(u64::from(n)))
@@ -861,7 +903,7 @@ impl MiniMaxH3Image {
         // An edit's references are resized once per consumer; neither copy is resized to the
         // generated image's size.
         on_progress(Progress::Loading(mlx_gen::gen_core::LoadPhase::TextEncoder));
-        let (context, text_tags, mut slot_latents) = if references.is_empty() {
+        let (context, text_tags, native_latents) = if references.is_empty() {
             let context = self.encode_prompt(&req.prompt, window, &req.cancel, on_progress)?;
             let n = context.shape()[1];
             (
@@ -893,11 +935,11 @@ impl MiniMaxH3Image {
             (context, tags, latents)
         };
         // RefMod slots follow every native slot; from here on a slot is a slot.
-        let blurred_latents = extend_with_refmod_latents(
-            &mut slot_latents,
+        let slot_latents = SlotLatents::new(
+            native_latents,
             &slots,
             &req.conditioning,
-            step_mixes.is_some(),
+            schedule.timesteps(),
         )?;
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
@@ -918,7 +960,7 @@ impl MiniMaxH3Image {
             dit.materialize_streamed_adapters()?;
         }
         debug_assert_eq!(patch, dit.config().base.patch_size);
-        let layout = if slot_latents.is_empty() {
+        let layout = if slot_latents.clean.is_empty() {
             ImageLayout::t2i(
                 context.shape()[1],
                 latent_h as i32,
@@ -927,6 +969,7 @@ impl MiniMaxH3Image {
             )?
         } else {
             let grids: Vec<(i32, i32)> = slot_latents
+                .clean
                 .iter()
                 .map(|l| (l.shape()[2], l.shape()[3]))
                 .collect();
@@ -965,28 +1008,7 @@ impl MiniMaxH3Image {
         for n in 0..count {
             let image_seed = seed.wrapping_add(u64::from(n));
             let noise = initial_rows(&layout, image_seed)?;
-            // The reference slots' rows lead the packed image stream, noised to 0.999 with one draw
-            // per slot after the generated image's own.
-            let mut step_rows = None;
-            let packed = if slot_latents.is_empty() {
-                noise
-            } else {
-                let aug = slot_latents
-                    .iter()
-                    .enumerate()
-                    .map(|(i, l)| reference_noise(image_seed, REFERENCE_AUG_STREAM, i, l.shape()))
-                    .collect::<Result<Vec<_>>>()?;
-                let condition = reference_condition_rows(&slot_latents, &aug, patch)?;
-                if let (Some(blurred), Some(mixes)) = (&blurred_latents, &step_mixes) {
-                    let blurred = reference_condition_rows(blurred, &aug, patch)?;
-                    step_rows = Some(gen_core_h3::h3_image_refmod::H3ImageStepRows::new(
-                        condition.clone(),
-                        blurred,
-                        mixes.clone(),
-                    ));
-                }
-                mlx_rs::ops::concatenate_axis(&[condition, noise], 1)?
-            };
+            let (packed, step_rows) = slot_latents.pack(noise, image_seed, patch)?;
             let done = n * steps;
             // Image `n`'s LCM noise is seeded from its own seed, like its initial latent.
             let rows = denoiser.denoise_with_step_curve(
@@ -1066,7 +1088,7 @@ impl MiniMaxH3Image {
             mlx_gen::exec_policy::materialize(&latent)?;
             latents.push(latent);
         }
-        release((denoiser, slot_latents, blurred_latents));
+        release((denoiser, slot_latents));
 
         // --- 3. decode ---------------------------------------------------------------------
         on_progress(Progress::Decoding);
@@ -1636,22 +1658,13 @@ mod tests {
         assert!((rows[7][2] - (1.0 - 8.0 / 32f64.sqrt()) / 2.0 * 32.0).abs() < 1e-12);
         // The stored latent reaches the rows unchanged, one slot per frame.
         let native = Array::from_slice(&[0.5f32; 24 * 16], &[1, 24, 4, 4]);
-        let mut latents = vec![native.clone()];
-        let blurred = extend_with_refmod_latents(&mut latents, &slots, &r.conditioning, true)
-            .unwrap()
-            .unwrap();
-        assert_eq!((latents.len(), blurred.len()), (3, 3));
-        assert_eq!(blurred[0].as_slice::<f32>(), native.as_slice::<f32>());
-        let mut clean = vec![native];
-        let none = extend_with_refmod_latents(&mut clean, &slots, &r.conditioning, false).unwrap();
-        assert!(none.is_none() && clean.len() == 3);
+        let latents = SlotLatents::new(vec![native], &slots, &r.conditioning, &[0.0]).unwrap();
+        assert!(latents.curve.is_none() && latents.clean.len() == 3);
         let mlx_gen::gen_core::Conditioning::RefModLatent { latent, .. } = &r.conditioning[0]
         else {
             unreachable!()
         };
-        for (frame, (l, blurred)) in latents[1..].iter().zip(&blurred[1..]).enumerate() {
-            let want = mlx_gen::gen_core::refmod::blur_latent(l.as_slice::<f32>(), [24, 1, 4, 8]);
-            assert_eq!(blurred.as_slice::<f32>(), want);
+        for (frame, l) in latents.clean[1..].iter().enumerate() {
             assert_eq!(l.shape(), &[1, 24, 4, 8]);
             assert_eq!(
                 l.as_slice::<f32>(),
@@ -1666,6 +1679,96 @@ mod tests {
                 mlx_gen::gen_core::h3_image::reference_noise_seed(7, 1, slot)
             );
         }
+    }
+
+    /// SW-7368: a request's step curve reaches the render's own rows. The packed rows start with the
+    /// clean reference rows, and each step mixes toward the rows of every slot's blur, native
+    /// references too, under the same augmentation noise, by the mix the report lists. The other
+    /// backend's test of this name checks the same request.
+    #[test]
+    fn a_request_s_step_curve_reaches_its_rows_with_the_same_noise() {
+        use mlx_gen::gen_core::refmod::{blur_latent, RefModComposition, RefModCurveEnvelope};
+        let mut r = with_refs(1, 64, 64);
+        r.conditioning.insert(0, refmod(2, 1.0, 1));
+        let schedule =
+            SigmaSchedule::h3_image(mlx_gen::gen_core::h3_image::H3ImageScheduler::Published)
+                .unwrap();
+        let ramp: Vec<f32> = (0..24 * 16).map(|i| (i % 11) as f32 * 0.25).collect();
+        // Through a reshape, so a lazy transpose is read in row-major order.
+        let host = |a: &Array| a.reshape(&[-1]).unwrap().as_slice::<f32>().to_vec();
+        let native = Array::from_slice(&ramp, &[1, 24, 4, 4]);
+        let build = |curve| {
+            let mut r = r.clone();
+            r.extensions.h3_mut().refmods = Some(RefModComposition {
+                step_curve: Some(curve),
+                ..Default::default()
+            });
+            let slots = gen_core_h3::h3_image_refmod::request_image_slots(&r).unwrap();
+            let fact = slots.execution_fact(&[7], schedule.timesteps());
+            let latents = SlotLatents::new(
+                vec![native.clone()],
+                &slots,
+                &r.conditioning,
+                schedule.timesteps(),
+            )
+            .unwrap();
+            (latents, fact)
+        };
+        let noise = Array::from_slice(&[0.25f32; 4 * 96], &[1, 4, 96]);
+        let (latents, fact) = build(RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT);
+        let (packed, step_rows) = latents.pack(noise.clone(), 7, [1, 2, 2]).unwrap();
+        // Built from the stored latents here, not from what the render assembled.
+        let rows = |blur: bool| {
+            let mut stored = vec![(ramp.clone(), [4, 4])];
+            let mlx_gen::gen_core::Conditioning::RefModLatent { latent, .. } = &r.conditioning[0]
+            else {
+                unreachable!()
+            };
+            for frame in 0..2 {
+                stored.push((
+                    latent.select_frames(&[frame]).unwrap().data().to_vec(),
+                    [4, 8],
+                ));
+            }
+            let (mut slots, mut draws) = (Vec::new(), Vec::new());
+            for (i, (data, [h, w])) in stored.into_iter().enumerate() {
+                let data = if blur {
+                    blur_latent(&data, [24, 1, h, w])
+                } else {
+                    data
+                };
+                let shape = [1, 24, h as i32, w as i32];
+                slots.push(Array::from_slice(&data, &shape));
+                draws.push(reference_noise(7, 1, i, &shape).unwrap());
+            }
+            host(&reference_condition_rows(&slots, &draws, [1, 2, 2]).unwrap())
+        };
+        let (clean, blurred) = (rows(false), rows(true));
+        assert_ne!(clean, blurred);
+        let packed = host(&packed);
+        assert_eq!(packed[..clean.len()], clean);
+        assert_eq!(packed[clean.len()..], host(&noise));
+        let mut step_rows = step_rows.expect("a fading curve has rows per step");
+        let mut remixed = 0;
+        for step in 0..schedule.num_evals() {
+            let want = f32::from_bits(fact["step_mix_bits"][step].as_u64().unwrap() as u32);
+            let mut used = None;
+            step_rows
+                .at(step, |c, b, s| {
+                    used = Some(s);
+                    assert_eq!((host(c), host(b)), (clean.clone(), blurred.clone()));
+                    Ok::<_, mlx_gen::gen_core::Error>(c.clone())
+                })
+                .unwrap();
+            assert_eq!(used.unwrap_or(1.0), want, "step {step}");
+            remixed += usize::from(used.is_some());
+        }
+        assert!(remixed >= 4, "{remixed}");
+        // A flat curve: the same packed rows and nothing to mix.
+        let (flat, _) = build(RefModCurveEnvelope::FLAT);
+        let (flat, none) = flat.pack(noise, 7, [1, 2, 2]).unwrap();
+        assert!(none.is_none());
+        assert_eq!(host(&flat), packed);
     }
 
     /// The VAE copy is cropped at the top left to whole 16 px cells before normalization.

@@ -774,6 +774,8 @@ pub fn estimate(
             rows.slot_rows(),
             rows.image_rows,
             facts.dit_patch_dim,
+            // One image per render: the latents are dropped before it.
+            false,
         )
     } else {
         0
