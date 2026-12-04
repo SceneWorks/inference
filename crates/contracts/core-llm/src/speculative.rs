@@ -985,6 +985,13 @@ pub const CLEAR_LOSS_MAX_TIMED_STEPS: usize = 4 * ACCEPTANCE_PROBE_VERIFIES as u
 /// one-sided 95 % normal quantile.
 pub const CLEAR_LOSS_CONFIDENCE_Z: f64 = 1.645;
 
+/// Standard errors (of the earlier steps' tokens per step, from their sample variance) by which a
+/// losing window must fall short of the steps before it to be judged without them (SW-7386). Wide,
+/// because a request has tens of windows and accepted drafts come in runs: at the one-sided 95 %
+/// quantile a proposer that gains 25 % on lumpy acceptance was given up in half of 600-token
+/// requests. A head that stops accepting after steady steps is past it in its first such window.
+const CHANGED_WINDOW_Z: f64 = 4.0;
+
 /// A timed speculative step whose wall time **per verified token** (`1 + drafts`) is longer than
 /// this many times the stretch's median per-token step time (a window, or the clear-loss
 /// stretch) is a **stall** — a host hiccup, not the proposer's cost — and is left out of that
@@ -1452,10 +1459,25 @@ impl Stretch {
     /// The clear-loss check's optimism: the steps' mean tokens per step plus
     /// [`CLEAR_LOSS_CONFIDENCE_Z`] standard errors (their sample variance), over the mean.
     fn optimistic_tokens_factor(&self) -> f64 {
-        let n = f64::from(self.steps);
-        let mean = self.tokens as f64 / n;
-        let variance = ((self.tokens_sq as f64 / n - mean * mean) * n / (n - 1.0)).max(0.0);
-        (mean + CLEAR_LOSS_CONFIDENCE_Z * (variance / n).sqrt()) / mean
+        let (mean, n) = (self.mean_tokens(), f64::from(self.steps));
+        (mean + CLEAR_LOSS_CONFIDENCE_Z * (self.tokens_variance() / n).sqrt()) / mean
+    }
+
+    fn mean_tokens(&self) -> f64 {
+        self.tokens as f64 / f64::from(self.steps)
+    }
+
+    fn tokens_variance(&self) -> f64 {
+        let (mean, n) = (self.mean_tokens(), f64::from(self.steps));
+        ((self.tokens_sq as f64 / n - mean * mean) * n / (n - 1.0)).max(0.0)
+    }
+
+    /// Whether these steps commit fewer tokens each than `earlier` ones did, by more than the
+    /// spread of those explains ([`CHANGED_WINDOW_Z`]).
+    fn commits_fewer_than(&self, earlier: &Self) -> bool {
+        let (n, before) = (f64::from(self.steps), f64::from(earlier.steps));
+        let error = (earlier.tokens_variance() * (1.0 / n + 1.0 / before)).sqrt();
+        self.mean_tokens() < earlier.mean_tokens() - CHANGED_WINDOW_Z * error
     }
 }
 
