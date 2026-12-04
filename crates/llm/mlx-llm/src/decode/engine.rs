@@ -2065,9 +2065,9 @@ where
             catch_up(target, &mut *proposer, &mut probed, probe_position)?;
             catchup_ns = elapsed_ns(cu_clock);
             proposal_ns = proposal_ns.saturating_add(catchup_ns);
-            if matches!(kind, ProposerKind::Mtp | ProposerKind::DraftModel) {
-                // `MtpProposer::catch_up` and `DraftModelProposer::catch_up` run a
-                // host-synchronized `eval(...)` over the caught-up state.
+            if matches!(kind, ProposerKind::DraftModel) {
+                // `DraftModelProposer::catch_up` runs a host-synchronized `eval(...)` over the
+                // caught-up state; `MtpProposer::catch_up` submits asynchronously via `async_eval`.
                 step_host_syncs += 1;
             }
         }
@@ -2457,7 +2457,11 @@ where
             }
             if keep_primary_hidden {
                 previous_hidden = match kept_hidden.as_ref() {
-                    Some(h) => Some(seq_rows(h, accepted as i32, 1)?),
+                    Some(h) => {
+                        let row = seq_rows(h, accepted as i32, 1)?;
+                        MlxExecPolicy::new().async_eval([&row])?;
+                        Some(row)
+                    }
                     None => None,
                 };
             } else {

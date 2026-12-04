@@ -48,6 +48,393 @@ pub fn compute_g(a: &Array, a_log: &Array, dt_bias: &Array) -> Result<Array> {
     Ok(g.as_dtype(a.dtype())?)
 }
 
+fn is_supported_float(dtype: Dtype) -> bool {
+    matches!(dtype, Dtype::Float32 | Dtype::Bfloat16 | Dtype::Float16)
+}
+
+const GDN_PREP_HEADER: &str = r#"#pragma clang fp contract(off)
+
+inline float sceneworks_log1p(float x) {
+    const float u = 1.0f + x;
+    if (u == 1.0f) {
+        return x;
+    }
+    return metal::precise::log(u) * metal::precise::divide(x, u - 1.0f);
+}
+"#;
+
+const GDN_QKV_PREP_SOURCE: &str = r#"
+    const uint row_idx = thread_position_in_grid.y;
+    if (int(row_idx) >= total_rows) return;
+    const uint heads_per_tok = uint(2 * Hk + Hv);
+    const uint tok = row_idx / heads_per_tok;
+    const uint r = row_idx % heads_per_tok;
+    const int lane = thread_index_in_simdgroup;
+    const long stride_tok = long(2) * Hk * Dk + long(Hv) * Dv;
+
+    if (r < uint(2 * Hk)) {
+        const bool is_q = r < uint(Hk);
+        const uint h = is_q ? r : (r - uint(Hk));
+        const device T* src = conv_out + long(tok) * stride_tok + long(r) * Dk;
+        device float* dst = (is_q ? q_out : k_out) + (long(tok) * Hk + long(h)) * Dk;
+        constexpr int NR = 4 * ((Dk + 127) / 128);
+        float part[NR];
+        for (int i = 0; i < NR; ++i) {
+            const int s = (i / 4) * 128 + 4 * lane + (i % 4);
+            if (s < Dk) {
+                if (NORM_F32) {
+                    const float xv = static_cast<float>(src[s]);
+                    part[i] = xv * xv;
+                } else {
+                    const T xt = src[s];
+                    const T sq = xt * xt;
+                    part[i] = static_cast<float>(sq);
+                }
+            } else {
+                part[i] = 0.0f;
+            }
+        }
+        const float ss = sceneworks_gdn_row_sum<Dk, NR>(part, lane);
+        float inv;
+        if (NORM_F32) {
+            inv = metal::precise::rsqrt(ss + eps_in);
+        } else {
+            const T ss_t = static_cast<T>(ss);
+            const T denom_t = ss_t + static_cast<T>(eps_in);
+            inv = static_cast<float>(static_cast<T>(metal::precise::rsqrt(static_cast<float>(denom_t))));
+        }
+        const T inv_t = static_cast<T>(inv);
+        for (int i = 0; i < NR; ++i) {
+            const int s = (i / 4) * 128 + 4 * lane + (i % 4);
+            if (s < Dk) {
+                float val = NORM_F32
+                    ? (static_cast<float>(src[s]) * inv)
+                    : static_cast<float>(static_cast<T>(src[s] * inv_t));
+                if (is_q) {
+                    val = SCALE_F32
+                        ? (val * scale_in)
+                        : static_cast<float>(static_cast<T>(static_cast<T>(val) * static_cast<T>(scale_in)));
+                }
+                dst[s] = val;
+            }
+        }
+    } else {
+        const uint hv_idx = r - uint(2 * Hk);
+        const device T* src = conv_out + long(tok) * stride_tok + long(2) * Hk * Dk + long(hv_idx) * Dv;
+        device float* dst = v_out + (long(tok) * Hv + long(hv_idx)) * Dv;
+        for (int s = lane; s < Dv; s += 32) {
+            dst[s] = static_cast<float>(src[s]);
+        }
+    }
+"#;
+
+const GDN_GATES_PREP_SOURCE: &str = r#"
+    const long e = long(thread_position_in_grid.x);
+    if (e >= long(total_elems)) return;
+    const int h = int(e % long(Hv));
+    const float a_val = static_cast<float>(a[e]);
+    const float dt_val = static_cast<float>(dt_bias[h]);
+    const float al_val = static_cast<float>(a_log[h]);
+    const float s = a_val + dt_val;
+    const float sp = (s > 0.0f)
+        ? (s + sceneworks_log1p(metal::precise::exp(-s)))
+        : sceneworks_log1p(metal::precise::exp(s));
+    const float coeff = metal::precise::exp(al_val) * sp;
+    const float g_f32 = metal::precise::exp(-coeff);
+    g_out[e] = ROUND_G_TO_A ? static_cast<float>(static_cast<TA>(g_f32)) : g_f32;
+    const float b_f32 = static_cast<float>(b[e]);
+    const float sig_y = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(metal::abs(b_f32)));
+    const float sig = (b_f32 < 0.0f) ? sig_y : (1.0f - sig_y);
+    beta_out[e] = static_cast<float>(static_cast<TA>(sig));
+"#;
+
+const GDN_RMS_NORM_GATED_SOURCE: &str = r#"
+    const uint row = thread_position_in_grid.y;
+    if (int(row) >= total_rows) return;
+    const int lane = thread_index_in_simdgroup;
+    const device T* xs = x + long(row) * Dv;
+    const device T* gs = gate + long(row) * Dv;
+    device T* os = out + long(row) * Dv;
+    float acc = 0.0f;
+    for (int i = lane; i < Dv; i += 32) {
+        const float xv = static_cast<float>(xs[i]);
+        acc += xv * xv;
+    }
+    const float mean_sq = metal::precise::divide(simd_sum(acc), float(Dv));
+    const float inv = metal::precise::rsqrt(mean_sq + eps_in);
+    for (int i = lane; i < Dv; i += 32) {
+        const T normed = static_cast<T>(static_cast<float>(xs[i]) * inv * static_cast<float>(weight[i]));
+        const float gf = static_cast<float>(gs[i]);
+        const float sig_y = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(metal::abs(gf)));
+        const T sig_g = static_cast<T>((gf < 0.0f) ? sig_y : (1.0f - sig_y));
+        const T silu_g = static_cast<T>(gs[i] * sig_g);
+        os[i] = normed * silu_g;
+    }
+"#;
+
+thread_local! {
+    static GDN_QKV_PREP_KERNEL: std::cell::OnceCell<std::result::Result<MetalKernel, String>> =
+        const { std::cell::OnceCell::new() };
+    static GDN_GATES_PREP_KERNEL: std::cell::OnceCell<std::result::Result<MetalKernel, String>> =
+        const { std::cell::OnceCell::new() };
+    static GDN_RMS_NORM_GATED_KERNEL: std::cell::OnceCell<std::result::Result<MetalKernel, String>> =
+        const { std::cell::OnceCell::new() };
+}
+
+fn force_unfused_prep() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_UNFUSED_PREP.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_fused_gdn_qkv_prep(
+    conv_out: &Array,
+    b: i32,
+    s: i32,
+    hk: i32,
+    dk: i32,
+    hv: i32,
+    dv: i32,
+    eps: f32,
+    q_scale: f32,
+    norm_f32: bool,
+    scale_f32: bool,
+) -> Result<Option<(Array, Array, Array)>> {
+    let stream = Stream::task_local_or_default();
+    if force_unfused_prep()
+        || mlx_layers::is_composable_mode()
+        || !stream_is_gpu(&stream)
+        || !crate::switches::GDN_KERNEL.enabled()
+        || !kernel_serves(dk)
+        || !is_supported_float(conv_out.dtype())
+        || conv_out.ndim() != 3
+        || hk <= 0
+        || hv <= 0
+        || dv <= 0
+        || b <= 0
+        || s <= 0
+        || conv_out.shape()[2] != 2 * hk * dk + hv * dv
+    {
+        return Ok(None);
+    }
+    let Some(heads_per_tok) = hk.checked_mul(2).and_then(|v| v.checked_add(hv)) else {
+        return Ok(None);
+    };
+    let Some(tokens) = b.checked_mul(s) else {
+        return Ok(None);
+    };
+    let Some(total_rows) = tokens.checked_mul(heads_per_tok) else {
+        return Ok(None);
+    };
+    mlx_rs::transforms::compile::prepare_retained_compilation_thread();
+    let eps_arr = Array::from_f32(eps);
+    let scale_arr = Array::from_f32(q_scale);
+    let total_rows_arr = Array::from_int(total_rows);
+    let mut outs = GDN_QKV_PREP_KERNEL.with(|cell| -> Result<Vec<Array>> {
+        let kernel = cell
+            .get_or_init(|| {
+                MetalKernel::with_options(
+                    "sceneworks_gdn_qkv_prep",
+                    &["conv_out", "eps_in", "scale_in", "total_rows"],
+                    &["q_out", "k_out", "v_out"],
+                    GDN_QKV_PREP_SOURCE,
+                    GDN_KERNEL_HEADER,
+                    true,
+                    false,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| Error::Msg(format!("gdn_qkv_prep kernel: {e}")))?;
+        let tg_y = if total_rows % 4 == 0 {
+            4
+        } else if total_rows % 2 == 0 {
+            2
+        } else {
+            1
+        };
+        Ok(kernel
+            .apply()
+            .inputs([conv_out, &eps_arr, &scale_arr, &total_rows_arr])
+            .output_shape([b, s, hk, dk], Dtype::Float32)
+            .output_shape([b, s, hk, dk], Dtype::Float32)
+            .output_shape([b, s, hv, dv], Dtype::Float32)
+            .template_arg("T", conv_out.dtype())
+            .template_arg("Hk", hk)
+            .template_arg("Dk", dk)
+            .template_arg("Hv", hv)
+            .template_arg("Dv", dv)
+            .template_arg("NORM_F32", norm_f32)
+            .template_arg("SCALE_F32", scale_f32)
+            .grid(32, total_rows, 1)
+            .thread_group(32, tg_y, 1)
+            .run_device(&stream)?)
+    })?;
+    let v = outs.pop().expect("three gdn_qkv_prep outputs");
+    let k = outs.pop().expect("three gdn_qkv_prep outputs");
+    let q = outs.pop().expect("three gdn_qkv_prep outputs");
+    Ok(Some((q, k, v)))
+}
+
+fn try_fused_gdn_gates_prep(
+    a_in: &Array,
+    b_in: &Array,
+    a_log: &Array,
+    dt_bias: &Array,
+    round_g_to_a: bool,
+) -> Result<Option<(Array, Array)>> {
+    let stream = Stream::task_local_or_default();
+    if force_unfused_prep()
+        || mlx_layers::is_composable_mode()
+        || !stream_is_gpu(&stream)
+        || !crate::switches::GDN_KERNEL.enabled()
+        || !is_supported_float(a_in.dtype())
+        || a_in.dtype() != b_in.dtype()
+        || a_log.dtype() != dt_bias.dtype()
+        || !is_supported_float(a_log.dtype())
+        || a_in.shape() != b_in.shape()
+        || a_in.ndim() != 3
+        || a_in.size() == 0
+    {
+        return Ok(None);
+    }
+    let sh = a_in.shape();
+    let hv = sh[2];
+    if hv <= 0 || a_log.shape() != [hv] || dt_bias.shape() != [hv] {
+        return Ok(None);
+    }
+    let Ok(total_elems) = i32::try_from(a_in.size()) else {
+        return Ok(None);
+    };
+    mlx_rs::transforms::compile::prepare_retained_compilation_thread();
+    let total_elems_arr = Array::from_int(total_elems);
+    let mut outs = GDN_GATES_PREP_KERNEL.with(|cell| -> Result<Vec<Array>> {
+        let kernel = cell
+            .get_or_init(|| {
+                MetalKernel::with_options(
+                    "sceneworks_gdn_gates_prep",
+                    &["a", "b", "a_log", "dt_bias", "total_elems"],
+                    &["g_out", "beta_out"],
+                    GDN_GATES_PREP_SOURCE,
+                    GDN_PREP_HEADER,
+                    true,
+                    false,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| Error::Msg(format!("gdn_gates_prep kernel: {e}")))?;
+        let tg = if total_elems >= 256 {
+            256
+        } else if total_elems >= 64 {
+            64
+        } else {
+            total_elems.max(1)
+        };
+        let grid_x = ((total_elems + tg - 1) / tg) * tg;
+        Ok(kernel
+            .apply()
+            .inputs([a_in, b_in, a_log, dt_bias, &total_elems_arr])
+            .output_shape(sh.to_vec(), Dtype::Float32)
+            .output_shape(sh.to_vec(), Dtype::Float32)
+            .template_arg("TA", a_in.dtype())
+            .template_arg("TP", a_log.dtype())
+            .template_arg("Hv", hv)
+            .template_arg("ROUND_G_TO_A", round_g_to_a)
+            .grid(grid_x, 1, 1)
+            .thread_group(tg, 1, 1)
+            .run_device(&stream)?)
+    })?;
+    let beta = outs.pop().expect("two gdn_gates_prep outputs");
+    let g = outs.pop().expect("two gdn_gates_prep outputs");
+    Ok(Some((g, beta)))
+}
+
+/// Prepare `(q, k, v, g, beta)` (all `Float32`) from `conv_out` `[B, S, 2*Hk*Dk + Hv*Dv]`, `a_in`,
+/// `b_in` `[B, S, Hv]`, and `[Hv]` parameters `a_log` / `dt_bias`.
+///
+/// On a GPU stream with `GDN_KERNEL` enabled (and `Dk <= KERNEL_MAX_DK`), fuses QKV splitting +
+/// L2-norm + Q scaling + gate (`softplus` / `exp` / `sigmoid`) + F32 widening into two custom Metal
+/// kernels while matching the op-by-op `PrecisionProfile` arithmetic. Falls back cleanly to the
+/// op chain off-GPU or when disabled/incompatible.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_gdn_recurrence_inputs(
+    conv_out: &Array,
+    a_in: &Array,
+    b_in: &Array,
+    a_log: &Array,
+    dt_bias: &Array,
+    b: i32,
+    s: i32,
+    hk: i32,
+    hv: i32,
+    dk: i32,
+    dv: i32,
+    norm_f32: bool,
+    scale_f32: bool,
+    round_g_to_a: bool,
+) -> Result<(Array, Array, Array, Array, Array)> {
+    let q_scale = (dk as f32).powf(-0.5);
+    let qkv = try_fused_gdn_qkv_prep(
+        conv_out, b, s, hk, dk, hv, dv, 1e-6, q_scale, norm_f32, scale_f32,
+    )?;
+    let (q32, k32, v32) = match qkv {
+        Some(triple) => triple,
+        None => {
+            let key_dim = hk * dk;
+            let cp = mlx_rs::ops::split_sections(conv_out, &[key_dim, 2 * key_dim], 2)?;
+            let qc = cp[0].reshape(&[b, s, hk, dk])?;
+            let kc = cp[1].reshape(&[b, s, hk, dk])?;
+            let vc = cp[2].reshape(&[b, s, hv, dv])?;
+            let (qc, kc) = if norm_f32 {
+                (qc.as_dtype(Dtype::Float32)?, kc.as_dtype(Dtype::Float32)?)
+            } else {
+                (qc, kc)
+            };
+            let l2norm = |x: &Array| -> Result<Array> {
+                let ss = sum_axis(&multiply(x, x)?, -1, true)?;
+                let inv =
+                    mlx_rs::ops::rsqrt(&add(&ss, &Array::from_f32(1e-6).as_dtype(ss.dtype())?)?)?;
+                Ok(multiply(x, &inv)?)
+            };
+            let qn = l2norm(&qc)?;
+            let qn = if scale_f32 && !norm_f32 {
+                let qn32 = qn.as_dtype(Dtype::Float32)?;
+                multiply(&qn32, Array::from_f32(q_scale))?
+            } else {
+                let s_arr = Array::from_f32(q_scale).as_dtype(qn.dtype())?;
+                multiply(&qn, &s_arr)?
+            };
+            let kn = l2norm(&kc)?;
+            (
+                cast_to(qn, Dtype::Float32)?,
+                cast_to(kn, Dtype::Float32)?,
+                cast_to(vc, Dtype::Float32)?,
+            )
+        }
+    };
+    let gates = try_fused_gdn_gates_prep(a_in, b_in, a_log, dt_bias, round_g_to_a)?;
+    let (g32, beta32) = match gates {
+        Some(pair) => pair,
+        None => {
+            let beta = mlx_rs::ops::sigmoid(b_in)?;
+            let g = if round_g_to_a {
+                compute_g(a_in, a_log, dt_bias)?
+            } else {
+                compute_g(&a_in.as_dtype(Dtype::Float32)?, a_log, dt_bias)?
+            };
+            (cast_to(g, Dtype::Float32)?, cast_to(beta, Dtype::Float32)?)
+        }
+    };
+    Ok((q32, k32, v32, g32, beta32))
+}
+
 /// Run the gated delta recurrence over a `[B, T, ·]` chunk — the entry point every Qwen35-family
 /// linear layer reaches (sc-24443).
 ///
@@ -278,6 +665,10 @@ thread_local! {
     /// Test-only switch routing [`gated_delta_recurrence`] to the op-by-op reference on this thread,
     /// so a model-level test can compare the production dispatch against the reference path.
     static FORCE_OPS_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test-only switch routing [`prepare_gdn_recurrence_inputs`] and [`rms_norm_gated`] onto the
+    /// unfused op-by-op path on this thread, so parity proofs can compare fused kernels against
+    /// the op chain on the same GPU stream.
+    static FORCE_UNFUSED_PREP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Run `f` with [`gated_delta_recurrence`] forced onto the op-by-op reference (this thread only).
@@ -290,6 +681,19 @@ pub(crate) fn with_ops_reference<R>(f: impl FnOnce() -> R) -> R {
         }
     }
     let _restore = Restore(FORCE_OPS_REFERENCE.with(|c| c.replace(true)));
+    f()
+}
+
+/// Run `f` with GDN prep kernels and fused gated RMSNorm disabled on this thread (test parity seam).
+#[cfg(test)]
+pub(crate) fn with_unfused_prep<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCE_UNFUSED_PREP.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(FORCE_UNFUSED_PREP.with(|c| c.replace(true)));
     f()
 }
 
@@ -1145,9 +1549,81 @@ struct TreeStates {
     states: Vec<Array>,
 }
 
+fn try_fused_rms_norm_gated(
+    x: &Array,
+    weight: &Array,
+    gate: &Array,
+    eps: f32,
+) -> Result<Option<Array>> {
+    let stream = Stream::task_local_or_default();
+    if force_unfused_prep()
+        || mlx_layers::is_composable_mode()
+        || !stream_is_gpu(&stream)
+        || !crate::switches::GDN_KERNEL.enabled()
+        || !is_supported_float(x.dtype())
+        || x.dtype() != weight.dtype()
+        || x.dtype() != gate.dtype()
+        || x.ndim() < 1
+        || x.shape() != gate.shape()
+        || x.size() == 0
+    {
+        return Ok(None);
+    }
+    let dv = *x.shape().last().expect("ndim >= 1");
+    if dv <= 0 || weight.shape() != [dv] {
+        return Ok(None);
+    }
+    let Ok(total_rows) = i32::try_from(x.size() / (dv as usize)) else {
+        return Ok(None);
+    };
+    if total_rows <= 0 {
+        return Ok(None);
+    }
+    mlx_rs::transforms::compile::prepare_retained_compilation_thread();
+    let eps_arr = Array::from_f32(eps);
+    let total_rows_arr = Array::from_int(total_rows);
+    let mut outs = GDN_RMS_NORM_GATED_KERNEL.with(|cell| -> Result<Vec<Array>> {
+        let kernel = cell
+            .get_or_init(|| {
+                MetalKernel::with_options(
+                    "sceneworks_rms_norm_gated",
+                    &["x", "weight", "gate", "eps_in", "total_rows"],
+                    &["out"],
+                    GDN_RMS_NORM_GATED_SOURCE,
+                    GDN_PREP_HEADER,
+                    true,
+                    false,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| Error::Msg(format!("rms_norm_gated kernel: {e}")))?;
+        let tg_y = if total_rows % 4 == 0 {
+            4
+        } else if total_rows % 2 == 0 {
+            2
+        } else {
+            1
+        };
+        Ok(kernel
+            .apply()
+            .inputs([x, weight, gate, &eps_arr, &total_rows_arr])
+            .output_shape(x.shape().to_vec(), x.dtype())
+            .template_arg("T", x.dtype())
+            .template_arg("Dv", dv)
+            .grid(32, total_rows, 1)
+            .thread_group(32, tg_y, 1)
+            .run_device(&stream)?)
+    })?;
+    Ok(Some(outs.pop().expect("single rms_norm_gated output")))
+}
+
 /// Gated RMSNorm (`Qwen3NextRMSNormGated`): `rms_norm(x, weight, eps) · silu(gate)`. Applied to the
 /// delta-net output before the out-projection (`x`, `gate`, and `weight` share the head-value dim).
 pub fn rms_norm_gated(x: &Array, weight: &Array, gate: &Array, eps: f32) -> Result<Array> {
+    if let Some(out) = try_fused_rms_norm_gated(x, weight, gate, eps)? {
+        return Ok(out);
+    }
     let normed = mlx_rs::fast::rms_norm(x, weight, eps)?;
     Ok(multiply(&normed, &silu(gate)?)?)
 }
@@ -3174,5 +3650,155 @@ mod tests {
         MlxExecPolicy::new().materialize_all([&y, &state]).unwrap();
         let (y_fast, state_fast) = gated_delta_recurrence(&q, &k, &v, &g, &beta, None).unwrap();
         assert!(errors(&y_fast, &y).0 < 1e-5 && errors(&state_fast, &state).0 < 1e-5);
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn fused_gdn_prep_and_rms_norm_gated_match_unfused_reference() {
+        mlx_rs::with_new_default_stream(Stream::gpu(), || {
+            for dtype in [Dtype::Bfloat16, Dtype::Float16, Dtype::Float32] {
+                for &(b, s, hk, hv, dk, dv) in &[(1, 1, 2, 4, 4, 4), (2, 5, 2, 4, 128, 128)] {
+                    let conv_dim = 2 * hk * dk + hv * dv;
+                    let total_conv = (b * s * conv_dim) as usize;
+                    let total_v = (b * s * hv * dv) as usize;
+                    let total_g = (b * s * hv) as usize;
+                    let total_w = dv as usize;
+
+                    let conv_raw: Vec<f32> = (0..total_conv)
+                        .map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) * 0.04)
+                        .collect();
+                    let a_raw: Vec<f32> = (0..total_g)
+                        .map(|i| (((i * 19 + 3) % 41) as f32 - 20.0) * 0.05)
+                        .collect();
+                    let b_raw: Vec<f32> = (0..total_g)
+                        .map(|i| (((i * 23 + 7) % 43) as f32 - 21.0) * 0.06)
+                        .collect();
+                    let al_raw: Vec<f32> =
+                        (0..hv as usize).map(|i| -0.8 + i as f32 * 0.15).collect();
+                    let dt_raw: Vec<f32> =
+                        (0..hv as usize).map(|i| 0.1 - i as f32 * 0.04).collect();
+                    let w_raw: Vec<f32> = (0..total_w)
+                        .map(|i| 0.8 + ((i % 13) as f32) * 0.05)
+                        .collect();
+                    let out_raw: Vec<f32> = (0..total_v)
+                        .map(|i| (((i * 29 + 5) % 89) as f32 - 44.0) * 0.03)
+                        .collect();
+                    let gate_raw: Vec<f32> = (0..total_v)
+                        .map(|i| (((i * 31 + 13) % 83) as f32 - 41.0) * 0.04)
+                        .collect();
+
+                    let conv_contiguous = Array::from_slice(&conv_raw, &[b, s, conv_dim])
+                        .as_dtype(dtype)
+                        .unwrap();
+                    let a_contiguous = Array::from_slice(&a_raw, &[b, s, hv])
+                        .as_dtype(dtype)
+                        .unwrap();
+                    let b_contiguous = Array::from_slice(&b_raw, &[b, s, hv])
+                        .as_dtype(dtype)
+                        .unwrap();
+                    // Also verify non-contiguous strided slice inputs produced by HorizGroup::forward_split.
+                    let packed_proj =
+                        concatenate_axis(&[&conv_contiguous, &a_contiguous, &b_contiguous], 2)
+                            .unwrap();
+                    let split =
+                        mlx_rs::ops::split_sections(&packed_proj, &[conv_dim, conv_dim + hv], 2)
+                            .unwrap();
+                    let a_log_b = Array::from_slice(&al_raw, &[hv]).as_dtype(dtype).unwrap();
+                    let dt_bias_b = Array::from_slice(&dt_raw, &[hv]).as_dtype(dtype).unwrap();
+                    let a_log_f32 = Array::from_slice(&al_raw, &[hv]);
+                    let dt_bias_f32 = Array::from_slice(&dt_raw, &[hv]);
+
+                    for &(norm_f32, scale_f32, round_g_to_a) in
+                        &[(true, true, false), (false, false, true)]
+                    {
+                        let (a_log, dt_bias) = if round_g_to_a {
+                            (&a_log_f32, &dt_bias_f32)
+                        } else {
+                            (&a_log_b, &dt_bias_b)
+                        };
+                        let fused = prepare_gdn_recurrence_inputs(
+                            &split[0],
+                            &split[1],
+                            &split[2],
+                            a_log,
+                            dt_bias,
+                            b,
+                            s,
+                            hk,
+                            hv,
+                            dk,
+                            dv,
+                            norm_f32,
+                            scale_f32,
+                            round_g_to_a,
+                        )
+                        .unwrap();
+                        let unfused = with_unfused_prep(|| {
+                            prepare_gdn_recurrence_inputs(
+                                &conv_contiguous,
+                                &a_contiguous,
+                                &b_contiguous,
+                                a_log,
+                                dt_bias,
+                                b,
+                                s,
+                                hk,
+                                hv,
+                                dk,
+                                dv,
+                                norm_f32,
+                                scale_f32,
+                                round_g_to_a,
+                            )
+                            .unwrap()
+                        });
+                        let tol = match dtype {
+                            Dtype::Float32 => 2e-5,
+                            Dtype::Float16 => 2e-3,
+                            Dtype::Bfloat16 => 2e-2,
+                            _ => 1e-4,
+                        };
+                        for (idx, (fa, ua)) in [
+                            (&fused.0, &unfused.0),
+                            (&fused.1, &unfused.1),
+                            (&fused.2, &unfused.2),
+                            (&fused.3, &unfused.3),
+                            (&fused.4, &unfused.4),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let (max_e, _) = errors(fa, ua);
+                            assert!(
+                                max_e < tol,
+                                "{dtype:?} (b={b},s={s},dk={dk}) round={round_g_to_a} out[{idx}] diff {max_e} >= {tol}"
+                            );
+                        }
+                    }
+
+                    let out = Array::from_slice(&out_raw, &[b, s, hv, dv])
+                        .as_dtype(dtype)
+                        .unwrap();
+                    let gate = Array::from_slice(&gate_raw, &[b, s, hv, dv])
+                        .as_dtype(dtype)
+                        .unwrap();
+                    let weight = Array::from_slice(&w_raw, &[dv]).as_dtype(dtype).unwrap();
+                    let packed_ng = concatenate_axis(&[&out, &gate], 3).unwrap();
+                    let ng_split = mlx_rs::ops::split_sections(&packed_ng, &[dv], 3).unwrap();
+                    let norm_fused =
+                        rms_norm_gated(&ng_split[0], &weight, &ng_split[1], 1e-6).unwrap();
+                    let norm_unfused =
+                        with_unfused_prep(|| rms_norm_gated(&out, &weight, &gate, 1e-6).unwrap());
+                    let tol = if dtype == Dtype::Float32 { 1e-5 } else { 2e-2 };
+                    let (max_e, _) = errors(&norm_fused, &norm_unfused);
+                    assert!(
+                        max_e < tol,
+                        "{dtype:?} rms_norm_gated (b={b},s={s},dv={dv}) diff {max_e} >= {tol}"
+                    );
+                }
+            }
+            crate::model_inference_device::record_model_inference_device();
+            println!("\nMODEL_INFERENCE_BODY_COMPLETED primitives::gated_delta::tests::fused_gdn_prep_and_rms_norm_gated_match_unfused_reference");
+        });
     }
 }

@@ -646,7 +646,8 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
         position: i32,
     ) -> Result<()> {
         // Provisional recursive state never survives reconciliation: restore the cache after
-        // `cur`, then replay each accepted draft paired with its authoritative target predecessor.
+        // `cur`, then replay the accepted drafts paired with their authoritative target
+        // predecessors in one batched logit-free pass submitted asynchronously.
         if let Some(after_cur) = self.after_cur.take() {
             self.cache = Some(after_cur);
         }
@@ -656,17 +657,19 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
         let kept = kept_hidden.ok_or_else(|| {
             Error::Msg("MtpProposer: no target hidden rows for the accepted drafts".into())
         })?;
-        for (i, &draft) in accepted.iter().enumerate() {
-            let predecessor = seq_rows(kept, i as i32, 1)?;
-            let cache = self.cache()?;
-            let (hidden, logits) = model.mtp_step(
-                &input_ids(&[draft]),
-                &predecessor,
-                cache,
-                position + i as i32,
-            )?;
-            MlxExecPolicy::new().materialize_all([&hidden, &logits])?;
-        }
+        let embeds = model.embed_input_ids(&input_ids(accepted))?;
+        let predecessors = seq_rows(kept, 0, accepted.len() as i32)?;
+        let positions: Vec<i32> = (0..accepted.len() as i32).map(|i| position + i).collect();
+        let cache = self.cache()?;
+        let warmed = model.mtp_warm_from_embeds(
+            &embeds,
+            &predecessors,
+            cache,
+            [&positions, &positions, &positions],
+        )?;
+        let mut pending = vec![&warmed];
+        cache.push_kv_arrays(&mut pending);
+        MlxExecPolicy::new().async_eval(pending)?;
         Ok(())
     }
 
@@ -695,7 +698,9 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
             cache,
             [&positions, &positions, &positions],
         )?;
-        MlxExecPolicy::new().materialize(&seed)?;
+        let mut pending = vec![&seed];
+        cache.push_kv_arrays(&mut pending);
+        MlxExecPolicy::new().async_eval(pending)?;
         Ok(())
     }
 }

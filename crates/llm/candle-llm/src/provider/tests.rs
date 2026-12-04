@@ -2184,18 +2184,18 @@ fn qwen35_q8_estimate_prices_exactly_the_copy_the_loader_builds() {
             .unwrap()
             .quantized_copy_bytes
     };
-    // Dense: 3 DeltaNet layers x 3 + 1 attention layer x 4 + 4 MLPs x 3 + the head + the MTP's
-    // q/k/v/o, MLP and fc — against the census of the real load.
+    // Dense (horizontally fused): 3 DeltaNet layers x (qkvz, out) + 1 attention layer x (qkv, o)
+    // + 4 MLPs x (gate_up, down) + the head + the MTP's qkv/o, gate_up/down and fc.
     let dense = q8_capable_qwen35_snapshot(false);
     let census = loaded_census(&spec_at(dense.path(), Some(Quantize::Q8)));
-    assert_eq!(census.projections.ggml.count, 34);
+    assert_eq!(census.projections.ggml.count, 22);
     assert_eq!(estimate(&dense), ggml_copy_built(&census, GgmlDType::Q8_0));
 
-    // MoE: the same mixers and head, and per layer every expert's gate / up (sliced from the
-    // stacked `gate_up_proj`) and down, plus the shared expert — each a [32, 32] Q8_0 tensor.
+    // MoE: the same horizontally fused mixers and head, and per layer every expert's gate / up
+    // (sliced from the stacked `gate_up_proj`) and down, plus the shared expert — each a [32, 32] Q8_0 tensor.
     let q8 = |rows: u64, cols: u64| ggml_device_bytes(rows * cols, GgmlDType::Q8_0).unwrap();
-    let linear = q8(48, 32) + q8(32, 32) + q8(32, 32);
-    let attention = q8(64, 32) + 2 * q8(16, 32) + q8(32, 32);
+    let linear = q8(80, 32) + q8(32, 32);
+    let attention = q8(96, 32) + q8(32, 32);
     let ffn = (3 * 3 + 3) * q8(32, 32);
     let moe = q8_capable_qwen35_snapshot(true);
     assert_eq!(
@@ -2203,8 +2203,76 @@ fn qwen35_q8_estimate_prices_exactly_the_copy_the_loader_builds() {
         3 * linear + attention + 4 * ffn + q8(50, 32)
     );
     let census = loaded_census(&spec_at(moe.path(), Some(Quantize::Q8)));
-    assert_eq!(census.projections.ggml.count, 62);
+    assert_eq!(census.projections.ggml.count, 57);
     assert_eq!(estimate(&moe), ggml_copy_built(&census, GgmlDType::Q8_0));
+}
+
+#[test]
+fn qwen35_nvfp4_and_partial_horiz_admission_prices_fused_and_fallback_exact() {
+    use super::{
+        snapshot_cast_copy_bytes, snapshot_quantized_copy_bytes, snapshot_tensor_headers,
+        CopyFormat, PricedDecoder,
+    };
+    use crate::models::qwen35::{
+        tests::{synthetic_cfg_json, synthetic_snapshot_weights},
+        Qwen35Config,
+    };
+    use crate::primitives::projection::nvfp4_device_bytes;
+
+    // 1. All large projections meet N % 16 == 0: q/k/v fuse [96, 32], qkv/z fuse [48, 32],
+    //    gate/up fuse [128, 32]; in_proj_a/b stay unconsumed dense and are charged only in cast.
+    let mut eligible_json = synthetic_cfg_json();
+    eligible_json["text_config"]["vocab_size"] = serde_json::json!(64);
+    eligible_json["text_config"]["linear_value_head_dim"] = serde_json::json!(8);
+    let cfg = Qwen35Config::from_json(&eligible_json).unwrap();
+    let weights = synthetic_snapshot_weights(&cfg);
+    let dir = tempfile::tempdir().unwrap();
+    let map: HashMap<String, Tensor> = weights
+        .keys()
+        .map(|k| (k.to_string(), weights.get(k).unwrap().clone()))
+        .collect();
+    candle_core::safetensors::save(&map, dir.path().join("model.safetensors")).unwrap();
+    let headers = snapshot_tensor_headers(dir.path()).unwrap();
+    let decoder = PricedDecoder::Qwen35(cfg.clone(), None);
+    let root = decoder.snapshot_root(&headers);
+    let (nv_bytes, consumed) =
+        snapshot_quantized_copy_bytes(&decoder, root.as_deref(), CopyFormat::Nvfp4, &headers)
+            .unwrap();
+    let nv = |r: usize, c: usize| nvfp4_device_bytes(r, c).unwrap();
+    // synthetic_cfg_json with linear_value_head_dim=8: conv_dim=48, value_dim=32 -> qkvz=[80,32];
+    // intermediate_size=64 -> gate/up=[128,32], down=[32,64].
+    let expected = 3 * (nv(80, 32) + nv(32, 32))
+        + (nv(96, 32) + nv(32, 32))
+        + 4 * (nv(128, 32) + nv(32, 64))
+        + nv(64, 32);
+    assert_eq!(nv_bytes, expected);
+    assert!(consumed.contains("model.language_model.layers.3.self_attn.k_proj.weight"));
+    assert!(consumed.contains("model.language_model.layers.0.linear_attn.in_proj_z.weight"));
+    assert!(!consumed.contains("model.language_model.layers.0.linear_attn.in_proj_a.weight"));
+    let cast = snapshot_cast_copy_bytes(&headers, &consumed).unwrap();
+    let total_f32_all = snapshot_cast_copy_bytes(&headers, &Default::default()).unwrap();
+    assert!(cast > 0 && cast < total_f32_all);
+
+    // 2. Partial/mixed-quant horizontal group falls back to per-tensor pricing cleanly while
+    //    keeping all shapes NVFP4-eligible (Qwen3.5 enforces all-or-fail `Projection::load_as`).
+    let mut mixed_cfg = cfg.clone();
+    mixed_cfg.stored_overrides.insert(
+        "model.language_model.layers.3.self_attn.q_proj".into(),
+        crate::primitives::projection::QuantSpec::q8(),
+    );
+    let decoder2 = PricedDecoder::Qwen35(mixed_cfg, None);
+    let root2 = decoder2.snapshot_root(&headers);
+    let (ggml_bytes2, consumed2) = snapshot_quantized_copy_bytes(
+        &decoder2,
+        root2.as_deref(),
+        CopyFormat::Ggml(crate::primitives::projection::QuantSpec::q4()),
+        &headers,
+    )
+    .unwrap();
+    assert!(ggml_bytes2 > 0);
+    assert!(consumed2.contains("model.language_model.layers.3.self_attn.q_proj.weight"));
+    assert!(consumed2.contains("model.language_model.layers.3.self_attn.k_proj.weight"));
+    assert!(consumed2.contains("model.language_model.layers.3.self_attn.v_proj.weight"));
 }
 
 /// SW-7201: the fully quantized tiers prepared from the synthetic qwen3_5 (dense, with its MTP
@@ -2300,10 +2368,11 @@ fn qwen35_fully_quantized_tiers_store_load_and_price_every_language_matrix() {
 
         let census = loaded_census(&spec_at(&full, None));
         let plain_census = loaded_census(&spec_at(&plain, None));
+        let expected_extra_ggml = if body.bits() == 8 { 0 } else { 3 };
         assert_eq!(
             census.projections.ggml.count,
-            plain_census.projections.ggml.count + 6,
-            "the in_proj_a / in_proj_b join the GGML projections"
+            plain_census.projections.ggml.count + expected_extra_ggml,
+            "Q4 merges in_proj_ab into 3 Q8_0 projections; Q8 merges all 4 into in_proj_qkvzab"
         );
         let device = crate::device::select_device().unwrap();
         let dense_embedding = 50 * 32 * crate::device::compute_dtype(&device).size_in_bytes();
@@ -2317,11 +2386,18 @@ fn qwen35_fully_quantized_tiers_store_load_and_price_every_language_matrix() {
 
         let q8 = |rows: u64, cols: u64| ggml_device_bytes(rows * cols, GgmlDType::Q8_0).unwrap();
         let body_head = ggml_device_bytes(50 * 32, body.dtype).unwrap();
+        let linear_in_delta = if body.bits() == 8 {
+            // plain had Q8_0 qkvz [80, 32]; full merges a/b [8, 32] into in_proj_qkvzab [88, 32]
+            3 * (q8(88, 32) - q8(80, 32))
+        } else {
+            // plain had Q4_0 qkvz + dense ab; full adds 3 fused Q8_0 in_proj_ab [8, 32]
+            3 * q8(8, 32)
+        };
         assert_eq!(
             estimate(&full),
             estimate(&plain) - body_head
                 + q8(50, 32)
-                + 6 * q8(4, 32)
+                + linear_in_delta
                 + Q8RowEmbedding::device_bytes(50, 32).unwrap()
         );
     }

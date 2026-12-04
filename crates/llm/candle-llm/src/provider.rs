@@ -2644,8 +2644,17 @@ impl LlamaProvider {
                 };
                 // Off CUDA the compute dtype is f32 and the host rule's three payloads cover it.
                 let (cast, held) = if cuda {
+                    let horiz_window = qwen35_horiz_dense_window_bytes(
+                        &decoder,
+                        decoder_root.as_deref(),
+                        format,
+                        &tensors,
+                    )
+                    .ok_or_else(overflow)?;
                     (
-                        snapshot_cast_copy_bytes(&tensors, &consumed).ok_or_else(overflow)?,
+                        snapshot_cast_copy_bytes(&tensors, &consumed)
+                            .and_then(|b| b.checked_add(horiz_window))
+                            .ok_or_else(overflow)?,
                         stored_block_bytes(&tensors)
                             .and_then(|b| b.checked_add(modelopt_host_bytes(&tensors)?))
                             .ok_or_else(overflow)?,
@@ -2791,7 +2800,7 @@ impl LlamaProvider {
             let q = crate::sensenova_loop::tier(&cfg_value, requested).map_err(to_core)?;
             crate::sensenova_loop::validate_snapshot(dir, q).map_err(to_core)?;
         }
-        let (weights, prism) = if is_prism {
+        let (mut weights, prism) = if is_prism {
             let checkpoint =
                 crate::prism_checkpoint::PrismMlxCheckpoint::open(dir, device, &cfg_value)
                     .map_err(to_core)?;
@@ -2841,8 +2850,13 @@ impl LlamaProvider {
                 .map_err(to_core)?
             } else {
                 let prefix = qwen35_dense_prefix(|key| weights.contains(key))?;
-                Qwen35Model::from_weights_format(&weights, prefix, qcfg, format.as_ref())
-                    .map_err(to_core)?
+                Qwen35Model::from_weights_format_consuming(
+                    &mut weights,
+                    prefix,
+                    qcfg,
+                    format.as_ref(),
+                )
+                .map_err(to_core)?
             };
             if is_prism || format.is_some() || m.is_quantized() {
                 descriptor.capabilities.supports_lora_adapter = false;
@@ -2855,14 +2869,15 @@ impl LlamaProvider {
             let mtp = if cfg.sensenova_loop.is_some() {
                 None
             } else {
+                let has_mtp = weights.keys().any(|key| key.starts_with("mtp."));
                 match core_llm::native_mtp_plan(
                     cfg.mtp_num_hidden_layers,
                     cfg.mtp_use_dedicated_embeddings,
-                    weights.keys().any(|key| key.starts_with("mtp.")),
+                    has_mtp,
                 )? {
                     core_llm::NativeMtp::Absent => None,
                     core_llm::NativeMtp::Build => Some(
-                        Qwen35Mtp::from_weights_format(&weights, &m, format.as_ref())
+                        Qwen35Mtp::from_weights_format_consuming(&mut weights, &m, format.as_ref())
                             .map_err(to_core)?,
                     ),
                     core_llm::NativeMtp::Fallback(why) => {
