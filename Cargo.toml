@@ -21,6 +21,7 @@ members = [
     "crates/audio/candle-audio-yue2",
     "crates/contracts/core-llm",
     "crates/contracts/core-llm/core-llm-testkit",
+    "crates/contracts/gen-backend",
     "crates/contracts/gen-core",
     "crates/contracts/load-progress",
     "crates/contracts/gen-core-checkpoint",
@@ -50,6 +51,7 @@ members = [
     "crates/llm/mlx-llm",
     "crates/llm/mlx-llm/server",
     "crates/media/gen-cv",
+    "crates/media/gen-model-supra2",
     "crates/media/mlx-gen",
     "crates/media/mlx-gen/mlx-gen-*",
     "crates/media/candle-gen/candle-gen*",
@@ -70,6 +72,7 @@ exclude = [
 [workspace.dependencies]
 candle-checkpoint = { path = "crates/layers/candle-checkpoint" }
 sceneworks-gen-cv = { path = "crates/media/gen-cv" }
+sceneworks-gen-model-supra2 = { path = "crates/media/gen-model-supra2" }
 sceneworks-load-progress = { path = "crates/contracts/load-progress" }
 core-llm = { path = "crates/contracts/core-llm" }
 core-llm-testkit = { path = "crates/contracts/core-llm/core-llm-testkit" }
@@ -80,6 +83,7 @@ candle-llm = { path = "crates/llm/candle-llm" }
 candle-quant-kernels = { path = "crates/kernels/candle-quant-kernels" }
 mlx-layers = { path = "crates/layers/mlx-layers" }
 candle-layers = { path = "crates/layers/candle-layers" }
+sceneworks-gen-backend = { path = "crates/contracts/gen-backend" }
 sceneworks-gen-core = { path = "crates/contracts/gen-core" }
 sceneworks-gen-core-testkit = { path = "crates/contracts/gen-core-testkit" }
 # The Iris host TCP collective transport and the opt-in H3 host telemetry, split out of gen-core

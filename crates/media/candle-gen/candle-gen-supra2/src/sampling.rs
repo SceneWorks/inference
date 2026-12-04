@@ -1,42 +1,37 @@
-//! Upstream's sampling loop (`inference.py::generate`) on Candle, routed through the typed
-//! [`FamilyDriver`] contract ([`Supra2EulerDriver`], `SW-6970`) — the same free functions as the
-//! MLX twin's `sampling` module (`broadcast`, `velocity`, `denoise` over a [`ContextBatch`]):
-//! uniform Euler integration of the flow ODE from noise (`t = 0`) to data, with batched `2B`
-//! classifier-free guidance via [`gen_core::guidance::cfg`] (`PIPE-8`) when an unconditional
-//! context is supplied.
+//! Candle uniform-Euler sampling facade delegating to the shared [`gen_model_supra2::sampling`]
+//! driver graph (`SGA Pilot A`, `SW-7023`).
 
 use candle_gen::candle_core::Tensor;
-use candle_gen::driver::{
-    run_candle_driver_slices, DriverEvaluationKind, DriverRefusalReasons, DriverRunState,
-    DriverStepInfo, DriverSupport, FamilyDriver, SliceInput, SliceSpec, StepHooks,
-};
+use candle_gen::driver::{DriverRunState, DriverSupport, FamilyDriver, SliceInput, StepHooks};
 use candle_gen::gen_core::{self, CancelFlag, Progress};
 use candle_gen::{CandleError as Error, Result};
-use gen_core_checkpoint::supra2::{euler_dt, euler_timesteps};
+use gen_model_supra2::sampling as shared;
+use gen_model_supra2::Supra2DriverMeta;
 
 use crate::dit::SupraDit;
+use candle_gen::backend::CandleLayerBackend;
 
 /// A batch of text conditioning: context `[B, M, ctx_dim]` and its additive mask `[B, 1, 1, M]`.
-#[derive(Clone, Copy)]
-pub struct ContextBatch<'a> {
-    pub context: &'a Tensor,
-    pub mask: &'a Tensor,
-}
+pub type ContextBatch<'a> = gen_model_supra2::ContextBatch<'a, Tensor>;
+
+const CANDLE_META: Supra2DriverMeta = Supra2DriverMeta {
+    driver_id: "candle_supra2_euler",
+    renoise_from_clean:
+        "native Candle Supra2 Euler driver does not re-noise from clean boundary estimates",
+    geometry_change:
+        "native Candle Supra2 Euler driver runs at fixed 256x256 geometry and refuses geometry changes",
+    read_only_boundary_estimate:
+        "native Candle Supra2 Euler driver does not expose read-only boundary clean estimates",
+};
 
 /// Repeat one prompt's `[1, M, D]` context and 0/1 mask `n` times (upstream's
 /// `[prompt] * n` / `.expand(n, …)`), returning the context and its additive mask (on the
 /// context's device).
 pub fn broadcast(context: &Tensor, mask01: &[f32], n: usize) -> Result<(Tensor, Tensor)> {
-    let ctx = context.repeat((n, 1, 1))?;
-    let mask = SupraDit::additive_mask(&mask01.repeat(n), n, mask01.len(), context.device())?;
-    Ok((ctx, mask))
+    shared::broadcast(&CandleLayerBackend, context, mask01, n)
 }
 
 /// Forward evaluation seam for Candle Supra2 uniform-Euler flow denoising (`SW-6970`, `PIPE-7`).
-///
-/// Generic over raw conditional + optional unconditional velocity prediction so weights-free
-/// Tier 0 `DriverSupport` conformance tests can drive [`Supra2EulerDriver`] over mocked forwards
-/// without loading model weights.
 pub trait Supra2VelocityForward {
     /// Predict the conditional velocity and optional unconditional velocity `[B, C, S, S]` at flow
     /// time `t` and 0-based `step_index`. When `Some(vu)` is returned, [`Supra2EulerDriver`]
@@ -49,29 +44,20 @@ pub trait Supra2VelocityForward {
     ) -> Result<(Tensor, Option<Tensor>)>;
 }
 
-fn predict_velocity_with_dit(
-    dit: &SupraDit,
-    z: &Tensor,
-    t: f32,
-    cond: ContextBatch<'_>,
-    uncond: Option<ContextBatch<'_>>,
-) -> Result<(Tensor, Option<Tensor>)> {
-    let n = z.dim(0)?;
-    match uncond {
-        Some(u) => {
-            let z2 = Tensor::cat(&[z, z], 0)?;
-            let tf = dit.timestep_features(&vec![t; 2 * n])?;
-            let ctx = Tensor::cat(&[cond.context, u.context], 0)?;
-            let mask = Tensor::cat(&[cond.mask, u.mask], 0)?;
-            let both = dit.forward(&z2, &tf, &ctx, &mask)?;
-            let vc = both.narrow(0, 0, n)?;
-            let vu = both.narrow(0, n, n)?;
-            Ok((vc, Some(vu)))
-        }
-        None => {
-            let tf = dit.timestep_features(&vec![t; n])?;
-            Ok((dit.forward(z, &tf, cond.context, cond.mask)?, None))
-        }
+struct ForwardBridge<F>(F);
+
+impl<F: Supra2VelocityForward> gen_model_supra2::Supra2VelocityForward<Tensor>
+    for ForwardBridge<F>
+{
+    type Error = Error;
+
+    fn predict_velocity(
+        &self,
+        z: &Tensor,
+        t: f32,
+        step_index: usize,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        self.0.predict_velocity(z, t, step_index)
     }
 }
 
@@ -86,86 +72,46 @@ pub fn velocity(
     uncond: Option<ContextBatch<'_>>,
     guidance: f32,
 ) -> Result<Tensor> {
-    let (vc, vu) = predict_velocity_with_dit(dit, z, t, cond, uncond)?;
-    match vu {
-        Some(vu) => Ok(gen_core::guidance::cfg(
-            &candle_gen::CandleLatentOps,
-            &vc,
-            &vu,
-            guidance,
-        )?),
-        None => Ok(vc),
-    }
+    shared::velocity(dit.inner(), z, t, cond, uncond, guidance)
 }
 
 /// Typed [`FamilyDriver`] for Candle Supra2-IMG uniform-Euler rectified-flow denoising (`SW-6970`,
 /// `PIPE-7`, `PIPE-8`).
-pub struct Supra2EulerDriver<F> {
-    timesteps: Vec<f32>,
-    dt: f32,
-    guidance: f32,
-    forward: F,
-    support: DriverSupport,
-}
+pub struct Supra2EulerDriver<F: Supra2VelocityForward>(
+    gen_model_supra2::Supra2EulerDriver<CandleLayerBackend, ForwardBridge<F>>,
+);
 
 impl<F: Supra2VelocityForward> Supra2EulerDriver<F> {
-    fn build_support(driver_id: &'static str) -> DriverSupport {
-        DriverSupport {
-            driver_id,
-            arbitrary_slice: true,
-            carry_history: true,
-            reset_history: true,
-            renoise_from_clean: false,
-            geometry_change: false,
-            read_only_boundary_estimate: false,
-            previous_estimate_capture: false,
-            uses_global_rng: false,
-            refusal_reasons: DriverRefusalReasons {
-                renoise_from_clean:
-                    "native Candle Supra2 Euler driver does not re-noise from clean boundary estimates",
-                geometry_change:
-                    "native Candle Supra2 Euler driver runs at fixed 256x256 geometry and refuses geometry changes",
-                read_only_boundary_estimate:
-                    "native Candle Supra2 Euler driver does not expose read-only boundary clean estimates",
-                ..DriverRefusalReasons::default()
-            },
-        }
-    }
-
     pub fn new(steps: u32, guidance: f32, forward: F) -> Result<Self> {
-        if steps == 0 {
-            return Err(Error::Unsupported(
-                "supra2: steps must be at least 1".into(),
-            ));
-        }
-        Ok(Self {
-            timesteps: euler_timesteps(steps),
-            dt: euler_dt(steps),
+        gen_model_supra2::Supra2EulerDriver::new(
+            CandleLayerBackend,
+            CANDLE_META,
+            steps,
             guidance,
-            forward,
-            support: Self::build_support("candle_supra2_euler"),
-        })
+            ForwardBridge(forward),
+        )
+        .map(Self)
     }
 
     /// Number of uniform Euler steps in this schedule.
     pub fn num_steps(&self) -> usize {
-        self.timesteps.len()
+        self.0.num_steps()
     }
 
     /// The uniform flow timesteps (`0, 1/steps, ..., (steps-1)/steps`).
     pub fn timesteps(&self) -> &[f32] {
-        &self.timesteps
+        self.0.timesteps()
     }
 
     /// The uniform step size `1 / steps`.
     pub fn dt(&self) -> f32 {
-        self.dt
+        self.0.dt()
     }
 }
 
 impl<F: Supra2VelocityForward> FamilyDriver<Tensor> for Supra2EulerDriver<F> {
     fn support(&self) -> &DriverSupport {
-        &self.support
+        self.0.support()
     }
 
     fn run_slice(
@@ -174,85 +120,7 @@ impl<F: Supra2VelocityForward> FamilyDriver<Tensor> for Supra2EulerDriver<F> {
         state: &mut DriverRunState,
         hooks: &mut StepHooks<'_, Tensor>,
     ) -> gen_core::Result<gen_core::BoundaryState<Tensor>> {
-        self.support.validate_slice(&input, state)?;
-        state.enter_slice(&input)?;
-        if input.span.end > self.timesteps.len() {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: slice span {:?} exceeds {} steps",
-                self.support.driver_id,
-                input.span,
-                self.timesteps.len()
-            )));
-        }
-
-        let mut z = match input.state {
-            gen_core::BoundaryState::XSigma(x)
-            | gen_core::BoundaryState::CleanEstimate { latent: x, .. }
-            | gen_core::BoundaryState::RouteSpecific { state: x, .. } => x,
-        };
-        let dt = self.dt as f64;
-
-        for step in input.span.clone() {
-            if input.cancel.is_cancelled() {
-                return Err(gen_core::Error::Canceled);
-            }
-            let t = self.timesteps[step];
-            let next_t = if step + 1 < self.timesteps.len() {
-                self.timesteps[step + 1]
-            } else {
-                1.0
-            };
-            let info = DriverStepInfo {
-                pass: input.pass,
-                phase: input.phase,
-                outer_step: step,
-                total_outer_steps: input.total_steps,
-                eval_in_step: 0,
-                kind: DriverEvaluationKind::Trajectory,
-                sigma: t,
-                next_sigma: next_t,
-            };
-            hooks.observe(&info, &z)?;
-
-            let (vc, vu) = self
-                .forward
-                .predict_velocity(&z, t, step)
-                .map_err(gen_core::Error::from)?;
-            let v = match vu {
-                Some(vu) => {
-                    gen_core::guidance::cfg(&candle_gen::CandleLatentOps, &vc, &vu, self.guidance)?
-                }
-                None => vc,
-            };
-            state.record_evaluation(DriverEvaluationKind::Trajectory);
-
-            let step_delta = (v * dt).map_err(Error::from)?;
-            z = (&z + step_delta).map_err(Error::from)?;
-            z = hooks.post_step(&info, z)?;
-            hooks.materialize(&info, &z)?;
-            state.record_outer_step(step);
-            hooks.emit_progress(&info);
-        }
-
-        state.finish_slice(input.span.end);
-        Ok(gen_core::BoundaryState::XSigma(z))
-    }
-}
-
-struct ProductionSupra2Forward<'a> {
-    dit: &'a SupraDit,
-    cond: ContextBatch<'a>,
-    uncond: Option<ContextBatch<'a>>,
-}
-
-impl Supra2VelocityForward for ProductionSupra2Forward<'_> {
-    fn predict_velocity(
-        &self,
-        z: &Tensor,
-        t: f32,
-        _step_index: usize,
-    ) -> Result<(Tensor, Option<Tensor>)> {
-        predict_velocity_with_dit(self.dit, z, t, self.cond, self.uncond)
+        self.0.run_slice(input, state, hooks)
     }
 }
 
@@ -271,38 +139,25 @@ pub fn denoise(
     cancel: &CancelFlag,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Tensor> {
-    let driver = Supra2EulerDriver::new(
-        steps,
-        guidance,
-        ProductionSupra2Forward { dit, cond, uncond },
-    )?;
-    let dt = driver.dt() as f64;
+    let dt = gen_core_checkpoint::supra2::euler_dt(steps) as f64;
+    let timesteps = gen_core_checkpoint::supra2::euler_timesteps(steps);
     candle_gen::execution::runtime(z0.device(), z0.dtype());
-    candle_gen::execution::schedule("supra2-euler", driver.timesteps(), "flow-velocity");
+    candle_gen::execution::schedule("supra2-euler", &timesteps, "flow-velocity");
     candle_gen::execution::policy(
         "supra2_guidance",
         serde_json::json!({"guidance_bits":guidance.to_bits(),"cfg":uncond.is_some(),"dt_bits":dt.to_bits()}),
     );
-    let total_steps = steps as usize;
-    let mut state = DriverRunState::new();
-    let mut hooks = StepHooks::new(progress);
-    let out = run_candle_driver_slices(
-        &driver,
-        [SliceSpec::full(total_steps)],
-        gen_core::BoundaryState::XSigma(z0),
-        total_steps,
-        0,
+    shared::denoise(
+        dit.inner(),
+        CANDLE_META,
+        z0,
+        steps,
+        guidance,
+        cond,
+        uncond,
         cancel,
-        None,
-        &mut state,
-        &mut hooks,
-        |_, out, _| Ok(out),
-    )?;
-    Ok(match out {
-        gen_core::BoundaryState::XSigma(x)
-        | gen_core::BoundaryState::CleanEstimate { latent: x, .. }
-        | gen_core::BoundaryState::RouteSpecific { state: x, .. } => x,
-    })
+        progress,
+    )
 }
 
 #[cfg(test)]
@@ -310,6 +165,8 @@ mod tests {
     use super::*;
     use candle_gen::candle_core::Device;
     use candle_gen::driver::conformance::{verify_driver_conformance, ConformanceCase};
+    use candle_gen::driver::{run_candle_driver_slices, SliceSpec};
+    use gen_core_checkpoint::supra2::{euler_dt, euler_timesteps};
 
     struct MockSupra2Forward {
         with_uncond: bool,

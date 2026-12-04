@@ -1,0 +1,25 @@
+[package]
+name = "sceneworks-gen-model-supra2"
+version = "0.1.0"
+edition = "2021"
+description = "Backend-generic Supra2-IMG DiT and Euler flow sampling graph shared across MLX and Candle (SGA Pilot A)."
+license = "Apache-2.0"
+repository = "https://github.com/SceneWorks/inference"
+keywords = ["diffusion", "inference", "supra2", "model"]
+categories = ["science"]
+
+[lib]
+name = "gen_model_supra2"
+
+[features]
+default = []
+# Manual source-bound model input receipts; no ordinary runtime behavior changes.
+model-inference-proof = [
+    "sceneworks-gen-core/model-inference-proof",
+    "sceneworks-gen-backend/model-inference-proof",
+]
+
+[dependencies]
+sceneworks-gen-core = { workspace = true }
+sceneworks-gen-core-checkpoint = { workspace = true }
+sceneworks-gen-backend = { workspace = true }

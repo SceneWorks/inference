@@ -1,0 +1,21 @@
+[package]
+name = "sceneworks-gen-backend"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-tensor-dependency layer-level backend trait contract for backend-generic generative models (SGA DEC-1c)."
+license = "Apache-2.0"
+repository = "https://github.com/SceneWorks/inference"
+keywords = ["diffusion", "inference", "backend", "contract"]
+categories = ["science"]
+
+[lib]
+name = "gen_backend"
+
+[features]
+default = []
+# Manual source-bound model input receipts; no ordinary runtime behavior changes.
+model-inference-proof = ["sceneworks-gen-core/model-inference-proof"]
+
+[dependencies]
+sceneworks-gen-core = { workspace = true }
+thiserror = { workspace = true }
