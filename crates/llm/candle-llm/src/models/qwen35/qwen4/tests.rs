@@ -519,6 +519,13 @@ fn a_restored_prefix_continues_as_the_whole_prompt_does() {
     let model = tiny(&device, DType::F32);
     let tokens = ids_of(&reference, "long");
     let expected = &reference["long.logits"];
+    // A request is admitted for at least what the state of its tokens holds.
+    let assert_priced = |cache: &Qwen35Cache, tokens: usize| {
+        let held = cache.qwen4.as_ref().unwrap().bytes() as u64;
+        let priced = model.qwen4_state_bytes(tokens, 3);
+        assert!(held <= priced, "{tokens}: {held}, {priced}");
+        (held, priced)
+    };
     let inside: Vec<i32> = (1..64).collect();
     let mut whole = model.new_static_cache(64, 3).unwrap();
     whole.capture_boundaries(&inside);
@@ -546,6 +553,7 @@ fn a_restored_prefix_continues_as_the_whole_prompt_does() {
             }
         }
         assert_eq!(captured.bytes(), stopped.prefix_snapshot().unwrap().bytes());
+        assert_priced(&stopped, at);
     }
 
     let length = 2 * PREFILL_CHUNK + 133;
@@ -559,6 +567,8 @@ fn a_restored_prefix_continues_as_the_whole_prompt_does() {
         let _prefill = crate::primitives::prefill_scope(true);
         run(&model, &mut whole, &tokens, &[length])
     };
+    let (held, priced) = assert_priced(&whole, length);
+    assert!(priced < 2 * held, "{held}, {priced}");
     let tail = logits.narrow(1, length - 5, 5).unwrap();
     let tail = tail.squeeze(0).unwrap().to_device(&Device::Cpu).unwrap();
     for at in places {
@@ -809,4 +819,56 @@ fn sampled_mtp_drafts_keep_the_target_distribution() {
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::sampled_mtp_drafts_keep_the_target_distribution");
+}
+
+/// Prompts of different lengths decode together as they do alone, in either way to run a batch:
+/// three at a time, so that the others join while the first ones are somewhere in their replies.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn requests_join_and_leave_a_batch_unchanged() {
+    use crate::decode::continuous::{generate_continuous_qwen35, BatchExactness};
+    use crate::decode::{BatchRequest, ContinuousConfig};
+    let (_guard, device) = proof_device();
+    let tokens: Vec<i32> = ids_of(&reference(), "long")
+        .into_iter()
+        .map(|id| id as i32)
+        .collect();
+    for budget in [12, 2048] {
+        let (model, _) = with_head(&device, budget);
+        let requests: Vec<BatchRequest> = [1, 9, 64, 38, 12, 39, 3, 50]
+            .into_iter()
+            .enumerate()
+            .map(|(i, length)| BatchRequest {
+                prompt_ids: tokens[..length].to_vec(),
+                sampling: SamplingParams::default(),
+                seed: Some(0),
+                max_new_tokens: 2 + 5 * (i % 4),
+                stop_tokens: Vec::new(),
+            })
+            .collect();
+        for exactness in [BatchExactness::Exact, BatchExactness::Throughput] {
+            let batch = ContinuousConfig {
+                max_batch: 3,
+                block_size: 4,
+                exactness,
+            };
+            let cancel = CancelFlag::new();
+            let replies =
+                generate_continuous_qwen35(&model, &requests, &batch, &cancel, &mut |_, _| {});
+            for (request, together) in requests.iter().zip(replies.unwrap()) {
+                let greedy = config(request.max_new_tokens, SamplingParams::default(), 0);
+                let prompt = &request.prompt_ids;
+                let (alone, _) =
+                    generate_step(&model, prompt, &greedy, &cancel, &mut |_| {}, None).unwrap();
+                let length = prompt.len();
+                assert_eq!(
+                    together.tokens, alone.tokens,
+                    "{budget}, {exactness:?}, {length}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::requests_join_and_leave_a_batch_unchanged");
 }
