@@ -980,7 +980,7 @@ fn a_second_turn_continues_from_the_first() {
 }
 
 /// Up to eight requests run together, each as it would alone: text and images of different lengths,
-/// JSON and reasoning, some leaving early and others taking their place.
+/// JSON and reasoning, sampled and greedy, some leaving early and others taking their place.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn batched_and_constrained_requests_decode() {
@@ -996,8 +996,22 @@ fn batched_and_constrained_requests_decode() {
                 ..request(vec![Content::text("xyzw ".repeat(length))])
             });
         }
+        let sampled: Vec<TextLlmRequest> = requests[..7]
+            .iter()
+            .enumerate()
+            .map(|(n, request)| TextLlmRequest {
+                sampling: Sampling {
+                    temperature: 0.9,
+                    top_p: 0.95,
+                    ..Sampling::default()
+                },
+                seed: Some(n as u64),
+                ..request.clone()
+            })
+            .collect();
+        requests.extend(sampled);
         // This one does not fit the context, and the others do not notice.
-        let refused = requests.len() - 2;
+        let refused = 10;
         requests[refused].messages = vec![Message::user("a ".repeat(1500))];
 
         for together in [requests.clone(), requests[..2].to_vec()] {
@@ -1031,6 +1045,74 @@ fn batched_and_constrained_requests_decode() {
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen4::batched_and_constrained_requests_decode");
+}
+
+/// A prompt is stopped between two of its pieces: a request canceled during the first runs neither
+/// of the other two, and says that it was canceled.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_long_prompt_stops_when_its_request_is_canceled() {
+    use crate::primitives::host_sync_count;
+    let dir = snapshot();
+    edit_config(dir.path(), |config| {
+        config["max_position_embeddings"] = json!(1 << 15);
+    });
+    let provider = load_exact(dir.path());
+    let words = Content::text("xyzw ".repeat(1700));
+    let mut image = reference("image").0.messages[0].content.clone();
+    image.push(words.clone());
+    let work = |canceled: bool, request: &TextLlmRequest, batch: bool| {
+        provider.clear_prefix_cache();
+        let cancel = core_llm::CancelFlag::new();
+        let (signal, before) = (cancel.clone(), host_sync_count());
+        // The prompt begins, and the request is canceled before its first piece has run.
+        let progress = core_llm::GenerationProgressObserver::new(move |phase| {
+            if canceled && phase == Some(core_llm::GenerationPhase::Prefilling) {
+                signal.cancel();
+            }
+        });
+        let request = TextLlmRequest {
+            cancel,
+            progress: Some(progress),
+            max_new_tokens: 1,
+            ..request.clone()
+        };
+        let reply = if batch {
+            let other = TextLlmRequest {
+                max_new_tokens: 1,
+                ..self::request(vec![Content::text("Hello.")])
+            };
+            let mut replies = provider.generate_batch(&[request, other], &mut |_, _| {});
+            assert!(replies.pop().unwrap().is_ok());
+            replies.pop().unwrap()
+        } else {
+            provider.generate(&request, &mut |_| {})
+        };
+        match reply {
+            Err(CoreError::Canceled) => assert!(canceled),
+            reply => assert!(!canceled && reply.unwrap().usage.prompt_tokens > 8192),
+        }
+        host_sync_count() - before
+    };
+    for content in [vec![words], image] {
+        for (speculative, batch) in [
+            (Speculative::Off, false),
+            (Speculative::proposer(SpeculativeProposer::Mtp, 3), false),
+            (Speculative::Off, true),
+        ] {
+            let request = TextLlmRequest {
+                speculative: Some(speculative),
+                ..request(content.clone())
+            };
+            let (whole, stopped) = (work(false, &request, batch), work(true, &request, batch));
+            println!("{whole} host reads, {stopped} when canceled");
+            // The dispatch of the experts reads once per piece in each of the eight layers.
+            assert!(whole >= stopped + 2 * 8, "{stopped} of {whole}");
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen4::a_long_prompt_stops_when_its_request_is_canceled");
 }
 
 /// `quantize` packs what it packs of a Qwen3.5 mixture of experts, the experts and the output head

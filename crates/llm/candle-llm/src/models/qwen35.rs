@@ -29,6 +29,7 @@ use candle_nn::ops::sigmoid;
 use candle_quant_kernels::nvfp4_shape_refusal;
 use serde_json::Value;
 
+use crate::decode::cancel::check_canceled;
 use crate::decode::step::{
     LogitsScope, StepModel, StepOutput, StepRequest, StepTokens, TreeOutput, TreeVerify,
 };
@@ -4324,6 +4325,9 @@ impl Qwen35Mtp {
             MtpFusion::Streams(_) => qwen4::PREFILL_CHUNK,
         };
         for at in (0..rows).step_by(piece) {
+            if at > 0 {
+                check_canceled()?;
+            }
             let n = piece.min(rows - at);
             let part = |t: &Tensor| t.narrow(1, at, n);
             self.sequence_hidden_with_rope(
@@ -5493,7 +5497,8 @@ impl Qwen35Model {
     /// which the MTP head continues.
     ///
     /// A long prompt runs in pieces of [`qwen4::PREFILL_CHUNK`] tokens, so the attention masks and
-    /// every layer's streams are never held for all of it.
+    /// every layer's streams are never held for all of it. Between them a canceled request stops
+    /// with [`Error::Canceled`], and its cache is of no further use.
     fn streams_hidden(
         &self,
         qwen4: &qwen4::Decoder,
@@ -5516,6 +5521,9 @@ impl Qwen35Model {
         let (mut mixed, mut streams) = (Vec::new(), Vec::new());
         let mut at = 0;
         for ids in ids.chunks(qwen4::PREFILL_CHUNK) {
+            if at > 0 {
+                check_canceled()?;
+            }
             let (embeds, cos, sin) = input(at, ids.len())?;
             let mut step = qwen4.step(vec![&mut *state], &[ids], keep, self.dtype, &self.device)?;
             let mut h = qwen4::widen(&embeds, qwen4.streams)?;
@@ -5933,8 +5941,11 @@ impl Qwen35Model {
         let mut step = match &self.qwen4 {
             Some(qwen4) => {
                 h = qwen4::widen(&h, qwen4.streams)?;
+                // Every slot gives its ids up, also when another has none: kept ones would be taken
+                // for those of its next forward.
                 let staged = states.iter_mut().map(|state| state.take_staged_ids(s));
-                let ids = match staged.collect::<Option<Vec<_>>>() {
+                let staged: Vec<_> = staged.collect();
+                let ids = match staged.into_iter().collect::<Option<Vec<_>>>() {
                     Some(ids) => ids.concat(),
                     None => host_ids(input_ids)?,
                 };

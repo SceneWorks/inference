@@ -4,4 +4,42 @@
 //! cancellation type — a provider can hand a request's `CancelFlag` straight to the decode loop with
 //! no bridging.
 
+use std::cell::RefCell;
+
 pub use core_llm::CancelFlag;
+
+use crate::{Error, Result};
+
+thread_local! {
+    static PREFILLING: RefCell<Option<CancelFlag>> = const { RefCell::new(None) };
+}
+
+/// Restores the thread's previous flag when dropped ([`cancel_scope`]).
+#[must_use = "the flag only applies while the scope is alive"]
+pub(crate) struct CancelScope {
+    previous: Option<CancelFlag>,
+}
+
+/// Make `cancel` the flag that a forward running a long prompt in pieces stops for
+/// ([`check_canceled`]), for what the current thread runs until the returned scope drops.
+pub(crate) fn cancel_scope(cancel: &CancelFlag) -> CancelScope {
+    CancelScope {
+        previous: PREFILLING.replace(Some(cancel.clone())),
+    }
+}
+
+impl Drop for CancelScope {
+    fn drop(&mut self) {
+        PREFILLING.set(self.previous.take());
+    }
+}
+
+/// [`Error::Canceled`] once the request this thread runs is canceled. Only for the places between
+/// two pieces of one forward: a forward that fails leaves its cache unfinished, and a decode step,
+/// which is one piece, ends a canceled request with what it generated.
+pub(crate) fn check_canceled() -> Result<()> {
+    PREFILLING.with_borrow(|flag| match flag {
+        Some(flag) => flag.check_or(|| Error::Canceled),
+        None => Ok(()),
+    })
+}

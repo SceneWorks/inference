@@ -3,7 +3,7 @@
 //! an index that picks the tokens each attention query reads ([`GroupIndex`]), with the per-request
 //! state the last two keep ([`State`]).
 //!
-//! The streams travel between layers as one `[1, S, count · hidden]` tensor. Norms, reductions and
+//! The streams travel between layers as one `[B, S, count · hidden]` tensor. Norms, reductions and
 //! index scores run in f32 whatever the compute dtype is, as the reference's do.
 
 use std::path::Path;
@@ -179,7 +179,7 @@ impl GatedResidual {
         }
     }
 
-    /// The streams' mix `[1, S, hidden]`, and the normalized streams it was made from.
+    /// The streams' mix `[B, S, hidden]`, and the normalized streams it was made from.
     fn mix_normed(&self, streams: &Tensor) -> Result<(Tensor, Tensor)> {
         let dtype = streams.dtype();
         let normed = rms_norm_reference(&split(streams, self.count)?, &self.norm, self.eps)?;

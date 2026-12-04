@@ -833,6 +833,11 @@ fn requests_join_and_leave_a_batch_unchanged() {
         .into_iter()
         .map(|id| id as i32)
         .collect();
+    let sampled = SamplingParams {
+        temperature: 0.9,
+        top_p: 0.95,
+        ..SamplingParams::default()
+    };
     for budget in [12, 2048] {
         let (model, _) = with_head(&device, budget);
         let requests: Vec<BatchRequest> = [1, 9, 64, 38, 12, 39, 3, 50]
@@ -840,8 +845,12 @@ fn requests_join_and_leave_a_batch_unchanged() {
             .enumerate()
             .map(|(i, length)| BatchRequest {
                 prompt_ids: tokens[..length].to_vec(),
-                sampling: SamplingParams::default(),
-                seed: Some(0),
+                sampling: if i % 3 == 0 {
+                    sampled
+                } else {
+                    SamplingParams::default()
+                },
+                seed: Some(i as u64),
                 max_new_tokens: 2 + 5 * (i % 4),
                 stop_tokens: Vec::new(),
             })
@@ -856,10 +865,11 @@ fn requests_join_and_leave_a_batch_unchanged() {
             let replies =
                 generate_continuous_qwen35(&model, &requests, &batch, &cancel, &mut |_, _| {});
             for (request, together) in requests.iter().zip(replies.unwrap()) {
-                let greedy = config(request.max_new_tokens, SamplingParams::default(), 0);
+                let (sampling, seed) = (request.sampling, request.seed.unwrap());
+                let same = config(request.max_new_tokens, sampling, seed);
                 let prompt = &request.prompt_ids;
                 let (alone, _) =
-                    generate_step(&model, prompt, &greedy, &cancel, &mut |_| {}, None).unwrap();
+                    generate_step(&model, prompt, &same, &cancel, &mut |_| {}, None).unwrap();
                 let length = prompt.len();
                 assert_eq!(
                     together.tokens, alone.tokens,
@@ -868,6 +878,34 @@ fn requests_join_and_leave_a_batch_unchanged() {
             }
         }
     }
+
+    // The second sequence's caller staged its ids, the first one's did not. The second one's are
+    // used up all the same, and its next token is read from what it is given.
+    let (model, _) = with_head(&device, 12);
+    let alone = |next: u32| {
+        let mut cache = model.new_cache();
+        run(&model, &mut cache, &[5, 6, 7, next], &[3, 1])
+            .narrow(1, 3, 1)
+            .unwrap()
+    };
+    let pool = crate::primitives::BlockPool::new(4);
+    let mut caches = [0, 1].map(|_| model.new_paged_cache(pool.clone()));
+    for cache in &mut caches {
+        run(&model, cache, &[5, 6], &[2]);
+    }
+    caches[1].set_prompt_ids(&[7]);
+    let [first, second] = &mut caches;
+    let both = Tensor::new(&[[7u32], [7]], &device).unwrap();
+    model
+        .decode_logits_per_seq(&both, &mut [first, second], &[2, 2])
+        .unwrap();
+    let next = run(&model, &mut caches[1], &[9], &[1]);
+    let expected = alone(9)
+        .squeeze(0)
+        .unwrap()
+        .to_device(&Device::Cpu)
+        .unwrap();
+    assert!(gap(&next, &expected) < TOLERANCE);
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::requests_join_and_leave_a_batch_unchanged");

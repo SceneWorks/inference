@@ -532,6 +532,7 @@ impl LlamaProvider {
         if req.cancel.is_cancelled() {
             return Err(CoreError::Canceled); // typed pre-inference cancel
         }
+        let _cancel = crate::decode::cancel::cancel_scope(&req.cancel);
         // The load's CUDA-graph policy (sc-24139) governs everything this request does on this
         // thread — admission's workspace pricing, wrapping the step model, the runner's switch —
         // and the report says which switch it ran under.
