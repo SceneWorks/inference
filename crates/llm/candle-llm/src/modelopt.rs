@@ -162,6 +162,11 @@ pub fn convert_snapshot_to_bf16(source: &Path, out_dir: &Path) -> Result<Convert
             source.display()
         )));
     }
+    if !matches!(core_llm::qwen4::Qwen4Moe::from_config(&config), Ok(None)) {
+        return Err(Error::Unsupported(
+            "Qwen4: converting a ModelOpt snapshot is not supported".into(),
+        ));
+    }
     core_llm::check_prepare_output(source, out_dir).map_err(|e| Error::Config(e.to_string()))?;
     std::fs::create_dir_all(out_dir)?;
 

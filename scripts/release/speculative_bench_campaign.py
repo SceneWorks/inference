@@ -120,6 +120,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path, PureWindowsPath
 from typing import Any, NamedTuple
 
@@ -127,6 +128,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 from scripts.ci.stage_pinned_hub_snapshots import resolve_hub_root  # noqa: E402
+from scripts.release import veda_cuda_guard  # noqa: E402
 
 SCHEMA = "sceneworks.decode-speedups.baseline/4"
 CAMPAIGN_SCHEMA = "sceneworks.decode-speedups.campaign/1"
@@ -784,6 +786,55 @@ _HF_SNAPSHOT_PARTS = re.compile(
 _COPY_CHUNK = 64 << 20
 
 
+#: What a load that quantizes on the card holds there beside its BF16 source, as a share of it: 8
+#: and 4 bits a value, and each block's scale.
+QUANTIZED_COPY = {"bf16": 0.0, "q8": 8.5 / 16, "q4": 4.5 / 16, "nvfp4": 4.5 / 16}
+
+
+def row_card_bytes(row: dict[str, Any]) -> int:
+    """What a row needs free on its card: what candle-llm admits the load against (its source and a
+    quarter, and the copy it quantizes), so the load never refuses a card claimed for it, and 1 GiB."""
+    env = row["env"]
+    snapshot = (row.get("prepare") or {}).get("without_mtp") or env["SPECULATIVE_BENCH_SNAPSHOT"]
+    total = loaded_bytes(snapshot) * (1.25 + QUANTIZED_COPY[env["SPECULATIVE_BENCH_FORMAT"]])
+    for knob in ("SPECULATIVE_BENCH_DRAFT", "SPECULATIVE_BENCH_MTP_HEAD"):
+        if env.get(knob):
+            total += loaded_bytes(env[knob]) * 1.25
+    return math.ceil(total) + 1024**3
+
+
+def claim_card(output: Path, required_bytes: int, wait_minutes: float):
+    """Whichever card has the room, waiting while other jobs hold it, or slow `nvidia-smi` down so far
+    that the guard cannot take its samples. The returned open lock is the claim."""
+    required_mib = -(-required_bytes // 1024**2)
+    deadline = time.monotonic() + wait_minutes * 60
+    while True:
+        try:
+            return veda_cuda_guard.claim_device(output, required_mib)
+        except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as error:
+            if time.monotonic() >= deadline:
+                raise
+            print(f"waiting for a card with {required_mib} MiB free: {error}", flush=True)
+            time.sleep(30)
+
+
+def loaded_bytes(path: str) -> int:
+    """The tensors of a snapshot that a load reads: all but Qwen4's n-gram table, which stays in its
+    file."""
+    root = Path(path)
+    if root.is_file():
+        return root.stat().st_size
+    total = sum(
+        _tensor_bytes(info)
+        for file in root.glob("*.safetensors")
+        for name, info in _safetensors_header(file)[1].items()
+        if name != "__metadata__" and ".ngram_embedding." not in name
+    )
+    if not total:
+        raise CampaignError(f"{path} holds no weights")
+    return total
+
+
 def without_mtp_path(source: str) -> str | None:
     """Where the MTP-free copy of the Hugging Face cache snapshot ``source`` lives: the same
     ``models--<org>--<name>/snapshots/<revision>[/<subdir>]`` under ``prepared-without-mtp`` beside
@@ -1170,6 +1221,7 @@ def run_plan(
     guard: list[str],
     sha_override: bool,
     stop_starting_after: float | None = None,
+    claim_card_minutes: float | None = None,
     clock=None,
 ) -> int:
     """Check both checkouts, build them stamped, run every row (processes alternating between the
@@ -1178,8 +1230,12 @@ def run_plan(
     ``stop_starting_after`` (seconds from the end of the builds) bounds a loaned host
     (SW-7200): once it has passed, no further benchmark process starts — the one running is
     never interrupted, since signalling a GPU process mid-command-buffer can hang the device —
-    the row it stopped in stays ``complete: false`` and the summary records why."""
-    clock = clock or __import__("time").monotonic
+    the row it stopped in stays ``complete: false`` and the summary records why.
+
+    ``claim_card_minutes`` runs every process on one CUDA card, whichever has the room for the
+    largest row once the builds are done, waiting that long for one, and holds the host-global lock
+    on it until the last process has exited."""
+    clock = clock or time.monotonic
     if plan.get("schema") != CAMPAIGN_SCHEMA or plan.get("document_schema") != SCHEMA:
         print(f"::error::the plan is not a {CAMPAIGN_SCHEMA} plan over {SCHEMA}", file=sys.stderr)
         return 1
@@ -1233,6 +1289,20 @@ def run_plan(
             print(f"::error::building {run} exited {result.returncode}", file=sys.stderr)
             write_summary(output, summary)
             return 1
+
+    if claim_card_minutes is not None:
+        try:
+            required = max(map(row_card_bytes, plan["rows"]))
+            # The open `lock` is the claim: it ends when this function returns.
+            device, lock, baseline = claim_card(output, required, claim_card_minutes)
+        except (CampaignError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"::error::no card for the campaign: {error}", file=sys.stderr)
+            write_summary(output, summary)
+            return 1
+        print(f"running on GPU {device['index']} ({device['uuid']})", flush=True)
+        summary["card"] = {"device": device, "baseline": baseline, "required_bytes": required}
+        for environ in environs.values():
+            environ["CUDA_VISIBLE_DEVICES"] = device["uuid"]
 
     # The budget counts benchmark processes only: it starts once both builds are done.
     started = clock()
@@ -1369,6 +1439,7 @@ def command_run(args: argparse.Namespace) -> int:
             None if args.stop_starting_after_minutes is None
             else args.stop_starting_after_minutes * 60
         ),
+        claim_card_minutes=args.claim_card_minutes,
     )
 
 
@@ -3446,7 +3517,7 @@ def paths_markdown(report: dict[str, Any]) -> str:
         "for the draft's device work and anything still queued ahead of it (the previous verify), "
         "so it is an upper bound on the draft's own cost; rows marked `enqueue-only` left their "
         "drafts on the device (Candle greedy MTP / draft model), so it is a lower bound. Peak "
-        "GiB is the backend's reading (MLX allocator high-water; CUDA device-used at tokens, a "
+        "GiB is the backend's reading (MLX allocator high-water; CUDA memory in use at tokens, a "
         "lower bound) and `+request` what the request added over its start.",
         "",
     ]
@@ -3659,6 +3730,12 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         help="start no benchmark process once this many minutes have passed since the builds "
         "finished; the running one finishes (a loaned host's budget)",
+    )
+    run.add_argument(
+        "--claim-card-minutes",
+        type=float,
+        help="run on one CUDA card of this Windows host, whichever has the room, held for the whole "
+        "campaign; wait this long for one",
     )
     run_options(run)
 

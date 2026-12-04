@@ -15,15 +15,16 @@ use candle_core::{DType, Device, Tensor};
 
 use crate::error::{Error, Result};
 use crate::primitives::quant::ggml_block_storage;
+use core_llm::qwen4::is_table_tensor;
 
 /// Register the exact selected checkpoint files on the active [`load_progress::LoadActivityContext`]
 /// so component-level byte totals and cumulative bytes are populated consistently across single-file
-/// and sharded safetensors loads (XL-2 axis 3).
+/// and sharded safetensors loads (XL-2 axis 3). A file counts as the bytes the load reads of it.
 fn register_load_activity_files(files: &[PathBuf]) {
     load_progress::LoadActivityContext::capture().register_files(files.iter().filter_map(|path| {
-        std::fs::metadata(path)
+        crate::provider::loaded_file_bytes(path)
             .ok()
-            .map(|metadata| (path.clone(), metadata.len()))
+            .map(|bytes| (path.clone(), bytes))
     }));
 }
 
@@ -51,6 +52,8 @@ pub struct Weights {
     /// without materializing dense float coefficients.
     native_weights: HashMap<String, std::sync::Arc<dyn candle_nn::linear::NativeLinearWeight>>,
     native_census: std::sync::Mutex<super::ProjectionCensus>,
+    /// The directory the files were read from.
+    snapshot_dir: Option<PathBuf>,
 }
 
 // Models may address a logical key through a different prefix (e.g. a companion MTP head).
@@ -83,6 +86,7 @@ impl Weights {
             source: None,
             native_weights: HashMap::new(),
             native_census: Default::default(),
+            snapshot_dir: None,
         }
     }
 
@@ -101,6 +105,7 @@ impl Weights {
             source: None,
             native_weights,
             native_census: Default::default(),
+            snapshot_dir: None,
         }
     }
 
@@ -289,11 +294,15 @@ impl Weights {
     ) -> Result<Self> {
         check_load_canceled()?;
         register_load_activity_files(files);
+        let snapshot_dir = files.first().and_then(|f| f.parent()).map(Path::to_owned);
         match Self::checkpoint_source(files, device)? {
-            Err(plain) => Ok(Self::from_map(
-                Self::plain_tensors(&plain, device, place, host_packed, None)?,
-                device.clone(),
-            )),
+            Err(plain) => Ok(Self {
+                snapshot_dir,
+                ..Self::from_map(
+                    Self::plain_tensors(&plain, device, place, host_packed, None)?,
+                    device.clone(),
+                )
+            }),
             Ok(source) => {
                 let plan = source.reader().plan();
                 let claimed = plan
@@ -309,6 +318,7 @@ impl Weights {
                     source: Some(source),
                     native_weights: HashMap::new(),
                     native_census: Default::default(),
+                    snapshot_dir,
                 })
             }
         }
@@ -349,7 +359,9 @@ impl Weights {
         let mut tensors = HashMap::new();
         for (name, view) in mapped.tensors() {
             check_load_canceled()?;
-            if claimed.is_some_and(|keys| keys.contains(name.as_str())) {
+            // A Qwen4 lookup table is larger than the rest of the model together, and is read row
+            // by row from its file instead.
+            if claimed.is_some_and(|keys| keys.contains(name.as_str())) || is_table_tensor(&name) {
                 continue;
             }
             let is_u8 = DType::try_from(view.dtype()).is_ok_and(|d| d == DType::U8);
@@ -370,6 +382,11 @@ impl Weights {
             tensors.insert(name, tensor);
         }
         Ok(tensors)
+    }
+
+    /// The directory the files were read from; `None` for weights that came from memory.
+    pub(crate) fn snapshot_dir(&self) -> Option<&Path> {
+        self.snapshot_dir.as_deref()
     }
 
     pub(crate) fn encoded_device(&self, key: &str) -> Option<&Device> {

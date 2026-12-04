@@ -45,9 +45,9 @@ pub(super) fn prefill_piece(x: &Array, piece: &Range<i32>) -> Result<Array> {
 
 /// Queries attended together once they select their keys: each brings its own copy of the selected
 /// keys and values, 4 MB per query on `Qwen/Qwen4-35B-A3B`.
-const SPARSE_TILE: usize = 32;
+pub(crate) const SPARSE_TILE: usize = 32;
 /// Queries after which those copies are computed and freed.
-const SPARSE_EVAL_TILES: usize = 4;
+pub(crate) const SPARSE_EVAL_TILES: usize = 4;
 
 /// Reads the streams into one block's input and writes the block's output back to each of them
 /// (the reference's `GatedResidual`).

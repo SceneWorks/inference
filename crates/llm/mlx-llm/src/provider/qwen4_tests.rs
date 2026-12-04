@@ -5,6 +5,8 @@ use super::*;
 use crate::models::qwen35::qwen4::tests::{max_difference, testdata, TOLERANCE};
 use crate::primitives::kv_cache::testing::{host, on_cpu};
 use core_llm::{PromptSegment, Speculative, ThinkingMode, ToolSpec};
+#[cfg(unix)]
+use core_llm_testkit::qwen4::{tensor_bytes, tensor_shapes, write_headers};
 use serde_json::json;
 use std::collections::HashMap;
 
@@ -317,6 +319,110 @@ fn a_qwen4_tier_is_refused_before_anything_is_written() {
         assert!(error.to_string().contains("Qwen4 tiers"), "{error}");
         assert!(!out.exists());
     }
+}
+
+const GIB: f64 = (1u64 << 30) as f64;
+
+fn published_config() -> serde_json::Value {
+    serde_json::from_str(include_str!("../../../testdata/qwen4/config.json")).unwrap()
+}
+
+/// Load admission of the published sizes, from headers alone: every weight but the lookup table's
+/// once, and what converting one layer holds beside them.
+#[cfg(unix)]
+#[test]
+fn the_published_model_is_charged_what_it_holds() {
+    let config = published_config();
+    let tensors = tensor_shapes(&config);
+    let dir = tempfile::tempdir().unwrap();
+    write_headers(dir.path(), &config, &tensors, 5_000_000_000);
+    let resident: u64 = tensors
+        .iter()
+        .filter(|(name, _)| !core_llm::qwen4::is_table_tensor(name))
+        .map(|(_, (dtype, shape))| tensor_bytes(dtype, shape))
+        .sum();
+    assert!((resident as f64 / GIB - 67.69).abs() < 0.01);
+    let spec = LoadSpec::dense(dir.path().display().to_string());
+    let charged = crate::load_memory::required_bytes(&spec).unwrap();
+    println!("bf16: {resident} bytes resident, charged {charged}");
+    let beside = charged.checked_sub(resident).unwrap() as f64 / GIB;
+    assert!(
+        (0.3..2.0).contains(&beside),
+        "{beside} GiB beside the weights"
+    );
+
+    // Refused from the headers: the weights are holes nobody reads.
+    let error = with_load_budget(resident, || LlamaProvider::load(&spec));
+    let error = error.err().unwrap().to_string();
+    assert!(error.contains("load admission"), "{error}");
+}
+
+/// A request's price follows the K/V cache, not the square of the prompt.
+#[test]
+fn a_request_is_priced_linearly_in_its_context() {
+    let cfg = Qwen35Config::from_json(&published_config()).unwrap();
+    // Ten of the forty layers attend.
+    let geometry = LlmMemoryGeometry {
+        query_heads: 16,
+        kv_heads: 2,
+        head_dim: 256,
+        layers: 10,
+        element_bytes: 2,
+        score_element_bytes: 4,
+        hidden_size: 2048,
+        intermediate_size: 512,
+        vocab_size: 248_320,
+        recurrent_bytes: 30 * 32 * 128 * 132 * 4,
+    };
+    let price = |prompt: usize, mtp| {
+        let contract = MlxWorkspaceContract::Qwen4(&cfg);
+        let bytes = estimate_mlx_request_bytes(prompt, 1024, geometry, 0, mtp, contract).unwrap();
+        println!("{prompt} tokens, MTP {mtp}: {:.2} GiB", bytes as f64 / GIB);
+        bytes
+    };
+    let [short, medium, long, longest] =
+        [2_048, 16_384, 100_000, 1_000_000].map(|prompt| price(prompt, 0));
+    assert!((short as f64) < 4.0 * GIB, "{short}");
+    assert!((long as f64) < 9.0 * GIB, "{long}");
+    let per_token = |from: (u64, u64), to: (u64, u64)| (to.1 - from.1) / (to.0 - from.0);
+    let first = per_token((16_384, medium), (100_000, long));
+    let later = per_token((100_000, long), (1_000_000, longest));
+    // 20 KiB of it is the K/V of ten layers, which a growing cache holds twice.
+    assert!((40_960..60_000).contains(&first), "{first} bytes a token");
+    assert!(later < 2 * first, "{first} then {later} bytes a token");
+
+    // The MTP head adds the cache of one more attention layer.
+    let head = price(100_000, 4) - long;
+    assert!(
+        (2 * 100_000 * 2_048..3 * 101_024 * 2_048).contains(&head),
+        "{head}"
+    );
+}
+
+/// Only the layers that attend keep K/V.
+#[test]
+fn the_geometry_counts_the_layers_that_attend() {
+    let dir = snapshot();
+    let provider = load(dir.path());
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("config.json")).unwrap()).unwrap();
+    let layers = config["text_config"]["layer_types"].as_array().unwrap();
+    let attends = layers.iter().filter(|kind| *kind == "full_attention");
+    let attends = attends.count() as u64;
+    assert!(attends > 0 && attends < layers.len() as u64);
+    assert_eq!(provider.model.memory_geometry().layers, attends);
+}
+
+/// The vision tower attends in bounded tiles, so an image's price does not follow the square of its
+/// patches.
+#[test]
+fn a_large_image_is_priced_by_the_attention_it_tiles() {
+    let cfg = Qwen35VisionConfig::from_json(&published_config()).unwrap();
+    let [small, large, largest] =
+        [64, 8_192, 65_536].map(|patches| vision_attention_bytes(&cfg, patches).unwrap());
+    println!("{small} {large} {largest}");
+    assert!(small < large);
+    assert!(largest < 2 * large && (large as f64) < 2.0 * GIB);
 }
 
 #[test]

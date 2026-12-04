@@ -7,10 +7,15 @@ use super::*;
 /// Run a piece of answer-channel text through the tool-call segmenter when active, returning the
 /// plain-content runs to stream (tool-call blocks lifted out + parsed into [`ToolCallSegmenter`]).
 /// With no segmenter the text passes straight through, so the non-tools path is byte-identical to
-/// before.
-pub(super) fn tool_pieces(seg: &mut Option<ToolCallSegmenter>, text: &str) -> Vec<String> {
+/// before. `structural` says whether the token behind the text can be a marker
+/// ([`Tokenizer::is_structural`]).
+pub(super) fn tool_pieces(
+    seg: &mut Option<ToolCallSegmenter>,
+    text: &str,
+    structural: bool,
+) -> Vec<String> {
     match seg {
-        Some(ts) => ts.push(text),
+        Some(ts) => ts.push_token(text, structural),
         None => vec![text.to_string()],
     }
 }
@@ -53,7 +58,7 @@ pub(super) fn emit_content(
 /// Shared incremental detokenization, reasoning/tool segmentation, and stop-string matcher used by
 /// both single-request (`LlamaProvider::generate`) and batched (`LlamaProvider::generate_batch`)
 /// generation paths.
-struct TextPipeline<'a> {
+pub(super) struct TextPipeline<'a> {
     tokenizer: &'a Tokenizer,
     segmenter: Option<ThinkingSegmenter>,
     tool_seg: Option<ToolCallSegmenter>,
@@ -68,7 +73,7 @@ struct TextPipeline<'a> {
 }
 
 impl<'a> TextPipeline<'a> {
-    fn new(
+    pub(super) fn new(
         tokenizer: &'a Tokenizer,
         segmenter: Option<ThinkingSegmenter>,
         tool_seg: Option<ToolCallSegmenter>,
@@ -90,7 +95,7 @@ impl<'a> TextPipeline<'a> {
         }
     }
 
-    fn push(
+    pub(super) fn push(
         &mut self,
         id: u32,
         step: usize,
@@ -105,9 +110,10 @@ impl<'a> TextPipeline<'a> {
             return;
         };
         let delta = delta.to_string();
+        let structural = self.tokenizer.is_structural(id);
         match self.segmenter.as_mut() {
             Some(seg) => {
-                for span in seg.push(&delta) {
+                for span in seg.push_token(&delta, structural) {
                     match span.channel {
                         Channel::Thinking => {
                             self.thinking_buf.push_str(&span.text);
@@ -121,7 +127,7 @@ impl<'a> TextPipeline<'a> {
                             self.emit_index += 1;
                         }
                         Channel::Content => {
-                            for piece in tool_pieces(&mut self.tool_seg, &span.text) {
+                            for piece in tool_pieces(&mut self.tool_seg, &span.text, structural) {
                                 emit_content(
                                     &piece,
                                     id,
@@ -137,7 +143,7 @@ impl<'a> TextPipeline<'a> {
                 }
             }
             None if self.tool_seg.is_some() || self.stop_active => {
-                for piece in tool_pieces(&mut self.tool_seg, &delta) {
+                for piece in tool_pieces(&mut self.tool_seg, &delta, structural) {
                     emit_content(
                         &piece,
                         id,
@@ -160,7 +166,7 @@ impl<'a> TextPipeline<'a> {
         }
     }
 
-    fn finish(
+    pub(super) fn finish(
         mut self,
         halt: &std::cell::Cell<bool>,
         emit_stop_tail: bool,
@@ -180,7 +186,7 @@ impl<'a> TextPipeline<'a> {
                         self.emit_index += 1;
                     }
                     Channel::Content => {
-                        for piece in tool_pieces(&mut self.tool_seg, &span.text) {
+                        for piece in tool_pieces(&mut self.tool_seg, &span.text, true) {
                             emit_content(
                                 &piece,
                                 self.last_id,
@@ -230,7 +236,7 @@ impl LlamaProvider {
         req: &TextLlmRequest,
         messages: &[Message],
     ) -> CoreResult<(String, Vec<i32>)> {
-        let prompt = self.template.render_with(
+        let segments = self.template.render_segments(
             messages,
             &RenderOptions {
                 add_generation_prompt: true,
@@ -243,11 +249,12 @@ impl LlamaProvider {
         )?;
         let prompt_ids: Vec<i32> = self
             .tokenizer
-            .encode(&prompt, false)?
+            .encode_segments(&segments)?
             .into_iter()
             .map(|id| id as i32)
             .collect();
 
+        let prompt = segments.into_iter().map(|s| s.text).collect();
         Ok((prompt, prompt_ids))
     }
 }
@@ -553,9 +560,16 @@ impl LlamaProvider {
             && (!collect_images(&req.messages).is_empty()
                 || !collect_audio(&req.messages).is_empty());
         let substituted;
+        let qwen4 = self.model.qwen4().is_some();
         let messages: &[Message] = if gemma4_mm_request {
             substituted = substitute_gemma4_placeholders(&req.messages)?;
             &substituted
+        } else if qwen4 {
+            // Its template writes the placeholders itself: in message text they would be text.
+            for video in &videos {
+                video.validate().map_err(CoreError::InvalidRequest)?;
+            }
+            &req.messages
         } else if multimodal {
             substituted = substitute_vision_placeholders(&req.messages, temporal_patch)?;
             &substituted
@@ -785,7 +799,7 @@ impl LlamaProvider {
         // on Qwen-VL multimodal prompts. Image-at-index-0, Gemma 4 multimodal, and the Reference
         // loop bypass it and say so.
         let raw_pre_vision_len =
-            if multimodal && !gemma4_mm_request && route != DecodeRoute::Reference {
+            if multimodal && !gemma4_mm_request && !qwen4 && route != DecodeRoute::Reference {
                 self.vision.as_ref().map_or(0, |v| {
                     let split = core_llm::pre_vision_split_point(
                         &prompt_ids,
@@ -808,12 +822,14 @@ impl LlamaProvider {
         let prefix_on = self.prefix_cache().budget_bytes() > 0;
         let prefix_route = (!multimodal || mm_prefix_candidate)
             && !gemma4_mm_request
+            && !qwen4
             && route != DecodeRoute::Reference;
         let (mut prefix_path, mut prefix_reason) = match prefix_path_for(
             prefix_on,
             multimodal && raw_pre_vision_len == 0,
             gemma4_mm_request,
         ) {
+            (path, _) if qwen4 && path != "off" => ("bypassed", Some(QWEN4_PREFIX_BYPASS)),
             ("miss", _) if !prefix_route => (
                 "bypassed",
                 Some("the reference decode loop is the parity oracle and always prefills cold"),
@@ -1226,20 +1242,10 @@ impl LlamaProvider {
         // Structured-output constraint: build a JSON mask over the cached decode table.
         let constraint_starts_in_reasoning =
             self.descriptor.capabilities.supports_thinking && prompt_opens_thinking(&prompt);
-        let mut json_mask = match &req.constraint {
-            Some(constraint) => {
-                let table = self
-                    .constraint_table
-                    .get_or_init(|| self.tokenizer.constraint_decode_table());
-                Some(JsonMask::for_constraint(
-                    constraint,
-                    table,
-                    self.stop_tokens.iter().map(|&i| i as u32),
-                    constraint_starts_in_reasoning,
-                ))
-            }
-            None => None,
-        };
+        let mut json_mask = req
+            .constraint
+            .as_ref()
+            .map(|constraint| self.json_mask(constraint, constraint_starts_in_reasoning));
 
         let stop_matcher = StopMatcher::new(req.stop.iter().cloned());
         let stop_active = !stop_matcher.is_empty();
@@ -1265,8 +1271,8 @@ impl LlamaProvider {
         // it lifts `<tool_call>` blocks out of the answer channel (markup excluded from the streamed
         // text) and parses them into structured calls (story 7636). `None` otherwise, so a no-tools
         // request flows straight through `tool_pieces` unchanged.
-        let tools_active = self.descriptor.capabilities.supports_tools && !req.tools.is_empty();
-        let tool_seg = tools_active.then(|| ToolCallSegmenter::new(&req.tools));
+        let tool_seg = self.tool_segmenter(req);
+        let tools_active = tool_seg.is_some();
 
         // Drive the internal loop; translate token-id events to contract text-delta events via
         // incremental detokenization (re-decode the running sequence, emit the new suffix). The
@@ -1468,6 +1474,7 @@ impl LlamaProvider {
                         }
                         let (sfx_e, sfx_p, sfx_m) =
                             slice_multimodal_suffix(m, cursor).map_err(to_core)?;
+                        cache.set_prompt_ids(&m.expanded_ids[cursor..]);
                         let (logits, hidden) = match &tapped {
                             // The block draft's context reads the tapped rows of the fused
                             // suffix, under M-RoPE positions and DeepStack fusion; its own
@@ -2172,6 +2179,9 @@ impl LlamaProvider {
                         let model = self.model.as_vlm();
                         let mut cache = model.make_cache();
                         let (t, h, w, delta) = &m.positions;
+                        if let Some(cache) = cache.as_any_mut().downcast_mut::<Qwen35Cache>() {
+                            cache.set_prompt_ids(&m.expanded_ids);
+                        }
                         let first = model
                             .prefill_with_deepstack(
                                 &m.embeds,
@@ -3315,26 +3325,13 @@ impl LlamaProvider {
             .collect();
         let should_stop_closures: Vec<_> = halts.iter().map(|h| move || h.get()).collect();
 
-        let table = prepared
-            .iter()
-            .any(|p| reqs[p.orig_index].constraint.is_some())
-            .then(|| {
-                self.constraint_table
-                    .get_or_init(|| self.tokenizer.constraint_decode_table())
-            });
-
         let mut json_masks: Vec<Option<JsonMask<'_>>> = prepared
             .iter()
             .map(|p| {
                 let req = &reqs[p.orig_index];
                 req.constraint.as_ref().map(|c| {
                     let starts_in_reasoning = thinking_active && prompt_opens_thinking(&p.prompt);
-                    JsonMask::for_constraint(
-                        c,
-                        table.expect("initialized when any slot constrains"),
-                        self.stop_tokens.iter().map(|&t| t as u32),
-                        starts_in_reasoning,
-                    )
+                    self.json_mask(c, starts_in_reasoning)
                 })
             })
             .collect();
@@ -3349,9 +3346,7 @@ impl LlamaProvider {
                         let _ = seg.push("<think>");
                     }
                 }
-                let tools_active =
-                    self.descriptor.capabilities.supports_tools && !req.tools.is_empty();
-                let tool_seg = tools_active.then(|| ToolCallSegmenter::new(&req.tools));
+                let tool_seg = self.tool_segmenter(req);
                 let stop_matcher = StopMatcher::new(req.stop.iter().cloned());
                 TextPipeline::new(&self.tokenizer, segmenter, tool_seg, stop_matcher)
             })

@@ -120,7 +120,7 @@ pub use models::{
     CausalLm, DecoderLayer, DeepStackFeatures, Qwen25VisionConfig, Qwen25VisionModel,
     Qwen35VisionConfig, Qwen35VisionModel, Qwen35VisionOutput, TapOutput, TapPositions,
 };
-pub use provider::LlamaProvider;
+pub use provider::{LlamaProvider, SequenceInputs};
 pub use residency::{EncoderResidency, StreamObservation};
 
 /// Header-only conservative load bound for a caller-provisioned LLM snapshot. Includes source,

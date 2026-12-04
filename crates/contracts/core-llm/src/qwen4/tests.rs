@@ -340,6 +340,33 @@ fn weight_files_leave_out_the_ones_holding_only_the_table() {
 
 /// A language model saved alone has one file and no `language_model` in its tensor names.
 #[test]
+fn weight_files_leave_out_the_ones_holding_only_the_table() {
+    let table = "model.language_model.layers.1.ple.ple_embedding";
+    let write = |dir: &Path, map: Value| {
+        let index = json!({ "weight_map": map });
+        std::fs::write(dir.join("model.safetensors.index.json"), index.to_string()).unwrap();
+    };
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        json!({
+            format!("{table}.ngram_embedding.shard_0.weight"): "a.safetensors",
+            format!("{table}.ngram_embedding.shard_1.weight"): "b.safetensors",
+            "model.language_model.layers.1.ple.key_proj.weight": "b.safetensors",
+            "lm_head.weight": "c.safetensors",
+        }),
+    );
+    let files = weight_shards(dir.path()).unwrap();
+    assert_eq!(
+        files,
+        ["b.safetensors", "c.safetensors"].map(|file| dir.path().join(file))
+    );
+
+    write(dir.path(), json!({ "lm_head.weight": "../c.safetensors" }));
+    assert!(weight_shards(dir.path()).is_err());
+}
+
+#[test]
 fn a_table_in_a_single_file_is_read() {
     let config = tiny_config();
     let hasher = NgramHasher::new(&config, 0);
