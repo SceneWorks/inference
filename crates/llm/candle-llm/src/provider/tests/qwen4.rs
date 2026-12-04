@@ -904,6 +904,36 @@ fn a_head_that_will_not_run_is_neither_loaded_nor_priced() {
     assert!(weights.keys().count() > 100 && !weights.keys().any(is_mtp_tensor));
 }
 
+/// A request that drafts with the head pays for it: for the K and V and the index of its layer, as
+/// they were before the drafts and as these left them, and for the residual streams of the prompt,
+/// in the decoder's pieces and joined.
+#[test]
+fn an_mtp_route_pays_for_its_head() {
+    let dir = snapshot();
+    let provider = load(dir.path());
+    let Decoder::Qwen35(model) = &provider.model else {
+        panic!("not the hybrid decoder");
+    };
+    for (prompt, new) in [(40, 16), (100_000, 8_192)] {
+        let price = |proposer| {
+            let route = DecodeRoute::Engine {
+                proposer,
+                drafts: 3,
+            };
+            provider.request_bytes(route, prompt, new, 0).unwrap()
+        };
+        let positions = prompt + new as usize + 3;
+        let layers = model.full_attention_layers() as u64;
+        let kv = model.static_kv_bytes(positions) as u64 / layers;
+        let head = 2 * (kv + model.mtp_index_bytes(positions));
+        let streams = 2 * prompt as u64 * model.mtp_row_bytes();
+        assert_eq!(
+            price(ProposerKind::Mtp) - price(ProposerKind::PromptLookup),
+            head + streams
+        );
+    }
+}
+
 /// A batch pays for each thing once: for one request it is the request's own price, but for the
 /// blocks its pool rounds the K and V up to.
 #[test]
