@@ -794,7 +794,7 @@ pub fn verify_tree_f32(
 mod cuda_impl {
     use super::*;
     use candle_core::backend::BackendDevice;
-    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+    use candle_core::cuda_backend::cudarc::driver::{DevicePtr, LaunchConfig, PushKernelArg};
     use candle_core::op::BackpropOp;
     use candle_core::{CudaStorage, Storage};
 
@@ -1079,23 +1079,21 @@ mod cuda_impl {
             u32::from(plan.use_u_buf),
         );
         {
-            let (mut ps, pl) = p_probs.storage_and_layout();
-            let Storage::Cuda(pc) = &mut *ps else {
+            let (ps, pl) = p_probs.storage_and_layout();
+            let Storage::Cuda(pc) = &*ps else {
                 return Err(msg("verify_linear_f32: p_probs must be on CUDA".into()));
             };
-            let mut p_slice = pc
-                .as_cuda_slice_mut::<f32>()?
-                .slice_mut(pl.start_offset()..);
+            let p_ptr: u64 = {
+                let s = pc.as_cuda_slice::<f32>()?;
+                s.device_ptr(&stream).0 + (pl.start_offset() * 4) as u64
+            };
             let (ds, dl) = draft_c.storage_and_layout();
             let d_slice = cuda_storage(&ds)?
                 .as_cuda_slice::<u32>()?
                 .slice(dl.start_offset()..);
 
             let mut b = stream.launch_builder(&f);
-            b.arg(&mut p_slice)
-                .arg(&k_u32)
-                .arg(&vocab_u32)
-                .arg(&d_slice);
+            b.arg(&p_ptr).arg(&k_u32).arg(&vocab_u32).arg(&d_slice);
             opt_slice_arg!(b, &dev, qm_c.as_ref(), u32, gqm, sqm, nqm);
             opt_slice_arg!(b, &dev, qd_c.as_ref(), f32, gqd, sqd, nqd);
             opt_slice_arg!(b, &dev, qsi_c.as_ref(), u32, gqsi, sqsi, nqsi);
@@ -1168,13 +1166,14 @@ mod cuda_impl {
             u32::from(plan.use_u_buf),
         );
         {
-            let (mut ps, pl) = p_probs.storage_and_layout();
-            let Storage::Cuda(pc) = &mut *ps else {
+            let (ps, pl) = p_probs.storage_and_layout();
+            let Storage::Cuda(pc) = &*ps else {
                 return Err(msg("verify_tree_f32: p_probs must be on CUDA".into()));
             };
-            let mut p_slice = pc
-                .as_cuda_slice_mut::<f32>()?
-                .slice_mut(pl.start_offset()..);
+            let p_ptr: u64 = {
+                let s = pc.as_cuda_slice::<f32>()?;
+                s.device_ptr(&stream).0 + (pl.start_offset() * 4) as u64
+            };
 
             let (ccs, ccl) = cc_c.storage_and_layout();
             let cc_slice = cuda_storage(&ccs)?
@@ -1190,7 +1189,7 @@ mod cuda_impl {
                 .slice(ntl.start_offset()..);
 
             let mut b = stream.launch_builder(&f);
-            b.arg(&mut p_slice)
+            b.arg(&p_ptr)
                 .arg(&mut res_scratch)
                 .arg(&rows_u32)
                 .arg(&vocab_u32)
