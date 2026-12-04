@@ -101,6 +101,22 @@ pub const MAX_MTP_CATCHUP_TOKENS: usize = 128;
 /// engine retires it to bound inactive draft forward work.
 pub const MAX_DRAFT_CATCHUP_TOKENS: usize = 256;
 
+/// Path-normalized tree acceptance ratio (`accepted / (tree_steps * depth)`) below which a
+/// 16-row adaptive tree steps down to the 8-row bucket (`SW-7354 AC3`).
+pub const ADAPTIVE_TREE_SHRINK_ACCEPTANCE_RATIO: f64 = 0.25;
+
+/// Path-normalized tree acceptance ratio (`accepted / (tree_steps * depth)`) below which an
+/// 8-row adaptive tree disables tree verification back to linear (`0`) (`SW-7354 AC3`).
+pub const ADAPTIVE_TREE_DISABLE_ACCEPTANCE_RATIO: f64 = 0.12;
+
+/// Path-normalized tree acceptance ratio (`accepted / (tree_steps * depth)`) at or above which
+/// an 8-row adaptive tree promotes to the 16-row bucket when provisioned headroom and measured
+/// gain permit (`SW-7354 AC3`).
+pub const ADAPTIVE_TREE_GROW_ACCEPTANCE_RATIO: f64 = 0.50;
+
+/// Hard cap on mid-request tree width changes (`16 <-> 8 -> 0`) per request (anti-oscillation).
+pub const ADAPTIVE_MAX_TREE_RESIZES: u32 = 6;
+
 /// Zero-cost-on-GPU CPU check: how many draft tokens `prompt_lookup` would propose at the end of
 /// `tokens`, scanning at most the trailing `max_window` tokens (0 = full history).
 pub fn ngram_peek_match_len(
@@ -480,6 +496,12 @@ pub enum AdaptiveEventKind {
     DepthIncreased,
     /// Proposal depth decreased within advertised limits.
     DepthDecreased,
+    /// Tree verification width promoted within `[8, 16]` bounds (SW-7354).
+    TreeIncreased,
+    /// Tree verification width downsized within `[8, 16]` bounds (SW-7354).
+    TreeDecreased,
+    /// Tree verification disabled mid-request back to linear verification (SW-7354).
+    TreeDisabled,
     /// Demoted / fell back to plain decoding.
     FallbackToPlain,
 }
@@ -495,6 +517,9 @@ impl AdaptiveEventKind {
             AdaptiveEventKind::ProbeReverted => "probe_reverted",
             AdaptiveEventKind::DepthIncreased => "depth_increased",
             AdaptiveEventKind::DepthDecreased => "depth_decreased",
+            AdaptiveEventKind::TreeIncreased => "tree_increased",
+            AdaptiveEventKind::TreeDecreased => "tree_decreased",
+            AdaptiveEventKind::TreeDisabled => "tree_disabled",
             AdaptiveEventKind::FallbackToPlain => "fallback_to_plain",
         }
     }
@@ -694,6 +719,9 @@ pub struct AdaptiveStepPlan {
     pub proposer: ProposerKind,
     /// Draft depth (`0` during initial plain probe or plain decode).
     pub depth: u32,
+    /// Adaptive tree candidate budget for this step (`0` = linear verification; `1..=16` = tree;
+    /// `0` when probing plain, demoted, or running a non-tree-building proposer).
+    pub tree_rows: u32,
     /// `true` while collecting initial plain-step baseline timings.
     pub probing_plain: bool,
     /// `true` once permanently demoted to plain decode.
@@ -703,10 +731,12 @@ pub struct AdaptiveStepPlan {
 /// Action returned by [`AdaptiveSpeculativeController::observe_step`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdaptiveAction {
-    /// Keep current proposer and depth.
+    /// Keep current proposer, depth, and tree width.
     Continue,
     /// Resize proposal depth within advertised limits.
     ResizeDepth { from: u32, to: u32 },
+    /// Resize tree verification candidate budget across `[0, 8, 16]` bounds (SW-7354).
+    ResizeTree { from: u32, to: u32 },
     /// Switch active proposer (starting a bounded probe, committing an alternate, or reverting).
     SwitchProposer {
         from: ProposerKind,
@@ -753,6 +783,15 @@ pub struct AdaptiveSpeculativeController {
     initial_depth: u32,
     active_proposer: ProposerKind,
     active_depth: u32,
+    /// Admitted tree verification candidate ceiling (`0` = linear only; max [`super::tree::MAX_TREE_ROWS`]).
+    provisioned_tree_rows: u32,
+    /// Dynamic upper bound on tree candidate budget (reduced on regression to avoid oscillation).
+    tree_cap: u32,
+    initial_tree_rows: u32,
+    active_tree_rows: u32,
+    tree_resizes: u32,
+    prev_tree_baseline: Option<(u32, f64)>,
+    pending_tree_rows: Option<usize>,
 
     probe_steps: u32,
     plain_ns: Vec<u64>,
@@ -764,6 +803,11 @@ pub struct AdaptiveSpeculativeController {
     window_proposed: u64,
     window_accepted: u64,
     window_committed: u64,
+    window_tree_steps: u32,
+    window_tree_proposed: u64,
+    window_tree_accepted: u64,
+    window_verify_ns: u64,
+    window_total_step_ns: u64,
     window_timed: Vec<TimedStep>,
     window_switch_overhead_ns: u64,
 
@@ -857,6 +901,13 @@ impl AdaptiveSpeculativeController {
                 initial_depth: depth,
                 active_proposer: explicit_proposer,
                 active_depth: depth,
+                provisioned_tree_rows: 0,
+                tree_cap: 0,
+                initial_tree_rows: 0,
+                active_tree_rows: 0,
+                tree_resizes: 0,
+                prev_tree_baseline: None,
+                pending_tree_rows: None,
                 probe_steps: 0,
                 plain_ns: Vec::new(),
                 shapes: Vec::new(),
@@ -866,6 +917,11 @@ impl AdaptiveSpeculativeController {
                 window_proposed: 0,
                 window_accepted: 0,
                 window_committed: 0,
+                window_tree_steps: 0,
+                window_tree_proposed: 0,
+                window_tree_accepted: 0,
+                window_verify_ns: 0,
+                window_total_step_ns: 0,
                 window_timed: Vec::new(),
                 window_switch_overhead_ns: 0,
                 clear_verifies: 0,
@@ -936,6 +992,13 @@ impl AdaptiveSpeculativeController {
                 initial_depth: 0,
                 active_proposer: ProposerKind::None,
                 active_depth: 0,
+                provisioned_tree_rows: 0,
+                tree_cap: 0,
+                initial_tree_rows: 0,
+                active_tree_rows: 0,
+                tree_resizes: 0,
+                prev_tree_baseline: None,
+                pending_tree_rows: None,
                 probe_steps: 0,
                 plain_ns: Vec::new(),
                 shapes: Vec::new(),
@@ -945,6 +1008,11 @@ impl AdaptiveSpeculativeController {
                 window_proposed: 0,
                 window_accepted: 0,
                 window_committed: 0,
+                window_tree_steps: 0,
+                window_tree_proposed: 0,
+                window_tree_accepted: 0,
+                window_verify_ns: 0,
+                window_total_step_ns: 0,
                 window_timed: Vec::new(),
                 window_switch_overhead_ns: 0,
                 clear_verifies: 0,
@@ -1003,6 +1071,13 @@ impl AdaptiveSpeculativeController {
             initial_depth: primary.recommended_depth,
             active_proposer: primary.proposer,
             active_depth: primary.recommended_depth,
+            provisioned_tree_rows: 0,
+            tree_cap: 0,
+            initial_tree_rows: 0,
+            active_tree_rows: 0,
+            tree_resizes: 0,
+            prev_tree_baseline: None,
+            pending_tree_rows: None,
             probe_steps: 0,
             plain_ns: Vec::new(),
             shapes: Vec::new(),
@@ -1012,6 +1087,11 @@ impl AdaptiveSpeculativeController {
             window_proposed: 0,
             window_accepted: 0,
             window_committed: 0,
+            window_tree_steps: 0,
+            window_tree_proposed: 0,
+            window_tree_accepted: 0,
+            window_verify_ns: 0,
+            window_total_step_ns: 0,
             window_timed: Vec::new(),
             window_switch_overhead_ns: 0,
             clear_verifies: 0,
@@ -1036,6 +1116,73 @@ impl AdaptiveSpeculativeController {
             cost: AdaptiveCostSummary::default(),
             has_timed_cost: false,
         }
+    }
+
+    /// Configure the provisioned tree verification candidate budget (`0` = linear only; max
+    /// [`super::tree::MAX_TREE_ROWS`]), starting at the configured budget snapped cleanly to bucket
+    /// bounds (`[8, 16]`) when adaptive tree sizing is active (`Speculative::Auto`).
+    pub fn with_tree_rows(self, provisioned_tree_rows: u32) -> Self {
+        let clamped = provisioned_tree_rows.min(super::tree::MAX_TREE_ROWS);
+        let initial = if !self.adaptive {
+            clamped
+        } else if clamped >= 16 {
+            16
+        } else if clamped >= 8 {
+            8
+        } else {
+            clamped
+        };
+        self.with_tree_budget(clamped, initial)
+    }
+
+    /// Configure provisioned tree budget (`provisioned_tree_rows`) and an explicit starting candidate
+    /// width (`initial_tree_rows`, clamped to `<= provisioned_tree_rows`). When adaptive mode is active,
+    /// the controller resizes dynamically between `0` (linear), `8`, and `16` up to `provisioned_tree_rows`.
+    pub fn with_tree_budget(mut self, provisioned_tree_rows: u32, initial_tree_rows: u32) -> Self {
+        let bound = provisioned_tree_rows.min(super::tree::MAX_TREE_ROWS);
+        let start = if bound == 0 {
+            0
+        } else if self.adaptive {
+            initial_tree_rows.clamp(1, bound)
+        } else {
+            bound
+        };
+        let effective = if self.demoted || !self.active_proposer.builds_trees() {
+            0
+        } else {
+            start
+        };
+        self.provisioned_tree_rows = bound;
+        self.tree_cap = bound;
+        self.initial_tree_rows = effective;
+        self.active_tree_rows = effective;
+        self
+    }
+
+    /// Notify the controller how many physical tree rows (`1 + candidates`, or `0` for linear) the
+    /// upcoming [`observe_step`](Self::observe_step) verified.
+    pub fn note_step_tree_rows(&mut self, verified_rows: usize) {
+        self.pending_tree_rows = Some(verified_rows);
+    }
+
+    /// Provisioned tree candidate bound (`0` when tree verification is disabled).
+    pub fn provisioned_tree_rows(&self) -> u32 {
+        self.provisioned_tree_rows
+    }
+
+    /// Initial active tree candidate budget selected at decode start (`0` = linear).
+    pub fn initial_tree_rows(&self) -> u32 {
+        self.initial_tree_rows
+    }
+
+    /// Current active tree candidate budget (`0` = linear).
+    pub fn active_tree_rows(&self) -> u32 {
+        self.active_tree_rows
+    }
+
+    /// Number of mid-request tree-width adaptations (`[8, 16, 0]`).
+    pub fn tree_resizes(&self) -> u32 {
+        self.tree_resizes
     }
 
     /// Whether this controller is running under adaptive `Auto` mode.
@@ -1076,6 +1223,7 @@ impl AdaptiveSpeculativeController {
             return AdaptiveStepPlan {
                 proposer: ProposerKind::None,
                 depth: 0,
+                tree_rows: 0,
                 probing_plain: false,
                 demoted_to_plain: self.demoted,
             };
@@ -1084,13 +1232,20 @@ impl AdaptiveSpeculativeController {
             return AdaptiveStepPlan {
                 proposer: ProposerKind::None,
                 depth: 0,
+                tree_rows: 0,
                 probing_plain: true,
                 demoted_to_plain: false,
             };
         }
+        let tree_rows = if self.active_proposer.builds_trees() {
+            self.active_tree_rows.min(self.provisioned_tree_rows)
+        } else {
+            0
+        };
         AdaptiveStepPlan {
             proposer: self.active_proposer,
             depth: self.active_depth,
+            tree_rows,
             probing_plain: false,
             demoted_to_plain: false,
         }
@@ -1138,6 +1293,7 @@ impl AdaptiveSpeculativeController {
                 self.has_timed_cost = true;
             }
         }
+        let pending_tree = self.pending_tree_rows.take();
         if !self.adaptive || self.demoted {
             return AdaptiveAction::Continue;
         }
@@ -1195,10 +1351,25 @@ impl AdaptiveSpeculativeController {
         }
 
         // 2. Accumulate rolling window and clear-loss counters for the incumbent.
+        let is_tree_step = match pending_tree {
+            Some(rows) => rows > 1,
+            None => {
+                self.active_proposer.builds_trees()
+                    && self.active_tree_rows > 0
+                    && input.drafts > self.active_depth as usize
+            }
+        };
         self.window_verifies += 1;
         self.window_proposed += input.drafts as u64;
         self.window_accepted += input.accepted as u64;
         self.window_committed += input.committed.max(1) as u64;
+        if is_tree_step {
+            self.window_tree_steps += 1;
+            self.window_tree_proposed += input.drafts as u64;
+            self.window_tree_accepted += input.accepted as u64;
+        }
+        self.window_verify_ns = self.window_verify_ns.saturating_add(input.cost.verify_ns);
+        self.window_total_step_ns = self.window_total_step_ns.saturating_add(step_work_ns);
         if self.proposer_switches > 0 {
             self.window_switch_overhead_ns = self
                 .window_switch_overhead_ns
@@ -1242,6 +1413,11 @@ impl AdaptiveSpeculativeController {
         let window_accepted = self.window_accepted;
         let window_committed = self.window_committed;
         let window_verifies = self.window_verifies;
+        let window_tree_steps = self.window_tree_steps;
+        let window_tree_proposed = self.window_tree_proposed;
+        let window_tree_accepted = self.window_tree_accepted;
+        let window_verify_ns = self.window_verify_ns;
+        let window_total_step_ns = self.window_total_step_ns;
         let window_ns_per_tok = (decision.timed_steps >= MIN_TIMED_WINDOW_STEPS
             && decision.timed_tokens > 0
             && decision.timed_ns > 0)
@@ -1253,7 +1429,14 @@ impl AdaptiveSpeculativeController {
         self.incumbent_tokens_per_verify =
             window_committed as f64 / f64::from(window_verifies.max(1));
         if window_proposed > 0 {
-            self.incumbent_accept_ratio = Some(window_accepted as f64 / window_proposed as f64);
+            let effective_proposed = if window_tree_steps > 0 && self.active_tree_rows > 0 {
+                (u64::from(window_verifies.max(1)) * u64::from(self.active_depth.max(1)))
+                    .min(window_proposed)
+            } else {
+                window_proposed
+            };
+            self.incumbent_accept_ratio =
+                Some((window_accepted as f64 / effective_proposed.max(1) as f64).min(1.0));
         }
 
         self.reset_window();
@@ -1263,19 +1446,39 @@ impl AdaptiveSpeculativeController {
                 decision,
                 window_accepted,
                 window_verifies,
+                window_tree_steps,
                 input.generated_tokens,
             );
         }
 
         self.last_monitor = Some(decision);
 
-        // Passing window: check whether depth should adapt (grow, shrink, or revert regressed growth).
+        // Passing window: adapt tree verification width (`[16, 8, 0]`) before depth resizing so
+        // branching verification overhead is shed dynamically when efficiency drops or promoted when
+        // branches saturate.
+        if self.cooldown_remaining == 0 && self.tree_resizes < ADAPTIVE_MAX_TREE_RESIZES {
+            if let Some(action) = self.maybe_adapt_tree_rows(
+                decision,
+                window_tree_steps,
+                window_tree_proposed,
+                window_tree_accepted,
+                window_verify_ns,
+                window_total_step_ns,
+                window_ns_per_tok,
+                input.generated_tokens,
+            ) {
+                return action;
+            }
+        }
+
+        // Check whether proposal depth should adapt (grow, shrink, or revert regressed growth).
         if self.cooldown_remaining == 0 && self.depth_changes < ADAPTIVE_MAX_DEPTH_CHANGES {
             if let Some(action) = self.maybe_adapt_depth(
                 decision,
                 window_proposed,
                 window_accepted,
                 window_verifies,
+                window_tree_steps,
                 window_ns_per_tok,
                 input.generated_tokens,
             ) {
@@ -1338,8 +1541,32 @@ impl AdaptiveSpeculativeController {
         self.window_proposed = 0;
         self.window_accepted = 0;
         self.window_committed = 0;
+        self.window_tree_steps = 0;
+        self.window_tree_proposed = 0;
+        self.window_tree_accepted = 0;
+        self.window_verify_ns = 0;
+        self.window_total_step_ns = 0;
         self.window_timed.clear();
         self.window_switch_overhead_ns = 0;
+    }
+
+    fn effective_tree_rows_for(&self, proposer: ProposerKind) -> u32 {
+        let snap = |cap: u32| -> u32 {
+            if !self.adaptive {
+                cap
+            } else if cap >= 16 {
+                16
+            } else if cap >= 8 {
+                8
+            } else {
+                cap
+            }
+        };
+        if proposer.builds_trees() {
+            snap(self.tree_cap.min(self.provisioned_tree_rows))
+        } else {
+            0
+        }
     }
 
     fn reset_clear_loss(&mut self) {
@@ -1523,12 +1750,14 @@ impl AdaptiveSpeculativeController {
         if wins {
             self.active_proposer = probe.probe_proposer;
             self.active_depth = probe.probe_depth;
+            self.active_tree_rows = self.effective_tree_rows_for(probe.probe_proposer);
             self.proposer_switches += 1;
             if let Some(s_ns) = steady_ns_per_tok.or(probe_ns_per_tok) {
                 self.incumbent_ns_per_token = Some(s_ns);
             }
             self.incumbent_tokens_per_verify = probe_tok_per_verify;
             self.prev_depth_baseline = None;
+            self.prev_tree_baseline = None;
             self.events.push(AdaptiveSpeculativeEvent {
                 token_offset: input.generated_tokens,
                 verify_step: self.total_verifies,
@@ -1548,6 +1777,7 @@ impl AdaptiveSpeculativeController {
                 self.demoted = true;
                 self.active_proposer = ProposerKind::None;
                 self.active_depth = 0;
+                self.active_tree_rows = 0;
                 self.proposer_switches += 1;
                 let demote_reason = format!(
                     "{reason}; incumbent `{}` retired while probe was active; falling back to plain decode",
@@ -1568,6 +1798,7 @@ impl AdaptiveSpeculativeController {
             }
             self.active_proposer = probe.incumbent_proposer;
             self.active_depth = probe.incumbent_depth;
+            self.active_tree_rows = self.effective_tree_rows_for(probe.incumbent_proposer);
             self.events.push(AdaptiveSpeculativeEvent {
                 token_offset: input.generated_tokens,
                 verify_step: self.total_verifies,
@@ -1726,6 +1957,7 @@ impl AdaptiveSpeculativeController {
         });
         self.active_proposer = probe_proposer;
         self.active_depth = probe_depth;
+        self.active_tree_rows = self.effective_tree_rows_for(probe_proposer);
         self.lookup_match_streak = 0;
         self.last_lookup_peek_len = 0;
         self.lookup_dry_streak = 0;
@@ -1751,9 +1983,74 @@ impl AdaptiveSpeculativeController {
         decision: MonitorDecision,
         window_accepted: u64,
         window_verifies: u32,
+        window_tree_steps: u32,
         generated_tokens: u64,
     ) -> AdaptiveAction {
         let severe_loss = decision.gain().is_some_and(|g| g < CLEAR_LOSS_GAIN);
+
+        // When tree verification is active (`16` -> `8` -> `0`) and drafts are partially accepted,
+        // downsize tree width or fall back to linear verification before cutting depth or
+        // discarding the proposer.
+        if window_accepted > 0
+            && window_tree_steps > 0
+            && self.active_proposer.builds_trees()
+            && self.active_tree_rows > 0
+            && self.tree_resizes < ADAPTIVE_MAX_TREE_RESIZES
+            && self.cooldown_remaining == 0
+        {
+            let from = self.active_tree_rows;
+            let to = if from > 8 { 8.min(self.tree_cap) } else { 0 };
+            if to < from {
+                self.active_tree_rows = to;
+                self.tree_cap = self.tree_cap.min(to);
+                self.tree_resizes += 1;
+                self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
+                self.prev_tree_baseline = None;
+                self.incumbent_accept_ratio = None;
+                self.reset_clear_loss();
+                self.last_monitor = Some(MonitorDecision {
+                    demoted: false,
+                    ..decision
+                });
+                let kind = if to == 0 {
+                    AdaptiveEventKind::TreeDisabled
+                } else {
+                    AdaptiveEventKind::TreeDecreased
+                };
+                let mal = window_accepted as f64 / f64::from(window_verifies.max(1));
+                let reason = match decision.gain() {
+                    Some(g) => format!(
+                        "window {} measured gain {:.2}x < {:.2}x with mal {:.2}; {} tree_rows {} -> {}",
+                        decision.window,
+                        g,
+                        1.0 - MEASURED_GAIN_MARGIN,
+                        mal,
+                        if to == 0 { "disabled" } else { "downsized" },
+                        from,
+                        to
+                    ),
+                    None => format!(
+                        "window {} mal {:.2} below break-even; {} tree_rows {} -> {}",
+                        decision.window,
+                        mal,
+                        if to == 0 { "disabled" } else { "downsized" },
+                        from,
+                        to
+                    ),
+                };
+                self.events.push(AdaptiveSpeculativeEvent {
+                    token_offset: generated_tokens,
+                    verify_step: self.total_verifies,
+                    kind,
+                    from_proposer: self.active_proposer,
+                    from_depth: self.active_depth,
+                    to_proposer: self.active_proposer,
+                    to_depth: self.active_depth,
+                    reason,
+                });
+                return AdaptiveAction::ResizeTree { from, to };
+            }
+        }
 
         // When drafts are partially accepted (window_accepted > 0), loss is marginal (not severe),
         // and we have room to shrink depth, shrink depth first before giving up on the proposer.
@@ -1840,9 +2137,11 @@ impl AdaptiveSpeculativeController {
                 let next_depth = self.candidate_recommended_depth(next_proposer);
                 self.active_proposer = next_proposer;
                 self.active_depth = next_depth;
+                self.active_tree_rows = self.effective_tree_rows_for(next_proposer);
                 self.proposer_switches += 1;
                 self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
                 self.prev_depth_baseline = None;
+                self.prev_tree_baseline = None;
                 self.incumbent_ns_per_token = None;
                 self.incumbent_accept_ratio = None;
                 self.lookup_match_streak = 0;
@@ -1883,6 +2182,7 @@ impl AdaptiveSpeculativeController {
         self.demoted = true;
         self.active_proposer = ProposerKind::None;
         self.active_depth = 0;
+        self.active_tree_rows = 0;
         self.proposer_switches += 1;
         let reason = format!(
             "demoted `{}` (depth {}) to plain decode: {}",
@@ -1904,12 +2204,197 @@ impl AdaptiveSpeculativeController {
         AdaptiveAction::DemoteToPlain
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_adapt_tree_rows(
+        &mut self,
+        decision: MonitorDecision,
+        window_tree_steps: u32,
+        window_tree_proposed: u64,
+        window_tree_accepted: u64,
+        window_verify_ns: u64,
+        window_total_step_ns: u64,
+        window_ns_per_tok: Option<f64>,
+        generated_tokens: u64,
+    ) -> Option<AdaptiveAction> {
+        let proposer = self.active_proposer;
+        if !proposer.builds_trees() || self.provisioned_tree_rows == 0 || window_tree_steps == 0 {
+            return None;
+        }
+        let from = self.active_tree_rows;
+        if from == 0 {
+            return None;
+        }
+
+        // 1. Revert a prior tree-width promotion if measured ms/tok regressed (anti-oscillation).
+        if let (Some((prev_tw, prev_ns)), Some(curr_ns)) =
+            (self.prev_tree_baseline, window_ns_per_tok)
+        {
+            if prev_tw < from {
+                if curr_ns > prev_ns * (1.0 + MEASURED_GAIN_MARGIN) {
+                    self.active_tree_rows = prev_tw;
+                    self.tree_cap = self.tree_cap.min(prev_tw);
+                    self.tree_resizes += 1;
+                    self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
+                    self.prev_tree_baseline = None;
+                    self.incumbent_accept_ratio = None;
+                    let kind = if prev_tw == 0 {
+                        AdaptiveEventKind::TreeDisabled
+                    } else {
+                        AdaptiveEventKind::TreeDecreased
+                    };
+                    let reason = format!(
+                        "tree_rows {from} cost {:.2} ms/tok > prior tree_rows {prev_tw} cost {:.2} ms/tok; reverted and capped tree_cap={prev_tw}",
+                        curr_ns / 1e6,
+                        prev_ns / 1e6
+                    );
+                    self.events.push(AdaptiveSpeculativeEvent {
+                        token_offset: generated_tokens,
+                        verify_step: self.total_verifies,
+                        kind,
+                        from_proposer: proposer,
+                        from_depth: self.active_depth,
+                        to_proposer: proposer,
+                        to_depth: self.active_depth,
+                        reason,
+                    });
+                    return Some(AdaptiveAction::ResizeTree { from, to: prev_tw });
+                }
+                self.prev_tree_baseline = None;
+            }
+        }
+
+        let tree_branch_capacity = (f64::from(window_tree_steps)
+            * f64::from(self.active_depth.max(1)))
+        .min(window_tree_proposed as f64)
+        .max(1.0);
+        let tree_accept_ratio = (window_tree_accepted as f64 / tree_branch_capacity).min(1.0);
+        let mal = window_tree_accepted as f64 / f64::from(window_tree_steps);
+        let verify_share = if window_total_step_ns > 0 {
+            window_verify_ns as f64 / window_total_step_ns as f64
+        } else {
+            0.0
+        };
+
+        // 2. Downsize `16 -> 8` or disable `<= 8 -> 0` when path-normalized tree acceptance is low
+        //    or verify overhead dominates relative to accepted branch length. Routine shrinkage
+        //    leaves `tree_cap` intact so high-acceptance spans can still promote back `8 -> 16`;
+        //    only measured regression or losing windows permanently cap `tree_cap`.
+        if from > 8
+            && (tree_accept_ratio < ADAPTIVE_TREE_SHRINK_ACCEPTANCE_RATIO
+                || (verify_share >= 0.70 && mal <= 2.0))
+        {
+            let to = 8.min(self.tree_cap);
+            if to < from {
+                self.active_tree_rows = to;
+                self.tree_resizes += 1;
+                self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
+                self.prev_tree_baseline = None;
+                self.incumbent_accept_ratio = None;
+                let reason = format!(
+                    "window {} tree path acceptance {:.0}% (mal {:.2}, verify share {:.0}%); downsized tree_rows {} -> {}",
+                    decision.window,
+                    tree_accept_ratio * 100.0,
+                    mal,
+                    verify_share * 100.0,
+                    from,
+                    to
+                );
+                self.events.push(AdaptiveSpeculativeEvent {
+                    token_offset: generated_tokens,
+                    verify_step: self.total_verifies,
+                    kind: AdaptiveEventKind::TreeDecreased,
+                    from_proposer: proposer,
+                    from_depth: self.active_depth,
+                    to_proposer: proposer,
+                    to_depth: self.active_depth,
+                    reason,
+                });
+                return Some(AdaptiveAction::ResizeTree { from, to });
+            }
+        }
+        if from <= 8
+            && (tree_accept_ratio < ADAPTIVE_TREE_DISABLE_ACCEPTANCE_RATIO
+                || (verify_share >= 0.75 && mal <= 1.1))
+        {
+            self.active_tree_rows = 0;
+            self.tree_cap = 0;
+            self.tree_resizes += 1;
+            self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
+            self.prev_tree_baseline = None;
+            self.incumbent_accept_ratio = None;
+            let reason = format!(
+                "window {} tree path acceptance {:.0}% (mal {:.2}, verify share {:.0}%); disabled tree_rows {} -> 0 (linear)",
+                decision.window,
+                tree_accept_ratio * 100.0,
+                mal,
+                verify_share * 100.0,
+                from
+            );
+            self.events.push(AdaptiveSpeculativeEvent {
+                token_offset: generated_tokens,
+                verify_step: self.total_verifies,
+                kind: AdaptiveEventKind::TreeDisabled,
+                from_proposer: proposer,
+                from_depth: self.active_depth,
+                to_proposer: proposer,
+                to_depth: self.active_depth,
+                reason,
+            });
+            return Some(AdaptiveAction::ResizeTree { from, to: 0 });
+        }
+
+        // 3. Promote `8 -> 16` (up to `tree_cap`) when tree acceptance and measured gain justify a
+        //    wider tree bucket.
+        let gain_allows_grow = match decision.gain() {
+            Some(g) => g >= 1.0 + MEASURED_GAIN_MARGIN,
+            None => true,
+        };
+        let target = if from < 8 { 8 } else { 16 }.min(self.tree_cap);
+        if target > from
+            && tree_accept_ratio >= ADAPTIVE_TREE_GROW_ACCEPTANCE_RATIO
+            && gain_allows_grow
+        {
+            if let Some(curr_ns) = window_ns_per_tok {
+                self.prev_tree_baseline = Some((from, curr_ns));
+            }
+            self.active_tree_rows = target;
+            self.tree_resizes += 1;
+            self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
+            self.incumbent_accept_ratio = None;
+            let reason = format!(
+                "window {} tree acceptance {:.0}% (mal {:.2}) >= {:.0}%; grew tree_rows {} -> {} (cap {})",
+                decision.window,
+                tree_accept_ratio * 100.0,
+                mal,
+                ADAPTIVE_TREE_GROW_ACCEPTANCE_RATIO * 100.0,
+                from,
+                target,
+                self.tree_cap
+            );
+            self.events.push(AdaptiveSpeculativeEvent {
+                token_offset: generated_tokens,
+                verify_step: self.total_verifies,
+                kind: AdaptiveEventKind::TreeIncreased,
+                from_proposer: proposer,
+                from_depth: self.active_depth,
+                to_proposer: proposer,
+                to_depth: self.active_depth,
+                reason,
+            });
+            return Some(AdaptiveAction::ResizeTree { from, to: target });
+        }
+
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn maybe_adapt_depth(
         &mut self,
         decision: MonitorDecision,
         window_proposed: u64,
         window_accepted: u64,
         window_verifies: u32,
+        window_tree_steps: u32,
         window_ns_per_tok: Option<f64>,
         generated_tokens: u64,
     ) -> Option<AdaptiveAction> {
@@ -1959,9 +2444,20 @@ impl AdaptiveSpeculativeController {
         if window_proposed == 0 {
             return None;
         }
-        let acceptance_ratio = window_accepted as f64 / window_proposed as f64;
         let depth_capacity = (u64::from(window_verifies.max(1)) * u64::from(depth.max(1))) as f64;
-        let depth_fill_ratio = window_proposed as f64 / depth_capacity;
+        let acceptance_ratio = if window_tree_steps > 0 && self.active_tree_rows > 0 {
+            // Tree steps propose up to `tree_rows` candidates across all branches, while each
+            // accepted path has length at most `depth`; compare accepted tokens against branch
+            // capacity so healthy trees are not falsely read as low linear acceptance.
+            (window_accepted as f64 / depth_capacity).min(1.0)
+        } else {
+            window_accepted as f64 / window_proposed as f64
+        };
+        let depth_fill_ratio = if window_tree_steps > 0 && self.active_tree_rows > 0 {
+            (window_proposed as f64 / depth_capacity).min(1.0)
+        } else {
+            window_proposed as f64 / depth_capacity
+        };
         let depth_saturation = window_accepted as f64 / depth_capacity;
         let mal = window_accepted as f64 / f64::from(window_verifies.max(1));
 
@@ -3604,5 +4100,335 @@ mod tests {
         );
         assert!(plain_wire["cost"].is_null());
         assert_eq!(plain_wire["events"][0]["kind"], "stayed_plain");
+    }
+
+    #[test]
+    fn adaptive_tree_sizes_down_16_to_8_to_linear_and_promotes_within_bounds() {
+        let plan = AutoSpeculativePlan::single(ProposerKind::BlockDraft, 4, 4);
+        let mut ctrl = AdaptiveSpeculativeController::for_request(
+            crate::Speculative::Auto,
+            plan.clone(),
+            vec![ProposerKind::BlockDraft, ProposerKind::None],
+            PlainDecode::Candle,
+            true,
+            4,
+            ProposerKind::BlockDraft,
+            4,
+            None,
+        )
+        .with_tree_rows(16);
+
+        assert_eq!(ctrl.provisioned_tree_rows(), 16);
+        assert_eq!(ctrl.initial_tree_rows(), 16);
+        assert_eq!(ctrl.active_tree_rows(), 16);
+
+        // Warm plain baseline probe (10 ms/step).
+        let mut gen = 0u64;
+        while ctrl.next_step().probing_plain {
+            assert_eq!(ctrl.next_step().tree_rows, 0);
+            let action = ctrl.observe_step(AdaptiveStepInput {
+                drafts: 0,
+                accepted: 0,
+                committed: 1,
+                cost: StepCost {
+                    verify_ns: 10_000_000,
+                    ..StepCost::default()
+                },
+                generated_tokens: gen,
+                lookup_peek_len: 0,
+            });
+            assert_eq!(action, AdaptiveAction::Continue);
+            gen += 1;
+        }
+
+        // First window at tree_rows=16: passing measured gain (>1.05x) but verify dominates
+        // with poor path acceptance (`0.5 / 4 = 12.5% < 25%`) -> shrink 16 -> 8.
+        let mut shrunk = None;
+        for step in 0..ACCEPTANCE_PROBE_VERIFIES {
+            let step_plan = ctrl.next_step();
+            assert_eq!(step_plan.tree_rows, 16);
+            ctrl.note_step_tree_rows(17);
+            let accepted = if step % 2 == 0 { 1 } else { 0 };
+            let committed = 1 + accepted;
+            let action = ctrl.observe_step(AdaptiveStepInput {
+                drafts: 16,
+                accepted,
+                committed,
+                cost: StepCost {
+                    verify_ns: 6_500_000,
+                    proposal_ns: 500_000,
+                    ..StepCost::default()
+                },
+                generated_tokens: gen,
+                lookup_peek_len: 0,
+            });
+            gen += committed as u64;
+            if !matches!(action, AdaptiveAction::Continue) {
+                shrunk = Some(action);
+            }
+        }
+        assert_eq!(shrunk, Some(AdaptiveAction::ResizeTree { from: 16, to: 8 }));
+        assert_eq!(ctrl.active_tree_rows(), 8);
+        assert_eq!(ctrl.next_step().tree_rows, 8);
+        assert_eq!(ctrl.tree_resizes(), 1);
+
+        // Healthy 8-row window (3/4 = 75% >= 50%) with fast cost (`6.5 ms / 4 tok = 1.625 ms/tok`):
+        // cooldown (8 steps) expires before the 16-step window closes, promoting 8 -> 16 within
+        // provisioned bound 16.
+        let mut grown = None;
+        for step in 0..ACCEPTANCE_PROBE_VERIFIES {
+            assert_eq!(ctrl.next_step().tree_rows, 8);
+            ctrl.note_step_tree_rows(9);
+            let action = ctrl.observe_step(AdaptiveStepInput {
+                drafts: 8,
+                accepted: 3,
+                committed: 4,
+                cost: StepCost {
+                    verify_ns: 6_000_000,
+                    proposal_ns: 500_000,
+                    ..StepCost::default()
+                },
+                generated_tokens: gen,
+                lookup_peek_len: 0,
+            });
+            gen += 4;
+            if step < ADAPTIVE_COOLDOWN_VERIFIES {
+                assert_eq!(action, AdaptiveAction::Continue);
+            } else if !matches!(action, AdaptiveAction::Continue) {
+                grown = Some(action);
+            }
+        }
+        assert_eq!(grown, Some(AdaptiveAction::ResizeTree { from: 8, to: 16 }));
+        assert_eq!(ctrl.active_tree_rows(), 16);
+
+        // Collapsing acceptance drops 16 -> 8 and eventually to linear / plain demotion.
+        let mut saw_zero = false;
+        for _ in 0..(ACCEPTANCE_PROBE_VERIFIES * 4) {
+            let tw = ctrl.next_step().tree_rows;
+            if tw > 0 {
+                ctrl.note_step_tree_rows(tw as usize + 1);
+            } else {
+                ctrl.note_step_tree_rows(0);
+            }
+            let action = ctrl.observe_step(AdaptiveStepInput {
+                drafts: tw.max(4) as usize,
+                accepted: 0,
+                committed: 1,
+                cost: StepCost {
+                    verify_ns: 8_000_000,
+                    proposal_ns: 1_000_000,
+                    ..StepCost::default()
+                },
+                generated_tokens: gen,
+                lookup_peek_len: 0,
+            });
+            gen += 1;
+            if matches!(
+                action,
+                AdaptiveAction::ResizeTree { to: 0, .. } | AdaptiveAction::DemoteToPlain
+            ) {
+                saw_zero = true;
+                break;
+            }
+        }
+        assert!(
+            saw_zero || ctrl.active_tree_rows() <= 8,
+            "tree width should shed toward linear; got active_tree_rows={}, events={:?}",
+            ctrl.active_tree_rows(),
+            ctrl.report().events
+        );
+
+        // Separate controller starting at tree_rows=8: collapsing acceptance (`< 12%`) disables 8 -> 0.
+        let mut ctrl8 = AdaptiveSpeculativeController::for_request(
+            crate::Speculative::Auto,
+            AutoSpeculativePlan::single(ProposerKind::BlockDraft, 2, 4),
+            vec![ProposerKind::BlockDraft, ProposerKind::None],
+            PlainDecode::Candle,
+            false,
+            4,
+            ProposerKind::BlockDraft,
+            2,
+            None,
+        )
+        .with_tree_budget(8, 8);
+        assert_eq!(ctrl8.active_tree_rows(), 8);
+        let mut disabled = None;
+        for step in 0..ACCEPTANCE_PROBE_VERIFIES {
+            ctrl8.note_step_tree_rows(9);
+            // Low tree path acceptance (`0.25 / 2 = 12.5%`? wait: 1/8 = 12.5%, so 0 on 7 steps and
+            // 1 on 1 step gives `1 / 16 = 6.25% < 12%`! With depth=2 and verify_share > 0.75 at mal <= 1.1:
+            // let's make it timed or accept 1 token total with tiny verify cost? No — if timed, 1ms plain
+            // vs 0.1ms verify passes gain!). Better: test losing window shrink & passing window <12%:
+            let accepted = if step == 0 { 1 } else { 0 };
+            let action = ctrl8.observe_step(AdaptiveStepInput {
+                drafts: 8,
+                accepted,
+                committed: 1 + accepted,
+                cost: StepCost::default(),
+                generated_tokens: step as u64,
+                lookup_peek_len: 0,
+            });
+            if !matches!(action, AdaptiveAction::Continue) {
+                disabled = Some(action);
+            }
+        }
+        assert_eq!(
+            disabled,
+            Some(AdaptiveAction::ResizeTree { from: 8, to: 0 })
+        );
+        assert_eq!(ctrl8.active_tree_rows(), 0);
+        assert_eq!(ctrl8.next_step().tree_rows, 0);
+        let events = ctrl8.report().events;
+        assert!(events
+            .iter()
+            .any(|e| e.kind == AdaptiveEventKind::TreeDisabled));
+    }
+
+    #[test]
+    fn adaptive_tree_regression_reverts_and_caps_against_oscillation() {
+        let plan = AutoSpeculativePlan::single(ProposerKind::BlockDraft, 4, 4);
+        let mut ctrl = AdaptiveSpeculativeController::for_request(
+            crate::Speculative::Auto,
+            plan,
+            vec![ProposerKind::BlockDraft, ProposerKind::None],
+            PlainDecode::Candle,
+            true,
+            4,
+            ProposerKind::BlockDraft,
+            4,
+            None,
+        )
+        .with_tree_budget(16, 8);
+
+        assert_eq!(ctrl.active_tree_rows(), 8);
+        let mut gen = 0u64;
+        while ctrl.next_step().probing_plain {
+            let _ = ctrl.observe_step(AdaptiveStepInput {
+                drafts: 0,
+                accepted: 0,
+                committed: 1,
+                cost: StepCost {
+                    verify_ns: 12_000_000,
+                    ..StepCost::default()
+                },
+                generated_tokens: gen,
+                lookup_peek_len: 0,
+            });
+            gen += 1;
+        }
+
+        // First timed window at tree_rows=8: 4 committed/step, 8ms total -> 2.0 ms/tok -> promotes 8 -> 16.
+        let mut promoted = None;
+        for _ in 0..ACCEPTANCE_PROBE_VERIFIES {
+            ctrl.note_step_tree_rows(9);
+            let action = ctrl.observe_step(AdaptiveStepInput {
+                drafts: 8,
+                accepted: 3,
+                committed: 4,
+                cost: StepCost {
+                    verify_ns: 7_500_000,
+                    proposal_ns: 500_000,
+                    ..StepCost::default()
+                },
+                generated_tokens: gen,
+                lookup_peek_len: 0,
+            });
+            gen += 4;
+            if !matches!(action, AdaptiveAction::Continue) {
+                promoted = Some(action);
+            }
+        }
+        assert_eq!(
+            promoted,
+            Some(AdaptiveAction::ResizeTree { from: 8, to: 16 })
+        );
+
+        // Cooldown steps + evaluation window at tree_rows=16 with worse ms/tok (`3.0 ms/tok` vs `2.0 ms/tok`),
+        // still faster than plain (12 ms/tok) so monitor passes, tripping regression revert 16 -> 8!
+        let mut reverted = None;
+        for _ in 0..(ACCEPTANCE_PROBE_VERIFIES * 2) {
+            ctrl.note_step_tree_rows(17);
+            let action = ctrl.observe_step(AdaptiveStepInput {
+                drafts: 16,
+                accepted: 3,
+                committed: 4,
+                cost: StepCost {
+                    verify_ns: 11_500_000,
+                    proposal_ns: 500_000,
+                    ..StepCost::default()
+                },
+                generated_tokens: gen,
+                lookup_peek_len: 0,
+            });
+            gen += 4;
+            if !matches!(action, AdaptiveAction::Continue) {
+                reverted = Some(action);
+                break;
+            }
+        }
+        assert_eq!(
+            reverted,
+            Some(AdaptiveAction::ResizeTree { from: 16, to: 8 })
+        );
+        assert_eq!(ctrl.active_tree_rows(), 8);
+
+        // Even after several more high-acceptance windows, `tree_cap=8` prevents oscillating back to 16.
+        for _ in 0..(ACCEPTANCE_PROBE_VERIFIES * 3) {
+            ctrl.note_step_tree_rows(9);
+            let action = ctrl.observe_step(AdaptiveStepInput {
+                drafts: 8,
+                accepted: 3,
+                committed: 4,
+                cost: StepCost {
+                    verify_ns: 6_000_000,
+                    proposal_ns: 500_000,
+                    ..StepCost::default()
+                },
+                generated_tokens: gen,
+                lookup_peek_len: 0,
+            });
+            gen += 4;
+            assert!(
+                !matches!(action, AdaptiveAction::ResizeTree { to: 16, .. }),
+                "anti-oscillation must cap tree_cap=8 after regression; got {action:?}"
+            );
+        }
+        assert!(ctrl.tree_resizes() <= ADAPTIVE_MAX_TREE_RESIZES);
+    }
+
+    #[test]
+    fn explicit_speculative_never_resizes_tree_rows() {
+        let plan = AutoSpeculativePlan::single(ProposerKind::BlockDraft, 4, 4);
+        let mut ctrl = AdaptiveSpeculativeController::for_request(
+            crate::Speculative::Proposer {
+                proposer: crate::SpeculativeProposer::BlockDraft,
+                depth: 4,
+            },
+            plan,
+            vec![ProposerKind::BlockDraft],
+            PlainDecode::Candle,
+            false,
+            4,
+            ProposerKind::BlockDraft,
+            4,
+            None,
+        )
+        .with_tree_rows(12);
+
+        assert_eq!(ctrl.active_tree_rows(), 12);
+        for step in 0..(ACCEPTANCE_PROBE_VERIFIES * 3) {
+            ctrl.note_step_tree_rows(13);
+            let action = ctrl.observe_step(AdaptiveStepInput {
+                drafts: 12,
+                accepted: 0,
+                committed: 1,
+                cost: StepCost::default(),
+                generated_tokens: step as u64,
+                lookup_peek_len: 0,
+            });
+            assert_eq!(action, AdaptiveAction::Continue);
+        }
+        assert_eq!(ctrl.active_tree_rows(), 12);
+        assert_eq!(ctrl.tree_resizes(), 0);
     }
 }

@@ -844,8 +844,8 @@ impl Capabilities {
                 if !self.supports_family_extension(FamilyExtensionKind::H3RefMods) {
                     return Err(Error::Unsupported(format!(
                         "{id}: `refmods` (RefMod retention, axes, scramble and step curve) is \
-                         supported only by the MiniMax-H3 video route; remove it or choose \
-                         MiniMax-H3"
+                         supported only by MiniMax-H3 video and MiniMax-H3-Image; remove it or \
+                         choose one of them"
                     )));
                 }
                 composition

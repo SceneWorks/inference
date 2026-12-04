@@ -15,9 +15,9 @@ use core_llm::{ngram_propose_tree, DraftTree, ProposerKind};
 
 use crate::decode::cancel::CancelFlag;
 use crate::decode::engine::{
-    generate_speculative, seq_rows, CacheRollback, DraftSampler, EngineOptions, LogitsScope,
-    Proposal, ProposeContext, Proposer, RewindableConstraintMask, Rollback, SpeculativePrompt,
-    SpeculativeTarget,
+    generate_speculative, seq_rows, CacheRollback, DraftSampler, Drafts, EngineOptions,
+    LogitsScope, Proposal, ProposeContext, Proposer, RewindableConstraintMask, Rollback,
+    SpeculativePrompt, SpeculativeTarget,
 };
 use crate::decode::speculative::SpeculativeStats;
 use crate::decode::stream::{GenerationConfig, GenerationOutput, StreamEvent};
@@ -57,8 +57,9 @@ impl<T: SpeculativeTarget + ?Sized> Proposer<T> for NgramProposer {
         _: &mut DraftSampler<'_, '_>,
     ) -> Result<Proposal> {
         Ok(Proposal {
-            drafts: ngram_propose(ctx.history, self.max_ngram, ctx.max_drafts),
+            drafts: Drafts::Host(ngram_propose(ctx.history, self.max_ngram, ctx.max_drafts)),
             dists: Vec::new(),
+            ..Proposal::default()
         })
     }
 
@@ -240,10 +241,17 @@ where
         let mut fed = 0usize;
         let mut drafts = Vec::with_capacity(ctx.max_drafts);
         let mut dists = Vec::with_capacity(ctx.max_drafts);
+        let mut device_draft_logits = Vec::with_capacity(ctx.max_drafts);
         let mut draft_history = ctx.history.to_vec();
         for step in 0..ctx.max_drafts {
-            let (token, dist) = sampler.sample_draft(&logits, &draft_history)?;
-            dists.extend(dist);
+            let (token, dist, dev_logits) =
+                sampler.sample_draft_for_verify(&logits, &draft_history)?;
+            if let Some(dist) = dist {
+                dists.push(dist);
+            }
+            if let Some(dl) = dev_logits {
+                device_draft_logits.push(dl);
+            }
             drafts.push(token);
             draft_history.push(token);
             if sampler.is_stop(token) || step + 1 == ctx.max_drafts {
@@ -253,7 +261,11 @@ where
             fed += 1;
         }
         self.fed = Some(fed);
-        Ok(Proposal { drafts, dists })
+        Ok(Proposal {
+            drafts: Drafts::Host(drafts),
+            dists,
+            device_draft_logits,
+        })
     }
 
     fn commit(
@@ -528,6 +540,41 @@ impl MtpProposer<'_> {
         self.after_cur = None;
         Ok(seed)
     }
+
+    /// Warm a leading pure-text pre-vision span `prompt` while capturing any inner
+    /// `self.capture_at` boundaries plus the endpoint [`MtpBoundary`] at `prompt.len()`, returning
+    /// `(end_boundary, all_captured_boundaries)`.
+    pub(crate) fn warm_text_and_capture_end(
+        &mut self,
+        model: &Qwen35Model,
+        prompt: &[i32],
+        hidden: &Array,
+    ) -> Result<(MtpBoundary, Vec<MtpBoundary>)> {
+        if prompt.is_empty() {
+            return Err(Error::Msg(
+                "MtpProposer: empty prefix for pre-vision warm-up".into(),
+            ));
+        }
+        let seed = self.warm_text(model, prompt, hidden)?;
+        let rows = hidden.shape()[1];
+        let last_hidden = seq_rows(hidden, rows - 1, 1)?;
+        let mut pending: Vec<&Array> = seed.iter().collect();
+        pending.push(&last_hidden);
+        MlxExecPolicy::new().materialize_all(pending)?;
+        let cache = self
+            .cache
+            .take()
+            .ok_or_else(|| Error::Msg("MtpProposer: missing cache after prefix warm-up".into()))?;
+        self.after_cur = None;
+        let end_boundary = MtpBoundary {
+            cache,
+            hidden: last_hidden,
+            len: prompt.len(),
+        };
+        self.captured.push(end_boundary.clone());
+        let captured = self.take_captured_all();
+        Ok((end_boundary, captured))
+    }
 }
 
 impl Proposer<Qwen35Model> for MtpProposer<'_> {
@@ -551,36 +598,55 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
         if self.multimodal.is_none() {
             return self.warm_text(model, prompt, hidden);
         }
-        if self.resume.is_some() || !self.capture_at.is_empty() {
+        if !self.capture_at.is_empty() {
             return Err(Error::Msg(
-                "MtpProposer: a multimodal prompt never resumes from or feeds the prefix cache"
+                "MtpProposer: a multimodal warm-up cannot capture boundaries past vision tokens"
                     .into(),
             ));
         }
-        let mut cache = model.new_mtp_cache().ok_or_else(|| {
-            Error::Msg("MtpProposer: the model has no loaded MTP predictor".into())
-        })?;
-        // Seed with shifted prompt pairs: embed(x[j + 1]) + final-normalized target H[j], at
-        // absolute positions 1..P-1. The first draft step pairs `cur` with H[P - 1].
-        let prompt_len = prompt.len() as i32;
-        let seed = if prompt_len > 1 {
-            let shifted = match self.multimodal {
-                Some(mm) => seq_rows(mm.embeddings, 1, prompt_len - 1)?,
-                None => model.embed_input_ids(&input_ids(&prompt[1..]))?,
+        let mm = self.multimodal.expect("checked Some");
+        let (mut cache, offset, boundary_row) = match self.resume.take() {
+            Some(b) => (b.cache, b.len, Some(b.hidden)),
+            None => (
+                model.new_mtp_cache().ok_or_else(|| {
+                    Error::Msg("MtpProposer: the model has no loaded MTP predictor".into())
+                })?,
+                0,
+                None,
+            ),
+        };
+        let prompt_len = prompt.len();
+        let rows = hidden.shape()[1] as usize;
+        if offset >= prompt_len || rows != prompt_len - offset {
+            return Err(Error::Msg(format!(
+                "MtpProposer: {rows} hidden rows for a {prompt_len}-token multimodal prompt resumed at {offset}"
+            )));
+        }
+        // Seed with shifted prompt pairs: embed(x[j + 1]) + H[j], at M-RoPE positions
+        // `1..P` cold or `offset..P` resumed from a pure-text pre-vision boundary.
+        let seed = if let Some(b_row) = boundary_row {
+            let suffix_len = prompt_len - offset;
+            let shifted = seq_rows(mm.embeddings, offset as i32, suffix_len as i32)?;
+            let aligned = if suffix_len == 1 {
+                b_row
+            } else {
+                let tail = seq_rows(hidden, 0, suffix_len as i32 - 1)?;
+                concatenate_axis(&[&b_row, &tail], 1)?
             };
-            let aligned = seq_rows(hidden, 0, prompt_len - 1)?;
-            let simple: Vec<i32>;
-            let positions = match self.multimodal {
-                Some(mm) => [
-                    &mm.positions[0][1..],
-                    &mm.positions[1][1..],
-                    &mm.positions[2][1..],
-                ],
-                None => {
-                    simple = (1..prompt_len).collect();
-                    [simple.as_slice(), simple.as_slice(), simple.as_slice()]
-                }
-            };
+            let positions = [
+                &mm.positions[0][offset..],
+                &mm.positions[1][offset..],
+                &mm.positions[2][offset..],
+            ];
+            Some(model.mtp_warm_from_embeds(&shifted, &aligned, &mut cache, positions)?)
+        } else if prompt_len > 1 {
+            let shifted = seq_rows(mm.embeddings, 1, prompt_len as i32 - 1)?;
+            let aligned = seq_rows(hidden, 0, prompt_len as i32 - 1)?;
+            let positions = [
+                &mm.positions[0][1..],
+                &mm.positions[1][1..],
+                &mm.positions[2][1..],
+            ];
             Some(model.mtp_warm_from_embeds(&shifted, &aligned, &mut cache, positions)?)
         } else {
             None
@@ -607,10 +673,17 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
 
         let mut drafts = Vec::with_capacity(ctx.max_drafts);
         let mut dists = Vec::with_capacity(ctx.max_drafts);
+        let mut device_draft_logits = Vec::with_capacity(ctx.max_drafts);
         let mut draft_history = ctx.history.to_vec();
         for step in 0..ctx.max_drafts {
-            let (draft, dist) = sampler.sample_draft(&logits, &draft_history)?;
-            dists.extend(dist);
+            let (draft, dist, dev_logits) =
+                sampler.sample_draft_for_verify(&logits, &draft_history)?;
+            if let Some(dist) = dist {
+                dists.push(dist);
+            }
+            if let Some(dl) = dev_logits {
+                device_draft_logits.push(dl);
+            }
             drafts.push(draft);
             draft_history.push(draft);
             if sampler.is_stop(draft) {
@@ -628,7 +701,11 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
             }
         }
         self.after_cur = Some(after_cur);
-        Ok(Proposal { drafts, dists })
+        Ok(Proposal {
+            drafts: Drafts::Host(drafts),
+            dists,
+            device_draft_logits,
+        })
     }
 
     fn commit(
@@ -640,7 +717,8 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
         position: i32,
     ) -> Result<()> {
         // Provisional recursive state never survives reconciliation: restore the cache after
-        // `cur`, then replay each accepted draft paired with its authoritative target predecessor.
+        // `cur`, then replay the accepted drafts paired with their authoritative target
+        // predecessors in one batched logit-free pass submitted asynchronously.
         if let Some(after_cur) = self.after_cur.take() {
             self.cache = Some(after_cur);
         }
@@ -650,17 +728,19 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
         let kept = kept_hidden.ok_or_else(|| {
             Error::Msg("MtpProposer: no target hidden rows for the accepted drafts".into())
         })?;
-        for (i, &draft) in accepted.iter().enumerate() {
-            let predecessor = seq_rows(kept, i as i32, 1)?;
-            let cache = self.cache()?;
-            let (hidden, logits) = model.mtp_step(
-                &input_ids(&[draft]),
-                &predecessor,
-                cache,
-                position + i as i32,
-            )?;
-            MlxExecPolicy::new().materialize_all([&hidden, &logits])?;
-        }
+        let embeds = model.embed_input_ids(&input_ids(accepted))?;
+        let predecessors = seq_rows(kept, 0, accepted.len() as i32)?;
+        let positions: Vec<i32> = (0..accepted.len() as i32).map(|i| position + i).collect();
+        let cache = self.cache()?;
+        let warmed = model.mtp_warm_from_embeds(
+            &embeds,
+            &predecessors,
+            cache,
+            [&positions, &positions, &positions],
+        )?;
+        let mut pending = vec![&warmed];
+        cache.push_kv_arrays(&mut pending);
+        MlxExecPolicy::new().async_eval(pending)?;
         Ok(())
     }
 
@@ -689,7 +769,9 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
             cache,
             [&positions, &positions, &positions],
         )?;
-        MlxExecPolicy::new().materialize(&seed)?;
+        let mut pending = vec![&seed];
+        cache.push_kv_arrays(&mut pending);
+        MlxExecPolicy::new().async_eval(pending)?;
         Ok(())
     }
 }

@@ -3658,12 +3658,12 @@ fn refmod_latent_is_default_denied_and_strength_is_floored() {
     );
 }
 
-/// SW-6059: `extensions.h3.refmods` is a family extension of the H3 video route only — refused on
-/// H3-Image and any other route with an actionable message — and its values are validated on the
-/// H3 video route even when the request carries no RefMod (a step curve is valid with native
-/// references alone).
+/// `extensions.h3.refmods` is accepted on the routes that declare `H3RefMods` (H3 video, SW-6059,
+/// and H3-Image, SW-7366), refused with an actionable message on any other, and its values are
+/// validated even when the request carries no RefMod (a step curve is valid with native references
+/// alone).
 #[test]
-fn refmod_composition_is_gated_to_the_h3_video_route_and_validated() {
+fn refmod_composition_is_gated_to_the_h3_routes_and_validated() {
     use crate::refmod::{RefModComposition, RefModCurveEnvelope};
     let req = |composition: RefModComposition| {
         let mut r = GenerationRequest {
@@ -3702,19 +3702,26 @@ fn refmod_composition_is_gated_to_the_h3_video_route_and_validated() {
     h3_video
         .validate_request("minimax_h3", &req(curve_only.clone()))
         .expect("a step curve with native references only is valid");
-    for (name, other) in [
-        (
-            "minimax_h3_image",
-            caps(vec![FamilyExtensionKind::H3ImageSampler]),
-        ),
-        ("other", caps(Vec::new())),
-    ] {
-        let e = other
-            .validate_request(name, &req(curve_only.clone()))
+    caps(vec![
+        FamilyExtensionKind::H3ImageSampler,
+        FamilyExtensionKind::H3RefMods,
+    ])
+    .validate_request(
+        "minimax_h3_image",
+        &req(RefModComposition {
+            retention: 0.5,
+            ..curve_only.clone()
+        }),
+    )
+    .expect("H3-Image accepts a RefMod composition");
+    for extensions in [vec![FamilyExtensionKind::H3ImageSampler], Vec::new()] {
+        let e = caps(extensions)
+            .validate_request("other", &req(curve_only.clone()))
             .unwrap_err();
         assert!(matches!(e, Error::Unsupported(_)), "{e}");
         assert!(
-            e.to_string().contains("only by the MiniMax-H3 video route"),
+            e.to_string()
+                .contains("only by MiniMax-H3 video and MiniMax-H3-Image"),
             "{e}"
         );
     }

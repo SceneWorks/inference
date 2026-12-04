@@ -139,6 +139,9 @@ fn expected_q(
     MlxSampler::new(*params, 0)
         .distribution(&logits, &h, constrained.then_some(mask.as_slice()))
         .unwrap()
+        .into_iter()
+        .filter(|&(_, w)| w > 0.0)
+        .collect()
 }
 
 #[test]

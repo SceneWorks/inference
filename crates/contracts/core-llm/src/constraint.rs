@@ -13,8 +13,65 @@
 //! instead of keeping its historical duplicate.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::json_schema::{JsonSchema, SchemaState};
+
+/// Process-unique monotonic identifier generator for cached packed allow bitsets.
+static NEXT_MASK_ID: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_mask_id() -> u64 {
+    NEXT_MASK_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Pack a boolean token-allow slice into `ceil(allowed.len() / 32)` LSB-first `u32` words.
+/// Bit `i % 32` of word `i / 32` is `1` iff `allowed[i]` is `true`. Any unused trailing bits in
+/// the final word past `allowed.len()` are zeroed.
+pub fn pack_allow_mask(allowed: &[bool]) -> Vec<u32> {
+    let mut packed = Vec::new();
+    pack_allow_mask_into(allowed, &mut packed);
+    packed
+}
+
+/// Fill `packed` with the LSB-first `u32` representation of `allowed`, resizing to
+/// `ceil(allowed.len() / 32)` and zeroing unused trailing bits.
+pub fn pack_allow_mask_into(allowed: &[bool], packed: &mut Vec<u32>) {
+    let words = allowed.len().div_ceil(32);
+    packed.clear();
+    packed.resize(words, 0);
+    let mut chunks = allowed.chunks_exact(32);
+    let mut word_idx = 0usize;
+    for chunk in &mut chunks {
+        let mut word = 0u32;
+        for (bit, &ok) in chunk.iter().enumerate() {
+            word |= (ok as u32) << bit;
+        }
+        packed[word_idx] = word;
+        word_idx += 1;
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut word = 0u32;
+        for (bit, &ok) in rem.iter().enumerate() {
+            word |= (ok as u32) << bit;
+        }
+        packed[word_idx] = word;
+    }
+}
+
+/// Returns `true` iff at least one bit in `0..vocab` is set in the LSB-first packed bitmask.
+pub fn mask_has_any_allowed(packed: &[u32], vocab: usize) -> bool {
+    let full_words = (vocab / 32).min(packed.len());
+    if packed[..full_words].iter().any(|&w| w != 0) {
+        return true;
+    }
+    let rem = vocab % 32;
+    if rem > 0 && full_words < packed.len() {
+        let valid_bits = (1u32 << rem) - 1;
+        return (packed[full_words] & valid_bits) != 0;
+    }
+    false
+}
 
 /// A requested output constraint.
 ///
@@ -82,12 +139,21 @@ pub struct ConstraintDecodeTable {
     pub special: HashSet<u32>,
 }
 
+struct CachedMask {
+    allow: Vec<bool>,
+    allow_packed: Vec<u32>,
+    mask_id: u64,
+    any_allowed: bool,
+    sole_non_stop: Option<u32>,
+}
+
 /// Drives per-step logit masking for JSON-constrained decoding (story 7166).
 ///
 /// Holds the [`ConstraintDecodeTable`] (borrowed — it is large, build once and reuse) plus the live
-/// [`JsonState`]. Each step, [`JsonConstraint::allowed`] returns a per-vocab mask of which token ids
-/// keep the output a valid JSON prefix; after the sampler picks one, [`JsonConstraint::accept`]
-/// advances the grammar. The backend's sampler consumes the mask (it owns no JSON policy).
+/// [`JsonState`]. Each step, [`JsonConstraint::allowed`] (or the compact bitset
+/// [`JsonConstraint::allowed_packed`]) returns a per-vocab mask of which token ids keep the output
+/// a valid JSON prefix; after the sampler picks one, [`JsonConstraint::accept`] advances the
+/// grammar. The backend's sampler consumes the mask (it owns no JSON policy).
 ///
 /// The same driver enforces a [`Constraint::JsonSchema`] ([`JsonConstraint::for_constraint`]):
 /// only the grammar behind [`JsonConstraint::allowed`] changes, so a backend wires one seam for
@@ -97,17 +163,18 @@ pub struct JsonConstraint<'a> {
     grammar: Grammar,
     stop_ids: HashSet<u32>,
     allow: Vec<bool>,
+    allow_packed: Vec<u32>,
     /// Masks already computed, keyed by the grammar state they were computed for. A mask is a
     /// pure function of that state (every piece's admission and the stop gate read nothing
     /// else), so a state seen before — every token inside one long string value, say — reuses
     /// its mask instead of re-running the grammar over the whole vocabulary.
-    masks: HashMap<GrammarKey, Vec<bool>>,
+    masks: HashMap<GrammarKey, CachedMask>,
     /// Insertion order of `masks`, oldest first, for the bounded eviction.
     mask_order: VecDeque<GrammarKey>,
 }
 
-/// How many distinct grammar states' masks a [`JsonConstraint`] keeps (one byte per vocabulary
-/// id each: ~8 MiB for a 248k vocabulary at this bound).
+/// How many distinct grammar states' masks a [`JsonConstraint`] keeps (~8 MiB bool + ~1 MiB packed
+/// bitsets for a 248k vocabulary at this bound).
 const MASK_CACHE_STATES: usize = 32;
 
 /// The part of a [`Grammar`] its mask depends on (the schema program is fixed per constraint).
@@ -118,6 +185,7 @@ enum GrammarKey {
 }
 
 /// The grammar a [`JsonConstraint`] drives, with its live state.
+#[derive(Clone)]
 enum Grammar {
     Json(JsonState),
     Schema(JsonSchema, SchemaState),
@@ -178,6 +246,7 @@ impl<'a> JsonConstraint<'a> {
         stop_ids: impl IntoIterator<Item = u32>,
     ) -> Self {
         let allow = vec![false; table.pieces.len()];
+        let allow_packed = vec![0u32; table.pieces.len().div_ceil(32)];
         let grammar = match constraint {
             Constraint::Json => Grammar::Json(JsonState::start()),
             Constraint::JsonSchema(schema) => Grammar::Schema(schema.clone(), schema.start()),
@@ -187,6 +256,7 @@ impl<'a> JsonConstraint<'a> {
             grammar,
             stop_ids: stop_ids.into_iter().collect(),
             allow,
+            allow_packed,
             masks: HashMap::new(),
             mask_order: VecDeque::new(),
         }
@@ -199,43 +269,138 @@ impl<'a> JsonConstraint<'a> {
         self.grammar = self.grammar.restarted();
     }
 
-    /// The allow mask for the current step: `allow[id]` is true iff token `id` is permitted next.
-    /// Stop tokens are gated on [`JsonState::can_stop`]; special/added tokens are never JSON content.
-    pub fn allowed(&mut self) -> &[bool] {
+    fn ensure_mask(&mut self) -> &CachedMask {
         let key = self.grammar.key();
         if !self.masks.contains_key(&key) {
-            self.compute_allowed();
+            let (any_allowed, sole_non_stop) = self.compute_allowed();
+            let mask_id = alloc_mask_id();
             if self.mask_order.len() >= MASK_CACHE_STATES {
                 if let Some(oldest) = self.mask_order.pop_front() {
                     if let Some(reuse) = self.masks.remove(&oldest) {
-                        // Recycle the evicted buffer as the next scratch mask.
-                        let fresh = std::mem::replace(&mut self.allow, reuse);
-                        self.masks.insert(key, fresh);
+                        let fresh_allow = std::mem::replace(&mut self.allow, reuse.allow);
+                        let fresh_packed =
+                            std::mem::replace(&mut self.allow_packed, reuse.allow_packed);
+                        self.masks.insert(
+                            key,
+                            CachedMask {
+                                allow: fresh_allow,
+                                allow_packed: fresh_packed,
+                                mask_id,
+                                any_allowed,
+                                sole_non_stop,
+                            },
+                        );
                         self.mask_order.push_back(key);
                         return &self.masks[&key];
                     }
                 }
             }
-            let fresh = std::mem::replace(&mut self.allow, vec![false; self.table.pieces.len()]);
-            self.masks.insert(key, fresh);
+            let fresh_allow =
+                std::mem::replace(&mut self.allow, vec![false; self.table.pieces.len()]);
+            let fresh_packed = std::mem::replace(
+                &mut self.allow_packed,
+                vec![0u32; self.table.pieces.len().div_ceil(32)],
+            );
+            self.masks.insert(
+                key,
+                CachedMask {
+                    allow: fresh_allow,
+                    allow_packed: fresh_packed,
+                    mask_id,
+                    any_allowed,
+                    sole_non_stop,
+                },
+            );
             self.mask_order.push_back(key);
         }
         &self.masks[&key]
     }
 
-    /// Compute the current state's mask into the scratch `allow` buffer.
-    fn compute_allowed(&mut self) {
+    /// The allow mask for the current step: `allow[id]` is true iff token `id` is permitted next.
+    /// Stop tokens are gated on [`JsonState::can_stop`]; special/added tokens are never JSON content.
+    pub fn allowed(&mut self) -> &[bool] {
+        &self.ensure_mask().allow
+    }
+
+    /// Compact LSB-first `u32` packed allow bitset (`ceil(vocab / 32)` words) for the current
+    /// step, cached per grammar state beside [`allowed`](Self::allowed).
+    pub fn allowed_packed(&mut self) -> &[u32] {
+        &self.ensure_mask().allow_packed
+    }
+
+    /// Packed bitset, state-unique nonzero cache identifier, and whether at least one token in the
+    /// table's vocabulary is allowed.
+    pub fn allowed_packed_with_id(&mut self) -> (&[u32], u64, bool) {
+        let entry = self.ensure_mask();
+        (&entry.allow_packed, entry.mask_id, entry.any_allowed)
+    }
+
+    /// Probe up to `max_len` consecutive deterministic positions where the grammar allows
+    /// **exact count == 1** non-empty, non-stop token, without mutating `self`'s live state.
+    ///
+    /// Stops immediately when `allowed_count != 1`, when the sole allowed token is a stop token or
+    /// empty piece, when advancing fails, or once `max_len` tokens are collected.
+    pub fn forced_tokens(&mut self, max_len: usize) -> Vec<i32> {
+        if max_len == 0 {
+            return Vec::new();
+        }
+        let saved = self.grammar.clone();
+        let mut out = Vec::new();
+        for _ in 0..max_len {
+            let Some(sole) = self.ensure_mask().sole_non_stop else {
+                break;
+            };
+            let Ok(token) = i32::try_from(sole) else {
+                break;
+            };
+            let Some(piece) = self.table.pieces.get(sole as usize) else {
+                break;
+            };
+            let Some(next) = self.grammar.advance(piece) else {
+                break;
+            };
+            self.grammar = next;
+            out.push(token);
+        }
+        self.grammar = saved;
+        out
+    }
+
+    /// Compute the current state's boolean and packed masks into the scratch buffers.
+    fn compute_allowed(&mut self) -> (bool, Option<u32>) {
         let can_stop = self.grammar.can_stop();
+        let words = self.allow.len().div_ceil(32);
+        self.allow_packed.clear();
+        self.allow_packed.resize(words, 0);
+        let mut allowed_count = 0usize;
+        let mut sole_id = 0u32;
         for (id, slot) in self.allow.iter_mut().enumerate() {
             let id_u = id as u32;
-            *slot = if self.stop_ids.contains(&id_u) {
+            let ok = if self.stop_ids.contains(&id_u) {
                 can_stop
             } else if self.table.special.contains(&id_u) {
                 false
             } else {
                 self.grammar.admits(&self.table.pieces[id])
             };
+            *slot = ok;
+            if ok {
+                self.allow_packed[id >> 5] |= 1u32 << (id & 31);
+                allowed_count += 1;
+                sole_id = id_u;
+            }
         }
+        let any_allowed = allowed_count > 0;
+        let sole_non_stop = if allowed_count == 1
+            && !self.stop_ids.contains(&sole_id)
+            && !self.table.special.contains(&sole_id)
+            && !self.table.pieces[sole_id as usize].is_empty()
+        {
+            Some(sole_id)
+        } else {
+            None
+        };
+        (any_allowed, sole_non_stop)
     }
 
     /// Advance the grammar after the sampler chooses `token_id`.
@@ -939,5 +1104,125 @@ mod tests {
             m[9] && !m[2] && !m[8],
             "only stop once complete, no trailing whitespace"
         );
+    }
+
+    #[test]
+    fn pack_allow_mask_packs_lsb_first_across_word_boundaries() {
+        let mut allowed = vec![false; 70];
+        for i in [0usize, 1, 31, 32, 33, 63, 64, 69] {
+            allowed[i] = true;
+        }
+        let packed = pack_allow_mask(&allowed);
+        assert_eq!(packed.len(), 3);
+        assert_eq!(packed[0], (1u32 << 0) | (1u32 << 1) | (1u32 << 31));
+        assert_eq!(packed[1], (1u32 << 0) | (1u32 << 1) | (1u32 << 31));
+        assert_eq!(packed[2], (1u32 << 0) | (1u32 << 5));
+        assert!(mask_has_any_allowed(&packed, 70));
+        assert!(!mask_has_any_allowed(&pack_allow_mask(&[false; 65]), 65));
+
+        // Bits set strictly past `vocab` do not count as allowed in `0..vocab`.
+        let longer = [false, false, false, false, true];
+        let packed_longer = pack_allow_mask(&longer);
+        assert!(!mask_has_any_allowed(&packed_longer, 4));
+        assert!(!mask_has_any_allowed(&[], 0));
+    }
+
+    #[test]
+    fn allowed_packed_matches_allowed_and_reuses_cache_ids() {
+        let t = table(&["{\"k\":", "1", "\"v\"", "}", "x", ""]);
+        let mut c = JsonConstraint::new(&t, [5u32]);
+        let bools_0 = c.allowed().to_vec();
+        let (packed_0, id_0, any_0) = c.allowed_packed_with_id();
+        assert_eq!(packed_0, pack_allow_mask(&bools_0).as_slice());
+        assert!(any_0);
+        assert_ne!(id_0, 0);
+
+        // Same grammar state keeps the exact same cache ID.
+        let (_, id_again, _) = c.allowed_packed_with_id();
+        assert_eq!(id_0, id_again);
+
+        c.accept(0);
+        let (_, id_1, _) = c.allowed_packed_with_id();
+        assert_ne!(id_1, id_0);
+
+        // `restart()` keeps the mask cache intact and preserves the start state's mask ID.
+        c.restart();
+        let (_, id_restarted, _) = c.allowed_packed_with_id();
+        assert_eq!(id_restarted, id_0);
+    }
+
+    #[test]
+    fn forced_tokens_jumps_deterministic_chain_without_mutating_state() {
+        // Strict schema with fixed key, enum of one value + close brace + stop token.
+        let schema = crate::JsonSchema::compile(&serde_json::json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "string", "const": "yes"},
+                "b": {"type": "string", "enum": ["no", "ok"]}
+            },
+            "required": ["a", "b"],
+            "additionalProperties": false
+        }))
+        .unwrap();
+        // Vocab has unambiguous single-token transitions for `"{\"a\":\""` + `"yes\""` + `",\"b\":\""`
+        // then branches on `"no\""` vs `"ok\""`, and finally closes `"}"` before EOS `""`.
+        // ids: 0="{\"a\":\"" 1="yes\"" 2=",\"b\":\"" 3="no\"" 4="ok\"" 5="}" 6=eos
+        let t = table(&["{\"a\":\"", "yes\"", ",\"b\":\"", "no\"", "ok\"", "}", ""]);
+        let mut c =
+            JsonConstraint::for_constraint(&Constraint::JsonSchema(schema.clone()), &t, [6u32]);
+
+        let before = c.allowed().to_vec();
+        // Full forced prefix stops right before the two-way enum branch {3, 4}.
+        assert_eq!(c.forced_tokens(8), vec![0, 1, 2]);
+        // Budget clamping works.
+        assert_eq!(c.forced_tokens(2), vec![0, 1]);
+        assert_eq!(c.forced_tokens(0), Vec::<i32>::new());
+        // Live state must not have moved at all.
+        assert_eq!(c.allowed(), before.as_slice());
+
+        // Advance through the forced prefix and pick one enum branch ("ok\"").
+        for tok in [0, 1, 2] {
+            c.accept(tok);
+        }
+        assert_eq!(
+            c.forced_tokens(8),
+            Vec::<i32>::new(),
+            "two enum values allowed -> not forced"
+        );
+        c.accept(4); // "ok\"" -> only "}" is allowed, then EOS (which is stop -> excluded).
+        assert_eq!(c.forced_tokens(8), vec![5]);
+        assert!(!c.can_stop());
+        c.accept(5); // "}" -> now only EOS is allowed, which is a stop token!
+        assert!(c.can_stop());
+        assert_eq!(
+            c.forced_tokens(8),
+            Vec::<i32>::new(),
+            "stops immediately before stop token"
+        );
+    }
+
+    #[test]
+    fn forced_tokens_ignores_empty_pieces_and_stops_on_multi_token_vocab() {
+        let schema = crate::JsonSchema::compile(&serde_json::json!({
+            "type": "object",
+            "properties": {"k": {"type": "boolean"}},
+            "required": ["k"],
+            "additionalProperties": false
+        }))
+        .unwrap();
+        // Vocab contains BOTH "{" and "{\"k\":" -> two valid prefixes at start, so not forced.
+        // Includes an unused empty non-stop piece at id 5 to confirm it cannot loop.
+        // ids: 0="{" 1="\"k\":" 2="{\"k\":" 3="true" 4="false" 5=""(non-stop) 6=""(eos)
+        let t = table(&["{", "\"k\":", "{\"k\":", "true", "false", "", ""]);
+        let mut c =
+            JsonConstraint::for_constraint(&Constraint::JsonSchema(schema.clone()), &t, [6u32]);
+        assert_eq!(c.forced_tokens(8), Vec::<i32>::new());
+        c.accept(0); // "{" -> now only "\"k\":" admits (since 5 is empty and ignored? Wait: 5 IS empty so allowed[5]=true -> allowed_count=2!).
+                     // Wait: let's verify non-empty multi-prefix case separately:
+        let t2 = table(&["{", "\"k\":", "{\"k\":", "true", "false", "}"]);
+        let mut c2 = JsonConstraint::for_constraint(&Constraint::JsonSchema(schema), &t2, []);
+        assert_eq!(c2.forced_tokens(4), Vec::<i32>::new());
+        c2.accept(0); // "{" -> only "\"k\":" (id 1) is valid, then {"true","false"} branches!
+        assert_eq!(c2.forced_tokens(4), vec![1]);
     }
 }

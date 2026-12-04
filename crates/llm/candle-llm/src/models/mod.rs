@@ -21,7 +21,10 @@ use crate::decode::stream::Decode;
 use crate::error::Result;
 use crate::primitives::kv_cache::KvCache;
 
-pub use block_draft::{BlockDraft, BlockDraftContext, DFlash2Draft, DSpineDraft, DraftSource};
+pub use block_draft::{
+    BlockDraft, BlockDraftContext, BlockDraftIdentity, BlockDraftPrefixSnapshot, DFlash2Draft,
+    DSpineDraft, DraftSource,
+};
 pub use deepstack::MropePositions;
 pub use gemma4_mm::{
     Gemma4AudioConfig, Gemma4AudioEmbedder, Gemma4Layout, Gemma4Mm, Gemma4MmConfig,

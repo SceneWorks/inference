@@ -199,6 +199,8 @@ pub struct DecodeRecord {
     pub tree_fallback: Option<&'static str>,
     /// [`core_llm::DecodeReport::draft_time`] (SW-7200); `None` when no proposer call ran.
     pub draft_time: Option<core_llm::DraftTime>,
+    /// Aggregated decode-loop phase wall times ([`core_llm::DecodeReport::phase_timings`], SW-7352).
+    pub phase_timings: Option<core_llm::DecodePhaseTimings>,
     /// Adaptive speculative telemetry ([`core_llm::DecodeReport::adaptive_speculative`], SW-7237).
     pub adaptive_speculative: Option<core_llm::AdaptiveSpeculativeReport>,
 }
@@ -240,6 +242,7 @@ impl DecodeRecord {
             tree_verify: None,
             tree_fallback: None,
             draft_time: None,
+            phase_timings: None,
             adaptive_speculative: None,
         }
     }
@@ -370,6 +373,7 @@ impl DecodeRecord {
             tree_verify: stats.tree,
             tree_fallback: stats.tree_fallback,
             draft_time: stats.draft_time,
+            phase_timings: stats.phase_timings,
             adaptive_speculative: None,
         }
     }
@@ -472,6 +476,7 @@ impl DecodeRecord {
                 .collect(),
             tree_verify: self.tree_verify,
             draft_time: self.draft_time,
+            phase_timings: self.phase_timings,
         }
     }
 }
@@ -756,6 +761,7 @@ mod tests {
                 tree: None,
                 tree_fallback: None,
                 draft_time: None,
+                phase_timings: None,
             },
             10,
             SpanCounters {

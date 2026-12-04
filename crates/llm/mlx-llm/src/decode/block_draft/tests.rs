@@ -199,10 +199,20 @@ fn greedy_block_draft_is_the_plain_loop() {
                         "{label}: one committed token per pass plus the accepted drafts"
                     );
                     assert!(proposer.draft_forwards > 0, "{label}");
-                    assert!(proposer
-                        .candidates()
-                        .iter()
-                        .all(|row| row.len() == 4 && row.windows(2).all(|w| w[0] < w[1])));
+                    if name != "greedy" {
+                        assert!(
+                            !proposer.candidates().is_empty()
+                                && proposer.candidates().iter().all(
+                                    |row| row.len() == 4 && row.windows(2).all(|w| w[0] < w[1])
+                                ),
+                            "{label}"
+                        );
+                    } else {
+                        assert!(
+                            proposer.candidates().is_empty(),
+                            "{label}: greedy stays on device without host candidate copy"
+                        );
+                    }
                     let t = totals.entry(format).or_default();
                     t.0 += r.proposed_tokens;
                     t.1 += r.accepted_tokens;

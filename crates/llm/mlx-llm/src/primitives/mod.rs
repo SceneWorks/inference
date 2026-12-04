@@ -38,8 +38,8 @@ pub use attention::{repeat_kv, sdpa, sdpa_capped, sdpa_causal, sliding_causal_ma
 pub use coherence::verify_gpu_view;
 pub use gated_delta::{
     causal_depthwise_conv, compute_g, gated_delta_chunked, gated_delta_kernel,
-    gated_delta_recurrence, gated_delta_recurrence_ops, rms_norm_gated, DeltaNetCache,
-    CHUNKED_PREFILL_MIN_TOKENS, KERNEL_MAX_STEPS,
+    gated_delta_recurrence, gated_delta_recurrence_ops, prepare_gdn_recurrence_inputs,
+    rms_norm_gated, DeltaNetCache, CHUNKED_PREFILL_MIN_TOKENS, KERNEL_MAX_STEPS,
 };
 pub use kv_cache::{
     CacheRoute, CompressedCacheStorage, ContiguousKvCache, KvCache, PackedAttentionMask,
@@ -78,7 +78,11 @@ pub use paged_packed_kv::{
 pub use projection::{KvProjection, Projection, QuantGrid, QuantSpec};
 pub use quant::QuantizedLinear;
 pub use rope::{apply_rope, Rope};
-pub use sampler::{sample, shaped_candidates, SamplingParams, SplitMix64, TokenRng};
+pub use sampler::{
+    sample, sample_sparse_candidates, sample_with_packed_mask, shape_probs_rows_device,
+    shape_sparse_candidates, shaped_candidates, verify_linear_device, verify_tree_device,
+    DeviceDraftDist, PackedMaskSlice, SamplingParams, SplitMix64, TokenRng,
+};
 pub use weights::{Materialized, Weights};
 
 /// Fence the EXACT native stream retained by a provider. mlx-rs does not expose

@@ -118,7 +118,8 @@ pub fn sdpa_budgeted_bhsd(
 }
 
 /// [`sdpa_budgeted_bhsd`] that never takes the fused kernel: the materialized, query-chunked path
-/// with the caller's exact `softmax`.
+/// with the caller's `softmax` — replaced by the composable standard softmax only where the scores
+/// are on the tape and its output is not.
 pub fn sdpa_budgeted_bhsd_materialized(
     q: &Tensor,
     k: &Tensor,

@@ -364,11 +364,13 @@ fn route_gate(
     let max_references = gen_core::h3_image::MAX_REFERENCES as u32;
     match context.mode {
         MemoryMode::TextToImage if references == 0 => {}
-        // SW-7092's edit: 1..=16 references, each through the vision tower and the VAE encode.
-        MemoryMode::Edit if (1..=max_references).contains(&references) => {}
+        // SW-7092's edit: up to 16 references, each through the vision tower and the VAE encode.
+        // RefMods are stored latents and not in the count, so a RefMod-only edit has 0 (SW-7366);
+        // `admit_exact_request` prices their slots.
+        MemoryMode::Edit if references <= max_references => {}
         _ => {
             return Err(gen_core::Error::Unsupported(format!(
-                "{id}: the candle route is text-to-image, or an edit of 1..={max_references} \
+                "{id}: the candle route is text-to-image, or an edit of at most {max_references} \
                  references; got {:?} with {references}",
                 context.mode
             )));
@@ -509,10 +511,11 @@ pub fn facts_for(spec: &LoadSpec) -> Option<admission::ImageMemoryFacts> {
 /// The admitted request re-priced at its **exact** geometry (SW-7092 edit), run by the generator
 /// before any work. Admission sees only the reference count (`MemoryGeometry` carries no
 /// reference sizes) and prices each reference as a 2048² VAE copy, but `reference_vae_size` caps
-/// the short edge only: a 4096x2048 reference keeps 8192 rows where that bound priced 4096. So
+/// the short edge only: a 4096x2048 reference keeps 8192 rows where that bound priced 4096. Nor
+/// does the count include RefMods (SW-7366), which add one slot per latent frame per copy. So
 /// the chunk-row check and the per-phase estimate run again against the admitted selection and
-/// budget with every reference's own size, and a request whose real sequence does not fit is
-/// refused instead of running out of memory.
+/// budget with every reference's own size and every RefMod slot, and a request whose real sequence
+/// does not fit is refused instead of running out of memory.
 pub(crate) fn admit_exact_request(
     facts: Option<&admission::ImageMemoryFacts>,
     contract: &MemoryProviderContract,

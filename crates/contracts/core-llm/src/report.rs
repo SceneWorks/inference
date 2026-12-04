@@ -161,6 +161,52 @@ impl DraftTime {
     }
 }
 
+/// Aggregated decode-loop phase wall times (feature SW-F391, SW-7352).
+///
+/// Measured with the thread decode clock around target verification/decode forwards, host-side
+/// decision/rejection sampling, and proposer/KV-cache commits without adding any host sync.
+/// Excludes prompt prefill and proposer initialization (`draft_time` covers draft proposer calls).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodePhaseTimings {
+    /// Total target verify / decode forward wall time (`forward`, `forward_tree`, look-ahead).
+    pub target_verify: std::time::Duration,
+    /// Total host-side logits readback + decision/sampling wall time (`first` draw, `decide`,
+    /// `tree_walk`, pipelined `resolve`).
+    pub decide_host: std::time::Duration,
+    /// Total proposer commit + cache rollback/tree-commit/settle wall time.
+    pub commit: std::time::Duration,
+}
+
+impl DecodePhaseTimings {
+    /// Accumulate one step's nanosecond phase timings into `self`.
+    pub fn record_step(&mut self, target_verify_ns: u64, decide_host_ns: u64, commit_ns: u64) {
+        self.target_verify = self
+            .target_verify
+            .saturating_add(std::time::Duration::from_nanos(target_verify_ns));
+        self.decide_host = self
+            .decide_host
+            .saturating_add(std::time::Duration::from_nanos(decide_host_ns));
+        self.commit = self
+            .commit
+            .saturating_add(std::time::Duration::from_nanos(commit_ns));
+    }
+
+    /// `target_verify` in milliseconds.
+    pub fn target_verify_ms(self) -> f64 {
+        self.target_verify.as_secs_f64() * 1e3
+    }
+
+    /// `decide_host` in milliseconds.
+    pub fn decide_host_ms(self) -> f64 {
+        self.decide_host.as_secs_f64() * 1e3
+    }
+
+    /// `commit` in milliseconds.
+    pub fn commit_ms(self) -> f64 {
+        self.commit.as_secs_f64() * 1e3
+    }
+}
+
 /// What tree verification did in one generation (feature SW-F328, E8): carried on
 /// [`DecodeReport::tree_verify`] whenever the request's tree resolved to run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -349,6 +395,9 @@ pub struct DecodeReport {
     /// The proposer's wall time (SW-7200): `None` when no proposer call ran or the backend does
     /// not time it.
     pub draft_time: Option<DraftTime>,
+    /// Aggregated decode-loop phase wall times (SW-7352): `None` when untimed or on a path that
+    /// does not measure decode phases.
+    pub phase_timings: Option<DecodePhaseTimings>,
     /// Exact multi-boundary prefix-checkpoint accounting (feature SW-F356).
     pub prefix_checkpoints: Option<PrefixCheckpointReport>,
     /// Adaptive speculative decoding decisions, transitions, and cost summary (feature SW-F357,
@@ -403,6 +452,38 @@ impl DecodeReport {
     pub fn mean_accepted_length(&self) -> Option<f64> {
         (self.proposer != ProposerKind::None && self.verify_steps > 0)
             .then(|| self.accepted_tokens as f64 / self.verify_steps as f64)
+    }
+
+    /// Total draft proposer wall time in milliseconds, when timed ([`Self::draft_time`]).
+    pub fn draft_ms(&self) -> Option<f64> {
+        self.draft_time.map(|t| t.total.as_secs_f64() * 1e3)
+    }
+
+    /// Target verify / decode forward wall time in milliseconds, when measured
+    /// ([`Self::phase_timings`]).
+    pub fn target_verify_ms(&self) -> Option<f64> {
+        self.phase_timings.map(DecodePhaseTimings::target_verify_ms)
+    }
+
+    /// Host-side logits transfer and decision/sampling wall time in milliseconds, when measured
+    /// ([`Self::phase_timings`]).
+    pub fn decide_host_ms(&self) -> Option<f64> {
+        self.phase_timings.map(DecodePhaseTimings::decide_host_ms)
+    }
+
+    /// Proposer commit and KV-cache rollback/tree-commit wall time in milliseconds, when measured
+    /// ([`Self::phase_timings`]).
+    pub fn commit_ms(&self) -> Option<f64> {
+        self.phase_timings.map(DecodePhaseTimings::commit_ms)
+    }
+
+    /// Canonical sampler path (`device`, `host:<reason>`, or `none`).
+    pub fn sampler_path(&self) -> &str {
+        if self.sampler.is_empty() {
+            "none"
+        } else {
+            &self.sampler
+        }
     }
 }
 
@@ -771,5 +852,39 @@ mod tests {
         let off = FeatureSupport::unavailable("why");
         assert!(!off.supported);
         assert_eq!(off.reason.as_deref(), Some("why"));
+    }
+
+    #[test]
+    fn decode_phase_timings_and_sampler_path_accessors_report_values_and_defaults() {
+        let numbers = |r: &DecodeReport| {
+            [
+                r.draft_ms(),
+                r.target_verify_ms(),
+                r.decide_host_ms(),
+                r.commit_ms(),
+            ]
+        };
+        let empty = DecodeReport::default();
+        assert_eq!(empty.sampler_path(), "none");
+        assert_eq!(numbers(&empty), [None, None, None, None]);
+
+        let mut timings = DecodePhaseTimings::default();
+        timings.record_step(2_500_000, 1_250_000, 500_000);
+        timings.record_step(500_000, 750_000, 250_000);
+        let populated = DecodeReport {
+            sampler: "host:penalty".into(),
+            draft_time: Some(DraftTime {
+                calls: 2,
+                host_synchronized_calls: 2,
+                total: std::time::Duration::new(0, 4_000_000),
+            }),
+            phase_timings: Some(timings),
+            ..DecodeReport::default()
+        };
+        assert_eq!(populated.sampler_path(), "host:penalty");
+        assert_eq!(
+            numbers(&populated),
+            [Some(4.0), Some(3.0), Some(2.0), Some(0.75)]
+        );
     }
 }

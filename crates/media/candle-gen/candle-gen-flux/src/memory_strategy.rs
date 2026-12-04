@@ -2260,11 +2260,12 @@ mod tests {
         }
         handle.finish(MemoryRunOutcome::Complete).unwrap();
 
-        let registry = crate::register_memory_contract_surfaces(crate::register_providers(
-            gen_core::ProviderRegistryBuilder::new(),
-        ))
-        .build()
-        .unwrap();
+        // Under `cuda` the routes already carry their memory registrations, so the weights-free
+        // surfaces are added only on builds without it, as the catalog does.
+        let registry = crate::register_providers(gen_core::ProviderRegistryBuilder::new());
+        #[cfg(not(feature = "cuda"))]
+        let registry = crate::register_memory_contract_surfaces(registry);
+        let registry = registry.build().unwrap();
         gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 }

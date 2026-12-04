@@ -68,7 +68,7 @@ use crate::error::{Error, Result};
 use crate::primitives::kv_cache::{KvCache, SEQ_AXIS};
 
 /// Smallest pooled capacity (in blocks) allocated on first use; the pool doubles past it on demand.
-const MIN_POOL_BLOCKS: usize = 8;
+pub(crate) const MIN_POOL_BLOCKS: usize = 8;
 
 /// The lazily-initialized pooled tensor storage, sized from the first key/value written.
 #[derive(Debug)]
@@ -289,6 +289,67 @@ impl BlockPool {
     }
 }
 
+/// The per-step plan for the continuous `Throughput` decode's **batched** paged attention (stories
+/// 7453 + 7467): the single gather index over every active sequence's pooled token slots, the matching
+/// fused-write slot index, and the cumulative key offsets the varlen kernel (and the eager fallback's
+/// per-sequence split) read. Built once per step — block tables do not change across layers — and
+/// reused by every layer's `forward_per_seq`.
+pub(crate) struct ThroughputGather {
+    /// Concatenated per-sequence token slots `[Σ lₖ]` (u32) — the one `index_select` index over the
+    /// shared pool's per-layer KV tensor.
+    pub(crate) index: Tensor,
+    /// The fused-write target-slot index `[Σ s, n_kv_heads, head_dim]` (story 7467): each sequence's
+    /// newly-reserved slots (in batch order) broadcast across the head/dim columns, so one
+    /// [`BlockPool::scatter_write`] lands this step's whole batch of new K/V in place.
+    pub(crate) write_index: Tensor,
+    /// Cumulative key offsets `[b + 1]`: sequence `i` owns gathered rows `cu_k[i] .. cu_k[i+1]`.
+    pub(crate) cu_k: Vec<u32>,
+    /// Longest cached key run (the varlen kernel's `max_k`).
+    #[cfg_attr(not(feature = "flash-attn"), allow(dead_code))]
+    pub(crate) max_k: usize,
+}
+
+impl ThroughputGather {
+    /// Concatenate every sequence's pooled token slots (in batch order) into the one gather index and
+    /// the matching fused-write index, with the cumulative key offsets. The caches must already have
+    /// reserved this step's positions.
+    pub(crate) fn build(
+        caches: &[&mut PagedKvCache],
+        n_kv_heads: usize,
+        head_dim: usize,
+        device: &Device,
+    ) -> Result<Self> {
+        let cols = n_kv_heads * head_dim;
+        let mut index: Vec<u32> = Vec::new();
+        let mut wslots: Vec<u32> = Vec::new();
+        let mut cu_k = Vec::with_capacity(caches.len() + 1);
+        cu_k.push(0u32);
+        let mut acc = 0u32;
+        let mut max_k = 0usize;
+        for c in caches.iter() {
+            let ts = c.token_slots();
+            index.extend_from_slice(ts);
+            acc += ts.len() as u32;
+            cu_k.push(acc);
+            max_k = max_k.max(ts.len());
+            for &slot in c.new_token_slots() {
+                for _ in 0..cols {
+                    wslots.push(slot);
+                }
+            }
+        }
+        let total_new = wslots.len() / cols;
+        let index = Tensor::from_vec(index, (acc as usize,), device)?;
+        let write_index = Tensor::from_vec(wslots, (total_new, n_kv_heads, head_dim), device)?;
+        Ok(Self {
+            index,
+            write_index,
+            cu_k,
+            max_k,
+        })
+    }
+}
+
 /// A single sequence's paged KV cache: a block table into a [`BlockPool`] plus the token→physical-slot
 /// map for the gather.
 ///
@@ -383,6 +444,18 @@ impl PagedKvCache {
     /// `block_size - 1` over its true length.
     pub fn reserved_tokens(&self) -> usize {
         self.block_ids.len() * self.block_size
+    }
+
+    /// Bytes of this sequence's reserved blocks across all layers (zero before pool initialization).
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.pool.borrow().store.as_ref().map_or(0, |s| {
+            self.reserved_tokens()
+                .saturating_mul(self.num_layers)
+                .saturating_mul(2)
+                .saturating_mul(s.n_kv_heads)
+                .saturating_mul(s.head_dim)
+                .saturating_mul(s.dtype.size_in_bytes())
+        })
     }
 
     /// This sequence's per-token physical slots `[0, len)` — the gather index the continuous

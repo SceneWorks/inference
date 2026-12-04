@@ -183,7 +183,11 @@ impl SnapshotFacts {
         let cell = LoadCell::of(&self.config, &self.headers, quant);
         let main = self.main_verified_arrays(&cell)?;
         let arrays = if cell.is_in(MATERIALIZED_VERIFIED) {
-            let materialized = materialized_bound(&self.headers, quant)?;
+            let is_qwen35 = matches!(
+                cell.model_type.as_str(),
+                "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe"
+            );
+            let materialized = materialized_bound_for(&self.headers, quant, is_qwen35)?;
             main.map_or(materialized, |main| main.min(materialized))
         } else if let Some(main) = main {
             main
@@ -892,12 +896,39 @@ fn materialization_group(name: &str) -> &str {
 ///   array), and its transients: a BF16 cast ahead of a quantize, a per-expert array ahead of its
 ///   stack, the norm's intermediates, the load-boundary checksum's word widening.
 ///
+/// Whether `name` is one of the 2D `qwen3_5` projections horizontally concatenated at load time
+/// (`SW-7358`): full-attention `q/k/v_proj`, DeltaNet `in_proj_{qkv,z,a,b}`, and dense MLP
+/// `gate/up_proj` (excluding sparse MoE expert banks).
+fn qwen35_horiz_fused_name(name: &str) -> bool {
+    if name.contains(".experts.") || name.contains(".shared_expert.") {
+        return false;
+    }
+    name.ends_with(".self_attn.q_proj.weight")
+        || name.ends_with(".self_attn.k_proj.weight")
+        || name.ends_with(".self_attn.v_proj.weight")
+        || name.ends_with(".linear_attn.in_proj_qkv.weight")
+        || name.ends_with(".linear_attn.in_proj_z.weight")
+        || name.ends_with(".linear_attn.in_proj_a.weight")
+        || name.ends_with(".linear_attn.in_proj_b.weight")
+        || name.ends_with(".mlp.gate_proj.weight")
+        || name.ends_with(".mlp.up_proj.weight")
+}
+
 /// Plus what the pacing lets stay outstanding (`Weights::materialize_groups`): the Metal driver
 /// returns a released buffer asynchronously, so one group's consumed sources (the largest such
 /// group's) may still count while the next group converts, and the pacing slack.
 ///
 /// Each buffer is charged one 16 KiB page of rounding (three for a quantized triple).
+#[cfg(test)]
 fn materialized_bound(headers: &[Value], quant: Option<QuantSpec>) -> Result<u64> {
+    materialized_bound_for(headers, quant, false)
+}
+
+fn materialized_bound_for(
+    headers: &[Value],
+    quant: Option<QuantSpec>,
+    qwen35_horiz_fusion: bool,
+) -> Result<u64> {
     let r = ALLOCATION_ROUNDING;
     let sum = |terms: &[u64]| -> Result<u64> {
         terms
@@ -919,11 +950,16 @@ fn materialized_bound(headers: &[Value], quant: Option<QuantSpec>) -> Result<u64
             let per_expert = expert_index(t.name).is_some();
             let vector = t.shape.len() <= 1;
             let quantized = quantized_at_load(&t, quant)?;
+            let horiz_fused = qwen35_horiz_fusion
+                && !t.quant_part()
+                && !vector
+                && qwen35_horiz_fused_name(t.name);
             let (kept, consumed) = match quantized {
                 Some(q) => (sum(&[q, 3 * r])?, true),
                 None if per_expert => (sum(&[if cast { bf16 } else { t.stored }, r])?, true),
                 None if vector => (sum(&[t.stored.max(bf16), r])?, true),
                 None if cast => (sum(&[bf16, r])?, true),
+                None if horiz_fused => (sum(&[t.stored, r])?, true),
                 None => (sum(&[t.stored, r])?, false),
             };
             let mut window = Vec::new();
@@ -932,6 +968,13 @@ fn materialized_bound(headers: &[Value], quant: Option<QuantSpec>) -> Result<u64
             }
             if quantized.is_some() && cast {
                 window.extend([bf16, r]);
+            }
+            if let Some(q) = quantized {
+                if horiz_fused {
+                    // Horizontal fusion quantizes each part before concatenating `[w, s, b]` in
+                    // the same materialization group, briefly holding the pre-concat triple.
+                    window.extend([q, 3 * r]);
+                }
             }
             if per_expert {
                 // Each expert's loaded form exists before the bank is stacked from it.
@@ -1423,7 +1466,9 @@ mod tests {
                 );
                 assert_eq!(
                     required(&dir, Some(quantize)),
-                    materialized_bound(&facts.headers, Some(q)).unwrap() + H,
+                    materialized_bound_for(&facts.headers, Some(q), model_type == "qwen3_5")
+                        .unwrap()
+                        + H,
                     "{model_type} {quantize:?}"
                 );
             }

@@ -137,11 +137,40 @@ impl<'a> MtpProposer<'a> {
         std::mem::take(&mut self.captured)
     }
 
+    /// Warm a leading pure-text pre-vision span `prompt` while capturing any inner
+    /// `self.capture_at` boundaries plus the endpoint [`MtpBoundary`] at `prompt.len()`, returning
+    /// `(end_boundary, all_captured_boundaries)`.
+    pub(crate) fn warm_text_and_capture_end(
+        &mut self,
+        prompt: &[i32],
+        prompt_hidden: &Tensor,
+    ) -> Result<(MtpBoundary, Vec<MtpBoundary>)> {
+        if prompt.is_empty() {
+            return Err(Error::Msg(
+                "MtpProposer: empty prefix for pre-vision warm-up".into(),
+            ));
+        }
+        self.warm(prompt, Some(prompt_hidden))?;
+        let rows = prompt_hidden.dim(1)?;
+        let last_hidden = prompt_hidden.narrow(1, rows - 1, 1)?.copy()?;
+        let cache = std::mem::replace(&mut self.cache, self.mtp.new_cache());
+        self.after_cur = None;
+        let end_boundary = MtpBoundary {
+            cache,
+            hidden: last_hidden,
+            len: prompt.len(),
+        };
+        self.captured.push(end_boundary.clone());
+        let captured = self.take_captured_all();
+        Ok((end_boundary, captured))
+    }
+
     /// Warm the predictor from a **multimodal** prompt: the fused (vision-spliced) prompt
-    /// `embeddings` `[1, prompt, hidden]`, the target's hidden rows for every prompt position
-    /// `[1, prompt, hidden]`, and the prompt's interleaved M-RoPE position rows. The caller then
-    /// starts the engine with `warm_proposer: false`. Pairs `embed(token[j + 1])` with
-    /// `hidden[j]`, as the text warm-up does.
+    /// `embeddings` `[1, suffix, hidden]`, the target's hidden rows `[1, suffix, hidden]`, and
+    /// the interleaved M-RoPE position rows. When [`resume_from`](Self::resume_from) was set to a
+    /// pre-vision boundary, `embeddings`/`prompt_hidden`/`positions` cover `[boundary.len()..]`
+    /// and stitching pairs `embed(suffix[0])` with `boundary.hidden`; otherwise it warms cold
+    /// over `[1..prompt_len]`. The caller then starts the engine with `warm_proposer: false`.
     pub fn warm_multimodal(
         &mut self,
         embeddings: &Tensor,
@@ -149,6 +178,29 @@ impl<'a> MtpProposer<'a> {
         positions: [&[i32]; 3],
     ) -> Result<()> {
         let prompt_len = embeddings.dim(1)?;
+        if let Some(boundary) = self.resume.take() {
+            self.cache = boundary.cache;
+            if prompt_len > 0 {
+                let previous = if prompt_len == 1 {
+                    boundary.hidden
+                } else {
+                    Tensor::cat(
+                        &[
+                            &boundary.hidden,
+                            &prompt_hidden.narrow(1, 0, prompt_len - 1)?,
+                        ],
+                        1,
+                    )?
+                };
+                self.mtp.warm_embeddings_mrope(
+                    embeddings,
+                    &previous,
+                    positions,
+                    &mut self.cache,
+                )?;
+            }
+            return Ok(());
+        }
         if prompt_len > 1 {
             let previous = prompt_hidden.narrow(1, 0, prompt_len - 1)?;
             let shifted = embeddings.narrow(1, 1, prompt_len - 1)?;
@@ -288,16 +340,22 @@ impl Proposer for MtpProposer<'_> {
             return Ok(Proposal {
                 drafts: Some(Drafts::Device(Tensor::cat(&refs, 1)?)),
                 dists: Vec::new(),
+                device_draft_logits: Vec::new(),
             });
         }
 
         let mut drafts = Vec::with_capacity(k);
         let mut dists = Vec::with_capacity(k);
+        let mut device_draft_logits = Vec::with_capacity(k);
         let mut draft_history = ctx.history.to_vec();
         for step in 0..k {
-            let (draft, dist) = sampler.sample_draft(&draft_logits, &draft_history)?;
+            let (draft, dist, dev_logits) =
+                sampler.sample_draft_for_verify(&draft_logits, &draft_history)?;
             if let Some(dist) = dist {
                 dists.push(dist);
+            }
+            if let Some(dl) = dev_logits {
+                device_draft_logits.push(dl);
             }
             drafts.push(draft);
             draft_history.push(draft);
@@ -317,6 +375,7 @@ impl Proposer for MtpProposer<'_> {
         Ok(Proposal {
             drafts: Some(Drafts::Host(drafts)),
             dists,
+            device_draft_logits,
         })
     }
 
@@ -401,6 +460,7 @@ impl Proposer for NgramProposer {
         Ok(Proposal {
             drafts: Some(Drafts::Host(drafts)),
             dists,
+            device_draft_logits: Vec::new(),
         })
     }
 
@@ -635,11 +695,13 @@ impl<D: StepModel> DraftModelProposer<'_, D> {
             return Ok(Proposal {
                 drafts: Some(Drafts::Device(Tensor::cat(&refs, 1)?)),
                 dists: Vec::new(),
+                device_draft_logits: Vec::new(),
             });
         }
 
         let mut drafts = Vec::with_capacity(k);
         let mut dists = Vec::with_capacity(k);
+        let mut device_draft_logits = Vec::with_capacity(k);
         let mut draft_history = ctx.history.to_vec();
         let mut feed = ctx.cur;
         for step in 0..=k {
@@ -650,9 +712,14 @@ impl<D: StepModel> DraftModelProposer<'_, D> {
                 .logits;
             self.draft_forwards += 1;
             if step < k {
-                let (d, dist) = sampler.sample_draft(&self.shaped(logits)?, &draft_history)?;
+                let shaped_logits = self.shaped(logits)?;
+                let (d, dist, dev_logits) =
+                    sampler.sample_draft_for_verify(&shaped_logits, &draft_history)?;
                 if let Some(dist) = dist {
                     dists.push(dist);
+                }
+                if let Some(dl) = dev_logits {
+                    device_draft_logits.push(dl);
                 }
                 drafts.push(d);
                 draft_history.push(d);
@@ -665,6 +732,7 @@ impl<D: StepModel> DraftModelProposer<'_, D> {
         Ok(Proposal {
             drafts: Some(Drafts::Host(drafts)),
             dists,
+            device_draft_logits,
         })
     }
 }

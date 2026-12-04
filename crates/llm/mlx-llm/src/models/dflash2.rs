@@ -26,21 +26,24 @@
 //! Scores are computed in f32 (the reference keeps BF16 logits and edges); the verifier commits
 //! only the target's tokens, so the draft's rounding moves acceptance, never the output.
 
+use mlx_rs::fast::MetalKernel;
 use mlx_rs::ops::indexing::{take_along_axis, TryIndexOp};
 use mlx_rs::ops::{add, argpartition_axis, concatenate_axis, matmul, multiply, sort_axis, tanh};
-use mlx_rs::{Array, Dtype};
+use mlx_rs::{Array, Dtype, Stream};
+use std::sync::OnceLock;
 
 use core_llm::{BlockDraftConfig, BlockDraftHead, BlockDraftPrecision, BlockDraftRefusal};
 
 use crate::error::{Error, Result};
 use crate::models::block_draft::{
-    bf16, f32, rows_from, BlockDraftContext, ContextWriter, DraftLayer, GroupReader,
+    bf16, compute_block_draft_identity, f32, rows_from, BlockDraftContext, BlockDraftIdentity,
+    ContextWriter, DraftLayer, GroupReader,
 };
 use crate::primitives::attention::AttnMask;
 use crate::primitives::nn::rms_norm;
 use crate::primitives::projection::{Projection, QuantGrid, QuantSpec};
 use crate::primitives::rope::Rope;
-use crate::primitives::Weights;
+use crate::primitives::{contiguous, stream_is_gpu, Weights};
 
 /// The additive mask's blocked value (the attention primitives' own).
 const MASK_NEG: f32 = -1e30;
@@ -86,6 +89,7 @@ pub struct DFlash2Draft {
     embedding_scale: f32,
     output_multiplier: f32,
     softcap: Option<f32>,
+    identity: OnceLock<BlockDraftIdentity>,
 }
 
 /// Rows `0..n` of `[1, T, ..]` along axis 1.
@@ -98,10 +102,144 @@ fn at(a: &Array, index: i32, axis: i32) -> Result<Array> {
     Ok(a.take_axis(Array::from_slice(&[index], &[1]), axis)?)
 }
 
+/// Fused 2-tap grouped dynamic causal convolution on Metal (GPU streams), accumulating in `f32`
+/// across both taps without per-tap `zeros`/`concatenate_axis`/`take_axis` allocations. Supports both
+/// 4D/2D single-stage inputs (`stages = 1, stage = 0`) and 5D/3D two-stage inputs (`stages = 2,
+/// stage = 0 | 1`). Returns `Ok(None)` when the fallback path should run instead.
+fn convolve_metal(
+    hidden: &Array,
+    dynamic: &Array,
+    base: &Array,
+    group_size: usize,
+    stages: i32,
+    stage: i32,
+) -> Result<Option<Array>> {
+    let s = hidden.shape();
+    if s.len() != 3 {
+        return Ok(None);
+    }
+    let (b, t, h) = (s[0], s[1], s[2]);
+    let gs = i32::try_from(group_size)
+        .map_err(|_| Error::Config("conv_group_size overflows i32".into()))?;
+    if b <= 0 || t <= 0 || h <= 0 || gs <= 0 || h % gs != 0 {
+        return Ok(None);
+    }
+    let groups = h / gs;
+    let dt = hidden.dtype();
+    if !matches!(dt, Dtype::Float32 | Dtype::Bfloat16 | Dtype::Float16) {
+        return Ok(None);
+    }
+    let stream = Stream::task_local_or_default();
+    if !stream_is_gpu(&stream) {
+        return Ok(None);
+    }
+    let expected_ok = match stages {
+        1 => stage == 0 && base.shape() == [2, h] && dynamic.shape() == [b, t, 2, groups],
+        2 => {
+            (stage == 0 || stage == 1)
+                && base.shape() == [2, 2, h]
+                && dynamic.shape() == [b, t, 2, 2, groups]
+        }
+        _ => false,
+    };
+    if !expected_ok {
+        return Ok(None);
+    }
+    let Some(total) = b.checked_mul(t).and_then(|v| v.checked_mul(h)) else {
+        return Ok(None);
+    };
+    let hidden_c = contiguous(hidden)?;
+    let dyn_cast = if dynamic.dtype() == dt {
+        dynamic.clone()
+    } else {
+        dynamic.as_dtype(dt)?
+    };
+    let dyn_c = contiguous(&dyn_cast)?;
+    let base_cast = if base.dtype() == dt {
+        base.clone()
+    } else {
+        base.as_dtype(dt)?
+    };
+    let base_c = contiguous(&base_cast)?;
+
+    const SOURCE: &str = r#"
+    uint idx = thread_position_in_grid.x;
+    int total = B * STEPS * H;
+    if (idx >= uint(total)) return;
+    int c = int(idx) % H;
+    int rem = int(idx) / H;
+    int step = rem % STEPS;
+    int batch = rem / STEPS;
+    int g = c / GS;
+    int base_off0 = (STAGE * 2) * H + c;
+    int base_off1 = base_off0 + H;
+    int dyn_off0 = (((batch * STEPS + step) * STAGES + STAGE) * 2) * GROUPS + g;
+    int dyn_off1 = dyn_off0 + GROUPS;
+    float w0 = static_cast<float>(base[base_off0]) + static_cast<float>(dyn_w[dyn_off0]);
+    float acc = w0 * static_cast<float>(hidden[idx]);
+    if (step > 0) {
+        float w1 = static_cast<float>(base[base_off1]) + static_cast<float>(dyn_w[dyn_off1]);
+        acc += w1 * static_cast<float>(hidden[int(idx) - H]);
+    }
+    out[idx] = static_cast<T>(acc);
+"#;
+    thread_local! {
+        static KERNEL: std::cell::OnceCell<std::result::Result<MetalKernel, String>> =
+            const { std::cell::OnceCell::new() };
+    }
+    mlx_layers::exec_policy::prepare_retained_compilation_thread();
+    let tg = total.clamp(1, 256);
+    let mut outputs = KERNEL.with(|cell| -> Result<Vec<Array>> {
+        let kernel = cell
+            .get_or_init(|| {
+                MetalKernel::with_options(
+                    "sc_dflash2_convolve2_v1",
+                    &["hidden", "dyn_w", "base"],
+                    &["out"],
+                    SOURCE,
+                    "",
+                    true,
+                    false,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| Error::Msg(format!("DFlash2 convolve2 kernel: {e}")))?;
+        Ok(kernel
+            .apply()
+            .inputs([&hidden_c, &dyn_c, &base_c])
+            .output_shape([b, t, h], dt)
+            .template_arg("T", dt)
+            .template_arg("B", b)
+            .template_arg("STEPS", t)
+            .template_arg("H", h)
+            .template_arg("GS", gs)
+            .template_arg("GROUPS", groups)
+            .template_arg("STAGES", stages)
+            .template_arg("STAGE", stage)
+            .grid(total, 1, 1)
+            .thread_group(tg, 1, 1)
+            .run_device(&stream)?)
+    })?;
+    Ok(outputs.pop())
+}
+
 /// The reference's `_grouped_dynamic_convolve`: `hidden` `[1, T, H]` viewed as `G` groups of
 /// `group_size` channels; output row `t` sums, over taps `o`, `(base[o] + dynamic[t, o, g]) ·
 /// hidden[t - o]` (zero before the block), in the reference's order and dtype.
 fn convolve(hidden: &Array, dynamic: &Array, base: &Array, group_size: usize) -> Result<Array> {
+    if let Some(fused) = convolve_metal(hidden, dynamic, base, group_size, 1, 0)? {
+        return Ok(fused);
+    }
+    convolve_reference(hidden, dynamic, base, group_size)
+}
+
+fn convolve_reference(
+    hidden: &Array,
+    dynamic: &Array,
+    base: &Array,
+    group_size: usize,
+) -> Result<Array> {
     let s = hidden.shape();
     let (t, h) = (s[1], s[2]);
     let groups = h / group_size as i32;
@@ -144,7 +282,8 @@ impl DynamicConv {
         })
     }
 
-    /// `prepare`: the first-stage convolution of `hidden` and the second stage's taps.
+    /// `prepare`: the first-stage convolution of `hidden` and the second stage's taps (or full
+    /// 5D taps when the fused 2-tap Metal kernel serves the convolution without slicing).
     fn prepare(&self, hidden: &Array, taps: usize, group_size: usize) -> Result<(Array, Array)> {
         let s = hidden.shape();
         let groups = s[2] / group_size as i32;
@@ -152,6 +291,13 @@ impl DynamicConv {
             self.kernel_projection
                 .forward(hidden)?
                 .reshape(&[1, s[1], 2, taps as i32, groups])?;
+        if taps == 2 {
+            if let Some(prepared) =
+                convolve_metal(hidden, &dynamic, &self.base_kernel, group_size, 2, 0)?
+            {
+                return Ok((prepared, dynamic));
+            }
+        }
         let first = at(&dynamic, 0, 2)?;
         let second = at(&dynamic, 1, 2)?;
         let base = self.base_kernel.try_index(0)?;
@@ -159,8 +305,17 @@ impl DynamicConv {
     }
 
     /// `finish`: the second-stage convolution of the sublayer's output with `prepare`'s taps.
-    fn finish(&self, hidden: &Array, second: &Array, group_size: usize) -> Result<Array> {
-        convolve(hidden, second, &self.base_kernel.try_index(1)?, group_size)
+    fn finish(&self, hidden: &Array, state: &Array, group_size: usize) -> Result<Array> {
+        if state.ndim() == 5 {
+            if let Some(finished) =
+                convolve_metal(hidden, state, &self.base_kernel, group_size, 2, 1)?
+            {
+                return Ok(finished);
+            }
+            let second = at(state, 1, 2)?;
+            return convolve(hidden, &second, &self.base_kernel.try_index(1)?, group_size);
+        }
+        convolve(hidden, state, &self.base_kernel.try_index(1)?, group_size)
     }
 
     fn push_arrays(&self, out: &mut Vec<Array>) {
@@ -288,6 +443,27 @@ impl DFlash2Draft {
             output_multiplier,
             softcap: final_logit_softcapping,
             cfg,
+            identity: OnceLock::new(),
+        })
+    }
+
+    /// Lightweight immutable identity fingerprint for prefix-cache isolation.
+    pub(crate) fn identity(&self) -> &BlockDraftIdentity {
+        self.identity.get_or_init(|| {
+            compute_block_draft_identity(
+                &self.cfg,
+                self.precision,
+                &self.fc,
+                &self.hidden_norm,
+                &self.norm,
+                self.layers.first().map(|l| &l.body.k_norm),
+                &[
+                    self.layers
+                        .first()
+                        .map_or(&self.predecessor, |l| &l.attention_conv.base_kernel),
+                    &self.predecessor,
+                ],
+            )
         })
     }
 

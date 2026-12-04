@@ -219,7 +219,8 @@ pub fn training_sdpa_bhsd(
     {
         // A real training or composable-mode call: take the materialized path directly so it
         // counts as materialized (not as a leak), never re-enters `try_training_sdpa_hook`, and
-        // preserves the caller's exact `softmax` closure.
+        // runs the caller's `softmax` (a non-differentiable one is replaced, see
+        // [`training_sdpa_budgeted_bhsd`]).
         return sdpa_planned_bhsd_materialized(q, k, v, scale, mask, softmax, plan);
     }
     sdpa_planned_bhsd(q, k, v, scale, mask, softmax, plan)
@@ -229,6 +230,8 @@ pub fn training_sdpa_bhsd(
 /// composable fallback. GQA inputs must be expanded by the caller when the
 /// reference requires it; the candidate itself can sum grouped KV gradients.
 /// The fallback routes like [`training_sdpa_bhsd`]'s: fused only when no gradient can flow.
+/// A differentiable `softmax` runs verbatim; on tracked scores one whose output is off the tape
+/// (`softmax_last_dim`) is replaced by the composable standard softmax, which keeps the gradient.
 pub fn training_sdpa_budgeted_bhsd(
     q: &Tensor,
     k: &Tensor,

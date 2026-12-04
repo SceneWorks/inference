@@ -59,7 +59,7 @@ fn image_snapshot() -> PathBuf {
 
 /// The dense bf16 load, deferred so every rung (rung 4 included) is on the ladder, with
 /// MiniMax-H3's `text_encoder/` as the conditioner; `vision` also requires shard 14.
-fn bf16_spec(vision: bool, adapters: Vec<AdapterSpec>) -> LoadSpec {
+pub(crate) fn bf16_spec(vision: bool, adapters: Vec<AdapterSpec>) -> LoadSpec {
     let te = PathBuf::from(std::env::var("MINIMAX_H3_SNAPSHOT").unwrap_or_default())
         .join("text_encoder");
     assert!(
@@ -81,7 +81,7 @@ fn bf16_spec(vision: bool, adapters: Vec<AdapterSpec>) -> LoadSpec {
     spec
 }
 
-fn load(spec: &LoadSpec) -> Box<dyn Generator> {
+pub(crate) fn load(spec: &LoadSpec) -> Box<dyn Generator> {
     let generator = candle_gen_minimax_h3::image_model::load_image(spec)
         .expect("load the minimax_h3_image generator");
     assert_eq!(generator.descriptor().id, "minimax_h3_image");
@@ -99,7 +99,7 @@ fn budget_of(bytes: u64) -> MemoryBudget {
 
 /// The selected card's actually-free memory, after any pending frees complete.
 #[cfg(feature = "cuda")]
-fn free_device_bytes() -> u64 {
+pub(crate) fn free_device_bytes() -> u64 {
     let device = candle_gen::candle_core::Device::new_cuda(0).expect("CUDA device 0");
     device.synchronize().expect("synchronize");
     let (free, _total) = device
@@ -174,16 +174,24 @@ fn save(image: &Image, name: &str) {
 }
 
 /// One admitted render and what admission chose for it.
-struct Admitted {
-    image: Image,
-    admission: ImageAdmission,
+pub(crate) struct Admitted {
+    pub(crate) image: Image,
+    pub(crate) admission: ImageAdmission,
     memory: Option<GenerationMemory>,
+    /// Render wall time, lazy component loads included.
+    pub(crate) seconds: f64,
+    pub(crate) execution: candle_gen::gen_core::generator::ExecutionIdentity,
 }
 
 /// Admit `req` against `budget` (the free memory, or less) on the loaded generator's contract,
 /// open the request scope at the admitted selection, render through it, and print the run record.
 #[cfg(feature = "cuda")]
-fn render_admitted(label: &str, spec: &LoadSpec, req: GenerationRequest, budget: u64) -> Admitted {
+pub(crate) fn render_admitted(
+    label: &str,
+    spec: &LoadSpec,
+    req: GenerationRequest,
+    budget: u64,
+) -> Admitted {
     use candle_gen::gen_core::{
         MemoryCacheState, MemoryGeometry, MemoryMode, MemoryNumericTier,
         MemoryOptimizationAuthority, MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision,
@@ -215,10 +223,10 @@ fn render_admitted(label: &str, spec: &LoadSpec, req: GenerationRequest, budget:
         calibration_abi: calibration.abi,
         calibration_fingerprint: calibration.fingerprint.clone(),
         load_shape: spec.load_shape,
-        mode: if references == 0 {
-            MemoryMode::TextToImage
-        } else {
+        mode: if shape.has_slots() {
             MemoryMode::Edit
+        } else {
+            MemoryMode::TextToImage
         },
         has_reference: references > 0,
         use_pid: false,
@@ -249,8 +257,8 @@ fn render_admitted(label: &str, spec: &LoadSpec, req: GenerationRequest, budget:
     handle.apply_to_request(&mut request).expect("apply");
     let started = std::time::Instant::now();
     let mut steps = Vec::new();
-    let output = generator
-        .generate(&request, &mut |p| {
+    let done = generator
+        .generate_with_execution_report(&request, &mut |p| {
             if let candle_gen::gen_core::Progress::Step { current, .. } = p {
                 steps.push(current)
             }
@@ -261,7 +269,7 @@ fn render_admitted(label: &str, spec: &LoadSpec, req: GenerationRequest, budget:
         .expect("finish the execution handle");
     let seconds = started.elapsed().as_secs_f64();
     assert_eq!(steps, vec![1, 2, 3, 4, 5, 6], "one forward per fixed step");
-    let GenerationOutput::Images(mut images) = output else {
+    let Some(GenerationOutput::Images(mut images)) = done.generation.output else {
         panic!("an image generator must return images")
     };
     assert_eq!(images.len(), 1);
@@ -295,6 +303,8 @@ fn render_admitted(label: &str, spec: &LoadSpec, req: GenerationRequest, budget:
         image,
         admission,
         memory: request.memory,
+        seconds,
+        execution: done.execution,
     }
 }
 
@@ -620,7 +630,7 @@ fn h3_image_refuses_the_unsupported_requests_cuda() {
 
 /// `MINIMAX_H3_IMAGE_COMMUNITY_LORAS`: `;`-separated `name=path` entries, each a community
 /// H3-Image LoRA file from the Hub (the `minimax-h3-image-community-lora-*` rows).
-fn community_loras() -> Vec<(String, PathBuf)> {
+pub(crate) fn community_loras() -> Vec<(String, PathBuf)> {
     let raw = std::env::var("MINIMAX_H3_IMAGE_COMMUNITY_LORAS").unwrap_or_default();
     let loras: Vec<(String, PathBuf)> = raw
         .split(';')
@@ -645,7 +655,7 @@ fn community_loras() -> Vec<(String, PathBuf)> {
     loras
 }
 
-fn lora(path: &Path) -> AdapterSpec {
+pub(crate) fn lora(path: &Path) -> AdapterSpec {
     AdapterSpec::new(path.to_path_buf(), 1.0, AdapterKind::Lora)
 }
 

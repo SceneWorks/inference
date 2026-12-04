@@ -238,46 +238,69 @@ pub struct AutoBlockDraftDecision {
     pub reason: &'static str,
 }
 
-/// Every recorded [`AutoBlockDraftDecision`], from the SW-7200 speculative-paths campaigns on a
-/// Qwen3.8-27B target (report: `docs/migration/evidence/sw-7200/speculative-paths.md`, data
-/// beside it). The rule: a pair is preferred where its block draft — at its recommended depth,
-/// linear check — beats MTP at its recommended depth on mean decode speed **and** matches or beats
-/// it on mean full-request time, in **both** cold (256-token) and reused (64-token) context. A
-/// preferred draft still runs under `auto`'s acceptance monitor, which demotes it to plain decoding
-/// on a request where it is measurably slower. A pair with no entry is unmeasured and keeps
-/// `auto`'s MTP-then-prompt-lookup order. Ratios below are decode / request against MTP.
+/// Every recorded [`AutoBlockDraftDecision`], from the SW-7200 speculative-paths campaigns and
+/// SW-7353 BF16/CUDA enablement on a Qwen3.8-27B target (report:
+/// `docs/migration/evidence/sw-7200/speculative-paths.md`, data beside it). The rule: a pair is
+/// preferred where its block draft — at its recommended depth, linear check — beats MTP at its
+/// recommended depth on mean decode speed **and** matches or beats it on mean full-request time, in
+/// **both** cold (256-token) and reused (64-token) context. A preferred draft still runs under
+/// `auto`'s acceptance monitor, which demotes it to plain decoding on a request where it is
+/// measurably slower. A pair with no entry — or whose post-SW-7353 BF16 / CUDA real-weight proof is
+/// pending coordinator dispatch (`prefer: false` below) — keeps `auto`'s MTP-then-prompt-lookup
+/// order until measured. Ratios below are decode / request against MTP.
+///
+/// Coordinator real-weight verification inputs for pending SW-7353 cells (`real-weights.yml` /
+/// `speculative_bench`): dense BF16 Qwen3.8-27B (`bf16`) alongside DFlash2/DSpine at depth `8`
+/// (`DFlash2` clamped to `7`) with `draft_lm_head_quantize` in `{none, q4, q8}` on RTX PRO 6000
+/// (`cuda-windows`, graphs on) and Apple M5 Max (`mlx`), plus Q4/Q8 Candle/CUDA re-verification
+/// with SW-7353 fused top-k, DynamicConv2, DFlash2 CUDA graph capture, and device greedy chain.
 pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
-    // Candle/CUDA — campaign run 44516873473.
+    // Candle/CUDA — pre-SW-7353 baseline campaign run 44516873473; re-measurement with SW-7353
+    // fused CUDA kernels, DFlash2 CUDA graphs, and device greedy chain is pending.
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q4",
         prefer: false,
-        reason: "run 44516873473: DFlash2 1.49x plain vs MTP 1.70x — loses",
+        reason: "run 44516873473: DFlash2 1.49x plain vs MTP 1.70x — loses (post-SW-7353 CUDA re-measure pending)",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
         format: crate::BlockDraftFormat::DSpine,
         tier: "q4",
         prefer: false,
-        reason: "run 44516873473: DSpine 1.48x plain vs MTP 1.70x — loses",
+        reason: "run 44516873473: DSpine 1.48x plain vs MTP 1.70x — loses (post-SW-7353 CUDA re-measure pending)",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q8",
         prefer: false,
-        reason: "run 44516873473: DFlash2 2.00x plain vs MTP 2.04x — loses on every prompt",
+        reason: "run 47280977455 (SW-F391): DFlash2 73.8 tok/s (1.73x off) vs MTP 64.4 tok/s (1.56x off) — 1.11x decode mean but min 0.88x (does not beat MTP on every prompt); baseline run 44516873473 2.00x plain vs MTP 2.04x",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
         format: crate::BlockDraftFormat::DSpine,
         tier: "q8",
         prefer: false,
-        reason: "run 44516873473: DSpine 1.92x plain vs MTP 2.04x — loses",
+        reason: "run 44516873473: DSpine 1.92x plain vs MTP 2.04x — loses (post-SW-7353 CUDA re-measure pending)",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "bf16",
+        prefer: true,
+        reason: "run 47280977455 (SW-F391): DFlash2 60.1 tok/s (2.74x off) vs MTP 41.8 tok/s (2.00x off) — 1.37x decode (min 1.01x), 1.47x request; beats MTP on every prompt",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::CandleCuda,
+        format: crate::BlockDraftFormat::DSpine,
+        tier: "bf16",
+        prefer: false,
+        reason: "SW-7353 bf16 block-draft depth 8 & shadow lm_head wired; live CUDA bf16 benchmark vs MTP pending",
     },
     // MLX (M5 Max 128 GB) — campaign runs 44587316639 (every row but q4 cold) and 44605799110
-    // (the q4 cold rows).
+    // (the q4 cold rows); bf16 depth 8 / shadow lm_head wired in SW-7353 pending live bf16 sweep.
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
         format: crate::BlockDraftFormat::DFlash2,
@@ -306,6 +329,20 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         tier: "q8",
         prefer: true,
         reason: "run 44587316639: DSpine vs MTP cold 1.13/1.10, reused 1.07/1.06",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::Mlx,
+        format: crate::BlockDraftFormat::DFlash2,
+        tier: "bf16",
+        prefer: false,
+        reason: "SW-7353 bf16 block-draft depth 8 & shadow lm_head wired; live MLX bf16 benchmark vs MTP pending",
+    },
+    AutoBlockDraftDecision {
+        backend: crate::DecodeBackend::Mlx,
+        format: crate::BlockDraftFormat::DSpine,
+        tier: "bf16",
+        prefer: false,
+        reason: "SW-7353 bf16 block-draft depth 8 & shadow lm_head wired; live MLX bf16 benchmark vs MTP pending",
     },
 ];
 
@@ -1586,8 +1623,10 @@ pub use adaptive::{
     AdaptiveSpeculativeEvent, AdaptiveSpeculativeReport, AdaptiveStepInput, AdaptiveStepPlan,
     AutoCandidate, AutoCandidateContext, AutoSpeculativePlan, StepCost, ADAPTIVE_COOLDOWN_VERIFIES,
     ADAPTIVE_GROW_ACCEPTANCE_RATIO, ADAPTIVE_LOOKUP_DRY_STEPS, ADAPTIVE_LOOKUP_TRIGGER_MATCHES,
-    ADAPTIVE_MAX_DEPTH_CHANGES, ADAPTIVE_MAX_SWITCHES, ADAPTIVE_PROBE_MIN_TIMED_STEPS,
-    ADAPTIVE_PROBE_STEPS, ADAPTIVE_SHRINK_ACCEPTANCE_RATIO, ADAPTIVE_SWITCH_IMPROVEMENT_MARGIN,
+    ADAPTIVE_MAX_DEPTH_CHANGES, ADAPTIVE_MAX_SWITCHES, ADAPTIVE_MAX_TREE_RESIZES,
+    ADAPTIVE_PROBE_MIN_TIMED_STEPS, ADAPTIVE_PROBE_STEPS, ADAPTIVE_SHRINK_ACCEPTANCE_RATIO,
+    ADAPTIVE_SWITCH_IMPROVEMENT_MARGIN, ADAPTIVE_TREE_DISABLE_ACCEPTANCE_RATIO,
+    ADAPTIVE_TREE_GROW_ACCEPTANCE_RATIO, ADAPTIVE_TREE_SHRINK_ACCEPTANCE_RATIO,
     ADAPTIVE_UNTIMED_SWITCH_GAIN, AUTO_DRAFT_MODEL_NOT_ADMITTED, MAX_DRAFT_CATCHUP_TOKENS,
     MAX_MTP_CATCHUP_TOKENS, NGRAM_PEEK_WINDOW_TOKENS,
 };

@@ -25,6 +25,7 @@ use candle_gen::gen_core::tiling::TilingConfig;
 use candle_gen::gen_core::{CancelFlag, LatentSpace, TilingLaw};
 use candle_gen::loader::sorted_safetensors;
 use candle_gen::{CandleError, Result, Weights};
+use gen_core_h3::h3_refmod::refmod_vae_folder;
 
 use crate::blocks::blend;
 use crate::chunking::{TemporalGeometry, TemporalPlan};
@@ -424,11 +425,13 @@ impl MiniMaxH3VideoVae {
     }
 
     /// Load **only the encode half** (the 118 `encoder.*` / `quant_conv.*` tensors, 0.67 GiB at
-    /// f32) from a snapshot root — what the VAE-only RefMod extractor needs (SW-6056). The 585
+    /// f32) from a snapshot root — what the VAE-only RefMod extractor needs (SW-6056) — out of
+    /// MiniMax-H3's `vae/` or MiniMax-H3-Image's `vae_diffusers/` ([`refmod_vae_folder`]). The 585
     /// decode tensors never land on the device; `decode` on the result is a typed error naming the
     /// missing half.
     pub fn load_encode_only(root: impl AsRef<Path>, device: &Device, dtype: DType) -> Result<Self> {
-        let dir = root.as_ref().join("vae");
+        let folder = refmod_vae_folder(root.as_ref())?;
+        let dir = root.as_ref().join(folder.name());
         let config_path = dir.join("config.json");
         let text = std::fs::read_to_string(&config_path).map_err(|e| {
             CandleError::Msg(format!(
@@ -436,7 +439,7 @@ impl MiniMaxH3VideoVae {
                 config_path.display()
             ))
         })?;
-        let cfg = MiniMaxH3VaeConfig::from_diffusers_json(&text)?;
+        let cfg = MiniMaxH3VaeConfig::from_refmod_json(&text, folder)?;
         let files = sorted_safetensors(&dir, "minimax-h3 vae")?;
         let w = Weights::from_files_filtered(&files, device, dtype, &ENCODE_HALF_PREFIXES)?;
         let vae = Self::from_weights(&w, &cfg, device, dtype)?;

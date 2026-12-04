@@ -104,6 +104,12 @@ impl Weights {
         }
     }
 
+    /// Remove a loaded tensor by key, releasing its backing storage once a caller has copied or
+    /// fused it into a new tensor (SW-7358 per-layer load-memory discipline).
+    pub(crate) fn remove_tensor(&mut self, name: &str) -> Option<Tensor> {
+        self.tensors.remove(name)
+    }
+
     /// Adopt a pre-authenticated provider component without forcing its stored projections
     /// through a dense coefficient map.
     pub fn from_checkpoint_parts(
@@ -368,6 +374,10 @@ impl Weights {
 
     pub(crate) fn encoded_device(&self, key: &str) -> Option<&Device> {
         self.encoded.get(key).map(|r| &r.device)
+    }
+
+    pub(crate) fn has_native_projection(&self, key: &str) -> bool {
+        self.encoded.contains_key(key) || self.native_weights.contains_key(key)
     }
 
     pub(crate) fn tensor_device(&self, key: &str) -> Result<&Device> {

@@ -32,7 +32,9 @@ pub mod stream;
 pub use batch::{generate_batch, BatchRequest};
 pub use block_draft::{BlockDraftProposer, TappedQwen35};
 pub use cancel::CancelFlag;
-pub use continuous::{generate_continuous, BatchExactness, ContinuousConfig};
+pub use continuous::{
+    generate_continuous, generate_continuous_qwen35, BatchExactness, ContinuousConfig,
+};
 pub use engine::{
     generate_speculative, generate_speculative_adaptive, generate_speculative_monitored,
     generate_speculative_with, generate_with_sampler, tree_extra_positions, AdaptiveEngineConfig,
@@ -42,8 +44,9 @@ pub use engine::{
 pub use graph::{
     cuda_graphs_enabled, cuda_graphs_scope, graph_demoted_step_admission_bytes,
     graph_param_cache_load_bytes, graph_tally, graph_workspace_admission_bytes,
-    graph_workspace_admission_bytes_with_hidden_row, set_cuda_graphs, CudaGraphsScope, GraphRunner,
-    GraphTally, GraphWorkspace, CUDA_GRAPHS_ENV, PARAM_CACHE_ADMISSION_BYTES,
+    graph_workspace_admission_bytes_with_hidden_row, graph_workspace_tree_admission_bytes,
+    set_cuda_graphs, CudaGraphsScope, GraphRunner, GraphTally, GraphWorkspace, CUDA_GRAPHS_ENV,
+    PARAM_CACHE_ADMISSION_BYTES,
 };
 pub use prefix::{
     generate_cached, prefill_restored, prefill_restored_with_plan, Boundary, PrefixCache,
@@ -70,6 +73,7 @@ pub(super) enum LaneStep {
     Done,
 }
 
+#[allow(dead_code)]
 pub(super) fn record_lane_token(
     sched: &mut Scheduler,
     seq: SeqId,
@@ -77,6 +81,31 @@ pub(super) fn record_lane_token(
     tok: i32,
     history: &mut Vec<i32>,
     next_token: &mut i32,
+    on_event: &mut dyn FnMut(usize, DecodeEvent),
+) -> LaneStep {
+    record_lane_token_with_stop(
+        sched,
+        seq,
+        request_index,
+        tok,
+        history,
+        next_token,
+        None,
+        None,
+        on_event,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_lane_token_with_stop<'obj>(
+    sched: &mut Scheduler,
+    seq: SeqId,
+    request_index: usize,
+    tok: i32,
+    history: &mut Vec<i32>,
+    next_token: &mut i32,
+    constraint: Option<&mut (dyn ConstraintMask + 'obj)>,
+    should_stop: Option<&dyn Fn() -> bool>,
     on_event: &mut dyn FnMut(usize, DecodeEvent),
 ) -> LaneStep {
     match sched.record(seq, tok) {
@@ -91,16 +120,31 @@ pub(super) fn record_lane_token(
             LaneStep::Done
         }
         other => {
-            let step = sched.generated(seq).len() - 1;
+            if let Some(c) = constraint {
+                c.accept(tok);
+            }
+            let generated_len = sched.generated(seq).len();
+            let step = generated_len - 1;
             on_event(request_index, DecodeEvent::Token { id: tok, step });
             history.push(tok);
+            if should_stop.is_some_and(|stop| stop()) {
+                sched.retire_stopped(seq);
+                on_event(
+                    request_index,
+                    DecodeEvent::Done {
+                        reason: StreamFinishReason::Stopped,
+                        generated: generated_len,
+                    },
+                );
+                return LaneStep::Done;
+            }
             match other {
                 Some(CoreFinish::Length) => {
                     on_event(
                         request_index,
                         DecodeEvent::Done {
                             reason: StreamFinishReason::MaxTokens,
-                            generated: sched.generated(seq).len(),
+                            generated: generated_len,
                         },
                     );
                     LaneStep::Done

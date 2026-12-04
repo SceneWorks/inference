@@ -26,23 +26,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::ops::{
-    add, concatenate_axis, mean_axis, multiply, rsqrt, sigmoid, split_sections, sum_axis,
+    add, concatenate_axis, mean_axis, multiply, rsqrt, sigmoid, split, split_sections,
 };
 use mlx_rs::{Array, Dtype};
 
 use crate::error::{Error, Result};
 use crate::models::deepstack::{self, deepstack_fused_decoder_layers};
 use crate::primitives::attention::{sdpa_capped, AttnMask};
+#[cfg(test)]
+use crate::primitives::gated_delta::compute_g;
 use crate::primitives::gated_delta::{
-    causal_depthwise_conv_traced, causal_depthwise_conv_traced_f32_accum, compute_g,
-    rms_norm_gated, tree_conv_windows, tree_depthwise_conv, ConvTrace, DeltaNetCache, TreePlan,
+    causal_depthwise_conv_traced, causal_depthwise_conv_traced_f32_accum, gated_delta_recurrence,
+    prepare_gdn_recurrence_inputs, rms_norm_gated, tree_conv_windows, tree_depthwise_conv_for_plan,
+    ConvTrace, DeltaNetCache, TreePlan,
 };
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache};
 use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu, SwitchLinear};
 use crate::primitives::nn::{embed, rms_norm, silu};
 use crate::primitives::prism::PrismEmbedding;
 use crate::primitives::projection::{Projection, QuantSpec};
-use crate::primitives::quant::QuantizedEmbedding;
+use crate::primitives::quant::{QuantizedEmbedding, QuantizedLinear};
 use crate::primitives::rope::{apply_rope, Rope};
 use crate::primitives::Weights;
 use crate::prism::PrismMlxPack;
@@ -91,14 +94,6 @@ impl PrecisionProfile {
         }
     }
 
-    fn scaled_query(self, normalized: &Array, inverse_head_dim: f32) -> Result<Array> {
-        if self != Self::Native {
-            scale(&normalized.as_dtype(Dtype::Float32)?, inverse_head_dim)
-        } else {
-            scale(normalized, inverse_head_dim)
-        }
-    }
-
     fn gated_norm(self, x: &Array, weight: &Array, gate: &Array, eps: f32) -> Result<Array> {
         if self != Self::Native {
             // Frozen Qwen3_5RMSNormGated differs from its zero-centered RMSNorm:
@@ -132,9 +127,10 @@ impl PrecisionProfile {
         x: &Array,
         weight: &Array,
         state: &Array,
+        plan: &TreePlan,
         windows: &[Vec<i32>],
     ) -> Result<(Array, Array)> {
-        tree_depthwise_conv(x, weight, state, windows, self == Self::MossFrozenHf)
+        tree_depthwise_conv_for_plan(x, weight, state, plan, windows, self == Self::MossFrozenHf)
     }
 
     fn silu(self, x: &Array) -> Result<Array> {
@@ -145,6 +141,16 @@ impl PrecisionProfile {
         }
     }
 
+    #[cfg(test)]
+    fn scaled_query(self, normalized: &Array, inverse_head_dim: f32) -> Result<Array> {
+        if self != Self::Native {
+            scale(&normalized.as_dtype(Dtype::Float32)?, inverse_head_dim)
+        } else {
+            scale(normalized, inverse_head_dim)
+        }
+    }
+
+    #[cfg(test)]
     fn decay(self, a: &Array, a_log: &Array, dt_bias: &Array) -> Result<Array> {
         if self != Self::Native {
             compute_g(&a.as_dtype(Dtype::Float32)?, a_log, dt_bias)
@@ -152,6 +158,99 @@ impl PrecisionProfile {
             compute_g(a, a_log, dt_bias)
         }
     }
+}
+
+#[cfg(test)]
+fn scale(x: &Array, c: f32) -> Result<Array> {
+    Ok(multiply(x, &Array::from_f32(c).as_dtype(x.dtype())?)?)
+}
+
+fn swiglu_native_compiled_impl(
+    (gate, up): (&Array, &Array),
+) -> std::result::Result<Array, mlx_rs::error::Exception> {
+    let g =
+        mlx_layers::mlp::silu(gate).map_err(|e| mlx_rs::error::Exception::custom(e.to_string()))?;
+    multiply(&g, up)
+}
+
+fn swiglu_frozen_hf_compiled_impl(
+    (gate, up): (&Array, &Array),
+) -> std::result::Result<Array, mlx_rs::error::Exception> {
+    let g32 = gate.as_dtype(Dtype::Float32)?;
+    let s32 =
+        mlx_layers::mlp::silu(&g32).map_err(|e| mlx_rs::error::Exception::custom(e.to_string()))?;
+    multiply(&s32.as_dtype(gate.dtype())?, up)
+}
+
+fn sigmoid_mul_compiled_impl(
+    (merged, gate): (&Array, &Array),
+) -> std::result::Result<Array, mlx_rs::error::Exception> {
+    multiply(merged, &sigmoid(gate)?)
+}
+
+struct Qwen35CompiledEpilogues {
+    swiglu_native: Box<dyn mlx_rs::transforms::compile::RetainedBinary>,
+    swiglu_frozen_hf: Box<dyn mlx_rs::transforms::compile::RetainedBinary>,
+    sigmoid_mul: Box<dyn mlx_rs::transforms::compile::RetainedBinary>,
+}
+
+impl Qwen35CompiledEpilogues {
+    fn new() -> Self {
+        use mlx_rs::transforms::compile::compile_retained;
+        Self {
+            swiglu_native: compile_retained(swiglu_native_compiled_impl, true),
+            swiglu_frozen_hf: compile_retained(swiglu_frozen_hf_compiled_impl, true),
+            sigmoid_mul: compile_retained(sigmoid_mul_compiled_impl, true),
+        }
+    }
+}
+
+thread_local! {
+    static QWEN35_COMPILED: std::cell::RefCell<Option<Qwen35CompiledEpilogues>> =
+        const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static FORCE_UNFUSED_PROJECTIONS: Cell<bool> = const { Cell::new(false) };
+}
+
+fn force_unfused_projections() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_UNFUSED_PROJECTIONS.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Run `f` with horizontal load-time projection fusion disabled on this thread (test parity seam).
+#[cfg(test)]
+pub(crate) fn with_unfused_projections<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCE_UNFUSED_PROJECTIONS.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(FORCE_UNFUSED_PROJECTIONS.with(|c| c.replace(true)));
+    f()
+}
+
+fn with_qwen35_compiled<T>(
+    f: impl FnOnce(&mut Qwen35CompiledEpilogues) -> std::result::Result<T, mlx_rs::error::Exception>,
+) -> Result<T> {
+    mlx_rs::transforms::compile::prepare_retained_compilation_thread();
+    QWEN35_COMPILED.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let handles = slot.get_or_insert_with(Qwen35CompiledEpilogues::new);
+        Ok(f(handles)?)
+    })
+}
+
+fn use_compiled_epilogues() -> bool {
+    !mlx_layers::is_composable_mode()
+        && mlx_layers::exec_policy::retained_compilation_requested()
+        && !force_unfused_projections()
 }
 
 /// Cached decode runs in bf16 (matching the rest of the engine); the delta recurrence accumulates in
@@ -565,50 +664,701 @@ fn parse_quantization_overrides(
     Ok(out)
 }
 
-/// Multiply `x` by an f32 scalar (cast to `x`'s dtype).
-fn scale(x: &Array, c: f32) -> Result<Array> {
-    Ok(multiply(x, &Array::from_f32(c).as_dtype(x.dtype())?)?)
-}
-
 /// Zeros `[b, len, c]` in `dtype`.
 fn zeros3(b: i32, len: i32, c: i32, dtype: Dtype) -> Result<Array> {
     let n = (b * len * c) as usize;
     Ok(Array::from_slice(&vec![0.0f32; n], &[b, len, c]).as_dtype(dtype)?)
 }
 
-/// L2-normalize over the last axis: `x · rsqrt(Σ x² + eps)` (the FLA `use_qk_l2norm_in_kernel`
-/// convention — `eps` is added to the **sum**, not the mean). Computed in `x`'s dtype, matching the
-/// reference kernel which normalizes the projected q/k before the recurrence.
-fn l2norm(x: &Array, eps: f32) -> Result<Array> {
-    let ss = sum_axis(&multiply(x, x)?, -1, true)?; // Σ x²  → [.., 1]
-    let inv = rsqrt(&add(&ss, &Array::from_f32(eps).as_dtype(ss.dtype())?)?)?;
-    Ok(multiply(x, &inv)?)
+#[derive(Debug)]
+enum HorizGroup<const N: usize> {
+    Separate([Projection; N]),
+    Fused { proj: Projection, widths: [i32; N] },
+}
+
+fn dense_parts(p: &Projection) -> Option<(&Array, Option<&Array>)> {
+    match p {
+        Projection::Dense { weight, bias } => Some((weight, bias.as_ref())),
+        _ => None,
+    }
+}
+
+fn quantized_parts(p: &Projection) -> Option<&QuantizedLinear> {
+    match p {
+        Projection::Quantized(q) => Some(q),
+        _ => None,
+    }
+}
+
+fn proj_out_shape(p: &Projection) -> Result<[i32; 2]> {
+    match p {
+        Projection::Dense { weight, .. } => {
+            let s = weight.shape();
+            if s.len() != 2 {
+                return Err(Error::Config(format!(
+                    "expected rank-2 projection, got {s:?}"
+                )));
+            }
+            Ok([s[0], s[1]])
+        }
+        Projection::Adapted(a) => {
+            let s = a.base_shape();
+            if s.len() != 2 {
+                return Err(Error::Config(format!(
+                    "expected rank-2 adapted projection, got {s:?}"
+                )));
+            }
+            Ok([s[0], s[1]])
+        }
+        Projection::Quantized(q) => {
+            let s = q.scales.shape();
+            if s.len() != 2 {
+                return Err(Error::Config(format!(
+                    "expected rank-2 quantized projection scales, got {s:?}"
+                )));
+            }
+            Ok([s[0], s[1] * q.group_size])
+        }
+        Projection::Native(n) => Ok(n.shape()),
+        Projection::Prism(_) => Err(Error::Unsupported(
+            "Prism projection has no standalone dense constituent shape".into(),
+        )),
+    }
+}
+
+fn can_fuse_projections(parts: &[&Projection]) -> bool {
+    let Some(first) = parts.first().copied() else {
+        return false;
+    };
+    if let Some((w0, b0)) = dense_parts(first) {
+        if w0.ndim() != 2 || w0.shape()[0] <= 0 || w0.shape()[1] <= 0 {
+            return false;
+        }
+        if let Some(b) = b0 {
+            if b.ndim() != 1 || b.shape()[0] != w0.shape()[0] {
+                return false;
+            }
+        }
+        return parts[1..].iter().all(|p| {
+            let Some((w, b)) = dense_parts(p) else {
+                return false;
+            };
+            if w.ndim() != 2
+                || w.shape()[0] <= 0
+                || w.shape()[1] != w0.shape()[1]
+                || w.dtype() != w0.dtype()
+            {
+                return false;
+            }
+            match (b0, b) {
+                (None, None) => true,
+                (Some(b0), Some(b)) => {
+                    b.ndim() == 1 && b.shape()[0] == w.shape()[0] && b.dtype() == b0.dtype()
+                }
+                _ => false,
+            }
+        });
+    }
+    if let Some(q0) = quantized_parts(first) {
+        let ws0 = q0.weight.shape();
+        let ss0 = q0.scales.shape();
+        if ws0.len() != 2
+            || ss0.len() != 2
+            || ws0[0] <= 0
+            || ws0[0] != ss0[0]
+            || q0.biases.shape() != ss0
+        {
+            return false;
+        }
+        if let Some(b) = &q0.bias {
+            if b.ndim() != 1 || b.shape()[0] != ws0[0] {
+                return false;
+            }
+        }
+        return parts[1..].iter().all(|p| {
+            let Some(q) = quantized_parts(p) else {
+                return false;
+            };
+            let ws = q.weight.shape();
+            let ss = q.scales.shape();
+            if q.group_size != q0.group_size
+                || q.bits != q0.bits
+                || ws.len() != 2
+                || ss.len() != 2
+                || ws[0] <= 0
+                || ws[0] != ss[0]
+                || ws[1] != ws0[1]
+                || ss[1] != ss0[1]
+                || q.biases.shape() != ss
+                || q.weight.dtype() != q0.weight.dtype()
+                || q.scales.dtype() != q0.scales.dtype()
+                || q.biases.dtype() != q0.biases.dtype()
+            {
+                return false;
+            }
+            match (&q0.bias, &q.bias) {
+                (None, None) => true,
+                (Some(b0), Some(b)) => {
+                    b.ndim() == 1 && b.shape()[0] == ws[0] && b.dtype() == b0.dtype()
+                }
+                _ => false,
+            }
+        });
+    }
+    false
+}
+
+fn clear_projection_adapter(proj: &mut Projection) -> Result<bool> {
+    match proj {
+        Projection::Adapted(adapted) => {
+            let had = !adapted.adapters().is_empty();
+            adapted.clear_adapters();
+            *proj = Projection::from_adaptable_linear(adapted)?;
+            Ok(had)
+        }
+        _ => Ok(false),
+    }
+}
+
+impl<const N: usize> HorizGroup<N> {
+    fn from_parts(parts: [Projection; N]) -> Result<Self> {
+        let refs: [&Projection; N] = std::array::from_fn(|i| &parts[i]);
+        if force_unfused_projections() || !can_fuse_projections(&refs) {
+            return Ok(Self::Separate(parts));
+        }
+        let widths: [i32; N] = std::array::from_fn(|i| match &parts[i] {
+            Projection::Dense { weight, .. } => weight.shape()[0],
+            Projection::Quantized(q) => q.weight.shape()[0],
+            _ => unreachable!("guarded by can_fuse_projections"),
+        });
+        if dense_parts(&parts[0]).is_some() {
+            let weights: Vec<Array> = parts
+                .iter()
+                .map(|p| match p {
+                    Projection::Dense { weight, .. } => weight.clone(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            let w_refs: Vec<&Array> = weights.iter().collect();
+            let weight = concatenate_axis(&w_refs, 0)?;
+            let bias = if matches!(&parts[0], Projection::Dense { bias: Some(_), .. }) {
+                let biases: Vec<Array> = parts
+                    .into_iter()
+                    .map(|p| match p {
+                        Projection::Dense { bias: Some(b), .. } => b,
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                let b_refs: Vec<&Array> = biases.iter().collect();
+                Some(concatenate_axis(&b_refs, 0)?)
+            } else {
+                drop(parts);
+                None
+            };
+            return Ok(Self::Fused {
+                proj: Projection::Dense { weight, bias },
+                widths,
+            });
+        }
+        let qs: Vec<QuantizedLinear> = parts
+            .into_iter()
+            .map(|p| match p {
+                Projection::Quantized(q) => q,
+                _ => unreachable!(),
+            })
+            .collect();
+        let group_size = qs[0].group_size;
+        let bits = qs[0].bits;
+        let w_refs: Vec<&Array> = qs.iter().map(|q| &q.weight).collect();
+        let s_refs: Vec<&Array> = qs.iter().map(|q| &q.scales).collect();
+        let b_refs: Vec<&Array> = qs.iter().map(|q| &q.biases).collect();
+        let weight = concatenate_axis(&w_refs, 0)?;
+        let scales = concatenate_axis(&s_refs, 0)?;
+        let biases = concatenate_axis(&b_refs, 0)?;
+        let bias = if qs[0].bias.is_some() {
+            let lb_refs: Vec<&Array> = qs.iter().map(|q| q.bias.as_ref().unwrap()).collect();
+            Some(concatenate_axis(&lb_refs, 0)?)
+        } else {
+            None
+        };
+        Ok(Self::Fused {
+            proj: Projection::Quantized(QuantizedLinear {
+                weight,
+                scales,
+                biases,
+                group_size,
+                bits,
+                bias,
+            }),
+            widths,
+        })
+    }
+
+    fn push_arrays(&self, out: &mut Vec<Array>) {
+        match self {
+            Self::Separate(parts) => {
+                for p in parts {
+                    p.push_arrays(out);
+                }
+            }
+            Self::Fused { proj, .. } => proj.push_arrays(out),
+        }
+    }
+
+    fn push_adapter_arrays(&self, out: &mut Vec<Array>) {
+        if let Self::Separate(parts) = self {
+            for p in parts {
+                p.push_adapter_arrays(out);
+            }
+        }
+    }
+
+    fn forward_split(&self, x: &Array) -> Result<[Array; N]> {
+        match self {
+            Self::Separate(parts) => {
+                let mut outs = Vec::with_capacity(N);
+                for p in parts {
+                    outs.push(p.forward(x)?);
+                }
+                Ok(outs.try_into().unwrap_or_else(|_| unreachable!()))
+            }
+            Self::Fused { proj, widths } => {
+                let total = proj.forward(x)?;
+                if N == 1 {
+                    return Ok(vec![total].try_into().unwrap_or_else(|_| unreachable!()));
+                }
+                let mut ends = Vec::with_capacity(N - 1);
+                let mut acc = 0i32;
+                for &w in &widths[..N - 1] {
+                    acc += w;
+                    ends.push(acc);
+                }
+                let axis = total.ndim() as i32 - 1;
+                let parts = split_sections(&total, &ends, axis)?;
+                Ok(parts.try_into().unwrap_or_else(|_| unreachable!()))
+            }
+        }
+    }
+
+    fn member_shape(&self, idx: usize) -> Result<[i32; 2]> {
+        match self {
+            Self::Separate(parts) => proj_out_shape(&parts[idx]),
+            Self::Fused { proj, widths } => {
+                let [_, in_features] = proj_out_shape(proj)?;
+                if !matches!(proj, Projection::Dense { .. }) {
+                    return Err(Error::Unsupported(
+                        "PEFT LoRA adapter requires a dense unquantized base projection".into(),
+                    ));
+                }
+                Ok([widths[idx], in_features])
+            }
+        }
+    }
+
+    fn get(&self, idx: usize, name: &str) -> Result<&Projection> {
+        match self {
+            Self::Separate(parts) => Ok(&parts[idx]),
+            Self::Fused { .. } => Err(Error::Config(format!(
+                "projection `{name}` is horizontally fused without an individual adapter"
+            ))),
+        }
+    }
+
+    fn ensure_separate(&mut self) -> Result<&mut [Projection; N]> {
+        if matches!(self, Self::Fused { .. }) {
+            let owned = std::mem::replace(
+                self,
+                Self::Separate(std::array::from_fn(|_| Projection::Dense {
+                    weight: Array::zeros::<f32>(&[0, 0]).expect("placeholder"),
+                    bias: None,
+                })),
+            );
+            let Self::Fused { proj, widths } = owned else {
+                unreachable!();
+            };
+            let Projection::Dense { weight, bias } = proj else {
+                *self = Self::Fused { proj, widths };
+                return Err(Error::Unsupported(
+                    "PEFT LoRA adapter requires a dense unquantized base projection".into(),
+                ));
+            };
+            let mut ends = Vec::with_capacity(N.saturating_sub(1));
+            let mut acc = 0i32;
+            for &w in &widths[..N.saturating_sub(1)] {
+                acc += w;
+                ends.push(acc);
+            }
+            let ws = if N <= 1 {
+                vec![weight]
+            } else {
+                split_sections(&weight, &ends, 0)?
+            };
+            let bs = match bias {
+                Some(b) => Some(if N <= 1 {
+                    vec![b]
+                } else {
+                    split_sections(&b, &ends, 0)?
+                }),
+                None => None,
+            };
+            let mut bs_iter = bs.map(|v| v.into_iter());
+            let mut ws_iter = ws.into_iter();
+            let sep: [Projection; N] = std::array::from_fn(|_| Projection::Dense {
+                weight: ws_iter.next().expect("split weight"),
+                bias: bs_iter.as_mut().map(|it| it.next().expect("split bias")),
+            });
+            *self = Self::Separate(sep);
+        }
+        match self {
+            Self::Separate(parts) => Ok(parts),
+            Self::Fused { .. } => unreachable!(),
+        }
+    }
+
+    fn clear_adapters_and_refuse(&mut self, eval_out: &mut Vec<Array>) -> Result<()> {
+        let mut had_any = false;
+        if let Self::Separate(parts) = self {
+            for p in parts.iter_mut() {
+                had_any |= clear_projection_adapter(p)?;
+            }
+            if !force_unfused_projections() {
+                let refs: [&Projection; N] = std::array::from_fn(|i| &parts[i]);
+                if can_fuse_projections(&refs) {
+                    let placeholder: [Projection; N] = std::array::from_fn(|_| Projection::Dense {
+                        weight: Array::zeros::<f32>(&[0, 0]).expect("placeholder"),
+                        bias: None,
+                    });
+                    let Self::Separate(parts) =
+                        std::mem::replace(self, Self::Separate(placeholder))
+                    else {
+                        unreachable!();
+                    };
+                    *self = Self::from_parts(parts)?;
+                    if had_any || matches!(self, Self::Fused { .. }) {
+                        self.push_arrays(eval_out);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DeltaInMember {
+    Qkv = 0,
+    Z = 1,
+    A = 2,
+    B = 3,
+}
+
+#[derive(Debug)]
+enum DeltaInProj {
+    FusedAll(HorizGroup<4>),
+    Paired {
+        qkvz: HorizGroup<2>,
+        ab: HorizGroup<2>,
+    },
+}
+
+impl DeltaInProj {
+    fn from_parts([qkv, z, a, b]: [Projection; 4]) -> Result<Self> {
+        if !force_unfused_projections() && can_fuse_projections(&[&qkv, &z, &a, &b]) {
+            Ok(Self::FusedAll(HorizGroup::from_parts([qkv, z, a, b])?))
+        } else {
+            Ok(Self::Paired {
+                qkvz: HorizGroup::from_parts([qkv, z])?,
+                ab: HorizGroup::from_parts([a, b])?,
+            })
+        }
+    }
+
+    fn push_arrays(&self, out: &mut Vec<Array>) {
+        match self {
+            Self::FusedAll(g) => g.push_arrays(out),
+            Self::Paired { qkvz, ab } => {
+                qkvz.push_arrays(out);
+                ab.push_arrays(out);
+            }
+        }
+    }
+
+    fn push_adapter_arrays(&self, out: &mut Vec<Array>) {
+        match self {
+            Self::FusedAll(g) => g.push_adapter_arrays(out),
+            Self::Paired { qkvz, ab } => {
+                qkvz.push_adapter_arrays(out);
+                ab.push_adapter_arrays(out);
+            }
+        }
+    }
+
+    fn forward_split(&self, x: &Array) -> Result<[Array; 4]> {
+        match self {
+            Self::FusedAll(g) => g.forward_split(x),
+            Self::Paired { qkvz, ab } => {
+                let [qkv, z] = qkvz.forward_split(x)?;
+                let [a, b] = ab.forward_split(x)?;
+                Ok([qkv, z, a, b])
+            }
+        }
+    }
+
+    fn member_shape(&self, member: DeltaInMember) -> Result<[i32; 2]> {
+        match self {
+            Self::FusedAll(g) => g.member_shape(member as usize),
+            Self::Paired { qkvz, ab } => match member {
+                DeltaInMember::Qkv => qkvz.member_shape(0),
+                DeltaInMember::Z => qkvz.member_shape(1),
+                DeltaInMember::A => ab.member_shape(0),
+                DeltaInMember::B => ab.member_shape(1),
+            },
+        }
+    }
+
+    fn get(&self, member: DeltaInMember, name: &str) -> Result<&Projection> {
+        match self {
+            Self::FusedAll(g) => g.get(member as usize, name),
+            Self::Paired { qkvz, ab } => match member {
+                DeltaInMember::Qkv => qkvz.get(0, name),
+                DeltaInMember::Z => qkvz.get(1, name),
+                DeltaInMember::A => ab.get(0, name),
+                DeltaInMember::B => ab.get(1, name),
+            },
+        }
+    }
+
+    fn unfuse_target(&mut self, member: DeltaInMember) -> Result<&mut Projection> {
+        if let Self::FusedAll(group) = self {
+            match group {
+                HorizGroup::Fused { .. } => {
+                    let placeholder =
+                        HorizGroup::Separate(std::array::from_fn(|_| Projection::Dense {
+                            weight: Array::zeros::<f32>(&[0, 0]).expect("placeholder"),
+                            bias: None,
+                        }));
+                    let Self::FusedAll(HorizGroup::Fused { proj, widths }) =
+                        std::mem::replace(self, Self::FusedAll(placeholder))
+                    else {
+                        unreachable!();
+                    };
+                    let Projection::Dense { weight, bias } = proj else {
+                        *self = Self::FusedAll(HorizGroup::Fused { proj, widths });
+                        return Err(Error::Unsupported(
+                            "PEFT LoRA adapter requires a dense unquantized base projection".into(),
+                        ));
+                    };
+                    let cut = widths[0] + widths[1];
+                    let ws = split_sections(&weight, &[cut], 0)?;
+                    let bs = bias
+                        .as_ref()
+                        .map(|b| split_sections(b, &[cut], 0))
+                        .transpose()?;
+                    let (b0, b1) = match bs {
+                        Some(mut bs) => {
+                            let b1 = bs.pop().expect("two bias halves");
+                            let b0 = bs.pop().expect("two bias halves");
+                            (Some(b0), Some(b1))
+                        }
+                        None => (None, None),
+                    };
+                    let mut ws = ws.into_iter();
+                    *self = Self::Paired {
+                        qkvz: HorizGroup::Fused {
+                            proj: Projection::Dense {
+                                weight: ws.next().expect("qkvz half"),
+                                bias: b0,
+                            },
+                            widths: [widths[0], widths[1]],
+                        },
+                        ab: HorizGroup::Fused {
+                            proj: Projection::Dense {
+                                weight: ws.next().expect("ab half"),
+                                bias: b1,
+                            },
+                            widths: [widths[2], widths[3]],
+                        },
+                    };
+                }
+                HorizGroup::Separate(_) => {
+                    let placeholder =
+                        HorizGroup::Separate(std::array::from_fn(|_| Projection::Dense {
+                            weight: Array::zeros::<f32>(&[0, 0]).expect("placeholder"),
+                            bias: None,
+                        }));
+                    let Self::FusedAll(HorizGroup::Separate([qkv, z, a, b])) =
+                        std::mem::replace(self, Self::FusedAll(placeholder))
+                    else {
+                        unreachable!();
+                    };
+                    *self = Self::Paired {
+                        qkvz: HorizGroup::Separate([qkv, z]),
+                        ab: HorizGroup::Separate([a, b]),
+                    };
+                }
+            }
+        }
+        let Self::Paired { qkvz, ab } = self else {
+            unreachable!();
+        };
+        match member {
+            DeltaInMember::Qkv => Ok(&mut qkvz.ensure_separate()?[0]),
+            DeltaInMember::Z => Ok(&mut qkvz.ensure_separate()?[1]),
+            DeltaInMember::A => Ok(&mut ab.ensure_separate()?[0]),
+            DeltaInMember::B => Ok(&mut ab.ensure_separate()?[1]),
+        }
+    }
+
+    fn clear_adapters_and_refuse(&mut self, eval_out: &mut Vec<Array>) -> Result<()> {
+        match self {
+            Self::FusedAll(g) => g.clear_adapters_and_refuse(eval_out),
+            Self::Paired { qkvz, ab } => {
+                // Clear adapters directly on the inner projections first so we can check 4-way
+                // fusion in one `concatenate_axis` without materializing throwaway 2-way pairs.
+                let mut had_any = false;
+                if let HorizGroup::Separate(parts) = qkvz {
+                    for p in parts.iter_mut() {
+                        had_any |= clear_projection_adapter(p)?;
+                    }
+                }
+                if let HorizGroup::Separate(parts) = ab {
+                    for p in parts.iter_mut() {
+                        had_any |= clear_projection_adapter(p)?;
+                    }
+                }
+                let can_fuse_all = !force_unfused_projections()
+                    && match (&*qkvz, &*ab) {
+                        (HorizGroup::Separate([p0, p1]), HorizGroup::Separate([p2, p3])) => {
+                            can_fuse_projections(&[p0, p1, p2, p3])
+                        }
+                        (HorizGroup::Fused { proj: p0, .. }, HorizGroup::Separate([p2, p3])) => {
+                            can_fuse_projections(&[p0, p2, p3])
+                        }
+                        (HorizGroup::Separate([p0, p1]), HorizGroup::Fused { proj: p2, .. }) => {
+                            can_fuse_projections(&[p0, p1, p2])
+                        }
+                        (
+                            HorizGroup::Fused { proj: p0, .. },
+                            HorizGroup::Fused { proj: p1, .. },
+                        ) => can_fuse_projections(&[p0, p1]),
+                    };
+                if can_fuse_all {
+                    let placeholder = || {
+                        HorizGroup::Separate([
+                            Projection::Dense {
+                                weight: Array::zeros::<f32>(&[0, 0]).expect("placeholder"),
+                                bias: None,
+                            },
+                            Projection::Dense {
+                                weight: Array::zeros::<f32>(&[0, 0]).expect("placeholder"),
+                                bias: None,
+                            },
+                        ])
+                    };
+                    let Self::Paired { qkvz, ab } = std::mem::replace(
+                        self,
+                        Self::Paired {
+                            qkvz: placeholder(),
+                            ab: placeholder(),
+                        },
+                    ) else {
+                        unreachable!();
+                    };
+                    let fused = match (qkvz, ab) {
+                        (HorizGroup::Separate([p0, p1]), HorizGroup::Separate([p2, p3])) => {
+                            HorizGroup::from_parts([p0, p1, p2, p3])?
+                        }
+                        (
+                            HorizGroup::Fused {
+                                proj: p0,
+                                widths: w0,
+                            },
+                            HorizGroup::Separate([p2, p3]),
+                        ) => {
+                            let HorizGroup::Fused {
+                                proj,
+                                widths: [_, w2, w3],
+                            } = HorizGroup::from_parts([p0, p2, p3])?
+                            else {
+                                unreachable!("guarded by can_fuse_projections");
+                            };
+                            HorizGroup::Fused {
+                                proj,
+                                widths: [w0[0], w0[1], w2, w3],
+                            }
+                        }
+                        (
+                            HorizGroup::Separate([p0, p1]),
+                            HorizGroup::Fused {
+                                proj: p2,
+                                widths: w1,
+                            },
+                        ) => {
+                            let HorizGroup::Fused {
+                                proj,
+                                widths: [w0, w2, _],
+                            } = HorizGroup::from_parts([p0, p1, p2])?
+                            else {
+                                unreachable!("guarded by can_fuse_projections");
+                            };
+                            HorizGroup::Fused {
+                                proj,
+                                widths: [w0, w2, w1[0], w1[1]],
+                            }
+                        }
+                        (
+                            HorizGroup::Fused {
+                                proj: p0,
+                                widths: w0,
+                            },
+                            HorizGroup::Fused {
+                                proj: p1,
+                                widths: w1,
+                            },
+                        ) => {
+                            let HorizGroup::Fused { proj, .. } = HorizGroup::from_parts([p0, p1])?
+                            else {
+                                unreachable!("guarded by can_fuse_projections");
+                            };
+                            HorizGroup::Fused {
+                                proj,
+                                widths: [w0[0], w0[1], w1[0], w1[1]],
+                            }
+                        }
+                    };
+                    fused.push_arrays(eval_out);
+                    *self = Self::FusedAll(fused);
+                    return Ok(());
+                }
+                let _ = had_any;
+                qkvz.clear_adapters_and_refuse(eval_out)?;
+                ab.clear_adapters_and_refuse(eval_out)?;
+                Ok(())
+            }
+        }
+    }
 }
 
 /// The Gated DeltaNet linear-attention layer (`Qwen3_5GatedDeltaNet`).
 ///
 /// The Qwen3.6 checkpoint splits the input projection **four ways** — `in_proj_qkv` (fused q‖k‖v,
 /// the only part the short conv mixes), `in_proj_z` (the output gate), and the per-value-head
-/// `in_proj_a` / `in_proj_b` (decay / delta-strength) — rather than the fused `in_proj_qkvz` /
-/// `in_proj_ba` of the older Qwen3-Next. After the conv, q/k/v are a **contiguous** split of the
-/// `[key_dim, key_dim, value_dim]` channels (no head interleaving).
+/// `in_proj_a` / `in_proj_b` (decay / delta-strength) — fused horizontally at load time when
+/// compatible. After the conv, q/k/v are a **contiguous** split of the `[key_dim, key_dim,
+/// value_dim]` channels (no head interleaving).
 #[derive(Debug)]
 struct GatedDeltaNet {
     precision: PrecisionProfile,
-    in_proj_qkv: Projection, // [key_dim·2 + value_dim, hidden]  → conv'd
-    in_proj_z: Projection,   // [value_dim, hidden]              → output gate
-    in_proj_a: Projection,   // [Hv, hidden]                     → decay input
-    in_proj_b: Projection,   // [Hv, hidden]                     → delta-strength input
-    conv_weight: Array,      // [conv_dim, K]
-    a_log: Array,            // [Hv]
-    dt_bias: Array,          // [Hv]
-    norm_weight: Array,      // [Dv] (RMSNormGated; loaded directly, ones-centered)
+    in_proj: DeltaInProj,
+    conv_weight: Array, // [conv_dim, K]
+    a_log: Array,       // [Hv]
+    dt_bias: Array,     // [Hv]
+    norm_weight: Array, // [Dv] (RMSNormGated; loaded directly, ones-centered)
     out_proj: Projection,
     num_k_heads: i32,
     num_v_heads: i32,
     head_k_dim: i32,
     head_v_dim: i32,
-    key_dim: i32,
     value_dim: i32,
     conv_dim: i32,
     conv_kernel: i32,
@@ -621,37 +1371,51 @@ impl GatedDeltaNet {
             .gated_norm(x, &self.norm_weight, gate, self.eps)
     }
 
-    fn push_arrays(&self, out: &mut Vec<Array>) {
-        for p in [
-            &self.in_proj_qkv,
-            &self.in_proj_z,
-            &self.in_proj_a,
-            &self.in_proj_b,
-        ] {
-            p.push_arrays(out);
-        }
-        out.extend([
-            self.conv_weight.clone(),
-            self.a_log.clone(),
-            self.dt_bias.clone(),
-            self.norm_weight.clone(),
-        ]);
-        self.out_proj.push_arrays(out);
+    fn project_conv_inputs(&self, x: &Array) -> Result<(Array, Dtype, Array, Array, Array)> {
+        let sh = x.shape();
+        let (b, s) = (sh[0], sh[1]);
+        let [mixed, z_flat, a_in, b_in] = self.in_proj.forward_split(x)?;
+        let dt = mixed.dtype();
+        let z = z_flat.reshape(&[b, s, self.num_v_heads, self.head_v_dim])?;
+        Ok((mixed, dt, z, a_in, b_in))
+    }
+
+    fn prepare_recurrence_inputs(
+        &self,
+        conv_out: &Array,
+        a_in: &Array,
+        b_in: &Array,
+        b: i32,
+        s: i32,
+    ) -> Result<(Array, Array, Array, Array, Array)> {
+        prepare_gdn_recurrence_inputs(
+            conv_out,
+            a_in,
+            b_in,
+            &self.a_log,
+            &self.dt_bias,
+            b,
+            s,
+            self.num_k_heads,
+            self.num_v_heads,
+            self.head_k_dim,
+            self.head_v_dim,
+            self.precision == PrecisionProfile::SenseNovaFrozenHf,
+            self.precision != PrecisionProfile::Native,
+            self.precision == PrecisionProfile::Native,
+        )
+    }
+
+    fn finish_output(&self, y: &Array, z: &Array, dt: Dtype, b: i32, s: i32) -> Result<Array> {
+        let out = self.normalize_output(&y.as_dtype(dt)?, z)?;
+        self.out_proj
+            .forward(&out.reshape(&[b, s, self.value_dim])?)
     }
 
     fn forward(&self, x: &Array, cache: &mut DeltaNetCache) -> Result<Array> {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
-
-        // Four independent in-projections (dtype follows the projection weights).
-        let mixed = self.in_proj_qkv.forward(x)?; // [B,S,conv_dim] = q‖k‖v channels
-        let dt = mixed.dtype();
-        let z = self
-            .in_proj_z
-            .forward(x)?
-            .reshape(&[b, s, self.num_v_heads, self.head_v_dim])?; // output gate
-        let a_in = self.in_proj_a.forward(x)?; // [B,S,Hv]  decay input
-        let b_in = self.in_proj_b.forward(x)?; // [B,S,Hv]  delta-strength input
+        let (mixed, dt, z, a_in, b_in) = self.project_conv_inputs(x)?;
 
         // Short conv over the q‖k‖v channels (only these are convolved), seeded by the cache tail,
         // then a *contiguous* split into q [key_dim] ‖ k [key_dim] ‖ v [value_dim] and reshape to heads.
@@ -668,6 +1432,7 @@ impl GatedDeltaNet {
                     &mixed,
                     &self.conv_weight,
                     &conv_state,
+                    plan,
                     &windows,
                 )?;
                 (out, Err((cat, windows)))
@@ -679,31 +1444,8 @@ impl GatedDeltaNet {
                 (out, Ok(trace))
             }
         };
-        let cp = split_sections(&conv_out, &[self.key_dim, 2 * self.key_dim], 2)?;
-        let qc = cp[0].reshape(&[b, s, self.num_k_heads, self.head_k_dim])?;
-        let kc = cp[1].reshape(&[b, s, self.num_k_heads, self.head_k_dim])?;
-        let vc = cp[2].reshape(&[b, s, self.num_v_heads, self.head_v_dim])?;
-
-        // L2-normalize q/k (eps 1e-6), then scale q by 1/√head_k_dim — `use_qk_l2norm_in_kernel`.
-        let inv = (self.head_k_dim as f32).powf(-0.5);
-        let (qc, kc) = if self.precision == PrecisionProfile::SenseNovaFrozenHf {
-            // Transformers 5.18 casts BOTH inputs before the sum of squares.
-            (qc.as_dtype(Dtype::Float32)?, kc.as_dtype(Dtype::Float32)?)
-        } else {
-            (qc, kc)
-        };
-        let qn = self.precision.scaled_query(&l2norm(&qc, 1e-6)?, inv)?;
-        let kn = l2norm(&kc, 1e-6)?;
-
-        // The gated delta recurrence, accumulated in f32 (matching the reference kernel). GQA
-        // (q/k from Hk key heads → Hv value heads) is handled inside the recurrence primitive.
-        // The cache advances itself: an armed (speculative verify) forward also keeps every
-        // token's state for the checkpoint ring (sc-24435).
-        let beta = sigmoid(&b_in)?;
-        let g = self.precision.decay(&a_in, &self.a_log, &self.dt_bias)?;
-        let f32 = Dtype::Float32;
-        let (q32, k32, v32) = (qn.as_dtype(f32)?, kn.as_dtype(f32)?, vc.as_dtype(f32)?);
-        let (g32, beta32) = (g.as_dtype(f32)?, beta.as_dtype(f32)?);
+        let (q32, k32, v32, g32, beta32) =
+            self.prepare_recurrence_inputs(&conv_out, &a_in, &b_in, b, s)?;
         let y = match conv {
             Ok(trace) => cache.advance(trace, &q32, &k32, &v32, &g32, &beta32)?,
             Err((cat, windows)) => {
@@ -712,9 +1454,89 @@ impl GatedDeltaNet {
         };
 
         // Gated RMS-norm with z (back in the layer dtype), then the output projection.
-        let out = self.normalize_output(&y.as_dtype(dt)?, &z)?;
-        self.out_proj
-            .forward(&out.reshape(&[b, s, self.value_dim])?)
+        self.finish_output(&y, &z, dt, b, s)
+    }
+
+    /// Batched forward for continuous batching (`caches.len() == B`): linear projections and the
+    /// conv/delta recurrence run batched across all slots, updating each slot's independent
+    /// [`DeltaNetCache`] with its `[1, ...]` tail and state.
+    fn forward_per_seq(&self, x: &Array, caches: &mut [&mut DeltaNetCache]) -> Result<Array> {
+        let sh = x.shape();
+        let (b, s) = (sh[0], sh[1]);
+        if caches.len() != b as usize {
+            return Err(Error::Msg(format!(
+                "GatedDeltaNet::forward_per_seq: {} caches for batch {b}",
+                caches.len()
+            )));
+        }
+        let (mixed, dt, z, a_in, b_in) = self.project_conv_inputs(x)?;
+
+        let mut zero_conv: Option<Array> = None;
+        let mut zero_ssm: Option<Array> = None;
+        let mut conv_parts = Vec::with_capacity(caches.len());
+        let mut ssm_parts = Vec::with_capacity(caches.len());
+        for c in caches.iter() {
+            let cs = match &c.conv_state {
+                Some(cs) => cs.clone(),
+                None => match &zero_conv {
+                    Some(z) => z.clone(),
+                    None => {
+                        let z = zeros3(1, self.conv_kernel - 1, self.conv_dim, dt)?;
+                        zero_conv = Some(z.clone());
+                        z
+                    }
+                },
+            };
+            let ss = match &c.ssm_state {
+                Some(ss) => ss.clone(),
+                None => match &zero_ssm {
+                    Some(z) => z.clone(),
+                    None => {
+                        let z = Array::zeros::<f32>(&[
+                            1,
+                            self.num_v_heads,
+                            self.head_v_dim,
+                            self.head_k_dim,
+                        ])?;
+                        zero_ssm = Some(z.clone());
+                        z
+                    }
+                },
+            };
+            conv_parts.push(cs);
+            ssm_parts.push(ss);
+        }
+        let conv_state = if conv_parts.len() == 1 {
+            conv_parts.pop().expect("len 1")
+        } else {
+            let refs: Vec<&Array> = conv_parts.iter().collect();
+            concatenate_axis(&refs, 0)?
+        };
+        let ssm_state = if ssm_parts.len() == 1 {
+            ssm_parts.pop().expect("len 1")
+        } else {
+            let refs: Vec<&Array> = ssm_parts.iter().collect();
+            concatenate_axis(&refs, 0)?
+        };
+
+        let (conv_out, trace) = self
+            .precision
+            .convolve(&mixed, &self.conv_weight, &conv_state)?;
+        let (q32, k32, v32, g32, beta32) =
+            self.prepare_recurrence_inputs(&conv_out, &a_in, &b_in, b, s)?;
+        let (y, next_ssm) =
+            gated_delta_recurrence(&q32, &k32, &v32, &g32, &beta32, Some(&ssm_state))?;
+        let next_conv = trace.tail_after(s - 1)?;
+
+        let (next_convs, next_ssms) = if b == 1 {
+            (vec![next_conv], vec![next_ssm])
+        } else {
+            (split(&next_conv, b, 0)?, split(&next_ssm, b, 0)?)
+        };
+        for (c, (tail, state)) in caches.iter_mut().zip(next_convs.into_iter().zip(next_ssms)) {
+            c.update(tail, state, s);
+        }
+        self.finish_output(&y, &z, dt, b, s)
     }
 }
 
@@ -722,9 +1544,7 @@ impl GatedDeltaNet {
 #[derive(Debug)]
 struct Qwen35Attention {
     precision: PrecisionProfile,
-    q_proj: Projection, // out = num_heads · head_dim · 2 (queries ‖ gate)
-    k_proj: Projection,
-    v_proj: Projection,
+    qkv: HorizGroup<3>, // [q_proj, k_proj, v_proj] (q_proj = queries ‖ gate)
     o_proj: Projection,
     q_norm: Array,
     k_norm: Array,
@@ -736,43 +1556,50 @@ struct Qwen35Attention {
 }
 
 impl Qwen35Attention {
-    fn push_arrays(&self, out: &mut Vec<Array>) {
-        for p in [&self.q_proj, &self.k_proj, &self.v_proj, &self.o_proj] {
-            p.push_arrays(out);
-        }
-        out.extend([self.q_norm.clone(), self.k_norm.clone()]);
-    }
-
-    fn forward(&self, x: &Array, cos: &Array, sin: &Array, cache: &mut AttnKv) -> Result<Array> {
+    fn project_qkv_gate(
+        &self,
+        x: &Array,
+        cos: &Array,
+        sin: &Array,
+    ) -> Result<(Array, Array, Array, Array, i32, i32)> {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
 
-        let qg = self
-            .q_proj
-            .forward(x)?
-            .reshape(&[b, s, self.num_heads, 2 * self.head_dim])?;
+        let [qg_flat, k_flat, v_flat] = self.qkv.forward_split(x)?;
+        let qg = qg_flat.reshape(&[b, s, self.num_heads, 2 * self.head_dim])?;
         let qp = split_sections(&qg, &[self.head_dim], 3)?;
         let q = self.precision.norm(&qp[0], &self.q_norm, self.eps)?; // [B,S,H,hd]
         let gate = qp[1].reshape(&[b, s, self.num_heads * self.head_dim])?;
 
         let k = self.precision.norm(
-            &self
-                .k_proj
-                .forward(x)?
-                .reshape(&[b, s, self.num_kv_heads, self.head_dim])?,
+            &k_flat.reshape(&[b, s, self.num_kv_heads, self.head_dim])?,
             &self.k_norm,
             self.eps,
         )?;
-        let v = self
-            .v_proj
-            .forward(x)?
-            .reshape(&[b, s, self.num_kv_heads, self.head_dim])?;
+        let v = v_flat.reshape(&[b, s, self.num_kv_heads, self.head_dim])?;
 
         // Partial RoPE (NeoX), then transpose into head-major [B,H,S,hd].
         let q = apply_rope(&q, cos, sin, false)?.transpose_axes(&[0, 2, 1, 3])?;
         let k = apply_rope(&k, cos, sin, false)?.transpose_axes(&[0, 2, 1, 3])?;
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
+        Ok((q, k, v, gate, b, s))
+    }
 
+    fn finish_output(&self, out: &Array, gate: &Array, b: i32, s: i32) -> Result<Array> {
+        let merged =
+            out.transpose_axes(&[0, 2, 1, 3])?
+                .reshape(&[b, s, self.num_heads * self.head_dim])?;
+        // Output gate: multiply by sigmoid(gate) before the output projection.
+        let gated = if use_compiled_epilogues() {
+            with_qwen35_compiled(|ops| ops.sigmoid_mul.call_mut((&merged, gate)))?
+        } else {
+            multiply(&merged, &sigmoid(gate)?)?
+        };
+        self.o_proj.forward(&gated)
+    }
+
+    fn forward(&self, x: &Array, cos: &Array, sin: &Array, cache: &mut AttnKv) -> Result<Array> {
+        let (q, k, v, gate, b, s) = self.project_qkv_gate(x, cos, sin)?;
         let (k_all, v_all) = cache.update(&k, &v)?;
         // A tree verify forward (feature SW-F328) attends through its ancestor-only mask.
         let mask = cache
@@ -780,34 +1607,75 @@ impl Qwen35Attention {
             .as_ref()
             .map_or(AttnMask::Causal, AttnMask::Additive);
         let out = sdpa_capped(&q, &k_all, &v_all, self.scale, None, mask)?; // [B,H,S,hd]
-        let merged =
-            out.transpose_axes(&[0, 2, 1, 3])?
-                .reshape(&[b, s, self.num_heads * self.head_dim])?;
-        // Output gate: multiply by sigmoid(gate) before the output projection.
-        let gated = multiply(&merged, &sigmoid(&gate)?)?;
-        self.o_proj.forward(&gated)
+        self.finish_output(&out, &gate, b, s)
+    }
+
+    /// Batched projections and output gate, with per-sequence KV cache updates and attention over
+    /// each slot's independent [`AttnKv`].
+    fn forward_per_seq(
+        &self,
+        x: &Array,
+        cos: &Array,
+        sin: &Array,
+        caches: &mut [&mut AttnKv],
+    ) -> Result<Array> {
+        let (q, k, v, gate, b, s) = self.project_qkv_gate(x, cos, sin)?;
+        if caches.len() != b as usize {
+            return Err(Error::Msg(format!(
+                "Qwen35Attention::forward_per_seq: {} caches for batch {b}",
+                caches.len()
+            )));
+        }
+        let (qs, ks, vs) = if b == 1 {
+            (vec![q], vec![k], vec![v])
+        } else {
+            (split(&q, b, 0)?, split(&k, b, 0)?, split(&v, b, 0)?)
+        };
+        let mut outs = Vec::with_capacity(caches.len());
+        for (cache, ((qi, ki), vi)) in caches.iter_mut().zip(qs.into_iter().zip(ks).zip(vs)) {
+            let (k_all, v_all) = cache.update(&ki, &vi)?;
+            outs.push(sdpa_capped(
+                &qi,
+                &k_all,
+                &v_all,
+                self.scale,
+                None,
+                AttnMask::Causal,
+            )?);
+        }
+        let out = if outs.len() == 1 {
+            outs.into_iter().next().expect("len 1")
+        } else {
+            let refs: Vec<&Array> = outs.iter().collect();
+            concatenate_axis(&refs, 0)?
+        };
+        self.finish_output(&out, &gate, b, s)
     }
 }
 
 /// Dense SwiGLU MLP (`Qwen3_5MLP`) — the 27B FFN and each 35B expert / shared expert.
 #[derive(Debug)]
 struct Mlp {
-    gate: Projection,
-    up: Projection,
+    gate_up: HorizGroup<2>,
     down: Projection,
 }
 
 impl Mlp {
-    fn push_arrays(&self, out: &mut Vec<Array>) {
-        for p in [&self.gate, &self.up, &self.down] {
-            p.push_arrays(out);
-        }
-    }
-
     fn forward(&self, x: &Array, precision: PrecisionProfile) -> Result<Array> {
-        let gate = precision.silu(&self.gate.forward(x)?)?;
-        let up = self.up.forward(x)?;
-        self.down.forward(&multiply(&gate, &up)?)
+        let [gate, up] = self.gate_up.forward_split(x)?;
+        let act = if use_compiled_epilogues() {
+            with_qwen35_compiled(|ops| {
+                if precision == PrecisionProfile::Native {
+                    ops.swiglu_native.call_mut((&gate, &up))
+                } else {
+                    ops.swiglu_frozen_hf.call_mut((&gate, &up))
+                }
+            })?
+        } else {
+            let g = precision.silu(&gate)?;
+            multiply(&g, &up)?
+        };
+        self.down.forward(&act)
     }
 }
 
@@ -823,13 +1691,6 @@ enum Ffn {
 }
 
 impl Ffn {
-    fn push_arrays(&self, out: &mut Vec<Array>) {
-        match self {
-            Ffn::Dense(m) => m.push_arrays(out),
-            Ffn::Moe(m) => m.push_arrays(out),
-        }
-    }
-
     fn forward(&self, x: &Array, precision: PrecisionProfile) -> Result<Array> {
         match self {
             Ffn::Dense(m) => m.forward(x, precision),
@@ -856,7 +1717,10 @@ struct DecoderLayer {
 }
 
 impl DecoderLayer {
-    fn projection(&self, proj: core_llm::adapter::QwenLoraProjection) -> Result<&Projection> {
+    fn validate_adapter_target(
+        &self,
+        proj: core_llm::adapter::QwenLoraProjection,
+    ) -> Result<[i32; 2]> {
         use core_llm::adapter::QwenLoraProjection as P;
         match proj {
             P::SelfAttnQProj | P::SelfAttnKProj | P::SelfAttnVProj | P::SelfAttnOProj => {
@@ -866,13 +1730,13 @@ impl DecoderLayer {
                         proj.peft_suffix()
                     )));
                 };
-                Ok(match proj {
-                    P::SelfAttnQProj => &attn.q_proj,
-                    P::SelfAttnKProj => &attn.k_proj,
-                    P::SelfAttnVProj => &attn.v_proj,
-                    P::SelfAttnOProj => &attn.o_proj,
+                match proj {
+                    P::SelfAttnQProj => attn.qkv.member_shape(0),
+                    P::SelfAttnKProj => attn.qkv.member_shape(1),
+                    P::SelfAttnVProj => attn.qkv.member_shape(2),
+                    P::SelfAttnOProj => proj_out_shape(&attn.o_proj),
                     _ => unreachable!(),
-                })
+                }
             }
             P::LinearAttnInProjQkv
             | P::LinearAttnInProjZ
@@ -885,14 +1749,14 @@ impl DecoderLayer {
                         proj.peft_suffix()
                     )));
                 };
-                Ok(match proj {
-                    P::LinearAttnInProjQkv => &delta.in_proj_qkv,
-                    P::LinearAttnInProjZ => &delta.in_proj_z,
-                    P::LinearAttnInProjA => &delta.in_proj_a,
-                    P::LinearAttnInProjB => &delta.in_proj_b,
-                    P::LinearAttnOutProj => &delta.out_proj,
+                match proj {
+                    P::LinearAttnInProjQkv => delta.in_proj.member_shape(DeltaInMember::Qkv),
+                    P::LinearAttnInProjZ => delta.in_proj.member_shape(DeltaInMember::Z),
+                    P::LinearAttnInProjA => delta.in_proj.member_shape(DeltaInMember::A),
+                    P::LinearAttnInProjB => delta.in_proj.member_shape(DeltaInMember::B),
+                    P::LinearAttnOutProj => proj_out_shape(&delta.out_proj),
                     _ => unreachable!(),
-                })
+                }
             }
             P::MlpGateProj | P::MlpUpProj | P::MlpDownProj => {
                 let Ffn::Dense(mlp) = &self.ffn else {
@@ -901,12 +1765,69 @@ impl DecoderLayer {
                         proj.peft_suffix()
                     )));
                 };
-                Ok(match proj {
-                    P::MlpGateProj => &mlp.gate,
-                    P::MlpUpProj => &mlp.up,
-                    P::MlpDownProj => &mlp.down,
+                match proj {
+                    P::MlpGateProj => mlp.gate_up.member_shape(0),
+                    P::MlpUpProj => mlp.gate_up.member_shape(1),
+                    P::MlpDownProj => proj_out_shape(&mlp.down),
                     _ => unreachable!(),
-                })
+                }
+            }
+        }
+    }
+
+    fn projection(&self, proj: core_llm::adapter::QwenLoraProjection) -> Result<&Projection> {
+        use core_llm::adapter::QwenLoraProjection as P;
+        match proj {
+            P::SelfAttnQProj | P::SelfAttnKProj | P::SelfAttnVProj | P::SelfAttnOProj => {
+                let Mixer::Attn(attn) = &self.mixer else {
+                    return Err(Error::Config(format!(
+                        "adapter projection `{}` requires a full-attention layer",
+                        proj.peft_suffix()
+                    )));
+                };
+                match proj {
+                    P::SelfAttnQProj => attn.qkv.get(0, proj.peft_suffix()),
+                    P::SelfAttnKProj => attn.qkv.get(1, proj.peft_suffix()),
+                    P::SelfAttnVProj => attn.qkv.get(2, proj.peft_suffix()),
+                    P::SelfAttnOProj => Ok(&attn.o_proj),
+                    _ => unreachable!(),
+                }
+            }
+            P::LinearAttnInProjQkv
+            | P::LinearAttnInProjZ
+            | P::LinearAttnInProjA
+            | P::LinearAttnInProjB
+            | P::LinearAttnOutProj => {
+                let Mixer::Delta(delta) = &self.mixer else {
+                    return Err(Error::Config(format!(
+                        "adapter projection `{}` requires a linear-attention layer",
+                        proj.peft_suffix()
+                    )));
+                };
+                match proj {
+                    P::LinearAttnInProjQkv => {
+                        delta.in_proj.get(DeltaInMember::Qkv, proj.peft_suffix())
+                    }
+                    P::LinearAttnInProjZ => delta.in_proj.get(DeltaInMember::Z, proj.peft_suffix()),
+                    P::LinearAttnInProjA => delta.in_proj.get(DeltaInMember::A, proj.peft_suffix()),
+                    P::LinearAttnInProjB => delta.in_proj.get(DeltaInMember::B, proj.peft_suffix()),
+                    P::LinearAttnOutProj => Ok(&delta.out_proj),
+                    _ => unreachable!(),
+                }
+            }
+            P::MlpGateProj | P::MlpUpProj | P::MlpDownProj => {
+                let Ffn::Dense(mlp) = &self.ffn else {
+                    return Err(Error::Config(format!(
+                        "adapter projection `{}` requires a dense MLP layer",
+                        proj.peft_suffix()
+                    )));
+                };
+                match proj {
+                    P::MlpGateProj => mlp.gate_up.get(0, proj.peft_suffix()),
+                    P::MlpUpProj => mlp.gate_up.get(1, proj.peft_suffix()),
+                    P::MlpDownProj => Ok(&mlp.down),
+                    _ => unreachable!(),
+                }
             }
         }
     }
@@ -924,13 +1845,13 @@ impl DecoderLayer {
                         proj.peft_suffix()
                     )));
                 };
-                Ok(match proj {
-                    P::SelfAttnQProj => &mut attn.q_proj,
-                    P::SelfAttnKProj => &mut attn.k_proj,
-                    P::SelfAttnVProj => &mut attn.v_proj,
-                    P::SelfAttnOProj => &mut attn.o_proj,
+                match proj {
+                    P::SelfAttnQProj => Ok(&mut attn.qkv.ensure_separate()?[0]),
+                    P::SelfAttnKProj => Ok(&mut attn.qkv.ensure_separate()?[1]),
+                    P::SelfAttnVProj => Ok(&mut attn.qkv.ensure_separate()?[2]),
+                    P::SelfAttnOProj => Ok(&mut attn.o_proj),
                     _ => unreachable!(),
-                })
+                }
             }
             P::LinearAttnInProjQkv
             | P::LinearAttnInProjZ
@@ -943,14 +1864,14 @@ impl DecoderLayer {
                         proj.peft_suffix()
                     )));
                 };
-                Ok(match proj {
-                    P::LinearAttnInProjQkv => &mut delta.in_proj_qkv,
-                    P::LinearAttnInProjZ => &mut delta.in_proj_z,
-                    P::LinearAttnInProjA => &mut delta.in_proj_a,
-                    P::LinearAttnInProjB => &mut delta.in_proj_b,
-                    P::LinearAttnOutProj => &mut delta.out_proj,
+                match proj {
+                    P::LinearAttnInProjQkv => delta.in_proj.unfuse_target(DeltaInMember::Qkv),
+                    P::LinearAttnInProjZ => delta.in_proj.unfuse_target(DeltaInMember::Z),
+                    P::LinearAttnInProjA => delta.in_proj.unfuse_target(DeltaInMember::A),
+                    P::LinearAttnInProjB => delta.in_proj.unfuse_target(DeltaInMember::B),
+                    P::LinearAttnOutProj => Ok(&mut delta.out_proj),
                     _ => unreachable!(),
-                })
+                }
             }
             P::MlpGateProj | P::MlpUpProj | P::MlpDownProj => {
                 let Ffn::Dense(mlp) = &mut self.ffn else {
@@ -959,54 +1880,96 @@ impl DecoderLayer {
                         proj.peft_suffix()
                     )));
                 };
-                Ok(match proj {
-                    P::MlpGateProj => &mut mlp.gate,
-                    P::MlpUpProj => &mut mlp.up,
-                    P::MlpDownProj => &mut mlp.down,
+                match proj {
+                    P::MlpGateProj => Ok(&mut mlp.gate_up.ensure_separate()?[0]),
+                    P::MlpUpProj => Ok(&mut mlp.gate_up.ensure_separate()?[1]),
+                    P::MlpDownProj => Ok(&mut mlp.down),
                     _ => unreachable!(),
-                })
+                }
             }
         }
+    }
+
+    fn clear_adapters_and_refuse(&mut self, eval_out: &mut Vec<Array>) -> Result<()> {
+        match &mut self.mixer {
+            Mixer::Delta(d) => {
+                d.in_proj.clear_adapters_and_refuse(eval_out)?;
+                clear_projection_adapter(&mut d.out_proj)?;
+            }
+            Mixer::Attn(a) => {
+                a.qkv.clear_adapters_and_refuse(eval_out)?;
+                clear_projection_adapter(&mut a.o_proj)?;
+            }
+        }
+        if let Ffn::Dense(m) = &mut self.ffn {
+            m.gate_up.clear_adapters_and_refuse(eval_out)?;
+            clear_projection_adapter(&mut m.down)?;
+        }
+        Ok(())
     }
 
     fn push_adapter_arrays(&self, out: &mut Vec<Array>) {
         match &self.mixer {
             Mixer::Delta(d) => {
-                for p in [
-                    &d.in_proj_qkv,
-                    &d.in_proj_z,
-                    &d.in_proj_a,
-                    &d.in_proj_b,
-                    &d.out_proj,
-                ] {
-                    p.push_adapter_arrays(out);
-                }
+                d.in_proj.push_adapter_arrays(out);
+                d.out_proj.push_adapter_arrays(out);
             }
             Mixer::Attn(a) => {
-                for p in [&a.q_proj, &a.k_proj, &a.v_proj, &a.o_proj] {
-                    p.push_adapter_arrays(out);
-                }
+                a.qkv.push_adapter_arrays(out);
+                a.o_proj.push_adapter_arrays(out);
             }
         }
         if let Ffn::Dense(m) = &self.ffn {
-            for p in [&m.gate, &m.up, &m.down] {
-                p.push_adapter_arrays(out);
-            }
+            m.gate_up.push_adapter_arrays(out);
+            m.down.push_adapter_arrays(out);
         }
     }
 
-    /// Every array the layer holds, for load-time materialization (sc-24446).
-    fn arrays(&self) -> Vec<Array> {
-        let mut out = vec![self.input_ln.clone(), self.post_ln.clone()];
-        match &self.mixer {
-            Mixer::Delta(d) => d.push_arrays(&mut out),
-            Mixer::Attn(a) => a.push_arrays(&mut out),
-        }
-        self.ffn.push_arrays(&mut out);
+    /// Fine-grained per-layer groups for [`Weights::materialize_groups`] so horizontally fused
+    /// sources drop immediately after their sub-group finishes (SW-7358 AC2).
+    fn push_param_groups(&self, out: &mut Vec<Vec<Array>>) {
+        let mut g_in = vec![self.input_ln.clone()];
         if let Some(block) = &self.routed {
-            block.arrays(&mut out);
+            block.arrays(&mut g_in);
         }
-        out
+        let mut g_out = Vec::new();
+        match &self.mixer {
+            Mixer::Delta(d) => {
+                d.in_proj.push_arrays(&mut g_in);
+                g_in.extend([
+                    d.conv_weight.clone(),
+                    d.a_log.clone(),
+                    d.dt_bias.clone(),
+                    d.norm_weight.clone(),
+                ]);
+                d.out_proj.push_arrays(&mut g_out);
+            }
+            Mixer::Attn(a) => {
+                a.qkv.push_arrays(&mut g_in);
+                g_in.extend([a.q_norm.clone(), a.k_norm.clone()]);
+                a.o_proj.push_arrays(&mut g_out);
+            }
+        }
+        out.push(g_in);
+        if !g_out.is_empty() {
+            out.push(g_out);
+        }
+        let mut g_ffn = vec![self.post_ln.clone()];
+        match &self.ffn {
+            Ffn::Dense(m) => {
+                m.gate_up.push_arrays(&mut g_ffn);
+                out.push(g_ffn);
+                let mut g_down = Vec::new();
+                m.down.push_arrays(&mut g_down);
+                if !g_down.is_empty() {
+                    out.push(g_down);
+                }
+            }
+            Ffn::Moe(m) => {
+                m.push_arrays(&mut g_ffn);
+                out.push(g_ffn);
+            }
+        }
     }
 
     fn forward(
@@ -1035,6 +1998,54 @@ impl DecoderLayer {
         }
         let h = add(x, attention(x)?)?;
         Ok(add(&h, ffn(&h)?)?)
+    }
+
+    fn forward_per_seq(
+        &self,
+        x: &Array,
+        cos: &Array,
+        sin: &Array,
+        caches: &mut [&mut Qwen35Cache],
+        layer_idx: usize,
+    ) -> Result<Array> {
+        if self.routed.is_some() {
+            return Err(Error::Unsupported(
+                "continuous batching does not support SenseNova routed layers".into(),
+            ));
+        }
+        let normed = self.precision.norm(x, &self.input_ln, self.eps)?;
+        let r = match &self.mixer {
+            Mixer::Delta(d) => {
+                let mut slots: Vec<&mut DeltaNetCache> = Vec::with_capacity(caches.len());
+                for c in caches.iter_mut() {
+                    match &mut c.layers[layer_idx] {
+                        Qwen35LayerCache::Delta(slot) => slots.push(slot),
+                        Qwen35LayerCache::Attn(_) => {
+                            return Err(Error::Msg("qwen3_5: cache/mixer type mismatch".into()));
+                        }
+                    }
+                }
+                d.forward_per_seq(&normed, &mut slots)?
+            }
+            Mixer::Attn(a) => {
+                let mut slots: Vec<&mut AttnKv> = Vec::with_capacity(caches.len());
+                for c in caches.iter_mut() {
+                    match &mut c.layers[layer_idx] {
+                        Qwen35LayerCache::Attn(slot) => slots.push(slot),
+                        Qwen35LayerCache::Delta(_) => {
+                            return Err(Error::Msg("qwen3_5: cache/mixer type mismatch".into()));
+                        }
+                    }
+                }
+                a.forward_per_seq(&normed, cos, sin, &mut slots)?
+            }
+        };
+        let h = add(x, r)?;
+        let post = self.ffn.forward(
+            &self.precision.norm(&h, &self.post_ln, self.eps)?,
+            self.precision,
+        )?;
+        Ok(add(&h, &post)?)
     }
 }
 
@@ -1105,6 +2116,10 @@ impl AttnKv {
             kv: self.kv.prefix(len)?,
             tree_mask: None,
         })
+    }
+
+    fn push_raw_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+        self.kv.push_raw_arrays(out);
     }
 }
 
@@ -1489,14 +2504,14 @@ impl Qwen35Cache {
     /// cache a linear decode of the branch would have left (feature SW-F328).
     pub fn commit_tree(&mut self, base: i32, path: &[usize]) -> Result<()> {
         let rows: Vec<i32> = path.iter().map(|&r| r as i32).collect();
-        let last = *path
-            .last()
-            .ok_or_else(|| Error::Msg("commit_tree: empty path".into()))?;
+        if path.is_empty() {
+            return Err(Error::Msg("commit_tree: empty path".into()));
+        }
         let mut kept = Vec::new();
         for l in &mut self.layers {
             match l {
                 Qwen35LayerCache::Delta(c) => {
-                    c.commit_tree(last, rows.len() as i32)?;
+                    c.commit_tree(path)?;
                     if let Some((conv, ssm)) = c.live_state() {
                         kept.extend([conv.clone(), ssm.clone()]);
                     }
@@ -1550,6 +2565,19 @@ impl Qwen35Cache {
                 Qwen35LayerCache::Attn(_) => 0,
             })
             .sum()
+    }
+
+    /// Collect every live DeltaNet array (`conv_state`, `ssm_state`) so callers evaluating a batched
+    /// step can materialize lazy slice tails alongside the output logits.
+    pub(crate) fn push_live_delta_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+        for layer in &self.layers {
+            if let Qwen35LayerCache::Delta(c) = layer {
+                if let Some((conv, ssm)) = c.live_state() {
+                    out.push(conv);
+                    out.push(ssm);
+                }
+            }
+        }
     }
 
     /// The attention layers' K and V block-buffer addresses, in layer order — equal across steps
@@ -1658,6 +2686,13 @@ impl MtpCache {
     pub fn bytes(&self) -> u64 {
         self.layers.iter().map(|a| a.kv.bytes()).sum()
     }
+
+    /// Borrow every predictor layer's raw `(keys, values)` block buffers directly (no slice views).
+    pub(crate) fn push_kv_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+        for layer in &self.layers {
+            layer.push_raw_arrays(out);
+        }
+    }
 }
 
 /// Qwen3.8's optional speculative predictor. Embeddings and the LM head are shared with the target
@@ -1672,7 +2707,7 @@ struct MtpPredictor {
 }
 
 impl MtpPredictor {
-    /// The predictor's own non-layer arrays, then one group per predictor layer (sc-24446).
+    /// The predictor's own non-layer arrays, then fine per-layer groups (sc-24446 / SW-7358).
     fn param_groups(&self) -> Vec<Vec<Array>> {
         let mut head = Vec::new();
         self.fc.push_arrays(&mut head);
@@ -1682,7 +2717,9 @@ impl MtpPredictor {
             self.norm.clone(),
         ]);
         let mut groups = vec![head];
-        groups.extend(self.layers.iter().map(DecoderLayer::arrays));
+        for layer in &self.layers {
+            layer.push_param_groups(&mut groups);
+        }
         groups
     }
 }
@@ -1731,7 +2768,7 @@ impl Qwen35Model {
         }
 
         let mut seen = BTreeSet::new();
-        let mut applied_count = 0usize;
+        let mut prepared = Vec::with_capacity(validated.projections.len());
         for item in &validated.projections {
             if !seen.insert((item.layer, item.projection)) {
                 return Err(Error::Config(format!(
@@ -1792,14 +2829,27 @@ impl Qwen35Model {
                     lora_b.shape()
                 )));
             }
-            let target = self.layers[item.layer].projection_mut(item.projection)?;
-            target.apply_peft_lora(lora_a.clone(), lora_b.clone(), item.scale as f32)?;
-            applied_count += 1;
+            let base_shape = self.layers[item.layer].validate_adapter_target(item.projection)?;
+            if base_shape != [out_features, in_features] {
+                return Err(Error::Config(format!(
+                    "PEFT LoRA shape mismatch: lora_A={:?} lora_B={:?} cannot adapt base projection {base_shape:?}",
+                    lora_a.shape(),
+                    lora_b.shape()
+                )));
+            }
+            prepared.push((
+                item.layer,
+                item.projection,
+                lora_a.clone(),
+                lora_b.clone(),
+                item.scale as f32,
+            ));
         }
 
-        if applied_count != validated.projections.len() {
+        if prepared.len() != validated.projections.len() {
             return Err(Error::Config(format!(
-                "applied {applied_count} LoRA projections, expected {}",
+                "applied {} LoRA projections, expected {}",
+                prepared.len(),
                 validated.projections.len()
             )));
         }
@@ -1812,7 +2862,25 @@ impl Qwen35Model {
             )));
         }
 
+        for (layer, proj, lora_a, lora_b, scale) in prepared {
+            let target = self.layers[layer].projection_mut(proj)?;
+            target.apply_peft_lora(lora_a, lora_b, scale)?;
+        }
+
         Ok(self.adapter_param_groups())
+    }
+
+    /// Clear every installed LoRA adapter and coalesce eligible horizontal projection groups
+    /// back into single fused base weights (`SW-7358`).
+    pub fn clear_qwen_lora_adapter(&mut self) -> Result<()> {
+        let mut to_eval = Vec::new();
+        for layer in &mut self.layers {
+            layer.clear_adapters_and_refuse(&mut to_eval)?;
+        }
+        if !to_eval.is_empty() {
+            MlxExecPolicy::new().materialize_all(&to_eval)?;
+        }
+        Ok(())
     }
 
     /// Load, apply, and materialize a validated PEFT LoRA adapter from disk, releasing lazy source
@@ -1855,21 +2923,33 @@ impl Qwen35Model {
             .collect()
     }
 
-    /// The model's arrays in build order, grouped as load admission prices them (sc-24446): the
-    /// arrays outside the layer stack, then one group per decoder layer, then the MTP predictor's
-    /// own non-layer arrays and one group per predictor layer. [`Weights::materialize_groups`]
-    /// evaluates and releases one group at a time.
+    /// The model's arrays in build order for [`Weights::materialize_groups`]: embeddings (+ final
+    /// norm, plus tied `lm_head` if tied), fine per-layer groups, any MTP groups, and untied
+    /// `lm_head` LAST so every fused-layer transient completes before the untied head allocates.
     pub fn param_groups(&self) -> Vec<Vec<Array>> {
         let mut top = Vec::new();
         self.embed_tokens.push_arrays(&mut top);
         top.push(self.norm.clone());
-        if let Some(head) = &self.lm_head {
-            head.push_arrays(&mut top);
+        if self.cfg.tie_word_embeddings {
+            if let Some(head) = &self.lm_head {
+                head.push_arrays(&mut top);
+            }
         }
         let mut groups = vec![top];
-        groups.extend(self.layers.iter().map(DecoderLayer::arrays));
+        for layer in &self.layers {
+            layer.push_param_groups(&mut groups);
+        }
         if let Some(mtp) = &self.mtp {
             groups.extend(mtp.param_groups());
+        }
+        if !self.cfg.tie_word_embeddings {
+            if let Some(head) = &self.lm_head {
+                let mut tail = Vec::new();
+                head.push_arrays(&mut tail);
+                if !tail.is_empty() {
+                    groups.push(tail);
+                }
+            }
         }
         groups
     }
@@ -2388,6 +3468,98 @@ impl Qwen35Model {
         self.language_head()?.forward(normalized)
     }
 
+    /// Build a quantized draft-only shadow `lm_head` over a dense BF16 target's head (respecting
+    /// `tie_word_embeddings` via `self.language_head()`), returning `Ok(None)` when the decoder is
+    /// already quantized or Prism-packed. Target verification still runs the unmodified dense
+    /// `self.lm_head`, and target quantization guards (`is_quantized()`, `resident_quant()`,
+    /// `apply_qwen_lora_adapter()`) stay untouched (SW-7353 AC2).
+    pub(crate) fn build_draft_shadow_lm_head(
+        &self,
+        precision: core_llm::BlockDraftPrecision,
+    ) -> Result<Option<Projection>> {
+        use mlx_rs::ops::indexing::TryIndexOp;
+        if self.is_quantized() || self.is_prism() {
+            return Ok(None);
+        }
+        let head = self.language_head()?;
+        let dense = match head {
+            Projection::Dense { weight, bias } => Some((weight.clone(), bias.clone())),
+            Projection::Adapted(a) if !a.is_quantized() && a.adapters().is_empty() => {
+                match Projection::from_adaptable_linear(a)? {
+                    Projection::Dense { weight, bias } => Some((weight, bias)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some((weight, bias)) = dense else {
+            return Ok(None);
+        };
+        let shape = weight.shape();
+        if shape.len() != 2 {
+            return Err(Error::Config(format!(
+                "draft shadow lm_head requires a rank-2 weight, got {shape:?}"
+            )));
+        }
+        let (vocab, hidden) = (shape[0] as usize, shape[1] as usize);
+        let group_size = core_llm::BLOCK_DRAFT_GROUP_SIZE as i32;
+        if !hidden.is_multiple_of(group_size as usize) {
+            return Err(Error::Config(format!(
+                "draft shadow lm_head hidden width {hidden} is not divisible by group size {group_size}"
+            )));
+        }
+        let bits = precision.bits() as i32;
+        let chunk_rows = core_llm::BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS.max(1);
+        let exec = MlxExecPolicy::new();
+        let proj = if vocab <= chunk_rows {
+            let p = Projection::load_with_bias(
+                weight.clone(),
+                bias.clone(),
+                Some(QuantSpec {
+                    group_size,
+                    bits,
+                    grid: crate::primitives::projection::QuantGrid::Computed,
+                }),
+            )?;
+            let mut arrs = Vec::new();
+            p.push_arrays(&mut arrs);
+            exec.materialize_all(arrs.iter())?;
+            p
+        } else {
+            let mut w_chunks = Vec::new();
+            let mut s_chunks = Vec::new();
+            let mut b_chunks = Vec::new();
+            for start in (0..vocab).step_by(chunk_rows) {
+                let end = (start + chunk_rows).min(vocab);
+                let slice = weight.try_index((start as i32..end as i32, ..))?;
+                let q =
+                    crate::primitives::QuantizedLinear::quantize(&slice, group_size, bits, None)?;
+                exec.materialize_all([&q.weight, &q.scales, &q.biases])?;
+                w_chunks.push(q.weight);
+                s_chunks.push(q.scales);
+                b_chunks.push(q.biases);
+            }
+            let w_refs: Vec<&Array> = w_chunks.iter().collect();
+            let s_refs: Vec<&Array> = s_chunks.iter().collect();
+            let b_refs: Vec<&Array> = b_chunks.iter().collect();
+            let w_all = concatenate_axis(&w_refs, 0)?;
+            let s_all = concatenate_axis(&s_refs, 0)?;
+            let b_all = concatenate_axis(&b_refs, 0)?;
+            let spec = QuantSpec {
+                group_size,
+                bits,
+                grid: crate::primitives::projection::QuantGrid::Computed,
+            };
+            let compute = s_all.dtype();
+            let p = Projection::from_quantized_with_bias(w_all, s_all, b_all, bias, spec, compute)?;
+            let mut arrs = Vec::new();
+            p.push_arrays(&mut arrs);
+            exec.materialize_all(arrs.iter())?;
+            p
+        };
+        Ok(Some(proj))
+    }
+
     /// Run the decoder over `input_ids` `[B, S]` at sequence `offset`, returning logits for **every**
     /// position `[B, S, vocab]`.
     pub fn forward(
@@ -2455,6 +3627,136 @@ impl Qwen35Model {
         offset: i32,
     ) -> Result<Array> {
         let h = self.hidden(input_ids, cache, offset)?;
+        self.project_last(&h)
+    }
+
+    /// Full-attention layers in the active visit schedule (`16` on Qwen3.6-27B).
+    pub fn full_attention_layers(&self) -> usize {
+        (0..self.cfg.visit_count())
+            .filter(|&i| !self.cfg.is_linear(self.cfg.physical(i)))
+            .count()
+    }
+
+    /// Linear Gated DeltaNet layers in the active visit schedule (`48` on Qwen3.6-27B).
+    pub fn linear_layers(&self) -> usize {
+        self.cfg.visit_count() - self.full_attention_layers()
+    }
+
+    /// Whether this hybrid model supports concurrent continuous batching (`B >= 1`).
+    pub fn is_continuous_capable(&self) -> bool {
+        self.lm_head.is_some() && self.cfg.sensenova_loop.is_none()
+    }
+
+    /// Bytes of persistent recurrent DeltaNet state (SSM `f32` state + conv tail) per linear
+    /// layer multiplied by active linear layers and `states` per layer (no checkpoint ring -> `1`).
+    pub fn recurrent_state_bytes(&self, states: usize) -> Option<u64> {
+        let c = &self.cfg;
+        let linear = u64::try_from(self.linear_layers()).ok()?;
+        let states = u64::try_from(states.max(1)).ok()?;
+        let hv = u64::try_from(c.linear_num_value_heads).ok()?;
+        let dv = u64::try_from(c.linear_value_head_dim).ok()?;
+        let dk = u64::try_from(c.linear_key_head_dim).ok()?;
+        let hk = u64::try_from(c.linear_num_key_heads).ok()?;
+        let conv_tail = u64::try_from(c.linear_conv_kernel_dim.max(1) - 1).ok()?;
+        let conv_dim = hk
+            .checked_mul(dk)?
+            .checked_mul(2)?
+            .checked_add(hv.checked_mul(dv)?)?;
+        let conv_elem = crate::primitives::nn::dtype_bytes(self.compute_dtype());
+        let ssm_bytes = hv.checked_mul(dv)?.checked_mul(dk)?.checked_mul(4)?;
+        let conv_bytes = conv_tail.checked_mul(conv_dim)?.checked_mul(conv_elem)?;
+        linear
+            .checked_mul(states)?
+            .checked_mul(ssm_bytes.checked_add(conv_bytes)?)
+    }
+
+    /// Bytes retained per active tree verification pass for compact branch replay (`SW-7354`):
+    /// per linear layer, `[K - 1 + tree_rows + 1, conv_dim]` conv input + `(k, v, g, beta)`
+    /// rank-1 vectors for `tree_rows + 1` physical rows (`~47 MiB` on 27B at `tree_rows = 16`,
+    /// replacing `~2.45 GiB` of `[R, Hv, Dv, Dk]` SSM states). `None` on overflow.
+    pub fn tree_replay_bytes(&self, tree_rows: usize) -> Option<u64> {
+        let c = &self.cfg;
+        let n = |v: i32| u64::try_from(v).ok();
+        let linear = u64::try_from(self.linear_layers()).ok()?;
+        let rows = u64::try_from(tree_rows).ok()?.checked_add(1)?;
+        let hk = n(c.linear_num_key_heads)?;
+        let dk = n(c.linear_key_head_dim)?;
+        let hv = n(c.linear_num_value_heads)?;
+        let dv = n(c.linear_value_head_dim)?;
+        let conv_tail = n(c.linear_conv_kernel_dim.max(1) - 1)?;
+        let conv_dim = hk
+            .checked_mul(dk)?
+            .checked_mul(2)?
+            .checked_add(hv.checked_mul(dv)?)?;
+        let conv_elem = crate::primitives::nn::dtype_bytes(self.compute_dtype());
+        let cat_bytes = conv_tail
+            .checked_add(rows)?
+            .checked_mul(conv_dim)?
+            .checked_mul(conv_elem)?;
+        let k_bytes = rows.checked_mul(hk)?.checked_mul(dk)?.checked_mul(4)?;
+        let v_bytes = rows.checked_mul(hv)?.checked_mul(dv)?.checked_mul(4)?;
+        let gates_bytes = rows.checked_mul(hv)?.checked_mul(8)?; // g + beta (f32 each)
+        linear.checked_mul(
+            cat_bytes
+                .checked_add(k_bytes)?
+                .checked_add(v_bytes)?
+                .checked_add(gates_bytes)?,
+        )
+    }
+
+    /// Batched forward over `[B, S]` token ids with independent per-sequence [`Qwen35Cache`]s and
+    /// explicit RoPE positions `[B * S]` (in row-major `[batch, seq]` order), returning `[B, vocab]`.
+    pub fn decode_logits_per_seq(
+        &self,
+        input_ids: &Array,
+        caches: &mut [&mut Qwen35Cache],
+        positions: &[i32],
+    ) -> Result<Array> {
+        if !self.is_continuous_capable() {
+            return Err(Error::Unsupported(
+                "decode_logits_per_seq is unavailable for headless or SenseNova Loop Qwen3.5 models"
+                    .into(),
+            ));
+        }
+        let sh = input_ids.shape();
+        if sh.len() != 2 || sh[0] <= 0 || sh[1] <= 0 {
+            return Err(Error::Msg(format!(
+                "decode_logits_per_seq: expected non-empty [b, s], got {sh:?}"
+            )));
+        }
+        let (b, s) = (sh[0], sh[1]);
+        if caches.len() != b as usize {
+            return Err(Error::Msg(format!(
+                "decode_logits_per_seq: {} caches for a batch of {b}",
+                caches.len()
+            )));
+        }
+        if positions.len() != (b * s) as usize {
+            return Err(Error::Msg(format!(
+                "decode_logits_per_seq: {} positions for a {b}x{s} step",
+                positions.len()
+            )));
+        }
+        for c in caches.iter_mut() {
+            c.check_plan(&self.cfg)?;
+            if c.tree_bytes() > 0 {
+                return Err(Error::Unsupported(
+                    "decode_logits_per_seq does not run on caches with an active tree verify"
+                        .into(),
+                ));
+            }
+            c.close_checkpoints();
+        }
+        let dtype = compute();
+        let mut h = self.embed_tokens.forward(input_ids)?.as_dtype(dtype)?;
+        let (cos, sin) = self.rope.cos_sin_at(positions, dtype)?;
+        let rd = self.rope.dim();
+        let cos = cos.reshape(&[b, s, rd])?;
+        let sin = sin.reshape(&[b, s, rd])?;
+        for i in 0..self.cfg.visit_count() {
+            let physical = self.cfg.physical(i);
+            h = self.layers[physical].forward_per_seq(&h, &cos, &sin, caches, i)?;
+        }
         self.project_last(&h)
     }
 
@@ -2877,12 +4179,15 @@ impl Qwen35Model {
                 // conv1d.weight is [conv_dim, 1, K] (HF) → squeeze the singleton to [conv_dim, K].
                 let conv_weight = req(lp("linear_attn.conv1d.weight"))?
                     .reshape(&[conv_dim, cfg.linear_conv_kernel_dim])?;
+                let in_proj = DeltaInProj::from_parts([
+                    proj_q(lp("linear_attn.in_proj_qkv.weight"))?,
+                    proj_q(lp("linear_attn.in_proj_z.weight"))?,
+                    proj_dense(lp("linear_attn.in_proj_a.weight"))?,
+                    proj_dense(lp("linear_attn.in_proj_b.weight"))?,
+                ])?;
                 Mixer::Delta(GatedDeltaNet {
                     precision,
-                    in_proj_qkv: proj_q(lp("linear_attn.in_proj_qkv.weight"))?,
-                    in_proj_z: proj_q(lp("linear_attn.in_proj_z.weight"))?,
-                    in_proj_a: proj_dense(lp("linear_attn.in_proj_a.weight"))?,
-                    in_proj_b: proj_dense(lp("linear_attn.in_proj_b.weight"))?,
+                    in_proj,
                     conv_weight,
                     // HF's BF16 loader narrows these source FP32 tensors to their
                     // initialized module dtype. compute_g widens them for the decay.
@@ -2894,18 +4199,20 @@ impl Qwen35Model {
                     num_v_heads: cfg.linear_num_value_heads,
                     head_k_dim: cfg.linear_key_head_dim,
                     head_v_dim: cfg.linear_value_head_dim,
-                    key_dim,
                     value_dim,
                     conv_dim,
                     conv_kernel: cfg.linear_conv_kernel_dim,
                     eps,
                 })
             } else {
+                let qkv = HorizGroup::from_parts([
+                    proj_q(lp("self_attn.q_proj.weight"))?,
+                    proj_q(lp("self_attn.k_proj.weight"))?,
+                    proj_q(lp("self_attn.v_proj.weight"))?,
+                ])?;
                 Mixer::Attn(Qwen35Attention {
                     precision,
-                    q_proj: proj_q(lp("self_attn.q_proj.weight"))?,
-                    k_proj: proj_q(lp("self_attn.k_proj.weight"))?,
-                    v_proj: proj_q(lp("self_attn.v_proj.weight"))?,
+                    qkv,
                     o_proj: proj_q(lp("self_attn.o_proj.weight"))?,
                     q_norm: norm_w(lp("self_attn.q_norm.weight"))?,
                     k_norm: norm_w(lp("self_attn.k_norm.weight"))?,
@@ -3021,9 +4328,12 @@ fn build_ffn(
     let lp = |s: &str| format!("{lp}{s}");
     let req = |key: String| -> Result<Array> { Ok(w.require(&key)?.as_dtype(compute())?) };
     let Some(moe) = &cfg.moe else {
+        let gate_up = HorizGroup::from_parts([
+            proj_q(lp("mlp.gate_proj.weight"))?,
+            proj_q(lp("mlp.up_proj.weight"))?,
+        ])?;
         return Ok(Ffn::Dense(Mlp {
-            gate: proj_q(lp("mlp.gate_proj.weight"))?,
-            up: proj_q(lp("mlp.up_proj.weight"))?,
+            gate_up,
             down: proj_q(lp("mlp.down_proj.weight"))?,
         }));
     };
@@ -3220,9 +4530,11 @@ fn build_mtp_predictor(
         post_ln: norm(lp("post_attention_layernorm.weight"))?,
         mixer: Mixer::Attn(Qwen35Attention {
             precision: PrecisionProfile::Native,
-            q_proj: proj(lp("self_attn.q_proj.weight"))?,
-            k_proj: proj(lp("self_attn.k_proj.weight"))?,
-            v_proj: proj(lp("self_attn.v_proj.weight"))?,
+            qkv: HorizGroup::from_parts([
+                proj(lp("self_attn.q_proj.weight"))?,
+                proj(lp("self_attn.k_proj.weight"))?,
+                proj(lp("self_attn.v_proj.weight"))?,
+            ])?,
             o_proj: proj(lp("self_attn.o_proj.weight"))?,
             q_norm: norm(lp("self_attn.q_norm.weight"))?,
             k_norm: norm(lp("self_attn.k_norm.weight"))?,

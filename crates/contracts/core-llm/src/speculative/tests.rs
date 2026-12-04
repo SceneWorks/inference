@@ -9,6 +9,7 @@ const DEPTHS: crate::RecommendedDepths = crate::RecommendedDepths {
     prompt_lookup: 4,
     draft_model: 4,
     block_draft: 4,
+    block_draft_bf16: 8,
 };
 
 /// E5: the shared advertisements recommend the depth of the defaults-table row they are handed
@@ -21,6 +22,7 @@ fn the_advertised_recommended_depth_is_the_rows() {
         prompt_lookup: 6,
         draft_model: 5,
         block_draft: 3,
+        block_draft_bf16: 10,
     };
     assert_eq!(prompt_lookup_capabilities(8, &row).recommended_depth, 6);
     assert_eq!(prompt_lookup_capabilities(8, &DEPTHS).recommended_depth, 4);
@@ -1572,17 +1574,18 @@ fn auto_prefers_a_block_draft_only_when_asked() {
         resolve_speculative_with(Speculative::Auto, &lookup_only, true).plan,
         run(SpeculativeProposer::PromptLookup, 2)
     );
-    // Only MLX's quantized tiers prefer a block draft; every other backend and tier keeps MTP.
+    // MLX quantized tiers and Candle/CUDA BF16 DFlash2 (run 47280977455) prefer a block draft;
+    // every other backend and tier keeps MTP.
     for backend in DecodeBackend::ALL {
         for format in BlockDraftFormat::ALL {
             for tier in ["q4", "q8", "bf16"] {
                 let prefer =
                     auto_block_draft_decision(backend, format, tier).is_some_and(|d| d.prefer);
-                assert_eq!(
-                    prefer,
-                    backend == DecodeBackend::Mlx && tier != "bf16",
-                    "{backend:?} {format:?} {tier}"
-                );
+                let expected = (backend == DecodeBackend::Mlx && tier != "bf16")
+                    || (backend == DecodeBackend::CandleCuda
+                        && format == BlockDraftFormat::DFlash2
+                        && tier == "bf16");
+                assert_eq!(prefer, expected, "{backend:?} {format:?} {tier}");
             }
         }
     }
@@ -1624,17 +1627,24 @@ fn auto_block_draft_decisions_record_the_mlx_campaign() {
         assert!(d.reason.contains("44587316639"), "{}", d.reason);
         assert!(d.reason.contains(numbers), "{}", d.reason);
     }
-    // No bf16 target was measured on MLX.
+    // SW-7353: bf16 cells are explicitly tracked alongside q4/q8, remaining non-preferred while
+    // live real-weight bf16 benchmark verification against MTP is pending.
     for format in BlockDraftFormat::ALL {
-        assert_eq!(
-            auto_block_draft_decision(DecodeBackend::Mlx, format, "bf16"),
-            None
-        );
+        let d = auto_block_draft_decision(DecodeBackend::Mlx, format, "bf16")
+            .unwrap_or_else(|| panic!("MLX {format:?} bf16 is recorded"));
+        assert!(!d.prefer, "pending live bf16 campaign");
+        assert!(d.reason.contains("SW-7353"), "{}", d.reason);
+        assert!(d.reason.contains("pending"), "{}", d.reason);
     }
-    // Exactly the four CUDA and four MLX entries; the CUDA ones never prefer.
-    assert_eq!(AUTO_BLOCK_DRAFT_DECISIONS.len(), 8);
+    // Six CUDA (q4, q8, bf16) and six MLX (q4, q8, bf16) entries; MLX quantized tiers and
+    // Candle/CUDA BF16 DFlash2 (run 47280977455) prefer.
+    assert_eq!(AUTO_BLOCK_DRAFT_DECISIONS.len(), 12);
     for d in AUTO_BLOCK_DRAFT_DECISIONS {
-        assert_eq!(d.prefer, d.backend == DecodeBackend::Mlx, "{d:?}");
+        let expected = (d.backend == DecodeBackend::Mlx && d.tier != "bf16")
+            || (d.backend == DecodeBackend::CandleCuda
+                && d.format == BlockDraftFormat::DFlash2
+                && d.tier == "bf16");
+        assert_eq!(d.prefer, expected, "{d:?}");
     }
 }
 
@@ -1653,9 +1663,38 @@ fn auto_block_draft_decisions_record_the_cuda_campaign() {
         assert!(d.reason.contains("44516873473"), "{}", d.reason);
         assert!(d.reason.contains(numbers), "{}", d.reason);
     }
-    // Unmeasured pairs have no entry: CUDA bf16, the other Candle devices.
+    let dflash_bf16 =
+        auto_block_draft_decision(DecodeBackend::CandleCuda, BlockDraftFormat::DFlash2, "bf16")
+            .expect("CUDA DFlash2 bf16 is recorded");
+    assert!(
+        dflash_bf16.prefer,
+        "CUDA DFlash2 bf16 beats MTP on every prompt in run 47280977455"
+    );
+    assert!(
+        dflash_bf16.reason.contains("47280977455"),
+        "{}",
+        dflash_bf16.reason
+    );
+
+    let dspine_bf16 =
+        auto_block_draft_decision(DecodeBackend::CandleCuda, BlockDraftFormat::DSpine, "bf16")
+            .expect("CUDA DSpine bf16 is recorded");
+    assert!(
+        !dspine_bf16.prefer,
+        "pending live CUDA DSpine bf16 benchmark"
+    );
+    assert!(
+        dspine_bf16.reason.contains("SW-7353"),
+        "{}",
+        dspine_bf16.reason
+    );
+    // Unmeasured backends/tiers still have no entry.
     assert_eq!(
-        auto_block_draft_decision(DecodeBackend::CandleCuda, BlockDraftFormat::DFlash2, "bf16"),
+        auto_block_draft_decision(
+            DecodeBackend::CandleCuda,
+            BlockDraftFormat::DFlash2,
+            "nvfp4"
+        ),
         None
     );
     assert_eq!(

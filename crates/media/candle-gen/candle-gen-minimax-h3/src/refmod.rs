@@ -3,7 +3,9 @@
 //! `mlx_gen_minimax_h3::refmod`.
 //!
 //! It loads the H3 video VAE's **encode half only** ([`MiniMaxH3VideoVae::load_encode_only`], the
-//! 118 `encoder.*` / `quant_conv.*` tensors) — no DiT, no text encoder. Everything but the VAE
+//! 118 `encoder.*` / `quant_conv.*` tensors) — no DiT, no text encoder — from a MiniMax-H3 snapshot
+//! (`vae/`) or a MiniMax-H3-Image one (`vae_diffusers/`, the byte-identical encoder;
+//! [`refmod_vae_folder`]). Everything but the VAE
 //! arithmetic is the shared gen-core pipeline ([`run_extraction`]): the request is planned against
 //! this VAE's geometry ([`encoder_geometry`]), and each planned source is prepared
 //! ([`gen_core_h3::h3_refmod::prepare_planned_frames`]), encoded as one clip to its posterior
@@ -24,7 +26,7 @@
 //! (SW-6062).
 //!
 //! **Admission (SW-6062).** While the VAE is resident the extractor reports its checkpoint weight
-//! facts ([`RefModExtractor::checkpoint_weight_facts_by_source`]): the `vae/` shards as the source
+//! facts ([`RefModExtractor::checkpoint_weight_facts_by_source`]): the VAE shards as the source
 //! and the encode half, at the load dtype, as resident ([`snapshot_weight_facts`]). Nothing is
 //! reported while the VAE is not resident.
 //!
@@ -46,6 +48,7 @@ use candle_gen::gen_core::CheckpointWeightFacts;
 use candle_gen::gen_core::Error as GenCoreError;
 use candle_gen::gen_core::{LoadPhase, LoadSpec, Precision, Progress, WeightsSource};
 use candle_gen::{CandleError, Result};
+use gen_core_h3::h3_refmod::refmod_vae_folder;
 
 use crate::vae::MiniMaxH3VideoVae;
 
@@ -86,7 +89,7 @@ pub struct MiniMaxH3RefModExtractor {
 }
 
 impl MiniMaxH3RefModExtractor {
-    /// An extractor reading the encode half from snapshot `root`'s `vae/` onto `device` at
+    /// An extractor reading the encode half from snapshot `root`'s VAE folder onto `device` at
     /// `dtype` ([`MiniMaxH3VideoVae::load_encode_only`]). Weights-free until the first extraction.
     pub fn from_snapshot(root: PathBuf, device: Device, dtype: DType) -> Self {
         Self::with_vae_and_facts_loader(device, move |device| {
@@ -109,7 +112,7 @@ impl MiniMaxH3RefModExtractor {
     }
 
     /// [`Self::with_vae_loader`] whose `load` also returns the loaded VAE's checkpoint weight facts
-    /// (what [`Self::from_snapshot`] computes from the snapshot's `vae/` shards).
+    /// (what [`Self::from_snapshot`] computes from the snapshot's VAE shards).
     #[doc(hidden)]
     pub fn with_vae_and_facts_loader(
         device: Device,
@@ -175,9 +178,11 @@ impl Drop for MiniMaxH3RefModExtractor {
 /// report, not part of the load: if they cannot be computed (an unreadable shard header) this logs
 /// a warning and returns none, so admission falls back rather than the extraction failing.
 pub fn snapshot_weight_facts(root: &std::path::Path, dtype: DType) -> Vec<CheckpointWeightFacts> {
-    let facts = component_shards(&root.join("vae")).and_then(|shards| {
-        encoder_weight_facts(&shards, &ENCODE_HALF_PREFIXES, dtype.size_in_bytes())
-    });
+    let facts = refmod_vae_folder(root)
+        .and_then(|folder| component_shards(&root.join(folder.name())))
+        .and_then(|shards| {
+            encoder_weight_facts(&shards, &ENCODE_HALF_PREFIXES, dtype.size_in_bytes())
+        });
     facts.unwrap_or_else(|e| {
         tracing::warn!(
             "{REFMOD_EXTRACTOR_ID}: the resident VAE's weight facts are unavailable ({e}); \
@@ -187,16 +192,16 @@ pub fn snapshot_weight_facts(root: &std::path::Path, dtype: DType) -> Vec<Checkp
     })
 }
 
-/// Load from the same `MiniMaxAI/MiniMax-H3` snapshot root the generator uses. Only `vae/` is
-/// required; the generator's staged-component keys are accepted (and ignored) so a caller can hand
-/// the generator's own [`LoadSpec`].
+/// Load from the snapshot root the MiniMax-H3 or the MiniMax-H3-Image generator uses. Only the VAE
+/// folder is required ([`refmod_vae_folder`]); the generator's staged-component keys are accepted
+/// (and ignored) so a caller can hand the generator's own [`LoadSpec`].
 pub fn load_refmod_extractor(spec: &LoadSpec) -> Result<Box<dyn RefModExtractor>> {
     let root = match &spec.weights {
         WeightsSource::Dir(p) => p.clone(),
         WeightsSource::File(_) => {
             return Err(CandleError::Msg(format!(
-                "{REFMOD_EXTRACTOR_ID}: expected a MiniMax-H3 snapshot directory (the dir holding \
-                 `vae/`), not a single file"
+                "{REFMOD_EXTRACTOR_ID}: expected a MiniMax-H3 or MiniMax-H3-Image snapshot \
+                 directory (the dir holding `vae/` or `vae_diffusers/`), not a single file"
             )))
         }
     };
@@ -209,14 +214,7 @@ pub fn load_refmod_extractor(spec: &LoadSpec) -> Result<Box<dyn RefModExtractor>
         ],
         REFMOD_EXTRACTOR_ID,
     )?;
-    let config = root.join("vae").join("config.json");
-    if !config.is_file() {
-        return Err(CandleError::Msg(format!(
-            "{REFMOD_EXTRACTOR_ID}: missing {} — RefMod extraction reads the H3 video VAE's encode \
-             half from the snapshot's `vae/`",
-            config.display()
-        )));
-    }
+    refmod_vae_folder(&root)?;
     let dtype = match spec.precision {
         Precision::Fp32 => DType::F32,
         _ => DType::BF16,
@@ -357,7 +355,7 @@ impl RefModExtractor for MiniMaxH3RefModExtractor {
         self.vae.primary_weight_facts()
     }
 
-    /// One entry per `vae/` shard holding encode-half tensors, while the VAE is resident.
+    /// One entry per VAE shard holding encode-half tensors, while the VAE is resident.
     fn checkpoint_weight_facts_by_source(&self) -> Vec<CheckpointWeightFacts> {
         self.vae.weight_facts()
     }
@@ -432,6 +430,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let vae = tmp.path().join("vae");
         std::fs::create_dir_all(&vae).unwrap();
+        std::fs::write(vae.join("config.json"), "{}").unwrap();
         let tensors: Vec<(String, Vec<usize>)> = vec![
             ("encoder.conv_in.weight".into(), vec![4, 3]),
             ("encoder.conv_in.bias".into(), vec![4]),
@@ -468,6 +467,22 @@ mod tests {
             assert_eq!(facts[0].source().tensor_count, tensors.len());
         }
 
+        // SW-7370: the same shard in an H3-Image snapshot's `vae_diffusers/` reports the same facts.
+        let image = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(image.path().join("vae_diffusers")).unwrap();
+        for file in ["config.json", "diffusion_pytorch_model.safetensors"] {
+            std::fs::copy(
+                vae.join(file),
+                image.path().join("vae_diffusers").join(file),
+            )
+            .unwrap();
+        }
+        let [video, image] =
+            [tmp.path(), image.path()].map(|root| snapshot_weight_facts(root, DType::BF16));
+        assert_eq!(image.len(), 1);
+        assert_eq!(image[0].receipt(), video[0].receipt());
+        assert_eq!(image[0].source(), video[0].source());
+
         std::fs::write(vae.join("z_broken.safetensors"), b"not a safetensors file").unwrap();
         assert!(snapshot_weight_facts(tmp.path(), DType::BF16).is_empty());
         assert!(snapshot_weight_facts(&tmp.path().join("missing"), DType::BF16).is_empty());
@@ -483,19 +498,28 @@ mod tests {
         assert!(!d.mac_only);
     }
 
+    /// SW-7370: a MiniMax-H3 snapshot's `vae/` or a MiniMax-H3-Image snapshot's `vae_diffusers/` is
+    /// enough; with neither, the error names both.
     #[test]
-    fn load_requires_a_snapshot_with_vae() {
+    fn load_requires_a_snapshot_with_either_vae_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let spec = LoadSpec::new(WeightsSource::Dir(tmp.path().to_path_buf()));
         let e = load_refmod_extractor(&spec).err().unwrap().to_string();
-        assert!(e.contains("vae"), "{e}");
+        assert!(
+            e.contains("vae/config.json") && e.contains("vae_diffusers/config.json"),
+            "{e}"
+        );
         let file = LoadSpec::new(WeightsSource::File(tmp.path().join("x.safetensors")));
         assert!(load_refmod_extractor(&file).is_err());
-        std::fs::create_dir_all(tmp.path().join("vae")).unwrap();
-        std::fs::write(tmp.path().join("vae/config.json"), "{}").unwrap();
-        // Loading is weights-free: the VAE loads on the first extraction, not here.
-        let x = load_refmod_extractor(&spec).unwrap();
-        assert_eq!(x.descriptor().id, REFMOD_EXTRACTOR_ID);
+        for folder in ["vae", "vae_diffusers"] {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(tmp.path().join(folder)).unwrap();
+            std::fs::write(tmp.path().join(folder).join("config.json"), "{}").unwrap();
+            // Loading is weights-free: the VAE loads on the first extraction, not here.
+            let spec = LoadSpec::new(WeightsSource::Dir(tmp.path().to_path_buf()));
+            let x = load_refmod_extractor(&spec).unwrap();
+            assert_eq!(x.descriptor().id, REFMOD_EXTRACTOR_ID);
+        }
     }
 
     #[test]

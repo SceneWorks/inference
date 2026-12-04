@@ -312,6 +312,12 @@
         "reader-binding"
       ]
     },
+    "candle-gen-minimax-h3::vae::MiniMaxH3VideoVae::load_encode_only/configuration": {
+      "role": "configuration",
+      "grades": [
+        "reader-binding"
+      ]
+    },
     "candle-gen-mochi::config::MochiVaeConfig::from_model_dir/configuration": {
       "role": "configuration",
       "grades": [

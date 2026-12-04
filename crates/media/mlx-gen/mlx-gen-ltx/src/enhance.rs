@@ -541,9 +541,9 @@ fn gemma4_generation(cfg: &EnhanceConfig) -> GenerationConfig {
 /// image prefills enter after the caller's vision splice and bypass it. The returned run carries
 /// the engine's [`DecodeReport`] with the prefix cache's part filled in.
 ///
-/// The no-repeat mask is host state that the next draw reads, so the engine draws on the host
-/// (`sampler = host:constraint`) and does not pipeline: a look-ahead draw would need the mask
-/// advanced by a token the host has not read yet.
+/// The no-repeat mask is host state that the next draw reads, so the engine draws on the device
+/// (`sampler = device`) via packed bitmasks and does not pipeline: a look-ahead draw would need
+/// the mask advanced by a token the host has not read yet.
 fn decode_gemma4(
     gemma: &CausalLm,
     prefill: Gemma4EnhancePrefill,
@@ -1075,7 +1075,7 @@ mod tests {
             );
             let report = &run.report;
             assert_eq!(report.proposer, mlx_llm::core_llm::ProposerKind::None);
-            assert_eq!(report.sampler, "host:constraint");
+            assert_eq!(report.sampler, "device");
             assert_eq!(report.prefix_cache.path, expected_path, "turn {turn}");
             assert_eq!(
                 report.prefix_hit_tokens > 0,
@@ -1186,7 +1186,7 @@ mod tests {
         .expect("engine");
         assert!(reference.len() >= 8, "non-trivial run: {reference:?}");
         assert_eq!(run.output.tokens, reference);
-        assert_eq!(run.report.sampler, "host:constraint");
+        assert_eq!(run.report.sampler, "device");
         crate::model_inference_device::record_model_inference_device();
         println!("\nMODEL_INFERENCE_BODY_COMPLETED enhance::tests::gemma4_constrained_stochastic_engine_run_matches_the_plain_loop");
     }

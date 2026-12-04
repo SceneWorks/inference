@@ -57,6 +57,7 @@ use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu};
 use crate::primitives::nn::{
     embed, gelu, rms_norm, rms_norm_residual, rms_norm_unscaled, soft_cap, swiglu,
 };
+use crate::primitives::paged_kv_cache::ThroughputGather;
 use crate::primitives::projection::{
     infer_mlx_affine_geometry, KvProjection, Projection, ProjectionFormat, QuantSpec,
     QuantizedMode, WeightCensus,
@@ -145,12 +146,13 @@ pub(crate) fn quantizes_layer_tensor(suffix: &str) -> bool {
 }
 
 /// The debug half of [`quantizes_layer_tensor`]'s contract: a layer tensor the loader stores in a
-/// requested `format` must be one admission priced.
+/// requested `format` must be one admission priced. The head is no layer tensor: admission prices
+/// it by [`head_source_key`].
 fn debug_assert_priced(key: &str, format: Option<&ProjectionFormat>) {
     debug_assert!(
         format.is_none()
             || super::split_layer_key(key)
-                .is_some_and(|(_, _, suffix)| quantizes_layer_tensor(suffix)),
+                .is_none_or(|(_, _, suffix)| quantizes_layer_tensor(suffix)),
         "`{key}` is quantized on load but `quantizes_layer_tensor` does not price it"
     );
 }
@@ -301,6 +303,17 @@ pub(crate) fn decoder_root(
 ) -> String {
     resolve_checkpoint_layout_from_keys(has_key, prefix, cfg, &EncoderLoadOptions::full())
         .layers_root
+}
+
+/// The checkpoint tensor a full load builds the LM head from — the embedding under a tied head —
+/// by the loader's own layout, for load admission.
+pub(crate) fn head_source_key(cfg: &ModelConfig, has_key: impl Fn(&str) -> bool) -> String {
+    let layout = resolve_checkpoint_layout_from_keys(has_key, "", cfg, &EncoderLoadOptions::full());
+    if cfg.tie_word_embeddings {
+        layout.embed_key
+    } else {
+        layout.head_key
+    }
 }
 
 /// Resolve `(weight_dtype, compute_dtype)` from `base_dtype` and [`ComputePrecision`].
@@ -1825,6 +1838,22 @@ impl CausalLm {
 
     fn require_causal_capable(&self, entrypoint: &str) -> Result<()> {
         check_causal_entrypoint_for_config(&self.cfg, entrypoint)
+    }
+
+    /// Whether this decoder supports [`Self::decode_logits_per_seq`] continuous batching.
+    pub fn is_continuous_capable(&self) -> bool {
+        let Stack::Resident(layers) = &self.stack else {
+            return false;
+        };
+        self.lm_head.is_some()
+            && !self.cfg.is_gemma4()
+            && !self.cfg.architecture.is_gemma3()
+            && !self.kv_sharing
+            && !is_bidirectional_all_config(&self.cfg)
+            && !self.cfg.is_mla()
+            && layers
+                .iter()
+                .all(|l| matches!(&l.attn, Attention::Gqa(a) if a.sliding_window.is_none()))
     }
 
     /// The device the model lives on.
@@ -3744,72 +3773,6 @@ impl crate::models::VlmDecode for CausalLm {
             visual_pos_mask,
             deepstack,
         )
-    }
-}
-
-/// The per-step plan for the continuous `Throughput` decode's **batched** paged attention (stories
-/// 7453 + 7467): the single gather index over every active sequence's pooled token slots, the matching
-/// fused-write slot index, and the cumulative key offsets the varlen kernel (and the eager fallback's
-/// per-sequence split) read. Built once per step — block tables do not change across layers — and
-/// reused by every layer's `forward_per_seq`.
-struct ThroughputGather {
-    /// Concatenated per-sequence token slots `[Σ lₖ]` (u32) — the one `index_select` index over the
-    /// shared pool's per-layer KV tensor.
-    index: Tensor,
-    /// The fused-write target-slot index `[Σ s, n_kv_heads, head_dim]` (story 7467): each sequence's
-    /// newly-reserved slots (in batch order) broadcast across the head/dim columns, so one
-    /// [`BlockPool::scatter_write`](crate::primitives::BlockPool::scatter_write) lands this step's whole
-    /// batch of new K/V in place — the write-side analogue of `index`.
-    write_index: Tensor,
-    /// Cumulative key offsets `[b + 1]`: sequence `i` owns gathered rows `cu_k[i] .. cu_k[i+1]`.
-    cu_k: Vec<u32>,
-    /// Longest cached key run (the varlen kernel's `max_k`). Only the `flash-attn` varlen path reads
-    /// it; the eager fallback splits by `cu_k` and never needs it.
-    #[cfg_attr(not(feature = "flash-attn"), allow(dead_code))]
-    max_k: usize,
-}
-
-impl ThroughputGather {
-    /// Concatenate every sequence's pooled token slots (in batch order) into the one gather index and
-    /// the matching fused-write index, with the cumulative key offsets. `n_kv_heads`/`head_dim` size the
-    /// write index's broadcast columns (the GQA values, uniform across the Throughput-eligible layers).
-    /// The caches must already have reserved this step's positions.
-    fn build(
-        caches: &[&mut PagedKvCache],
-        n_kv_heads: usize,
-        head_dim: usize,
-        device: &Device,
-    ) -> Result<Self> {
-        let cols = n_kv_heads * head_dim;
-        let mut index: Vec<u32> = Vec::new();
-        // The write index repeats each new-token slot across the `cols` head/dim columns the scatter
-        // preserves (`scatter_set` needs the index shaped exactly like its source).
-        let mut wslots: Vec<u32> = Vec::new();
-        let mut cu_k = Vec::with_capacity(caches.len() + 1);
-        cu_k.push(0u32);
-        let mut acc = 0u32;
-        let mut max_k = 0usize;
-        for c in caches.iter() {
-            let ts = c.token_slots();
-            index.extend_from_slice(ts);
-            acc += ts.len() as u32;
-            cu_k.push(acc);
-            max_k = max_k.max(ts.len());
-            for &slot in c.new_token_slots() {
-                for _ in 0..cols {
-                    wslots.push(slot);
-                }
-            }
-        }
-        let total_new = wslots.len() / cols;
-        let index = Tensor::from_vec(index, (acc as usize,), device)?;
-        let write_index = Tensor::from_vec(wslots, (total_new, n_kv_heads, head_dim), device)?;
-        Ok(Self {
-            index,
-            write_index,
-            cu_k,
-            max_k,
-        })
     }
 }
 

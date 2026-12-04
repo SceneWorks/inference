@@ -1093,10 +1093,26 @@ impl ImageDenoiser {
         cancel: &mlx_gen::CancelFlag,
         on_step: &mut dyn FnMut(usize),
     ) -> Result<Array> {
+        self.denoise_with_step_curve(sampler, pag, image_seed, noise_rows, None, cancel, on_step)
+    }
+
+    /// [`Self::denoise_with_pag`] under a denoising-step curve (SW-7368): every evaluation packs the
+    /// reference rows `step_rows` gives its step in place of `noise_rows`' own. `None` packs those.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_with_step_curve(
+        &self,
+        sampler: &H3ImageSampler,
+        pag: Option<&mlx_gen::gen_core::PagResolved>,
+        image_seed: u64,
+        noise_rows: &Array,
+        step_rows: Option<gen_core_h3::h3_image_refmod::H3ImageStepRows<Array>>,
+        cancel: &mlx_gen::CancelFlag,
+        on_step: &mut dyn FnMut(usize),
+    ) -> Result<Array> {
         let num_steps = self.num_steps();
         let driver = crate::drivers::MlxH3ImageDriver::new(
             "mlx_h3_image",
-            self,
+            crate::step_curve::StepCurveImageForward::new(self, step_rows),
             *sampler,
             pag.map(std::borrow::Cow::Borrowed),
             image_seed,

@@ -159,6 +159,89 @@ fn a_reused_sampler_resets_its_generated_only_presence_boundary() {
     assert_eq!(config.sampling.presence_penalty_prompt_len, 0);
 }
 
+#[test]
+fn device_greedy_drafts_combine_readback_and_stop_counting_at_stop_token() {
+    let mut cfg = greedy(8);
+    cfg.stop_tokens = vec![2];
+    let mut sampler = MlxSampler::from_config(&cfg);
+    // 4 rows (`[1, 4, 4]`), argmaxes are `[1, 2, 3, 0]`.
+    let logits = Array::from_slice(
+        &[
+            0.0f32, 9.0, 0.0, 0.0, // row 0 -> 1
+            0.0, 0.0, 9.0, 0.0, // row 1 -> 2 (stop)
+            0.0, 0.0, 0.0, 9.0, // row 2 -> 3
+            9.0, 0.0, 0.0, 0.0, // row 3 -> 0
+        ],
+        &[1, 4, 4],
+    );
+    // Device draft chain contains stop token `2` at index 1 followed by `3` (which must be trimmed).
+    let dev_drafts = Drafts::Device(Array::from_slice(&[1i32, 2, 3], &[1, 3]));
+    let before = host_transfers();
+    let (ids, decision) = decide_with_drafts(
+        &logits,
+        &dev_drafts,
+        &[],
+        &[],
+        &[],
+        &cfg,
+        &mut sampler,
+        None,
+    )
+    .unwrap();
+    let xfer = host_transfers().since(before);
+    assert_eq!(
+        xfer.reads, 1,
+        "argmax_rows + Drafts::Device share one combined host read"
+    );
+    assert_eq!(xfer.elements, 4 + 3);
+    assert_eq!(ids, vec![1, 2], "device drafts stop at first stop token");
+    assert_eq!(decision.accepted, 2);
+    assert_eq!(
+        decision.committed,
+        vec![1, 2],
+        "no bonus token is committed past a stop token"
+    );
+
+    // Compare against Drafts::Host on a mismatch case (`target=[1, 0, ...]`, `drafts=[1, 2, 3]`).
+    let logits_mismatch = Array::from_slice(
+        &[
+            0.0f32, 9.0, 0.0, 0.0, // row 0 -> 1 (accepts draft[0]=1)
+            9.0, 0.0, 0.0, 0.0, // row 1 -> 0 (rejects draft[1]=2, corrects to 0)
+            0.0, 0.0, 0.0, 9.0, // row 2 -> 3
+            9.0, 0.0, 0.0, 0.0, // row 3 -> 0
+        ],
+        &[1, 4, 4],
+    );
+    let host_drafts = Drafts::Host(vec![1, 2]);
+    let dev_no_stop = Drafts::Device(Array::from_slice(&[1i32, 2, 3], &[1, 3]));
+    let host_logits = seq_rows(&logits_mismatch, 0, 3).unwrap();
+    let (_, want) = decide_with_drafts(
+        &host_logits,
+        &host_drafts,
+        &[],
+        &[],
+        &[],
+        &cfg,
+        &mut sampler,
+        None,
+    )
+    .unwrap();
+    let (got_ids, got) = decide_with_drafts(
+        &logits_mismatch,
+        &dev_no_stop,
+        &[],
+        &[],
+        &[],
+        &cfg,
+        &mut sampler,
+        None,
+    )
+    .unwrap();
+    assert_eq!(got_ids, vec![1, 2]);
+    assert_eq!(got.accepted, want.accepted);
+    assert_eq!(got.committed, want.committed);
+}
+
 fn penalized(max_new_tokens: usize) -> GenerationConfig {
     let mut config = greedy(max_new_tokens);
     config.sampling.repetition_penalty = 1.3;
@@ -314,15 +397,10 @@ fn assert_accounting(label: &str, run: &SpeculativeRun, config: &GenerationConfi
 fn configs() -> Vec<(&'static str, GenerationConfig, bool, &'static str)> {
     vec![
         ("greedy", greedy(20), false, "device"),
-        ("penalized", penalized(20), false, "host:penalty"),
-        ("constrained", greedy(20), true, "host:constraint"),
+        ("penalized", penalized(20), false, "device"),
+        ("constrained", greedy(20), true, "device"),
         ("stochastic", stochastic(20), false, "device"),
-        (
-            "constrained stochastic",
-            stochastic(20),
-            true,
-            "host:constraint",
-        ),
+        ("constrained stochastic", stochastic(20), true, "device"),
     ]
 }
 
@@ -367,9 +445,14 @@ fn off_matches_plain<T: SpeculativeTarget + crate::decode::Decode>(target: &T, v
         assert_eq!((report.proposed_tokens, report.accepted_tokens), (0, 0));
         assert_eq!(report.mean_accepted_length(), None, "{name}");
         assert_eq!(report.sampler, sampler, "{name}");
-        // Device draws pipeline every step after step 1 (token 0 is read back before step 1
-        // is enqueued, sc-24446); host draws never do.
-        let pipelined = if sampler == "device" { 18 } else { 0 };
+        // Unconstrained, unpenalized device draws pipeline every step after step 1 (token 0 is read
+        // back before step 1 is enqueued, sc-24446); constrained or penalized draws still run on
+        // the device without pipelining so host history/grammar stay in lockstep.
+        let pipelined = if sampler == "device" && !constrained && !config.sampling.is_penalized() {
+            18
+        } else {
+            0
+        };
         assert_eq!(run.stats.pipelined, pipelined, "{name}");
         assert_eq!(
             run.stats.discarded, 0,
@@ -821,12 +904,14 @@ fn the_hybrid_rolls_back_through_its_checkpoint_ring_without_replay_or_clone() {
                 self.steps += 1;
                 let next = self.expected.get(ctx.history.len() - PROMPT.len());
                 Ok(Proposal {
-                    drafts: next
-                        .filter(|_| self.steps % 2 == 1)
-                        .copied()
-                        .into_iter()
-                        .collect(),
+                    drafts: Drafts::Host(
+                        next.filter(|_| self.steps % 2 == 1)
+                            .copied()
+                            .into_iter()
+                            .collect(),
+                    ),
                     dists: Vec::new(),
+                    ..Proposal::default()
                 })
             }
             fn commit(
@@ -1279,7 +1364,11 @@ fn a_stochastic_draft_model_reports_one_q_per_draft_and_is_seeded() {
         proposal.drafts.len(),
         "one q per draft"
     );
-    for (i, (token, q)) in proposal.drafts.iter().zip(&proposal.dists).enumerate() {
+    let host_drafts = match &proposal.drafts {
+        Drafts::Host(d) => d.as_slice(),
+        Drafts::Device(_) => panic!("stochastic proposal returns host drafts"),
+    };
+    for (i, (token, q)) in host_drafts.iter().zip(&proposal.dists).enumerate() {
         assert!(
             q.iter().any(|&(t, w)| t == *token && w > 0.0),
             "{token} in {q:?}"
@@ -1287,7 +1376,7 @@ fn a_stochastic_draft_model_reports_one_q_per_draft_and_is_seeded() {
         // Each `q` is the draft model's own shaped distribution at its position: the
         // sampler's distribution over a fresh draft prefill of everything before the draft.
         let mut before = history.clone();
-        before.extend_from_slice(&proposal.drafts[..i]);
+        before.extend_from_slice(&host_drafts[..i]);
         let expected = MlxSampler::from_config(&config)
             .distribution(&last_logits(&draft, &before), &before, None)
             .unwrap();
@@ -1856,6 +1945,7 @@ fn the_bonus_row_sees_accepted_drafts_through_the_constraint() {
         &logits,
         &[2],
         &[],
+        &[],
         &[0, 1],
         &config,
         &mut sampler,
@@ -1875,7 +1965,17 @@ fn the_bonus_row_sees_accepted_drafts_through_the_penalty() {
     let mut config = greedy(4);
     config.sampling.presence_penalty = 1.0;
     let mut sampler = MlxSampler::from_config(&config);
-    let decision = decide(&logits, &[2], &[], &[0, 1], &config, &mut sampler, None).unwrap();
+    let decision = decide(
+        &logits,
+        &[2],
+        &[],
+        &[],
+        &[0, 1],
+        &config,
+        &mut sampler,
+        None,
+    )
+    .unwrap();
     assert_eq!(decision.accepted, 1);
     assert_eq!(
         decision.committed,
@@ -1948,6 +2048,7 @@ fn stochastic_decision_preserves_the_target_distribution_chi_square() {
                 &logits,
                 &[proposed],
                 &[dist_of(proposed)],
+                &[],
                 &[],
                 &config,
                 &mut sampler,
@@ -2296,19 +2397,17 @@ fn a_top_p_request_samples_on_the_device_one_id_per_step() {
     let before = host_transfers();
     let run = off_run(&model, &penalized(16), Pipelining::Auto, None);
     let moved = host_transfers().since(before);
-    assert_eq!(run.report.sampler, "host:penalty");
+    assert_eq!(run.report.sampler, "device");
     assert_eq!(
-        moved.elements,
-        16 * 24,
-        "a penalized draw copies the vocab row"
+        moved.elements, 16,
+        "an on-device penalized draw transfers only 1 id per step"
     );
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::a_top_p_request_samples_on_the_device_one_id_per_step");
 }
 
-/// AC3: a repetition-penalty request samples on the host, says so with its reason, and is not
-/// pipelined (its draw reads the history the unread token would extend); a constrained one
-/// likewise with its own reason.
+/// SW-7356 AC1: a repetition-penalty or constrained request runs on the device without
+/// pipelining (its draw advances host history/grammar synchronously per step).
 #[ignore = "model inference; explicit model-proof workflow"]
 #[test]
 fn a_penalized_or_constrained_request_reports_the_host_path_and_is_not_pipelined() {
@@ -2317,7 +2416,7 @@ fn a_penalized_or_constrained_request_reports_the_host_path_and_is_not_pipelined
     repetition.sampling.repetition_penalty = 1.2;
     repetition.sampling.repetition_context = 16;
     let run = off_run(&model, &repetition, Pipelining::Auto, None);
-    assert_eq!(run.report.sampler, "host:penalty");
+    assert_eq!(run.report.sampler, "device");
     assert_eq!(run.stats.pipelined, 0);
     let mut forbid = Forbid::new(24, &[1, 9]);
     let run = engine(
@@ -2328,7 +2427,7 @@ fn a_penalized_or_constrained_request_reports_the_host_path_and_is_not_pipelined
         0,
         Some(&mut forbid),
     );
-    assert_eq!(run.report.sampler, "host:constraint");
+    assert_eq!(run.report.sampler, "device");
     assert_eq!(run.stats.pipelined, 0);
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::a_penalized_or_constrained_request_reports_the_host_path_and_is_not_pipelined");
@@ -3044,8 +3143,9 @@ impl<T: SpeculativeTarget + ?Sized> Proposer<T> for Scripted {
                 .collect(),
         };
         Ok(Proposal {
-            drafts,
+            drafts: Drafts::Host(drafts),
             dists: Vec::new(),
+            ..Proposal::default()
         })
     }
     fn commit(&mut self, _: &T, _: i32, _: &[i32], _: Option<&Array>, _: i32) -> Result<()> {
@@ -3922,7 +4022,11 @@ fn the_mtp_head_caught_up_on_plain_steps_matches_one_stepped_through_them() {
     };
     let (a, b, c) = (next(&mut caught), next(&mut stepped), next(&mut skipped));
     let close = |x: &Proposal, y: &Proposal| {
-        x.drafts == y.drafts
+        let drafts_match = match (&x.drafts, &y.drafts) {
+            (Drafts::Host(a), Drafts::Host(b)) => a == b,
+            _ => false,
+        };
+        drafts_match
             && x.dists.len() == y.dists.len()
             && x.dists.iter().zip(&y.dists).all(|(p, q)| {
                 p.len() == q.len()
@@ -4002,4 +4106,513 @@ fn a_demoted_mtp_head_hands_the_hybrid_to_the_pipelined_loop() {
     assert_accounting("mtp", &run, &config);
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::a_demoted_mtp_head_hands_the_hybrid_to_the_pipelined_loop");
+}
+
+#[test]
+fn draft_sampler_sparse_candidates_match_dense_host_without_vocab_transfers() {
+    use crate::primitives::sampler::shaped_candidates;
+
+    struct OddForbidden(Vec<bool>);
+    impl ConstraintMask for OddForbidden {
+        fn allowed(&mut self) -> &[bool] {
+            &self.0
+        }
+        fn accept(&mut self, _: i32) {}
+    }
+    impl RewindableConstraintMask for OddForbidden {
+        fn checkpoint(&self) -> usize {
+            0
+        }
+        fn rewind(&mut self, _: usize) {}
+    }
+
+    const WIDTH: usize = 248_320;
+    let candidates = [248_319i32, 7, 99_999, 1_024];
+    let scores = [0.5f32, 2.4, 2.4, -1.2];
+    let history = [7i32, 99_999, 7, 12];
+    let mut allowed_vec = vec![true; WIDTH];
+    allowed_vec[99_999] = false;
+
+    let dense_logits = {
+        let mut row = vec![f32::NEG_INFINITY; WIDTH];
+        for (&t, &s) in candidates.iter().zip(&scores) {
+            row[t as usize] = s;
+        }
+        Array::from_slice(&row, &[1, WIDTH as i32])
+    };
+
+    let configs = [
+        greedy(4),
+        GenerationConfig {
+            max_new_tokens: 4,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                repetition_penalty: 1.5,
+                repetition_context: 16,
+                presence_penalty: 0.6,
+                ..Default::default()
+            },
+            seed: Some(11),
+            stop_tokens: Vec::new(),
+        },
+        GenerationConfig {
+            max_new_tokens: 4,
+            sampling: SamplingParams {
+                temperature: 0.7,
+                top_p: 0.9,
+                top_k: 3,
+                repetition_penalty: 1.35,
+                repetition_context: 16,
+                presence_penalty: 0.4,
+                ..Default::default()
+            },
+            seed: Some(77),
+            stop_tokens: Vec::new(),
+        },
+    ];
+
+    for cfg in &configs {
+        for constrained in [false, true] {
+            let mut mask = OddForbidden(allowed_vec.clone());
+            let mut ts = MlxSampler::new(cfg.sampling, cfg.seed.unwrap_or(0));
+            let mut ds = DraftSampler {
+                config: cfg,
+                sampler: &mut ts,
+                constraint: constrained.then_some(&mut mask as &mut dyn RewindableConstraintMask),
+                advanced: false,
+            };
+            let before = host_transfers();
+            if cfg.sampling.temperature > 0.0 {
+                let sparse_q = ds
+                    .among_distribution(&candidates, &scores, WIDTH, &history)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(host_transfers().since(before).elements, 0);
+                let dense_q: Vec<(i32, f32)> = shaped_candidates(
+                    &dense_logits,
+                    &history,
+                    &cfg.sampling,
+                    constrained.then_some(allowed_vec.as_slice()),
+                )
+                .unwrap()
+                .into_iter()
+                .filter(|x| x.1 > 0.0)
+                .collect();
+                assert_eq!(sparse_q, dense_q, "{cfg:?} constrained={constrained}");
+            }
+            let before_draw = host_transfers();
+            let sparse_draw = ds
+                .sample_among(&candidates, &scores, WIDTH, &history)
+                .unwrap()
+                .unwrap();
+            assert_eq!(host_transfers().since(before_draw).elements, 0);
+
+            // Compare against dense distribution + draw_from (same index order as shaped_candidates).
+            let mut ref_sampler = MlxSampler::new(cfg.sampling, cfg.seed.unwrap_or(0));
+            let ref_id = if cfg.sampling.temperature <= 0.0 {
+                ref_sampler
+                    .sample(
+                        &dense_logits,
+                        &history,
+                        constrained.then_some(allowed_vec.as_slice()),
+                    )
+                    .unwrap()
+                    .resolve()
+                    .unwrap()
+            } else {
+                let q = shaped_candidates(
+                    &dense_logits,
+                    &history,
+                    &cfg.sampling,
+                    constrained.then_some(allowed_vec.as_slice()),
+                )
+                .unwrap();
+                draw_from(&q, ref_sampler.uniform())
+            };
+            assert_eq!(sparse_draw.0, ref_id, "{cfg:?} constrained={constrained}");
+        }
+    }
+
+    let mut none_allowed = OddForbidden(vec![false; WIDTH]);
+    let mut ts = MlxSampler::new(configs[2].sampling, 1);
+    let mut ds = DraftSampler {
+        config: &configs[2],
+        sampler: &mut ts,
+        constraint: Some(&mut none_allowed),
+        advanced: false,
+    };
+    assert!(ds
+        .among_distribution(&candidates, &scores, WIDTH, &history)
+        .unwrap()
+        .is_none());
+    assert!(ds
+        .sample_among(&candidates, &scores, WIDTH, &history)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn forced_tokens_jump_forward_preserves_exact_distribution_and_cuts_forwards() {
+    use core_llm::{Constraint, ConstraintDecodeTable, JsonConstraint, JsonSchema};
+    use std::cell::Cell;
+    use std::collections::HashSet;
+
+    struct RewindableJson<'a> {
+        inner: JsonConstraint<'a>,
+        accepted: Vec<i32>,
+        packed: Vec<u32>,
+    }
+    impl<'a> RewindableJson<'a> {
+        fn new(constraint: &Constraint, table: &'a ConstraintDecodeTable, stop: u32) -> Self {
+            Self {
+                inner: JsonConstraint::for_constraint(constraint, table, [stop]),
+                accepted: Vec::new(),
+                packed: vec![0u32; table.pieces.len().div_ceil(32)],
+            }
+        }
+    }
+    impl ConstraintMask for RewindableJson<'_> {
+        fn allowed(&mut self) -> &[bool] {
+            self.inner.allowed()
+        }
+        fn allowed_packed_cached(&mut self, vocab: usize) -> (Cow<'_, [u32]>, Option<u64>, bool) {
+            let (p, id, any) = self.inner.allowed_packed_with_id();
+            let need = vocab.div_ceil(32);
+            if p.len() == need {
+                return (Cow::Borrowed(p), Some(id), any);
+            }
+            self.packed.clear();
+            self.packed.extend_from_slice(&p[..p.len().min(need)]);
+            self.packed.resize(need, 0);
+            let any = core_llm::mask_has_any_allowed(&self.packed, vocab);
+            (Cow::Borrowed(&self.packed), Some(id), any)
+        }
+        fn accept(&mut self, token: i32) {
+            self.inner.accept(token as u32);
+            self.accepted.push(token);
+        }
+    }
+    impl RewindableConstraintMask for RewindableJson<'_> {
+        fn checkpoint(&self) -> usize {
+            self.accepted.len()
+        }
+        fn rewind(&mut self, checkpoint: usize) {
+            if checkpoint == self.accepted.len() {
+                return;
+            }
+            self.accepted.truncate(checkpoint);
+            self.inner.restart();
+            for &t in &self.accepted {
+                self.inner.accept(t as u32);
+            }
+        }
+        fn forced_tokens(&mut self, max_len: usize) -> Vec<i32> {
+            self.inner.forced_tokens(max_len)
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MockCache {
+        len: i32,
+    }
+    #[derive(Clone, Default)]
+    struct MockRollback;
+    impl CacheRollback<MockCache> for MockRollback {
+        fn label(&self) -> &'static str {
+            "truncate"
+        }
+        fn begin(&mut self, _: &mut MockCache) -> Result<()> {
+            Ok(())
+        }
+        fn recover(&mut self, cache: &mut MockCache, keep: i32) -> Result<Rollback> {
+            cache.len = keep.min(cache.len);
+            Ok(Rollback::Direct)
+        }
+    }
+    struct FixedJsonTarget {
+        logits_row: Vec<f32>,
+        forwards: Cell<usize>,
+    }
+    impl SpeculativeTarget for FixedJsonTarget {
+        type Cache = MockCache;
+        type Rollback = MockRollback;
+        fn new_cache(&self) -> MockCache {
+            MockCache::default()
+        }
+        fn cache_len(&self, cache: &MockCache) -> i32 {
+            cache.len
+        }
+        fn rollback(&self, _: usize) -> MockRollback {
+            MockRollback
+        }
+        fn forward(
+            &self,
+            cache: &mut MockCache,
+            ids: &Array,
+            _: i32,
+            scope: LogitsScope,
+            want_hidden: bool,
+        ) -> Result<TargetOutput> {
+            self.forwards.set(self.forwards.get() + 1);
+            let n = ids.shape()[1] as usize;
+            let start = cache.len;
+            cache.len += n as i32;
+            let mut rows = Vec::with_capacity(n * 9);
+            for _ in 0..n {
+                rows.extend_from_slice(&self.logits_row);
+            }
+            let logits = match scope {
+                LogitsScope::Last => Array::from_slice(&self.logits_row, &[1, 9]),
+                LogitsScope::All => Array::from_slice(&rows, &[1, n as i32, 9]),
+            };
+            let hidden = want_hidden.then(|| {
+                let h: Vec<f32> = (0..n).map(|i| (start + i as i32) as f32).collect();
+                Array::from_slice(&h, &[1, n as i32, 1])
+            });
+            Ok(TargetOutput { logits, hidden })
+        }
+        fn attention_label(&self) -> &'static str {
+            "gqa"
+        }
+    }
+
+    struct StatefulMtpMock {
+        positions: Vec<i32>,
+        propose_calls: usize,
+        catchup_calls: usize,
+    }
+    impl Proposer<FixedJsonTarget> for StatefulMtpMock {
+        fn kind(&self) -> ProposerKind {
+            ProposerKind::Mtp
+        }
+        fn wants_hidden(&self) -> bool {
+            true
+        }
+        fn warm(
+            &mut self,
+            _: &FixedJsonTarget,
+            prompt: &[i32],
+            _: Option<&Array>,
+        ) -> Result<Option<Array>> {
+            for pos in 1..prompt.len() {
+                self.positions.push(pos as i32);
+            }
+            Ok(None)
+        }
+        fn propose(
+            &mut self,
+            _: &FixedJsonTarget,
+            ctx: &ProposeContext<'_>,
+            sampler: &mut DraftSampler<'_, '_>,
+        ) -> Result<Proposal> {
+            assert_eq!(
+                self.positions.last().map(|p| p + 1),
+                Some(ctx.position),
+                "stateful proposer caught up before propose"
+            );
+            self.propose_calls += 1;
+            let drafts = vec![5; 1.min(ctx.max_drafts)];
+            let dists = if sampler.greedy() {
+                Vec::new()
+            } else {
+                vec![vec![(5, 1.0)]]
+            };
+            Ok(Proposal {
+                drafts: Drafts::Host(drafts),
+                dists,
+                ..Proposal::default()
+            })
+        }
+        fn commit(
+            &mut self,
+            _: &FixedJsonTarget,
+            _: i32,
+            _: &[i32],
+            kept_hidden: Option<&Array>,
+            position: i32,
+        ) -> Result<()> {
+            let kept = kept_hidden.unwrap();
+            MlxExecPolicy::new().materialize(kept)?;
+            let n = kept.shape()[1];
+            for i in 0..n {
+                self.positions.push(position - 1 + i);
+            }
+            Ok(())
+        }
+        fn catch_up(
+            &mut self,
+            _: &FixedJsonTarget,
+            tokens: &[i32],
+            preceding: Option<&Array>,
+            position: i32,
+        ) -> Result<()> {
+            self.catchup_calls += 1;
+            let prec = preceding.unwrap();
+            MlxExecPolicy::new().materialize(prec)?;
+            assert_eq!(prec.shape()[1] as usize, tokens.len());
+            for i in 0..tokens.len() as i32 {
+                self.positions.push(position + i);
+            }
+            Ok(())
+        }
+    }
+
+    let schema = JsonSchema::compile(&serde_json::json!({
+        "type": "object",
+        "properties": {
+            "a": {"type": "string", "const": "yes"},
+            "b": {"type": "string", "enum": ["px", "py", "qx", "qy"]}
+        },
+        "required": ["a", "b"],
+        "additionalProperties": false
+    }))
+    .unwrap();
+    let pieces = [
+        "{\"a\":\"",
+        "yes\"",
+        ",\"b\":\"",
+        "p",
+        "q",
+        "x\"",
+        "y\"",
+        "}",
+        "",
+    ];
+    let table = ConstraintDecodeTable {
+        pieces: pieces.iter().map(|s| (*s).to_string()).collect(),
+        special: HashSet::from([8u32]),
+    };
+    let constraint_spec = Constraint::JsonSchema(schema);
+    let target = FixedJsonTarget {
+        logits_row: vec![0.0, 0.0, 0.0, 1.4, 2.2, 1.4, 2.2, 0.0, 0.0],
+        forwards: Cell::new(0),
+    };
+    let prompt = [8i32];
+
+    let mut greedy_cfg = greedy(12);
+    greedy_cfg.stop_tokens = vec![8];
+    let mut mp = RewindableJson::new(&constraint_spec, &table, 8);
+    target.forwards.set(0);
+    let plain = generate_speculative(
+        &target,
+        &mut NoProposer,
+        SpeculativePrompt::Tokens(&prompt),
+        &greedy_cfg,
+        0,
+        &CancelFlag::new(),
+        &mut |_| {},
+        EngineOptions {
+            constraint: Some(&mut mp),
+            ..EngineOptions::default()
+        },
+    )
+    .unwrap();
+    let plain_fwds = target.forwards.get();
+    assert_eq!(plain.output.tokens, vec![0, 1, 2, 4, 6, 7]);
+    assert_eq!(plain.output.finish_reason, FinishReason::StopToken);
+    assert_eq!(plain.report.sampler, "device");
+
+    let mut mj = RewindableJson::new(&constraint_spec, &table, 8);
+    let mut mtp = StatefulMtpMock {
+        positions: Vec::new(),
+        propose_calls: 0,
+        catchup_calls: 0,
+    };
+    target.forwards.set(0);
+    let jumped = generate_speculative(
+        &target,
+        &mut mtp,
+        SpeculativePrompt::Tokens(&prompt),
+        &greedy_cfg,
+        4,
+        &CancelFlag::new(),
+        &mut |_| {},
+        EngineOptions {
+            constraint: Some(&mut mj),
+            ..EngineOptions::default()
+        },
+    )
+    .unwrap();
+    let jumped_fwds = target.forwards.get();
+    assert_eq!(jumped.output.tokens, plain.output.tokens);
+    assert_eq!(jumped.output.finish_reason, FinishReason::StopToken);
+    assert_eq!(jumped.report.sampler, "device");
+    assert!(jumped_fwds < plain_fwds);
+    assert!(mtp.catchup_calls > 0 && mtp.propose_calls > 0);
+    assert_eq!(mtp.positions, vec![1, 2, 3, 4]);
+
+    let mut clamped_cfg = greedy(3);
+    clamped_cfg.stop_tokens = vec![8];
+    let mut mc = RewindableJson::new(&constraint_spec, &table, 8);
+    let clamped = generate_speculative(
+        &target,
+        &mut NgramProposer::default(),
+        SpeculativePrompt::Tokens(&prompt),
+        &clamped_cfg,
+        4,
+        &CancelFlag::new(),
+        &mut |_| {},
+        EngineOptions {
+            constraint: Some(&mut mc),
+            ..EngineOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(clamped.output.tokens, vec![0, 1, 2]);
+    assert_eq!(clamped.output.finish_reason, FinishReason::MaxTokens);
+
+    let mut stoch_cfg = GenerationConfig {
+        max_new_tokens: 12,
+        sampling: SamplingParams {
+            temperature: 0.4,
+            top_p: 0.9,
+            ..Default::default()
+        },
+        seed: Some(0),
+        stop_tokens: vec![8],
+    };
+    let p_diff = (2.2f64 - 1.4f64) / 0.4f64;
+    let expected_p_ok = p_diff.exp() / (1.0 + p_diff.exp());
+    let trials = 600usize;
+    let mut ok_jump = 0usize;
+    for seed in 0..trials {
+        stoch_cfg.seed = Some(10_000 + seed as u64);
+        let mut mj = RewindableJson::new(&constraint_spec, &table, 8);
+        target.forwards.set(0);
+        let rj = generate_speculative(
+            &target,
+            &mut NgramProposer::default(),
+            SpeculativePrompt::Tokens(&prompt),
+            &stoch_cfg,
+            4,
+            &CancelFlag::new(),
+            &mut |_| {},
+            EngineOptions {
+                constraint: Some(&mut mj),
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rj.report.sampler, "device");
+        assert!(
+            rj.output.tokens.len() == 6
+                && rj.output.tokens[..3] == [0, 1, 2]
+                && (rj.output.tokens[3] == 3 || rj.output.tokens[3] == 4)
+                && (rj.output.tokens[4] == 5 || rj.output.tokens[4] == 6)
+                && rj.output.tokens[5] == 7,
+            "unexpected jump JSON tokens: {:?}",
+            rj.output.tokens
+        );
+        assert!(target.forwards.get() <= 4);
+        if rj.output.tokens[3] == 4 {
+            ok_jump += 1;
+        }
+    }
+    let exp = trials as f64 * expected_p_ok;
+    let chi2 = ((ok_jump as f64 - exp).powi(2) / exp)
+        + (((trials - ok_jump) as f64 - (trials as f64 - exp)).powi(2) / (trials as f64 - exp));
+    assert!(
+        chi2 < 10.83,
+        "stochastic jump chi2={chi2:.2} ok_jump={ok_jump} exp={exp:.1}"
+    );
 }

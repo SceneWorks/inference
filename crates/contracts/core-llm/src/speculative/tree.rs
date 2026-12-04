@@ -38,6 +38,22 @@ pub use plan::TreePlan;
 /// states are priced for.
 pub const MAX_TREE_ROWS: u32 = 16;
 
+/// Candidate-count buckets used by bucketed CUDA-graph tree verification (SW-7354): a branching
+/// tree of `1..=8` candidates pads to physical rows `1 + 8 = 9`, and `9..=16` pads to `1 + 16 = 17`.
+pub const TREE_GRAPH_BUCKETS: [usize; 2] = [8, 16];
+
+/// Select the CUDA-graph candidate bucket (`8` or `16`) covering `candidates` (`1..=16`), or
+/// `None` when empty or past [`MAX_TREE_ROWS`].
+pub fn select_tree_graph_bucket(candidates: usize) -> Option<usize> {
+    if candidates == 0 || candidates > MAX_TREE_ROWS as usize {
+        return None;
+    }
+    TREE_GRAPH_BUCKETS
+        .iter()
+        .copied()
+        .find(|&bucket| candidates <= bucket)
+}
+
 /// One candidate row of a [`DraftTree`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct DraftNode {
