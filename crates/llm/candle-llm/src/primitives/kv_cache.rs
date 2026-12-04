@@ -518,6 +518,17 @@ impl StaticKvCache {
 }
 
 impl StaticKvCache {
+    /// Write `value` into every position from `from` on: a test sees by it what a step reads.
+    #[cfg(test)]
+    pub(crate) fn fill_from(&self, from: usize, value: f32) -> Result<()> {
+        for buffer in self.k.iter().chain(&self.v) {
+            buffer
+                .narrow(SEQ_AXIS, from, self.capacity - from)?
+                .const_set(value.into())?;
+        }
+        Ok(())
+    }
+
     /// A **deep** copy: the clone gets its own buffers (a full device copy). Sharing them would let
     /// one cache's in-place writes silently corrupt the other. Deliberately not `Clone`: the copy
     /// can fail (device memory) and must surface that as an error, not a panic — the MTP loop's

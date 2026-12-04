@@ -533,7 +533,7 @@ fn a_request_short_of_memory_frees_the_vision_encoder() {
     let loaded = || {
         let tower = &provider.vision.as_ref().unwrap().tower;
         assert_eq!(tower.load_bytes() == 0, tower.freeable_bytes().unwrap() > 0);
-        tower.load_bytes() == 0
+        provider.vision_encoder_loaded().unwrap()
     };
     // Without drafts, whose routes are priced apart from each other, and without what the request
     // before left in the prefix cache, which a short one also frees.
