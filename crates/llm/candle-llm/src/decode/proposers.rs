@@ -152,7 +152,8 @@ impl<'a> MtpProposer<'a> {
         }
         self.warm(prompt, Some(prompt_hidden))?;
         let rows = prompt_hidden.dim(1)?;
-        let last_hidden = prompt_hidden.narrow(1, rows - 1, 1)?.copy()?;
+        // The row alone: `copy` of a view keeps a buffer as large as the whole prompt's rows.
+        let last_hidden = prompt_hidden.narrow(1, rows - 1, 1)?.force_contiguous()?;
         let cache = std::mem::replace(&mut self.cache, self.mtp.new_cache());
         self.after_cur = None;
         let end_boundary = MtpBoundary {
@@ -294,7 +295,7 @@ impl Proposer for MtpProposer<'_> {
             if let Some(boundary_len) = cap {
                 self.captured.push(MtpBoundary {
                     cache: self.cache.clone(),
-                    hidden: target_rows(boundary_len - 1, 1)?.copy()?,
+                    hidden: target_rows(boundary_len - 1, 1)?.force_contiguous()?,
                     len: boundary_len,
                 });
             }

@@ -302,6 +302,7 @@ fn a_rolled_back_or_copied_cache_continues_exactly() {
         gap(&logits, &expected.narrow(0, at, 64 - at).unwrap())
     };
     let drafted = 6;
+    let end_of_text = tokens[37];
     for kind in ["growing", "static"] {
         // Every place in a group, before and after the budget fills, and around the end of text.
         for at in (1..=18).chain(35..=42).chain([57]) {
@@ -311,9 +312,11 @@ fn a_rolled_back_or_copied_cache_continues_exactly() {
             };
             run(&model, &mut cache, &tokens[..at], &[at]);
             let mut copy = cache.try_clone().unwrap();
-            for kept in [0, 1, drafted] {
-                // The draft's first `kept` tokens are the true ones.
-                let mut draft = vec![7u32; drafted];
+            for kept in [0, 1, 2, 3, drafted] {
+                // The draft's first `kept` tokens are the true ones, and an end of text follows
+                // them, which starts the n-grams after it over.
+                let mut draft = vec![end_of_text, 7, 7, 7, 7, 7];
+                draft.rotate_right(kept % drafted);
                 let accepted = kept.min(64 - at);
                 draft[..accepted].copy_from_slice(&tokens[at..at + accepted]);
                 let mut trial = cache.try_clone().unwrap();
@@ -386,4 +389,145 @@ fn a_long_prompt_runs_in_pieces() {
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_long_prompt_runs_in_pieces");
+}
+
+/// The head gets the streams before the final mix and the next token, and has its own index and
+/// cache, whose first row is the token at position 1.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn the_mtp_head_matches_transformers_however_its_rows_arrive() {
+    let reference = reference();
+    let (_guard, device) = proof_device();
+    let mut weights = Weights::from_dir(fixtures().join("tiny"), &device).unwrap();
+    let model = model(&weights, DType::F32);
+    assert!(Qwen35Mtp::complete_in(&weights, model.config()));
+    let head = Qwen35Mtp::from_weights_format_consuming(&mut weights, &model, None).unwrap();
+    let tokens = ids_of(&reference, "long");
+    let next: Vec<i32> = tokens[1..].iter().map(|&id| id as i32).collect();
+    let expected = &reference["long.mtp_logits"];
+    let (_, streams) = model
+        .forward_with_hidden(&ids(&model, &tokens), &mut model.new_cache(), 0)
+        .unwrap();
+    assert!(gap(&streams, &reference["long.streams.7"]) < TOLERANCE);
+
+    let divisions: [&[usize]; 4] = [&[63], &[1; 63], &[2, 11, 25, 1, 24], &[35, 28]];
+    for sizes in divisions {
+        let mut cache = head.new_cache();
+        let (mut logits, mut at) = (Vec::new(), 0);
+        for &n in sizes {
+            let rows = streams.narrow(1, at, n).unwrap();
+            let (some, _) = head
+                .forward_sequence(&next[at..at + n], &rows, at as i32 + 1, &mut cache)
+                .unwrap();
+            logits.push(some);
+            at += n;
+        }
+        let gap = gap(&Tensor::cat(&logits, 1).unwrap(), expected);
+        println!("head in {sizes:?}: {gap:e}");
+        assert!(gap < TOLERANCE, "{sizes:?}: {gap}");
+    }
+
+    // A further draft continues the streams the head's own layer left, as one more row of the same
+    // sequence. After a rejected one, the copy taken before it is as it was.
+    for at in [5usize, 14, 15, 16, 17, 40, 62] {
+        let warm = |cache: &mut Qwen35MtpCache, n: usize| {
+            let rows = streams.narrow(1, 0, n).unwrap();
+            head.warm_sequence(&next[..n], &rows, 1, cache).unwrap();
+        };
+        let mut cache = head.new_cache();
+        warm(&mut cache, at);
+        let row = streams.narrow(1, at, 1).unwrap();
+        let (_, first) = head
+            .step(next[at], &row, 0, at as i32 + 1, &mut cache)
+            .unwrap();
+        let kept = cache.clone();
+        let (second, _) = head.step(9, &first, 1, at as i32 + 2, &mut cache).unwrap();
+        let (third, _) = head
+            .step(9, &first, 2, at as i32 + 2, &mut kept.clone())
+            .unwrap();
+        let mut whole = next[..at + 1].to_vec();
+        whole.push(9);
+        let rows = Tensor::cat(&[&streams.narrow(1, 0, at + 1).unwrap(), &first], 1).unwrap();
+        let (all, _) = head
+            .forward_sequence(&whole, &rows, 1, &mut head.new_cache())
+            .unwrap();
+        let all = all.narrow(1, at + 1, 1).unwrap().squeeze(0).unwrap();
+        let all = all.to_device(&Device::Cpu).unwrap();
+        for draft in [second, third] {
+            let gap = gap(&draft.unsqueeze(0).unwrap(), &all);
+            assert!(gap < TOLERANCE, "second draft at {at}: {gap}");
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::the_mtp_head_matches_transformers_however_its_rows_arrive");
+}
+
+/// A copy of the state at any position, taken where the cache is or inside the prefill that passed
+/// it, continues as the whole run does. A continuation starts its own pieces and tiles there, at
+/// every place in a group, and inside and at the ends of the pieces a long prompt runs in.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_restored_prefix_continues_as_the_whole_prompt_does() {
+    let reference = reference();
+    let (_guard, device) = proof_device();
+    let model = tiny(&device, DType::F32);
+    let tokens = ids_of(&reference, "long");
+    let expected = &reference["long.logits"];
+    let inside: Vec<i32> = (1..64).collect();
+    let mut whole = model.new_static_cache(64, 3).unwrap();
+    whole.capture_boundaries(&inside);
+    {
+        let _prefill = crate::primitives::prefill_scope(true);
+        run(&model, &mut whole, &tokens, &[64]);
+    }
+    for at in 1..64 {
+        let mut stopped = model.new_cache_with_checkpoints(3);
+        run(&model, &mut stopped, &tokens[..at], &[at]);
+        let captured = whole.prefix_snapshot_at(at).unwrap();
+        for state in [&stopped.prefix_snapshot().unwrap(), &captured] {
+            assert_eq!(state.len(), at);
+            for mut cache in [
+                model.new_cache_with_checkpoints(3),
+                model.new_static_cache(72, 3).unwrap(),
+            ] {
+                cache.restore_prefix(state).unwrap();
+                // A rejected draft right after the restore returns to the restored position.
+                run(&model, &mut cache, &[7, 7, 7], &[3]);
+                cache.rollback_to(at as i32).unwrap();
+                let logits = run(&model, &mut cache, &tokens[at..], &[64 - at]);
+                let gap = gap(&logits, &expected.narrow(0, at, 64 - at).unwrap());
+                assert!(gap < TOLERANCE, "resumed at {at}: {gap}");
+            }
+        }
+        assert_eq!(captured.bytes(), stopped.prefix_snapshot().unwrap().bytes());
+    }
+
+    let length = 2 * PREFILL_CHUNK + 133;
+    let tokens: Vec<u32> = (0..length as u32).map(|i| (i * i + 7 * i) % 249).collect();
+    let places = [1, 1000, PREFILL_CHUNK - 1, PREFILL_CHUNK, PREFILL_CHUNK + 2];
+    let places = [&places[..], &[2 * PREFILL_CHUNK, length - 5]].concat();
+    let marks: Vec<i32> = places.iter().map(|&at| at as i32).collect();
+    let mut whole = model.new_cache_with_checkpoints(3);
+    whole.capture_boundaries(&marks);
+    let logits = {
+        let _prefill = crate::primitives::prefill_scope(true);
+        run(&model, &mut whole, &tokens, &[length])
+    };
+    let tail = logits.narrow(1, length - 5, 5).unwrap();
+    let tail = tail.squeeze(0).unwrap().to_device(&Device::Cpu).unwrap();
+    for at in places {
+        let mut cache = model.new_cache();
+        cache
+            .restore_prefix(&whole.prefix_snapshot_at(at).unwrap())
+            .unwrap();
+        let logits = run(&model, &mut cache, &tokens[at..], &[length - at]);
+        let rest = length - at;
+        let gap = gap(&logits.narrow(1, rest - 5, 5).unwrap(), &tail);
+        println!("resumed at {at} of {length}: {gap:e}");
+        assert!(gap < TOLERANCE, "resumed at {at} of {length}: {gap}");
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_restored_prefix_continues_as_the_whole_prompt_does");
 }

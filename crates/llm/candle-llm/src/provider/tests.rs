@@ -5690,7 +5690,8 @@ fn prism_provider(head: Option<&std::path::Path>) -> (tempfile::TempDir, super::
     )
     .unwrap();
     let mut provider =
-        super::LlamaProvider::load_dir(target.path(), &candle_core::Device::Cpu, None).unwrap();
+        super::LlamaProvider::load_dir(target.path(), &candle_core::Device::Cpu, None, true)
+            .unwrap();
     provider.attach_mtp_head(head);
     (target, provider)
 }
@@ -7333,6 +7334,8 @@ fn qwen35_batch_admission_prices_hybrid_states_and_clamps_to_one() {
         intermediate_size: 17_408,
         vocab_size: 248_320,
         block_size: 16,
+        index_bytes_per_slot: 0,
+        index_bytes_per_token: 0,
     };
     let slots: Vec<Qwen35BatchSlotGeom> = (0..8)
         .map(|i| Qwen35BatchSlotGeom {
