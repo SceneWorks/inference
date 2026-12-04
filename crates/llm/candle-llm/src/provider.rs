@@ -408,7 +408,8 @@ fn tree_request_bytes(
 /// `0` when the runner is off (`cuda_graphs`). A route whose steps ask for hidden rows
 /// (`hidden_row`: the staged row's width — `hidden_size` for MTP, the tapped layers'
 /// `layers × hidden` for a block draft, SW-7197) stages that row per token, on the plain steps of a
-/// paused request too. `None` on overflow (the caller fails closed).
+/// paused request too. Each token row of a Qwen4 step also holds the K and V it copies out of the
+/// cache. `None` on overflow (the caller fails closed).
 fn engine_graph_workspace(
     model: &Decoder,
     drafts: u32,
@@ -421,12 +422,19 @@ fn engine_graph_workspace(
     }
     let geometry = model.step_memory_geometry(drafts as usize);
     let reach = positions.checked_add(u64::from(drafts))?;
-    graph_workspace_admission_bytes_with_hidden_row(
+    let graphs = graph_workspace_admission_bytes_with_hidden_row(
         &geometry,
         reach,
         drafts.checked_add(1)?,
         hidden_row.unwrap_or(geometry.hidden_size),
-    )
+    )?;
+    let copied = match model {
+        Decoder::Qwen35(m) => m.qwen4_read_bytes(usize::try_from(reach).ok()?),
+        Decoder::Causal(_) => 0,
+    };
+    // The same token rows: every length up to `drafts + 1`, in two logits scopes.
+    let rows = (u64::from(drafts) + 1).checked_mul(u64::from(drafts) + 2)?;
+    graphs.checked_add(copied.checked_mul(rows)?)
 }
 
 /// What the Gemma 4 soft-token splice re-admits once the expanded prompt (`capacity` = expanded
