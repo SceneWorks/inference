@@ -146,12 +146,17 @@ impl TensorBackend for MlxLayerBackend {
     }
 
     fn repeat(&self, t: &Array, repeats: &[usize]) -> Result<Array> {
-        if repeats.is_empty() || repeats.iter().all(|&r| r == 1) {
-            return Ok(t.clone());
-        }
-        let mut out = t.clone();
+        let mut out = if repeats.len() > t.ndim() {
+            let mut padded = vec![1i32; repeats.len() - t.ndim()];
+            padded.extend_from_slice(t.shape());
+            t.reshape(&padded)?
+        } else {
+            t.clone()
+        };
         for (axis, &count) in repeats.iter().enumerate() {
-            if count > 1 {
+            if count == 0 {
+                out = mlx_layers::slice_axis(&out, axis as i32, 0, 0)?;
+            } else if count > 1 {
                 let copies = vec![out.clone(); count];
                 out = concatenate_axis(&copies, axis as i32)?;
             }
@@ -281,7 +286,16 @@ impl LayerBackend for MlxLayerBackend {
     ) -> Result<Array> {
         match weight {
             Some(w) => crate::norm::rms_norm_with_dtype(x, w, eps as f32, norm_dtype),
-            None => crate::norm::rms_norm_unscaled(x, eps as f32),
+            None => {
+                let width = *x.shape().last().unwrap_or(&1);
+                let w_dt = if matches!(norm_dtype, NormDtype::Native) {
+                    x.dtype()
+                } else {
+                    MlxDtype::Float32
+                };
+                let ones = Array::ones::<f32>(&[width])?.as_dtype(w_dt)?;
+                crate::norm::rms_norm_with_dtype(x, &ones, eps as f32, norm_dtype)
+            }
         }
     }
 
@@ -294,11 +308,12 @@ impl LayerBackend for MlxLayerBackend {
         norm_dtype: NormDtype,
     ) -> Result<Array> {
         let normed = self.layer_norm_no_affine(x, eps, norm_dtype)?;
+        let one_matches_scale = matches!(norm_dtype, NormDtype::Native | NormDtype::F32RoundTrip);
         crate::nn::modulate_eager(
             &normed,
             &scale.expand_dims(1)?,
             &shift.expand_dims(1)?,
-            false,
+            one_matches_scale,
         )
     }
 
@@ -310,13 +325,13 @@ impl LayerBackend for MlxLayerBackend {
         eps: f64,
         norm_dtype: NormDtype,
     ) -> Result<Array> {
-        let ones = Array::ones::<f32>(&[x.shape()[x.ndim() - 1]])?.as_dtype(x.dtype())?;
-        let normed = self.rms_norm(x, Some(&ones), eps, norm_dtype)?;
+        let normed = self.rms_norm(x, None, eps, norm_dtype)?;
+        let one_matches_scale = matches!(norm_dtype, NormDtype::Native | NormDtype::F32RoundTrip);
         crate::nn::modulate_eager(
             &normed,
             &scale.expand_dims(1)?,
             &shift.expand_dims(1)?,
-            false,
+            one_matches_scale,
         )
     }
 
@@ -436,5 +451,49 @@ impl LayerBackend for MlxLayerBackend {
             rot_dims.map(|r| r as i32),
             dtype,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_handles_zero_count_and_rank_padding_on_cpu_stream() {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let b = MlxLayerBackend;
+            let x = Array::from_slice(&[1.0f32, 2.0, 3.0], &[3]);
+            let padded = b.repeat(&x, &[2, 2]).unwrap();
+            assert_eq!(padded.shape(), &[2, 6]);
+            let zeroed = b.repeat(&x, &[0]).unwrap();
+            assert_eq!(zeroed.shape(), &[0]);
+        });
+    }
+
+    #[test]
+    fn rms_norm_and_adaln_honor_all_norm_dtypes_on_cpu_stream() {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let b = MlxLayerBackend;
+            let x = Array::from_slice(&[1.0f32, -2.0, 0.5, 4.0], &[1, 1, 4])
+                .as_dtype(MlxDtype::Bfloat16)
+                .unwrap();
+            let row = Array::from_slice(&[0.25f32, -0.5, 0.125, 0.75], &[1, 4])
+                .as_dtype(MlxDtype::Bfloat16)
+                .unwrap();
+            for (mode, want) in [
+                (NormDtype::Native, MlxDtype::Bfloat16),
+                (NormDtype::F32RoundTrip, MlxDtype::Bfloat16),
+                (NormDtype::PromoteToF32, MlxDtype::Float32),
+                (NormDtype::EagerF32, MlxDtype::Float32),
+            ] {
+                let r = b.rms_norm(&x, None, 1e-6, mode).unwrap();
+                let ar = b.adaln_rms_no_affine(&x, &row, &row, 1e-6, mode).unwrap();
+                let al = b.adaln_layer_no_affine(&x, &row, &row, 1e-6, mode).unwrap();
+                mlx_rs::transforms::eval([&r, &ar, &al]).unwrap();
+                assert_eq!(r.dtype(), want);
+                assert_eq!(ar.dtype(), want);
+                assert_eq!(al.dtype(), want);
+            }
+        });
     }
 }

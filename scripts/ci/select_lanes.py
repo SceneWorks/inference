@@ -254,6 +254,7 @@ def select_lanes(paths: Iterable[str], force_all: bool = False) -> dict[str, boo
 
         if _under(path, "crates/media/gen-model-supra2"):
             lanes.update(
+                contracts=True,
                 candle_cpu=True,
                 macos_metal=True,
                 windows_cuda=True,

@@ -5,13 +5,14 @@
 //! `AttentionOp::attend_bhsd_budgeted`, and bit-identical F32 LayerNorm / patchify semantics.
 
 use gen_backend::{
-    ActivationKind, ConvLayout, DType, LayerBackend, NormDtype, OpMode, PatchOrder, RopeDtype,
-    RopeStyle, RotationAxes, TensorBackend,
+    promote_dtype, ActivationKind, ConvLayout, DType, LayerBackend, NormDtype, OpMode, PatchOrder,
+    RopeDtype, RopeStyle, RotationAxes, TensorBackend,
 };
 
 use crate::candle_core::{DType as CandleDType, Device, Tensor, D};
+use crate::candle_layers::adapt::AdaptLinear;
 use crate::candle_layers::attention::AttentionOp;
-use crate::candle_nn::{ops::softmax_last_dim, Linear, Module};
+use crate::candle_nn::ops::{softmax, softmax_last_dim};
 use crate::exec_policy::CandleExecPolicy;
 use crate::{CandleError as Error, CandleLatentOps, Result};
 
@@ -204,9 +205,9 @@ impl TensorBackend for CandleLayerBackend {
 }
 
 impl LayerBackend for CandleLayerBackend {
-    type Linear = Linear;
+    type Linear = AdaptLinear;
 
-    fn apply_linear(&self, layer: &Linear, x: &Tensor) -> Result<Tensor> {
+    fn apply_linear(&self, layer: &AdaptLinear, x: &Tensor) -> Result<Tensor> {
         Ok(layer.forward(x)?)
     }
 
@@ -252,7 +253,26 @@ impl LayerBackend for CandleLayerBackend {
     ) -> Result<Tensor> {
         match weight {
             Some(w) => Ok(crate::norm::rms_norm_with_dtype(x, w, eps, norm_dtype)?),
-            None => Ok(crate::norm::rms_norm_unscaled(x, eps)?),
+            None => match norm_dtype {
+                NormDtype::F32RoundTrip => Ok(crate::norm::rms_norm_unscaled(x, eps)?),
+                NormDtype::EagerF32 => {
+                    let xf = x.to_dtype(CandleDType::F32)?;
+                    let last = xf.rank() - 1;
+                    let mean = xf.sqr()?.mean_keepdim(last)?;
+                    let denom = (mean + eps)?.sqrt()?;
+                    Ok(xf.broadcast_div(&denom)?)
+                }
+                NormDtype::Native | NormDtype::PromoteToF32 => {
+                    let width = *x.dims().last().unwrap_or(&1);
+                    let w_dt = if matches!(norm_dtype, NormDtype::Native) {
+                        x.dtype()
+                    } else {
+                        CandleDType::F32
+                    };
+                    let ones = Tensor::ones(&[width][..], w_dt, x.device())?;
+                    Ok(crate::norm::rms_norm_with_dtype(x, &ones, eps, norm_dtype)?)
+                }
+            },
         }
     }
 
@@ -264,19 +284,24 @@ impl LayerBackend for CandleLayerBackend {
         eps: f64,
         norm_dtype: NormDtype,
     ) -> Result<Tensor> {
-        let spec = match norm_dtype {
-            NormDtype::Native => crate::modulate::AdaLnChain::layer(eps).native(),
-            NormDtype::F32RoundTrip => crate::modulate::AdaLnChain::layer(eps),
-            NormDtype::PromoteToF32 | NormDtype::EagerF32 => {
-                crate::modulate::AdaLnChain::layer(eps).modulate_in(CandleDType::F32)
-            }
+        let (spec, scale_u, shift_u) = match norm_dtype {
+            NormDtype::Native => (
+                crate::modulate::AdaLnChain::layer(eps).native(),
+                scale.unsqueeze(1)?,
+                shift.unsqueeze(1)?,
+            ),
+            NormDtype::F32RoundTrip => (
+                crate::modulate::AdaLnChain::layer(eps),
+                scale.unsqueeze(1)?,
+                shift.unsqueeze(1)?,
+            ),
+            NormDtype::PromoteToF32 | NormDtype::EagerF32 => (
+                crate::modulate::AdaLnChain::layer(eps).modulate_in(CandleDType::F32),
+                scale.to_dtype(CandleDType::F32)?.unsqueeze(1)?,
+                shift.to_dtype(CandleDType::F32)?.unsqueeze(1)?,
+            ),
         };
-        Ok(crate::modulate::adaln_chain(
-            x,
-            &spec,
-            &scale.unsqueeze(1)?,
-            &shift.unsqueeze(1)?,
-        )?)
+        Ok(crate::modulate::adaln_chain(x, &spec, &scale_u, &shift_u)?)
     }
 
     fn adaln_rms_no_affine(
@@ -287,17 +312,27 @@ impl LayerBackend for CandleLayerBackend {
         eps: f64,
         norm_dtype: NormDtype,
     ) -> Result<Tensor> {
-        let mut spec = crate::adaln::AdaLn::rms(eps);
-        spec.norm_in_f32 = matches!(
-            norm_dtype,
-            NormDtype::PromoteToF32 | NormDtype::F32RoundTrip | NormDtype::EagerF32
-        );
-        Ok(crate::adaln::adaln(
-            x,
-            &spec,
-            &scale.unsqueeze(1)?,
-            &shift.unsqueeze(1)?,
-        )?)
+        match norm_dtype {
+            NormDtype::Native | NormDtype::F32RoundTrip => {
+                let mut spec = crate::adaln::AdaLn::rms(eps);
+                spec.norm_in_f32 = matches!(norm_dtype, NormDtype::F32RoundTrip);
+                Ok(crate::adaln::adaln(
+                    x,
+                    &spec,
+                    &scale.unsqueeze(1)?,
+                    &shift.unsqueeze(1)?,
+                )?)
+            }
+            NormDtype::PromoteToF32 | NormDtype::EagerF32 => {
+                let spec = crate::modulate::AdaLnChain::rms(eps).modulate_in(CandleDType::F32);
+                Ok(crate::modulate::adaln_chain(
+                    x,
+                    &spec,
+                    &scale.to_dtype(CandleDType::F32)?.unsqueeze(1)?,
+                    &shift.to_dtype(CandleDType::F32)?.unsqueeze(1)?,
+                )?)
+            }
+        }
     }
 
     fn modulate_affine(
@@ -305,9 +340,36 @@ impl LayerBackend for CandleLayerBackend {
         x: &Tensor,
         shift: &Tensor,
         scale: &Tensor,
-        _one_matches_scale: bool,
+        one_matches_scale: bool,
     ) -> Result<Tensor> {
-        Ok(crate::adaln::modulate_eager(x, scale, shift)?)
+        let one_plus = if one_matches_scale {
+            (scale + 1.0)?
+        } else {
+            (scale.to_dtype(CandleDType::F32)? + 1.0)?
+        };
+        let target = to_candle_dtype(promote_dtype(
+            promote_dtype(
+                from_candle_dtype(x.dtype())?,
+                from_candle_dtype(one_plus.dtype())?,
+            ),
+            from_candle_dtype(shift.dtype())?,
+        ))?;
+        let x = if x.dtype() == target {
+            x.clone()
+        } else {
+            x.to_dtype(target)?
+        };
+        let one_plus = if one_plus.dtype() == target {
+            one_plus
+        } else {
+            one_plus.to_dtype(target)?
+        };
+        let shift = if shift.dtype() == target {
+            shift.clone()
+        } else {
+            shift.to_dtype(target)?
+        };
+        Ok(x.broadcast_mul(&one_plus)?.broadcast_add(&shift)?)
     }
 
     fn gated_residual(&self, residual: &Tensor, gate: &Tensor, y: &Tensor) -> Result<Tensor> {
@@ -354,13 +416,25 @@ impl LayerBackend for CandleLayerBackend {
     ) -> Result<Tensor> {
         let d = q.dim(D::Minus1)?;
         let s = scale.unwrap_or_else(|| 1.0 / (d as f64).sqrt());
+        let composable = crate::op_mode::any_composable(&[q, k, v]);
         Ok(AttentionOp::attend_bhsd_budgeted(
             q,
             k,
             v,
             s,
             additive_mask,
-            softmax_last_dim,
+            |scores| {
+                if composable {
+                    let orig = scores.dtype();
+                    if orig == CandleDType::F32 {
+                        softmax(scores, D::Minus1)
+                    } else {
+                        softmax(&scores.to_dtype(CandleDType::F32)?, D::Minus1)?.to_dtype(orig)
+                    }
+                } else {
+                    softmax_last_dim(scores)
+                }
+            },
             crate::ATTN_SCORES_BUDGET,
         )?)
     }
@@ -415,5 +489,120 @@ impl LayerBackend for CandleLayerBackend {
             rot_dims,
             dtype,
         )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::candle_core::Var;
+    use crate::candle_nn::{Linear as CandleNnLinear, Module};
+
+    #[test]
+    fn sdpa_bhsd_is_differentiable_under_composable_mode() {
+        let dev = Device::Cpu;
+        let qv = Var::from_slice(
+            &[0.1f32, -0.2, 0.3, 0.4, 0.2, 0.1, -0.3, 0.5],
+            (1, 1, 2, 4),
+            &dev,
+        )
+        .unwrap();
+        let kv = Var::from_slice(
+            &[0.3f32, 0.1, -0.1, 0.2, -0.2, 0.4, 0.2, -0.3],
+            (1, 1, 2, 4),
+            &dev,
+        )
+        .unwrap();
+        let vv = Var::from_slice(
+            &[0.2f32, -0.1, 0.5, 0.0, 0.1, 0.3, -0.4, 0.2],
+            (1, 1, 2, 4),
+            &dev,
+        )
+        .unwrap();
+        let out = CandleLayerBackend
+            .with_op_mode(OpMode::Composable, || {
+                CandleLayerBackend.sdpa_bhsd(
+                    qv.as_tensor(),
+                    kv.as_tensor(),
+                    vv.as_tensor(),
+                    None,
+                    None,
+                )
+            })
+            .unwrap();
+        let grads = out.sum_all().unwrap().backward().unwrap();
+        assert!(grads.get(qv.as_tensor()).is_some());
+        assert!(grads.get(kv.as_tensor()).is_some());
+        assert!(grads.get(vv.as_tensor()).is_some());
+    }
+
+    #[test]
+    fn adapt_linear_dense_forward_matches_candle_linear() {
+        let dev = Device::Cpu;
+        let w = Tensor::from_slice(&[1.0f32, -2.0, 0.5, 0.25, -1.5, 3.0], (2, 3), &dev).unwrap();
+        let b = Tensor::from_slice(&[0.1f32, -0.4], (2,), &dev).unwrap();
+        let x = Tensor::from_slice(&[0.5f32, 1.0, -0.5], (1, 3), &dev).unwrap();
+        let dense = CandleNnLinear::new(w, Some(b));
+        let expected = dense.forward(&x).unwrap().to_vec2::<f32>().unwrap();
+        let adapted = AdaptLinear::from_dense(dense, 3, 2);
+        let got = CandleLayerBackend
+            .apply_linear(&adapted, &x)
+            .unwrap()
+            .to_vec2::<f32>()
+            .unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn modulate_affine_and_norm_dtypes_follow_contract() {
+        let dev = Device::Cpu;
+        let b = CandleLayerBackend;
+        let x_f32 = Tensor::from_slice(&[1.0f32, -2.0, 0.5, 4.0], (1, 1, 4), &dev).unwrap();
+        let scale_bf16 = Tensor::from_slice(&[0.25f32, -0.5, 0.125, 0.75], (1, 1, 4), &dev)
+            .unwrap()
+            .to_dtype(CandleDType::BF16)
+            .unwrap();
+        let shift_bf16 = Tensor::from_slice(&[0.5f32, 0.25, -0.125, 0.0], (1, 1, 4), &dev)
+            .unwrap()
+            .to_dtype(CandleDType::BF16)
+            .unwrap();
+
+        let out_match = b
+            .modulate_affine(&x_f32, &shift_bf16, &scale_bf16, true)
+            .unwrap();
+        assert_eq!(out_match.dtype(), CandleDType::F32);
+        let out_f32_one = b
+            .modulate_affine(&x_f32, &shift_bf16, &scale_bf16, false)
+            .unwrap();
+        assert_eq!(out_f32_one.dtype(), CandleDType::F32);
+
+        let x_bf16 = x_f32.to_dtype(CandleDType::BF16).unwrap();
+        let row_bf16 = Tensor::from_slice(&[0.25f32, -0.5, 0.125, 0.75], (1, 4), &dev)
+            .unwrap()
+            .to_dtype(CandleDType::BF16)
+            .unwrap();
+        for (mode, want_dt) in [
+            (NormDtype::Native, CandleDType::BF16),
+            (NormDtype::F32RoundTrip, CandleDType::BF16),
+            (NormDtype::PromoteToF32, CandleDType::F32),
+            (NormDtype::EagerF32, CandleDType::F32),
+        ] {
+            assert_eq!(
+                b.rms_norm(&x_bf16, None, 1e-6, mode).unwrap().dtype(),
+                want_dt
+            );
+            assert_eq!(
+                b.adaln_rms_no_affine(&x_bf16, &row_bf16, &row_bf16, 1e-6, mode)
+                    .unwrap()
+                    .dtype(),
+                want_dt
+            );
+            assert_eq!(
+                b.adaln_layer_no_affine(&x_bf16, &row_bf16, &row_bf16, 1e-6, mode)
+                    .unwrap()
+                    .dtype(),
+                want_dt
+            );
+        }
     }
 }

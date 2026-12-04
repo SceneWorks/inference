@@ -8,12 +8,12 @@ use std::collections::HashMap;
 
 use candle_gen::backend::CandleLayerBackend;
 use candle_gen::candle_core::{DType as CandleDType, Device, Tensor};
-use candle_gen::candle_nn::Linear;
+use candle_gen::candle_layers::adapt::AdaptLinear;
 use candle_gen::{CandleError as Error, Result};
 use gen_core_checkpoint::supra2::Supra2Config;
 use gen_model_supra2::SupraDit as GenericSupraDit;
 
-fn lin(w: &candle_gen::Weights, prefix: &str, shape: [usize; 2]) -> Result<Linear> {
+fn lin(w: &candle_gen::Weights, prefix: &str, shape: [usize; 2]) -> Result<AdaptLinear> {
     let layer = w.linear(prefix, true)?;
     let dims = layer.weight_dims()?;
     if dims != (shape[0], shape[1]) || layer.bias().is_none_or(|b| b.dims() != [shape[0]]) {
@@ -21,7 +21,7 @@ fn lin(w: &candle_gen::Weights, prefix: &str, shape: [usize; 2]) -> Result<Linea
             "supra2: `{prefix}` has shape {dims:?}, expected {shape:?}"
         )));
     }
-    Ok(layer)
+    Ok(AdaptLinear::from_dense(layer, shape[1], shape[0]))
 }
 
 /// The Supra2 denoiser backed by [`CandleLayerBackend`].
