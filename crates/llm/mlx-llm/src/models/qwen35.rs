@@ -39,6 +39,7 @@ use crate::decode::step_profile;
 use crate::error::{Error, Result};
 use crate::models::deepstack::{self, deepstack_fused_decoder_layers};
 use crate::primitives::attention::{sdpa_capped, AttnMask};
+use crate::primitives::decode_kernels;
 #[cfg(test)]
 use crate::primitives::gated_delta::compute_g;
 use crate::primitives::gated_delta::{
@@ -97,6 +98,9 @@ impl PrecisionProfile {
 
     fn norm(self, x: &Array, weight: &Array, eps: f32) -> Result<Array> {
         if self != Self::Native {
+            if let Some(out) = decode_kernels::rms_norm_f32(x, weight, eps)? {
+                return Ok(out);
+            }
             // Both fused-kernel inputs are F32, so normalization AND multiplication precede
             // the single output narrowing, without relying on mixed-input promotion.
             Ok(rms_norm(&x.as_dtype(Dtype::Float32)?, weight, eps)?.as_dtype(x.dtype())?)
@@ -105,7 +109,21 @@ impl PrecisionProfile {
         }
     }
 
+    /// `x`, rounded to the dtype of `gate`, normalized and gated in it.
     fn gated_norm(self, x: &Array, weight: &Array, gate: &Array, eps: f32) -> Result<Array> {
+        let sigmoid_gate = matches!(
+            self,
+            Self::Qwen4 {
+                gate: OutputGate::Sigmoid
+            }
+        );
+        if self != Self::Native {
+            let fused = decode_kernels::rms_norm_gated_f32(x, weight, gate, eps, !sigmoid_gate)?;
+            if let Some(out) = fused {
+                return Ok(out);
+            }
+        }
+        let x = &x.as_dtype(gate.dtype())?;
         if self != Self::Native {
             // Frozen Qwen3_5RMSNormGated differs from its zero-centered RMSNorm:
             // narrow the normalized values BEFORE the direct weight multiplication,
@@ -116,11 +134,10 @@ impl PrecisionProfile {
                 .as_dtype(x.dtype())?;
             let weighted = multiply(weight, &normalized)?;
             let gate = gate.as_dtype(Dtype::Float32)?;
-            let gate = match self {
-                Self::Qwen4 {
-                    gate: OutputGate::Sigmoid,
-                } => sigmoid(&gate)?,
-                _ => silu(&gate)?,
+            let gate = if sigmoid_gate {
+                sigmoid(&gate)?
+            } else {
+                silu(&gate)?
             };
             Ok(multiply(&weighted.as_dtype(Dtype::Float32)?, &gate)?.as_dtype(x.dtype())?)
         } else {
@@ -1456,8 +1473,8 @@ impl GatedDeltaNet {
         )
     }
 
-    fn finish_output(&self, y: &Array, z: &Array, dt: Dtype, b: i32, s: i32) -> Result<Array> {
-        let out = self.normalize_output(&y.as_dtype(dt)?, z)?;
+    fn finish_output(&self, y: &Array, z: &Array, b: i32, s: i32) -> Result<Array> {
+        let out = self.normalize_output(y, z)?;
         self.out_proj
             .forward(&out.reshape(&[b, s, self.value_dim])?)
     }
@@ -1513,7 +1530,7 @@ impl GatedDeltaNet {
 
         // Gated RMS-norm with z (back in the layer dtype), then the output projection.
         let part = step_profile::part("DeltaNet: output");
-        let out = self.finish_output(&y, &z, dt, b, s)?;
+        let out = self.finish_output(&y, &z, b, s)?;
         step_profile::end(part, &[&out])?;
         Ok(out)
     }
@@ -1597,7 +1614,7 @@ impl GatedDeltaNet {
         for (c, (tail, state)) in caches.iter_mut().zip(next_convs.into_iter().zip(next_ssms)) {
             c.update(tail, state, s);
         }
-        self.finish_output(&y, &z, dt, b, s)
+        self.finish_output(&y, &z, b, s)
     }
 }
 

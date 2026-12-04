@@ -48,7 +48,7 @@ pub fn compute_g(a: &Array, a_log: &Array, dt_bias: &Array) -> Result<Array> {
     Ok(g.as_dtype(a.dtype())?)
 }
 
-fn is_supported_float(dtype: Dtype) -> bool {
+pub(super) fn is_supported_float(dtype: Dtype) -> bool {
     matches!(dtype, Dtype::Float32 | Dtype::Bfloat16 | Dtype::Float16)
 }
 
@@ -340,7 +340,7 @@ thread_local! {
         const { std::cell::OnceCell::new() };
 }
 
-fn force_unfused_prep() -> bool {
+pub(super) fn force_unfused_prep() -> bool {
     #[cfg(test)]
     {
         FORCE_UNFUSED_PREP.with(std::cell::Cell::get)
@@ -824,9 +824,10 @@ thread_local! {
     /// Test-only switch routing [`gated_delta_recurrence`] to the op-by-op reference on this thread,
     /// so a model-level test can compare the production dispatch against the reference path.
     static FORCE_OPS_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Test-only switch routing [`prepare_gdn_recurrence_inputs`] and [`rms_norm_gated`] onto the
-    /// unfused op-by-op path on this thread, so parity proofs can compare fused kernels against
-    /// the op chain on the same GPU stream.
+    /// Test-only switch routing [`prepare_gdn_recurrence_inputs`], [`rms_norm_gated`] and the
+    /// kernels of [`decode_kernels`](super::decode_kernels) onto the unfused op-by-op path on this
+    /// thread, so parity proofs can compare fused kernels against the op chain on the same GPU
+    /// stream.
     static FORCE_UNFUSED_PREP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1606,10 +1607,22 @@ fn causal_depthwise_conv_traced_impl(
 ) -> Result<(Array, ConvTrace)> {
     let s = x.shape()[1];
     let kk = weight.shape()[1]; // kernel size K (weight is [C, K])
-    let cat = concatenate_axis(&[conv_state, x], 1)?; // [B, S+K-1, C]
-    let out = depthwise_conv_windows(&cat, x.dtype(), weight, accumulate_f32, |j| {
-        slice_seq(&cat, j, j + s) // cat[:, j:j+S, :] → [B,S,C]
-    })?;
+    let fused = if accumulate_f32 && s <= CHAIN_CONV_MAX_S {
+        let parents: Vec<i32> = (-1..s - 1).collect();
+        try_fused_gdn_tree_conv1d(x, weight, conv_state, &parents, accumulate_f32)?
+    } else {
+        None
+    };
+    let (out, cat) = match fused {
+        Some(fused) => fused,
+        None => {
+            let cat = concatenate_axis(&[conv_state, x], 1)?; // [B, S+K-1, C]
+            let out = depthwise_conv_windows(&cat, x.dtype(), weight, accumulate_f32, |j| {
+                slice_seq(&cat, j, j + s) // cat[:, j:j+S, :] → [B,S,C]
+            })?;
+            (out, cat)
+        }
+    };
     Ok((
         out,
         ConvTrace {
@@ -1723,8 +1736,13 @@ pub fn tree_depthwise_conv_for_plan(
     windows: &[Vec<i32>],
     accumulate_f32: bool,
 ) -> Result<(Array, Array)> {
+    let parents: Vec<i32> = plan
+        .parents
+        .iter()
+        .map(|p| p.map_or(-1i32, |v| v as i32))
+        .collect();
     if let Some((out, cat)) =
-        try_fused_gdn_tree_conv1d(x, weight, conv_state, plan, accumulate_f32)?
+        try_fused_gdn_tree_conv1d(x, weight, conv_state, &parents, accumulate_f32)?
     {
         return Ok((out, cat));
     }
@@ -1732,12 +1750,14 @@ pub fn tree_depthwise_conv_for_plan(
 }
 
 const TREE_CONV_MAX_K: i32 = 16;
+/// Tokens of a decode or verify step, which the tree kernel convolves as a tree with one branch.
+const CHAIN_CONV_MAX_S: i32 = 16;
 
 fn try_fused_gdn_tree_conv1d(
     x: &Array,
     weight: &Array,
     conv_state: &Array,
-    plan: &TreePlan,
+    parents: &[i32],
     accumulate_f32: bool,
 ) -> Result<Option<(Array, Array)>> {
     let stream = Stream::task_local_or_default();
@@ -1760,7 +1780,7 @@ fn try_fused_gdn_tree_conv1d(
     let k = wsh[1];
     if b != 1
         || r <= 0
-        || r as usize != plan.rows()
+        || r as usize != parents.len()
         || c <= 0
         || wsh[0] != c
         || !(2..=TREE_CONV_MAX_K).contains(&k)
@@ -1768,14 +1788,11 @@ fn try_fused_gdn_tree_conv1d(
     {
         return Ok(None);
     }
-    let parents_i32: Vec<i32> = plan
-        .parents
-        .iter()
-        .map(|p| p.map_or(-1i32, |v| v as i32))
-        .collect();
-    let parents_arr = Array::from_slice(&parents_i32, &[r]);
+    let parents_arr = Array::from_slice(parents, &[r]);
     let r_len_arr = Array::from_int(r);
     let l = r + k - 1;
+    #[cfg(test)]
+    super::decode_kernels::testing::count();
     mlx_rs::transforms::compile::prepare_retained_compilation_thread();
     let mut outs = GDN_TREE_CONV_KERNEL.with(|cell| -> Result<Vec<Array>> {
         let kernel = cell

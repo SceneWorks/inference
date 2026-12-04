@@ -19,6 +19,7 @@ use super::{compute, PrecisionProfile, Qwen35Config};
 use crate::decode::step_profile;
 use crate::error::{Error, Result};
 use crate::primitives::attention::{sdpa, AttnMask};
+use crate::primitives::decode_kernels;
 use crate::primitives::gated_delta::dilated_causal_depthwise_conv;
 use crate::primitives::nn::rms_norm_unscaled;
 use crate::primitives::projection::Projection;
@@ -93,14 +94,25 @@ impl StreamMixer {
     pub(super) fn read(&self, x: &Array, eps: f32) -> Result<(Array, Array)> {
         let part = step_profile::part("streams: read");
         let dtype = x.dtype();
-        let count = Array::from_f32(self.streams as f32).as_dtype(dtype)?;
         let normed = stream_norm(x, &self.norm, self.streams, eps)?;
         let flat = normed.reshape(x.shape())?;
-        let weights = divide(&self.down.forward(&flat)?, &count)?;
-        let weights = PrecisionProfile::SenseNovaFrozenHf.silu(&weights)?;
-        let weights = sigmoid(&self.up.forward(&weights)?)?.reshape(normed.shape())?;
-        let mixed = multiply(&weights, &normed)?.as_dtype(Dtype::Float32)?;
-        let input = mean_axis(&mixed, -2, false)?.as_dtype(dtype)?;
+        let low = self.down.forward(&flat)?;
+        let low = match decode_kernels::divided_silu(&low, self.streams)? {
+            Some(low) => low,
+            None => {
+                let count = Array::from_f32(self.streams as f32).as_dtype(dtype)?;
+                PrecisionProfile::SenseNovaFrozenHf.silu(&divide(&low, &count)?)?
+            }
+        };
+        let gates = self.up.forward(&low)?;
+        let input = match decode_kernels::mix_streams(&gates, &flat, self.streams)? {
+            Some(input) => input,
+            None => {
+                let gates = sigmoid(&gates)?.reshape(normed.shape())?;
+                let mixed = multiply(&gates, &normed)?.as_dtype(Dtype::Float32)?;
+                mean_axis(&mixed, -2, false)?.as_dtype(dtype)?
+            }
+        };
         step_profile::end(part, &[&input, &flat])?;
         Ok((input, flat))
     }
@@ -112,12 +124,18 @@ impl StreamMixer {
             .inject
             .as_ref()
             .ok_or_else(|| Error::Msg("qwen4: the final stream mixer writes nothing".into()))?;
-        let dtype = x.dtype();
-        let count = Array::from_f32(self.streams as f32).as_dtype(dtype)?;
-        let two = Array::from_f32(2.0).as_dtype(dtype)?;
-        let weights = multiply(&two, &sigmoid(&divide(&inject.forward(normed)?, &count)?)?)?;
-        let update = multiply(&output.expand_dims(-2)?, &weights.expand_dims(-1)?)?;
-        let out = add(x, &update.reshape(x.shape())?)?;
+        let weights = inject.forward(normed)?;
+        let out = match decode_kernels::write_streams(x, output, &weights)? {
+            Some(out) => out,
+            None => {
+                let dtype = x.dtype();
+                let count = Array::from_f32(self.streams as f32).as_dtype(dtype)?;
+                let two = Array::from_f32(2.0).as_dtype(dtype)?;
+                let weights = multiply(&two, &sigmoid(&divide(&weights, &count)?)?)?;
+                let update = multiply(&output.expand_dims(-2)?, &weights.expand_dims(-1)?)?;
+                add(x, &update.reshape(x.shape())?)?
+            }
+        };
         step_profile::end(part, &[&out])?;
         Ok(out)
     }
@@ -128,11 +146,13 @@ impl StreamMixer {
 fn stream_norm(x: &Array, weight: &Array, streams: i32, eps: f32) -> Result<Array> {
     let sh = x.shape();
     let hidden = sh[2] / streams;
-    let per_stream = x
-        .reshape(&[sh[0], sh[1], streams, hidden])?
-        .as_dtype(Dtype::Float32)?;
-    let normed = rms_norm_unscaled(&per_stream, eps)?;
-    Ok(multiply(&normed, &weight.reshape(&[streams, hidden])?)?.as_dtype(x.dtype())?)
+    let per_stream = x.reshape(&[sh[0], sh[1], streams, hidden])?;
+    let weight = weight.reshape(&[streams, hidden])?;
+    if let Some(normed) = decode_kernels::rms_norm_f32(&per_stream, &weight, eps)? {
+        return Ok(normed);
+    }
+    let normed = rms_norm_unscaled(&per_stream.as_dtype(Dtype::Float32)?, eps)?;
+    Ok(multiply(&normed, &weight)?.as_dtype(x.dtype())?)
 }
 
 fn norm_weight(w: &Weights, stem: &str, precision: PrecisionProfile) -> Result<Array> {

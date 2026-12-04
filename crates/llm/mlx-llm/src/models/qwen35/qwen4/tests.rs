@@ -17,8 +17,10 @@ use crate::decode::engine::{
 use crate::decode::{
     generate, BatchRequest, CancelFlag, ContinuousConfig, GenerationConfig, MtpProposer,
 };
+use crate::primitives::gated_delta::{causal_depthwise_conv_traced_f32_accum, with_unfused_prep};
 use crate::primitives::input_ids;
 use crate::primitives::kv_cache::testing::{host, on_cpu};
+use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu, SwitchLinear};
 use crate::primitives::projection::QuantSpec;
 use crate::primitives::sampler::{shaped_candidates, SamplingParams};
 use crate::provider::qwen4_tests::snapshot_with_budget;
@@ -384,6 +386,142 @@ fn whole_numbers(seed: u32, most: u32, shape: &[i32]) -> Array {
         })
         .collect();
     Array::from_slice(&values, shape)
+}
+
+/// Values from -2 to 2 in steps of 1/64, some of them equal.
+fn varied(seed: u32, shape: &[i32], dtype: Dtype) -> Array {
+    divide(whole_numbers(seed, 128, shape), Array::from_f32(64.0))
+        .unwrap()
+        .as_dtype(dtype)
+        .unwrap()
+}
+
+/// Each kernel of `decode_kernels` at the published widths against the operations it replaces, on
+/// the GPU and from the same inputs.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn metal_fused_kernels_compute_what_the_operations_do() {
+    const HIDDEN: i32 = 2048;
+    const STREAMS: i32 = 4;
+    let precision = PrecisionProfile::Qwen4 {
+        gate: core_llm::qwen4::OutputGate::Sigmoid,
+    };
+    let linear = |seed, rows: i32, columns: i32, dtype| {
+        let scale = Array::from_f32(1.0 / (columns as f32).sqrt());
+        let weight = multiply(varied(seed, &[rows, columns], Dtype::Float32), scale).unwrap();
+        Projection::load(weight.as_dtype(dtype).unwrap(), None).unwrap()
+    };
+    // Runs `f` with the kernels, `kernels` of them, and without.
+    let compare = |what: String, dtype, kernels, f: &dyn Fn() -> Result<Vec<Array>>| {
+        let before = decode_kernels::testing::runs();
+        let fused: Vec<_> = f().unwrap().iter().map(host).collect();
+        assert_eq!(
+            decode_kernels::testing::runs() - before,
+            kernels,
+            "{what}: kernels"
+        );
+        let plain = with_unfused_prep(|| f().unwrap().iter().map(host).collect::<Vec<_>>());
+        for (at, (fused, plain)) in fused.iter().zip(&plain).enumerate() {
+            let largest = plain.iter().fold(0f32, |most, v| most.max(v.abs()));
+            let difference = max_difference(fused, plain) / largest;
+            println!("{what}, output {at}, {dtype:?}: {difference:e}");
+            let limit = if dtype == Dtype::Float32 { 1e-5 } else { 8e-3 };
+            assert!(largest > 0.0 && difference < limit, "{what}: {difference}");
+        }
+    };
+    mlx_rs::with_new_default_stream(mlx_rs::Stream::gpu(), || {
+        for dtype in [Dtype::Bfloat16, Dtype::Float32] {
+            let mixer = StreamMixer {
+                streams: STREAMS,
+                norm: add(
+                    varied(1, &[STREAMS * HIDDEN], Dtype::Float32),
+                    Array::from_f32(3.0),
+                )
+                .unwrap(),
+                down: linear(2, 256, STREAMS * HIDDEN, dtype),
+                up: linear(3, STREAMS * HIDDEN, 256, dtype),
+                inject: Some(linear(4, STREAMS, STREAMS * HIDDEN, dtype)),
+            };
+            let routing = MoeRouting {
+                experts_per_tok: 8,
+                norm_topk_prob: true,
+                routed_scaling_factor: 1.0,
+            };
+            let (experts, width, inner) = (256, 64, 32);
+            let bank = |seed, rows, columns| {
+                SwitchLinear::load(varied(seed, &[experts, rows, columns], dtype), None).unwrap()
+            };
+            let moe = SparseMoe::fused(
+                varied(5, &[experts, width], dtype),
+                bank(6, 2 * inner, width),
+                bank(7, width, inner),
+                SwiGlu {
+                    gate: linear(8, inner, width, dtype),
+                    up: linear(9, inner, width, dtype),
+                    down: linear(10, width, inner, dtype),
+                },
+                Some(varied(11, &[1, width], dtype)),
+                routing,
+            )
+            .unwrap();
+            for s in [1, 3] {
+                let x = varied(20, &[1, s, STREAMS * HIDDEN], dtype);
+                let normed = varied(21, &[1, s, STREAMS * HIDDEN], dtype);
+                let output = varied(22, &[1, s, HIDDEN], dtype);
+                compare(format!("streams read, {s}"), dtype, 3, &|| {
+                    mixer.read(&x, 1e-6).map(|(input, flat)| vec![input, flat])
+                });
+                compare(format!("streams written, {s}"), dtype, 1, &|| {
+                    Ok(vec![mixer.write(&x, &normed, &output)?])
+                });
+
+                let (heads, gate) = (
+                    varied(23, &[1, s, 32, 128], Dtype::Float32),
+                    varied(24, &[1, s, 32, 128], dtype),
+                );
+                let norm = varied(25, &[128], dtype);
+                compare(format!("one norm, {s}"), dtype, 1, &|| {
+                    let weight = norm.as_dtype(Dtype::Float32)?;
+                    Ok(vec![precision.norm(&gate, &weight, 1e-6)?])
+                });
+                for silu in [false, true] {
+                    let precision = match silu {
+                        true => PrecisionProfile::SenseNovaFrozenHf,
+                        false => precision,
+                    };
+                    compare(format!("gated norm, {s}, {silu}"), dtype, 1, &|| {
+                        Ok(vec![precision.gated_norm(&heads, &norm, &gate, 1e-6)?])
+                    });
+                }
+
+                let (weight, past) = (
+                    varied(26, &[8192, 4], dtype),
+                    varied(27, &[1, 3, 8192], dtype),
+                );
+                let rows = varied(28, &[1, s, 8192], dtype);
+                compare(format!("convolution, {s}"), dtype, 1, &|| {
+                    Ok(vec![
+                        causal_depthwise_conv_traced_f32_accum(&rows, &weight, &past)?.0,
+                    ])
+                });
+
+                let x = varied(29, &[1, s, width], dtype);
+                compare(format!("experts, {s}"), dtype, 4, &|| {
+                    Ok(vec![moe.forward(&x)?])
+                });
+                // The same experts in the same order, the first of equals first.
+                let flat = x.reshape(&[s, width]).unwrap();
+                let chosen = || -> Vec<f32> { host(&moe.route(&flat).unwrap().0) };
+                assert_eq!(chosen(), with_unfused_prep(chosen));
+                let tied = zeros_dtype(&[s, width], dtype).unwrap();
+                let chosen = || -> Vec<f32> { host(&moe.route(&tied).unwrap().0) };
+                assert_eq!(chosen(), with_unfused_prep(chosen));
+            }
+        }
+        crate::model_inference_device::record_model_inference_device();
+    });
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::metal_fused_kernels_compute_what_the_operations_do");
 }
 
 const HEADS: i32 = 2;

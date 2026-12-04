@@ -738,7 +738,7 @@ fn a_profiled_request_replies_as_an_unprofiled_one() {
                     "attention: output",
                     "experts: routing",
                     "experts: the chosen ones",
-                    "experts: the shared one",
+                    "experts: the shared one and the sum",
                     "streams: write",
                     "table: read",
                     "table: rows into the streams",
