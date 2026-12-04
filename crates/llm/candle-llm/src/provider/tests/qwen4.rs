@@ -997,8 +997,11 @@ fn a_head_that_does_not_fit_is_left_out() {
     assert!(load_in(without / 2).is_err());
 }
 
-/// A request whose memory has no room for drafting with the head runs without it and names that, as
-/// does one to a model without a head.
+/// A request drafts with the most its memory has room for, and names what it went without: the head
+/// at a shallower depth before prompt lookup, and that before plain decoding. An explicit `mtp`
+/// that does not fit runs plain. A model without a head names that. The memory is chosen from the
+/// prices, which depend on the device: the head at one draft can cost less than prompt lookup at
+/// its recommended depth.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_request_without_room_for_the_head_runs_without_it() {
@@ -1018,40 +1021,89 @@ fn a_request_without_room_for_the_head_runs_without_it() {
         let route = DecodeRoute::Engine { proposer, drafts };
         provider.request_bytes(route, prompt, 24, 0).unwrap()
     };
-    let lookup = price(ProposerKind::PromptLookup, PROMPT_LOOKUP_MAX_DEPTH);
-    let mtp = price(ProposerKind::Mtp, 1);
-    // The head is warmed from the four streams of every prompt token.
-    assert!(mtp > lookup + prompt as u64 * 4 * 32 * 2, "{mtp}, {lookup}");
-    let plain = run(&provider, &ask(Speculative::Off)).1;
-    for speculative in [
-        Speculative::Auto,
-        Speculative::proposer(SpeculativeProposer::Mtp, 3),
-    ] {
-        provider.clear_prefix_cache();
-        let (out, ids) = {
-            let _memory = super::prefix_cache::MemoryOverride::set(lookup);
-            run(&provider, &ask(speculative))
-        };
-        let report = out.decode.unwrap();
-        assert_ne!(report.proposer, ProposerKind::Mtp);
-        assert_eq!(
-            report.fallbacks,
-            [core_llm::MTP_NOT_ADMITTED],
-            "{speculative:?}"
+    for drafts in 1..=PROMPT_LOOKUP_MAX_DEPTH {
+        // The head is warmed from the four streams of every prompt token.
+        let (mtp, lookup) = (
+            price(ProposerKind::Mtp, drafts),
+            price(ProposerKind::PromptLookup, drafts),
         );
-        assert_eq!(ids, plain);
-        provider.clear_prefix_cache();
-        let (out, ids) = run(&provider, &ask(speculative));
-        assert_eq!(out.decode.unwrap().proposer, ProposerKind::Mtp);
-        assert_eq!(ids, plain);
+        assert!(
+            mtp > lookup + prompt as u64 * 4 * 32 * 2,
+            "{drafts}: {mtp}, {lookup}"
+        );
     }
+    let capabilities = &provider.descriptor().capabilities;
+    let mtp_depth = capabilities.mtp.unwrap().recommended_draft_tokens;
+    let halves = |depth: u32| std::iter::successors(Some(depth), |&d| (d > 1).then_some(d / 2));
+    let choices: Vec<(ProposerKind, u32)> = halves(mtp_depth)
+        .map(|depth| (ProposerKind::Mtp, depth))
+        .chain(
+            halves(core_llm::PROMPT_LOOKUP_RECOMMENDED_DEPTH)
+                .map(|depth| (ProposerKind::PromptLookup, depth)),
+        )
+        .chain([(ProposerKind::None, 0)])
+        .collect();
+    let plain = run(&provider, &ask(Speculative::Off)).1;
+    let run_in = |memory, speculative| {
+        provider.clear_prefix_cache();
+        let _memory = super::prefix_cache::MemoryOverride::set(memory);
+        let (out, ids) = run(&provider, &ask(speculative));
+        assert_eq!(ids, plain, "{memory}, {speculative:?}");
+        out.decode.unwrap()
+    };
+    let mut taken = Vec::new();
+    for &(proposer, depth) in &choices {
+        let memory = price(proposer, depth);
+        let (proposer, depth) = *choices
+            .iter()
+            .find(|&&(proposer, depth)| price(proposer, depth) <= memory)
+            .unwrap();
+        let report = run_in(memory, Speculative::Auto);
+        let adaptive = report.adaptive_speculative.unwrap();
+        assert_eq!(
+            (adaptive.initial_proposer, adaptive.initial_depth),
+            (proposer, depth),
+            "{memory}: {:?}",
+            report.fallbacks
+        );
+        let mut expected = Vec::new();
+        if proposer != ProposerKind::Mtp {
+            expected.push(core_llm::MTP_NOT_ADMITTED.to_string());
+        }
+        if proposer == ProposerKind::None {
+            expected.push(core_llm::PROMPT_LOOKUP_NOT_ADMITTED.to_string());
+        }
+        let recommended = match proposer {
+            ProposerKind::Mtp => mtp_depth,
+            ProposerKind::PromptLookup => core_llm::PROMPT_LOOKUP_RECOMMENDED_DEPTH,
+            _ => 0,
+        };
+        if depth < recommended {
+            expected.push(core_llm::auto_depth_not_admitted(
+                proposer,
+                recommended,
+                depth,
+            ));
+        }
+        assert_eq!(report.fallbacks, expected, "{memory}");
+        taken.push((proposer, depth));
+    }
+    assert!(taken.contains(&(ProposerKind::Mtp, 1)) && taken.contains(&(ProposerKind::None, 0)));
+
+    let mtp = Speculative::proposer(SpeculativeProposer::Mtp, 3);
+    let memory = price(ProposerKind::Mtp, 3);
+    let report = run_in(memory, mtp);
+    assert_eq!(report.proposer, ProposerKind::Mtp);
+    assert!(report.fallbacks.is_empty(), "{:?}", report.fallbacks);
+    let report = run_in(memory - 1, mtp);
+    assert_eq!(report.proposer, ProposerKind::None);
+    assert_eq!(report.fallbacks, [core_llm::MTP_NOT_ADMITTED]);
 
     // A model that has no head says so too, and `auto` drafts from the prompt.
     let absent = snapshot_with(|tensors| tensors.retain(|name, _| !is_mtp_tensor(name)));
     let provider = load_exact(absent.path());
     let (out, _) = run(&provider, &ask(Speculative::Auto));
     assert_eq!(out.decode.unwrap().proposer, ProposerKind::PromptLookup);
-    let mtp = Speculative::proposer(SpeculativeProposer::Mtp, 3);
     let report = run(&provider, &ask(mtp)).0.decode.unwrap();
     assert_eq!(report.proposer, ProposerKind::None);
     assert!(

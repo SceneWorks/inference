@@ -431,13 +431,19 @@ impl TextLlm for LlamaProvider {
 
 /// Retry flags for `auto` request admission (SW-7200 / SW-7237): clamp adaptive depth growth
 /// headroom before withdrawing a resident block draft or draft model on tight-memory requests.
-/// `mtp_withheld` withdraws a Qwen4 head, for an explicit `mtp` request too.
+///
+/// On Qwen4 a few more drafts can cost more than the MTP head does: each keeps a recurrent state per
+/// linear layer, and beside a short prompt on CUDA copies its experts. So there `auto` tries its
+/// proposer at shallower depths before it withdraws it, MTP before prompt lookup, and then runs
+/// plain. `mtp_withheld` withdraws the head for an explicit `mtp` request too.
 #[derive(Clone, Copy, Debug, Default)]
 struct AutoResolveFlags {
     block_draft_withheld: bool,
     draft_model_withheld: bool,
     mtp_withheld: bool,
-    clamp_adaptive_depth: bool,
+    prompt_lookup_withheld: bool,
+    /// The deepest `auto` may draft, its adaptive growth included.
+    depth_limit: Option<u32>,
 }
 
 /// The request's [`core_llm::DecodeReport`]: the decode record's report under the load's graph
@@ -489,19 +495,24 @@ impl LlamaProvider {
     fn filter_auto_plan(
         &self,
         mut plan: core_llm::AutoSpeculativePlan,
-        mtp_withheld: bool,
+        flags: AutoResolveFlags,
     ) -> core_llm::AutoSpeculativePlan {
-        if mtp_withheld {
+        if flags.mtp_withheld {
             plan.fallbacks.push(core_llm::MTP_NOT_ADMITTED.to_string());
+        }
+        if flags.prompt_lookup_withheld {
+            plan.fallbacks
+                .push(core_llm::PROMPT_LOOKUP_NOT_ADMITTED.to_string());
         }
         let has_mtp = matches!(&self.model, Decoder::Qwen35(_)) && self.mtp.is_some();
         let has_block = matches!(&self.model, Decoder::Qwen35(_)) && self.block_draft.is_some();
         let has_draft = self.draft.is_some();
         plan.candidates.retain(|c| match c.proposer {
-            ProposerKind::Mtp => has_mtp && !mtp_withheld,
+            ProposerKind::Mtp => has_mtp && !flags.mtp_withheld,
             ProposerKind::BlockDraft => has_block,
             ProposerKind::DraftModel => has_draft,
-            ProposerKind::PromptLookup | ProposerKind::None => true,
+            ProposerKind::PromptLookup => !flags.prompt_lookup_withheld,
+            ProposerKind::None => true,
         });
         if !plan
             .candidates
@@ -509,6 +520,19 @@ impl LlamaProvider {
             .any(|c| c.proposer == ProposerKind::None)
         {
             plan.candidates.push(core_llm::AutoCandidate::plain());
+        }
+        let Some(limit) = flags.depth_limit else {
+            return plan;
+        };
+        let recommended = plan.primary();
+        let mut plan = plan.clamped_to(limit);
+        let admitted = plan.primary().recommended_depth;
+        if admitted < recommended.recommended_depth {
+            plan.fallbacks.push(core_llm::auto_depth_not_admitted(
+                recommended.proposer,
+                recommended.recommended_depth,
+                admitted,
+            ));
         }
         plan
     }
@@ -657,7 +681,7 @@ impl LlamaProvider {
                     max_new_tokens: req.max_new_tokens,
                 },
             );
-            let filtered = self.filter_auto_plan(raw_plan, flags.mtp_withheld);
+            let filtered = self.filter_auto_plan(raw_plan, flags);
             let primary = filtered.primary();
             let plan = match primary.proposer {
                 ProposerKind::None => SpeculativePlan::Off,
@@ -725,8 +749,8 @@ impl LlamaProvider {
             u32::MAX
         };
         let adaptive_ceiling = if let Some(ref ap) = adaptive_plan {
-            if flags.clamp_adaptive_depth || route.drafts() == 0 {
-                route.drafts()
+            if route.drafts() == 0 {
+                0
             } else {
                 ap.max_depth().min(graph_depth_cap).max(route.drafts())
             }
@@ -1115,20 +1139,26 @@ impl LlamaProvider {
             planned_admission.admission.available,
         ) {
             // Under `auto`, first clamp adaptive depth growth headroom back to `recommended_depth`
-            // so a tight request that previously fit is never refused for adaptive ceiling sizing;
-            // then withdraw an un-admitted block draft or draft model and re-resolve cleanly.
-            if requested_speculative == core_llm::Speculative::Auto
-                && matches!(error, CoreError::RequestResourceExhausted(_))
-                && adaptive_ceiling > route.drafts()
-                && !flags.clamp_adaptive_depth
-            {
+            // so a tight request that previously fit is never refused for adaptive ceiling sizing,
+            // and on Qwen4 further down to one draft; then withdraw an un-admitted proposer and
+            // re-resolve cleanly.
+            let auto_exhausted = requested_speculative == core_llm::Speculative::Auto
+                && matches!(error, CoreError::RequestResourceExhausted(_));
+            let depth_limit = if adaptive_ceiling > route.drafts() {
+                route.drafts()
+            } else if qwen4 {
+                route.drafts() / 2
+            } else {
+                0
+            };
+            if auto_exhausted && depth_limit > 0 {
                 drop(_cuda_graphs_scope);
                 drop(_progress);
                 return self.generate_resolving(
                     req,
                     on_event,
                     AutoResolveFlags {
-                        clamp_adaptive_depth: true,
+                        depth_limit: Some(depth_limit),
                         ..flags
                     },
                 );
@@ -1142,7 +1172,7 @@ impl LlamaProvider {
                     on_event,
                     AutoResolveFlags {
                         block_draft_withheld: true,
-                        clamp_adaptive_depth: false,
+                        depth_limit: None,
                         ..flags
                     },
                 );
@@ -1156,7 +1186,7 @@ impl LlamaProvider {
                     on_event,
                     AutoResolveFlags {
                         draft_model_withheld: true,
-                        clamp_adaptive_depth: false,
+                        depth_limit: None,
                         ..flags
                     },
                 );
@@ -1169,7 +1199,20 @@ impl LlamaProvider {
                     on_event,
                     AutoResolveFlags {
                         mtp_withheld: true,
-                        clamp_adaptive_depth: false,
+                        depth_limit: None,
+                        ..flags
+                    },
+                );
+            }
+            if qwen4 && auto_exhausted && route.proposer() == ProposerKind::PromptLookup {
+                drop(_cuda_graphs_scope);
+                drop(_progress);
+                return self.generate_resolving(
+                    req,
+                    on_event,
+                    AutoResolveFlags {
+                        prompt_lookup_withheld: true,
+                        depth_limit: None,
                         ..flags
                     },
                 );
