@@ -9,6 +9,9 @@
 //! - [`gdn_qkv`]: the q / k L2 norms (q scaled), widened to `F32` with v;
 //! - [`gdn_gates`]: the decay gate `g` and the delta strength `beta`, widened to `F32`.
 //!
+//! Each has a `wide` form (SW-F394) for the decoders whose reference does this math in `F32`
+//! (SenseNova-Loop, Qwen4).
+//!
 //! All three are **bit-identical** to the candle op chains they replace (bf16 operands), see the
 //! numerics contract at the top of `gdn_prep.cu`; the CUDA parity tests in `candle-llm` compare
 //! them bit for bit.
@@ -63,11 +66,13 @@ fn require_bf16(name: &str, x: &Tensor) -> candle_core::Result<()> {
 
 /// The causal depthwise conv + SiLU of one step: `state` `[B, K-1, C]`, `x` `[B, S, C]`,
 /// `weight` `[C, K]`, all `BF16`. Returns `(cat, out)`: `cat = [state ; x]` `[B, S+K-1, C]` and
-/// `out = silu(conv)` `[B, S, C]` — candle-llm's `causal_depthwise_conv_traced`, bit for bit.
+/// `out = silu(conv)` `[B, S, C]` — candle-llm's `causal_depthwise_conv_traced`, or with `wide` its
+/// `sensenova_depthwise_conv`, bit for bit.
 pub fn gdn_conv_silu(
     state: &Tensor,
     x: &Tensor,
     weight: &Tensor,
+    wide: bool,
 ) -> candle_core::Result<(Tensor, Tensor)> {
     let (b, _, c) = x.dims3()?;
     let (wc, k) = weight.dims2()?;
@@ -84,8 +89,11 @@ pub fn gdn_conv_silu(
     }
     match x.device() {
         #[cfg(feature = "cuda")]
-        Device::Cuda(_) => cuda_impl::conv_silu(state, x, weight, k),
-        other => Err(msg(format!("gdn_conv_silu: no kernel for {other:?}"))),
+        Device::Cuda(_) => cuda_impl::conv_silu(state, x, weight, k, wide),
+        other => {
+            let _ = wide;
+            Err(msg(format!("gdn_conv_silu: no kernel for {other:?}")))
+        }
     }
 }
 
@@ -98,7 +106,8 @@ pub fn gdn_qkv_serves_key_dim(dk: usize) -> bool {
 /// q ‖ k ‖ v channels): `q = l2norm(q)·scale`, `k = l2norm(k)`, `v` — returned widened to `F32`
 /// as `[B, S, Hk, Dk]`, `[B, S, Hk, Dk]`, `[B, S, Hv, Dv]`. `eps` and `scale` are rounded to
 /// bf16 exactly as candle's bf16 `affine` receives them. Bit-identical to candle-llm's
-/// `l2norm(..)` (+ `affine(scale, 0)`) and `to_dtype(F32)` chain.
+/// `l2norm(..)` (+ `affine(scale, 0)`) and `to_dtype(F32)` chain. With `wide` the chain runs on the
+/// widened q and k, so `eps` and `scale` are `F32` as well.
 #[allow(clippy::too_many_arguments)]
 pub fn gdn_qkv(
     conv: &Tensor,
@@ -108,6 +117,7 @@ pub fn gdn_qkv(
     dv: usize,
     eps: f64,
     scale: f64,
+    wide: bool,
 ) -> candle_core::Result<(Tensor, Tensor, Tensor)> {
     let (b, s, c) = conv.dims3()?;
     if c != 2 * hk * dk + hv * dv || !gdn_qkv_serves_key_dim(dk) || hk == 0 || hv == 0 {
@@ -116,13 +126,16 @@ pub fn gdn_qkv(
         )));
     }
     require_bf16("conv", conv)?;
-    let eps = half::bf16::from_f64(eps).to_f32();
-    let scale = half::bf16::from_f64(scale).to_f32();
+    let scalar = |v: f64| match wide {
+        true => v as f32,
+        false => half::bf16::from_f64(v).to_f32(),
+    };
+    let (eps, scale) = (scalar(eps), scalar(scale));
     match conv.device() {
         #[cfg(feature = "cuda")]
-        Device::Cuda(_) => cuda_impl::qkv(conv, (b, s, hk, dk, hv, dv), eps, scale),
+        Device::Cuda(_) => cuda_impl::qkv(conv, (b, s, hk, dk, hv, dv), eps, scale, wide),
         other => {
-            let _ = (b, s, eps, scale);
+            let _ = (b, s, eps, scale, wide);
             Err(msg(format!("gdn_qkv: no kernel for {other:?}")))
         }
     }
@@ -130,12 +143,14 @@ pub fn gdn_qkv(
 
 /// The gates of one step: `a`, `b` `[B, S, Hv]`, `a_log`, `dt_bias` `[Hv]`, all `BF16`. Returns
 /// `(g, beta)` `[B, S, Hv]` `F32`: `g = bf16(exp(-exp(A_log)·softplus(a + dt_bias)))` and
-/// `beta = sigmoid(b)` — candle-llm's `compute_g` and `sigmoid`, widened, bit for bit.
+/// `beta = sigmoid(b)` — candle-llm's `compute_g` and `sigmoid`, widened, bit for bit. With `wide`
+/// it is `compute_g` of the widened `a`, which does not round `g` to bf16.
 pub fn gdn_gates(
     a: &Tensor,
     b: &Tensor,
     a_log: &Tensor,
     dt_bias: &Tensor,
+    wide: bool,
 ) -> candle_core::Result<(Tensor, Tensor)> {
     let hv = a.dim(candle_core::D::Minus1)?;
     if b.dims() != a.dims() || a_log.dims() != [hv] || dt_bias.dims() != [hv] {
@@ -152,8 +167,11 @@ pub fn gdn_gates(
     }
     match a.device() {
         #[cfg(feature = "cuda")]
-        Device::Cuda(_) => cuda_impl::gates(a, b, a_log, dt_bias, hv),
-        other => Err(msg(format!("gdn_gates: no kernel for {other:?}"))),
+        Device::Cuda(_) => cuda_impl::gates(a, b, a_log, dt_bias, hv, wide),
+        other => {
+            let _ = wide;
+            Err(msg(format!("gdn_gates: no kernel for {other:?}")))
+        }
     }
 }
 
@@ -175,6 +193,14 @@ mod cuda_impl {
     fn function(dev: &CudaDevice, name: &str) -> candle_core::Result<CudaFunction> {
         let module = GDN_PREP_SRC.compiled(dev).map_err(|e| msg(e.to_string()))?;
         module.function(name).map_err(|e| msg(e.to_string()))
+    }
+
+    /// What tells a kernel's `wide` entry from its other one.
+    fn suffix(wide: bool) -> &'static str {
+        match wide {
+            true => "_wide",
+            false => "",
+        }
     }
 
     fn device(x: &Tensor) -> candle_core::Result<CudaDevice> {
@@ -218,6 +244,7 @@ mod cuda_impl {
         x: &Tensor,
         weight: &Tensor,
         k: usize,
+        wide: bool,
     ) -> candle_core::Result<(Tensor, Tensor)> {
         let (b, s, c) = x.dims3()?;
         let dev = device(x)?;
@@ -233,7 +260,7 @@ mod cuda_impl {
             bf16_address(&weight, &stream)?,
         );
         let (cp, op) = (cat.device_ptr(&stream).0, out.device_ptr(&stream).0);
-        let f = function(&dev, "gdn_conv_silu_bf16")?;
+        let f = function(&dev, &format!("gdn_conv_silu_bf16{}", suffix(wide)))?;
         let dims = [b as i32, s as i32, c as i32, k as i32];
         let mut builder = stream.launch_builder(&f);
         builder.arg(&sp).arg(&xp).arg(&wp).arg(&cp).arg(&op);
@@ -254,6 +281,7 @@ mod cuda_impl {
         (b, s, hk, dk, hv, dv): (usize, usize, usize, usize, usize, usize),
         eps: f32,
         scale: f32,
+        wide: bool,
     ) -> candle_core::Result<(Tensor, Tensor, Tensor)> {
         let dev = device(conv)?;
         let conv = conv.contiguous()?;
@@ -268,7 +296,7 @@ mod cuda_impl {
             k.device_ptr(&stream).0,
             v.device_ptr(&stream).0,
         );
-        let f = function(&dev, &format!("gdn_qkv_bf16_dk{dk}"))?;
+        let f = function(&dev, &format!("gdn_qkv_bf16{}_dk{dk}", suffix(wide)))?;
         let warps = b * s * (2 * hk + hv);
         let dims = [b as i32, s as i32, hk as i32, hv as i32, dv as i32];
         let mut builder = stream.launch_builder(&f);
@@ -278,7 +306,7 @@ mod cuda_impl {
         }
         builder.arg(&eps).arg(&scale);
         // 4 warps per block.
-        // SAFETY: the argument list matches `gdn_qkv_bf16_dk*`; the conv input is held above and
+        // SAFETY: the argument list matches `gdn_qkv_bf16*_dk*`; the conv input is held above and
         // the outputs are fresh allocations of the written size.
         unsafe { builder.launch(grid(warps * 32, 128)) }.map_err(drv)?;
         Ok((
@@ -294,6 +322,7 @@ mod cuda_impl {
         a_log: &Tensor,
         dt_bias: &Tensor,
         hv: usize,
+        wide: bool,
     ) -> candle_core::Result<(Tensor, Tensor)> {
         let dev = device(a)?;
         let (a, b, a_log, dt_bias) = (
@@ -314,7 +343,7 @@ mod cuda_impl {
             bf16_address(&dt_bias, &stream)?,
         );
         let (gp, betap) = (g.device_ptr(&stream).0, beta.device_ptr(&stream).0);
-        let f = function(&dev, "gdn_gates_bf16")?;
+        let f = function(&dev, &format!("gdn_gates_bf16{}", suffix(wide)))?;
         let (n64, hv32) = (n as i64, hv as i32);
         let mut builder = stream.launch_builder(&f);
         builder

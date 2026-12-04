@@ -308354,6 +308354,41 @@
     "package": "candle-llm",
     "target": "candle_llm",
     "target_kind": "lib",
+    "fqn": "models::qwen35::qwen4::tests::fused_kernels_do_not_change_the_model",
+    "source": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests.rs::models::qwen35::qwen4::tests::fused_kernels_do_not_change_the_model; source setup helpers=proof_device,reference,tiny,model,tiny_config,ids_of,run; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests.rs::models::qwen35::qwen4::tests::fused_kernels_do_not_change_the_model",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests.rs::models::qwen35::qwen4::tests::fused_kernels_do_not_change_the_model",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
     "fqn": "models::qwen35::qwen4::tests::tiny_streams_match_transformers_after_every_layer",
     "source": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests.rs",
     "cargo_target_metadata": {

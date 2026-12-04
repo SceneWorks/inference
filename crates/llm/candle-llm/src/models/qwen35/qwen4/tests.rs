@@ -181,6 +181,109 @@ fn half_precision_logits_stay_near_the_reference() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::half_precision_logits_stay_near_the_reference");
 }
 
+/// The parts of a step that are one launch on CUDA, with the bits of their op chains, at the
+/// published widths and the row counts of a step, of MTP verification and of a prompt.
+#[cfg(feature = "cuda")]
+#[test]
+fn fused_kernels_match_the_op_chains() {
+    use crate::primitives::fused::assert_fused_is_the_chain as check;
+    let device = crate::device::new_cuda_for_test().unwrap();
+    let (count, hidden, eps) = (4, 2048, 1e-6);
+    let mut seed = 0x2545_f491u32;
+    let mut sample = |dims: &[usize], scale: f32, dtype: DType| {
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % 20001) as f32 / 10000.0 - 1.0
+        };
+        let values: Vec<f32> = (0..dims.iter().product()).map(|_| next() * scale).collect();
+        let values = Tensor::from_vec(values, dims, &device).unwrap();
+        values.to_dtype(dtype).unwrap()
+    };
+    for (s, dtype) in [1, 4, 9]
+        .into_iter()
+        .flat_map(|s| [(s, DType::F32), (s, DType::BF16)])
+    {
+        let what = |part: &str| format!("{part}, {s} tokens, {dtype:?}");
+        let per_stream = [1, s, count, hidden];
+        // The checkpoint's norm weights stay f32.
+        let weight = sample(&[count, hidden], 1.5, DType::F32);
+        let x = sample(&per_stream, 3.0, dtype);
+        check(&what("stream norm"), || {
+            Ok(vec![rms_norm(&x, &weight, eps)?])
+        });
+        let low = sample(&[1, s, 512], 30.0, dtype);
+        check(&what("stream gate"), || Ok(vec![stream_gate(&low, count)?]));
+        let gate = sample(&per_stream, 12.0, dtype);
+        check(&what("stream mix"), || Ok(vec![stream_mix(&gate, &x)?]));
+        let streams = sample(&[1, s, count * hidden], 3.0, dtype);
+        let block = sample(&[1, s, hidden], 2.0, dtype);
+        let inject = sample(&[1, s, count], 30.0, dtype);
+        check(&what("stream write-back"), || {
+            Ok(vec![stream_inject(&streams, &block, &inject)?])
+        });
+
+        let heads = sample(&[1, s, 16, 128], 3.0, dtype);
+        let weight = sample(&[128], 1.5, DType::F32);
+        let angles = sample(&[1, s, 64], 6.0, DType::F32);
+        let cos = angles.cos().unwrap().to_dtype(dtype).unwrap();
+        let sin = angles.sin().unwrap().to_dtype(dtype).unwrap();
+        check(&what("norm and rotary embedding"), || {
+            Ok(vec![rms_norm_rope(
+                &heads, &weight, eps, &cos, &sin, false,
+            )?])
+        });
+
+        let y = sample(&[1, s, 32, 128], 3.0, DType::F32);
+        let z = sample(&[1, s, 32, 128], 12.0, dtype);
+        let weight = sample(&[128], 1.5, dtype);
+        for gate in [OutputGate::Sigmoid, OutputGate::Silu] {
+            check(&what("DeltaNet output"), || {
+                Ok(vec![f32_gated_norm(&y, &weight, &z, gate, eps)?])
+            });
+        }
+    }
+}
+
+/// Every kernel that replaces an op chain of a decode step leaves the model's bf16 output as it
+/// was: the kernels one by one at the published widths, then the tiny model with all of them on and
+/// off, in a prompt, steps of one token and steps of several.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn fused_kernels_do_not_change_the_model() {
+    use crate::primitives::fused::{fused_policy_guard, fused_tally};
+    use crate::primitives::gated_delta::with_unfused_prep;
+    let (_guard, device) = proof_device();
+    fused_kernels_match_the_op_chains();
+    crate::models::qwen35::tests::fused_gdn_prep_matches_the_op_chains_bit_for_bit();
+    crate::primitives::moe::cuda_tests::fused_routing_and_sum_match_the_op_chains();
+
+    let reference = reference();
+    let model = tiny(&device, DType::BF16);
+    let tokens = ids_of(&reference, "long");
+    for sizes in [vec![64], vec![1; 64], vec![13, 1, 2, 7, 14, 27]] {
+        let decode = |fused: bool| {
+            let _guard = fused_policy_guard(Some(fused));
+            let start = fused_tally();
+            let mut cache = model.new_static_cache(tokens.len(), 0).unwrap();
+            let logits = run(&model, &mut cache, &tokens, &sizes).squeeze(0).unwrap();
+            println!("{sizes:?}: {:?}", fused_tally().since(&start));
+            logits.to_device(&Device::Cpu).unwrap()
+        };
+        let (fused, chain) = (decode(true), with_unfused_prep(|| decode(false)));
+        let gap = gap(
+            &fused.unsqueeze(0).unwrap(),
+            &chain.to_dtype(DType::F32).unwrap(),
+        );
+        assert_eq!(gap, 0.0, "{sizes:?}");
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::fused_kernels_do_not_change_the_model");
+}
+
 /// The residual streams after every layer, so a difference names the layer it starts in.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]

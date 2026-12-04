@@ -42,6 +42,7 @@ use crate::primitives::attention::{
 };
 use crate::primitives::decode_cache::{tensor_bytes, CacheMemory, DecodeCache};
 use crate::primitives::device_positions::{DevicePositions, DeviceRope, MAX_DEVICE_STEP_TOKENS};
+use crate::primitives::fused;
 use crate::primitives::gated_delta::{
     causal_depthwise_conv_traced, compute_g, gated_delta_step_batched, rms_norm_gated,
     tree_conv_windows, tree_depthwise_conv_for_plan, tree_verify_serves_layer, DeltaNetCache,
@@ -1091,6 +1092,46 @@ fn l2norm(x: &Tensor, eps: f64) -> Result<Tensor> {
     Ok(x.broadcast_mul(&inv)?)
 }
 
+/// [`rms_norm_gated`] for a reference that applies the gate `z` in F32: one launch on CUDA,
+/// bit-identical to [`f32_gated_norm_reference`].
+fn f32_gated_norm(
+    y: &Tensor,
+    weight: &Tensor,
+    z: &Tensor,
+    gate: OutputGate,
+    eps: f64,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if let Some(out) = fused::attempt(&[y, weight, z], || {
+        let silu = matches!(gate, OutputGate::Silu);
+        candle_quant_kernels::fused_decode::gated_norm(y, z, weight, silu, eps)
+    }) {
+        return out;
+    }
+    #[cfg(not(feature = "cuda"))]
+    fused::note_not_attempted();
+    f32_gated_norm_reference(y, weight, z, gate, eps)
+}
+
+fn f32_gated_norm_reference(
+    y: &Tensor,
+    weight: &Tensor,
+    z: &Tensor,
+    gate: OutputGate,
+    eps: f64,
+) -> Result<Tensor> {
+    let dtype = z.dtype();
+    let y = y.to_dtype(dtype)?.to_dtype(DType::F32)?;
+    let normed = crate::primitives::nn::rms_norm_unscaled(&y, eps)?.to_dtype(dtype)?;
+    let weighted = normed.broadcast_mul(weight)?.to_dtype(DType::F32)?;
+    let z = z.to_dtype(DType::F32)?;
+    let gate = match gate {
+        OutputGate::Silu => crate::primitives::nn::silu(&z)?,
+        OutputGate::Sigmoid => sigmoid(&z)?,
+    };
+    Ok(weighted.broadcast_mul(&gate)?.to_dtype(dtype)?)
+}
+
 /// The Gated DeltaNet linear-attention layer (`Qwen3_5GatedDeltaNet`).
 ///
 /// The Qwen3.6 checkpoint splits the input projection **four ways** — `in_proj_qkv` (fused q‖k‖v, the
@@ -1444,20 +1485,9 @@ impl GatedDeltaNet {
         s: usize,
         dt: DType,
     ) -> Result<Tensor> {
-        // Gated RMS-norm with z (back in the layer dtype), then the output projection. The fused
-        // preparation never serves an F32-gate layer, so only the chains above reach its norm.
+        // Gated RMS-norm with z (back in the layer dtype), then the output projection.
         let out = if let Some(gate) = self.f32_gate {
-            let y = y.to_dtype(dt)?.to_dtype(DType::F32)?;
-            let normed = crate::primitives::nn::rms_norm_unscaled(&y, self.eps)?.to_dtype(dt)?;
-            let weighted = normed
-                .broadcast_mul(&self.norm_weight)?
-                .to_dtype(DType::F32)?;
-            let z = z.to_dtype(DType::F32)?;
-            let gate = match gate {
-                OutputGate::Silu => crate::primitives::nn::silu(&z)?,
-                OutputGate::Sigmoid => sigmoid(&z)?,
-            };
-            weighted.broadcast_mul(&gate)?.to_dtype(dt)?
+            f32_gated_norm(y, &self.norm_weight, z, gate, self.eps)?
         } else {
             rms_norm_gated(&y.to_dtype(dt)?, &self.norm_weight, z, self.eps)?
         };
@@ -1479,26 +1509,23 @@ impl GatedDeltaNet {
         q_scale: f64,
     ) -> Result<Option<(Tensor, Tensor, Tensor, Tensor, Tensor)>> {
         use crate::primitives::gated_delta::{note_gdn, plan_fused_prep, GdnRefusal};
-        let plan = if self.f32_gate.is_some() {
-            Err(GdnRefusal::Variant)
-        } else {
-            plan_fused_prep(conv_out).and_then(|()| {
-                if !candle_quant_kernels::gdn_qkv_serves_key_dim(self.head_k_dim) {
-                    Err(GdnRefusal::KeyDim)
-                } else if ![a_in, b_in, &self.a_log, &self.dt_bias]
-                    .iter()
-                    .all(|t| t.dtype() == DType::BF16)
-                {
-                    Err(GdnRefusal::Dtype)
-                } else {
-                    Ok(())
-                }
-            })
-        };
+        let plan = plan_fused_prep(conv_out).and_then(|()| {
+            if !candle_quant_kernels::gdn_qkv_serves_key_dim(self.head_k_dim) {
+                Err(GdnRefusal::KeyDim)
+            } else if ![a_in, b_in, &self.a_log, &self.dt_bias]
+                .iter()
+                .all(|t| t.dtype() == DType::BF16)
+            {
+                Err(GdnRefusal::Dtype)
+            } else {
+                Ok(())
+            }
+        });
         note_gdn(plan);
         if plan.is_err() {
             return Ok(None);
         }
+        let wide = self.f32_gate.is_some();
         let (q, k, v) = candle_quant_kernels::gdn_qkv(
             conv_out,
             self.num_k_heads,
@@ -1507,8 +1534,10 @@ impl GatedDeltaNet {
             self.head_v_dim,
             1e-6,
             q_scale,
+            wide,
         )?;
-        let (g, beta) = candle_quant_kernels::gdn_gates(a_in, b_in, &self.a_log, &self.dt_bias)?;
+        let (g, beta) =
+            candle_quant_kernels::gdn_gates(a_in, b_in, &self.a_log, &self.dt_bias, wide)?;
         Ok(Some((q, k, v, g, beta)))
     }
 }
@@ -7863,8 +7892,10 @@ pub(crate) mod tests {
     /// step lengths, with zeros and large magnitudes in the inputs.
     #[cfg(feature = "cuda")]
     #[test]
-    fn fused_gdn_prep_matches_the_op_chains_bit_for_bit() {
-        use crate::primitives::gated_delta::{causal_depthwise_conv_traced, with_unfused_prep};
+    pub(crate) fn fused_gdn_prep_matches_the_op_chains_bit_for_bit() {
+        use crate::primitives::gated_delta::{
+            causal_depthwise_conv_traced, sensenova_depthwise_conv, with_unfused_prep,
+        };
         let Ok(device) = crate::device::new_cuda_for_test() else {
             eprintln!("skipped: no CUDA device");
             return;
@@ -7913,29 +7944,47 @@ pub(crate) mod tests {
                 .map(f32::to_bits)
                 .collect()
         };
-        let (b, hk, hv, dv, kk) = (1usize, 2usize, 6usize, 32usize, 4usize);
-        for dk in [64usize, 128] {
+        let (b, hk, hv, dv) = (1usize, 2usize, 6usize, 32usize);
+        // `wide`: the decoders that keep this math in f32, Qwen4 among them with its ten taps.
+        for (dk, kk, wide) in [
+            (64usize, 4usize, false),
+            (128, 4, false),
+            (64, 4, true),
+            (128, 10, true),
+        ] {
+            let causal = if wide {
+                sensenova_depthwise_conv
+            } else {
+                causal_depthwise_conv_traced
+            };
+            let chain = |t: &Tensor| match wide {
+                true => t.to_dtype(DType::F32).unwrap(),
+                false => t.clone(),
+            };
             let c = 2 * hk * dk + hv * dv;
             let q_scale = (dk as f64).powf(-0.5);
             for s in [1usize, 4, 9] {
                 let x = bf(sample(b * s * c, 2.0), &[b, s, c]);
                 let state = bf(sample(b * (kk - 1) * c, 2.0), &[b, kk - 1, c]);
                 let w = bf(sample(c * kk, 0.6), &[c, kk]);
-                let (fused_out, fused_trace) =
-                    causal_depthwise_conv_traced(&x, &w, &state).unwrap();
-                let (ref_out, ref_trace) =
-                    with_unfused_prep(|| causal_depthwise_conv_traced(&x, &w, &state)).unwrap();
-                assert_eq!(bits16(&fused_out), bits16(&ref_out), "conv dk {dk} s {s}");
+                let (fused_out, fused_trace) = causal(&x, &w, &state).unwrap();
+                let (ref_out, ref_trace) = with_unfused_prep(|| causal(&x, &w, &state)).unwrap();
+                assert_eq!(
+                    bits16(&fused_out),
+                    bits16(&ref_out),
+                    "conv dk {dk} s {s} wide {wide}"
+                );
                 for ti in 0..s {
                     assert_eq!(
                         bits16(&fused_trace.tail_after(ti).unwrap()),
                         bits16(&ref_trace.tail_after(ti).unwrap()),
-                        "conv tail {ti} dk {dk} s {s}"
+                        "conv tail {ti} dk {dk} s {s} wide {wide}"
                     );
                 }
 
                 let (q, k, v) =
-                    candle_quant_kernels::gdn_qkv(&ref_out, hk, dk, hv, dv, 1e-6, q_scale).unwrap();
+                    candle_quant_kernels::gdn_qkv(&ref_out, hk, dk, hv, dv, 1e-6, q_scale, wide)
+                        .unwrap();
                 let split = |at: usize, len: usize, heads: usize, d: usize| {
                     ref_out
                         .narrow(2, at, len)
@@ -7945,35 +7994,40 @@ pub(crate) mod tests {
                         .reshape((b, s, heads, d))
                         .unwrap()
                 };
-                let rq = l2norm(&split(0, hk * dk, hk, dk), 1e-6)
+                let rq = l2norm(&chain(&split(0, hk * dk, hk, dk)), 1e-6)
                     .unwrap()
                     .affine(q_scale, 0.0)
                     .unwrap()
                     .to_dtype(DType::F32)
                     .unwrap();
-                let rk = l2norm(&split(hk * dk, hk * dk, hk, dk), 1e-6)
+                let rk = l2norm(&chain(&split(hk * dk, hk * dk, hk, dk)), 1e-6)
                     .unwrap()
                     .to_dtype(DType::F32)
                     .unwrap();
                 let rv = split(2 * hk * dk, hv * dv, hv, dv)
                     .to_dtype(DType::F32)
                     .unwrap();
-                assert_eq!(bits32(&q), bits32(&rq), "q dk {dk} s {s}");
-                assert_eq!(bits32(&k), bits32(&rk), "k dk {dk} s {s}");
-                assert_eq!(bits32(&v), bits32(&rv), "v dk {dk} s {s}");
+                assert_eq!(bits32(&q), bits32(&rq), "q dk {dk} s {s} wide {wide}");
+                assert_eq!(bits32(&k), bits32(&rk), "k dk {dk} s {s} wide {wide}");
+                assert_eq!(bits32(&v), bits32(&rv), "v dk {dk} s {s} wide {wide}");
 
                 let a = bf(sample(b * s * hv, 6.0), &[b, s, hv]);
                 let bb = bf(sample(b * s * hv, 6.0), &[b, s, hv]);
                 let a_log = bf(sample(hv, 1.5), &[hv]);
                 let dt_bias = bf(sample(hv, 2.0), &[hv]);
-                let (g, beta) = candle_quant_kernels::gdn_gates(&a, &bb, &a_log, &dt_bias).unwrap();
-                let rg = compute_g(&a, &a_log, &dt_bias)
+                let (g, beta) =
+                    candle_quant_kernels::gdn_gates(&a, &bb, &a_log, &dt_bias, wide).unwrap();
+                let rg = compute_g(&chain(&a), &a_log, &dt_bias)
                     .unwrap()
                     .to_dtype(DType::F32)
                     .unwrap();
                 let rbeta = sigmoid(&bb).unwrap().to_dtype(DType::F32).unwrap();
-                assert_eq!(bits32(&g), bits32(&rg), "g dk {dk} s {s}");
-                assert_eq!(bits32(&beta), bits32(&rbeta), "beta dk {dk} s {s}");
+                assert_eq!(bits32(&g), bits32(&rg), "g dk {dk} s {s} wide {wide}");
+                assert_eq!(
+                    bits32(&beta),
+                    bits32(&rbeta),
+                    "beta dk {dk} s {s} wide {wide}"
+                );
             }
         }
     }

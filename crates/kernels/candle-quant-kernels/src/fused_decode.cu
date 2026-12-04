@@ -1,4 +1,5 @@
-// Fused decode primitives (sc-24137, epic sc-24128): RMSNorm(+residual), SwiGLU, QK-norm+RoPE.
+// Fused decode primitives (sc-24137, epic sc-24128): RMSNorm(+residual), SwiGLU, QK-norm+RoPE, and
+// (SW-F394) Qwen4's residual streams, the F32 DeltaNet output gate and the MoE routing.
 //
 // Compiled at runtime through the nvrtc compile-once seam (`nvrtc.rs`): builtins only, no
 // headers, no build.rs. bf16 is handled as raw `unsigned short` with hand-written conversions so
@@ -78,6 +79,50 @@ __device__ __forceinline__ float silu_bf16(float x) {
     return round_bf16(r);
 }
 
+// candle `usigmoid_f32`: 1 / (1 + expf(-x)).
+__device__ __forceinline__ float sigmoid_f32(float x) {
+    return __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-x)));
+}
+
+// candle `usigmoid_bf16`: 1 / (1 + hexp(-x)) with every op in bf16.
+__device__ __forceinline__ float sigmoid_bf16(float x) {
+    const float log2e_up = __uint_as_float(0x3FB8AA3Cu);
+    float e = round_bf16(ex2_approx(__fmul_rn(-x, log2e_up)));
+    float d = round_bf16(__fadd_rn(1.0f, e));
+    const float two_126 = __uint_as_float(0x7E800000u);
+    bool b_big = fabsf(d) >= two_126;
+    if (b_big) d = __fmul_rn(d, 0.25f);
+    float r = div_approx(1.0f, d);
+    if (b_big) r = __fmaf_rn(r, 0.25f, -0.0f);
+    return round_bf16(r);
+}
+
+// The same arithmetic for a tensor of either dtype: `widen` reads an element, `narrow` rounds a
+// result to the dtype (the identity for f32), `rounded` is the value a stored result has.
+__device__ __forceinline__ float widen(float v) { return v; }
+__device__ __forceinline__ float widen(bf16_t v) { return bf16_to_f32(v); }
+
+template <typename T> struct As;
+template <> struct As<float> {
+    static __device__ __forceinline__ float narrow(float v) { return v; }
+    static __device__ __forceinline__ float silu(float v) { return silu_f32(v); }
+    static __device__ __forceinline__ float sigmoid(float v) { return sigmoid_f32(v); }
+};
+template <> struct As<bf16_t> {
+    static __device__ __forceinline__ bf16_t narrow(float v) { return f32_to_bf16(v); }
+    static __device__ __forceinline__ float silu(float v) { return silu_bf16(v); }
+    static __device__ __forceinline__ float sigmoid(float v) { return sigmoid_bf16(v); }
+};
+
+template <typename T> __device__ __forceinline__ float rounded(float v) {
+    return widen(As<T>::narrow(v));
+}
+
+// candle `affine` with a zero addend.
+template <typename T> __device__ __forceinline__ float scaled(float v, float mul) {
+    return rounded<T>(__fmaf_rn(v, mul, 0.0f));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Row RMS: sum(x^2) in candle's fast_sum order, then mean = sum*scale, denom = sqrt(mean + eps).
 // `vals` supplies the (already rounded) row value for index i; `n` is the row length. All
@@ -108,48 +153,41 @@ __device__ __forceinline__ float row_rms_denom(float* shr, Load load, int n, flo
 // RMSNorm (+ optional residual). One block per row.
 //   h = x + residual (rounded to the dtype)      -- written to `h_out` when `residual` != null
 //   y = (h / sqrt(mean(h^2) + eps)) * w           -- computed in f32, rounded to the dtype
-// Args: x[rows*n], residual[rows*n] | null, w[n], h_out[rows*n] | null, y[rows*n], n, scale, eps
+// Args: x[rows*n], residual[rows*n] | null, w[wrows*n], h_out[rows*n] | null, y[rows*n], n, wrows,
+// scale, eps. Row r is weighted by row r % wrows of `w`, whose dtype W is the tensors' or f32.
 // ---------------------------------------------------------------------------------------------
-extern "C" __global__ void rms_norm_residual_f32(const float* x, const float* residual,
-                                                 const float* w, float* h_out, float* y, int n,
-                                                 float scale, float eps) {
+template <typename T, typename W>
+__device__ __forceinline__ void rms_norm_residual(const T* x, const T* residual, const W* w,
+                                                  T* h_out, T* y, int n, int wrows, float scale,
+                                                  float eps) {
     __shared__ float shr[1024];
     size_t row = blockIdx.x;
-    const float* xr = x + row * (size_t)n;
-    const float* rr = residual ? residual + row * (size_t)n : 0;
-    float* hr = h_out ? h_out + row * (size_t)n : 0;
-    float* yr = y + row * (size_t)n;
+    const T* xr = x + row * (size_t)n;
+    const T* rr = residual ? residual + row * (size_t)n : 0;
+    const W* wr = w + (row % (size_t)wrows) * (size_t)n;
+    T* hr = h_out ? h_out + row * (size_t)n : 0;
+    T* yr = y + row * (size_t)n;
     if (rr) {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) hr[i] = __fadd_rn(xr[i], rr[i]);
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            hr[i] = As<T>::narrow(__fadd_rn(widen(xr[i]), widen(rr[i])));
+        }
     }
-    const float* src = rr ? hr : xr;
-    float denom = row_rms_denom(shr, [&](int i) { return src[i]; }, n, scale, eps);
+    const T* src = rr ? hr : xr;
+    float denom = row_rms_denom(shr, [&](int i) { return widen(src[i]); }, n, scale, eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        yr[i] = __fmul_rn(__fdiv_rn(src[i], denom), w[i]);
+        yr[i] = As<T>::narrow(__fmul_rn(__fdiv_rn(widen(src[i]), denom), widen(wr[i])));
     }
 }
 
-extern "C" __global__ void rms_norm_residual_bf16(const bf16_t* x, const bf16_t* residual,
-                                                  const bf16_t* w, bf16_t* h_out, bf16_t* y,
-                                                  int n, float scale, float eps) {
-    __shared__ float shr[1024];
-    size_t row = blockIdx.x;
-    const bf16_t* xr = x + row * (size_t)n;
-    const bf16_t* rr = residual ? residual + row * (size_t)n : 0;
-    bf16_t* hr = h_out ? h_out + row * (size_t)n : 0;
-    bf16_t* yr = y + row * (size_t)n;
-    if (rr) {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) {
-            hr[i] = f32_to_bf16(__fadd_rn(bf16_to_f32(xr[i]), bf16_to_f32(rr[i])));
-        }
+#define RMS_NORM_RESIDUAL(NAME, T, W)                                                          \
+    extern "C" __global__ void NAME(const T* x, const T* residual, const W* w, T* h_out, T* y, \
+                                    int n, int wrows, float scale, float eps) {                \
+        rms_norm_residual<T, W>(x, residual, w, h_out, y, n, wrows, scale, eps);               \
     }
-    const bf16_t* src = rr ? hr : xr;
-    float denom = row_rms_denom(shr, [&](int i) { return bf16_to_f32(src[i]); }, n, scale, eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        float v = __fmul_rn(__fdiv_rn(bf16_to_f32(src[i]), denom), bf16_to_f32(w[i]));
-        yr[i] = f32_to_bf16(v);
-    }
-}
+
+RMS_NORM_RESIDUAL(rms_norm_residual_f32, float, float)
+RMS_NORM_RESIDUAL(rms_norm_residual_bf16, bf16_t, bf16_t)
+RMS_NORM_RESIDUAL(rms_norm_residual_bf16_w32, bf16_t, float)
 
 // ---------------------------------------------------------------------------------------------
 // SwiGLU: out = silu(gate) * up, elementwise over `n` values.
@@ -178,24 +216,25 @@ extern "C" __global__ void swiglu_bf16(const bf16_t* gate, const bf16_t* up, bf1
 //   q[rd:] passes through.
 // cos/sin are [cb, s, rd] with cb in {1, b}; rows are laid out as [b, s, heads].
 // ---------------------------------------------------------------------------------------------
-extern "C" __global__ void rms_norm_rope_f32(const float* x, const float* w, const float* cs,
-                                             const float* sn, float* y, int hd, int rd, int heads,
-                                             int seq, int cos_batched, int interleaved,
-                                             float scale, float eps) {
+template <typename T, typename W>
+__device__ __forceinline__ void rms_norm_rope(const T* x, const W* w, const T* cs, const T* sn,
+                                              T* y, int hd, int rd, int heads, int seq,
+                                              int cos_batched, int interleaved, float scale,
+                                              float eps) {
     __shared__ float shr[1024];
     __shared__ float nrm[1024];
     size_t row = blockIdx.x;
-    const float* xr = x + row * (size_t)hd;
-    float* yr = y + row * (size_t)hd;
+    const T* xr = x + row * (size_t)hd;
+    T* yr = y + row * (size_t)hd;
     int s_idx = (int)((row / (size_t)heads) % (size_t)seq);
     int b_idx = (int)(row / ((size_t)heads * (size_t)seq));
     size_t cs_row = ((size_t)(cos_batched ? b_idx : 0) * (size_t)seq + (size_t)s_idx) * (size_t)rd;
-    const float* cr = cs + cs_row;
-    const float* sr = sn + cs_row;
+    const T* cr = cs + cs_row;
+    const T* sr = sn + cs_row;
 
-    float denom = row_rms_denom(shr, [&](int i) { return xr[i]; }, hd, scale, eps);
+    float denom = row_rms_denom(shr, [&](int i) { return widen(xr[i]); }, hd, scale, eps);
     for (int i = threadIdx.x; i < hd; i += blockDim.x) {
-        nrm[i] = __fmul_rn(__fdiv_rn(xr[i], denom), w[i]);
+        nrm[i] = rounded<T>(__fmul_rn(__fdiv_rn(widen(xr[i]), denom), widen(w[i])));
     }
     __syncthreads();
     int half = rd / 2;
@@ -208,48 +247,232 @@ extern "C" __global__ void rms_norm_rope_f32(const float* x, const float* w, con
             } else {
                 rot = (j < half) ? -nrm[j + half] : nrm[j - half];
             }
-            float t1 = __fmul_rn(v, cr[j]);
-            float t2 = __fmul_rn(rot, sr[j]);
-            v = __fadd_rn(t1, t2);
+            float t1 = rounded<T>(__fmul_rn(v, widen(cr[j])));
+            float t2 = rounded<T>(__fmul_rn(rot, widen(sr[j])));
+            v = rounded<T>(__fadd_rn(t1, t2));
         }
-        yr[j] = v;
+        yr[j] = As<T>::narrow(v);
     }
 }
 
-extern "C" __global__ void rms_norm_rope_bf16(const bf16_t* x, const bf16_t* w, const bf16_t* cs,
-                                              const bf16_t* sn, bf16_t* y, int hd, int rd,
-                                              int heads, int seq, int cos_batched,
-                                              int interleaved, float scale, float eps) {
-    __shared__ float shr[1024];
-    __shared__ float nrm[1024];
-    size_t row = blockIdx.x;
-    const bf16_t* xr = x + row * (size_t)hd;
-    bf16_t* yr = y + row * (size_t)hd;
-    int s_idx = (int)((row / (size_t)heads) % (size_t)seq);
-    int b_idx = (int)(row / ((size_t)heads * (size_t)seq));
-    size_t cs_row = ((size_t)(cos_batched ? b_idx : 0) * (size_t)seq + (size_t)s_idx) * (size_t)rd;
-    const bf16_t* cr = cs + cs_row;
-    const bf16_t* sr = sn + cs_row;
+#define RMS_NORM_ROPE(NAME, T, W)                                                              \
+    extern "C" __global__ void NAME(const T* x, const W* w, const T* cs, const T* sn, T* y,    \
+                                    int hd, int rd, int heads, int seq, int cos_batched,       \
+                                    int interleaved, float scale, float eps) {                 \
+        rms_norm_rope<T, W>(x, w, cs, sn, y, hd, rd, heads, seq, cos_batched, interleaved,     \
+                            scale, eps);                                                       \
+    }
 
-    float denom = row_rms_denom(shr, [&](int i) { return bf16_to_f32(xr[i]); }, hd, scale, eps);
-    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
-        nrm[i] = round_bf16(__fmul_rn(__fdiv_rn(bf16_to_f32(xr[i]), denom), bf16_to_f32(w[i])));
+RMS_NORM_ROPE(rms_norm_rope_f32, float, float)
+RMS_NORM_ROPE(rms_norm_rope_bf16, bf16_t, bf16_t)
+RMS_NORM_ROPE(rms_norm_rope_bf16_w32, bf16_t, float)
+
+// Every kernel below takes its input addresses, its output addresses, its integers and its floats,
+// in that order.
+#define FOR_ELEMENTS(i, n)                                                                     \
+    for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < (unsigned int)(n);        \
+         i += blockDim.x * gridDim.x)
+
+// ---------------------------------------------------------------------------------------------
+// Qwen4's residual streams (candle-llm `GatedResidual`), between its matrix products.
+//   stream_gate:   out = silu(x * scale)
+//   stream_mix:    out[r, j] = mean over the streams c of sigmoid(gate[r, c, j]) * normed[r, c, j]
+//   stream_inject: out[r, c, j] = streams[r, c, j] + block[r, j] * (sigmoid(inject[r, c] * scale) * 2)
+// `scale` is 1 / count. The mean is candle's f32 `fast_sum` over `count` values.
+// ---------------------------------------------------------------------------------------------
+template <typename T>
+__device__ __forceinline__ void stream_gate(const T* x, T* out, int n, float scale) {
+    FOR_ELEMENTS(i, n) { out[i] = As<T>::narrow(As<T>::silu(scaled<T>(widen(x[i]), scale))); }
+}
+
+template <typename T>
+__device__ __forceinline__ void stream_mix(const T* gate, const T* normed, T* out, int rows,
+                                           int count, int hidden, float scale) {
+    FOR_ELEMENTS(i, rows * hidden) {
+        const unsigned int r = i / hidden, j = i % hidden;
+        float sum[8];
+        int width = 1;
+        while (width < count) width *= 2;
+        for (int c = 0; c < width; ++c) {
+            float v = 0.0f;
+            if (c < count) {
+                const unsigned int at = (r * count + c) * hidden + j;
+                const float g = As<T>::sigmoid(widen(gate[at]));
+                v = __fadd_rn(0.0f, rounded<T>(__fmul_rn(g, widen(normed[at]))));
+            }
+            sum[c] = v;
+        }
+        for (int s = width / 2; s > 0; s /= 2) {
+            for (int c = 0; c < s; ++c) sum[c] = __fadd_rn(sum[c], sum[c + s]);
+        }
+        out[i] = As<T>::narrow(__fmaf_rn(sum[0], scale, 0.0f));
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ void stream_inject(const T* streams, const T* block, const T* inject,
+                                              T* out, int rows, int count, int hidden,
+                                              float scale) {
+    FOR_ELEMENTS(i, rows * count * hidden) {
+        const unsigned int rc = i / hidden, j = i % hidden;
+        const float gate = As<T>::sigmoid(scaled<T>(widen(inject[rc]), scale));
+        const float injection = scaled<T>(rounded<T>(gate), 2.0f);
+        const float add = rounded<T>(__fmul_rn(widen(block[(rc / count) * hidden + j]), injection));
+        out[i] = As<T>::narrow(__fadd_rn(widen(streams[i]), add));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The output of a DeltaNet whose gate math is f32 (candle-llm `GatedDeltaNet::finish_output`), one
+// block per row of `n`:
+//   v = y rounded to the dtype;  out = (v / sqrt(mean(v^2) + eps) -> dtype) * w -> dtype, then
+//   * sigmoid(z) or silu(z) in f32, rounded to the dtype
+// ---------------------------------------------------------------------------------------------
+template <typename T>
+__device__ __forceinline__ void gated_norm(const float* y, const T* z, const T* w, T* out, int n,
+                                           int silu, float scale, float eps) {
+    __shared__ float shr[1024];
+    const size_t at = (size_t)blockIdx.x * (size_t)n;
+    const float* yr = y + at;
+    float denom = row_rms_denom(shr, [&](int i) { return rounded<T>(yr[i]); }, n, scale, eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float normed = rounded<T>(__fdiv_rn(rounded<T>(yr[i]), denom));
+        const float weighted = rounded<T>(__fmul_rn(normed, widen(w[i])));
+        const float zi = widen(z[at + i]);
+        const float gate = silu ? silu_f32(zi) : sigmoid_f32(zi);
+        out[at + i] = As<T>::narrow(__fmul_rn(weighted, gate));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// MoE routing of one token per block (candle-llm `SparseMoe::route` and the order its indexed
+// dispatch takes the routes in): the `k` most probable of `experts` logits, their weights, both in
+// ascending expert order.
+//   p = softmax(logits) in f32           candle's `softmax_f32`, which sums over 32 threads
+//   the k largest                        candle's `asort_desc_f32`: the same bitonic network, so a
+//                                        tie is settled the same way
+//   w = p / (p_1 + .. + p_k), most probable first, or p * scale
+// Shared memory holds at most 1024 experts. The block has at least 32 threads.
+// ---------------------------------------------------------------------------------------------
+template <typename T>
+__device__ __forceinline__ void moe_route(const T* logits, unsigned int* ids, T* weights,
+                                          int experts, int k, int normalize, float scale) {
+    __shared__ float p[1024];
+    __shared__ int order[1024];
+    __shared__ float whole[2];
+    const size_t row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const T* x = logits + row * (size_t)experts;
+    if (tid < experts) p[tid] = widen(x[tid]);
+    __syncthreads();
+    if (tid < 32) {
+        float top = __uint_as_float(0xFF800000u);
+        for (int i = tid; i < experts; i += 32) top = fmaxf(top, p[i]);
+        for (int o = 16; o > 0; o >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+        if (tid == 0) whole[0] = top;
     }
     __syncthreads();
-    int half = rd / 2;
-    for (int j = threadIdx.x; j < hd; j += blockDim.x) {
-        float v = nrm[j];
-        if (j < rd) {
-            float rot;
-            if (interleaved) {
-                rot = (j & 1) ? nrm[j - 1] : -nrm[j + 1];
-            } else {
-                rot = (j < half) ? -nrm[j + half] : nrm[j - half];
-            }
-            float t1 = round_bf16(__fmul_rn(v, bf16_to_f32(cr[j])));
-            float t2 = round_bf16(__fmul_rn(rot, bf16_to_f32(sr[j])));
-            v = round_bf16(__fadd_rn(t1, t2));
+    if (tid < experts) p[tid] = expf(__fsub_rn(p[tid], whole[0]));
+    __syncthreads();
+    if (tid < 32) {
+        float sum = 0.0f;
+        for (int i = tid; i < experts; i += 32) sum = __fadd_rn(sum, p[i]);
+        for (int o = 16; o > 0; o >>= 1) {
+            sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, o));
         }
-        yr[j] = f32_to_bf16(v);
+        if (tid == 0) whole[1] = __fdiv_rn(1.0f, sum);
+    }
+    __syncthreads();
+    if (tid < experts) p[tid] = __fmul_rn(p[tid], whole[1]);
+
+    int width = 1;
+    while (width < experts) width *= 2;
+    if (tid < width) order[tid] = tid;
+    __syncthreads();
+    for (int n = 2; n <= width; n *= 2) {
+        for (int j = n / 2; j > 0; j /= 2) {
+            const int other = tid ^ j;
+            if (tid < width && other > tid) {
+                const int a = order[tid], b = order[other];
+                const bool swap = (tid & n) == 0
+                                      ? (a >= experts || (b < experts && p[a] < p[b]))
+                                      : (b >= experts || (a < experts && p[a] > p[b]));
+                if (swap) {
+                    order[tid] = b;
+                    order[other] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        float sum = p[order[0]];
+        for (int j = 1; j < k; ++j) sum = __fadd_rn(sum, p[order[j]]);
+        whole[0] = sum;
+    }
+    __syncthreads();
+    if (tid < k) {
+        const int id = order[tid];
+        int rank = 0;
+        for (int j = 0; j < k; ++j) rank += order[j] < id;
+        const float w = normalize ? __fdiv_rn(p[id], whole[0]) : __fmaf_rn(p[id], scale, 0.0f);
+        ids[row * (size_t)k + rank] = (unsigned int)id;
+        weights[row * (size_t)k + rank] = As<T>::narrow(w);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// An MoE block's output from its `k` routed experts' and its shared expert's, per token:
+//   out = (((0 + y_1 * w_1) + y_2 * w_2) + ..) + shared * sigmoid(gate)
+// with every product and sum rounded to the dtype. Without `gate` the shared expert is added as is.
+// ---------------------------------------------------------------------------------------------
+template <typename T>
+__device__ __forceinline__ void moe_combine(const T* y, const T* w, const T* shared, const T* gate,
+                                            T* out, int rows, int k, int hidden) {
+    FOR_ELEMENTS(i, rows * hidden) {
+        const unsigned int r = i / hidden, j = i % hidden;
+        float sum = 0.0f;
+        for (int e = 0; e < k; ++e) {
+            const size_t at = ((size_t)r * k + e) * hidden + j;
+            const float term = rounded<T>(__fmul_rn(widen(y[at]), widen(w[(size_t)r * k + e])));
+            sum = rounded<T>(__fadd_rn(sum, term));
+        }
+        float own = widen(shared[i]);
+        if (gate) own = rounded<T>(__fmul_rn(own, rounded<T>(As<T>::sigmoid(widen(gate[r])))));
+        out[i] = As<T>::narrow(__fadd_rn(sum, own));
+    }
+}
+
+#define DECODE_KERNELS(SUFFIX, T)                                                              \
+    extern "C" __global__ void stream_gate_##SUFFIX(const T* x, T* out, int n, float scale) {  \
+        stream_gate<T>(x, out, n, scale);                                                      \
+    }                                                                                          \
+    extern "C" __global__ void stream_mix_##SUFFIX(const T* gate, const T* normed, T* out,     \
+                                                   int rows, int count, int hidden,            \
+                                                   float scale) {                              \
+        stream_mix<T>(gate, normed, out, rows, count, hidden, scale);                          \
+    }                                                                                          \
+    extern "C" __global__ void stream_inject_##SUFFIX(const T* streams, const T* block,        \
+                                                      const T* inject, T* out, int rows,       \
+                                                      int count, int hidden, float scale) {    \
+        stream_inject<T>(streams, block, inject, out, rows, count, hidden, scale);             \
+    }                                                                                          \
+    extern "C" __global__ void gated_norm_##SUFFIX(const float* y, const T* z, const T* w,     \
+                                                   T* out, int n, int silu, float scale,       \
+                                                   float eps) {                                \
+        gated_norm<T>(y, z, w, out, n, silu, scale, eps);                                      \
+    }                                                                                          \
+    extern "C" __global__ void moe_route_##SUFFIX(const T* logits, unsigned int* ids,          \
+                                                  T* weights, int experts, int k,              \
+                                                  int normalize, float scale) {                \
+        moe_route<T>(logits, ids, weights, experts, k, normalize, scale);                      \
+    }                                                                                          \
+    extern "C" __global__ void moe_combine_##SUFFIX(const T* y, const T* w, const T* shared,   \
+                                                    const T* gate, T* out, int rows, int k,    \
+                                                    int hidden) {                              \
+        moe_combine<T>(y, w, shared, gate, out, rows, k, hidden);                              \
+    }
+
+DECODE_KERNELS(f32, float)
+DECODE_KERNELS(bf16, bf16_t)

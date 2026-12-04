@@ -127,6 +127,23 @@ pub fn outcome<T>(
     }
 }
 
+/// Run the fused `launch` of `inputs` where one may run, recording the outcome as
+/// [`outcome`] does; `None` sends the caller to its op chain.
+#[cfg(feature = "cuda")]
+pub fn attempt<T>(
+    inputs: &[&candle_core::Tensor],
+    launch: impl FnOnce() -> std::result::Result<T, candle_quant_kernels::FusedError>,
+) -> Option<crate::llm_projection::Result<T>> {
+    if crate::op_mode::any_composable(inputs) {
+        note_reference(REASON_COMPOSABLE);
+        return None;
+    }
+    if !try_fused() {
+        return None;
+    }
+    outcome(launch())
+}
+
 /// True when the fused path should be tried (the switch is on); records [`REASON_DISABLED`]
 /// as the reference reason when it is not.
 #[cfg(feature = "cuda")]

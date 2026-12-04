@@ -14,7 +14,7 @@ use core_llm::qwen4::{NgramHasher, NgramTable, SparseAttention};
 use super::*;
 use crate::decode::step_profile::part;
 use crate::primitives::attention::{EAGER_ATTN_QUERY_CHUNK_SIZE, MASK_NEG};
-use crate::primitives::nn::{rms_norm_reference, silu};
+use crate::primitives::nn::silu;
 
 mod fixed;
 
@@ -183,16 +183,11 @@ impl GatedResidual {
     /// The streams' mix `[B, S, hidden]`, and the normalized streams it was made from.
     fn mix_normed(&self, streams: &Tensor) -> Result<(Tensor, Tensor)> {
         let _timed = part("residual mix", streams.device());
-        let dtype = streams.dtype();
-        let normed = rms_norm_reference(&split(streams, self.count)?, &self.norm, self.eps)?;
+        let normed = rms_norm(&split(streams, self.count)?, &self.norm, self.eps)?;
         let flat = normed.reshape(streams.shape())?;
-        let gate = silu(&(self.down.forward(&flat)? / self.count as f64)?)?;
-        let gate = sigmoid(&self.up.forward(&gate)?)?.reshape(normed.shape())?;
-        let mixed = (gate * normed)?
-            .to_dtype(DType::F32)?
-            .mean(2)?
-            .to_dtype(dtype)?;
-        Ok((mixed, flat))
+        let gate = stream_gate(&self.down.forward(&flat)?, self.count)?;
+        let gate = self.up.forward(&gate)?.reshape(normed.shape())?;
+        Ok((stream_mix(&gate, &normed)?, flat))
     }
 
     /// The mix after the last layer, which feeds the LM head directly.
@@ -212,15 +207,74 @@ impl GatedResidual {
             .as_ref()
             .ok_or_else(|| Error::Msg("Qwen4: the final mix has no block to run".into()))?;
         let timed = part("residual write-back", streams.device());
-        let injection = (sigmoid(&(inject.forward(&normed)? / self.count as f64)?)? * 2.0)?;
+        let inject = inject.forward(&normed)?;
+        drop(normed);
         drop(timed);
         let out = block(&mixed)?;
         let _timed = part("residual write-back", streams.device());
-        let out = out
-            .unsqueeze(2)?
-            .broadcast_mul(&injection.unsqueeze(D::Minus1)?)?;
-        Ok((streams + out.reshape(streams.shape())?)?)
+        stream_inject(streams, &out, &inject)
     }
+}
+
+/// `silu(x / count)`, one launch on CUDA.
+fn stream_gate(x: &Tensor, count: usize) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if let Some(out) = fused::attempt(&[x], || {
+        candle_quant_kernels::fused_decode::stream_gate(x, count)
+    }) {
+        return out;
+    }
+    #[cfg(not(feature = "cuda"))]
+    fused::note_not_attempted();
+    stream_gate_reference(x, count)
+}
+
+fn stream_gate_reference(x: &Tensor, count: usize) -> Result<Tensor> {
+    silu(&(x / count as f64)?)
+}
+
+/// The streams `normed` `[B, S, count, hidden]`, each times the sigmoid of its `gate`, averaged to
+/// `[B, S, hidden]` in f32: one launch on CUDA.
+fn stream_mix(gate: &Tensor, normed: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if let Some(out) = fused::attempt(&[gate, normed], || {
+        candle_quant_kernels::fused_decode::stream_mix(gate, normed)
+    }) {
+        return out;
+    }
+    #[cfg(not(feature = "cuda"))]
+    fused::note_not_attempted();
+    stream_mix_reference(gate, normed)
+}
+
+fn stream_mix_reference(gate: &Tensor, normed: &Tensor) -> Result<Tensor> {
+    Ok((sigmoid(gate)? * normed)?
+        .to_dtype(DType::F32)?
+        .mean(2)?
+        .to_dtype(normed.dtype())?)
+}
+
+/// `streams` `[B, S, count · hidden]` plus `block` `[B, S, hidden]` times each stream's own factor,
+/// which comes from `inject` `[B, S, count]`: one launch on CUDA.
+fn stream_inject(streams: &Tensor, block: &Tensor, inject: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if let Some(out) = fused::attempt(&[streams, block, inject], || {
+        candle_quant_kernels::fused_decode::stream_inject(streams, block, inject)
+    }) {
+        return out;
+    }
+    #[cfg(not(feature = "cuda"))]
+    fused::note_not_attempted();
+    stream_inject_reference(streams, block, inject)
+}
+
+fn stream_inject_reference(streams: &Tensor, block: &Tensor, inject: &Tensor) -> Result<Tensor> {
+    let count = inject.dim(D::Minus1)?;
+    let injection = (sigmoid(&(inject / count as f64)?)? * 2.0)?;
+    let out = block
+        .unsqueeze(2)?
+        .broadcast_mul(&injection.unsqueeze(D::Minus1)?)?;
+    Ok((streams + out.reshape(streams.shape())?)?)
 }
 
 /// The part of a decoder layer that a Qwen3.5 layer does not have.
@@ -386,9 +440,7 @@ impl Lookup {
         let dtype = streams.dtype();
         let (b, s, width) = streams.dims3()?;
         let hidden = width / self.count;
-        let norm = |x: &Tensor, weight: &Tensor| {
-            rms_norm_reference(&split(x, self.count)?, weight, self.eps)
-        };
+        let norm = |x: &Tensor, weight: &Tensor| rms_norm(&split(x, self.count)?, weight, self.eps);
         let key = norm(&self.key.forward(rows)?, &self.norm_key)?;
         let query = norm(streams, &self.norm_query)?;
         let gate = ((key * query)?
@@ -1425,9 +1477,9 @@ impl Head {
 
     /// The layer's input streams for the tokens after the ones `streams` belong to.
     pub(super) fn fuse(&self, embeds: &Tensor, streams: &Tensor) -> Result<Tensor> {
-        let embeds = rms_norm_reference(embeds, &self.norm_embedding, self.eps)?;
+        let embeds = rms_norm(embeds, &self.norm_embedding, self.eps)?;
         let embeds = self.embedding.forward(&embeds)?.unsqueeze(2)?;
-        let rows = rms_norm_reference(&split(streams, self.count)?, &self.norm_hidden, self.eps)?;
+        let rows = rms_norm(&split(streams, self.count)?, &self.norm_hidden, self.eps)?;
         let rows = self.hidden.forward(&rows)?;
         Ok(rows.broadcast_add(&embeds)?.reshape(streams.shape())?)
     }
