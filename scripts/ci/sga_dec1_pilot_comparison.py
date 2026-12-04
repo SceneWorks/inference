@@ -65,8 +65,10 @@ SAMPLES = (
 PREFLIGHT_SECONDS = 180
 # Thermal-settling pause between consecutive fresh child runs on Apple Silicon laptops
 # for the 5.55B BF16 FLUX.3 workload (~6s sustained max TDP per sample), preventing
-# mid-pair thermal clock steps (+17% knee observed in back-to-back run 47289201075).
-INTER_SAMPLE_COOLDOWN_SECONDS = {("mlx", "flux3"): 15.0}
+# mid-pair thermal clock steps (+17% knee in back-to-back run 47289201075; 15s in run
+# 47294827038 passed seconds_per_step at [1.0000, 1.0023] and left a residual 6th-pass
+# knee at 1.02009 on end_to_end_seconds).
+INTER_SAMPLE_COOLDOWN_SECONDS = {("mlx", "flux3"): 30.0}
 GIB = 2**30
 MIB = 2**20
 POOL_CAP_BYTES = {"supra2": 16 * GIB, "flux3": 36 * GIB}
