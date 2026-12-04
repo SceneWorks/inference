@@ -12,6 +12,8 @@
 //! convolutions and candidate-path selector ([`DFlash2Draft`]). Either way a proposal is the same
 //! `[rows, K]` candidate ids and `[rows, K, K]` score table the proposer walks.
 
+use mlx_layers::exec_policy::MlxExecPolicy;
+use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::fast::MetalKernel;
 use mlx_rs::ops::indexing::{argmax_axis, TryIndexOp};
 use mlx_rs::ops::{concatenate_axis, multiply};
@@ -218,9 +220,300 @@ impl BlockDraftContext {
         self.arrays().map(|a| a.nbytes() as u64).sum()
     }
 
+    /// Resident byte footprint of this live draft context.
+    pub fn resident_bytes(&self) -> u64 {
+        self.bytes()
+    }
+
     /// Layer `i`'s `(keys, values)`, `None` before the first row.
     pub(crate) fn layer(&self, i: usize) -> Option<(&Array, &Array)> {
         self.keys.get(i).zip(self.values.get(i))
+    }
+}
+
+/// Fingerprint of a loaded block draft so a prefix-cache entry never restores draft KV across a
+/// distinct draft config, precision, dtype, or weight set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockDraftIdentity {
+    format_tag: u8,
+    hidden_size: usize,
+    num_hidden_layers: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    head_dim: usize,
+    intermediate_size: usize,
+    sliding_window: Option<usize>,
+    rope_theta_bits: u32,
+    rms_norm_eps_bits: u32,
+    target_layer_ids: Vec<usize>,
+    block_size: usize,
+    head_topk: usize,
+    vocab_size: usize,
+    mask_token_id: i64,
+    precision_tag: Option<u8>,
+    dtype_tag: &'static str,
+    head_tag: u64,
+    weight_digest: u64,
+}
+
+impl std::hash::Hash for BlockDraftIdentity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.format_tag.hash(state);
+        self.hidden_size.hash(state);
+        self.num_hidden_layers.hash(state);
+        self.num_attention_heads.hash(state);
+        self.num_key_value_heads.hash(state);
+        self.head_dim.hash(state);
+        self.intermediate_size.hash(state);
+        self.sliding_window.hash(state);
+        self.rope_theta_bits.hash(state);
+        self.rms_norm_eps_bits.hash(state);
+        self.target_layer_ids.hash(state);
+        self.block_size.hash(state);
+        self.head_topk.hash(state);
+        self.vocab_size.hash(state);
+        self.mask_token_id.hash(state);
+        self.precision_tag.hash(state);
+        self.dtype_tag.hash(state);
+        self.head_tag.hash(state);
+        self.weight_digest.hash(state);
+    }
+}
+
+impl BlockDraftIdentity {
+    /// Synthetic distinct identity for non-inference prefix-cache isolation unit tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(tag: u64) -> Self {
+        Self {
+            format_tag: 1,
+            hidden_size: 64,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 16,
+            intermediate_size: 128,
+            sliding_window: Some(2048),
+            rope_theta_bits: 10000.0f32.to_bits(),
+            rms_norm_eps_bits: 1e-6f32.to_bits(),
+            target_layer_ids: vec![0, 1],
+            block_size: 8,
+            head_topk: 4,
+            vocab_size: 50,
+            mask_token_id: 49,
+            precision_tag: Some(8),
+            dtype_tag: "bf16",
+            head_tag: 0,
+            weight_digest: tag,
+        }
+    }
+}
+
+fn fnv1a_mix(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+}
+
+fn hash_head(head: &BlockDraftHead) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    match *head {
+        BlockDraftHead::DSpine {
+            code_size,
+            bridge_rank,
+            bridge_eps,
+        } => {
+            fnv1a_mix(&mut h, &[1]);
+            fnv1a_mix(&mut h, &(code_size as u64).to_le_bytes());
+            fnv1a_mix(&mut h, &(bridge_rank as u64).to_le_bytes());
+            fnv1a_mix(&mut h, &bridge_eps.to_bits().to_le_bytes());
+        }
+        BlockDraftHead::DFlash2 {
+            conv_kernel_size,
+            conv_group_size,
+            selector_rank,
+            causal,
+            input_embedding_scale,
+            output_multiplier,
+            final_logit_softcapping,
+        } => {
+            fnv1a_mix(&mut h, &[2, u8::from(causal)]);
+            fnv1a_mix(&mut h, &(conv_kernel_size as u64).to_le_bytes());
+            fnv1a_mix(&mut h, &(conv_group_size as u64).to_le_bytes());
+            fnv1a_mix(&mut h, &(selector_rank as u64).to_le_bytes());
+            fnv1a_mix(&mut h, &input_embedding_scale.to_bits().to_le_bytes());
+            fnv1a_mix(&mut h, &output_multiplier.to_bits().to_le_bytes());
+            fnv1a_mix(
+                &mut h,
+                &final_logit_softcapping
+                    .map_or(u32::MAX, f32::to_bits)
+                    .to_le_bytes(),
+            );
+        }
+    }
+    h
+}
+
+pub(crate) fn compute_block_draft_identity(
+    cfg: &BlockDraftConfig,
+    precision: Option<BlockDraftPrecision>,
+    fc: &Projection,
+    hidden_norm: &Array,
+    norm: &Array,
+    first_k_norm: Option<&Array>,
+    extra: &[&Array],
+) -> BlockDraftIdentity {
+    const MAX_SAMPLE_ELEMS: i32 = 64;
+    let (fc_tag, fc_arr) = match fc {
+        Projection::Dense { weight, .. } => (0u8, Some(weight)),
+        Projection::Quantized(q) => (1u8, Some(&q.scales)),
+        Projection::Prism(_) => (2u8, None),
+        Projection::Native(_) => (3u8, None),
+        Projection::Adapted(_) => (4u8, None),
+    };
+    let mut digest = 0xcbf2_9ce4_8422_2325u64;
+    fnv1a_mix(&mut digest, &[fc_tag]);
+    let mut sources: Vec<&Array> = Vec::with_capacity(4 + extra.len());
+    if let Some(a) = fc_arr {
+        sources.push(a);
+    }
+    sources.push(hidden_norm);
+    sources.push(norm);
+    if let Some(k) = first_k_norm {
+        sources.push(k);
+    }
+    sources.extend_from_slice(extra);
+
+    let mut samples: Vec<Array> = Vec::with_capacity(sources.len());
+    for arr in sources {
+        fnv1a_mix(&mut digest, &(arr.shape().len() as u64).to_le_bytes());
+        for &d in arr.shape() {
+            fnv1a_mix(&mut digest, &(d as u64).to_le_bytes());
+        }
+        let total = i32::try_from(arr.size()).unwrap_or(i32::MAX);
+        let take = total.min(MAX_SAMPLE_ELEMS);
+        if take > 0 {
+            if let (Ok(flat), Ok(idx)) =
+                (arr.reshape(&[-1]), Array::arange::<i32, i32>(0, take, None))
+            {
+                if let Ok(sliced) = flat
+                    .take_axis(&idx, 0)
+                    .and_then(|s| s.as_dtype(Dtype::Float32))
+                {
+                    samples.push(sliced);
+                }
+            }
+        }
+    }
+    if MlxExecPolicy::new().materialize_all(&samples).is_ok() {
+        for sample in &samples {
+            for &val in sample.as_slice::<f32>() {
+                fnv1a_mix(&mut digest, &val.to_bits().to_le_bytes());
+            }
+        }
+    }
+
+    BlockDraftIdentity {
+        format_tag: match cfg.format {
+            BlockDraftFormat::DSpine => 1,
+            BlockDraftFormat::DFlash2 => 2,
+        },
+        hidden_size: cfg.hidden_size,
+        num_hidden_layers: cfg.num_hidden_layers,
+        num_attention_heads: cfg.num_attention_heads,
+        num_key_value_heads: cfg.num_key_value_heads,
+        head_dim: cfg.head_dim,
+        intermediate_size: cfg.intermediate_size,
+        sliding_window: cfg.sliding_window,
+        rope_theta_bits: cfg.rope_theta.to_bits(),
+        rms_norm_eps_bits: cfg.rms_norm_eps.to_bits(),
+        target_layer_ids: cfg.target_layer_ids.clone(),
+        block_size: cfg.block_size,
+        head_topk: cfg.head_topk,
+        vocab_size: cfg.vocab_size,
+        mask_token_id: cfg.mask_token_id,
+        precision_tag: precision.map(|p| match p {
+            BlockDraftPrecision::Q8 => 8,
+            BlockDraftPrecision::Q4 => 4,
+        }),
+        dtype_tag: "bf16",
+        head_tag: hash_head(&cfg.head),
+        weight_digest: digest,
+    }
+}
+
+/// Compact prefix-cache snapshot of a [`BlockDraftContext`]: contiguous per-layer roped keys
+/// and values plus `next` position and [`BlockDraftIdentity`] fingerprint.
+#[derive(Clone, Debug)]
+pub struct BlockDraftPrefixSnapshot {
+    /// Draft identity that produced this snapshot (prevents cross-model / precision collisions).
+    pub identity: BlockDraftIdentity,
+    /// Per-layer keys `[1, kv_heads, rows, head_dim]` (evaluated contiguous leaf arrays).
+    pub keys: Vec<Array>,
+    /// Per-layer values `[1, kv_heads, rows, head_dim]` (evaluated contiguous leaf arrays).
+    pub values: Vec<Array>,
+    /// Next sequence position past the snapshotted context (`reused_len`).
+    pub next: i32,
+}
+
+impl BlockDraftPrefixSnapshot {
+    /// Compact byte footprint held in the snapshot's key/value arrays.
+    pub fn bytes(&self) -> u64 {
+        self.keys
+            .iter()
+            .chain(&self.values)
+            .map(|a| a.nbytes() as u64)
+            .sum()
+    }
+
+    /// Context rows stored in this snapshot.
+    pub fn rows(&self) -> usize {
+        self.keys
+            .first()
+            .map_or(0, |k| k.shape()[2].max(0) as usize)
+    }
+
+    /// Target sequence offset aligned with this snapshot (`next_position == reused_len`).
+    pub fn next_position(&self) -> i32 {
+        self.next
+    }
+
+    /// Synthetic snapshot for non-inference prefix-cache accounting & isolation unit tests.
+    #[cfg(test)]
+    pub(crate) fn dummy_for_test(
+        identity: BlockDraftIdentity,
+        layers: usize,
+        kv_heads: usize,
+        rows: usize,
+        head_dim: usize,
+        next: i32,
+    ) -> Self {
+        let mut keys = Vec::with_capacity(layers);
+        let mut values = Vec::with_capacity(layers);
+        if rows > 0 {
+            let shape = [1, kv_heads as i32, rows as i32, head_dim as i32];
+            for _ in 0..layers {
+                let k = Array::zeros::<f32>(&shape)
+                    .unwrap()
+                    .as_dtype(Dtype::Bfloat16)
+                    .expect("dummy draft k");
+                let v = Array::zeros::<f32>(&shape)
+                    .unwrap()
+                    .as_dtype(Dtype::Bfloat16)
+                    .expect("dummy draft v");
+                MlxExecPolicy::new()
+                    .materialize_all([&k, &v])
+                    .expect("dummy materialize");
+                keys.push(k);
+                values.push(v);
+            }
+        }
+        Self {
+            identity,
+            keys,
+            values,
+            next,
+        }
     }
 }
 
@@ -329,6 +622,81 @@ impl BlockDraft {
             Self::DSpine(d) => d.precision(),
             Self::DFlash2(d) => d.precision(),
         }
+    }
+
+    /// Draft fingerprint for prefix-cache compatibility checks.
+    pub fn identity(&self) -> &BlockDraftIdentity {
+        match self {
+            Self::DSpine(d) => d.identity(),
+            Self::DFlash2(d) => d.identity(),
+        }
+    }
+
+    /// Exact snapshot byte footprint for a context covering `len` positions (clamped to window).
+    pub fn snapshot_bytes_for_len(&self, len: usize) -> Option<u64> {
+        let cfg = self.config();
+        let rows = cfg.context_rows().map_or(len, |w| len.min(w));
+        (rows as u64)
+            .checked_mul(2)?
+            .checked_mul(cfg.num_hidden_layers as u64)?
+            .checked_mul(cfg.num_key_value_heads as u64)?
+            .checked_mul(cfg.head_dim as u64)?
+            .checked_mul(2)
+    }
+
+    /// Copy and materialize a compact [`BlockDraftPrefixSnapshot`] holding only active context rows.
+    pub fn snapshot_context(&self, ctx: &BlockDraftContext) -> Result<BlockDraftPrefixSnapshot> {
+        let mut keys = Vec::with_capacity(ctx.keys.len());
+        let mut values = Vec::with_capacity(ctx.values.len());
+        for (k, v) in ctx.keys.iter().zip(&ctx.values) {
+            keys.push(crate::primitives::contiguous(k)?);
+            values.push(crate::primitives::contiguous(v)?);
+        }
+        MlxExecPolicy::new().materialize_all(keys.iter().chain(&values))?;
+        Ok(BlockDraftPrefixSnapshot {
+            identity: self.identity().clone(),
+            keys,
+            values,
+            next: ctx.next,
+        })
+    }
+
+    /// Restore a live [`BlockDraftContext`] from a matching [`BlockDraftPrefixSnapshot`].
+    pub fn restore_context(&self, snap: &BlockDraftPrefixSnapshot) -> Result<BlockDraftContext> {
+        if snap.identity != *self.identity() {
+            return Err(Error::Msg(
+                "block draft prefix snapshot identity mismatch".into(),
+            ));
+        }
+        if snap.keys.len() != snap.values.len() {
+            return Err(Error::Msg(
+                "block draft prefix snapshot has mismatched key/value layer counts".into(),
+            ));
+        }
+        let expected_layers = self.config().num_hidden_layers;
+        if !snap.keys.is_empty() && snap.keys.len() != expected_layers {
+            return Err(Error::Msg(format!(
+                "block draft prefix snapshot has {} layers, expected {expected_layers}",
+                snap.keys.len()
+            )));
+        }
+        let mut keys = snap.keys.clone();
+        let mut values = snap.values.clone();
+        if let Some(keep) = self.config().context_rows() {
+            let rows = snap.rows();
+            if rows > keep {
+                let start = (rows - keep) as i32;
+                for (k, v) in keys.iter_mut().zip(&mut values) {
+                    *k = rows_from(k, start, 2)?;
+                    *v = rows_from(v, start, 2)?;
+                }
+            }
+        }
+        Ok(BlockDraftContext {
+            keys,
+            values,
+            next: snap.next,
+        })
     }
 
     /// Whether a block row sees only the block rows before it: DSpine always, DFlash2 when its

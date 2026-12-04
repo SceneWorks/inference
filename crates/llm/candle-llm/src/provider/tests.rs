@@ -7678,3 +7678,394 @@ fn qwen35_continuous_batch_matches_single_greedy_handles_constraints_stops_cance
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen35_continuous_batch_matches_single_greedy_handles_constraints_stops_cancel_and_clamps_to_b1");
 }
+
+/// SW-7357 AC2 + AC1 proof on Candle CPU: multimodal pre-vision prefix miss -> store -> hit
+/// works cleanly across `Speculative::Off`, `MTP`, `BlockDraft` (`DSpine` & `DFlash2`), and
+/// `CausalLm` Qwen3-VL, reporting `prefix_hit_tokens == pre_vision_len`, matching cold unsplit
+/// multimodal prefill logits (`<= 1e-4`) and greedy tokens, co-caching `BlockDraftPrefixSnapshot`,
+/// bypassing image-at-index-0 cleanly, and keeping `generate_batch` (`SW-7355`) budget
+/// invariants intact.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn multimodal_pre_vision_prefix_caches_hit_for_plain_mtp_block_draft_and_causal() {
+    use super::*;
+    use crate::decode::StepModel;
+    use core_llm::{
+        BlockDraftFormat, Content, ImageRef, Role, Sampling, Speculative, SpeculativeProposer,
+    };
+
+    struct RawTemplate;
+    impl core_llm::ChatTemplate for RawTemplate {
+        fn render(&self, messages: &[Message], _: bool) -> core_llm::Result<String> {
+            Ok(messages
+                .iter()
+                .map(Message::text_content)
+                .collect::<Vec<_>>()
+                .join(""))
+        }
+
+        fn render_with(
+            &self,
+            messages: &[Message],
+            _: &core_llm::RenderOptions<'_>,
+        ) -> core_llm::Result<String> {
+            self.render(messages, true)
+        }
+    }
+
+    let make_image = |seed: u8| {
+        let (w, h) = (256u32, 256u32);
+        let pixels = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                [
+                    (x as u8).wrapping_add(seed),
+                    (y as u8).wrapping_add(seed.wrapping_mul(2)),
+                    (((x + y) / 2) as u8).wrapping_add(seed),
+                ]
+            })
+            .collect();
+        ImageRef::new(w, h, pixels).unwrap()
+    };
+    let img_a = make_image(0);
+    let img_b = make_image(77);
+    let sys = Message::system("t1 t2 t3 t4 t5 t6 t7 t8 t9");
+    let make_mm_req = |img: &ImageRef, q: &str, spec: Speculative| TextLlmRequest {
+        messages: vec![
+            sys.clone(),
+            Message {
+                role: Role::User,
+                content: vec![
+                    Content::text("t10 t11 "),
+                    Content::Image(img.clone()),
+                    Content::text(q),
+                ],
+                thinking: None,
+                tool_calls: Vec::new(),
+            },
+        ],
+        sampling: Sampling::greedy(),
+        max_new_tokens: 6,
+        seed: Some(7),
+        speculative: Some(spec),
+        ..Default::default()
+    };
+    let run = |provider: &LlamaProvider, req: &TextLlmRequest| {
+        let mut ids = Vec::new();
+        let out = provider
+            .generate(req, &mut |ev| {
+                if let core_llm::StreamEvent::Token { id, .. } = ev {
+                    ids.push(id);
+                }
+            })
+            .unwrap();
+        (out, ids)
+    };
+    let host_f32 = |t: &Tensor| {
+        t.to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+    };
+    let close_slices = |g: &[f32], w: &[f32], what: &str| {
+        assert_eq!(g.len(), w.len(), "{what} length mismatch");
+        let scale = w.iter().fold(1.0f32, |m, x| m.max(x.abs()));
+        let diff = g
+            .iter()
+            .zip(w)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff <= 1e-4 * scale, "{what} differs by {diff}");
+    };
+
+    let build_qwen35_vl_with_draft = |format: BlockDraftFormat, budget: u64| {
+        let mut qcfg_json = crate::models::qwen35::tests::cfg_json();
+        qcfg_json["text_config"]["hidden_size"] = 64.into();
+        qcfg_json["text_config"]["intermediate_size"] = 128.into();
+        qcfg_json["text_config"]["max_position_embeddings"] = 512.into();
+        qcfg_json["text_config"]["mtp_num_hidden_layers"] = 0.into();
+        let qcfg = Qwen35Config::from_json(&qcfg_json).unwrap();
+        let vocab = qcfg.vocab_size as usize;
+        let weights = crate::models::qwen35::tests::synthetic_weights(&qcfg);
+        let mut tensors: HashMap<String, Tensor> = weights
+            .keys()
+            .map(|k| (k.to_string(), weights.get(k).unwrap().clone()))
+            .collect();
+        let (vision_config, vision) = synthetic_vision_tower(qcfg.hidden_size as usize);
+        tensors.extend(vision);
+        let config = serde_json::json!({
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "model_type": "qwen3_5",
+            "image_token_id": vl_special_ids(vocab).1,
+            "vision_start_token_id": vl_special_ids(vocab).0,
+            "text_config": qcfg_json["text_config"].clone(),
+            "vision_config": vision_config,
+        });
+        let vl_dir = write_vl_snapshot(&config, &tensors, vocab);
+
+        let dcfg_json = match format {
+            BlockDraftFormat::DSpine => crate::models::block_draft::tests::dspine_config_json(),
+            BlockDraftFormat::DFlash2 => crate::models::block_draft::tests::dflash2_config_json(),
+        };
+        let dcfg = core_llm::BlockDraftConfig::from_json(&dcfg_json).unwrap();
+        let draft_dir = tempfile::tempdir().unwrap();
+        std::fs::write(draft_dir.path().join("config.json"), dcfg_json.to_string()).unwrap();
+        let dtensors: HashMap<String, Tensor> =
+            crate::models::block_draft::tests::tiny_tensors(&dcfg)
+                .into_iter()
+                .map(|(k, t)| match t.dtype() {
+                    DType::F32 => (k, t.to_dtype(DType::BF16).unwrap()),
+                    _ => (k, t),
+                })
+                .collect();
+        candle_core::safetensors::save(&dtensors, draft_dir.path().join("model.safetensors"))
+            .unwrap();
+
+        let mut spec = LoadSpec::dense(vl_dir.path().display().to_string())
+            .with_draft(draft_dir.path().display().to_string());
+        spec.prefix_cache_bytes = Some(budget);
+        let provider = LlamaProvider::load(&spec).expect("load qwen35 VL + block draft");
+        (vl_dir, draft_dir, provider)
+    };
+
+    // 1. Qwen3.5 VL with Plain + BlockDraft (`DSpine` and `DFlash2`).
+    for format in BlockDraftFormat::ALL {
+        let (_cd1, _cd2, cold_provider) = build_qwen35_vl_with_draft(format, 0);
+        let (_wd1, _wd2, warm_provider) = build_qwen35_vl_with_draft(format, 1 << 24);
+        let vis = warm_provider.vision.as_ref().unwrap();
+        let req_a_plain = make_mm_req(&img_a, " t12 t13", Speculative::Off);
+        let req_b_plain = make_mm_req(&img_b, " t14 t15", Speculative::Off);
+
+        let sub_b = substitute_vision_placeholders(&req_b_plain.messages, 2).unwrap();
+        let (_, ids_b) = warm_provider.render_request(&req_b_plain, &sub_b).unwrap();
+        let pre_vision_len = core_llm::pre_vision_split_point(
+            &ids_b,
+            vis.vision_start_token_id,
+            vis.image_token_id,
+            vis.video_token_id,
+        );
+        assert!(pre_vision_len > 0 && pre_vision_len < ids_b.len());
+
+        // Direct Stage 1 + Stage 2 MM logits match cold unsplit MM prefill <= 1e-4.
+        let mm_b = warm_provider
+            .prepare_multimodal(&ids_b, &req_b_plain.messages)
+            .unwrap();
+        let Decoder::Qwen35(qmodel) = &warm_provider.model else {
+            unreachable!()
+        };
+        let (t, h, w, _) = &mm_b.positions;
+        let mut cold_c = qmodel
+            .new_cache_for(mm_b.expanded_ids.len() + 8, 2)
+            .unwrap();
+        let (cold_logits, _) = qmodel
+            .prefill_from_embeds_deepstack_with_hidden(
+                &mm_b.embeds,
+                [t.as_slice(), h.as_slice(), w.as_slice()],
+                &mut cold_c,
+                &mm_b.visual_pos_mask,
+                &mm_b.deepstack,
+            )
+            .unwrap();
+        let mut split_c = qmodel
+            .new_cache_for(mm_b.expanded_ids.len() + 8, 2)
+            .unwrap();
+        crate::decode::StepModel::forward_step(
+            qmodel,
+            &mut split_c,
+            crate::decode::StepRequest::last(&mm_b.expanded_ids[..pre_vision_len]).as_prefill(),
+        )
+        .unwrap();
+        let (sfx_e, sfx_p, sfx_m) = slice_multimodal_suffix(&mm_b, pre_vision_len).unwrap();
+        let (split_logits, _) = qmodel
+            .prefill_from_embeds_deepstack_with_hidden(
+                &sfx_e,
+                sfx_p,
+                &mut split_c,
+                sfx_m,
+                &mm_b.deepstack,
+            )
+            .unwrap();
+        close_slices(
+            &host_f32(&split_logits),
+            &host_f32(&cold_logits),
+            &format!("{}: split Stage 1+2 MM logits", format.label()),
+        );
+
+        let (cold_b_plain, cold_b_plain_ids) = run(&cold_provider, &req_b_plain);
+        assert_eq!(
+            cold_b_plain.decode.as_ref().unwrap().prefix_cache.path,
+            "off"
+        );
+
+        let (warm_a_plain, _) = run(&warm_provider, &req_a_plain);
+        let rep_a_plain = warm_a_plain.decode.as_ref().unwrap();
+        assert_eq!(rep_a_plain.prefix_cache.path, "miss");
+        assert_eq!(rep_a_plain.prefix_hit_tokens, 0);
+        let after_plain_bytes = warm_provider.prefix_cache_resident_bytes();
+        assert!(after_plain_bytes > 0);
+
+        let (warm_b_plain, warm_b_plain_ids) = run(&warm_provider, &req_b_plain);
+        let rep_b_plain = warm_b_plain.decode.as_ref().unwrap();
+        assert_eq!(rep_b_plain.prefix_cache.path, "hit");
+        assert_eq!(rep_b_plain.prefix_hit_tokens, pre_vision_len as u64);
+        assert_eq!(warm_b_plain_ids, cold_b_plain_ids);
+        assert_eq!(warm_b_plain.text, cold_b_plain.text);
+
+        // BlockDraft co-cache miss -> store -> hit.
+        warm_provider.clear_prefix_cache();
+        let bd_spec = Speculative::Proposer {
+            proposer: SpeculativeProposer::BlockDraft,
+            depth: 2,
+        };
+        let req_a_bd = make_mm_req(&img_a, " t12 t13", bd_spec);
+        let req_b_bd = make_mm_req(&img_b, " t14 t15", bd_spec);
+        let (cold_b_bd, cold_b_bd_ids) = run(&cold_provider, &req_b_bd);
+
+        let (warm_a_bd, _) = run(&warm_provider, &req_a_bd);
+        let rep_a_bd = warm_a_bd.decode.as_ref().unwrap();
+        assert_eq!(rep_a_bd.prefix_cache.path, "miss");
+        assert!(rep_a_bd.draft.is_some());
+        let with_draft_bytes = warm_provider.prefix_cache_resident_bytes();
+        assert!(
+            with_draft_bytes > after_plain_bytes,
+            "{}: co-cached BlockDraft bytes ({with_draft_bytes}) > target-only ({after_plain_bytes})",
+            format.label()
+        );
+        assert!(with_draft_bytes <= warm_provider.prefix_cache_budget());
+
+        let (warm_b_bd, warm_b_bd_ids) = run(&warm_provider, &req_b_bd);
+        let rep_b_bd = warm_b_bd.decode.as_ref().unwrap();
+        assert_eq!(rep_b_bd.prefix_cache.path, "hit");
+        assert_eq!(rep_b_bd.prefix_hit_tokens, pre_vision_len as u64);
+        assert!(rep_b_bd.draft.is_some());
+        assert_eq!(warm_b_bd_ids, cold_b_bd_ids);
+        assert_eq!(warm_b_bd.text, cold_b_bd.text);
+        assert_eq!(warm_b_bd_ids, cold_b_plain_ids);
+
+        // SW-7355 `generate_batch` runs safely alongside populated prefix cache without violating
+        // budget invariants or leaking stale entries.
+        let batch_out = warm_provider
+            .generate_batch(&[req_a_plain.clone(), req_b_plain.clone()], &mut |_, _| {});
+        assert_eq!(batch_out.len(), 2);
+        assert!(batch_out[0].is_ok() && batch_out[1].is_ok());
+        assert!(warm_provider.prefix_cache_resident_bytes() <= warm_provider.prefix_cache_budget());
+    }
+
+    // 2. Qwen3.5 VL with MTP (`Speculative::Proposer { Mtp }`) miss -> store -> hit.
+    {
+        let mut qcfg_json = crate::models::qwen35::tests::cfg_json();
+        qcfg_json["text_config"]["max_position_embeddings"] = 512.into();
+        let qcfg = Qwen35Config::from_json(&qcfg_json).unwrap();
+        let vocab = qcfg.vocab_size as usize;
+        let weights = crate::models::qwen35::tests::synthetic_weights(&qcfg);
+        let mut tensors: HashMap<String, Tensor> = weights
+            .keys()
+            .map(|k| (k.to_string(), weights.get(k).unwrap().clone()))
+            .collect();
+        let (vision_config, vision) = synthetic_vision_tower(qcfg.hidden_size as usize);
+        tensors.extend(vision);
+        let config = serde_json::json!({
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "model_type": "qwen3_5",
+            "image_token_id": vl_special_ids(vocab).1,
+            "vision_start_token_id": vl_special_ids(vocab).0,
+            "text_config": qcfg_json["text_config"].clone(),
+            "vision_config": vision_config,
+        });
+        let vl_dir = write_vl_snapshot(&config, &tensors, vocab);
+        let mut cold_spec = LoadSpec::dense(vl_dir.path().display().to_string());
+        cold_spec.prefix_cache_bytes = Some(0);
+        let cold_mtp = LlamaProvider::load(&cold_spec).unwrap();
+        let mut warm_spec = LoadSpec::dense(vl_dir.path().display().to_string());
+        warm_spec.prefix_cache_bytes = Some(1 << 24);
+        let warm_mtp = LlamaProvider::load(&warm_spec).unwrap();
+
+        let vis = warm_mtp.vision.as_ref().unwrap();
+        let mtp_spec = Speculative::Proposer {
+            proposer: SpeculativeProposer::Mtp,
+            depth: 2,
+        };
+        let req_a = make_mm_req(&img_a, " t12 t13", mtp_spec);
+        let req_b = make_mm_req(&img_b, " t14 t15", mtp_spec);
+        let sub_b = substitute_vision_placeholders(&req_b.messages, 2).unwrap();
+        let (_, ids_b) = warm_mtp.render_request(&req_b, &sub_b).unwrap();
+        let pre_len = core_llm::pre_vision_split_point(
+            &ids_b,
+            vis.vision_start_token_id,
+            vis.image_token_id,
+            vis.video_token_id,
+        );
+        assert!(pre_len > 0);
+        let (cold_b, cold_b_ids) = run(&cold_mtp, &req_b);
+        let (warm_a, _) = run(&warm_mtp, &req_a);
+        assert_eq!(warm_a.decode.as_ref().unwrap().prefix_cache.path, "miss");
+        let (warm_b, warm_b_ids) = run(&warm_mtp, &req_b);
+        let rep_b = warm_b.decode.as_ref().unwrap();
+        assert_eq!(rep_b.prefix_cache.path, "hit");
+        assert_eq!(rep_b.prefix_hit_tokens, pre_len as u64);
+        assert_eq!(warm_b_ids, cold_b_ids);
+        assert_eq!(warm_b.text, cold_b.text);
+    }
+
+    // 3. CausalLm Qwen3-VL (`synthetic_qwen3vl_provider`) pre-vision miss -> store -> hit.
+    {
+        let (_dir_c, cold_causal) = synthetic_qwen3vl_provider();
+        let (_dir_w, warm_causal) = synthetic_qwen3vl_provider();
+        *cold_causal.prefix_cache() = crate::decode::PrefixCache::with_budget(0);
+        *warm_causal.prefix_cache() = crate::decode::PrefixCache::with_budget(1 << 24);
+        let vis = warm_causal.vision.as_ref().unwrap();
+        let req_a = make_mm_req(&img_a, " t12 t13", Speculative::Off);
+        let req_b = make_mm_req(&img_b, " t14 t15", Speculative::Off);
+        let sub_b = substitute_vision_placeholders(&req_b.messages, 2).unwrap();
+        let (_, ids_b) = warm_causal.render_request(&req_b, &sub_b).unwrap();
+        let pre_len = core_llm::pre_vision_split_point(
+            &ids_b,
+            vis.vision_start_token_id,
+            vis.image_token_id,
+            vis.video_token_id,
+        );
+        assert!(pre_len > 0);
+        let (cold_b, cold_b_ids) = run(&cold_causal, &req_b);
+        let (warm_a, _) = run(&warm_causal, &req_a);
+        assert_eq!(warm_a.decode.as_ref().unwrap().prefix_cache.path, "miss");
+        let (warm_b, warm_b_ids) = run(&warm_causal, &req_b);
+        let rep_b = warm_b.decode.as_ref().unwrap();
+        assert_eq!(rep_b.prefix_cache.path, "hit");
+        assert_eq!(rep_b.prefix_hit_tokens, pre_len as u64);
+        assert_eq!(warm_b_ids, cold_b_ids);
+        assert_eq!(warm_b.text, cold_b.text);
+    }
+
+    // 4. Image-at-index-0 cleanly bypasses the prefix cache.
+    {
+        let (_d1, _d2, mut raw_provider) =
+            build_qwen35_vl_with_draft(BlockDraftFormat::DFlash2, 1 << 24);
+        raw_provider.template = Box::new(RawTemplate);
+        let idx0_req = TextLlmRequest {
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![Content::Image(img_a), Content::text(" t12 t13")],
+                thinking: None,
+                tool_calls: Vec::new(),
+            }],
+            sampling: Sampling::greedy(),
+            max_new_tokens: 4,
+            seed: Some(7),
+            speculative: Some(Speculative::Off),
+            ..Default::default()
+        };
+        let (idx0_out, _) = run(&raw_provider, &idx0_req);
+        let idx0_rep = idx0_out.decode.as_ref().unwrap();
+        assert_eq!(idx0_rep.prefix_cache.path, "bypassed");
+        assert_eq!(
+            idx0_rep.prefix_cache.reason.as_deref(),
+            Some(PREFIX_MULTIMODAL_BYPASS)
+        );
+        assert_eq!(idx0_rep.prefix_hit_tokens, 0);
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::multimodal_pre_vision_prefix_caches_hit_for_plain_mtp_block_draft_and_causal");
+}

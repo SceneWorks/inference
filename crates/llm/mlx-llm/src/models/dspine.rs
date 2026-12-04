@@ -20,12 +20,14 @@ use mlx_rs::ops::{
     sort_axis, sqrt, sum_axis,
 };
 use mlx_rs::{Array, Dtype};
+use std::sync::OnceLock;
 
 use core_llm::{BlockDraftConfig, BlockDraftHead, BlockDraftPrecision, BlockDraftRefusal};
 
 use crate::error::{Error, Result};
 use crate::models::block_draft::{
-    bf16, f32, rows_from, BlockDraftContext, ContextWriter, DraftLayer, GroupReader,
+    bf16, compute_block_draft_identity, f32, rows_from, BlockDraftContext, BlockDraftIdentity,
+    ContextWriter, DraftLayer, GroupReader,
 };
 use crate::primitives::attention::AttnMask;
 use crate::primitives::nn::rms_norm;
@@ -78,6 +80,7 @@ pub struct DSpineDraft {
     code_size: usize,
     bridge_rank: usize,
     bridge_eps: f32,
+    identity: OnceLock<BlockDraftIdentity>,
 }
 
 impl DSpineDraft {
@@ -238,6 +241,22 @@ impl DSpineDraft {
             code_size,
             bridge_rank,
             bridge_eps,
+            identity: OnceLock::new(),
+        })
+    }
+
+    /// Lightweight immutable identity fingerprint for prefix-cache isolation.
+    pub(crate) fn identity(&self) -> &BlockDraftIdentity {
+        self.identity.get_or_init(|| {
+            compute_block_draft_identity(
+                &self.cfg,
+                self.precision,
+                &self.fc,
+                &self.hidden_norm,
+                &self.norm,
+                self.layers.first().map(|l| &l.k_norm),
+                &[&self.bridge.gate_bias, &self.bridge.codebook],
+            )
         })
     }
 

@@ -43,7 +43,9 @@ use crate::decode::proposers::MtpBoundary;
 use crate::decode::step::{StepModel, StepRequest};
 use crate::decode::stream::{decode_loop, GenerationConfig, GenerationOutput, StreamEvent};
 use crate::error::{Error, Result};
-use crate::models::{CausalLm, Qwen35Cache, Qwen35PrefixState};
+use crate::models::{
+    BlockDraftIdentity, BlockDraftPrefixSnapshot, CausalLm, Qwen35Cache, Qwen35PrefixState,
+};
 use crate::primitives::decode_cache::{tensor_bytes, DecodeCache};
 use crate::primitives::input_ids;
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache, SEQ_AXIS};
@@ -58,13 +60,16 @@ pub enum PrefixEntry {
     /// A softmax decoder's per-layer KV `[1, heads, len, dim]` (`None` for a layer that caches
     /// nothing), reused by any leading run.
     Kv(Vec<Option<(Tensor, Tensor)>>),
-    /// The Qwen3.5/3.6 hybrid's whole cache at a prefill boundary, plus the MTP head's state there
-    /// when the request that stored it ran the head.
+    /// The Qwen3.5/3.6 hybrid's whole cache at a prefill boundary, plus the MTP head's and/or
+    /// block draft's state there when captured by the storing request.
     Hybrid {
         /// Attention KV and every linear layer's recurrent state.
         state: Qwen35PrefixState,
         /// The MTP head at the same boundary.
         mtp: Option<MtpBoundary>,
+        /// Compact 5-layer block-draft KV snapshot at the same boundary (boxed so `Hybrid` matches
+        /// `Kv`'s inline variant size).
+        block_draft: Option<Box<BlockDraftPrefixSnapshot>>,
     },
 }
 
@@ -82,18 +87,59 @@ impl PrefixEntry {
         }
     }
 
-    /// Bytes the stored tensors occupy.
+    /// Bytes the stored tensors occupy (including any co-cached MTP / block-draft snapshots).
     fn bytes(&self) -> u64 {
-        let bytes = match self {
-            PrefixEntry::Kv(layers) => layers.iter().flatten().fold(0usize, |acc, (k, v)| {
-                acc.saturating_add(tensor_bytes(k))
-                    .saturating_add(tensor_bytes(v))
+        match self {
+            PrefixEntry::Kv(layers) => layers.iter().flatten().fold(0u64, |acc, (k, v)| {
+                acc.saturating_add(tensor_bytes(k) as u64)
+                    .saturating_add(tensor_bytes(v) as u64)
             }),
-            PrefixEntry::Hybrid { state, mtp } => state
+            PrefixEntry::Hybrid {
+                state,
+                mtp,
+                block_draft,
+            } => (state
                 .bytes()
-                .saturating_add(mtp.as_ref().map_or(0, MtpBoundary::bytes)),
-        };
-        bytes as u64
+                .saturating_add(mtp.as_ref().map_or(0, MtpBoundary::bytes))
+                as u64)
+                .saturating_add(
+                    block_draft
+                        .as_deref()
+                        .map_or(0, BlockDraftPrefixSnapshot::bytes),
+                ),
+        }
+    }
+
+    /// Attach an optional [`BlockDraftPrefixSnapshot`] to a hybrid entry.
+    pub fn with_block_draft(self, draft: Option<BlockDraftPrefixSnapshot>) -> Self {
+        match self {
+            PrefixEntry::Hybrid {
+                state,
+                mtp,
+                block_draft: _,
+            } => PrefixEntry::Hybrid {
+                state,
+                mtp,
+                block_draft: draft.map(Box::new),
+            },
+            kv => kv,
+        }
+    }
+
+    /// Drop any co-cached block-draft snapshot (target-only tight-budget fallback).
+    pub fn without_block_draft(&self) -> Option<Self> {
+        match self {
+            PrefixEntry::Hybrid {
+                state,
+                mtp,
+                block_draft: Some(_),
+            } => Some(PrefixEntry::Hybrid {
+                state: state.clone(),
+                mtp: mtp.clone(),
+                block_draft: None,
+            }),
+            _ => None,
+        }
     }
 
     /// Whether a request can resume from this entry: one running the MTP head needs the head's
@@ -214,6 +260,7 @@ impl PrefixSnapshot for Qwen35Cache {
         Ok(PrefixEntry::Hybrid {
             state: self.prefix_snapshot_at(len)?,
             mtp: None,
+            block_draft: None,
         })
     }
 
@@ -235,14 +282,16 @@ impl PrefixSnapshot for Qwen35Cache {
     }
 }
 
-/// What a restore put into the cache: the prompt positions it holds and, for an MTP request, the
-/// head's state at the same boundary.
+/// What a restore put into the cache: the prompt positions it holds and, for an MTP / block-draft
+/// request, any compatible proposer state at the same boundary.
 #[derive(Debug)]
 pub struct Restored {
     /// Leading prompt positions restored.
     pub reused: usize,
     /// The MTP head's state at `reused` (only when the lookup asked for it).
     pub mtp: Option<MtpBoundary>,
+    /// Compact 5-layer block-draft KV snapshot at `reused` (when matching `BlockDraftIdentity`).
+    pub block_draft: Option<BlockDraftPrefixSnapshot>,
     /// Semantic kind of the matched checkpoint.
     pub kind: PrefixKind,
     /// Whether the matched entry is protected against unprotected eviction.
@@ -486,8 +535,25 @@ impl PrefixCache {
         prompt: &[i32],
         mtp: bool,
     ) -> Result<PrefixRestoreOutcome> {
+        self.restore_with_diagnostic_with_draft(cache, prompt, mtp, None)
+    }
+
+    /// Restore with optional [`BlockDraftIdentity`] matching for co-cached 5-layer draft KV.
+    pub fn restore_with_diagnostic_with_draft<C: PrefixSnapshot>(
+        &mut self,
+        cache: &mut C,
+        prompt: &[i32],
+        mtp: bool,
+        block_draft_id: Option<&BlockDraftIdentity>,
+    ) -> Result<PrefixRestoreOutcome> {
         let adapter_key = self.active_adapter().map(str::to_string);
-        self.restore_with_diagnostic_for_adapter(adapter_key.as_deref(), cache, prompt, mtp)
+        self.restore_with_diagnostic_for_adapter_with_draft(
+            adapter_key.as_deref(),
+            cache,
+            prompt,
+            mtp,
+            block_draft_id,
+        )
     }
 
     /// Adapter-isolated [`restore_with_diagnostic`](Self::restore_with_diagnostic): only cached
@@ -499,6 +565,18 @@ impl PrefixCache {
         cache: &mut C,
         prompt: &[i32],
         mtp: bool,
+    ) -> Result<PrefixRestoreOutcome> {
+        self.restore_with_diagnostic_for_adapter_with_draft(adapter_key, cache, prompt, mtp, None)
+    }
+
+    /// Adapter-isolated [`restore_with_diagnostic_with_draft`](Self::restore_with_diagnostic_with_draft).
+    pub fn restore_with_diagnostic_for_adapter_with_draft<C: PrefixSnapshot>(
+        &mut self,
+        adapter_key: Option<&str>,
+        cache: &mut C,
+        prompt: &[i32],
+        mtp: bool,
+        block_draft_id: Option<&BlockDraftIdentity>,
     ) -> Result<PrefixRestoreOutcome> {
         let started = Instant::now();
         let lookup =
@@ -524,10 +602,23 @@ impl PrefixCache {
             } if mtp => Some(head.clone()),
             _ => None,
         };
+        let block_draft = match (hit.state, block_draft_id) {
+            (
+                PrefixEntry::Hybrid {
+                    block_draft: Some(snap),
+                    ..
+                },
+                Some(expected_id),
+            ) if snap.identity == *expected_id && snap.next_position() == reused as i32 => {
+                Some((**snap).clone())
+            }
+            _ => None,
+        };
         Ok(PrefixRestoreOutcome {
             restored: Some(Restored {
                 reused,
                 mtp,
+                block_draft,
                 kind,
                 protected,
             }),
@@ -564,6 +655,31 @@ impl PrefixCache {
         boundary: Option<Boundary>,
         mtp: Option<MtpBoundary>,
     ) -> Result<()> {
+        let adapter_key = self.active_adapter().map(str::to_string);
+        self.store_for_adapter_with_draft(
+            adapter_key.as_deref(),
+            prompt,
+            generated,
+            cache,
+            boundary,
+            mtp,
+            None,
+        )
+    }
+
+    /// Adapter-isolated [`store`](Self::store) carrying an optional co-cached
+    /// [`BlockDraftPrefixSnapshot`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_for_adapter_with_draft<C: PrefixSnapshot>(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        generated: &[i32],
+        cache: &C,
+        boundary: Option<Boundary>,
+        mtp: Option<MtpBoundary>,
+        block_draft: Option<BlockDraftPrefixSnapshot>,
+    ) -> Result<()> {
         match C::REUSE {
             PrefixReuse::AnyPrefix => {
                 let mut tokens = prompt.to_vec();
@@ -571,7 +687,13 @@ impl PrefixCache {
                 tokens.truncate(cache.positions());
                 if !tokens.is_empty() {
                     let entry = cache.snapshot(tokens.len())?;
-                    let _ = self.insert_entry(tokens, entry, PrefixKind::Conversation, false);
+                    let _ = self.insert_entry_for_adapter(
+                        adapter_key,
+                        tokens,
+                        entry,
+                        PrefixKind::Conversation,
+                        false,
+                    );
                 }
             }
             PrefixReuse::WholeEntry => {
@@ -582,14 +704,23 @@ impl PrefixCache {
                     protected,
                 }) = boundary
                 {
+                    let mtp = mtp.filter(|m| m.len() == len);
+                    let draft = block_draft.filter(|d| d.next_position() == len as i32);
                     let entry = match entry {
                         PrefixEntry::Hybrid { state, .. } => PrefixEntry::Hybrid {
                             state,
-                            mtp: mtp.filter(|m| m.len() == len),
+                            mtp,
+                            block_draft: draft.map(Box::new),
                         },
                         kv => kv,
                     };
-                    let _ = self.insert_entry(prompt[..len].to_vec(), entry, kind, protected);
+                    let _ = self.insert_entry_respecting_tight_budget_for_adapter(
+                        adapter_key,
+                        prompt[..len].to_vec(),
+                        entry,
+                        kind,
+                        protected,
+                    );
                 }
             }
         }
@@ -638,6 +769,35 @@ impl PrefixCache {
         planned: &[PlannedBoundary],
         boundaries: Vec<Boundary>,
         mtp_captured: &[MtpBoundary],
+        promote_reused: Option<PlannedBoundary>,
+    ) -> Result<PrefixStoreOutcome> {
+        self.store_checkpoints_for_adapter_with_draft(
+            adapter_key,
+            prompt,
+            generated,
+            finish_reason,
+            cache,
+            planned,
+            boundaries,
+            mtp_captured,
+            &[],
+            promote_reused,
+        )
+    }
+
+    /// Adapter-isolated checkpoint store supporting co-cached 5-layer [`BlockDraftPrefixSnapshot`]s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_checkpoints_for_adapter_with_draft<C: PrefixSnapshot>(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        generated: &[i32],
+        finish_reason: crate::decode::FinishReason,
+        cache: &C,
+        planned: &[PlannedBoundary],
+        boundaries: Vec<Boundary>,
+        mtp_captured: &[MtpBoundary],
+        draft_captured: &[BlockDraftPrefixSnapshot],
         promote_reused: Option<PlannedBoundary>,
     ) -> Result<PrefixStoreOutcome> {
         if finish_reason == crate::decode::FinishReason::Cancelled {
@@ -716,93 +876,158 @@ impl PrefixCache {
                 }
             }
             PrefixReuse::WholeEntry => {
-                let mut protected_bounds = Vec::new();
-                let mut unprot_bounds = Vec::new();
-                for b in boundaries {
-                    if b.len > 0 && b.len <= prompt.len() {
-                        if b.protected {
-                            protected_bounds.push(b);
-                        } else {
-                            unprot_bounds.push(b);
-                        }
-                    }
-                }
-                protected_bounds.sort_by_key(|b| (b.kind.priority(), b.len));
-                unprot_bounds.sort_by_key(|b| (std::cmp::Reverse(b.kind.priority()), b.len));
-
-                for Boundary {
-                    len,
-                    entry,
-                    kind,
-                    protected,
-                } in protected_bounds
-                {
-                    if !promoted {
-                        if let Some(promo) = promote_reused {
-                            if promo.kind.priority() <= kind.priority() {
-                                self.try_promote_reused_for_adapter(
-                                    adapter_key,
-                                    prompt,
-                                    promo,
-                                    &mut outcome,
-                                );
-                                promoted = true;
-                            }
-                        }
-                    }
-                    let entry = match entry {
-                        PrefixEntry::Hybrid { state, .. } => PrefixEntry::Hybrid {
-                            state,
-                            mtp: mtp_captured.iter().find(|m| m.len() == len).cloned(),
-                        },
-                        kv => kv,
-                    };
-                    self.record_checkpoint_entry_for_adapter(
-                        adapter_key,
-                        prompt[..len].to_vec(),
-                        entry,
-                        kind,
-                        protected,
-                        &mut outcome,
-                    );
-                }
-                if !promoted {
-                    if let Some(promo) = promote_reused {
-                        self.try_promote_reused_for_adapter(
-                            adapter_key,
-                            prompt,
-                            promo,
-                            &mut outcome,
-                        );
-                    }
-                }
-                for Boundary {
-                    len,
-                    entry,
-                    kind,
-                    protected,
-                } in unprot_bounds
-                {
-                    let entry = match entry {
-                        PrefixEntry::Hybrid { state, .. } => PrefixEntry::Hybrid {
-                            state,
-                            mtp: mtp_captured.iter().find(|m| m.len() == len).cloned(),
-                        },
-                        kv => kv,
-                    };
-                    self.record_checkpoint_entry_for_adapter(
-                        adapter_key,
-                        prompt[..len].to_vec(),
-                        entry,
-                        kind,
-                        protected,
-                        &mut outcome,
-                    );
-                }
+                self.store_extracted_boundaries_for_adapter_with_draft(
+                    adapter_key,
+                    prompt,
+                    boundaries,
+                    mtp_captured,
+                    draft_captured,
+                    promote_reused,
+                    &mut outcome,
+                );
             }
         }
         outcome.capture_time = started.elapsed();
         Ok(outcome)
+    }
+
+    /// Store pre-extracted pure-text boundary snapshots (used for pre-vision multimodal prefix
+    /// storage so post-prefix vision tokens never enter the prefix cache).
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_boundary_snapshots_for_adapter_with_draft(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt_prefix: &[i32],
+        finish_reason: crate::decode::FinishReason,
+        boundaries: Vec<Boundary>,
+        mtp_captured: &[MtpBoundary],
+        draft_captured: &[BlockDraftPrefixSnapshot],
+        promote_reused: Option<PlannedBoundary>,
+    ) -> PrefixStoreOutcome {
+        if finish_reason == crate::decode::FinishReason::Cancelled {
+            return PrefixStoreOutcome {
+                fallbacks: vec![PREFIX_CANCELLED_NOT_STORED.to_string()],
+                ..PrefixStoreOutcome::default()
+            };
+        }
+        let started = Instant::now();
+        let mut outcome = PrefixStoreOutcome::default();
+        self.store_extracted_boundaries_for_adapter_with_draft(
+            adapter_key,
+            prompt_prefix,
+            boundaries,
+            mtp_captured,
+            draft_captured,
+            promote_reused,
+            &mut outcome,
+        );
+        outcome.capture_time = started.elapsed();
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_extracted_boundaries_for_adapter_with_draft(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        boundaries: Vec<Boundary>,
+        mtp_captured: &[MtpBoundary],
+        draft_captured: &[BlockDraftPrefixSnapshot],
+        promote_reused: Option<PlannedBoundary>,
+        outcome: &mut PrefixStoreOutcome,
+    ) {
+        let mut promoted = false;
+        let mut protected_bounds = Vec::new();
+        let mut unprot_bounds = Vec::new();
+        for b in boundaries {
+            if b.len > 0 && b.len <= prompt.len() {
+                if b.protected {
+                    protected_bounds.push(b);
+                } else {
+                    unprot_bounds.push(b);
+                }
+            }
+        }
+        protected_bounds.sort_by_key(|b| (b.kind.priority(), b.len));
+        unprot_bounds.sort_by_key(|b| (std::cmp::Reverse(b.kind.priority()), b.len));
+
+        for Boundary {
+            len,
+            entry,
+            kind,
+            protected,
+        } in protected_bounds
+        {
+            if !promoted {
+                if let Some(promo) = promote_reused {
+                    if promo.kind.priority() <= kind.priority() {
+                        self.try_promote_reused_for_adapter(adapter_key, prompt, promo, outcome);
+                        promoted = true;
+                    }
+                }
+            }
+            let entry = entry.with_block_draft(
+                draft_captured
+                    .iter()
+                    .find(|d| d.next_position() == len as i32)
+                    .cloned(),
+            );
+            let entry = match entry {
+                PrefixEntry::Hybrid {
+                    state, block_draft, ..
+                } => PrefixEntry::Hybrid {
+                    state,
+                    mtp: mtp_captured.iter().find(|m| m.len() == len).cloned(),
+                    block_draft,
+                },
+                kv => kv,
+            };
+            self.record_checkpoint_entry_for_adapter(
+                adapter_key,
+                prompt[..len].to_vec(),
+                entry,
+                kind,
+                protected,
+                outcome,
+            );
+        }
+        if !promoted {
+            if let Some(promo) = promote_reused {
+                self.try_promote_reused_for_adapter(adapter_key, prompt, promo, outcome);
+            }
+        }
+        for Boundary {
+            len,
+            entry,
+            kind,
+            protected,
+        } in unprot_bounds
+        {
+            let entry = entry.with_block_draft(
+                draft_captured
+                    .iter()
+                    .find(|d| d.next_position() == len as i32)
+                    .cloned(),
+            );
+            let entry = match entry {
+                PrefixEntry::Hybrid {
+                    state, block_draft, ..
+                } => PrefixEntry::Hybrid {
+                    state,
+                    mtp: mtp_captured.iter().find(|m| m.len() == len).cloned(),
+                    block_draft,
+                },
+                kv => kv,
+            };
+            self.record_checkpoint_entry_for_adapter(
+                adapter_key,
+                prompt[..len].to_vec(),
+                entry,
+                kind,
+                protected,
+                outcome,
+            );
+        }
     }
 
     /// Record a request's store outcome, including evictions committed before a snapshot failed.
@@ -835,11 +1060,16 @@ impl PrefixCache {
         protected: bool,
         outcome: &mut PrefixStoreOutcome,
     ) {
-        let bytes = entry.bytes();
-        let out = self.insert_entry_for_adapter(adapter_key, tokens, entry, kind, protected);
+        let (out, stored_bytes) = self.insert_entry_respecting_tight_budget_for_adapter(
+            adapter_key,
+            tokens,
+            entry,
+            kind,
+            protected,
+        );
         if out.stored {
             outcome.checkpoints_captured = outcome.checkpoints_captured.saturating_add(1);
-            outcome.captured_bytes = outcome.captured_bytes.saturating_add(bytes);
+            outcome.captured_bytes = outcome.captured_bytes.saturating_add(stored_bytes);
         }
         if out.evicted > 0 {
             outcome.evicted_entries = outcome.evicted_entries.saturating_add(out.evicted as u32);
@@ -864,6 +1094,38 @@ impl PrefixCache {
                 .fallbacks
                 .push(PREFIX_PROTECTED_PRESERVED.to_string());
         }
+    }
+
+    fn insert_entry_respecting_tight_budget_for_adapter(
+        &mut self,
+        adapter_key: Option<&str>,
+        tokens: Vec<i32>,
+        entry: PrefixEntry,
+        kind: PrefixKind,
+        protected: bool,
+    ) -> (core_llm::PrefixInsertOutcome, u64) {
+        if let Some(target_only) = entry.without_block_draft() {
+            let full_bytes = entry.bytes();
+            if full_bytes <= self.store.budget_bytes() {
+                let out = self.insert_entry_for_adapter(
+                    adapter_key,
+                    tokens.clone(),
+                    entry,
+                    kind,
+                    protected,
+                );
+                if out.stored {
+                    return (out, full_bytes);
+                }
+            }
+            let target_bytes = target_only.bytes();
+            let out =
+                self.insert_entry_for_adapter(adapter_key, tokens, target_only, kind, protected);
+            return (out, if out.stored { target_bytes } else { 0 });
+        }
+        let bytes = entry.bytes();
+        let out = self.insert_entry_for_adapter(adapter_key, tokens, entry, kind, protected);
+        (out, if out.stored { bytes } else { 0 })
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -904,6 +1166,7 @@ impl PrefixCache {
         }
     }
 
+    #[cfg(test)]
     fn insert_entry(
         &mut self,
         tokens: Vec<i32>,
@@ -1002,6 +1265,8 @@ pub struct PrefixPrefill {
     /// The MTP head's state at `reused`, for
     /// [`MtpProposer::resume_from`](super::MtpProposer::resume_from).
     pub mtp: Option<MtpBoundary>,
+    /// Co-cached 5-layer block-draft snapshot at `reused` when compatible.
+    pub block_draft: Option<BlockDraftPrefixSnapshot>,
     /// The primary snapshot at the requested boundary, for [`PrefixCache::store`].
     pub boundary: Option<Boundary>,
     /// All boundary snapshots captured during this prefill (SW-F356).
@@ -1070,9 +1335,9 @@ where
 {
     let restore_time = restore_outcome.restore_time;
     let proposer_skipped_longer = restore_outcome.proposer_skipped_longer;
-    let (reused, mtp, matched_kind) = match restore_outcome.restored {
-        Some(r) => (r.reused, r.mtp, Some(r.kind)),
-        None => (0, None, None),
+    let (reused, mtp, block_draft, matched_kind) = match restore_outcome.restored {
+        Some(r) => (r.reused, r.mtp, r.block_draft, Some(r.kind)),
+        None => (0, None, None, None),
     };
     if reused >= prompt.len() {
         return Err(Error::Msg(format!(
@@ -1137,6 +1402,7 @@ where
         reused,
         fed_tokens: prompt.len() - reused,
         mtp,
+        block_draft,
         boundary,
         boundaries,
         matched_kind,
@@ -1562,6 +1828,7 @@ mod tests {
                 PrefixEntry::Hybrid {
                     state: Qwen35PrefixState::dummy_for_test(4),
                     mtp: None,
+                    block_draft: None,
                 },
                 PrefixKind::SharedRoot,
                 true,
@@ -1571,6 +1838,7 @@ mod tests {
                 PrefixEntry::Hybrid {
                     state: Qwen35PrefixState::dummy_for_test(6),
                     mtp: None,
+                    block_draft: None,
                 },
                 PrefixKind::Document,
                 true,
@@ -1580,6 +1848,7 @@ mod tests {
                 PrefixEntry::Hybrid {
                     state: Qwen35PrefixState::dummy_for_test(8),
                     mtp: None,
+                    block_draft: None,
                 },
                 PrefixKind::MessageBoundary,
                 false,
@@ -1589,6 +1858,7 @@ mod tests {
                 PrefixEntry::Hybrid {
                     state: Qwen35PrefixState::dummy_for_test(10),
                     mtp: None,
+                    block_draft: None,
                 },
                 PrefixKind::Conversation,
                 false,
@@ -1598,6 +1868,7 @@ mod tests {
                 PrefixEntry::Hybrid {
                     state: Qwen35PrefixState::dummy_for_test(11),
                     mtp: None,
+                    block_draft: None,
                 },
                 PrefixKind::NearTail,
                 false,
@@ -1904,6 +2175,201 @@ mod tests {
             &cancel,
         );
         assert!(matches!(err, Err(Error::Canceled)));
+    }
+
+    #[test]
+    fn block_draft_prefix_snapshot_accounting_lru_tight_budget_and_identity_isolation() {
+        use core_llm::{BlockDraftFormat, BlockDraftPrecision};
+
+        struct DummyHybridTarget;
+        impl PrefixSnapshot for DummyHybridTarget {
+            const REUSE: PrefixReuse = PrefixReuse::WholeEntry;
+            fn snapshot(&self, _len: usize) -> Result<PrefixEntry> {
+                unreachable!()
+            }
+            fn restore(&mut self, entry: &PrefixEntry, len: usize) -> Result<()> {
+                assert_eq!(entry.positions(), len);
+                Ok(())
+            }
+            fn positions(&self) -> usize {
+                12
+            }
+        }
+
+        let target_only = PrefixEntry::Hybrid {
+            state: Qwen35PrefixState::dummy_for_test(4),
+            mtp: None,
+            block_draft: None,
+        };
+        let target_bytes = target_only.bytes();
+        let id_a = BlockDraftIdentity::for_test(11);
+        let id_b = BlockDraftIdentity::for_test(22);
+        let snap_a = BlockDraftPrefixSnapshot::dummy_for_test(id_a.clone(), 2, 2, 4, 16, 4);
+        let snap_bytes = snap_a.bytes();
+        assert!(snap_bytes > 0);
+        let combined = target_only.clone().with_block_draft(Some(snap_a.clone()));
+        assert_eq!(combined.bytes(), target_bytes + snap_bytes);
+
+        // 1. Exact byte accounting + LRU eviction within budget.
+        let budget = (target_bytes + snap_bytes) * 2 - 1;
+        let mut pc = PrefixCache::with_budget(budget);
+        let outcome = pc.store_boundary_snapshots_for_adapter_with_draft(
+            None,
+            &[1, 2, 3, 4],
+            crate::decode::FinishReason::StopToken,
+            vec![Boundary::new(
+                4,
+                target_only.clone(),
+                PrefixKind::Conversation,
+                false,
+            )],
+            &[],
+            std::slice::from_ref(&snap_a),
+            None,
+        );
+        assert_eq!(outcome.checkpoints_captured, 1);
+        assert_eq!(outcome.captured_bytes, target_bytes + snap_bytes);
+        assert_eq!(pc.resident_bytes(), target_bytes + snap_bytes);
+
+        let snap_a2 = BlockDraftPrefixSnapshot::dummy_for_test(id_a.clone(), 2, 2, 4, 16, 4);
+        let outcome2 = pc.store_boundary_snapshots_for_adapter_with_draft(
+            None,
+            &[5, 6, 7, 8],
+            crate::decode::FinishReason::StopToken,
+            vec![Boundary::new(
+                4,
+                target_only.clone(),
+                PrefixKind::Conversation,
+                false,
+            )],
+            &[],
+            std::slice::from_ref(&snap_a2),
+            None,
+        );
+        assert_eq!(outcome2.checkpoints_captured, 1);
+        assert!(outcome2.evicted_entries >= 1);
+        assert!(pc.resident_bytes() <= pc.budget_bytes());
+        assert!(!pc.contains_exact(&[1, 2, 3, 4]));
+        assert!(pc.contains_exact(&[5, 6, 7, 8]));
+
+        // 2. Identity mismatch & offset mismatch degrade gracefully to `block_draft: None`.
+        let mut t1 = DummyHybridTarget;
+        let mismatch = pc
+            .restore_with_diagnostic_with_draft(&mut t1, &[5, 6, 7, 8, 9], false, Some(&id_b))
+            .unwrap()
+            .restored
+            .expect("target still restores");
+        assert_eq!(mismatch.reused, 4);
+        assert!(mismatch.block_draft.is_none());
+
+        let mut t2 = DummyHybridTarget;
+        let matched = pc
+            .restore_with_diagnostic_with_draft(&mut t2, &[5, 6, 7, 8, 9], false, Some(&id_a))
+            .unwrap()
+            .restored
+            .expect("target restores");
+        assert_eq!(matched.block_draft.as_ref().unwrap().next_position(), 4);
+
+        // 3. Tight budget where combined entry won't fit, while target-only entry fits cleanly.
+        let mut tight = PrefixCache::with_budget(target_bytes + snap_bytes / 2);
+        let tight_out = tight.store_boundary_snapshots_for_adapter_with_draft(
+            None,
+            &[9, 10, 11, 12],
+            crate::decode::FinishReason::StopToken,
+            vec![Boundary::new(
+                4,
+                target_only.clone(),
+                PrefixKind::Conversation,
+                false,
+            )],
+            &[],
+            std::slice::from_ref(&snap_a),
+            None,
+        );
+        assert_eq!(tight_out.checkpoints_captured, 1);
+        assert_eq!(tight_out.captured_bytes, target_bytes);
+        assert_eq!(tight.resident_bytes(), target_bytes);
+        let mut t3 = DummyHybridTarget;
+        let restored_tight = tight
+            .restore_with_diagnostic_with_draft(&mut t3, &[9, 10, 11, 12, 13], false, Some(&id_a))
+            .unwrap()
+            .restored
+            .expect("target-only fallback restores");
+        assert!(restored_tight.block_draft.is_none());
+
+        // 4. StaticRing compaction & chronological order preservation across wrap-around without
+        // retaining capacity-sized ring buffers or graph handles.
+        let dflash = crate::models::block_draft::tests::tiny_draft(
+            BlockDraftFormat::DFlash2,
+            Some(BlockDraftPrecision::Q8),
+        );
+        let cfg = dflash.config();
+        let cap = cfg.context_rows().expect("tiny dflash2 sliding window");
+        assert_eq!(cap, 7);
+        let mut ring_ctx = crate::models::BlockDraftContext::new_ring(
+            cfg,
+            &candle_core::Device::Cpu,
+            candle_core::DType::F32,
+            0,
+        )
+        .unwrap();
+        let total_rows = cap + 3; // 10 rows -> wraps circular ring past cap!
+        let layers = cfg.num_hidden_layers;
+        let kvh = cfg.num_key_value_heads;
+        let hd = cfg.head_dim;
+        let make_side = |offset: f32| -> Vec<Tensor> {
+            (0..layers)
+                .map(|l| {
+                    let vals: Vec<f32> = (0..(kvh * total_rows * hd))
+                        .map(|i| offset + (l * 1000 + i) as f32 * 0.01)
+                        .collect();
+                    Tensor::from_vec(vals, (1, kvh, total_rows, hd), &candle_core::Device::Cpu)
+                        .unwrap()
+                })
+                .collect()
+        };
+        let keys_in = make_side(10.0);
+        let vals_in = make_side(200.0);
+        // Seed first `cap` rows, then append 3 more rows to wrap modular slot pointer.
+        let split_rows = |v: &[Tensor], start: usize, len: usize| -> Vec<Tensor> {
+            v.iter()
+                .map(|t| t.narrow(2, start, len).unwrap().contiguous().unwrap())
+                .collect()
+        };
+        ring_ctx
+            .seed_ring_rows_for_test(&split_rows(&keys_in, 0, cap), &split_rows(&vals_in, 0, cap))
+            .unwrap();
+        ring_ctx
+            .seed_ring_rows_for_test(&split_rows(&keys_in, cap, 3), &split_rows(&vals_in, cap, 3))
+            .unwrap();
+        assert_eq!(ring_ctx.rows(), cap);
+        assert_eq!(ring_ctx.next_position(), total_rows as i32);
+
+        let compacted = dflash.snapshot_context(&ring_ctx).unwrap();
+        assert_eq!(compacted.rows(), cap);
+        assert_eq!(compacted.next_position(), total_rows as i32);
+        assert_eq!(
+            compacted.bytes(),
+            dflash.snapshot_bytes_for_len(total_rows).unwrap()
+        );
+        assert!(compacted.bytes() <= ring_ctx.resident_bytes());
+        // Verify compact storage does NOT keep larger ring capacity alive.
+        assert_eq!(
+            crate::primitives::decode_cache::pinned_f32_elems(&compacted.keys[0]),
+            kvh * cap * hd
+        );
+        let dyn_restored = dflash.restore_context(&compacted).unwrap();
+        assert_eq!(dyn_restored.rows(), cap);
+        assert_eq!(dyn_restored.next_position(), total_rows as i32);
+        let orig_ring_tensors: Vec<Vec<f32>> = ring_ctx
+            .tensors()
+            .map(|t| t.flatten_all().unwrap().to_vec1::<f32>().unwrap())
+            .collect();
+        let dyn_tensors: Vec<Vec<f32>> = dyn_restored
+            .tensors()
+            .map(|t| t.flatten_all().unwrap().to_vec1::<f32>().unwrap())
+            .collect();
+        assert_eq!(orig_ring_tensors, dyn_tensors);
     }
 }
 
@@ -2875,6 +3341,7 @@ mod engine_tests {
                 PrefixEntry::Hybrid {
                     state: reference.clone(),
                     mtp: None,
+                    block_draft: None,
                 },
             ] {
                 let mut pc = PrefixCache::with_budget(1 << 30);
@@ -2919,5 +3386,300 @@ mod engine_tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::prefix::engine_tests::real_entries_are_evicted_least_recently_used_within_the_budget");
+    }
+
+    /// SW-7357 AC1 proof on Candle CPU: storing `(Qwen35PrefixState, BlockDraftPrefixSnapshot)`
+    /// at a boundary restores both target and 5-layer draft KV on prefix hit, matching cold
+    /// prefill logits and draft context (`<= 1e-4`) and greedy decode output across `DSpine` and
+    /// `DFlash2` (including long suffixes exceeding the sliding window).
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn a_block_draft_prefix_hit_resumes_kv_matching_cold_prefill() {
+        use core_llm::{BlockDraftFormat, BlockDraftPrecision};
+
+        use crate::decode::{BlockDraftProposer, TappedQwen35};
+        use crate::models::block_draft::tests::{tiny_draft, tiny_target};
+
+        let model = tiny_target();
+        let drafts = [
+            (
+                "dspine",
+                tiny_draft(BlockDraftFormat::DSpine, Some(BlockDraftPrecision::Q8)),
+            ),
+            (
+                "dflash2",
+                tiny_draft(BlockDraftFormat::DFlash2, Some(BlockDraftPrecision::Q8)),
+            ),
+        ];
+
+        let host = |t: &Tensor| {
+            t.to_dtype(candle_core::DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+        };
+        let close = |g: &[f32], w: &[f32], what: &str| {
+            assert_eq!(g.len(), w.len(), "{what} length mismatch");
+            let scale = w.iter().fold(1.0f32, |m, x| m.max(x.abs()));
+            let diff = g
+                .iter()
+                .zip(w)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(diff <= 1e-4 * scale, "{what} differs by {diff}");
+        };
+
+        let prefix = vec![3, 9, 4, 11, 5];
+        let p1 = [prefix.as_slice(), &[12, 13]].concat();
+        let p2_short = [prefix.as_slice(), &[8, 2]].concat();
+        let p2_long = [prefix.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]].concat();
+
+        for (label, draft) in &drafts {
+            let target = TappedQwen35::for_draft(&model, draft);
+            let mut pc = PrefixCache::with_budget(1 << 24);
+            let planned = [PlannedBoundary {
+                position: prefix.len(),
+                kind: PrefixKind::Conversation,
+                protected: false,
+            }];
+
+            // Turn 1: cold prefill p1 with boundary snapshot, warm & capture BlockDraftPrefixSnapshot.
+            let mut cache1 = target.new_cache_for(p1.len() + 12, 4).unwrap();
+            let out1 = PrefixRestoreOutcome {
+                restored: None,
+                proposer_skipped_longer: false,
+                restore_time: Duration::ZERO,
+            };
+            let pre1 = prefill_restored_with_plan(
+                &target,
+                &mut cache1,
+                out1,
+                &p1,
+                &planned,
+                true,
+                &CancelFlag::new(),
+            )
+            .unwrap();
+            let cap_lens1: Vec<usize> = pre1.boundaries.iter().map(Boundary::len).collect();
+            let mut prop1 = BlockDraftProposer::new(draft, &model).capture_at_many(&cap_lens1);
+            let run1 = generate_speculative(
+                &target,
+                &mut prop1,
+                SpeculativePrompt::Prefilled {
+                    cache: &mut cache1,
+                    logits: pre1.logits,
+                    hidden: pre1.hidden,
+                    history: &p1,
+                    position_delta: 0,
+                    warm_proposer: true,
+                },
+                &greedy(4),
+                2,
+                &CancelFlag::new(),
+                &mut |_| {},
+                None,
+            )
+            .unwrap();
+            let draft_snaps1 = prop1.take_captured_all();
+            assert_eq!(draft_snaps1.len(), 1, "{label}: captured draft snapshot");
+            assert_eq!(draft_snaps1[0].next_position(), prefix.len() as i32);
+            let snap_bytes = draft_snaps1[0].bytes();
+            assert!(snap_bytes > 0);
+            pc.store_checkpoints_for_adapter_with_draft(
+                None,
+                &p1,
+                &run1.output.tokens,
+                run1.output.finish_reason,
+                &cache1,
+                &planned,
+                pre1.boundaries,
+                &[],
+                &draft_snaps1,
+                None,
+            )
+            .unwrap();
+            assert!(pc.resident_bytes() > snap_bytes);
+            assert!(pc.resident_bytes() <= pc.budget_bytes());
+
+            // Turn 2a (`p2_short`, suffix <= draft window): compare logits, draft KV, and greedy decode.
+            let mut cold_c = target.new_cache_for(p2_short.len() + 12, 4).unwrap();
+            let cold_step = target
+                .forward_step(
+                    &mut cold_c,
+                    StepRequest::last(&p2_short).with_hidden(true).as_prefill(),
+                )
+                .unwrap();
+            let mut cold_warm = BlockDraftProposer::new(draft, &model);
+            cold_warm
+                .warm(&p2_short, cold_step.hidden.as_ref())
+                .unwrap();
+            let mut cold_prop = BlockDraftProposer::new(draft, &model);
+            let cold_run = generate_speculative(
+                &target,
+                &mut cold_prop,
+                SpeculativePrompt::Tokens(&p2_short),
+                &greedy(6),
+                2,
+                &CancelFlag::new(),
+                &mut |_| {},
+                None,
+            )
+            .unwrap();
+
+            let mut cache2 = target.new_cache_for(p2_short.len() + 12, 4).unwrap();
+            let restore2 = pc
+                .restore_with_diagnostic_with_draft(
+                    &mut cache2,
+                    &p2_short,
+                    false,
+                    Some(draft.identity()),
+                )
+                .unwrap();
+            let pre2 = prefill_restored_with_plan(
+                &target,
+                &mut cache2,
+                restore2,
+                &p2_short,
+                &[],
+                true,
+                &CancelFlag::new(),
+            )
+            .unwrap();
+            assert_eq!(pre2.reused, prefix.len(), "{label}: reused prefix len");
+            close(
+                &host(&pre2.logits),
+                &host(&cold_step.logits),
+                &format!("{label}: post-prefill logits"),
+            );
+            let resumed_snap = pre2
+                .block_draft
+                .as_ref()
+                .expect("restored block_draft snapshot");
+            let resumed_ctx = draft.restore_context(resumed_snap).unwrap();
+            assert_eq!(resumed_ctx.next_position(), prefix.len() as i32);
+
+            let mut warm_prop =
+                BlockDraftProposer::new(draft, &model).resume_from(Some(resumed_ctx));
+            warm_prop.warm(&p2_short, pre2.hidden.as_ref()).unwrap();
+            let cold_ctx = cold_warm.context().expect("cold draft ctx");
+            let warm_ctx = warm_prop.context().expect("warm draft ctx");
+            assert_eq!(warm_ctx.next_position(), cold_ctx.next_position());
+            assert_eq!(warm_ctx.rows(), cold_ctx.rows());
+            for (k, (ga, wa)) in warm_ctx.tensors().zip(cold_ctx.tensors()).enumerate() {
+                close(&host(ga), &host(wa), &format!("{label}: resumed kv[{k}]"));
+            }
+
+            let mut cache2b = target.new_cache_for(p2_short.len() + 12, 4).unwrap();
+            let restore2b = pc
+                .restore_with_diagnostic_with_draft(
+                    &mut cache2b,
+                    &p2_short,
+                    false,
+                    Some(draft.identity()),
+                )
+                .unwrap();
+            let pre2b = prefill_restored_with_plan(
+                &target,
+                &mut cache2b,
+                restore2b,
+                &p2_short,
+                &[],
+                true,
+                &CancelFlag::new(),
+            )
+            .unwrap();
+            let ctx2b = draft
+                .restore_context(pre2b.block_draft.as_ref().unwrap())
+                .unwrap();
+            let mut prop2b = BlockDraftProposer::new(draft, &model).resume_from(Some(ctx2b));
+            let warm_run = generate_speculative(
+                &target,
+                &mut prop2b,
+                SpeculativePrompt::Prefilled {
+                    cache: &mut cache2b,
+                    logits: pre2b.logits,
+                    hidden: pre2b.hidden,
+                    history: &p2_short,
+                    position_delta: 0,
+                    warm_proposer: true,
+                },
+                &greedy(6),
+                2,
+                &CancelFlag::new(),
+                &mut |_| {},
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                warm_run.output.tokens, cold_run.output.tokens,
+                "{label}: short output"
+            );
+            assert!(prop2b.draft_forwards > 0);
+
+            // Turn 2b (`p2_long`, suffix > draft window): falls back to clean sliding-window tail.
+            let mut cold_long_prop = BlockDraftProposer::new(draft, &model);
+            let cold_long = generate_speculative(
+                &target,
+                &mut cold_long_prop,
+                SpeculativePrompt::Tokens(&p2_long),
+                &greedy(6),
+                2,
+                &CancelFlag::new(),
+                &mut |_| {},
+                None,
+            )
+            .unwrap();
+            let mut cache3 = target.new_cache_for(p2_long.len() + 12, 4).unwrap();
+            let restore3 = pc
+                .restore_with_diagnostic_with_draft(
+                    &mut cache3,
+                    &p2_long,
+                    false,
+                    Some(draft.identity()),
+                )
+                .unwrap();
+            let pre3 = prefill_restored_with_plan(
+                &target,
+                &mut cache3,
+                restore3,
+                &p2_long,
+                &[],
+                true,
+                &CancelFlag::new(),
+            )
+            .unwrap();
+            assert_eq!(pre3.reused, prefix.len());
+            let ctx3 = draft
+                .restore_context(pre3.block_draft.as_ref().unwrap())
+                .unwrap();
+            let mut prop3 = BlockDraftProposer::new(draft, &model).resume_from(Some(ctx3));
+            let warm_long = generate_speculative(
+                &target,
+                &mut prop3,
+                SpeculativePrompt::Prefilled {
+                    cache: &mut cache3,
+                    logits: pre3.logits,
+                    hidden: pre3.hidden,
+                    history: &p2_long,
+                    position_delta: 0,
+                    warm_proposer: true,
+                },
+                &greedy(6),
+                2,
+                &CancelFlag::new(),
+                &mut |_| {},
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                warm_long.output.tokens, cold_long.output.tokens,
+                "{label}: long output"
+            );
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::prefix::engine_tests::a_block_draft_prefix_hit_resumes_kv_matching_cold_prefill");
     }
 }

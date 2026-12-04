@@ -327,6 +327,66 @@ pub fn prefix_path_before_lookup(
     }
 }
 
+/// Strictly pre-vision text-prefix split index in `ids` (`0` when a vision token sits at index
+/// `0`, or `ids.len()` when no vision token is present).
+///
+/// Stops strictly before the first `<|vision_start|>` (`vision_start_token_id`),
+/// `<|image_pad|>` (`image_token_id`), or `<|video_pad|>` (`video_token_id`) so the leading span
+/// `[0..split)` is pure text tokens with 1-D sequential positions before any multimodal run.
+pub fn pre_vision_split_point(
+    ids: &[i32],
+    vision_start_token_id: Option<i32>,
+    image_token_id: i32,
+    video_token_id: i32,
+) -> usize {
+    ids.iter()
+        .position(|&id| {
+            id == image_token_id
+                || id == video_token_id
+                || vision_start_token_id.is_some_and(|vs| id == vs)
+        })
+        .unwrap_or(ids.len())
+}
+
+/// Slice of `ids` passed to [`PrefixStore`] lookup for a pre-vision prefix of length
+/// `pre_vision_len`.
+///
+/// Includes the single token at `pre_vision_len` as a query sentinel because [`PrefixStore`] caps
+/// matches at `prompt.len().saturating_sub(1)`, allowing an exact `pre_vision_len`-token prefix to
+/// match without ever reusing past `pre_vision_len`. Returns `None` when `pre_vision_len == 0`
+/// or `pre_vision_len >= ids.len()`.
+pub fn pre_vision_lookup_key(ids: &[i32], pre_vision_len: usize) -> Option<&[i32]> {
+    (pre_vision_len > 0 && pre_vision_len < ids.len()).then(|| &ids[..=pre_vision_len])
+}
+
+/// Verify M-RoPE 1-D sequential invariance and zero visual/DeepStack injections on
+/// `0..pre_vision_len` before admitting a multimodal pre-vision prefix cache hit or store.
+///
+/// Every position `i` in `0..pre_vision_len` must satisfy `t[i] == i && h[i] == i && w[i] == i`
+/// and `!visual_pos_mask[i]`, with `0 < pre_vision_len < expanded_ids.len()`.
+pub fn valid_pre_vision_mrope_prefix(
+    pre_vision_len: usize,
+    expanded_ids: &[i32],
+    t: &[i32],
+    h: &[i32],
+    w: &[i32],
+    visual_pos_mask: &[bool],
+) -> bool {
+    if pre_vision_len == 0
+        || pre_vision_len >= expanded_ids.len()
+        || t.len() != expanded_ids.len()
+        || h.len() != expanded_ids.len()
+        || w.len() != expanded_ids.len()
+        || visual_pos_mask.len() != expanded_ids.len()
+    {
+        return false;
+    }
+    (0..pre_vision_len).all(|i| {
+        !visual_pos_mask[i]
+            && i32::try_from(i).is_ok_and(|pos| t[i] == pos && h[i] == pos && w[i] == pos)
+    })
+}
+
 /// Maximum boundary checkpoints planned/captured for a single request (feature SW-F356).
 pub const MAX_CHECKPOINTS_PER_REQUEST: usize = 4;
 
@@ -3636,5 +3696,81 @@ mod tests {
                 .id,
             padded_a_id
         );
+    }
+
+    #[test]
+    fn pre_vision_split_and_mrope_guard_enforce_strict_invariants() {
+        const VS: i32 = 151_652;
+        const IMG: i32 = 151_655;
+        const VID: i32 = 151_656;
+
+        // Stops strictly before `<|vision_start|>` when present; falls back to image/video pads.
+        let ids = vec![10, 11, 12, VS, IMG, 99];
+        assert_eq!(pre_vision_split_point(&ids, Some(VS), IMG, VID), 3);
+        assert_eq!(pre_vision_split_point(&ids, None, IMG, VID), 4);
+        assert_eq!(
+            pre_vision_split_point(&[10, 11, VID, 99], Some(VS), IMG, VID),
+            2
+        );
+        // Image-at-index-0 returns 0 cleanly and lookup key rejects it.
+        assert_eq!(
+            pre_vision_split_point(&[VS, IMG, 10], Some(VS), IMG, VID),
+            0
+        );
+        assert_eq!(pre_vision_lookup_key(&[VS, IMG, 10], 0), None);
+        // No vision token returns `ids.len()` cleanly; lookup key rejects full length.
+        assert_eq!(pre_vision_split_point(&[1, 2, 3], Some(VS), IMG, VID), 3);
+        assert_eq!(pre_vision_lookup_key(&[1, 2, 3], 3), None);
+        assert_eq!(pre_vision_lookup_key(&ids, 3), Some(&[10, 11, 12, VS][..]));
+
+        // Valid 1-D sequential pre-vision span before vision run.
+        let expanded = vec![10, 11, 12, VS, IMG, IMG, IMG, 99];
+        let t = vec![0, 1, 2, 3, 4, 4, 5, 6];
+        let h = vec![0, 1, 2, 3, 4, 4, 5, 6];
+        let w = vec![0, 1, 2, 3, 4, 5, 4, 6];
+        let mask = vec![false, false, false, false, true, true, true, false];
+        assert!(valid_pre_vision_mrope_prefix(
+            3, &expanded, &t, &h, &w, &mask
+        ));
+        // Length 0 or >= expanded_ids.len() rejected.
+        assert!(!valid_pre_vision_mrope_prefix(
+            0, &expanded, &t, &h, &w, &mask
+        ));
+        assert!(!valid_pre_vision_mrope_prefix(
+            expanded.len(),
+            &expanded,
+            &t,
+            &h,
+            &w,
+            &mask
+        ));
+        // Non-sequential M-RoPE inside 0..pre_vision_len rejected.
+        for bad in [
+            {
+                let mut v = t.clone();
+                v[2] = 9;
+                (v, h.clone(), w.clone())
+            },
+            {
+                let mut v = h.clone();
+                v[1] = 0;
+                (t.clone(), v, w.clone())
+            },
+            {
+                let mut v = w.clone();
+                v[0] = 1;
+                (t.clone(), h.clone(), v)
+            },
+        ] {
+            assert!(!valid_pre_vision_mrope_prefix(
+                3, &expanded, &bad.0, &bad.1, &bad.2, &mask
+            ));
+        }
+        // Any visual token (visual_pos_mask[i] == true) inside 0..pre_vision_len rejected.
+        let mut bad_mask = mask.clone();
+        bad_mask[1] = true;
+        assert!(!valid_pre_vision_mrope_prefix(
+            3, &expanded, &t, &h, &w, &bad_mask
+        ));
     }
 }

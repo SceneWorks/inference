@@ -19,7 +19,9 @@ pub mod siglip;
 pub mod starcoder2;
 pub mod starvector_vision;
 
-pub use block_draft::{BlockDraft, BlockDraftContext};
+pub use block_draft::{
+    BlockDraft, BlockDraftContext, BlockDraftIdentity, BlockDraftPrefixSnapshot,
+};
 pub use dflash2::DFlash2Draft;
 pub use dspine::{DSpineBlock, DSpineDraft};
 pub use gemma4_mm::{

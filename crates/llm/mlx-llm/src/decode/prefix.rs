@@ -49,7 +49,7 @@ use crate::decode::stream::{
     GenerationOutput, ObservedCache, StreamEvent,
 };
 use crate::error::{Error, Result};
-use crate::models::{CausalLm, Qwen35Cache};
+use crate::models::{BlockDraftIdentity, BlockDraftPrefixSnapshot, CausalLm, Qwen35Cache};
 use crate::primitives::input_ids;
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache};
 use crate::primitives::sampler::SplitMix64;
@@ -65,13 +65,16 @@ pub use core_llm::PrefixStats;
 pub enum PrefixEntry {
     /// A softmax decoder's KV cache after a request, reused by any leading run.
     Kv(ContiguousKvCache),
-    /// The Qwen3.5/3.6 hybrid's whole cache at a prefill boundary, plus the MTP head's state there
-    /// when the request that stored it ran the head.
+    /// The Qwen3.5/3.6 hybrid's whole cache at a prefill boundary, plus the MTP head's state and
+    /// optional block-draft KV snapshot there when captured.
     Hybrid {
         /// The target cache (attention KV and every linear layer's recurrent state).
         cache: Qwen35Cache,
         /// The MTP head at the same boundary.
         mtp: Option<MtpBoundary>,
+        /// The 5-layer block-draft KV snapshot at the same boundary (boxed so `Hybrid` matches
+        /// `Kv`'s inline variant size).
+        block_draft: Option<Box<BlockDraftPrefixSnapshot>>,
     },
 }
 
@@ -88,9 +91,43 @@ impl PrefixEntry {
     fn bytes(&self) -> u64 {
         match self {
             PrefixEntry::Kv(c) => c.bytes(),
-            PrefixEntry::Hybrid { cache, mtp } => {
-                cache.bytes() + mtp.as_ref().map_or(0, MtpBoundary::bytes)
+            PrefixEntry::Hybrid {
+                cache,
+                mtp,
+                block_draft,
+            } => {
+                cache.bytes()
+                    + mtp.as_ref().map_or(0, MtpBoundary::bytes)
+                    + block_draft
+                        .as_deref()
+                        .map_or(0, BlockDraftPrefixSnapshot::bytes)
             }
+        }
+    }
+
+    fn with_block_draft(self, block_draft: Option<BlockDraftPrefixSnapshot>) -> Self {
+        match self {
+            PrefixEntry::Hybrid { cache, mtp, .. } => PrefixEntry::Hybrid {
+                cache,
+                mtp,
+                block_draft: block_draft.map(Box::new),
+            },
+            kv => kv,
+        }
+    }
+
+    fn without_block_draft(&self) -> Option<Self> {
+        match self {
+            PrefixEntry::Hybrid {
+                cache,
+                mtp,
+                block_draft: Some(_),
+            } => Some(PrefixEntry::Hybrid {
+                cache: cache.clone(),
+                mtp: mtp.clone(),
+                block_draft: None,
+            }),
+            _ => None,
         }
     }
 
@@ -192,7 +229,11 @@ impl PrefixSnapshot for Qwen35Cache {
         // store (charged, and handed to every restore, as if it were live state).
         self.discard_checkpoints();
         self.clear_kv_events();
-        PrefixEntry::Hybrid { cache: self, mtp }
+        PrefixEntry::Hybrid {
+            cache: self,
+            mtp,
+            block_draft: None,
+        }
     }
 
     fn positions(&self) -> usize {
@@ -231,6 +272,8 @@ pub struct Restored<C> {
     pub reused: usize,
     /// The MTP head's state at `reused` (only when the lookup asked for it).
     pub mtp: Option<MtpBoundary>,
+    /// Co-cached block-draft KV snapshot at `reused` (only when compatible with the active draft).
+    pub block_draft: Option<BlockDraftPrefixSnapshot>,
     /// Semantic kind of the matched entry.
     pub kind: PrefixKind,
     /// Whether the matched entry is protected against unprotected eviction.
@@ -467,8 +510,23 @@ impl PrefixCache {
         prompt: &[i32],
         mtp: bool,
     ) -> Result<PrefixRestoreOutcome<C>> {
+        self.restore_with_diagnostic_with_draft(prompt, mtp, None)
+    }
+
+    /// Restore with optional [`BlockDraftIdentity`] matching for co-cached 5-layer draft KV.
+    pub fn restore_with_diagnostic_with_draft<C: PrefixSnapshot>(
+        &mut self,
+        prompt: &[i32],
+        mtp: bool,
+        block_draft_id: Option<&BlockDraftIdentity>,
+    ) -> Result<PrefixRestoreOutcome<C>> {
         let active = self.store.active_adapter().map(str::to_owned);
-        self.restore_with_diagnostic_for_adapter(active.as_deref(), prompt, mtp)
+        self.restore_with_diagnostic_for_adapter_with_draft(
+            active.as_deref(),
+            prompt,
+            mtp,
+            block_draft_id,
+        )
     }
 
     /// Adapter-isolated [`Self::restore_with_diagnostic`].
@@ -477,6 +535,17 @@ impl PrefixCache {
         adapter_key: Option<&str>,
         prompt: &[i32],
         mtp: bool,
+    ) -> Result<PrefixRestoreOutcome<C>> {
+        self.restore_with_diagnostic_for_adapter_with_draft(adapter_key, prompt, mtp, None)
+    }
+
+    /// Adapter-isolated [`Self::restore_with_diagnostic_with_draft`].
+    pub fn restore_with_diagnostic_for_adapter_with_draft<C: PrefixSnapshot>(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        mtp: bool,
+        block_draft_id: Option<&BlockDraftIdentity>,
     ) -> Result<PrefixRestoreOutcome<C>> {
         let started = Instant::now();
         let lookup =
@@ -502,11 +571,24 @@ impl PrefixCache {
             } if mtp => Some(head.clone()),
             _ => None,
         };
+        let block_draft = match (hit.state, block_draft_id) {
+            (
+                PrefixEntry::Hybrid {
+                    block_draft: Some(snap),
+                    ..
+                },
+                Some(expected_id),
+            ) if snap.identity == *expected_id && snap.next_position() == reused as i32 => {
+                Some((**snap).clone())
+            }
+            _ => None,
+        };
         Ok(PrefixRestoreOutcome {
             restored: Some(Restored {
                 cache,
                 reused,
                 mtp,
+                block_draft,
                 kind,
                 protected,
             }),
@@ -568,6 +650,29 @@ impl PrefixCache {
         boundary: Option<Boundary<C>>,
         mtp: Option<MtpBoundary>,
     ) {
+        self.store_for_adapter_with_draft(
+            adapter_key,
+            prompt,
+            generated,
+            cache,
+            boundary,
+            mtp,
+            None,
+        );
+    }
+
+    /// Adapter-isolated [`Self::store`] carrying an optional co-cached block-draft snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_for_adapter_with_draft<C: PrefixSnapshot>(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        generated: &[i32],
+        cache: C,
+        boundary: Option<Boundary<C>>,
+        mtp: Option<MtpBoundary>,
+        block_draft: Option<BlockDraftPrefixSnapshot>,
+    ) {
         match C::REUSE {
             PrefixReuse::AnyPrefix => {
                 let mut tokens = prompt.to_vec();
@@ -590,13 +695,18 @@ impl PrefixCache {
                 }) = boundary
                 {
                     let mtp = mtp.filter(|m| m.len() == len);
-                    self.insert_with_meta_for_adapter(
+                    let draft = block_draft.filter(|d| d.next_position() == len as i32);
+                    let entry = cache.into_entry(mtp).with_block_draft(draft);
+                    let (out, _) = self.insert_entry_respecting_tight_budget_for_adapter(
                         adapter_key,
                         prompt[..len].to_vec(),
-                        cache.into_entry(mtp),
+                        entry,
                         kind,
                         protected,
                     );
+                    if out.evicted > 0 {
+                        mlx_rs::memory::clear_cache();
+                    }
                 }
             }
         }
@@ -659,6 +769,33 @@ impl PrefixCache {
         planned: &[PlannedBoundary],
         boundaries: Vec<Boundary<C>>,
         mtp_captured: &[MtpBoundary],
+        promote_reused: Option<PlannedBoundary>,
+    ) -> Result<PrefixStoreOutcome> {
+        self.store_run_with_checkpoints_for_adapter_with_draft(
+            adapter_key,
+            prompt,
+            run,
+            cache,
+            planned,
+            boundaries,
+            mtp_captured,
+            &[],
+            promote_reused,
+        )
+    }
+
+    /// Adapter-isolated checkpoint store supporting co-cached 5-layer [`BlockDraftPrefixSnapshot`]s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_run_with_checkpoints_for_adapter_with_draft<C: PrefixSnapshot>(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        run: &SpeculativeRun,
+        cache: C,
+        planned: &[PlannedBoundary],
+        boundaries: Vec<Boundary<C>>,
+        mtp_captured: &[MtpBoundary],
+        draft_captured: &[BlockDraftPrefixSnapshot],
         promote_reused: Option<PlannedBoundary>,
     ) -> Result<PrefixStoreOutcome> {
         if run.output.finish_reason == crate::decode::FinishReason::Cancelled {
@@ -742,77 +879,15 @@ impl PrefixCache {
                 }
             }
             PrefixReuse::WholeEntry => {
-                let mut protected_bounds = Vec::new();
-                let mut unprot_bounds = Vec::new();
-                for b in boundaries {
-                    if b.len > 0 && b.len <= prompt.len() {
-                        if b.protected {
-                            protected_bounds.push(b);
-                        } else {
-                            unprot_bounds.push(b);
-                        }
-                    }
-                }
-                protected_bounds.sort_by_key(|b| (b.kind.priority(), b.len));
-                unprot_bounds.sort_by_key(|b| (std::cmp::Reverse(b.kind.priority()), b.len));
-
-                for Boundary {
-                    len,
-                    cache,
-                    kind,
-                    protected,
-                } in protected_bounds
-                {
-                    if !promoted {
-                        if let Some(promo) = promote_reused {
-                            if promo.kind.priority() <= kind.priority() {
-                                self.try_promote_reused_for_adapter(
-                                    adapter_key,
-                                    prompt,
-                                    promo,
-                                    &mut outcome,
-                                );
-                                promoted = true;
-                            }
-                        }
-                    }
-                    let mtp = mtp_captured.iter().find(|m| m.len() == len).cloned();
-                    any_evicted |= self.record_checkpoint_entry_for_adapter(
-                        adapter_key,
-                        prompt[..len].to_vec(),
-                        cache.into_entry(mtp),
-                        kind,
-                        protected,
-                        &mut outcome,
-                    );
-                }
-                if !promoted {
-                    if let Some(promo) = promote_reused {
-                        self.try_promote_reused_for_adapter(
-                            adapter_key,
-                            prompt,
-                            promo,
-                            &mut outcome,
-                        );
-                    }
-                }
-                for Boundary {
-                    len,
-                    cache,
-                    kind,
-                    protected,
-                } in unprot_bounds
-                {
-                    let mtp = mtp_captured.iter().find(|m| m.len() == len).cloned();
-                    any_evicted |= self.record_checkpoint_entry_for_adapter(
-                        adapter_key,
-                        prompt[..len].to_vec(),
-                        cache.into_entry(mtp),
-                        kind,
-                        protected,
-                        &mut outcome,
-                    );
-                }
+                any_evicted |= self.store_extracted_boundaries_for_adapter_with_draft(
+                    adapter_key,
+                    prompt,
+                    boundaries,
+                    mtp_captured,
+                    draft_captured,
+                    promote_reused,
+                    &mut outcome,
+                );
             }
         }
         if any_evicted {
@@ -820,6 +895,128 @@ impl PrefixCache {
         }
         outcome.capture_time = started.elapsed();
         Ok(outcome)
+    }
+
+    /// Store pre-extracted pure-text boundary snapshots (used for pre-vision multimodal prefix
+    /// storage so post-prefix vision tokens never enter the prefix cache).
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_boundary_snapshots_for_adapter_with_draft<C: PrefixSnapshot>(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt_prefix: &[i32],
+        finish_reason: crate::decode::FinishReason,
+        boundaries: Vec<Boundary<C>>,
+        mtp_captured: &[MtpBoundary],
+        draft_captured: &[BlockDraftPrefixSnapshot],
+        promote_reused: Option<PlannedBoundary>,
+    ) -> PrefixStoreOutcome {
+        if finish_reason == crate::decode::FinishReason::Cancelled {
+            return PrefixStoreOutcome {
+                fallbacks: vec![PREFIX_CANCELLED_NOT_STORED.to_string()],
+                ..PrefixStoreOutcome::default()
+            };
+        }
+        let started = Instant::now();
+        let mut outcome = PrefixStoreOutcome::default();
+        let any_evicted = self.store_extracted_boundaries_for_adapter_with_draft(
+            adapter_key,
+            prompt_prefix,
+            boundaries,
+            mtp_captured,
+            draft_captured,
+            promote_reused,
+            &mut outcome,
+        );
+        if any_evicted {
+            mlx_rs::memory::clear_cache();
+        }
+        outcome.capture_time = started.elapsed();
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_extracted_boundaries_for_adapter_with_draft<C: PrefixSnapshot>(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        boundaries: Vec<Boundary<C>>,
+        mtp_captured: &[MtpBoundary],
+        draft_captured: &[BlockDraftPrefixSnapshot],
+        promote_reused: Option<PlannedBoundary>,
+        outcome: &mut PrefixStoreOutcome,
+    ) -> bool {
+        let mut any_evicted = false;
+        let mut promoted = false;
+        let mut protected_bounds = Vec::new();
+        let mut unprot_bounds = Vec::new();
+        for b in boundaries {
+            if b.len > 0 && b.len <= prompt.len() {
+                if b.protected {
+                    protected_bounds.push(b);
+                } else {
+                    unprot_bounds.push(b);
+                }
+            }
+        }
+        protected_bounds.sort_by_key(|b| (b.kind.priority(), b.len));
+        unprot_bounds.sort_by_key(|b| (std::cmp::Reverse(b.kind.priority()), b.len));
+
+        for Boundary {
+            len,
+            cache,
+            kind,
+            protected,
+        } in protected_bounds
+        {
+            if !promoted {
+                if let Some(promo) = promote_reused {
+                    if promo.kind.priority() <= kind.priority() {
+                        self.try_promote_reused_for_adapter(adapter_key, prompt, promo, outcome);
+                        promoted = true;
+                    }
+                }
+            }
+            let mtp = mtp_captured.iter().find(|m| m.len() == len).cloned();
+            let draft = draft_captured
+                .iter()
+                .find(|d| d.next_position() == len as i32)
+                .cloned();
+            any_evicted |= self.record_checkpoint_entry_for_adapter(
+                adapter_key,
+                prompt[..len].to_vec(),
+                cache.into_entry(mtp).with_block_draft(draft),
+                kind,
+                protected,
+                outcome,
+            );
+        }
+        if !promoted {
+            if let Some(promo) = promote_reused {
+                self.try_promote_reused_for_adapter(adapter_key, prompt, promo, outcome);
+            }
+        }
+        for Boundary {
+            len,
+            cache,
+            kind,
+            protected,
+        } in unprot_bounds
+        {
+            let mtp = mtp_captured.iter().find(|m| m.len() == len).cloned();
+            let draft = draft_captured
+                .iter()
+                .find(|d| d.next_position() == len as i32)
+                .cloned();
+            any_evicted |= self.record_checkpoint_entry_for_adapter(
+                adapter_key,
+                prompt[..len].to_vec(),
+                cache.into_entry(mtp).with_block_draft(draft),
+                kind,
+                protected,
+                outcome,
+            );
+        }
+        any_evicted
     }
 
     fn record_checkpoint_entry_for_adapter(
@@ -831,11 +1028,16 @@ impl PrefixCache {
         protected: bool,
         outcome: &mut PrefixStoreOutcome,
     ) -> bool {
-        let bytes = entry.bytes();
-        let out = self.insert_entry_for_adapter(adapter_key, tokens, entry, kind, protected);
+        let (out, stored_bytes) = self.insert_entry_respecting_tight_budget_for_adapter(
+            adapter_key,
+            tokens,
+            entry,
+            kind,
+            protected,
+        );
         if out.stored {
             outcome.checkpoints_captured = outcome.checkpoints_captured.saturating_add(1);
-            outcome.captured_bytes = outcome.captured_bytes.saturating_add(bytes);
+            outcome.captured_bytes = outcome.captured_bytes.saturating_add(stored_bytes);
         }
         if out.evicted > 0 {
             outcome.evicted_entries = outcome.evicted_entries.saturating_add(out.evicted as u32);
@@ -861,6 +1063,38 @@ impl PrefixCache {
                 .push(PREFIX_PROTECTED_PRESERVED.to_string());
         }
         out.evicted > 0
+    }
+
+    fn insert_entry_respecting_tight_budget_for_adapter(
+        &mut self,
+        adapter_key: Option<&str>,
+        tokens: Vec<i32>,
+        entry: PrefixEntry,
+        kind: PrefixKind,
+        protected: bool,
+    ) -> (core_llm::PrefixInsertOutcome, u64) {
+        if let Some(target_only) = entry.without_block_draft() {
+            let full_bytes = entry.bytes();
+            if full_bytes <= self.store.budget_bytes() {
+                let out = self.insert_entry_for_adapter(
+                    adapter_key,
+                    tokens.clone(),
+                    entry,
+                    kind,
+                    protected,
+                );
+                if out.stored {
+                    return (out, full_bytes);
+                }
+            }
+            let target_bytes = target_only.bytes();
+            let out =
+                self.insert_entry_for_adapter(adapter_key, tokens, target_only, kind, protected);
+            return (out, if out.stored { target_bytes } else { 0 });
+        }
+        let bytes = entry.bytes();
+        let out = self.insert_entry_for_adapter(adapter_key, tokens, entry, kind, protected);
+        (out, if out.stored { bytes } else { 0 })
     }
 
     fn try_promote_reused_for_adapter(
@@ -1017,6 +1251,8 @@ pub struct PrefixPrefill<C> {
     /// The MTP head's state at `reused`, for
     /// [`MtpProposer::resume_from`](super::MtpProposer::resume_from).
     pub mtp: Option<MtpBoundary>,
+    /// Co-cached 5-layer block-draft KV snapshot at `reused`.
+    pub block_draft: Option<BlockDraftPrefixSnapshot>,
     /// The primary boundary snapshot, for [`PrefixCache::store`].
     pub boundary: Option<Boundary<C>>,
     /// All boundary snapshots captured during this prefill (SW-F356).
@@ -1114,9 +1350,9 @@ where
 {
     let restore_time = restore_outcome.restore_time;
     let proposer_skipped_longer = restore_outcome.proposer_skipped_longer;
-    let (mut cache, reused, mtp, matched_kind) = match restore_outcome.restored {
-        Some(r) => (r.cache, r.reused, r.mtp, Some(r.kind)),
-        None => (target.new_cache(), 0, None, None),
+    let (mut cache, reused, mtp, block_draft, matched_kind) = match restore_outcome.restored {
+        Some(r) => (r.cache, r.reused, r.mtp, r.block_draft, Some(r.kind)),
+        None => (target.new_cache(), 0, None, None, None),
     };
     if reused >= prompt.len() {
         return Err(Error::Msg(format!(
@@ -1185,6 +1421,7 @@ where
         reused,
         fed_tokens: prompt.len() - reused,
         mtp,
+        block_draft,
         boundary,
         boundaries,
         matched_kind,
@@ -2711,6 +2948,162 @@ mod tests {
             .fallbacks
             .contains(&PREFIX_CANCELLED_NOT_STORED.to_string()));
     }
+
+    #[test]
+    fn block_draft_prefix_snapshot_accounting_lru_tight_budget_and_identity_isolation() {
+        let id_a = BlockDraftIdentity::for_test(1);
+        let id_b = BlockDraftIdentity::for_test(2);
+        let snap_a1 = BlockDraftPrefixSnapshot::dummy_for_test(id_a.clone(), 2, 2, 4, 8, 4);
+        let snap_a2 = BlockDraftPrefixSnapshot::dummy_for_test(id_a.clone(), 2, 2, 4, 8, 4);
+        let snap_a3 = BlockDraftPrefixSnapshot::dummy_for_test(id_a.clone(), 2, 2, 4, 8, 4);
+        assert_eq!(snap_a1.next_position(), 4);
+        assert_eq!(snap_a1.rows(), 4);
+        let draft_bytes = snap_a1.bytes();
+        assert!(draft_bytes > 0);
+
+        let target_cache = Qwen35Cache::dummy_attn_only_for_test(4);
+        let target_bytes = target_cache.bytes();
+        let combined_bytes = target_bytes + draft_bytes;
+
+        let p1 = [1, 2, 3, 4];
+        let p2 = [5, 6, 7, 8];
+        let p3 = [9, 10, 11, 12];
+        let ext1 = [1, 2, 3, 4, 99];
+        let ext2 = [5, 6, 7, 8, 99];
+        let ext3 = [9, 10, 11, 12, 99];
+        let finished = SpeculativeRun::unmeasured(
+            GenerationOutput {
+                tokens: vec![99],
+                finish_reason: crate::decode::FinishReason::StopToken,
+            },
+            4,
+        );
+
+        // 1. Exact byte accounting + LRU eviction under budget = 2.5 * combined.
+        let mut pc = PrefixCache::with_budget(combined_bytes * 2 + combined_bytes / 2);
+        pc.store_run_with_checkpoints_for_adapter_with_draft(
+            None,
+            &p1,
+            &finished,
+            Qwen35Cache::dummy_attn_only_for_test(4),
+            &[],
+            vec![Boundary::new(
+                4,
+                Qwen35Cache::dummy_attn_only_for_test(4),
+                PrefixKind::Conversation,
+                false,
+            )],
+            &[],
+            &[snap_a1],
+            None,
+        )
+        .unwrap();
+        assert_eq!(pc.resident_bytes(), combined_bytes);
+
+        pc.store_run_with_checkpoints_for_adapter_with_draft(
+            None,
+            &p2,
+            &finished,
+            Qwen35Cache::dummy_attn_only_for_test(4),
+            &[],
+            vec![Boundary::new(
+                4,
+                Qwen35Cache::dummy_attn_only_for_test(4),
+                PrefixKind::Conversation,
+                false,
+            )],
+            &[],
+            &[snap_a2],
+            None,
+        )
+        .unwrap();
+        assert_eq!(pc.resident_bytes(), combined_bytes * 2);
+
+        // Touch p1 so p2 becomes LRU, then insert p3 -> evicts p2 cleanly within budget.
+        let hit1 = pc
+            .restore_with_diagnostic_with_draft::<Qwen35Cache>(&ext1, false, Some(&id_a))
+            .unwrap()
+            .restored
+            .expect("hit p1 with matching identity");
+        assert_eq!(hit1.reused, 4);
+        assert_eq!(
+            hit1.block_draft
+                .as_ref()
+                .map(BlockDraftPrefixSnapshot::next_position),
+            Some(4)
+        );
+        // Mismatched draft identity or offset still restores target cleanly with block_draft = None.
+        let hit_mismatch = pc
+            .restore_with_diagnostic_with_draft::<Qwen35Cache>(&ext1, false, Some(&id_b))
+            .unwrap()
+            .restored
+            .expect("mismatch identity still restores target");
+        assert_eq!(hit_mismatch.reused, 4);
+        assert!(hit_mismatch.block_draft.is_none());
+
+        pc.store_run_with_checkpoints_for_adapter_with_draft(
+            None,
+            &p3,
+            &finished,
+            Qwen35Cache::dummy_attn_only_for_test(4),
+            &[],
+            vec![Boundary::new(
+                4,
+                Qwen35Cache::dummy_attn_only_for_test(4),
+                PrefixKind::Conversation,
+                false,
+            )],
+            &[],
+            &[snap_a3],
+            None,
+        )
+        .unwrap();
+        assert!(pc.resident_bytes() <= pc.budget_bytes());
+        assert_eq!(pc.resident_bytes(), combined_bytes * 2);
+        assert!(pc
+            .restore_with_diagnostic_with_draft::<Qwen35Cache>(&ext2, false, Some(&id_a))
+            .unwrap()
+            .restored
+            .is_none());
+        assert!(pc
+            .restore_with_diagnostic_with_draft::<Qwen35Cache>(&ext3, false, Some(&id_a))
+            .unwrap()
+            .restored
+            .is_some());
+
+        // 2. Tight budget (`target_bytes <= budget < combined_bytes`) gracefully falls back to
+        // target-only without dropping the target cache or exceeding budget.
+        let mut tight = PrefixCache::with_budget(target_bytes + 1);
+        let snap_tight = BlockDraftPrefixSnapshot::dummy_for_test(id_a.clone(), 2, 2, 4, 8, 4);
+        let out = tight
+            .store_run_with_checkpoints_for_adapter_with_draft(
+                None,
+                &p1,
+                &finished,
+                Qwen35Cache::dummy_attn_only_for_test(4),
+                &[],
+                vec![Boundary::new(
+                    4,
+                    Qwen35Cache::dummy_attn_only_for_test(4),
+                    PrefixKind::Conversation,
+                    false,
+                )],
+                &[],
+                &[snap_tight],
+                None,
+            )
+            .unwrap();
+        assert_eq!(out.checkpoints_captured, 1);
+        assert_eq!(tight.resident_bytes(), target_bytes);
+        assert!(tight.resident_bytes() <= tight.budget_bytes());
+        let restored_tight = tight
+            .restore_with_diagnostic_with_draft::<Qwen35Cache>(&ext1, false, Some(&id_a))
+            .unwrap()
+            .restored
+            .expect("target-only fallback entry restores target");
+        assert_eq!(restored_tight.reused, 4);
+        assert!(restored_tight.block_draft.is_none());
+    }
 }
 
 /// The prefix cache under the engine on the tiny decoders (story sc-24437): each backend family's
@@ -3434,6 +3827,7 @@ mod engine_tests {
                 cache: recording,
                 reused: 0,
                 mtp: None,
+                block_draft: None,
                 kind: PrefixKind::Conversation,
                 protected: false,
             }),
@@ -3597,5 +3991,273 @@ mod engine_tests {
         assert!(pc.stats().evicted >= 1);
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED decode::prefix::engine_tests::real_entries_are_evicted_least_recently_used_within_the_budget");
+    }
+
+    /// SW-7357 AC1 proof: on BOTH DSpine and DFlash2, a prefix cache hit restores both target
+    /// `Qwen35Cache` and co-cached `BlockDraftContext`, produces context KV & logits matching cold
+    /// prefill within `1e-4`, matches cold greedy tokens, handles tight-budget target-only fallback
+    /// cleanly, and handles suffix longer than draft window without offset mismatch.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn a_block_draft_prefix_hit_resumes_kv_matching_cold_prefill() {
+        use crate::decode::{BlockDraftProposer, TappedQwen35};
+        use crate::models::{dflash2, dspine, BlockDraft};
+        use core_llm::BlockDraftPrecision;
+
+        let model = dspine::tests::tiny_random_target();
+        let drafts = [
+            (
+                "dspine",
+                BlockDraft::DSpine(dspine::tests::tiny_draft(Some(BlockDraftPrecision::Q8))),
+            ),
+            (
+                "dflash2",
+                dflash2::tests::tiny_draft(Some(BlockDraftPrecision::Q8)),
+            ),
+        ];
+
+        let host = |a: &Array| {
+            a.as_dtype(mlx_rs::Dtype::Float32)
+                .unwrap()
+                .as_slice::<f32>()
+                .to_vec()
+        };
+        let close = |g: &[f32], w: &[f32], what: &str| {
+            assert_eq!(g.len(), w.len(), "{what} length mismatch");
+            let scale = w.iter().fold(1.0f32, |m, x| m.max(x.abs()));
+            let diff = g
+                .iter()
+                .zip(w)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(diff <= 1e-4 * scale, "{what} differs by {diff}");
+        };
+
+        let prefix = vec![3, 9, 4, 11, 5];
+        let p1 = [prefix.as_slice(), &[12, 13]].concat();
+        let p2_short = [prefix.as_slice(), &[8, 2]].concat();
+        let p2_long = [prefix.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]].concat();
+
+        for (label, draft) in &drafts {
+            let target = TappedQwen35::for_draft(&model, draft);
+            let mut pc = PrefixCache::with_budget(1 << 24);
+            let planned = [PlannedBoundary {
+                position: prefix.len(),
+                kind: PrefixKind::Conversation,
+                protected: false,
+            }];
+
+            // Turn 1: prefill p1 cold with boundary at prefix.len(), warm BlockDraftProposer
+            // capturing BlockDraftPrefixSnapshot at prefix.len(), decode & store.
+            let out1 = PrefixRestoreOutcome {
+                restored: None,
+                proposer_skipped_longer: false,
+                restore_time: Duration::ZERO,
+            };
+            let pre1 =
+                prefill_restored_with_plan(&target, out1, &p1, &planned, true, &CancelFlag::new())
+                    .unwrap();
+            let cap_lens1: Vec<usize> = pre1.boundaries.iter().map(Boundary::len).collect();
+            let mut prop1 = BlockDraftProposer::new(draft).capture_at_many(&cap_lens1);
+            let mut cache1 = pre1.cache;
+            let run1 = generate_speculative(
+                &target,
+                &mut prop1,
+                SpeculativePrompt::Prefilled {
+                    cache: &mut cache1,
+                    logits: pre1.logits,
+                    hidden: pre1.hidden,
+                    history: &p1,
+                    position_delta: 0,
+                },
+                &greedy(4),
+                2,
+                &CancelFlag::new(),
+                &mut |_| {},
+                EngineOptions::default(),
+            )
+            .unwrap();
+            let draft_snaps1 = prop1.take_captured_all();
+            assert_eq!(draft_snaps1.len(), 1, "{label}: captured draft snapshot");
+            assert_eq!(draft_snaps1[0].next_position(), prefix.len() as i32);
+            let snap_bytes = draft_snaps1[0].bytes();
+            assert!(snap_bytes > 0);
+            pc.store_run_with_checkpoints_for_adapter_with_draft(
+                None,
+                &p1,
+                &run1,
+                cache1,
+                &planned,
+                pre1.boundaries,
+                &[],
+                &draft_snaps1,
+                None,
+            )
+            .unwrap();
+            assert!(pc.resident_bytes() > snap_bytes);
+            assert!(pc.resident_bytes() <= pc.budget_bytes());
+
+            // Turn 2a (`p2_short`, suffix <= draft window): compare against completely cold p2_short.
+            let mut cold_prefill_cache = target.new_cache();
+            let cold_out = target
+                .forward(
+                    &mut cold_prefill_cache,
+                    &input_ids(&p2_short),
+                    0,
+                    LogitsScope::Last,
+                    true,
+                )
+                .unwrap();
+            let mut cold_warm_prop = BlockDraftProposer::new(draft);
+            cold_warm_prop
+                .warm(&target, &p2_short, cold_out.hidden.as_ref())
+                .unwrap();
+            let mut cold_prop = BlockDraftProposer::new(draft);
+            let cold_run = generate_speculative(
+                &target,
+                &mut cold_prop,
+                SpeculativePrompt::Tokens(&p2_short),
+                &greedy(6),
+                2,
+                &CancelFlag::new(),
+                &mut |_| {},
+                EngineOptions::default(),
+            )
+            .unwrap();
+
+            let restore2 = pc
+                .restore_with_diagnostic_with_draft::<Qwen35Cache>(
+                    &p2_short,
+                    false,
+                    Some(draft.identity()),
+                )
+                .unwrap();
+            let pre2 = prefill_restored_with_plan(
+                &target,
+                restore2,
+                &p2_short,
+                &[],
+                true,
+                &CancelFlag::new(),
+            )
+            .unwrap();
+            assert_eq!(pre2.reused, prefix.len(), "{label}: reused prefix len");
+            close(
+                &host(&pre2.logits),
+                &host(&cold_out.logits),
+                &format!("{label}: post-prefill logits"),
+            );
+            let resumed_snap = pre2
+                .block_draft
+                .as_ref()
+                .expect("restored block_draft snapshot");
+            let resumed_ctx = draft.restore_context(resumed_snap).unwrap();
+            assert_eq!(resumed_ctx.next_position(), prefix.len() as i32);
+
+            let mut warm_prop = BlockDraftProposer::new(draft).resume_from(Some(resumed_ctx));
+            warm_prop
+                .warm(&target, &p2_short, pre2.hidden.as_ref())
+                .unwrap();
+            let cold_ctx = cold_warm_prop.context().expect("cold draft ctx");
+            let warm_ctx = warm_prop.context().expect("warm draft ctx");
+            assert_eq!(warm_ctx.next_position(), cold_ctx.next_position());
+            assert_eq!(warm_ctx.rows(), cold_ctx.rows());
+            for (k, (ga, wa)) in warm_ctx.arrays().zip(cold_ctx.arrays()).enumerate() {
+                close(&host(ga), &host(wa), &format!("{label}: resumed kv[{k}]"));
+            }
+
+            // Re-restore fresh cache + draft snapshot to verify full speculative decode parity.
+            let restore2b = pc
+                .restore_with_diagnostic_with_draft::<Qwen35Cache>(
+                    &p2_short,
+                    false,
+                    Some(draft.identity()),
+                )
+                .unwrap();
+            let pre2b = prefill_restored_with_plan(
+                &target,
+                restore2b,
+                &p2_short,
+                &[],
+                true,
+                &CancelFlag::new(),
+            )
+            .unwrap();
+            let mut cache2 = pre2b.cache;
+            let ctx2 = draft
+                .restore_context(pre2b.block_draft.as_ref().unwrap())
+                .unwrap();
+            let mut prop2 = BlockDraftProposer::new(draft).resume_from(Some(ctx2));
+            let warm_run = generate_speculative(
+                &target,
+                &mut prop2,
+                SpeculativePrompt::Prefilled {
+                    cache: &mut cache2,
+                    logits: pre2b.logits,
+                    hidden: pre2b.hidden,
+                    history: &p2_short,
+                    position_delta: 0,
+                },
+                &greedy(6),
+                2,
+                &CancelFlag::new(),
+                &mut |_| {},
+                EngineOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                warm_run.output.tokens, cold_run.output.tokens,
+                "{label}: resumed greedy output must match cold"
+            );
+
+            // Turn 2b (`p2_long`, suffix > 8-row window): falls back safely to window tail and matches cold.
+            let cold_long = cold(&target, &mut BlockDraftProposer::new(draft), &p2_long, 5);
+            let restore3 = pc
+                .restore_with_diagnostic_with_draft::<Qwen35Cache>(
+                    &p2_long,
+                    false,
+                    Some(draft.identity()),
+                )
+                .unwrap();
+            let pre3 = prefill_restored_with_plan(
+                &target,
+                restore3,
+                &p2_long,
+                &[],
+                true,
+                &CancelFlag::new(),
+            )
+            .unwrap();
+            let mut cache3 = pre3.cache;
+            let ctx3 = pre3
+                .block_draft
+                .as_ref()
+                .map(|s| draft.restore_context(s).unwrap());
+            let mut prop3 = BlockDraftProposer::new(draft).resume_from(ctx3);
+            let warm_long = generate_speculative(
+                &target,
+                &mut prop3,
+                SpeculativePrompt::Prefilled {
+                    cache: &mut cache3,
+                    logits: pre3.logits,
+                    hidden: pre3.hidden,
+                    history: &p2_long,
+                    position_delta: 0,
+                },
+                &greedy(5),
+                2,
+                &CancelFlag::new(),
+                &mut |_| {},
+                EngineOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                warm_long.output.tokens, cold_long,
+                "{label}: long suffix matches cold"
+            );
+        }
+
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED decode::prefix::engine_tests::a_block_draft_prefix_hit_resumes_kv_matching_cold_prefill");
     }
 }
