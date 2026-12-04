@@ -18,6 +18,7 @@ from scripts.release import qwen4_acceptance as acceptance  # noqa: E402
 GIB = acceptance.GIB
 WEIGHTS, TABLE = 68 * GIB, 38 * GIB
 SHARDS = WEIGHTS + TABLE
+RUN = {"shard_bytes": SHARDS, "weight_bytes": WEIGHTS}
 
 
 def plan(request=None, **environ):
@@ -40,7 +41,7 @@ def reply(turn, round_, text, *, prompt, thinking=None, calls=(), generated=100,
 def good_record():
     call = {"name": "get_part_price", "arguments": {"part_number": "KX-4417"}}
     return {
-        "load": None, "load_seconds": 60.0, "load_estimate": {"payload_bytes": WEIGHTS},
+        "load": None, "load_seconds": 60.0,
         "device_bytes_before_load": 3 * GIB, "device_bytes_after_load": 3 * GIB + WEIGHTS + GIB,
         "device_bytes_load_peak": 3 * GIB + WEIGHTS + 2 * GIB,
         "conversations": [
@@ -110,10 +111,10 @@ class PlanTests(unittest.TestCase):
 
 class CheckTests(unittest.TestCase):
     def failed(self, record):
-        return [c["check"] for c in acceptance.check(record, SHARDS)["checks"] if not c["passed"]]
+        return [c["check"] for c in acceptance.check(record, RUN)["checks"] if not c["passed"]]
 
     def test_a_good_record_passes_and_reports_memory_and_speed(self):
-        summary = acceptance.check(good_record(), SHARDS)
+        summary = acceptance.check(good_record(), RUN)
         self.assertTrue(summary["passed"], summary["checks"])
         self.assertEqual(summary["memory"]["table_bytes"], TABLE)
         self.assertEqual(summary["memory"]["resident_bytes"], WEIGHTS + GIB)
@@ -162,7 +163,8 @@ class CheckTests(unittest.TestCase):
             output = Path(output)
             acceptance.write_json(output / "plan.json", {"model": "m"})
             acceptance.write_json(output / "record.json", record)
-            self.assertTrue(acceptance.summarize(output, SHARDS))
+            acceptance.write_json(output / "run.json", RUN)
+            self.assertTrue(acceptance.summarize(output))
             self.assertIsNone(acceptance.read_json(output / "summary.json")["memory"])
             self.assertIn("PASS", (output / "summary.md").read_text(encoding="utf-8"))
 
@@ -177,6 +179,44 @@ class CardTests(unittest.TestCase):
             claim.side_effect = RuntimeError("busy")
             with self.assertRaises(RuntimeError):
                 acceptance.claim_card(Path("out"), GIB, 0)
+
+
+class MlxTests(unittest.TestCase):
+    """`run-mlx` with a stand-in for the Rust binary and the guard it runs under."""
+
+    def run_mlx(self, request, summary="GUARD_SUMMARY exit=0 max_process_lifetime_max_bytes=90"):
+        document, scenario = plan(request)
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            (output / "config.json").write_text("{}", encoding="utf-8")
+            acceptance.write_json(output / "plan.json", {**document, "snapshot": folder})
+            commands = []
+
+            def guarded(command, stdout, stderr):
+                commands.append(command)
+                stdout.write((summary + "\n").encode())
+                acceptance.write_json(output / "record.json", good_record())
+                return mock.Mock(returncode=0)
+            with mock.patch.object(acceptance.subprocess, "run", guarded), \
+                    mock.patch.object(acceptance, "snapshot_bytes", return_value=RUN), \
+                    mock.patch.dict("os.environ", clear=True), mock.patch("sys.stdout"):
+                passed = acceptance.run_mlx(output, Path("binary"), 90)
+            return passed, commands[0], acceptance.read_json(output / "summary.json")
+
+    def test_the_run_is_guarded_at_the_weights_plus_twenty_gib_or_the_requested_cap(self):
+        passed, command, summary = self.run_mlx({})
+        self.assertTrue(passed)
+        self.assertTrue(command[2].endswith("mlx_tree_guard.py"))
+        self.assertEqual(command[3:7], ["88", "5400", "--", "binary"])
+        self.assertEqual(summary["memory"]["process_footprint_peak_bytes"], 90)
+        self.assertEqual(self.run_mlx({"memory_cap_gib": 100})[1][3], "100")
+        for cap in (True, "80", 4, 200):
+            with self.assertRaises(acceptance.RequestError):
+                plan({"memory_cap_gib": cap})
+
+    def test_a_process_that_held_the_table_fails(self):
+        passed, _, _ = self.run_mlx({}, f"GUARD_SUMMARY exit=0 max_process_lifetime_max_bytes={SHARDS}")
+        self.assertFalse(passed)
 
 
 class ReferenceTests(unittest.TestCase):
@@ -260,13 +300,13 @@ class ReferenceTests(unittest.TestCase):
             with self.assertRaises(acceptance.RequestError):
                 plan(request)
 
-    def test_the_reference_needs_room_for_the_weights_without_the_table_and_the_mtp_head(self):
+    def test_the_device_needs_room_for_the_weights_without_the_table_and_the_mtp_head(self):
         header = {"__metadata__": {}, "a": {"data_offsets": [0, 10]}, "mtp.b": {"data_offsets": [10, 30]},
                   "x.ngram_embedding.shard_0.weight": {"data_offsets": [30, 70]}}
         text = json.dumps(header).encode()
         with tempfile.TemporaryDirectory() as folder:
             Path(folder, "model.safetensors").write_bytes(struct.pack("<Q", len(text)) + text)
-            self.assertEqual(acceptance.reference_weight_bytes(Path(folder)), 10)
+            self.assertEqual(acceptance.weight_bytes(Path(folder)), 10)
 
 
 if __name__ == "__main__":

@@ -20,10 +20,12 @@ whose keys are all optional::
     {"model": "hub:<org>/<name>@<40-hex revision>[/<subfolder>]" or an absolute snapshot directory,
      "conversations": ["describe", "chat"],
      "scenario_file": "a scenario in this repository to play as well",
-     "reference_run": the id of the workflow run that recorded the transformers reference}
+     "reference_run": the id of the workflow run that recorded the transformers reference,
+     "memory_cap_gib": the process footprint at which the MLX run is stopped}
 
 ``run`` (Windows/CUDA) picks a card with room for the load, plays the scenario with the
 ``run_conversations`` example and checks the record, against ``<output>/reference`` when that exists.
+``run-mlx`` does the same on a Mac, under ``mlx_tree_guard.py`` at the stated cap.
 ``reference`` (Windows/CUDA) runs ``qwen4_reference.py`` on a card with room into the same directory.
 ``check`` reads a finished record again.
 The conversation format is documented in ``core-llm-testkit/src/conversations.rs``.
@@ -55,8 +57,12 @@ MIB = 1024**2
 #: Free memory asked for beyond what the load admits against, so the load itself never refuses a
 #: card this script admitted a moment earlier.
 DEVICE_MARGIN_BYTES = 1 * GIB
-#: What a loaded model may hold beyond its weights: the CUDA context, kernels and rope tables.
-RESIDENT_MARGIN_BYTES = 4 * GIB
+#: The default cap of an MLX run beyond its weights: the caches and activations of a context over
+#: 16,000 tokens, and the buffers the allocator keeps.
+MLX_MARGIN_GIB = 20
+#: What a loaded model may hold beyond its weights: the MTP head, the CUDA context, kernels and rope
+#: tables.
+RESIDENT_MARGIN_BYTES = 6 * GIB
 #: What the transformers reference needs beyond its weights: the logits of the whole sequence, the
 #: eager attention's scores and the float32 copy of the vision tower.
 REFERENCE_MARGIN_BYTES = 12 * GIB
@@ -170,7 +176,7 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         raise RequestError(f"{REQUEST_ENV} is not JSON: {error}") from error
     if not isinstance(request, dict):
         raise RequestError(f"{REQUEST_ENV} must be a JSON object")
-    unknown = set(request) - {"model", "conversations", "scenario_file", "reference_run"}
+    unknown = set(request) - {"model", "conversations", "scenario_file", "reference_run", "memory_cap_gib"}
     if unknown:
         raise RequestError(f"{REQUEST_ENV} has unknown keys {sorted(unknown)}")
 
@@ -202,8 +208,14 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
                 if not Path(image).is_file():
                     raise RequestError(f"image {image} does not exist")
 
+    cap = request.get("memory_cap_gib")
+    if cap is not None and (type(cap) not in (int, float) or not 8 <= cap <= 110):
+        raise RequestError("memory_cap_gib must be a number from 8 to 110")
+
     snapshot, source = pin or (model, None)
     document = {"model": model, "snapshot": snapshot}
+    if cap is not None:
+        document["memory_cap_gib"] = cap
     if "reference_run" in request:
         if not re.fullmatch(r"[0-9]+", str(request["reference_run"])):
             raise RequestError("reference_run must be a workflow run id")
@@ -220,8 +232,9 @@ def shard_bytes(snapshot: Path) -> int:
     return sum(path.stat().st_size for path in snapshot.glob("*.safetensors"))
 
 
-def check(record: dict[str, Any], shards: int, reference: Path | None = None) -> dict[str, Any]:
-    """What the record shows: ``{"passed", "checks", "memory", "speed", "reference"}``. `reference`
+def check(record: dict[str, Any], run: dict[str, Any], reference: Path | None = None) -> dict[str, Any]:
+    """What the record shows: ``{"passed", "checks", "memory", "speed", "reference"}``. `run`
+    has the snapshot's `shard_bytes` and `weight_bytes` and, on a Mac, the `guard`'s summary. `reference`
     is the directory of the transformers reference; the run's own files are in its sibling `trace`."""
     checks: list[dict[str, Any]] = []
 
@@ -249,7 +262,7 @@ def check(record: dict[str, Any], shards: int, reference: Path | None = None) ->
             check_describe(replies, expect)
         if conversation["error"] is None and name == "chat":
             check_chat(replies, expect)
-    memory = check_memory(record, shards, expect)
+    memory = check_memory(record, run, expect)
     compared = None
     if reference is not None:
         trace = reference.parent / "trace"
@@ -388,13 +401,13 @@ def first_difference(a: list[Any], b: list[Any]) -> int | None:
     return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
 
 
-def check_memory(record: dict[str, Any], shards: int, expect) -> dict[str, Any] | None:
+def check_memory(record: dict[str, Any], run: dict[str, Any], expect) -> dict[str, Any] | None:
     """The device memory the model took, against the weights without the n-gram table. `None` when
     the record has no device readings (a CPU run)."""
     before, after = record["device_bytes_before_load"], record["device_bytes_after_load"]
     if before is None or after is None:
         return None
-    weights = record["load_estimate"]["payload_bytes"]
+    weights, shards = run["weight_bytes"], run["shard_bytes"]
     peaks = [record["device_bytes_load_peak"]] + [
         reply["sample"]["peak_memory_bytes"]
         for conversation in record["conversations"] for reply in conversation["replies"]]
@@ -410,6 +423,12 @@ def check_memory(record: dict[str, Any], shards: int, expect) -> dict[str, Any] 
            memory["resident_bytes"])
     expect("memory: the peak is below the weights plus the n-gram table",
            memory["peak_bytes"] < shards, memory["peak_bytes"])
+    if run.get("guard"):
+        # What macOS charges the process: its Metal buffers and whatever it holds on the host, but
+        # not the pages of a mapped file.
+        memory["process_footprint_peak_bytes"] = run["guard"]["max_process_lifetime_max_bytes"]
+        expect("memory: the process never held the weights plus the n-gram table",
+               memory["process_footprint_peak_bytes"] < shards, memory["process_footprint_peak_bytes"])
     return memory
 
 
@@ -463,12 +482,12 @@ def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def summarize(output: Path, shards: int) -> bool:
-    record = read_json(output / "record.json")
+def summarize(output: Path) -> bool:
+    record, run = read_json(output / "record.json"), read_json(output / "run.json")
     reference = output / "reference"
-    summary = {"model": read_json(output / "plan.json")["model"], "shard_bytes": shards,
+    summary = {"model": read_json(output / "plan.json")["model"], "shard_bytes": run["shard_bytes"],
                "load_seconds": record["load_seconds"], "load": record["load"],
-               **check(record, shards, reference if reference.is_dir() else None)}
+               **check(record, run, reference if reference.is_dir() else None)}
     write_json(output / "summary.json", summary)
     text = markdown(summary)
     (output / "summary.md").write_text(text, encoding="utf-8", newline="\n")
@@ -501,7 +520,7 @@ def snapshot_of(output: Path) -> Path:
 
 
 def run_on_card(name: str, command: list[str], output: Path, required_bytes: int,
-                wait_minutes: float, run_minutes: float) -> dict[str, Any]:
+                wait_minutes: float, run_minutes: float, **receipt: Any) -> dict[str, Any]:
     """Run `command` on whichever card has the room, and leave `<name>.json` and its logs."""
     from scripts.media_campaign_windows import WindowsJob
 
@@ -513,7 +532,7 @@ def run_on_card(name: str, command: list[str], output: Path, required_bytes: int
         result = veda_cuda_guard.execute_owned(
             name, command, output, time.monotonic() + run_minutes * 60, WindowsJob)
     result = {"commit": os.environ.get("GITHUB_SHA"), "device": device, "baseline": baseline,
-              "required_bytes": required_bytes, **result}
+              "required_bytes": required_bytes, **receipt, **result}
     write_json(output / f"{name}.json", result)
     if result["returncode"] != 0:
         sys.stderr.write((output / f"{name}.stderr.log").read_text(encoding="utf-8", errors="replace"))
@@ -530,14 +549,43 @@ def run(output: Path, binary: Path, wait_minutes: float, run_minutes: float) -> 
         (output / "trace").mkdir()
         command += [str(output / "reference"), str(output / "trace")]
     result = run_on_card("run", command, output, estimate["device_required_bytes"] + DEVICE_MARGIN_BYTES,
-                         wait_minutes, run_minutes)
-    if result["returncode"] != 0 and not (output / "record.json").is_file():
+                         wait_minutes, run_minutes, estimate=estimate, **snapshot_bytes(snapshot))
+    return finish(output, result["returncode"])
+
+
+def finish(output: Path, returncode: int) -> bool:
+    if returncode != 0 and not (output / "record.json").is_file():
         return False
-    return summarize(output, shard_bytes(snapshot)) and result["returncode"] == 0
+    return summarize(output) and returncode == 0
 
 
-def reference_weight_bytes(snapshot: Path) -> int:
-    """The weights transformers puts on the card: all but the n-gram table and the MTP head."""
+def run_mlx(output: Path, binary: Path, run_minutes: float) -> bool:
+    """Run on this Mac's GPU under the external footprint guard, which ends the process at the cap."""
+    document, snapshot = read_json(output / "plan.json"), snapshot_of(output)
+    if "reference_run" in document:
+        raise RequestError("the MLX run does not compare with the transformers reference yet")
+    sizes = snapshot_bytes(snapshot)
+    cap = document.get("memory_cap_gib") or -(-sizes["weight_bytes"] // GIB) + MLX_MARGIN_GIB
+    print(f"the run is stopped at a process footprint of {cap} GiB", flush=True)
+    command = [sys.executable, "-I", str(REPOSITORY / "scripts/ci/mlx_tree_guard.py"), str(cap),
+               str(run_minutes * 60), "--", str(binary), "run", str(snapshot),
+               str(output / "scenario.json"), str(output / "record.json")]
+    log = output / "run.log"
+    with log.open("wb") as handle:
+        returncode = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT).returncode
+    print(log.read_text(encoding="utf-8", errors="replace"), flush=True)
+    write_json(output / "run.json", {
+        "commit": os.environ.get("GITHUB_SHA"), "argv": command, "returncode": returncode,
+        "memory_cap_gib": cap, "guard": speculative_bench_campaign.guard_summary(log), **sizes})
+    return finish(output, returncode)
+
+
+def snapshot_bytes(snapshot: Path) -> dict[str, int]:
+    return {"shard_bytes": shard_bytes(snapshot), "weight_bytes": weight_bytes(snapshot)}
+
+
+def weight_bytes(snapshot: Path) -> int:
+    """The weights of a model on the device: all but the n-gram table and the MTP head."""
     total = 0
     for path in snapshot.glob("*.safetensors"):
         with path.open("rb") as handle:
@@ -567,7 +615,7 @@ def run_reference(output: Path, wait_minutes: float, run_minutes: float) -> bool
         "transformers",
         [python, str(REPOSITORY / "scripts/release/qwen4_reference.py"), "--snapshot", str(snapshot),
          "--scenario", str(output / "scenario.json"), "--output", str(output / "reference")],
-        output, reference_weight_bytes(snapshot) + REFERENCE_MARGIN_BYTES, wait_minutes, run_minutes)
+        output, weight_bytes(snapshot) + REFERENCE_MARGIN_BYTES, wait_minutes, run_minutes)
     print((output / "transformers.stdout.log").read_text(encoding="utf-8", errors="replace"))
     return result["returncode"] == 0
 
@@ -575,16 +623,15 @@ def run_reference(output: Path, wait_minutes: float, run_minutes: float) -> bool
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "run", "reference", "check"):
+    for name in ("plan", "run", "run-mlx", "reference", "check"):
         command = commands.add_parser(name)
         command.add_argument("--output", type=Path, required=True)
-        if name == "run":
+        if name in ("run", "run-mlx"):
             command.add_argument("--binary", type=Path, required=True)
         if name in ("run", "reference"):
             command.add_argument("--wait-minutes", type=float, default=60)
+        if name in ("run", "run-mlx", "reference"):
             command.add_argument("--run-minutes", type=float, default=90)
-        if name == "check":
-            command.add_argument("--shard-bytes", type=int, required=True)
     args = parser.parse_args()
     for stream in (sys.stdout, sys.stderr):  # a Windows runner's default cannot print a model's text
         stream.reconfigure(encoding="utf-8")
@@ -600,10 +647,12 @@ def main() -> int:
             return 0
         if args.command == "run":
             passed = run(args.output, args.binary.resolve(), args.wait_minutes, args.run_minutes)
+        elif args.command == "run-mlx":
+            passed = run_mlx(args.output, args.binary.resolve(), args.run_minutes)
         elif args.command == "reference":
             passed = run_reference(args.output, args.wait_minutes, args.run_minutes)
         else:
-            passed = summarize(args.output, args.shard_bytes)
+            passed = summarize(args.output)
     except RequestError as error:
         print(f"::error::{error}")
         return 1
