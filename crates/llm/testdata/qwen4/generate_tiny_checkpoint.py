@@ -81,6 +81,11 @@ VOCAB, EOS, VISION_START, VISION_END, IMAGE, VIDEO = 256, 250, 251, 252, 253, 25
 LAYERS, SPARSE = 8, (3, 7)
 
 
+# A group that matches no query scores exactly 0, so groups often tie for the last place. Which of them
+# `topk`, the default, keeps depends on the kernel; with this the first one wins on every device.
+modeling_qwen4_moe.select_topk_indices.__defaults__ = (True,)
+
+
 def published(name):
     path = hf_hub_download(REPO, name, revision=REVISION)
     return json.loads(Path(path).read_text())
