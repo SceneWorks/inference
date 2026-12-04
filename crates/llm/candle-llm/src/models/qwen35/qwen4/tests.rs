@@ -114,9 +114,10 @@ fn tiny_logits_match_transformers_in_every_division_of_the_prompt() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::tiny_logits_match_transformers_in_every_division_of_the_prompt");
 }
 
-/// The compute type of a GPU: transformers' own bf16 logits are 0.01 (`text`) and 0.024 (`long`)
-/// from its f32 ones on average, and a lookup that added nothing moves them by 0.35. The CPU has no
-/// bf16 matrix product, so there f16 stands in and every mix of types runs.
+/// The compute type of a GPU. In bf16 on the CPU (with a widened matrix product) the logits were
+/// 0.014 (`text`) and 0.022 (`long`) from the f32 reference on average, and transformers' own bf16
+/// is 0.011 and 0.024 from it; a lookup that adds nothing moves them by 0.35. The CPU has no bf16
+/// matrix product of its own, so there f16 stands in and every mix of types runs.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn half_precision_logits_stay_near_the_reference() {
@@ -140,7 +141,7 @@ fn half_precision_logits_stay_near_the_reference() {
         let mean = differences(&logits, &reference[&format!("{case}.logits")]);
         let mean: f32 = mean.mean_all().unwrap().to_scalar().unwrap();
         println!("{case} {dtype:?} {sizes:?}: {mean:e} on average");
-        assert!(mean < 0.06, "{case}, {sizes:?}: {mean}");
+        assert!(mean < 0.045, "{case}, {sizes:?}: {mean}");
     }
 
     #[cfg(feature = "model-inference-proof")]
@@ -194,7 +195,14 @@ fn the_best_groups_are_selected_and_the_earliest_wins_a_tie() {
         (40, 12, 5),
         (4097, 512, 3),
         (9000, 2048, 1000),
+        // Whole pieces, in the first round of sorting and in the second.
+        (8191, 512, 900),
+        (8192, 512, 900),
+        (8193, 512, 900),
         (20_000, 512, 20_000),
+        (65_535, 512, 900),
+        (65_536, 512, 900),
+        (65_537, 512, 900),
     ] {
         // A fixed linear congruence: scores repeat about `groups / values` times.
         let rows = 4;
@@ -342,25 +350,36 @@ fn a_rolled_back_or_copied_cache_continues_exactly() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_rolled_back_or_copied_cache_continues_exactly");
 }
 
-/// A prompt longer than one piece, as tokens and as embeddings: the pieces run as forwards of their
-/// own would, which the divisions above compare with the reference.
+/// A prompt longer than two pieces, as tokens and as embeddings: the pieces run as forwards of their
+/// own would, which the divisions above compare with the reference. Every token is a group here, so
+/// the second piece ends on exactly two device sorts of groups, as a published model's prompt does
+/// at 32,768 tokens.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_long_prompt_runs_in_pieces() {
     let (_guard, device) = proof_device();
-    let model = tiny(&device, DType::F32);
-    let length = PREFILL_CHUNK + 301;
+    let weights = Weights::from_dir(fixtures().join("tiny"), &device).unwrap();
+    let mut config = tiny_config();
+    let sparse = &mut config.qwen4.as_mut().unwrap().sparse_attention;
+    sparse.group_size = 1;
+    assert_eq!(2 * PREFILL_CHUNK, 2 * SORT_WIDTH);
+    let prefix = "model.language_model";
+    let model = Qwen35Model::from_weights_dtype(&weights, prefix, config, None, DType::F32);
+    let model = model.unwrap();
+    let length = 2 * PREFILL_CHUNK + 301;
     let tokens: Vec<u32> = (0..length as u32).map(|i| (i * i + 7 * i) % 249).collect();
     let pieces = run(
         &model,
         &mut model.new_cache(),
         &tokens,
-        &[PREFILL_CHUNK, 301],
+        &[PREFILL_CHUNK, PREFILL_CHUNK, 301],
     );
     let pieces = pieces
         .narrow(1, length - 301, 301)
         .unwrap()
         .squeeze(0)
+        .unwrap()
+        .to_device(&Device::Cpu)
         .unwrap();
     let last = |logits: Tensor| gap(&logits.narrow(1, length - 301, 301).unwrap(), &pieces);
     let whole = run(&model, &mut model.new_cache(), &tokens, &[length]);
@@ -386,4 +405,56 @@ fn a_long_prompt_runs_in_pieces() {
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_long_prompt_runs_in_pieces");
+}
+
+/// The published config's request price at 2k, 16k and 100k prompt tokens, from the config alone:
+/// more than what a request keeps, linear in the context, and far below the memory a card has left
+/// beside the weights.
+#[test]
+fn a_published_request_is_priced_by_what_the_decoder_allocates() {
+    let config = std::fs::read_to_string(fixtures().join("config.json")).unwrap();
+    let cfg = Qwen35Config::from_json(&serde_json::from_str(&config).unwrap()).unwrap();
+    let qwen4 = cfg.qwen4.as_ref().unwrap();
+    let moe = cfg.moe.as_ref().unwrap();
+    let (slots, inter, hidden) = (
+        moe.experts_per_tok,
+        moe.moe_intermediate_size as usize,
+        cfg.hidden_size as usize,
+    );
+    // The dense bank on a GPU, where the rows of a decode step may copy their experts.
+    let copied =
+        crate::primitives::moe::gathered_bytes_per_token(slots, inter, hidden, DType::BF16);
+    assert!(copied > 50_000_000);
+    let experts = |rows: usize| {
+        let grouped = slots * (3 * inter + 2 * hidden) * 2 * rows;
+        (grouped as u64).max(copied * rows.min(8) as u64)
+    };
+    // 30 linear layers, each with the newest state and the one before it: the last 3 rows of the
+    // convolution's 8192 channels in bf16, and 32 heads of 128 x 128 in f32.
+    let recurrent = 30 * 2 * (3 * 8192 * 2 + 32 * 128 * 128 * 4);
+    let price = |prompt: usize, new: usize| {
+        let shape = [prompt, prompt + new, 1];
+        qwen4::request_bytes(&cfg, qwen4, DType::BF16, shape, recurrent, experts).unwrap()
+    };
+    // K and V of the 10 attention layers: 2 heads of 256 values in bf16.
+    let kv = |positions: u64| positions * 10 * 2 * 2 * 256 * 2;
+
+    let gib = |n: u64| n << 30;
+    for (prompt, most) in [(2_048, gib(2)), (16_384, gib(3)), (100_000, gib(9))] {
+        let priced = price(prompt, 256);
+        let kept = kv(prompt as u64 + 256) + recurrent;
+        assert!(priced > kept && priced < most, "{prompt}: {priced}");
+        // A token of the prompt is never charged the experts it would copy in a decode step.
+        assert!(priced < copied * prompt as u64 / 50, "{prompt}: {priced}");
+    }
+    // Linear once a prompt fills whole pieces, up to the rounding of the tie-break buffers.
+    let step =
+        |from: usize, to: usize| (price(to, 256) - price(from, 256)) as f64 / (to - from) as f64;
+    let (near, far) = (step(16_384, 100_000), step(100_000, 1_000_000));
+    assert!(
+        (far / near - 1.0).abs() < 0.01,
+        "{near} and {far} per token"
+    );
+    // A longer reply is paid for too.
+    assert!(price(100_000, 8_192) - price(100_000, 256) >= kv(8_192 - 256));
 }

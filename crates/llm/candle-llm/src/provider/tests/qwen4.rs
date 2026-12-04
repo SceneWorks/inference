@@ -139,7 +139,8 @@ fn media_requests_match_transformers(case: &str) {
                 &prepared.deepstack,
             )
             .unwrap();
-        let logits = logits.squeeze(0).unwrap().to_device(&Device::Cpu).unwrap();
+        let logits = logits.squeeze(0).unwrap().to_dtype(DType::F32).unwrap();
+        let logits = logits.to_device(&Device::Cpu).unwrap();
         let gap = (logits - &expected).unwrap().abs().unwrap();
         let [largest, mean] = [gap.max_all(), gap.mean_all()].map(|t| t.unwrap().to_scalar());
         (largest.unwrap(), mean.unwrap())
@@ -151,13 +152,15 @@ fn media_requests_match_transformers(case: &str) {
         .collect();
     let (ours, other) = (gap(&expanded), gap(&no_placeholders));
     println!("{case}: logit differences {ours:?}, without placeholder ids {other:?}");
-    // The reference ran in f32. A GPU computes in bf16, where transformers' own logits are 0.03
-    // from its f32 ones on average, and rounding decides some of the greedy tokens.
+    // The reference ran in f32. A GPU computes in bf16, where rounding decides some greedy tokens
+    // and single logits, so there the average counts. In bf16 on the CPU (with a widened matrix
+    // product) it was 0.019 for the image and 0.022 for the video, and 0.136 and 0.167 without the
+    // placeholder ids; transformers' own bf16 is 0.026 and 0.030 from its f32.
     let exact = model.compute_dtype() == DType::F32;
     if exact {
         assert!(ours.0 < 5e-4 && other.0 > 0.05);
     } else {
-        assert!(ours.1 < 0.06);
+        assert!(ours.1 < 0.045 && other.1 > 0.1);
     }
 
     // A whole request, on the engine and on the plain loop.
@@ -627,7 +630,8 @@ fn a_quantized_load_decodes_like_the_dense_one() {
             panic!("not the hybrid decoder");
         };
         let tokens = Tensor::new(&tokens, model.device()).unwrap();
-        model.forward(&tokens, &mut model.new_cache(), 0).unwrap()
+        let logits = model.forward(&tokens, &mut model.new_cache(), 0).unwrap();
+        logits.to_dtype(DType::F32).unwrap()
     };
     let dense = run(None);
     // Logits of this model are about 2, and it magnifies a rounding a hundredfold.

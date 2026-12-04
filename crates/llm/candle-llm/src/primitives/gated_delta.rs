@@ -1913,7 +1913,11 @@ impl DeltaNetCache {
                 note_gdn(Err(GdnRefusal::NoRing));
                 gated_delta_recurrence(q, k, v, g, beta, self.ssm_state.as_ref()).and_then(
                     |(y, final_state)| {
-                        Ok((y, (conv.tail_after(t - 1)?.contiguous()?, final_state)))
+                        // A copy: a view would keep the whole forward's convolution input alive.
+                        Ok((
+                            y,
+                            (conv.tail_after(t - 1)?.force_contiguous()?, final_state),
+                        ))
                     },
                 )
             }
@@ -2061,7 +2065,8 @@ impl DeltaNetCache {
                 self.ssm_state = Some(ssm_state);
             }
             None => {
-                self.conv_state = Some(conv_tail.contiguous()?);
+                // A copy: a view would keep the whole forward's convolution input alive.
+                self.conv_state = Some(conv_tail.force_contiguous()?);
                 self.ssm_state = Some(last);
             }
         }
