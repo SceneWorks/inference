@@ -137,6 +137,15 @@ evidence.
     indexing. The smaller launch stays unchanged. Keep this paired with the
     `candle-kernels` entries in `src/conv.cu` when updating either vendor.
 
+11. `src/quantized/{mod,cuda,dummy_cuda}.rs` — one local addition, not upstream (SW-7378):
+    `QTensor::narrow_rows` returns a row range of a quantized matrix. On CUDA it shares the matrix's
+    allocation, so `PaddedCudaSlice` holds an `Arc<CudaSlice>` and a start offset, and the kernels are
+    passed `padded()`, the view from that offset to the end of the allocation, instead of the whole
+    slice. A tensor made any other way starts at offset 0 and passes the same pointer as before.
+    candle-llm loads the experts of an MoE layer with it: as allocations of their own, the 30,720
+    expert matrices of a Qwen4 q4 tier (576 KiB each) can waste part of every 2 MiB page. See
+    *Row ranges share an allocation* below.
+
 Everything else (`src/**`, `tests/**`, `benches/**`, `examples/**`, `README.md`, `LICENSE`) is
 byte-for-byte upstream. Diff against an upstream checkout to confirm these are the sole deltas.
 
@@ -155,6 +164,12 @@ unchanged code path). llama.cpp zeroes the same padding for the same reason. Wit
 the term is an exact `0`, so zeroing it changes no finite result. candle-llm's
 `primitives::quant::cuda_tests::quantize_on_load_zeroes_the_padding_mmq_reads` pins it on the CUDA
 lane.
+
+## Row ranges share an allocation
+
+The fast MMQ kernels read past the last row of a matrix (above). For a row range that is not the last
+one of its matrix, what follows is the next range's blocks instead of zeros. They are finite blocks,
+and the activations they meet are zero, so each term is the same exact `0`.
 
 ## Untracked operands get no gradient
 
@@ -327,8 +342,9 @@ outstanding until synchronization, and live backing cannot be released.
    2026-06-24 does), and the zeroed quantized padding (`src/quantized/cuda.rs`) unless the new
    revision zeroes it itself, and the untracked-operand backward guards (`src/backprop.rs`) unless
    the new revision skips untracked operands itself, and the pickle storage-size check
-   (`src/pickle.rs`, sc-27456) unless the new revision bounds the read itself — only then can this
-   vendor and its `[patch]` be dropped.
+   (`src/pickle.rs`, sc-27456) unless the new revision bounds the read itself, and
+   `QTensor::narrow_rows` (`src/quantized/`, SW-7378) unless the new revision can share a quantized
+   allocation itself — only then can this vendor and its `[patch]` be dropped.
 3. Re-apply the shared model-file progress patch above (including request capture and exact
    source-byte tests). Do not replace mmap range consumption with mapped address-space size.
 4. Re-derive `Cargo.toml` from the new upstream workspace manifest as described above.

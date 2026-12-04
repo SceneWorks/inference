@@ -841,6 +841,35 @@ impl Qwen35VisionModel {
         })
     }
 
+    /// The tensors of a published encoder of this geometry.
+    pub(crate) fn required_keys(prefix: &str, cfg: &Qwen35VisionConfig) -> Vec<String> {
+        let mut modules = vec!["patch_embed.proj".to_owned()];
+        for block in 0..cfg.depth {
+            modules.extend(
+                [
+                    "norm1",
+                    "norm2",
+                    "attn.qkv",
+                    "attn.proj",
+                    "mlp.linear_fc1",
+                    "mlp.linear_fc2",
+                ]
+                .map(|module| format!("blocks.{block}.{module}")),
+            );
+        }
+        let taps = 0..cfg.deepstack_visual_indexes.len();
+        for merger in std::iter::once("merger".to_owned())
+            .chain(taps.map(|tap| format!("deepstack_merger_list.{tap}")))
+        {
+            modules.extend(["norm", "linear_fc1", "linear_fc2"].map(|m| format!("{merger}.{m}")));
+        }
+        let mut keys = vec![join(prefix, "pos_embed.weight")];
+        for module in modules {
+            keys.extend(["weight", "bias"].map(|p| join(prefix, &format!("{module}.{p}"))));
+        }
+        keys
+    }
+
     /// The most attention scores a block computes at once.
     pub(crate) fn attention_scores(&self) -> usize {
         self.attention_scores

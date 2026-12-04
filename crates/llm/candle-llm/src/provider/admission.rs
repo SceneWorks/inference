@@ -93,8 +93,10 @@ pub(super) fn qwen4_native_mtp(dir: &Path, qwen4: &Qwen4Moe) -> CoreResult<core_
 
 /// [`core_llm::checkpoint_payload_bytes`] and [`core_llm::checkpoint_staging_bytes`] of a Qwen4
 /// snapshot, without its lookup table, without its MTP head unless `head`, and without its vision
-/// encoder, which is read when a request first needs it ([`VisionTower`]).
+/// encoder, which is read when a request first needs it ([`VisionTower`]). Refuses a snapshot without
+/// one of the files its index names.
 pub(super) fn qwen4_checkpoint_bytes(dir: &Path, head: bool) -> CoreResult<(u64, u64)> {
+    core_llm::qwen4::weight_shards(dir)?;
     let skip = |name: &str| {
         core_llm::qwen4::is_table_tensor(name)
             || is_vision_tensor(name)
@@ -149,8 +151,7 @@ pub(super) fn load_memory_requirements(
         .checked_add(working.cast)?
         .checked_add(working.copy)?;
     let host = match (working.host, cuda) {
-        // Plus the stored GGML blocks the weight reader keeps on the host until the decoder is
-        // built (sc-19375).
+        // Plus the stored GGML blocks the weight reader has read onto the host at once (sc-19375).
         (HostRule::Dense, true) => staging.checked_add(working.held)?,
         (HostRule::Dense, false) => payload.checked_mul(3)?,
         (HostRule::Packed, _) | (HostRule::Gguf, true) => payload.checked_mul(2)?,
@@ -232,9 +233,9 @@ pub(super) struct LoadWorkingSet {
     pub(super) cast: u64,
     /// The quantized projection copy, built beside the source.
     pub(super) copy: u64,
-    /// Payload bytes held on the **host** rather than the device until the decoder is built: a
-    /// prepared tier's stored GGML blocks, which the weight reader keeps host-side so each
-    /// `QTensor` is built once on the device (sc-19375). Not part of `source`.
+    /// The most **host** bytes held at once of what is read there rather than onto the device: a
+    /// prepared tier's stored GGML blocks, from which each `QTensor` is built once on the device
+    /// (sc-19375), and a ModelOpt snapshot's packed triples. Not part of `source`.
     pub(super) held: u64,
     /// How the host domain is priced.
     pub(super) host: HostRule,
@@ -261,11 +262,11 @@ impl LoadWorkingSet {
         }
     }
 
-    /// Move `bytes` of the resident source to the host ([`LoadWorkingSet::held`]).
-    pub(super) fn holding_on_host(self, bytes: u64) -> Self {
+    /// Move `bytes` of the resident source to the host, which holds at most `held` for them.
+    pub(super) fn holding_on_host(self, bytes: u64, held: u64) -> Self {
         Self {
             source: self.source.saturating_sub(bytes),
-            held: bytes,
+            held,
             ..self
         }
     }
@@ -273,21 +274,48 @@ impl LoadWorkingSet {
 
 /// The payload bytes of a snapshot's stored GGML block tensors
 /// ([`ggml_block_storage`](crate::primitives::quant::ggml_block_storage)) — what
-/// [`Weights::from_dir`] reads onto the host instead of the device (sc-19375). `None` on
-/// overflow.
+/// [`Weights::from_dir`] leaves in its files and reads onto the host instead of the device
+/// (sc-19375). `None` on overflow.
 pub(super) fn stored_block_bytes(tensors: &SnapshotTensors) -> Option<u64> {
     tensors
         .values()
-        .filter(|t| {
-            crate::primitives::quant::ggml_block_storage(t.dtype == "U8", &t.shape).is_some()
-        })
-        .try_fold(0u64, |total, t| {
-            let bytes = t
-                .shape
-                .iter()
-                .try_fold(1u64, |n, &d| n.checked_mul(d as u64))?;
-            total.checked_add(bytes)
-        })
+        .filter(|t| is_stored_block(t))
+        .try_fold(0u64, |total, t| total.checked_add(t.elements()?))
+}
+
+/// The most host bytes a Qwen3.5 load holds of its stored GGML blocks: it frees them after the
+/// embedding and the LM head, after each layer, and after the MTP head
+/// ([`Weights::release_blocks`](crate::primitives::Weights::release_blocks)). Twice the largest of
+/// these, because the blocks of several tensors are joined into one matrix. `None` on overflow.
+pub(super) fn stored_block_window_bytes(tensors: &SnapshotTensors) -> Option<u64> {
+    let held = bytes_by_layer(tensors, |t| match is_stored_block(t) {
+        true => t.elements(),
+        false => Some(0),
+    })?;
+    held.into_values().max().unwrap_or(0).checked_mul(2)
+}
+
+fn is_stored_block(tensor: &TensorHeader) -> bool {
+    crate::primitives::quant::ggml_block_storage(tensor.dtype == "U8", &tensor.shape).is_some()
+}
+
+/// The sums of `bytes` over the tensors of each decoder layer, over those of the MTP head, and over
+/// the rest, which have no name here.
+fn bytes_by_layer(
+    tensors: &SnapshotTensors,
+    bytes: impl Fn(&TensorHeader) -> Option<u64>,
+) -> Option<std::collections::HashMap<&str, u64>> {
+    let mut layers = std::collections::HashMap::<&str, u64>::new();
+    for (name, tensor) in tensors {
+        let layer = match name.split_once("layers.") {
+            _ if is_mtp_tensor(name) => "mtp",
+            Some((_, rest)) => rest.split('.').next().unwrap_or_default(),
+            None => "",
+        };
+        let held = layers.entry(layer).or_default();
+        *held = held.checked_add(bytes(tensor)?)?;
+    }
+    Some(layers)
 }
 
 /// The headroom a Qwen4 load needs beside its source when it does not quantize: three times its
@@ -296,25 +324,13 @@ pub(super) fn stored_block_bytes(tensors: &SnapshotTensors) -> Option<u64> {
 /// allocator rounds up and keeps of the tensors a layer freed. The vision encoder, whose f32 cast
 /// is most of what other loads' headroom is for, is read later.
 pub(super) fn qwen4_headroom_bytes(tensors: &SnapshotTensors) -> Option<u64> {
-    let mut layers = std::collections::HashMap::<&str, u64>::new();
-    for (name, tensor) in tensors {
-        let Some((stack, rest)) = name.split_once("layers.") else {
-            continue;
-        };
-        let index = rest.split('.').next().unwrap_or_default();
-        let layer = &name[..stack.len() + "layers.".len() + index.len()];
-        // Qwen4 stores its dense tensors as BF16, and blocks are not read onto the device.
-        let bytes = match tensor.dtype.as_str() {
-            "U8" => 0,
-            _ => tensor
-                .shape
-                .iter()
-                .try_fold(2u64, |n, &d| n.checked_mul(d as u64))?,
-        };
-        let held = layers.entry(layer).or_default();
-        *held = held.checked_add(bytes)?;
-    }
-    layers.into_values().max().unwrap_or(0).checked_mul(3)
+    // Qwen4 stores its dense tensors as BF16, and blocks are not read onto the device.
+    let mut held = bytes_by_layer(tensors, |t| match t.dtype.as_str() {
+        "U8" => Some(0),
+        _ => t.elements()?.checked_mul(2),
+    })?;
+    held.remove("");
+    held.into_values().max().unwrap_or(0).checked_mul(3)
 }
 
 /// Bytes of the token embedding a CUDA load keeps in system memory
@@ -522,6 +538,11 @@ impl TensorHeader {
             [rows, cols] => Some((rows, cols)),
             _ => None,
         }
+    }
+
+    fn elements(&self) -> Option<u64> {
+        let mut dims = self.shape.iter();
+        dims.try_fold(1u64, |n, &d| n.checked_mul(d as u64))
     }
 }
 
@@ -1082,25 +1103,16 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                     .rsplit_once(".mlp.experts.")
                     .map(|(_, name)| name)
                     .filter(|name| matches!(*name, "gate_up_proj" | "down_proj"));
-                // A prepared tier's stored GGML blocks (sc-19375) are rebuilt slice by slice
-                // exactly as stored, at the blocks each slice holds.
+                // A prepared tier's stored GGML blocks (sc-19375) are rebuilt exactly as stored. The
+                // experts of a stack are rows of one matrix.
                 if let Some((dtype, rows, cols)) = crate::primitives::quant::ggml_block_storage(
                     tensor.dtype == "U8",
                     &tensor.shape,
                 ) {
                     consumed.insert(key.as_str());
-                    let slices = match (stacked, cfg.moe) {
-                        (Some("gate_up_proj"), Some(moe)) => 2 * moe.num_experts as usize,
-                        (Some("down_proj"), Some(moe)) => moe.num_experts as usize,
-                        (Some(_), _) => continue,
-                        (None, _) => 1,
-                    };
-                    let slice = ggml_device_bytes(
-                        (rows.checked_div(slices)? as u64).checked_mul(cols as u64)?,
-                        dtype,
-                    )?;
-                    for _ in 0..slices {
-                        add(slice)?;
+                    if stacked.is_none() || cfg.moe.is_some() {
+                        let elements = (rows as u64).checked_mul(cols as u64)?;
+                        add(ggml_device_bytes(elements, dtype)?)?;
                     }
                     continue;
                 }

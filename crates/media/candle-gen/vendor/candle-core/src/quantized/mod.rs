@@ -673,6 +673,26 @@ impl QTensor {
         self.shape.rank()
     }
 
+    /// Rows `first..first + rows` of a matrix (SceneWorks delta, see VENDORED.md). On CUDA they stay
+    /// where they are and keep this tensor's allocation alive; elsewhere they are copied.
+    pub fn narrow_rows(&self, first: usize, rows: usize) -> Result<Self> {
+        let (n, k) = self.shape.dims2()?;
+        if first.checked_add(rows).is_none_or(|end| end > n) {
+            crate::bail!("rows {first}..+{rows} of a {n} x {k} quantized matrix")
+        }
+        let row = k / self.dtype().block_size() * self.dtype().type_size();
+        let (start, len) = (first * row, rows * row);
+        let storage = match &self.storage {
+            QStorage::Cuda(storage) => QStorage::Cuda(storage.narrow(start, len)?),
+            _ => {
+                let data = self.data()?;
+                let blocks = Cow::Borrowed(&data[start..start + len]);
+                QStorage::from_data(blocks, &self.device(), self.dtype())?
+            }
+        };
+        Self::new(storage, (rows, k))
+    }
+
     pub fn shape(&self) -> &Shape {
         &self.shape
     }

@@ -307,6 +307,23 @@ fn a_damaged_table_is_refused() {
     std::fs::write(&shard, retyped).unwrap();
     assert!(error().contains("stored as U16"), "{}", error());
 
+    let mut shapeless: Value = serde_json::from_str(&header).unwrap();
+    for (name, tensor) in shapeless.as_object_mut().unwrap() {
+        if name.contains(".shard_") {
+            tensor["shape"] = json!([]);
+        }
+    }
+    let mut shapeless = shapeless.to_string().into_bytes();
+    shapeless.resize(header_len, b' ');
+    let mut damaged = bytes.clone();
+    damaged[8..8 + header_len].copy_from_slice(&shapeless);
+    std::fs::write(&shard, damaged).unwrap();
+    assert!(
+        error().contains(".shard_") && error().contains("shape []"),
+        "{}",
+        error()
+    );
+
     std::fs::write(&shard, &bytes[..8 + header_len]).unwrap();
     assert!(error().contains("past the end"), "{}", error());
 }
@@ -328,6 +345,13 @@ fn weight_files_leave_out_the_ones_holding_only_the_table() {
             "lm_head.weight": "c.safetensors",
         }),
     );
+    std::fs::write(dir.path().join("b.safetensors"), "").unwrap();
+    let missing = weight_shards(dir.path()).unwrap_err().to_string();
+    assert!(
+        missing.contains("c.safetensors, which is missing"),
+        "{missing}"
+    );
+    std::fs::write(dir.path().join("c.safetensors"), "").unwrap();
     let files = weight_shards(dir.path()).unwrap();
     assert_eq!(
         files,

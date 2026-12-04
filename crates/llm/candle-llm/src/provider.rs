@@ -720,8 +720,8 @@ fn prefix_path_for(
 }
 
 impl Qwen35Vision {
-    /// The visual tokens of `images` and `videos`, and the bytes encoding them needs, loading an
-    /// encoder that is not on the device included.
+    /// The visual tokens of `images` and `videos`, and the bytes encoding them needs beside the
+    /// encoder ([`VisionTower::load_bytes`]).
     fn estimate_workspace(
         &self,
         images: &[&ImageRef],
@@ -806,7 +806,6 @@ impl Qwen35Vision {
             .checked_add(activations)
             .and_then(|v| v.checked_add(attention))
             .and_then(|v| v.checked_add(mlp))
-            .and_then(|v| v.checked_add(self.tower.load_bytes()))
             .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
         Ok((tokens, required))
     }
@@ -2821,7 +2820,9 @@ impl LlamaProvider {
             );
             let mut resident_payload = payload;
             let mut headroom_limit = None;
-            let (cast, copy, held) = if builds && (cuda || format.is_some() || device.is_some()) {
+            let (cast, copy, blocks, held) = if builds
+                && (cuda || format.is_some() || device.is_some())
+            {
                 let mut tensors = snapshot_tensor_headers(source)?;
                 tensors.retain(|name, _| {
                     !(qwen4.is_some() && is_vision_tensor(name)
@@ -2858,7 +2859,7 @@ impl LlamaProvider {
                     None => (0, Default::default()),
                 };
                 // Off CUDA the compute dtype is f32 and the host rule's three payloads cover it.
-                let (cast, held) = if cuda {
+                let (cast, blocks, held) = if cuda {
                     let horiz_window = qwen35_horiz_dense_window_bytes(
                         &decoder,
                         decoder_root.as_deref(),
@@ -2866,23 +2867,29 @@ impl LlamaProvider {
                         &tensors,
                     )
                     .ok_or_else(overflow)?;
+                    let blocks = stored_block_bytes(&tensors);
+                    let held = match decoder {
+                        PricedDecoder::Qwen35(..) => stored_block_window_bytes(&tensors),
+                        _ => blocks,
+                    };
+                    let modelopt = modelopt_host_bytes(&tensors).ok_or_else(overflow)?;
+                    let with_modelopt = |b: Option<u64>| b.and_then(|b| b.checked_add(modelopt));
                     (
                         snapshot_cast_copy_bytes(&tensors, &consumed)
                             .and_then(|b| b.checked_add(horiz_window))
                             .ok_or_else(overflow)?,
-                        stored_block_bytes(&tensors)
-                            .and_then(|b| b.checked_add(modelopt_host_bytes(&tensors)?))
-                            .ok_or_else(overflow)?,
+                        with_modelopt(blocks).ok_or_else(overflow)?,
+                        with_modelopt(held).ok_or_else(overflow)?,
                     )
                 } else {
-                    (0, 0)
+                    (0, 0, 0)
                 };
                 if qwen4.is_some() && requested.is_none() {
                     headroom_limit = Some(qwen4_headroom_bytes(&tensors).ok_or_else(overflow)?);
                 }
-                (cast, copy, held)
+                (cast, copy, blocks, held)
             } else {
-                (0, 0, 0)
+                (0, 0, 0, 0)
             };
             LoadWorkingSet {
                 headroom_limit,
@@ -2892,7 +2899,7 @@ impl LlamaProvider {
                     copy,
                     decoder.is_packed(),
                 )
-                .holding_on_host(held)
+                .holding_on_host(blocks, held)
             }
         };
         let base_working_source = working.source;
@@ -3038,6 +3045,10 @@ impl LlamaProvider {
             .map(|qwen4| qwen4_native_mtp(dir, &qwen4))
             .transpose()?;
         let is_qwen4 = qwen4_head.is_some();
+        let later = match Qwen35VisionConfig::from_json(&cfg_value) {
+            Ok(vcfg) if is_qwen4 => VisionTower::on_demand(dir, device, &vcfg)?,
+            _ => None,
+        };
         let (mut weights, prism) = if is_prism {
             let checkpoint =
                 crate::prism_checkpoint::PrismMlxCheckpoint::open(dir, device, &cfg_value)
@@ -3156,10 +3167,6 @@ impl LlamaProvider {
         // VLM) and the config exposes a `vision_config`. Covers Qwen3.6 (`qwen3_5`) and Qwen3-VL
         // (`qwen3_vl`), which share the identical Qwen3-VL ViT tower (Qwen3-VL adds DeepStack taps).
         // Absent → a text-only checkpoint.
-        let later = match Qwen35VisionConfig::from_json(&cfg_value) {
-            Ok(vcfg) if is_qwen4 => VisionTower::on_demand(dir, device, &vcfg)?,
-            _ => None,
-        };
         let dense_vision =
             later.is_some() || weights.contains("model.visual.patch_embed.proj.weight");
         let prism_vision = is_prism && weights.contains("vision_tower.patch_embed.proj.weight");
