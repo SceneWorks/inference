@@ -48,6 +48,7 @@ fn dspine_b16() -> Value {
 /// The Qwen3.8-27B target the draft was trained for.
 fn qwen38_27b() -> BlockDraftTarget {
     BlockDraftTarget {
+        family: BlockDraftFamily::Qwen35,
         hidden_size: 5120,
         num_layers: 64,
         vocab_size: 248320,
@@ -690,4 +691,137 @@ fn the_dflash2_load_is_priced_by_the_groups_it_materializes() {
         at(50_000),
         "E5: the 2,048-token window caps every term"
     );
+}
+
+// ---- DFlash2 for Qwen4 (SW-7381). ----
+
+/// The values with which `RadixArk/Qwen4-35B-A3B-Dflash2` @ cb9d9b21 differs from the draft above.
+/// Its repository declares no licence, so the file itself is not here.
+fn dflash2_qwen4() -> Value {
+    let rope = serde_json::json!({
+        "rope_theta": 10000000, "rope_type": "default",
+        "partial_rotary_factor": 1.0, "use_fope": false
+    });
+    let mut raw = dflash2_27b();
+    for (key, value) in [
+        ("hidden_size", 2048.into()),
+        ("intermediate_size", 6144.into()),
+        ("num_attention_heads", 16.into()),
+        ("num_key_value_heads", 2.into()),
+        ("is_causal", true.into()),
+        ("num_target_layers", Value::Null),
+        ("attention_sink_bias", false.into()),
+        ("use_gemma_norm", false.into()),
+        ("rope_scaling", rope.clone()),
+        ("rope_parameters", rope),
+    ] {
+        raw[key] = value;
+    }
+    for (key, value) in [
+        ("target_layer_ids", serde_json::json!([19, 23, 27, 31, 35])),
+        ("mask_token_id", 248077.into()),
+        ("num_target_layers", Value::Null),
+        ("attention_mode", "gqa".into()),
+        ("attention_sink_bias", false.into()),
+        ("attention_value_scale", Value::Null),
+        ("final_logit_softcapping", Value::Null),
+        ("projector_type", Value::Null),
+        ("output_multiplier", 1.0.into()),
+    ] {
+        raw["dflash_config"][key] = value;
+    }
+    raw
+}
+
+/// `Qwen/Qwen4-35B-A3B`: its tokenizer defines the ids below 248077.
+fn qwen4_35b() -> BlockDraftTarget {
+    BlockDraftTarget {
+        family: BlockDraftFamily::Qwen4,
+        hidden_size: 2048,
+        num_layers: 40,
+        ..qwen38_27b()
+    }
+}
+
+#[test]
+fn the_qwen4_dflash2_config_parses_and_fits_its_target() {
+    let cfg = BlockDraftConfig::from_json(&dflash2_qwen4()).unwrap();
+    assert_eq!(cfg.target_layer_ids, [19, 23, 27, 31, 35]);
+    assert_eq!((cfg.num_target_layers, cfg.mask_token_id), (None, 248077));
+    assert_eq!((cfg.max_depth(), cfg.context_rows()), (7, Some(2047)));
+    assert!(matches!(
+        cfg.head,
+        BlockDraftHead::DFlash2 { causal: true, .. }
+    ));
+    assert_eq!(cfg.mismatches(&qwen4_35b()), []);
+    // The published `model.safetensors` is 790,326,352 bytes: these 81 tensors and its header.
+    let elements = |(_, shape): (String, Vec<usize>)| shape.iter().product::<usize>();
+    assert_eq!(cfg.tensors().len(), 81);
+    assert_eq!(
+        cfg.tensors().into_iter().map(elements).sum::<usize>(),
+        395_158_784
+    );
+}
+
+#[test]
+fn a_dflash2_draft_is_refused_on_a_qwen4_target_it_does_not_fit() {
+    let refusal = |edit: &dyn Fn(&mut BlockDraftConfig), target: &BlockDraftTarget| {
+        let mut cfg = BlockDraftConfig::from_json(&dflash2_qwen4()).unwrap();
+        edit(&mut cfg);
+        block_draft_refusal_reason(&cfg.mismatches(target))
+    };
+    let qwen4 = qwen4_35b();
+    // The rows of the last layer would be what a 41st layer reads.
+    assert_eq!(
+        refusal(&|cfg| cfg.target_layer_ids[4] = 39, &qwen4),
+        "block draft: target_layers: target_layer_ids [19, 23, 27, 31, 39] do not fit a 40-layer \
+         target"
+    );
+    assert_eq!(refusal(&|cfg| cfg.target_layer_ids[4] = 38, &qwen4), "");
+    assert!(refusal(&|cfg| cfg.num_target_layers = Some(64), &qwen4)
+        .starts_with("block draft: target_layers: "));
+    assert!(
+        refusal(&|cfg| cfg.mask_token_id = 248320, &qwen4).starts_with("block draft: mask_token: ")
+    );
+    // Qwen3.6-35B-A3B has the same width, depth and vocabulary. Only the mask token tells them
+    // apart: there it must be one the tokenizer defines.
+    let qwen36 = BlockDraftTarget {
+        family: BlockDraftFamily::Qwen35,
+        ..qwen4
+    };
+    assert!(refusal(&|_| (), &qwen36).starts_with("block draft: mask_token: "));
+    let qwen38 = BlockDraftConfig::from_json(&dflash2_27b()).unwrap();
+    let kinds = |t| {
+        qwen38
+            .mismatches(t)
+            .iter()
+            .map(|r| r.kind())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(&qwen4), ["hidden_size", "target_layers"]);
+}
+
+#[test]
+fn a_switched_on_feature_of_the_qwen4_dflash2_config_is_refused_by_name() {
+    for (object, key, value) in [
+        ("", "attention_sink_bias", Value::Bool(true)),
+        ("", "use_gemma_norm", true.into()),
+        ("dflash_config", "attention_sink_bias", true.into()),
+        ("dflash_config", "attention_value_scale", 0.5.into()),
+        ("dflash_config", "attention_mode", "mla".into()),
+        ("rope_scaling", "use_fope", true.into()),
+        ("rope_scaling", "rope_type", "yarn".into()),
+        ("rope_parameters", "partial_rotary_factor", 0.5.into()),
+    ] {
+        let mut raw = dflash2_qwen4();
+        let at = if object.is_empty() {
+            &mut raw
+        } else {
+            &mut raw[object]
+        };
+        at[key] = value;
+        let refused = BlockDraftConfig::from_json(&raw).unwrap_err();
+        assert_eq!(refused.kind(), "format");
+        assert!(refused.to_string().contains(key), "{refused}");
+    }
 }

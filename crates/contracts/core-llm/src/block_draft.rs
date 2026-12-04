@@ -214,7 +214,8 @@ pub enum BlockDraftRefusal {
         /// The target's.
         target: usize,
     },
-    /// The draft's mask token is not a token the target embeds and its tokenizer defines.
+    /// The draft's mask token is not a token the target embeds and, but for Qwen4, its tokenizer
+    /// defines.
     MaskToken {
         /// The draft's `mask_token_id`.
         mask: i64,
@@ -223,12 +224,13 @@ pub enum BlockDraftRefusal {
         /// The target model's `vocab_size`.
         target: usize,
     },
-    /// The draft reads target layers the target does not have, or was built for another depth.
+    /// The draft reads target layers whose rows the target does not hand out, or was built for
+    /// another depth.
     TargetLayers {
         /// The draft's `target_layer_ids`.
         ids: Vec<usize>,
-        /// The draft's `num_target_layers`.
-        declared: usize,
+        /// The draft's `num_target_layers`, when it declares one.
+        declared: Option<usize>,
         /// The target's decoder layer count.
         target: usize,
     },
@@ -284,11 +286,13 @@ impl std::fmt::Display for BlockDraftRefusal {
                 ids,
                 declared,
                 target,
-            } => write!(
-                f,
-                "target_layer_ids {ids:?} (built for {declared} target layers) do not fit a \
-                 {target}-layer target"
-            ),
+            } => {
+                write!(f, "target_layer_ids {ids:?} ")?;
+                if let Some(declared) = declared {
+                    write!(f, "(built for {declared} target layers) ")?;
+                }
+                write!(f, "do not fit a {target}-layer target")
+            }
         }
     }
 }
@@ -302,9 +306,22 @@ pub fn block_draft_refusal_reason(refusals: &[BlockDraftRefusal]) -> String {
         .join("; ")
 }
 
+/// The decoder a block draft reads, which says where its tapped rows come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockDraftFamily {
+    /// The Qwen3.5/3.8 hybrid: a tapped layer's rows are its output.
+    Qwen35,
+    /// Qwen4: a tapped layer's rows are what the next layer's attention or DeltaNet reads, the gated
+    /// mix of the residual streams (SGLang's Qwen4 support, the reference of
+    /// `RadixArk/Qwen4-35B-A3B-Dflash2`). So the last layer has none.
+    Qwen4,
+}
+
 /// What a target offers a block draft: the geometry the draft must match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockDraftTarget {
+    /// The target's decoder.
+    pub family: BlockDraftFamily,
     /// The target's residual width.
     pub hidden_size: usize,
     /// The target's decoder layer count.
@@ -342,10 +359,10 @@ pub struct BlockDraftConfig {
     pub block_size: usize,
     /// The token id the block's draft rows carry.
     pub mask_token_id: i64,
-    /// The target layers whose output rows the draft reads, in order.
+    /// The target layers whose rows the draft reads ([`BlockDraftFamily`]), in order.
     pub target_layer_ids: Vec<usize>,
-    /// The target depth the draft was built for.
-    pub num_target_layers: usize,
+    /// The target depth the draft was built for, when the config declares one.
+    pub num_target_layers: Option<usize>,
     /// One sliding window over every draft layer (`None`: full attention).
     pub sliding_window: Option<usize>,
     /// Candidates per row the format's head scores (top-k of the draft row's logits): DSpine's
@@ -402,6 +419,11 @@ fn dflash_config(raw: &Value) -> std::result::Result<&Value, BlockDraftRefusal> 
     raw.get("dflash_config")
         .filter(|d| d.is_object())
         .ok_or_else(|| BlockDraftRefusal::Format("missing `dflash_config`".into()))
+}
+
+/// Whether `v` leaves `key` out or switches it off.
+fn absent(v: &Value, key: &str) -> bool {
+    matches!(v.get(key), None | Some(Value::Null | Value::Bool(false)))
 }
 
 fn uint(v: &Value, key: &str) -> std::result::Result<usize, BlockDraftRefusal> {
@@ -561,13 +583,20 @@ impl BlockDraftConfig {
             "attention_sink_bias",
             "attention_value_scale",
         ] {
-            need(d.get(key).is_none_or(Value::is_null), || {
+            need(absent(d, key), || {
                 format!("`{key}` is a head a DFlash2 draft does not have")
             })?;
         }
         need(raw.get("code_bridge_second_pass").is_none(), || {
             "`code_bridge_second_pass` is a head a DFlash2 draft does not have".into()
         })?;
+        for key in ["attention_sink_bias", "use_gemma_norm"] {
+            need(absent(raw, key), || format!("`{key}` is not supported"))?;
+        }
+        need(
+            d.get("attention_mode").is_none_or(|mode| mode == "gqa"),
+            || "DFlash2 requires `attention_mode` = \"gqa\"".into(),
+        )?;
         let hidden = uint(raw, "hidden_size")?;
         let conv_kernel_size = uint(d, "conv_kernel_size")?;
         let conv_group_size = uint(d, "conv_group_size")?;
@@ -665,15 +694,19 @@ impl BlockDraftConfig {
                 format!("{name} requires `{key}` = {want}")
             })?;
         }
-        let rope_type = raw
-            .get("rope_parameters")
-            .and_then(|p| p.get("rope_type").or_else(|| p.get("type")))
-            .and_then(Value::as_str)
-            .unwrap_or("default");
-        need(
-            rope_type == "default" && raw.get("rope_scaling").is_none_or(Value::is_null),
-            || format!("only default RoPE is supported (got {rope_type})"),
-        )?;
+        for key in ["rope_parameters", "rope_scaling"] {
+            let Some(rope) = raw.get(key).filter(|rope| !rope.is_null()) else {
+                continue;
+            };
+            let default = |name: &str| rope.get(name).is_none_or(|v| v == "default");
+            let whole = rope
+                .get("partial_rotary_factor")
+                .is_none_or(|v| v.as_f64() == Some(1.0));
+            need(
+                default("rope_type") && default("type") && whole && absent(rope, "use_fope"),
+                || format!("only default RoPE is supported (got `{key}` = {rope})"),
+            )?;
+        }
         let rope_theta = raw
             .get("rope_theta")
             .or_else(|| raw.get("rope_parameters").and_then(|p| p.get("rope_theta")))
@@ -717,7 +750,10 @@ impl BlockDraftConfig {
             block_size,
             mask_token_id,
             target_layer_ids,
-            num_target_layers: uint(raw, "num_target_layers")?,
+            num_target_layers: match raw.get("num_target_layers") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(uint(raw, "num_target_layers")?),
+            },
             sliding_window,
             head_topk,
             head,
@@ -760,9 +796,14 @@ impl BlockDraftConfig {
                 target: target.vocab_size,
             });
         }
-        let mask_ok = usize::try_from(self.mask_token_id).is_ok_and(|m| {
-            m < target.tokenizer_vocab && m < target.vocab_size && m < self.vocab_size
-        });
+        // Qwen4's draft was trained with a mask token of its own: the first id its target's
+        // tokenizer does not define, for which the target's embedding has a row.
+        let defined = match target.family {
+            BlockDraftFamily::Qwen35 => target.tokenizer_vocab,
+            BlockDraftFamily::Qwen4 => target.vocab_size,
+        };
+        let mask_ok = usize::try_from(self.mask_token_id)
+            .is_ok_and(|m| m < defined && m < target.vocab_size && m < self.vocab_size);
         if !mask_ok {
             out.push(BlockDraftRefusal::MaskToken {
                 mask: self.mask_token_id,
@@ -773,12 +814,15 @@ impl BlockDraftConfig {
         let mut sorted = self.target_layer_ids.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        if self.num_target_layers != target.num_layers
+        let tapped = match target.family {
+            BlockDraftFamily::Qwen35 => target.num_layers,
+            BlockDraftFamily::Qwen4 => target.num_layers.saturating_sub(1),
+        };
+        if self
+            .num_target_layers
+            .is_some_and(|n| n != target.num_layers)
             || sorted.len() != self.target_layer_ids.len()
-            || self
-                .target_layer_ids
-                .iter()
-                .any(|&l| l >= target.num_layers)
+            || self.target_layer_ids.iter().any(|&l| l >= tapped)
         {
             out.push(BlockDraftRefusal::TargetLayers {
                 ids: self.target_layer_ids.clone(),
@@ -1138,6 +1182,15 @@ impl BlockDraftConfig {
             0
         };
         self.load_bytes(precision) + self.shadow_lm_head_resident_bytes(shadow_head) + staging
+    }
+
+    /// The bytes of the target rows the draft reads of a `prompt`-token prompt
+    /// ([`context_rows`](Self::context_rows) of them at most), at `element_bytes` per element.
+    pub fn prompt_rows_bytes(&self, prompt: usize, element_bytes: u64) -> Option<u64> {
+        let rows = self.context_rows().map_or(prompt, |c| c.min(prompt));
+        u64::try_from(rows.checked_mul(self.tap_width())?)
+            .ok()?
+            .checked_mul(element_bytes)
     }
 
     /// The bytes one request holds for the draft beside the target, at `width` drafts per step

@@ -219,15 +219,17 @@ pub fn resolve_speculative_with(
     }
 }
 
-/// Whether `auto` runs a resident block draft ahead of MTP on one backend, block-draft format and
-/// target tier (SW-7200) — a decision the paired speculative-paths campaign
+/// Whether `auto` runs a resident block draft ahead of MTP on one backend, target family,
+/// block-draft format and target tier (SW-7200) — a decision the paired speculative-paths campaign
 /// (`scripts/release/speculative_bench_campaign.py paths`) measured, with the reason. A block draft
-/// is trained for one target model and the load refuses it on any other, so the format names the
-/// model; the tier is the target's resident projection format (`q4`, `q8`, `bf16`).
+/// is trained for one target model and the load refuses it on any other, so the family and the
+/// format name the model; the tier is the target's resident projection format (`q4`, `q8`, `bf16`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AutoBlockDraftDecision {
     /// The decode backend measured.
     pub backend: crate::DecodeBackend,
+    /// The target's decoder.
+    pub family: crate::BlockDraftFamily,
     /// The resident draft's format.
     pub format: crate::BlockDraftFormat,
     /// The target's resident tier (`q4`, `q8`, `bf16`).
@@ -254,11 +256,14 @@ pub struct AutoBlockDraftDecision {
 /// (`DFlash2` clamped to `7`) with `draft_lm_head_quantize` in `{none, q4, q8}` on RTX PRO 6000
 /// (`cuda-windows`, graphs on) and Apple M5 Max (`mlx`), plus Q4/Q8 Candle/CUDA re-verification
 /// with SW-7353 fused top-k, DynamicConv2, DFlash2 CUDA graph capture, and device greedy chain.
+///
+/// Qwen4 has no entry yet: its draft is not measured against its MTP head, which `auto` runs.
 pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     // Candle/CUDA — pre-SW-7353 baseline campaign run 44516873473; re-measurement with SW-7353
     // fused CUDA kernels, DFlash2 CUDA graphs, and device greedy chain is pending.
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q4",
         prefer: false,
@@ -266,6 +271,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DSpine,
         tier: "q4",
         prefer: false,
@@ -273,6 +279,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q8",
         prefer: false,
@@ -280,6 +287,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DSpine,
         tier: "q8",
         prefer: false,
@@ -287,6 +295,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "bf16",
         prefer: true,
@@ -294,6 +303,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCuda,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DSpine,
         tier: "bf16",
         prefer: false,
@@ -303,6 +313,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     // (the q4 cold rows); bf16 depth 8 / shadow lm_head wired in SW-7353 pending live bf16 sweep.
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q4",
         prefer: true,
@@ -311,6 +322,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q8",
         prefer: true,
@@ -318,6 +330,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DSpine,
         tier: "q4",
         prefer: true,
@@ -325,6 +338,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DSpine,
         tier: "q8",
         prefer: true,
@@ -332,6 +346,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "bf16",
         prefer: false,
@@ -339,6 +354,7 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
+        family: crate::BlockDraftFamily::Qwen35,
         format: crate::BlockDraftFormat::DSpine,
         tier: "bf16",
         prefer: false,
@@ -346,16 +362,17 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
     },
 ];
 
-/// The recorded decision for `backend`, `format` and `tier`, or `None` (not measured — `auto` keeps
+/// The recorded decision for `backend`, `family`, `format` and `tier`, or `None` (not measured — `auto` keeps
 /// its MTP-then-prompt-lookup order).
 pub fn auto_block_draft_decision(
     backend: crate::DecodeBackend,
+    family: crate::BlockDraftFamily,
     format: crate::BlockDraftFormat,
     tier: &str,
 ) -> Option<&'static AutoBlockDraftDecision> {
     AUTO_BLOCK_DRAFT_DECISIONS
         .iter()
-        .find(|d| d.backend == backend && d.format == format && d.tier == tier)
+        .find(|d| (d.backend, d.family, d.format, d.tier) == (backend, family, format, tier))
 }
 
 /// What a loaded target's projections actually hold — the resident fact the tier an
@@ -390,16 +407,17 @@ pub fn auto_block_draft_tier(resident: ResidentQuantization) -> Option<&'static 
 
 /// The `auto_prefers_block_draft` argument of [`resolve_speculative_with`] for a provider on
 /// `backend` holding `resident_draft` (its format, `None` with no block draft resident) beside a
-/// target whose projections hold `resident`: the recorded decision's `prefer`, `false` when no
+/// `family` target whose projections hold `resident`: the recorded decision's `prefer`, `false` when no
 /// draft is resident, the tier is unknown or nothing is recorded.
 pub fn auto_prefers_block_draft(
     backend: crate::DecodeBackend,
+    family: crate::BlockDraftFamily,
     resident_draft: Option<crate::BlockDraftFormat>,
     resident: ResidentQuantization,
 ) -> bool {
     resident_draft
         .zip(auto_block_draft_tier(resident))
-        .and_then(|(format, tier)| auto_block_draft_decision(backend, format, tier))
+        .and_then(|(format, tier)| auto_block_draft_decision(backend, family, format, tier))
         .is_some_and(|d| d.prefer)
 }
 
