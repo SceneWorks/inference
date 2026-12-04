@@ -2916,7 +2916,7 @@ impl Qwen35Cache {
 pub struct Qwen35PrefixState {
     owner: std::sync::Arc<[usize]>,
     layers: Vec<Qwen35PrefixLayer>,
-    qwen4: Option<qwen4::State>,
+    qwen4: Option<Box<qwen4::State>>,
     len: usize,
 }
 
@@ -2973,7 +2973,7 @@ impl Qwen35PrefixState {
 
     /// Bytes the held tensors occupy.
     pub fn bytes(&self) -> usize {
-        let qwen4 = self.qwen4.as_ref().map_or(0, qwen4::State::bytes);
+        let qwen4 = self.qwen4.as_deref().map_or(0, qwen4::State::bytes);
         self.layers.iter().fold(qwen4, |acc, l| {
             let (Qwen35PrefixLayer::Attn(Some((a, b))) | Qwen35PrefixLayer::Delta(Some((a, b)))) =
                 l
@@ -3096,7 +3096,11 @@ impl Qwen35Cache {
         Ok(Qwen35PrefixState {
             owner: self.owner.clone(),
             layers,
-            qwen4: self.qwen4.as_ref().map(|q| q.at(len)).transpose()?,
+            qwen4: self
+                .qwen4
+                .as_ref()
+                .map(|q| q.at(len).map(Box::new))
+                .transpose()?,
             len,
         })
     }
@@ -3178,7 +3182,7 @@ impl Qwen35Cache {
                 }
             }
         }
-        self.qwen4.clone_from(&state.qwen4);
+        self.qwen4 = state.qwen4.as_deref().cloned();
         Ok(())
     }
 }
@@ -3697,7 +3701,7 @@ enum MtpFusion {
 pub struct Qwen35MtpCache {
     layers: Vec<AttnKv>,
     /// The index of a Qwen4 head's layer.
-    qwen4: Option<qwen4::HeadState>,
+    qwen4: Option<Box<qwen4::HeadState>>,
 }
 
 impl Qwen35MtpCache {
@@ -3716,7 +3720,7 @@ impl Qwen35MtpCache {
             layer.kv = None;
         }
         if let Some(qwen4) = &mut self.qwen4 {
-            *qwen4 = qwen4::HeadState::default();
+            **qwen4 = qwen4::HeadState::default();
         }
     }
 
@@ -3725,7 +3729,7 @@ impl Qwen35MtpCache {
         self.layers
             .iter()
             .map(AttnKv::bytes)
-            .chain(self.qwen4.as_ref().map(qwen4::HeadState::bytes))
+            .chain(self.qwen4.as_deref().map(qwen4::HeadState::bytes))
             .fold(0, usize::saturating_add)
     }
 
