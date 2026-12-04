@@ -43,6 +43,28 @@ fn idle_pool_bytes() -> Option<u64> {
     Some(reserved.saturating_sub(used))
 }
 
+/// Whether the allocation pool keeps freed memory across synchronizations instead of giving it back
+/// to the driver at each, which is the default.
+#[allow(dead_code)] // one of the files that include this module
+pub fn keep_freed_memory(keep: bool) -> Option<()> {
+    let context = context()?;
+    if !context.has_async_alloc() {
+        return Some(());
+    }
+    context.bind_to_thread().ok()?;
+    let mut threshold = if keep { u64::MAX } else { 0 };
+    // SAFETY: as in `idle_pool_bytes`; the release threshold is a u64 too.
+    unsafe {
+        let pool = result::device::get_mem_pool(context.cu_device()).ok()?;
+        result::mem_pool::set_attribute(
+            pool,
+            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+            (&mut threshold as *mut u64).cast(),
+        )
+        .ok()
+    }
+}
+
 fn context() -> Option<&'static Arc<CudaContext>> {
     static CONTEXT: OnceLock<Option<Arc<CudaContext>>> = OnceLock::new();
     CONTEXT

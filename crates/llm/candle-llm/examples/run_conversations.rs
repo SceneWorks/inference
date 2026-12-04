@@ -171,7 +171,9 @@ const PROFILED_TOKENS: u32 = 96;
 
 /// Time the parts of a decode step on one long prompt, plain and with the loaded model's drafts.
 /// Every variant runs the same request: once unprofiled as the model is served, then with each part
-/// timed as the host issues it, then with the device drained around each part.
+/// timed as the host issues it, then with the device drained around each part. Last, on CUDA, the
+/// request runs as served again while the driver keeps freed memory, which by default it
+/// takes back at every synchronization: once per step, where the host reads the token.
 fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
     let provider = LlamaProvider::load(spec).map_err(|e| format!("load: {e}"))?;
     let lines: String = (1..=provider
@@ -206,7 +208,12 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
             ("as served", None),
             ("issue", Some(StepTiming::Issue)),
             ("device", Some(StepTiming::Device)),
+            #[cfg(feature = "cuda")]
+            ("as served, freed memory kept", None),
         ] {
+            #[cfg(feature = "cuda")]
+            cuda_memory::keep_freed_memory(pass.ends_with("kept"))
+                .ok_or("the allocation pool refused its release threshold")?;
             if let Some(timing) = timing {
                 step_profile::start(timing);
             }
