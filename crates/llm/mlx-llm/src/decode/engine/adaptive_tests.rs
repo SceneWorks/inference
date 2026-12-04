@@ -1780,6 +1780,7 @@ fn adaptive_tree_sizing_updates_budget_on_mlx_engine() {
             Ok(Proposal {
                 drafts: Drafts::Host(vec![tok]),
                 dists: Vec::new(),
+                ..Proposal::default()
             })
         }
         fn propose_tree(

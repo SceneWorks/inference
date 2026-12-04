@@ -1665,8 +1665,8 @@ fn multimodal_mtp_seed_uses_fused_embeddings_and_matches_text_equivalent() {
     )
     .unwrap();
     assert_eq!(visual.output.tokens, text.output.tokens);
-    let mut visual_stats = visual.stats.clone();
-    let mut text_stats = text.stats.clone();
+    let mut visual_stats = visual.stats;
+    let mut text_stats = text.stats;
     visual_stats.draft_time = None;
     text_stats.draft_time = None;
     visual_stats.phase_timings = None;

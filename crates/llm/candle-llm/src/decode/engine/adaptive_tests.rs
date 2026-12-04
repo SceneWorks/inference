@@ -1925,6 +1925,7 @@ fn adaptive_tree_sizing_updates_budget_on_candle_engine() {
             Ok(Proposal {
                 drafts: Some(Drafts::Host(vec![tok])),
                 dists: Vec::new(),
+                ..Proposal::default()
             })
         }
 
