@@ -68,6 +68,8 @@ use mlx_rs::{Array, Dtype};
 
 #[cfg(feature = "model-inference-proof")]
 mod sensenova_proof;
+mod sequence_logits;
+pub use sequence_logits::SequenceInputs;
 
 /// The registry id of this provider.
 pub const PROVIDER_ID: &str = "mlx-llama";
@@ -516,8 +518,11 @@ impl Decoder {
                 }
                 Decoder::Qwen35(m) => {
                     let c = m.config();
-                    let (attention, recurrent) = if let Some(plan) = c.sensenova_loop {
-                        let full = plan.visits().filter(|&i| !c.is_linear(i)).count();
+                    let (attention, recurrent) = if c.sensenova_loop.is_some() || c.qwen4.is_some()
+                    {
+                        let full = (0..c.visit_count())
+                            .filter(|&i| !c.is_linear(c.physical(i)))
+                            .count();
                         let recurrent_state = u64::from(c.linear_num_value_heads as u32)
                             * c.linear_value_head_dim as u64
                             * c.linear_key_head_dim as u64
@@ -592,6 +597,9 @@ impl Decoder {
                 config: m.config(),
                 prism: m.is_prism(),
             },
+            Decoder::Qwen35(m) if m.config().qwen4.is_some() => {
+                MlxWorkspaceContract::Qwen4(m.config())
+            }
             // The MoE expert gather/scatter lifetime differs from the dense path below and has no
             // complete-model allocator calibration yet. Retain the safe eager estimate rather than
             // applying a dense-Qwen envelope to a different execution graph.
@@ -668,11 +676,13 @@ impl Qwen35Vision {
         let temporal = self.processor.temporal_patch_size.max(1);
         let mut tokens = 0usize;
         let mut pixels = 0u64;
+        let mut largest_frame = 0usize;
         for image in images {
             let (h, w) = self
                 .processor
                 .smart_resize(image.height as usize, image.width as usize)
                 .map_err(|e| to_core(e.into()))?;
+            largest_frame = largest_frame.max((h / patch) * (w / patch));
             tokens = tokens
                 .checked_add((h / patch) * (w / patch) / (merge * merge))
                 .ok_or_else(|| {
@@ -696,6 +706,7 @@ impl Qwen35Vision {
                     self.processor.video_max_pixels,
                 )
                 .map_err(|e| to_core(e.into()))?;
+            largest_frame = largest_frame.max((h / patch) * (w / patch));
             tokens = tokens
                 .checked_add(t * (h / patch) * (w / patch) / (merge * merge))
                 .ok_or_else(|| {
@@ -726,6 +737,8 @@ impl Qwen35Vision {
             .checked_mul(patches)
             .and_then(|v| v.checked_mul(cfg.num_heads.max(0) as u64))
             .and_then(|v| v.checked_mul(12))
+            .zip(vision_attention_bytes(cfg, largest_frame))
+            .map(|(whole, tiled)| whole.min(tiled))
             .ok_or_else(|| {
                 CoreError::InvalidRequest("visual attention workspace overflow".into())
             })?;
@@ -777,6 +790,24 @@ impl Qwen35Vision {
             .map_err(to_core)?;
         Ok((out.pooler_output, out.deepstack_features, grid))
     }
+}
+
+/// Scores a Qwen-VL vision tower holds at once. It attends within one frame at a time, in the tiles
+/// `sdpa` cuts a frame into: one tile being computed, and what MLX's window of command buffers keeps
+/// of the ones before it.
+fn vision_attention_bytes(cfg: &Qwen35VisionConfig, largest_frame: usize) -> Option<u64> {
+    let heads = u64::try_from(cfg.num_heads).ok()?;
+    let head_dim = u64::try_from(cfg.head_dim()).ok()?;
+    let tile = prefill_attention_tile_bytes(
+        u64::try_from(largest_frame).ok()?,
+        heads,
+        heads,
+        head_dim,
+        EAGER_SCORE_ELEMENT_BYTES,
+    )?;
+    tile.checked_add(
+        MLX_EVAL_BUFFER_WINDOW.checked_mul(MLX_MAX_BUFFER_BYTES.checked_add(tile / 3)?)?,
+    )
 }
 
 /// The prepared multimodal prefill: the image-token-expanded prompt ids, the decoder input embeds
@@ -8248,6 +8279,7 @@ enum MlxWorkspaceContract<'a> {
         config: &'a Qwen35Config,
         prism: bool,
     },
+    Qwen4(&'a Qwen35Config),
 }
 
 /// MLX permits ten completed command buffers to remain in flight and can be building the next
@@ -8326,6 +8358,142 @@ fn round_up(value: u64, alignment: u64) -> Option<u64> {
         .checked_mul(alignment)
 }
 
+/// What a Qwen4 request holds, before the K/V a cache keeps beyond the positions it holds and the
+/// driver's wake. Only the K/V, the index keys' scores and the prompt's own input rows grow with the
+/// context: a prompt runs in pieces of [`qwen4::PREFILL_TOKENS`], and past the index's budget a query
+/// gathers as many keys at any length.
+///
+/// [`qwen4::PREFILL_TOKENS`]: crate::models::qwen35::qwen4::PREFILL_TOKENS
+fn estimate_qwen4_decoder_bytes(
+    prompt_tokens: usize,
+    max_new_tokens: u32,
+    geometry: LlmMemoryGeometry,
+    vision_workspace_bytes: u64,
+    mtp_width: u32,
+    config: &Qwen35Config,
+) -> Option<u64> {
+    use crate::models::qwen35::qwen4::{PREFILL_TOKENS, SPARSE_EVAL_TILES, SPARSE_TILE};
+    const F32: u64 = 4;
+    let nonnegative = |value: i32| u64::try_from(value).ok();
+    let (qwen4, moe) = (config.qwen4.as_ref()?, config.moe.as_ref()?);
+    let index = qwen4.sparse_attention;
+    let (group, budget) = (index.group_size as u64, index.budget_groups() as u64);
+    let element = geometry.element_bytes;
+    let hidden = geometry.hidden_size;
+    let prompt = u64::try_from(prompt_tokens).ok()?;
+    let total = prompt.checked_add(u64::from(max_new_tokens))?;
+    let piece = prompt.min(nonnegative(PREFILL_TOKENS)?);
+
+    // The prompt's input rows, as embedded and with the images in place, and its rotary tables.
+    let rotary = nonnegative(config.rotary_dim())?;
+    let inputs = prompt.checked_mul(checked_sum([2 * hidden * element, 2 * rotary * F32])?)?;
+
+    // Ordinary causal attention as far as the budget covers every complete group.
+    let dense = prefill_attention_tile_bytes(
+        total.min((budget + 1) * group),
+        geometry.query_heads,
+        geometry.kv_heads,
+        geometry.head_dim,
+        geometry.score_element_bytes,
+    )?;
+    // Past that, each query of the tiles one evaluation computes holds its own selected keys and
+    // values, and one score per group in the tensors of `SparseIndex::select`: two per index head,
+    // then the sum, the comparison and its result, the negation and the two sorted orders.
+    let gathered = checked_product([
+        (budget + 1) * group,
+        geometry.kv_heads,
+        geometry.head_dim,
+        element,
+    ])?;
+    let groups = total / group;
+    let sparse = if groups > budget {
+        let scores = checked_product([groups, 2 * index.heads as u64 + 6, F32])?;
+        piece
+            .min((SPARSE_TILE * SPARSE_EVAL_TILES) as u64)
+            .checked_mul(checked_sum([gathered, gathered, scores])?)?
+            .checked_add(checked_product([groups, index.head_dim as u64, F32])?)?
+    } else {
+        0
+    };
+
+    // One linear layer of the piece, and the rows of its tokens' experts: what each reads, its gate
+    // and up halves with their product, and what it returns.
+    let mixer = checked_product([piece, qwen35_linear_mixer_elements(config)?, F32])?;
+    let routed = piece.checked_mul(moe.experts_per_tok as u64)?;
+    let per_expert = checked_sum([2 * hidden, 3 * nonnegative(moe.moe_intermediate_size)?])?;
+    let experts = checked_product([routed, per_expert, element])?;
+
+    // MLX keeps an op's inputs until the command buffer that ran it completes, and runs ahead by a
+    // window of them, each at most the buffer limit and the one op that crosses it.
+    let largest = [
+        checked_product([piece, qwen4.residual_streams.count as u64, hidden, F32])?,
+        checked_product([routed, hidden, element])?,
+        checked_product([SPARSE_TILE as u64, gathered])?,
+        checked_product([SPARSE_TILE as u64, index.heads as u64, groups, F32])?,
+    ]
+    .into_iter()
+    .max()?;
+    let window = MLX_EVAL_BUFFER_WINDOW.checked_mul(checked_sum([
+        MLX_MAX_BUFFER_BYTES,
+        largest,
+        MLX_MAX_OPS_PER_BUFFER * MLX_ALLOCATION_PAGE_BYTES,
+    ])?)?;
+
+    // The MTP head is one attention layer, whose K/V grows beside its predecessor.
+    let shape = geometry.kv_shape();
+    let kv = shape.dense_bytes(total)?;
+    let width = u64::from(mtp_width);
+    let mtp = if width > 0 {
+        (kv / shape.layers.max(1))
+            .checked_mul(2)?
+            .checked_add(checked_product([
+                width,
+                checked_sum([hidden, geometry.vocab_size])?,
+                element,
+            ])?)?
+    } else {
+        0
+    };
+    checked_sum([
+        kv,
+        geometry.recurrent_bytes,
+        inputs,
+        core_llm::tiled_prefill_activation_bytes(piece, geometry)?,
+        dense,
+        sparse,
+        mixer,
+        experts,
+        window,
+        mtp,
+        vision_workspace_bytes,
+    ])
+}
+
+/// Elements a token of a Gated DeltaNet layer holds at once on MLX.
+fn qwen35_linear_mixer_elements(config: &Qwen35Config) -> Option<u64> {
+    let nonnegative = |value: i32| u64::try_from(value).ok();
+    let key_heads = nonnegative(config.linear_num_key_heads)?;
+    let value_heads = nonnegative(config.linear_num_value_heads)?;
+    let key_head_dim = nonnegative(config.linear_key_head_dim)?;
+    let conv_kernel = nonnegative(config.linear_conv_kernel_dim)?;
+    let key_width = key_heads.checked_mul(key_head_dim)?;
+    let value_width = value_heads.checked_mul(nonnegative(config.linear_value_head_dim)?)?;
+    let conv_width = key_width.checked_mul(2)?.checked_add(value_width)?;
+    checked_sum([
+        // The ops recurrence expands Q/K from key heads to value heads, casts Q/K/V to F32, and
+        // keeps every F32 Y row until concatenate. Count two Q/K tensors plus V and Y.
+        value_heads.checked_mul(key_head_dim)?.checked_mul(2)?,
+        value_width.checked_mul(2)?,
+        // Bound the lazy linear-mixer graph through the four-term depthwise convolution, normalized
+        // Q/K, gates, and projection outputs. `(2*K + 3)` covers K products, K-1 additions, the
+        // concatenated input, convolution output, and activation output.
+        conv_width.checked_mul(conv_kernel.checked_mul(2)?.checked_add(3)?)?,
+        value_width,
+        key_width.checked_mul(2)?,
+        value_heads.checked_mul(2)?,
+    ])
+}
+
 /// Extra complete-decoder workspace above the generic chunked-attention estimate for dense
 /// Qwen3.5. Every term corresponds to a prompt-sized tensor retained by the Rust graph or by the
 /// pinned MLX evaluator; all tensor elements are charged at four bytes even when the runtime value
@@ -8345,7 +8513,6 @@ fn estimate_qwen35_workspace_extra_bytes(
     let value_heads = nonnegative(config.linear_num_value_heads)?;
     let key_head_dim = nonnegative(config.linear_key_head_dim)?;
     let value_head_dim = nonnegative(config.linear_value_head_dim)?;
-    let conv_kernel = nonnegative(config.linear_conv_kernel_dim)?;
     let key_width = key_heads.checked_mul(key_head_dim)?;
     let value_width = value_heads.checked_mul(value_head_dim)?;
     let conv_width = key_width.checked_mul(2)?.checked_add(value_width)?;
@@ -8366,23 +8533,6 @@ fn estimate_qwen35_workspace_extra_bytes(
         0
     };
 
-    // The ops recurrence expands Q/K from key heads to value heads, casts Q/K/V to F32, and keeps
-    // every F32 Y row until concatenate. Count two Q/K tensors plus V and Y.
-    let recurrence_elements = checked_sum([
-        value_heads.checked_mul(key_head_dim)?.checked_mul(2)?,
-        value_width.checked_mul(2)?,
-    ])?;
-
-    // Bound the lazy linear-mixer graph through the four-term depthwise convolution, normalized
-    // Q/K, gates, and projection outputs. `(2*K + 3)` covers K products, K-1 additions, the
-    // concatenated input, convolution output, and activation output.
-    let mixer_elements = checked_sum([
-        conv_width.checked_mul(conv_kernel.checked_mul(2)?.checked_add(3)?)?,
-        value_width,
-        key_width.checked_mul(2)?,
-        value_heads.checked_mul(2)?,
-    ])?;
-
     // Completed Metal command buffers retain primitive inputs until their callbacks run. Bound one
     // largest prompt-sized output for each possible in-flight/current buffer.
     let largest_output = [
@@ -8398,8 +8548,7 @@ fn estimate_qwen35_workspace_extra_bytes(
 
     let per_token_elements = checked_sum([
         packed_rotation_elements,
-        recurrence_elements,
-        mixer_elements,
+        qwen35_linear_mixer_elements(config)?,
         evaluator_elements,
     ])?;
     let prompt_workspace = checked_product([prompt, per_token_elements, 4])?;
@@ -8544,16 +8693,16 @@ fn estimate_mlx_compressed_request_bytes(
                 false,
             )?)
         }
-        MlxWorkspaceContract::Eager | MlxWorkspaceContract::Qwen35 { .. } => {
-            estimate_mlx_request_bytes(
-                prompt_tokens,
-                max_new_tokens,
-                geometry,
-                vision_workspace_bytes,
-                mtp_width,
-                contract,
-            )
-        }
+        MlxWorkspaceContract::Eager
+        | MlxWorkspaceContract::Qwen35 { .. }
+        | MlxWorkspaceContract::Qwen4(_) => estimate_mlx_request_bytes(
+            prompt_tokens,
+            max_new_tokens,
+            geometry,
+            vision_workspace_bytes,
+            mtp_width,
+            contract,
+        ),
     }
 }
 
@@ -8580,8 +8729,10 @@ fn estimate_mlx_request_bytes(
     let total = prompt.checked_add(u64::from(max_new_tokens))?;
     let runtime = match contract {
         // The hybrid's contract already prices MLX's evaluation window and allocator rounding from
-        // its own frozen probes; only the driver's wake is added.
-        MlxWorkspaceContract::Qwen35 { .. } => MLX_REQUEST_WAKE_BYTES,
+        // its own frozen probes, and Qwen4's from its own geometry; only the driver's wake is added.
+        MlxWorkspaceContract::Qwen35 { .. } | MlxWorkspaceContract::Qwen4(_) => {
+            MLX_REQUEST_WAKE_BYTES
+        }
         MlxWorkspaceContract::Eager => mlx_runtime_request_bytes(
             prompt_tokens,
             total,
@@ -8607,7 +8758,9 @@ fn estimate_mlx_request_bytes(
     let shape = geometry.kv_shape();
     let final_kv = crate::kv_policy::dense_final_kv_bytes(shape, total)?;
     let priced_kv = match contract {
-        MlxWorkspaceContract::Qwen35 { .. } => shape.dense_bytes(total)?,
+        MlxWorkspaceContract::Qwen35 { .. } | MlxWorkspaceContract::Qwen4(_) => {
+            shape.dense_bytes(total)?
+        }
         MlxWorkspaceContract::Eager | MlxWorkspaceContract::Chunked => {
             let block = u64::try_from(crate::primitives::kv_cache::KV_BLOCK_TOKENS).ok()?;
             shape.dense_bytes(round_up(total, block)?.max(block))?
@@ -8754,6 +8907,14 @@ fn estimate_mlx_decoder_bytes(
                 prism,
             )?)
         }
+        MlxWorkspaceContract::Qwen4(config) => estimate_qwen4_decoder_bytes(
+            prompt_tokens,
+            max_new_tokens,
+            geometry,
+            vision_workspace_bytes,
+            mtp_width,
+            config,
+        ),
     }
 }
 

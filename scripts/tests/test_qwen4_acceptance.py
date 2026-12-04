@@ -1,0 +1,335 @@
+"""Tests of the Qwen4-35B-A3B acceptance run (`scripts/release/qwen4_acceptance.py`, SW-7385)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPOSITORY = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPOSITORY))
+from scripts.release import qwen4_acceptance as acceptance  # noqa: E402
+
+GIB = acceptance.GIB
+WEIGHTS, TABLE = 68 * GIB, 38 * GIB
+SHARDS = WEIGHTS + TABLE
+RUN = {"shard_bytes": SHARDS, "weight_bytes": WEIGHTS}
+
+
+def plan(request=None, **environ):
+    environ = {"MODEL_PROOF_HUB_ROOT": "/models/hub", **environ}
+    if request is not None:
+        environ[acceptance.REQUEST_ENV] = request if isinstance(request, str) else json.dumps(request)
+    return acceptance.plan(environ)
+
+
+def reply(turn, round_, text, *, prompt, thinking=None, calls=(), generated=100, finish="stop"):
+    return {
+        "turn": turn, "round": round_, "prompt_tokens": prompt, "finish_reason": finish,
+        "text": text, "thinking": thinking, "tool_calls": list(calls), "token_ids": [1] * generated,
+        "sample": {"generated_tokens": generated, "prefix_hit_tokens": 0, "prefill_ms": 2000.0,
+                   "decode_tok_s": 50.0, "memory_before_bytes": 3 * GIB + WEIGHTS + GIB,
+                   "peak_memory_bytes": 3 * GIB + WEIGHTS + 5 * GIB},
+        "decode": {"proposer": "none"},
+    }
+
+
+def good_record():
+    call = {"name": "get_part_price", "arguments": {"part_number": "KX-4417"}}
+    return {
+        "load": None, "load_seconds": 60.0,
+        "device_bytes_before_load": 3 * GIB, "device_bytes_after_load": 3 * GIB + WEIGHTS + GIB,
+        "device_bytes_load_peak": 3 * GIB + WEIGHTS + 2 * GIB,
+        "conversations": [
+            {"id": "describe", "error": None,
+             "replies": [reply(0, 0, "A red fox sits in snow.", prompt=2900, generated=256)]},
+            {"id": "chat", "error": None, "replies": [
+                reply(0, 0, "", prompt=24000, thinking="look it up", calls=[call]),
+                reply(0, 1, "KX-4417 costs EUR 83.15.", prompt=24100),
+                reply(1, 0, "EUR 249.45; it broke on day 283.", prompt=24200, thinking="3 x"),
+            ]},
+        ],
+    }
+
+
+class PlanTests(unittest.TestCase):
+    def test_an_empty_request_is_the_official_checkpoint_and_both_conversations(self):
+        for request in (None, "", "{}"):
+            document, scenario = plan(request)
+            self.assertEqual(document["hub_snapshots"], {"QWEN4_SNAPSHOT": {
+                "repository": "Qwen/Qwen4-35B-A3B",
+                "revision": "849378c8db0d4537b7c6731738147378729d8920", "subfolder": ""}})
+            self.assertTrue(document["snapshot"].endswith(
+                "models--Qwen--Qwen4-35B-A3B/snapshots/849378c8db0d4537b7c6731738147378729d8920"))
+            self.assertEqual([c["id"] for c in scenario["conversations"]], ["describe", "chat"])
+
+    def test_another_pin_or_a_prepared_directory_runs_the_same_conversations(self):
+        document, _ = plan({"model": f"hub:a/b@{'0' * 40}/q4"})
+        self.assertEqual(document["hub_snapshots"]["QWEN4_SNAPSHOT"]["subfolder"], "q4")
+        for path in (r"E:\tiers\q4", "/tiers/q4"):
+            document, scenario = plan({"model": path, "conversations": ["chat"]})
+            self.assertEqual(document, {"model": path, "snapshot": path})
+            self.assertEqual(len(scenario["conversations"]), 1)
+
+    def test_a_scenario_file_is_played_after_the_chosen_conversations(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root).resolve()
+            (root / "pic.png").write_bytes(b"")
+            (root / "mine.json").write_text(json.dumps({"conversations": [
+                {"id": "mine", "turns": [{"text": "x", "images": ["pic.png"]}]}]}), encoding="utf-8")
+            with mock.patch.object(acceptance, "REPOSITORY", root):
+                _, scenario = plan({"conversations": [], "scenario_file": "mine.json"})
+                self.assertEqual(scenario["conversations"][0]["turns"][0]["images"], [str(root / "pic.png")])
+                with self.assertRaises(acceptance.RequestError):
+                    plan({"scenario_file": "../mine.json"})
+
+    def test_a_bad_request_is_refused_before_anything_is_downloaded(self):
+        for request in ("not json", "[]", {"modle": "x"}, {"model": "Qwen/Qwen4-35B-A3B"},
+                        {"model": "hub:a/b@main"}, {"model": "/a\nb"}, {"model": 3},
+                        {"conversations": ["chat", "x"]}, {"conversations": []},
+                        {"scenario_file": "absent.json"}):
+            with self.subTest(request=request), self.assertRaises(acceptance.RequestError):
+                plan(request)
+
+    def test_the_prompts_are_long_enough_and_hold_their_answers_once(self):
+        """The word count is a lower bound of the token count."""
+        describe, chat = (c() for c in acceptance.CONVERSATIONS.values())
+        text = describe["turns"][0]["text"]
+        self.assertGreater(len(text.split()) + 1344 * 768 // 32**2, 2048)
+        self.assertNotIn("fox", text)
+        text = chat["turns"][0]["text"]
+        self.assertGreater(len(text.split()), 16_000)
+        self.assertEqual(text.count(acceptance.PART), 1)
+        self.assertRegex(text, rf"\nDay 283\. [^\n]*{acceptance.PART}")
+        self.assertNotIn(acceptance.PRICE, text)
+        self.assertEqual(f"{3 * float(acceptance.PRICE):.2f}", acceptance.TOTAL)
+
+
+class CheckTests(unittest.TestCase):
+    def failed(self, record):
+        return [c["check"] for c in acceptance.check(record, RUN)["checks"] if not c["passed"]]
+
+    def test_a_good_record_passes_and_reports_memory_and_speed(self):
+        summary = acceptance.check(good_record(), RUN)
+        self.assertTrue(summary["passed"], summary["checks"])
+        self.assertEqual(summary["memory"]["table_bytes"], TABLE)
+        self.assertEqual(summary["memory"]["resident_bytes"], WEIGHTS + GIB)
+        self.assertEqual(summary["memory"]["peak_bytes"], WEIGHTS + 5 * GIB)
+        self.assertEqual(summary["speed"][0]["prefill_tok_s"], 1450)
+        # What is there right after the load says nothing: weights may arrive when they are first used.
+        for after_load in (WEIGHTS // 2, SHARDS):
+            self.assertEqual(self.failed({**good_record(), "device_bytes_after_load": after_load}), [])
+        self.assertIn("PASS", acceptance.markdown({"model": "m", "load_seconds": 1.0, **summary}))
+
+    def test_each_way_a_run_can_be_wrong_fails_its_own_check(self):
+        def change(path, value):
+            record = copy.deepcopy(good_record())
+            target = record
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            return record
+
+        chat = ("conversations", 1, "replies")
+        describe = ("conversations", 0, "replies", 0)
+        wrong_call = [{"name": "get_part_price", "arguments": {"part_number": "KX-3051"}}]
+        for path, value, expected in (
+            ((*describe, "text"), "A lighthouse.", "names the fox"),
+            ((*describe, "prompt_tokens"), 2000, "over 2,048"),
+            ((*describe, "thinking"), "hm", "no thinking"),
+            ((*chat, 0, "tool_calls"), wrong_call, "calls the tool"),
+            ((*chat, 0, "thinking"), None, "turn 0 thinks"),
+            ((*chat, 0, "prompt_tokens"), 15_999, "over 16,000"),
+            ((*chat, 1, "text"), "It costs EUR 80.", "tool's price"),
+            ((*chat, 2, "text"), "EUR 249.45 on day 2830", "finds the day"),
+            ((*chat, 2, "text"), "EUR 250, day 283", "computes"),
+            ((*chat, 2, "finish_reason"), "length", "ends by itself"),
+            (("conversations", 0, "error"), "generate failed", "describe: finished"),
+            ((*chat, 0, "sample", "memory_before_bytes"), 3 * GIB + SHARDS, "not the n-gram table"),
+            ((*chat, 0, "sample", "memory_before_bytes"), 3 * GIB + WEIGHTS // 2, "holds its weights"),
+            (("device_bytes_load_peak",), 3 * GIB + SHARDS, "the peak is below"),
+        ):
+            with self.subTest(check=expected):
+                failed = self.failed(change(path, value))
+                self.assertEqual(len(failed), 1, failed)
+                self.assertIn(expected, failed[0])
+
+    def test_a_refused_request_is_quoted_and_leaves_no_peak(self):
+        record = good_record()
+        for conversation in record["conversations"]:
+            conversation.update(error="generate failed: needs 144 bytes of workspace", replies=[])
+        record["driver_used_bytes_after_load"] = 3 * GIB + WEIGHTS + 26 * GIB
+        summary = acceptance.check(record, RUN)
+        self.assertFalse(summary["passed"])
+        self.assertIsNone(summary["memory"]["peak_bytes"])
+        self.assertIsNone(summary["memory"]["resident_bytes"])
+        text = acceptance.markdown({"model": "m", "load_seconds": 1, **summary})
+        self.assertIn("finished\n  - observed: generate failed: needs 144 bytes of workspace", text)
+        self.assertIn("| peak | not measured: too few requests ran |", text)
+        # What the driver keeps for reuse is shown, and is not taken for the table.
+        self.assertIn("| reported by the driver after load | 94.00 |", text)
+        self.assertEqual([c["check"] for c in summary["checks"] if not c["passed"]], [
+            "describe: finished", "chat: finished",
+            "memory: the peak is below the weights plus the n-gram table"])
+
+    def test_a_cpu_record_has_no_memory_and_the_summary_is_written(self):
+        record = good_record()
+        for key in ("device_bytes_before_load", "device_bytes_after_load", "device_bytes_load_peak"):
+            record[key] = None
+        with tempfile.TemporaryDirectory() as output, mock.patch.dict("os.environ", clear=True), \
+                mock.patch("sys.stdout"):
+            output = Path(output)
+            acceptance.write_json(output / "plan.json", {"model": "m"})
+            acceptance.write_json(output / "record.json", record)
+            acceptance.write_json(output / "run.json", RUN)
+            self.assertTrue(acceptance.summarize(output))
+            self.assertIsNone(acceptance.read_json(output / "summary.json")["memory"])
+            self.assertIn("PASS", (output / "summary.md").read_text(encoding="utf-8"))
+
+
+class MlxTests(unittest.TestCase):
+    """`run-mlx` with a stand-in for the Rust binary and the guard it runs under."""
+
+    def run_mlx(self, request, summary="GUARD_SUMMARY exit=0 max_process_lifetime_max_bytes=90"):
+        document, scenario = plan(request)
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            (output / "config.json").write_text("{}", encoding="utf-8")
+            acceptance.write_json(output / "plan.json", {**document, "snapshot": folder})
+            commands = []
+
+            def guarded(command, stdout, stderr):
+                commands.append(command)
+                stdout.write((summary + "\n").encode())
+                acceptance.write_json(output / "record.json", good_record())
+                return mock.Mock(returncode=0)
+            with mock.patch.object(acceptance.subprocess, "run", guarded), \
+                    mock.patch.object(acceptance, "snapshot_bytes", return_value=RUN), \
+                    mock.patch.dict("os.environ", clear=True), mock.patch("sys.stdout"):
+                passed = acceptance.run_mlx(output, Path("binary"), 90)
+            return passed, commands[0], acceptance.read_json(output / "summary.json")
+
+    def test_the_run_is_guarded_at_the_weights_plus_twenty_gib_or_the_requested_cap(self):
+        passed, command, summary = self.run_mlx({})
+        self.assertTrue(passed)
+        self.assertTrue(command[2].endswith("mlx_tree_guard.py"))
+        self.assertEqual(command[3:7], ["88", "5400", "--", "binary"])
+        self.assertEqual(summary["memory"]["process_footprint_peak_bytes"], 90)
+        self.assertEqual(self.run_mlx({"memory_cap_gib": 100})[1][3], "100")
+        for cap in (True, "80", 4, 200):
+            with self.assertRaises(acceptance.RequestError):
+                plan({"memory_cap_gib": cap})
+
+    def test_a_downloaded_reference_is_passed_to_the_binary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            self.assertEqual(len(acceptance.run_command(output, Path("binary"), output)), 5)
+            (output / "reference").mkdir()
+            command = acceptance.run_command(output, Path("binary"), output)
+            self.assertEqual(command[5:], [str(output / "reference"), str(output / "trace")])
+            self.assertTrue((output / "trace").is_dir())
+
+    def test_a_process_that_held_the_table_fails(self):
+        passed, _, _ = self.run_mlx({}, f"GUARD_SUMMARY exit=0 max_process_lifetime_max_bytes={SHARDS}")
+        self.assertFalse(passed)
+
+
+class ReferenceTests(unittest.TestCase):
+    """Six prompt tokens, two of them the image, and a reply of three."""
+
+    def compare(self, change=lambda reference, ours: None, tokens=(7, 8, 9), pixels=(0.5, -0.5)):
+        ids = [1, 2, 5, 5, 3, 4, 7, 8, 9]
+        top_ids = [[token, 30, 31, 32, 33] for token in [2, 5, 5, 3, 4, 7, 8, 9, 6]]
+        rows = [[20.0, 19.0, 10.0, 9.0, 8.0] for _ in ids]
+        reference = {
+            "conversation": "describe", "ids": ids, "positions": [list(range(9))] * 3, "image": [2, 4],
+            "greedy": [7, 8, 9], "greedy_gaps": [1.0] * 3, "top_ids": top_ids, "top": rows,
+            "eager": [[value + 0.125 for value in row] for row in rows], "cached": rows[5:8],
+            "bf16_feature_error": 0.01,
+        }
+        ours = {"ids": ids, "positions": reference["positions"], "best": [row[0] for row in top_ids],
+                "best_logit": [20.0] * 9, "at_top": rows}
+        reference, ours = copy.deepcopy(reference), copy.deepcopy(ours)
+        change(reference, ours)
+        checks = {}
+        with tempfile.TemporaryDirectory() as folder:
+            folders = Path(folder, "reference"), Path(folder, "trace")
+            for path, values in zip(folders, ((0.5, -0.5), pixels)):
+                path.mkdir()
+                for name in ("pixels.f32", "features.f32"):
+                    data = values if name == "pixels.f32" else (0.5, -0.5)
+                    (path / name).write_bytes(struct.pack("<2f", *data))
+            result = acceptance.compare_reference(
+                reference, ours, list(tokens), folders,
+                lambda name, passed, observed: checks.update({name: bool(passed)}))
+        return result, [name for name, passed in checks.items() if not passed]
+
+    def test_the_same_run_passes_every_stage(self):
+        result, failed = self.compare(tokens=(7, 8, 9, 10, 11))
+        self.assertEqual(failed, [])
+        self.assertTrue(result["same_tokens"])
+        self.assertEqual([row["positions"] for row in result["regions"].values()], [2, 2, 1, 4])
+        text = "\n".join(acceptance.reference_markdown(result))
+        self.assertIn("all 3 greedy tokens", text)
+        self.assertIn("Allowed: 0.5000", text)  # the reference's eager logits are 0.125 higher
+
+    def test_a_failure_names_the_first_stage_that_differs(self):
+        _, failed = self.compare(pixels=(0.5, -0.4))
+        self.assertEqual(failed, ["reference: the same pixels"])
+
+        def other_id(_, ours):
+            ours["ids"][1] = 99
+        result, failed = self.compare(other_id)
+        self.assertEqual(failed, ["reference: the same token ids"])
+        self.assertIn("Not comparable", "\n".join(acceptance.reference_markdown(result)))
+
+        def other_logits(_, ours):
+            ours["at_top"] = [[value + 2 for value in row] for row in ours["at_top"]]
+        _, failed = self.compare(other_logits)
+        self.assertEqual(failed, ["reference: logits within four times transformers' own rounding"])
+
+    def test_a_different_token_is_reported_with_its_gap_and_passes_only_within_rounding(self):
+        result, failed = self.compare(tokens=(7, 30, 9))
+        self.assertEqual(len(failed), 1)
+        self.assertIn("greedy tokens", failed[0])
+        difference = result["difference"]
+        self.assertEqual((difference["step"], difference["position"]), (1, 6))
+        self.assertEqual(difference["gap_in_transformers"], 1.0)
+
+        def close_call(reference, _):
+            reference["top"][6][1] = 19.9
+            reference["eager"][6][1] = 20.025
+        result, failed = self.compare(close_call, tokens=(7, 30, 9))
+        self.assertEqual(failed, [])
+        self.assertFalse(result["same_tokens"])
+        self.assertIn("first differ at token 1", "\n".join(acceptance.reference_markdown(result)))
+
+        _, failed = self.compare(close_call, tokens=(7, 29, 9))  # not among transformers' five best
+        self.assertEqual(len(failed), 1)
+        _, failed = self.compare(tokens=(7, 8))  # a reply that stopped early
+        self.assertEqual(len(failed), 1)
+
+    def test_only_the_official_describe_request_has_a_reference(self):
+        document, _ = plan({"reference_run": 123})
+        self.assertEqual(document["reference_run"], "123")
+        for request in ({"reference_run": "1; x"}, {"reference_run": 1, "conversations": ["chat"]},
+                        {"reference_run": 1, "model": f"hub:a/b@{'0' * 40}"}):
+            with self.assertRaises(acceptance.RequestError):
+                plan(request)
+
+    def test_the_device_needs_room_for_the_weights_without_the_table_and_the_mtp_head(self):
+        header = {"__metadata__": {}, "a": {"data_offsets": [0, 10]}, "mtp.b": {"data_offsets": [10, 30]},
+                  "x.ngram_embedding.shard_0.weight": {"data_offsets": [30, 70]}}
+        text = json.dumps(header).encode()
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "model.safetensors").write_bytes(struct.pack("<Q", len(text)) + text)
+            self.assertEqual(acceptance.weight_bytes(Path(folder)), 10)
+
+
+if __name__ == "__main__":
+    unittest.main()

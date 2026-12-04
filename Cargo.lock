@@ -1472,6 +1472,7 @@ name = "core-llm-testkit"
 version = "0.0.0"
 dependencies = [
  "core-llm",
+ "image",
  "serde_json",
  "tempfile",
 ]
