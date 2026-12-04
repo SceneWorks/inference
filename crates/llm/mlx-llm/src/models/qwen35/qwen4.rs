@@ -814,8 +814,12 @@ impl SparseIndex {
                 )?);
                 order.extend_from_slice(rows);
                 unevaluated += rows.len();
+                #[cfg(test)]
+                tests::held::add(rows.len());
                 if unevaluated + SPARSE_TILE > SPARSE_EVAL_QUERIES {
                     MlxExecPolicy::new().materialize_all(outputs.iter())?;
+                    #[cfg(test)]
+                    tests::held::evaluated();
                     unevaluated = 0;
                 }
             }

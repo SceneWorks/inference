@@ -12,7 +12,7 @@
 //! | [`PIPELINING`] | `MLX_LLM_PIPELINING` | every token is read back before the next step is enqueued |
 //! | [`DEVICE_SAMPLER`] | `MLX_LLM_DEVICE_SAMPLER` | every token is drawn by the host reference (`host:reference`) |
 //! | [`FUSED_ROTATION`] | `MLX_LLM_FUSED_ROTATION` | the Prism rotation runs the unfused op chain |
-//! | [`GDN_KERNEL`] | `MLX_LLM_GDN_KERNEL` | the gated-delta recurrence, and the norms, gates and routing around it, run op by op |
+//! | [`GDN_KERNEL`] | `MLX_LLM_GDN_KERNEL` | the gated-delta recurrence, and the small operations of a Qwen4 step, run op by op |
 //!
 //! Every path a switch selects matches the other (E1: pipelining is token-identical; the fused
 //! rotation is bit-identical; the device sampler keeps the distribution; the GDN kernel matches
@@ -52,8 +52,7 @@ pub static DEVICE_SAMPLER: MlxSwitch = MlxSwitch::new(
 );
 
 /// Whether the gated-delta recurrence dispatches the fused Metal kernel on a GPU stream
-/// (sc-24443), and the hybrid and MoE decoders the kernels of `primitives::decode_kernels`
-/// (SW-7395). Off runs the op-by-op reference there (the pre-sc-24443 path).
+/// (sc-24443), and Qwen4 alone the kernels of `primitives::decode_kernels` (SW-7395). Off runs the op-by-op reference there (the pre-sc-24443 path).
 pub static GDN_KERNEL: MlxSwitch =
     MlxSwitch::new(GDN_KERNEL_ENV, MLX.gdn_kernel, &GDN_KERNEL_THREAD);
 

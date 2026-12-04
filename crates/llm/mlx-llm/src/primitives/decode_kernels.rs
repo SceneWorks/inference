@@ -1,5 +1,8 @@
-//! The chains of small operations between a decoder's matrix products, each as one Metal kernel
-//! (SW-7395). A Qwen4 step ran about 5,000 kernels, most of them on a few thousand values.
+//! The chains of small operations between Qwen4's matrix products, each as one Metal kernel
+//! (SW-7395). A step ran about 5,000 kernels, most of them on a few thousand values.
+//!
+//! Only Qwen4 runs them. They add up a norm, a softmax or a product in another order than MLX does,
+//! which can change a bf16 output, and the other models keep theirs.
 //!
 //! Every function here computes what its caller's operations do, with the same dtype at each
 //! rounding, and returns `None` where the caller must run them instead: off a GPU stream, in
@@ -18,6 +21,8 @@ use crate::error::{Error, Result};
 
 /// The stream a fused kernel runs on, or `None` when the operations must run instead.
 pub(super) fn kernel_stream() -> Option<Stream> {
+    #[cfg(test)]
+    testing::ask();
     let stream = Stream::task_local_or_default();
     (!force_unfused_prep()
         && !mlx_layers::is_composable_mode()
@@ -83,21 +88,13 @@ fn rows_of(x: &Array, width: i32) -> Option<i32> {
     (width > 0 && size > 0 && size % width == 0).then(|| size / width)
 }
 
-/// MLX's `Sigmoid`, with every operation rounded to `T`, and with the result alone rounded to it.
+/// MLX's `Sigmoid` of an f32.
 const HEADER: &str = r#"#pragma clang fp contract(off)
 
-template <typename T>
-inline T sceneworks_sigmoid(T x) {
-    const T one = static_cast<T>(1.0f);
-    const T e = static_cast<T>(metal::exp(metal::abs(static_cast<float>(x))));
-    const T sum = static_cast<T>(one + e);
-    const T y = static_cast<T>(one / sum);
-    return (x < static_cast<T>(0.0f)) ? y : static_cast<T>(one - y);
-}
-
-template <typename T>
-inline T sceneworks_sigmoid_fp32(T x) {
-    return static_cast<T>(sceneworks_sigmoid<float>(static_cast<float>(x)));
+inline float sceneworks_sigmoid(float x) {
+    const float e = metal::exp(metal::abs(x));
+    const float y = 1.0f / (1.0f + e);
+    return (x < 0.0f) ? y : 1.0f - y;
 }
 "#;
 
@@ -260,7 +257,7 @@ const SCALED_SILU: Source = Source {
     body: r#"
     const uint e = thread_position_in_grid.x;
     const float v = static_cast<float>(static_cast<T>(x[e] / static_cast<T>(float(N))));
-    out[e] = static_cast<T>(v * sceneworks_sigmoid<float>(v));
+    out[e] = static_cast<T>(v * sceneworks_sigmoid(v));
 "#,
 };
 
@@ -300,7 +297,7 @@ const MIX_STREAMS: Source = Source {
     float acc = 0.0f;
     for (int s = 0; s < S; ++s) {
         const long at = (row * S + s) * H + h;
-        const T gate = sceneworks_sigmoid_fp32<T>(gates[at]);
+        const T gate = static_cast<T>(sceneworks_sigmoid(static_cast<float>(gates[at])));
         acc += static_cast<float>(static_cast<T>(gate * streams[at]));
     }
     out[row * H + h] = static_cast<T>(acc * (1.0f / float(S)));
@@ -354,7 +351,8 @@ const WRITE_STREAMS: Source = Source {
     const long s = long(thread_position_in_grid.y);
     const long row = long(thread_position_in_grid.z);
     const T scaled = static_cast<T>(inject[row * S + s] / static_cast<T>(float(S)));
-    const T weight = static_cast<T>(static_cast<T>(2.0f) * sceneworks_sigmoid_fp32<T>(scaled));
+    const T open = static_cast<T>(sceneworks_sigmoid(static_cast<float>(scaled)));
+    const T weight = static_cast<T>(static_cast<T>(2.0f) * open);
     const T update = static_cast<T>(output[row * H + h] * weight);
     const long at = (row * S + s) * H + h;
     out[at] = static_cast<T>(streams[at] + update);
@@ -419,7 +417,7 @@ const GATED_NORM: Source = Source {
         const T normed = static_cast<T>(v * inv);
         const T weighted = static_cast<T>(weight[i] * normed);
         const float g = static_cast<float>(gate[at + i]);
-        const float sig = sceneworks_sigmoid<float>(g);
+        const float sig = sceneworks_sigmoid(g);
         out[at + i] = static_cast<T>(static_cast<float>(weighted) * (SILU ? g * sig : sig));
     }
 "#,
@@ -475,19 +473,17 @@ const SWIGLU: Source = Source {
     body: r#"
     const long h = long(thread_position_in_grid.x);
     const long at = long(thread_position_in_grid.y) * (JOINED ? 2 * H : H) + h;
-    const T gate = gates[at];
-    const float wide = static_cast<float>(gate);
-    const T silu = FP32 ? static_cast<T>(wide * sceneworks_sigmoid<float>(wide))
-                        : static_cast<T>(gate * sceneworks_sigmoid<T>(gate));
+    const float gate = static_cast<float>(gates[at]);
+    const T silu = static_cast<T>(gate * sceneworks_sigmoid(gate));
     out[long(thread_position_in_grid.y) * H + h] =
         static_cast<T>(silu * ups[at + (JOINED ? H : 0)]);
 "#,
 };
 
-/// `silu(gate) * up`, the SiLU in f32 and rounded once when `fp32` and otherwise in their dtype.
+/// `silu(gate) * up`, the SiLU taken in f32.
 /// Without `up`, `gate` holds both, `[.., 2 * hidden]` with the gates first: halves that a split cuts
 /// out are not contiguous, and MLX would copy each.
-pub(crate) fn silu_times(gate: &Array, up: Option<&Array>, fp32: bool) -> Result<Option<Array>> {
+pub(crate) fn silu_times(gate: &Array, up: Option<&Array>) -> Result<Option<Array>> {
     thread_local!(static KERNEL: KernelCell = const { OnceCell::new() });
     let Some(stream) = kernel_stream() else {
         return Ok(None);
@@ -521,7 +517,6 @@ pub(crate) fn silu_times(gate: &Array, up: Option<&Array>, fp32: bool) -> Result
             .template_arg("T", gate.dtype())
             .template_arg("H", hidden)
             .template_arg("JOINED", up.is_none())
-            .template_arg("FP32", fp32)
             .grid(hidden, rows, 1)
             .thread_group(group(hidden), 1, 1)
             .run_device(&stream)?)
@@ -531,7 +526,7 @@ pub(crate) fn silu_times(gate: &Array, up: Option<&Array>, fp32: bool) -> Result
 
 const ROUTE: Source = Source {
     name: "sceneworks_route_experts",
-    inputs: &["logits", "factor"],
+    inputs: &["logits"],
     outputs: &["experts", "weights"],
     body: r#"
     const long row = long(thread_position_in_grid.y);
@@ -579,22 +574,15 @@ const ROUTE: Source = Source {
     }
     if (lane == 0) {
         for (int k = 0; k < K; ++k) {
-            weights[row * K + k] =
-                NORMALIZE ? chosen[k] / metal::max(total, factor) : chosen[k] * factor;
+            weights[row * K + k] = chosen[k] / metal::max(total, FLT_MIN);
         }
     }
 "#,
 };
 
 /// The `k` most probable experts of each row of the router's `logits` `[t, E]`, in falling order,
-/// and their probabilities in f32: over their sum, which is at least `factor`, when `normalize`, and
-/// otherwise times `factor`.
-pub(crate) fn route_experts(
-    logits: &Array,
-    k: i32,
-    normalize: bool,
-    factor: f32,
-) -> Result<Option<(Array, Array)>> {
+/// and their probabilities over the sum of these, in f32.
+pub(crate) fn route_experts(logits: &Array, k: i32) -> Result<Option<(Array, Array)>> {
     thread_local!(static KERNEL: KernelCell = const { OnceCell::new() });
     let Some(stream) = kernel_stream() else {
         return Ok(None);
@@ -608,13 +596,12 @@ pub(crate) fn route_experts(
     let mut out = ROUTE.with(&KERNEL, |kernel| {
         Ok(kernel
             .apply()
-            .inputs([logits, &Array::from_f32(factor)])
+            .inputs([logits])
             .output_shape([rows, k], Dtype::Uint32)
             .output_shape([rows, k], Dtype::Float32)
             .template_arg("T", logits.dtype())
             .template_arg("E", experts)
             .template_arg("K", k)
-            .template_arg("NORMALIZE", normalize)
             .grid(32, rows, 1)
             .thread_group(32, row_group(rows), 1)
             .run_device(&stream)?)
@@ -636,21 +623,20 @@ const JOIN: Source = Source {
         const T term = static_cast<T>(routed[(row * K + k) * H + h] * weight);
         acc = static_cast<T>(acc + term);
     }
-    const T open = FP32 ? sceneworks_sigmoid_fp32<T>(gate[row]) : sceneworks_sigmoid<T>(gate[row]);
+    const T open = static_cast<T>(sceneworks_sigmoid(static_cast<float>(gate[row])));
     const T always = static_cast<T>(shared[row * H + h] * open);
     out[row * H + h] = static_cast<T>(acc + always);
 "#,
 };
 
 /// The routed experts' outputs `[t, k, hidden]` summed with their `weights` `[t, k]` (f32), plus the
-/// shared expert's `[t, hidden]` times the sigmoid, in f32 when `fp32`, of its `gate` `[t, 1]`:
+/// shared expert's `[t, hidden]` times the sigmoid, taken in f32, of its `gate` `[t, 1]`:
 /// `[t, hidden]`.
 pub(crate) fn join_experts(
     routed: &Array,
     weights: &Array,
     shared: &Array,
     gate: &Array,
-    fp32: bool,
 ) -> Result<Option<Array>> {
     thread_local!(static KERNEL: KernelCell = const { OnceCell::new() });
     let Some(stream) = kernel_stream() else {
@@ -678,7 +664,6 @@ pub(crate) fn join_experts(
             .template_arg("T", dtype)
             .template_arg("K", k)
             .template_arg("H", hidden)
-            .template_arg("FP32", fp32)
             .grid(hidden, rows, 1)
             .thread_group(group(hidden), 1, 1)
             .run_device(&stream)?)
@@ -686,11 +671,22 @@ pub(crate) fn join_experts(
     Ok(out.pop())
 }
 
-/// Counts the kernels run on this thread, so that a test knows it did not compare the operations
-/// with themselves.
+/// Counts the kernels asked for on this thread, on any device, and the ones run, so that a test
+/// knows who uses them and that it did not compare the operations with themselves.
 #[cfg(test)]
 pub(crate) mod testing {
-    thread_local!(static RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+    thread_local! {
+        static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(crate) fn ask() {
+        ASKED.set(ASKED.get() + 1);
+    }
+
+    pub(crate) fn asked() -> usize {
+        ASKED.get()
+    }
 
     pub(crate) fn count() {
         RUNS.set(RUNS.get() + 1);

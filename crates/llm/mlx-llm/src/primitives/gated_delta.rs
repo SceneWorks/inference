@@ -1599,6 +1599,29 @@ pub fn causal_depthwise_conv_traced_f32_accum(
     causal_depthwise_conv_traced_impl(x, weight, conv_state, true)
 }
 
+/// [`causal_depthwise_conv_traced_f32_accum`] for Qwen4, the tokens of a decode or verify step in one
+/// kernel. Other models keep their operations, as [`decode_kernels`](super::decode_kernels) says.
+pub(crate) fn causal_depthwise_conv_traced_fused(
+    x: &Array,
+    weight: &Array,
+    conv_state: &Array,
+) -> Result<(Array, ConvTrace)> {
+    let s = x.shape()[1];
+    if super::decode_kernels::kernel_stream().is_some() && s <= CHAIN_CONV_MAX_S {
+        let parents: Vec<i32> = (-1..s - 1).collect();
+        let fused = try_fused_gdn_tree_conv1d(x, weight, conv_state, &parents, true)?;
+        if let Some((out, cat)) = fused {
+            let trace = ConvTrace {
+                cat,
+                tokens: s,
+                tail: weight.shape()[1] - 1,
+            };
+            return Ok((out, trace));
+        }
+    }
+    causal_depthwise_conv_traced_f32_accum(x, weight, conv_state)
+}
+
 fn causal_depthwise_conv_traced_impl(
     x: &Array,
     weight: &Array,
@@ -1607,22 +1630,10 @@ fn causal_depthwise_conv_traced_impl(
 ) -> Result<(Array, ConvTrace)> {
     let s = x.shape()[1];
     let kk = weight.shape()[1]; // kernel size K (weight is [C, K])
-    let fused = if accumulate_f32 && s <= CHAIN_CONV_MAX_S {
-        let parents: Vec<i32> = (-1..s - 1).collect();
-        try_fused_gdn_tree_conv1d(x, weight, conv_state, &parents, accumulate_f32)?
-    } else {
-        None
-    };
-    let (out, cat) = match fused {
-        Some(fused) => fused,
-        None => {
-            let cat = concatenate_axis(&[conv_state, x], 1)?; // [B, S+K-1, C]
-            let out = depthwise_conv_windows(&cat, x.dtype(), weight, accumulate_f32, |j| {
-                slice_seq(&cat, j, j + s) // cat[:, j:j+S, :] → [B,S,C]
-            })?;
-            (out, cat)
-        }
-    };
+    let cat = concatenate_axis(&[conv_state, x], 1)?; // [B, S+K-1, C]
+    let out = depthwise_conv_windows(&cat, x.dtype(), weight, accumulate_f32, |j| {
+        slice_seq(&cat, j, j + s) // cat[:, j:j+S, :] → [B,S,C]
+    })?;
     Ok((
         out,
         ConvTrace {
