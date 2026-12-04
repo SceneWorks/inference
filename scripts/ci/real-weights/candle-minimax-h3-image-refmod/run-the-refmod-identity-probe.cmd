@@ -7,8 +7,7 @@ rem and the minimax-h3 slice whose vae the RefMod extractor encodes with, one co
 rem and facebook/dinov2-base, the frozen encoder behind the score. The card is the one with the most
 rem free memory, in PCI bus order; a busy card is never refused. The gate is built with the registered
 rem cuda,model-inference-proof features, run with MODEL_INFERENCE_CASE_FQN set and checked by
-rem verify_model_inference_log.py. The LoRA render always streams, and its text encoder reads its token
-rem table on the host, so the registered device set is candle-cpu and candle-cuda.
+rem verify_model_inference_log.py. The registered device set is candle-cuda.
 rem
 rem No command here sits inside a parenthesized block and no echoed text carries a parenthesis.
 set "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9"

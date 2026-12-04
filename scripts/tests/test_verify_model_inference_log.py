@@ -62,13 +62,9 @@ NO_LEARNED_WORK = {
     'h3_image_real::h3_image_edit_presentation_matches_the_processor_template',
     'real_weights::image_edit_presentation_matches_the_processor_template',
 }
-# A streamed render's text encoder (the 16 MP one, and the RefMod probe's LoRA render) keeps its dense
-# token-embedding table on the host and gathers the selected rows there before upload, so its
-# registered set is the host plus CUDA.
-HOST_AND_CUDA = {
-    'real_weights::image_t2i_renders_16mp_streamed_on_cuda',
-    'h3_image_refmod_real::h3_image_renders_from_every_refmod_kind_cuda',
-}
+# The streamed 16 MP render's text encoder keeps its dense token-embedding table on the host and
+# gathers the selected rows there before upload, so its registered set is the host plus CUDA.
+HOST_AND_CUDA = {'real_weights::image_t2i_renders_16mp_streamed_on_cuda'}
 
 
 def log(fqn: str, device: str | list[str] | None, *, body: int = 1,
