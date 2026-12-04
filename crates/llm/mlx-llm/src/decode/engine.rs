@@ -81,6 +81,7 @@ use core_llm::{DraftTree, TreeVerifyReport, TreeWalk};
 
 use crate::decode::cancel::CancelFlag;
 use crate::decode::speculative::SpeculativeStats;
+use crate::decode::step_profile;
 use crate::decode::stream::{
     ConstraintMask, FinishReason, GenerationConfig, GenerationOutput, GenerationTimer, StreamEvent,
 };
@@ -583,7 +584,10 @@ impl SpeculativeTarget for Qwen35Model {
     }
 
     fn tree_unsupported(&self, _: &Qwen35Cache) -> Option<String> {
-        None
+        self.config()
+            .qwen4
+            .as_ref()
+            .map(|_| crate::models::qwen35::QWEN4_TREE_UNSUPPORTED.into())
     }
 
     fn tree_mask_dtype(&self) -> Dtype {
@@ -2473,6 +2477,7 @@ where
             // includes the draft's device work (SW-7200).
             let prop_clock = clock.as_ref().map(|c| c.now());
             let draft_started = std::time::Instant::now();
+            let drafting = step_profile::part("draft");
             let proposed = if use_lookup {
                 // Only build a branching lookup tree when tree workspace was provisioned and
                 // admitted for the primary route (`kind.builds_trees()`); otherwise run linear
@@ -2531,6 +2536,7 @@ where
             } else {
                 (proposer.propose(target, &ctx, &mut draft_sampler)?, None)
             };
+            drop(drafting);
             proposal_ns = proposal_ns.saturating_add(elapsed_ns(prop_clock));
             let on_device = matches!(proposed.0.drafts, Drafts::Device(_));
             if !use_lookup && kind != ProposerKind::PromptLookup && !on_device {
@@ -2678,6 +2684,7 @@ where
             let out = target.forward(cache, &input, position, scope, step_want_hidden)?;
             drop(input);
             if let Some(hidden) = out.hidden.as_ref() {
+                let _part = step_profile::part("run the verify step");
                 MlxExecPolicy::new().materialize_all([hidden, &out.logits])?;
             }
             verify_ns = elapsed_ns(ver_clock);
@@ -2686,6 +2693,7 @@ where
 
             // 3. Decide. Only a decision over drafts advances the constraint provisionally.
             let sync_clock = clock.as_ref().map(|c| c.now());
+            let deciding = step_profile::part("decide");
             let (
                 draft_ids,
                 Decision {
@@ -2703,11 +2711,15 @@ where
                 sampler,
                 constraint.as_deref_mut(),
             )?;
+            drop(deciding);
             sync_ns = elapsed_ns(sync_clock);
             step_host_syncs += 1;
             if num_drafts > 0 {
                 if let (Some(c), Some(checkpoint)) = (constraint.as_mut(), checkpoint) {
-                    c.rewind(checkpoint);
+                    // A decision over on-device masks has already put the constraint back.
+                    if c.checkpoint() != checkpoint {
+                        c.rewind(checkpoint);
+                    }
                 }
             }
             // Device-resident greedy drafts cannot inspect stop tokens on-device; drop anything
@@ -2717,6 +2729,7 @@ where
 
             // 4. Recover the cache to `[cur, accepted…]`.
             let rb_clock = clock.as_ref().map(|c| c.now());
+            let _recovering = step_profile::part("keep the accepted tokens");
             let keep_len = 1 + accepted;
             let kept_hidden = if num_drafts == 0 {
                 out.hidden
@@ -3325,6 +3338,7 @@ thread_local! {
 /// step enqueued after it. `row` is the hidden row the same forward returned for a paused
 /// proposer. Counted ([`token_dispatches`]) so the order is observable.
 fn dispatch_token(id: &Array, row: Option<&Array>) -> Result<()> {
+    let _part = step_profile::part("hand the step to the GPU");
     MlxExecPolicy::new().async_eval(std::iter::once(id).chain(row))?;
     TOKEN_DISPATCHES.with(|n| n.set(n.get() + 1));
     Ok(())
@@ -3457,7 +3471,9 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized, P: Proposer<T> + ?Sized>(
             None
         };
         let decide_clock = clock.map(|c| c.now());
+        let waiting = step_profile::part("wait for the token");
         let token = pending.resolve()?;
+        drop(waiting);
         record_phase_step(
             &mut stats.phase_timings,
             0,
@@ -3893,7 +3909,7 @@ fn last_row(hidden: &Array) -> Result<Array> {
 pub(crate) mod tests;
 
 #[cfg(test)]
-mod tree_tests;
+pub(crate) mod tree_tests;
 
 #[cfg(test)]
 mod adaptive_tests;

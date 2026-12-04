@@ -18,7 +18,10 @@ use crate::decode::stream::{
 use crate::decode::CancelFlag;
 use crate::models::dspine::tests::{tiny_random_target, tiny_target, TINY_VOCAB};
 use crate::models::{dflash2, dspine};
-use crate::primitives::sampler::SamplingParams;
+use crate::primitives::kv_cache::testing::on_cpu;
+use crate::primitives::sampler::{
+    penalized_logits, sample_device, shape_probs_rows_device, SamplingParams,
+};
 use core_llm::BlockDraftPrecision;
 
 /// Each format's tiny draft at `precision` (`None`: dense BF16), labelled.
@@ -333,6 +336,64 @@ fn a_non_causal_draft_scores_its_rows_over_the_whole_block() {
     );
 }
 
+/// The candidates and scores the proposer reads are the draft's, row by row. On the CPU device the
+/// candidates lie in memory column by column.
+#[ignore = "model inference; explicit model-proof workflow"]
+#[test]
+fn the_proposer_reads_the_drafts_rows() {
+    on_cpu(|| {
+        let model = tiny_random_target();
+        for (format, draft) in tiny_drafts(None) {
+            let target = TappedQwen35::for_draft(&model, &draft);
+            let (cur, depth) = (5, draft.config().block_size - 1);
+            let prefill = target
+                .forward(
+                    &mut target.new_cache(),
+                    &input_ids(&PROMPT),
+                    0,
+                    LogitsScope::Last,
+                    true,
+                )
+                .unwrap();
+            let mut proposer = BlockDraftProposer::new(&draft);
+            proposer
+                .warm(&target, &PROMPT, prefill.hidden.as_ref())
+                .unwrap();
+            let history: Vec<i32> = PROMPT.into_iter().chain([cur]).collect();
+            let ctx = ProposeContext {
+                cur,
+                history: &history,
+                previous_hidden: None,
+                position: PROMPT.len() as i32,
+                max_drafts: depth,
+                budget_drafts: depth,
+                max_rows: depth,
+            };
+            proposer.run_draft(&target, &ctx).unwrap();
+
+            let (_, embeds, context) = proposer.draft_block_inputs(&model, &ctx).unwrap();
+            let (cand, table) = draft
+                .propose(
+                    context,
+                    &embeds,
+                    depth,
+                    cur,
+                    &|rows| model.lm_head(rows),
+                    &|ids| model.lm_head_rows(ids),
+                )
+                .unwrap();
+            let read = proposer.candidates().concat();
+            let read: Vec<f32> = read.into_iter().map(|id| id as f32).collect();
+            assert_eq!(read, host(&cand), "{format}: candidates");
+            assert_eq!(proposer.table, host(&table), "{format}: scores");
+        }
+        crate::model_inference_device::record_model_inference_device();
+        println!(
+            "MODEL_INFERENCE_BODY_COMPLETED decode::block_draft::tests::the_proposer_reads_the_drafts_rows"
+        );
+    });
+}
+
 /// The rows of `x` as host f32.
 fn host(x: &Array) -> Vec<f32> {
     x.as_dtype(Dtype::Float32)
@@ -421,6 +482,59 @@ fn the_rolled_back_state_is_the_committed_sequence() {
     );
 }
 
+/// The distribution the engine draws a `logits` row from, under the request's knobs and mask: its
+/// top k keeps every token tied on the last place, which in bf16 several tokens of a tiny model are.
+/// The sampler's host [`distribution`](TokenSampler::distribution) keeps the first of them only.
+fn exact_dist(
+    logits: &Array,
+    history: &[i32],
+    params: SamplingParams,
+    mask: Option<&[bool]>,
+) -> Vec<(i32, f64)> {
+    let row = penalized_logits(logits, history, &params, mask).unwrap();
+    let row = Array::from_slice(&row, &[1, row.len() as i32]);
+    let probs = shape_probs_rows_device(&row, &params).unwrap();
+    let probs = crate::primitives::kv_cache::testing::host(&probs);
+    (0..)
+        .zip(probs)
+        .filter(|&(_, p)| p > 0.0)
+        .map(|(token, p)| (token, f64::from(p)))
+        .collect()
+}
+
+/// [`exact_dist`] is what the sampler draws by, tokens tied on the last place of the top k included.
+#[test]
+fn the_expected_distribution_keeps_every_tied_token() {
+    on_cpu(|| {
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_k: 2,
+            ..SamplingParams::default()
+        };
+        for dtype in [Dtype::Float32, Dtype::Bfloat16] {
+            let row = Array::from_slice(&[0.0f32, 1.0, 2.0, 1.0, 1.0, -1.0], &[1, 6]);
+            let row = row.as_dtype(dtype).unwrap();
+            let expected = exact_dist(&row, &[], params, None);
+            let tokens: Vec<i32> = expected.iter().map(|&(token, _)| token).collect();
+            assert_eq!(tokens, [1, 2, 3, 4], "{dtype:?}");
+            let n = 400;
+            let mut counts = [0; 6];
+            for i in 0..n {
+                let u = (i as f32 + 0.5) / n as f32;
+                let drawn = sample_device(&row, &params, u).unwrap().item::<i32>();
+                counts[drawn as usize] += 1;
+            }
+            for (token, p) in expected {
+                let drawn = f64::from(counts[token as usize]);
+                assert!(
+                    (drawn - p * f64::from(n)).abs() <= 1.0,
+                    "{dtype:?}: {counts:?}"
+                );
+            }
+        }
+    });
+}
+
 /// The exact target distribution of a token after `history`, under the request's knobs and mask.
 fn target_dist(
     model: &Qwen35Model,
@@ -432,13 +546,7 @@ fn target_dist(
     let logits = model
         .decode_logits(&input_ids(history), &mut cache, 0)
         .unwrap();
-    let mut sampler = MlxSampler::new(params, 0);
-    let dist = sampler.distribution(&logits, history, mask).unwrap();
-    let total: f64 = dist.iter().map(|&(_, w)| f64::from(w)).sum();
-    dist.into_iter()
-        .filter(|&(_, w)| w > 0.0)
-        .map(|(t, w)| (t, f64::from(w) / total))
-        .collect()
+    exact_dist(&logits, history, params, mask)
 }
 
 /// AC1 (sampled): for each format, the block draft's committed tokens follow the target's
@@ -1856,13 +1964,7 @@ fn image_target_dist(
             .unwrap();
     }
     let history: Vec<i32> = prompt.ids.iter().chain(suffix).copied().collect();
-    let mut sampler = MlxSampler::new(params, 0);
-    let dist = sampler.distribution(&logits, &history, mask).unwrap();
-    let total: f64 = dist.iter().map(|&(_, w)| f64::from(w)).sum();
-    dist.into_iter()
-        .filter(|&(_, w)| w > 0.0)
-        .map(|(t, w)| (t, f64::from(w) / total))
-        .collect()
+    exact_dist(&logits, &history, params, mask)
 }
 
 /// A tiny draft of each format whose every matrix but the norms is scaled by a tenth, scoring 32

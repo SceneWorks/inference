@@ -947,6 +947,7 @@ fn mtp_prefill_projects_only_last_row_and_warm_cache_matches_full() {
     let mut visual_cache = model.new_cache();
     let (visual_prefill_hidden, visual_last) = model
         .prefill_hidden_and_last_logits_from_embeds_with_deepstack(
+            ids.as_slice(),
             &embeds,
             [&positions, &positions, &positions],
             &mut visual_cache,
@@ -1376,13 +1377,14 @@ fn a_companion_heads_norms_are_applied_as_one_plus_w() {
     );
     Array::save_safetensors(tensors.iter().map(|(k, v)| (k.as_str(), v)), None, &path).unwrap();
     model.attach_companion_mtp(&head).unwrap();
-    let applied = model
-        .mtp
-        .as_ref()
-        .unwrap()
-        .pre_fc_norm_embedding
-        .as_dtype(Dtype::Float32)
-        .unwrap();
+    let MtpFusion::Joined {
+        pre_fc_norm_embedding,
+        ..
+    } = &model.mtp.as_ref().unwrap().fusion
+    else {
+        panic!("a Qwen3.5 head joins its two inputs");
+    };
+    let applied = pre_fc_norm_embedding.as_dtype(Dtype::Float32).unwrap();
     assert_eq!(applied.as_slice::<f32>(), [0.5f32; 128]);
 }
 
@@ -1649,6 +1651,7 @@ fn multimodal_mtp_seed_uses_fused_embeddings_and_matches_text_equivalent() {
     let mut visual_cache = model.new_cache();
     let (visual_hidden, visual_logits) = model
         .prefill_hidden_and_last_logits_from_embeds_with_deepstack(
+            &ids,
             prompt.embeddings,
             prompt.positions,
             &mut visual_cache,

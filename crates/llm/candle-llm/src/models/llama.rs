@@ -374,7 +374,7 @@ fn projection_from_weights(
     debug_assert_priced(wkey, format);
     let stem = wkey.strip_suffix(".weight").unwrap_or(wkey);
     let scales_key = format!("{stem}.scales");
-    let target = match w.plain(wkey) {
+    let target = match w.plain(wkey)? {
         Some(t) => load_target(w, t, &scales_key, target_device),
         None => target_device.unwrap_or(w.tensor_device(wkey)?),
     };
@@ -1133,7 +1133,7 @@ impl CausalLm {
         let embed_params =
             (cfg.vocab_size.max(0) as u64).saturating_mul(cfg.hidden_size.max(0) as u64);
         let mut loaded_any_quantized = format.is_some();
-        let embed_tokens = if let Some(source) = w.plain(embed_key) {
+        let embed_tokens = if let Some(source) = w.plain(embed_key)? {
             if is_ggml_block_tensor(source) {
                 loaded_any_quantized = true;
                 let qt = from_ggml_block_tensor(source, &Device::Cpu)?;
@@ -1223,7 +1223,7 @@ impl CausalLm {
                 let head_base = head_key.strip_suffix(".weight").unwrap_or(&head_key);
                 let head_scales = format!("{head_base}.scales");
                 let head_is_quant = w.contains(&head_scales)
-                    || w.plain(&head_key).is_some_and(is_ggml_block_tensor);
+                    || w.plain(&head_key)?.is_some_and(is_ggml_block_tensor);
                 let projection = if head_is_quant {
                     loaded_any_quantized = true;
                     projection_from_weights(
@@ -1914,16 +1914,15 @@ impl CausalLm {
         }
     }
 
-    /// The widest per-token working set of this model's Mixture-of-Experts dispatch in bytes
-    /// ([`SparseMoe::step_bytes_per_token`](crate::primitives::moe::SparseMoe::step_bytes_per_token)
-    /// over every MoE layer; sc-24440) — `0` for a dense model. Admission prices it per token row
-    /// on top of the dense step working set.
-    pub fn moe_step_bytes_per_token(&self) -> u64 {
+    /// The most bytes the routed experts of any layer allocate for a forward of up to `rows` token
+    /// rows ([`SparseMoe::forward_bytes`](crate::primitives::moe::SparseMoe::forward_bytes);
+    /// sc-24440) — `0` for a dense model.
+    pub(crate) fn moe_forward_bytes(&self, rows: usize) -> u64 {
         self.stack
             .layers()
             .iter()
             .filter_map(|l| match &l.ffn {
-                Ffn::Moe(m) => Some(m.step_bytes_per_token()),
+                Ffn::Moe(m) => Some(m.forward_bytes(rows)),
                 Ffn::Dense(_) => None,
             })
             .max()

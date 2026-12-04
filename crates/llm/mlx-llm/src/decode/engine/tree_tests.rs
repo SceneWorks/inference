@@ -534,7 +534,7 @@ fn greedy_tree_runs_are_the_plain_loop() {
 
 /// A chi-square goodness-of-fit statistic of `counts` against probabilities `p`, pooling cells
 /// expected below five, with the 99.9 % critical value for its degrees of freedom.
-fn chi_square(counts: &[u64], p: &[f64]) -> (f64, f64) {
+pub(crate) fn chi_square(counts: &[u64], p: &[f64]) -> (f64, f64) {
     let n: u64 = counts.iter().sum();
     let (mut chi2, mut cells, mut pooled_c, mut pooled_e) = (0.0, 0usize, 0.0, 0.0);
     for (&c, &pt) in counts.iter().zip(p) {
@@ -562,7 +562,7 @@ fn chi_square(counts: &[u64], p: &[f64]) -> (f64, f64) {
     (chi2, crit)
 }
 
-fn dense(dist: &[(i32, f32)], vocab: usize) -> Vec<f64> {
+pub(crate) fn dense(dist: &[(i32, f32)], vocab: usize) -> Vec<f64> {
     let total: f64 = dist.iter().map(|x| f64::from(x.1)).sum();
     let mut p = vec![0.0; vocab];
     for &(t, w) in dist {

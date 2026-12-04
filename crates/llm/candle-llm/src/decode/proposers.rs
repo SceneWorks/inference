@@ -312,13 +312,9 @@ impl Proposer for MtpProposer<'_> {
             Error::Msg("MtpProposer: no previous target hidden row for the draft step".into())
         })?;
         let k = ctx.max_drafts;
-        let (mut draft_logits, mut feedback) = self.mtp.step_ids(
-            ctx.cur_ids,
-            previous_hidden,
-            0,
-            ctx.position,
-            &mut self.cache,
-        )?;
+        let (mut draft_logits, mut feedback) =
+            self.mtp
+                .step(ctx.cur, previous_hidden, 0, ctx.position, &mut self.cache)?;
         self.after_cur = Some(self.cache.clone());
 
         if sampler.device_greedy() {

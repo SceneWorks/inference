@@ -1037,7 +1037,7 @@ fn causal_provider() -> LlamaProvider {
     )
 }
 
-fn qwen35_mtp_provider() -> LlamaProvider {
+pub(super) fn qwen35_mtp_provider() -> LlamaProvider {
     qwen35_provider(crate::decode::engine::tests::qwen35(true))
 }
 
@@ -2876,7 +2876,14 @@ fn a_qwen35_second_turn_restores_the_boundary_state_and_matches_a_cold_run() {
         let held = provider.prefix_cache_resident_bytes();
         assert!(held > 0 && held <= estimate, "{held} > {estimate}");
 
-        for next in ["t5 t7", "t8 t2 t6"] {
+        // The second turn finds the first one's conversation. Asking something else after the same
+        // reply finds what the turn before it kept: that reply too.
+        let replied = chat(
+            vec![user.clone(), Message::assistant(out1.text.clone())],
+            speculative,
+        );
+        let replied = rendered_ids(&provider, &replied, false).len();
+        for (next, reused) in [("t5 t7", boundary), ("t8 t2 t6", replied)] {
             let turn = chat(
                 vec![
                     user.clone(),
@@ -2888,7 +2895,7 @@ fn a_qwen35_second_turn_restores_the_boundary_state_and_matches_a_cold_run() {
             let (out, ids) = run(&provider, &turn);
             let report = out.decode.unwrap();
             assert_eq!(
-                report.prefix_hit_tokens, boundary as u64,
+                report.prefix_hit_tokens, reused as u64,
                 "{speculative:?}: restored at the boundary"
             );
             assert_eq!(report.prefix_cache.path, "hit");
@@ -2957,10 +2964,10 @@ fn tiny_prefix_snapshot() -> crate::test_fixture::Fixture {
 
 /// Sets the operational memory override for one scope (the crate's tests run on one thread,
 /// `.cargo/config.toml`, so no other test observes it).
-struct MemoryOverride;
+pub(super) struct MemoryOverride;
 
 impl MemoryOverride {
-    fn set(bytes: u64) -> Self {
+    pub(super) fn set(bytes: u64) -> Self {
         std::env::set_var(core_llm::AVAILABLE_MEMORY_OVERRIDE, bytes.to_string());
         Self
     }
@@ -5756,11 +5763,9 @@ fn a_request_reclaims_the_prefix_cache_up_to_the_admission_boundary() {
             1,
             "reclaimed"
         );
-        assert_eq!(
-            provider.prefix.borrow().len(),
-            1,
-            "only this request's entry"
-        );
+        // The two prompts open alike, so the evicted entry was the one this request matched: it
+        // was held to the last, and the request runs without keeping one of its own.
+        assert!(provider.prefix.borrow().is_empty());
     }
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED provider::tests::a_request_reclaims_the_prefix_cache_up_to_the_admission_boundary");
@@ -8162,6 +8167,7 @@ fn qwen35_batch_admission_prices_hybrid_states_and_clamps_to_one() {
         .map(|i| Qwen35BatchSlotGeom {
             admitted_prompt: 256 + i * 192,
             max_new_tokens: 256 + (i as u32 % 3) * 64,
+            qwen4_state: 0,
             single_prefill_workspace: 64 << 20,
         })
         .collect();
@@ -8620,6 +8626,7 @@ fn qwen35_continuous_batch_matches_single_greedy_handles_constraints_stops_cance
     let base_slot = Qwen35BatchSlotGeom {
         admitted_prompt: longest_prompt,
         max_new_tokens: 6,
+        qwen4_state: 0,
         single_prefill_workspace: 0,
     };
     let single_slot_bytes = qwen35_batch_persistent_slot_bytes(batch_geom, base_slot).unwrap();

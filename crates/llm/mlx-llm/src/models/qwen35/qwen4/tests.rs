@@ -3,11 +3,29 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use super::super::{with_compute_dtype, Qwen35Config, Qwen35Model};
+use super::super::{
+    with_compute_dtype, MtpCache, Qwen35Cache, Qwen35Config, Qwen35LayerCache, Qwen35Model,
+};
 use super::*;
+use crate::decode::cancel::watch_prefill;
+use crate::decode::continuous::{generate_continuous_qwen35, BatchExactness};
+use crate::decode::engine::tree_tests::{chi_square, dense};
+use crate::decode::engine::{
+    generate_speculative, DraftSampler, Drafts, EngineOptions, Proposal, ProposeContext, Proposer,
+    SpeculativePrompt, SpeculativeRun,
+};
+use crate::decode::{
+    generate, BatchRequest, CancelFlag, ContinuousConfig, GenerationConfig, MtpProposer,
+};
+use crate::primitives::gated_delta::with_unfused_prep;
 use crate::primitives::input_ids;
 use crate::primitives::kv_cache::testing::{host, on_cpu};
+use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu, SwitchLinear};
+use crate::primitives::nn::rounding;
 use crate::primitives::projection::QuantSpec;
+use crate::primitives::sampler::{shaped_candidates, SamplingParams};
+use crate::provider::qwen4_tests::snapshot_with_budget;
+use core_llm::qwen4::OutputGate;
 
 /// Largest logit difference allowed. The reference's own logits move by up to 1.3e-4 when its
 /// embeddings change by one unit in the last place.
@@ -55,6 +73,16 @@ fn build(weights: &Weights, quant: Option<QuantSpec>) -> Qwen35Model {
 /// The tiny checkpoint in fp32, as the reference ran it.
 fn tiny() -> Qwen35Model {
     with_compute_dtype(Dtype::Float32, || build(&tiny_weights(), None))
+}
+
+/// [`tiny`] with an attention budget of `budget` tokens instead of 12.
+fn tiny_with_budget(budget: usize) -> Qwen35Model {
+    let mut config = tiny_config();
+    config["text_config"]["indexer_budget"] = budget.into();
+    let cfg = Qwen35Config::from_json(&config).unwrap();
+    with_compute_dtype(Dtype::Float32, || {
+        Qwen35Model::build_lazy(&tiny_weights(), PREFIX, cfg, None).unwrap()
+    })
 }
 
 /// The tiny checkpoint with zeros added to its experts, which are 16 wide and MLX quantizes groups
@@ -212,8 +240,10 @@ fn a_rejected_draft_leaves_no_trace() {
             let ids = reference.ids("long.input_ids");
             let expected = reference.floats("long.logits");
             // Drafts that differ from the prompt in every token, before and after the sparse attention
-            // starts dropping groups, across group boundaries and around the end of text at 37.
+            // starts dropping groups, across group boundaries and around the end of text at 37. The
+            // first rejected token is an end of text, which starts the n-grams after it over.
             let draft: Vec<i32> = (0..7).map(|i| 200 + i).collect();
+            let end_of_text = ids[37];
             for start in [9usize, 14, 21, 35, 40] {
                 for kept in 0..=draft.len() {
                     let mut cache = model.new_cache();
@@ -224,6 +254,9 @@ fn a_rejected_draft_leaves_no_trace() {
                     cache.arm_checkpoints(draft.len() as i32);
                     let mut trial = ids[start..start + kept].to_vec();
                     trial.extend(&draft[kept..]);
+                    if let Some(rejected) = trial.get_mut(kept) {
+                        *rejected = end_of_text;
+                    }
                     model
                         .forward(&input_ids(&trial), &mut cache, start as i32)
                         .unwrap();
@@ -294,7 +327,9 @@ fn one_tensor_per_expert_loads_as_the_fused_bank_does() {
 /// On the GPU, because MLX multiplies by a chosen expert in bf16 there only. An fp32 product of two
 /// or more rows is off by 1e-3 of its largest value on an M5, so whole pieces are held to what the
 /// most sensitive tokens make of that. One token at a time the products are exact, and a wrongly
-/// chosen group (0.07 and more) shows.
+/// chosen group (0.07 and more) shows. The quantized loads also round the embedding, the head and
+/// the lookup table. Their limits, 0.99 and 0.85, are an allowance for that, not a measurement: they
+/// were 0.999 and 0.9 before. In fp32 on the CPU the 8-bit load stays at 0.9999.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn metal_runs_every_precision_the_loader_offers() {
@@ -326,19 +361,27 @@ fn metal_runs_every_precision_the_loader_offers() {
             ..QuantSpec::q8()
         })
     };
-    for (what, quant, closest) in [
+    // Every similarity is printed before the first one is judged.
+    let measured = [
         ("bf16", None, 0.999),
-        ("q8", quantized(8), 0.999),
-        ("q4", quantized(4), 0.9),
-    ] {
+        ("q8", quantized(8), 0.99),
+        ("q4", quantized(4), 0.85),
+    ]
+    .map(|(what, quant, closest)| {
         let model = Qwen35Model::build_lazy(&wide, PREFIX, wide_cfg.clone(), quant).unwrap();
         let logits = model
             .forward(&input_ids(&ids), &mut model.new_cache(), 0)
             .unwrap();
         let similarity = cosine(&host(&logits), &expected);
-        println!("{what}: {similarity} {:?}", logits.dtype());
+        println!(
+            "{what}: similarity {similarity}, limit {closest}, {:?}",
+            logits.dtype()
+        );
+        (what, similarity, closest, logits.dtype())
+    });
+    for (what, similarity, closest, dtype) in measured {
         assert!(similarity > closest, "{what}: {similarity}");
-        assert_eq!(logits.dtype(), Dtype::Bfloat16);
+        assert_eq!(dtype, Dtype::Bfloat16);
     }
     crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
@@ -355,6 +398,296 @@ fn whole_numbers(seed: u32, most: u32, shape: &[i32]) -> Array {
         })
         .collect();
     Array::from_slice(&values, shape)
+}
+
+/// Values from -2 to 2 in steps of 1/64, some of them equal.
+fn varied(seed: u32, shape: &[i32], dtype: Dtype) -> Array {
+    divide(whole_numbers(seed, 128, shape), Array::from_f32(64.0))
+        .unwrap()
+        .as_dtype(dtype)
+        .unwrap()
+}
+
+const MOE_WIDTH: i32 = 64;
+
+/// A block of `experts`, of which a token takes `chosen`, as a checkpoint with a fused bank has it.
+fn tiny_moe(experts: i32, chosen: usize, dtype: Dtype) -> SparseMoe {
+    let (width, inner) = (MOE_WIDTH, 32);
+    let scaled = |seed, shape: &[i32]| {
+        let scale = Array::from_f32(1.0 / (shape[shape.len() - 1] as f32).sqrt());
+        let weight = multiply(varied(seed, shape, Dtype::Float32), scale).unwrap();
+        weight.as_dtype(dtype).unwrap()
+    };
+    let linear =
+        |seed, rows, columns| Projection::load(scaled(seed, &[rows, columns]), None).unwrap();
+    let bank = |seed, rows, columns| {
+        SwitchLinear::load(varied(seed, &[experts, rows, columns], dtype), None).unwrap()
+    };
+    SparseMoe::fused(
+        varied(5, &[experts, width], dtype),
+        bank(6, 2 * inner, width),
+        bank(7, width, inner),
+        SwiGlu {
+            gate: linear(8, inner, width),
+            up: linear(9, inner, width),
+            down: linear(10, width, inner),
+        },
+        Some(varied(11, &[1, width], dtype)),
+        MoeRouting {
+            experts_per_tok: chosen,
+            norm_topk_prob: true,
+            routed_scaling_factor: 1.0,
+        },
+    )
+    .unwrap()
+}
+
+/// No model but Qwen4 asks for a kernel of `decode_kernels`, on any device: some would change its
+/// bf16 outputs. Nothing is computed here.
+#[test]
+fn only_qwen4_asks_for_the_fused_kernels() {
+    let asked = |what: &str, f: &dyn Fn() -> Result<()>| {
+        let before = decode_kernels::testing::asked();
+        f().unwrap_or_else(|e| panic!("{what}: {e}"));
+        decode_kernels::testing::asked() - before
+    };
+    on_cpu(|| {
+        let dtype = Dtype::Bfloat16;
+        let x = varied(1, &[1, 3, 4, 32], dtype);
+        let weight = varied(2, &[32], dtype);
+        let linear = Projection::load(varied(3, &[8, 32], dtype), None).unwrap();
+        let (taps, past) = (varied(4, &[32, 4], dtype), varied(5, &[1, 3, 32], dtype));
+        let tokens = varied(6, &[1, 3, 32], dtype);
+        let qwen4 = PrecisionProfile::Qwen4 {
+            gate: OutputGate::Sigmoid,
+        };
+        for precision in [
+            PrecisionProfile::Native,
+            PrecisionProfile::MossFrozenHf,
+            PrecisionProfile::SenseNovaFrozenHf,
+            qwen4,
+        ] {
+            let parts: [(&str, &dyn Fn() -> Result<()>); 4] = [
+                ("norm", &|| precision.norm(&x, &weight, 1e-6).map(drop)),
+                ("gated norm", &|| {
+                    precision.gated_norm(&x, &weight, &x, 1e-6).map(drop)
+                }),
+                ("projection", &|| {
+                    precision.project(&linear, &tokens).map(drop)
+                }),
+                ("convolution", &|| {
+                    precision.convolve(&tokens, &taps, &past).map(drop)
+                }),
+            ];
+            for (what, part) in parts {
+                let kernels = usize::from(precision == qwen4);
+                assert_eq!(asked(what, part), kernels, "{precision:?}: {what}");
+            }
+        }
+
+        let x = varied(7, &[1, 3, MOE_WIDTH], dtype);
+        let other = tiny_moe(8, 2, dtype);
+        assert_eq!(asked("experts", &|| other.forward(&x).map(drop)), 0);
+        let qwen4 = tiny_moe(8, 2, dtype).for_qwen4();
+        // Routing, two SwiGLUs, joining, and five projections. The bank's SwiGLU asks twice where the
+        // kernel does not run.
+        assert_eq!(asked("experts", &|| qwen4.forward(&x).map(drop)), 10);
+    });
+}
+
+/// Sequences and tokens of each: a decode step, verify steps, a batch of either, and a prompt, whose
+/// tokens are too many for the kernels that only take a few.
+const FORWARDS: [(i32, i32); 6] = [(1, 1), (1, 3), (1, 8), (1, 64), (2, 1), (2, 5)];
+
+/// Each kernel of `decode_kernels` against the operations it replaces, on the GPU and from the same
+/// inputs: at the published widths, and at widths and expert counts that no SIMD group divides.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn metal_fused_kernels_compute_what_the_operations_do() {
+    const HIDDEN: i32 = 2048;
+    const STREAMS: i32 = 4;
+    let precision = PrecisionProfile::Qwen4 {
+        gate: OutputGate::Sigmoid,
+    };
+    let linear = |seed, rows: i32, columns: i32, dtype| {
+        let scale = Array::from_f32(1.0 / (columns as f32).sqrt());
+        let weight = multiply(varied(seed, &[rows, columns], Dtype::Float32), scale).unwrap();
+        Projection::load(weight.as_dtype(dtype).unwrap(), None).unwrap()
+    };
+    // Runs `f` with the kernels, `kernels` of them, and without.
+    let compare = |what: String, dtype, kernels, f: &dyn Fn() -> Result<Vec<Array>>| {
+        let before = decode_kernels::testing::runs();
+        let fused: Vec<_> = f().unwrap().iter().map(host).collect();
+        assert_eq!(
+            decode_kernels::testing::runs() - before,
+            kernels,
+            "{what}: kernels"
+        );
+        let plain = with_unfused_prep(|| f().unwrap().iter().map(host).collect::<Vec<_>>());
+        for (at, (fused, plain)) in fused.iter().zip(&plain).enumerate() {
+            let largest = plain.iter().fold(0f32, |most, v| most.max(v.abs()));
+            let difference = max_difference(fused, plain) / largest;
+            println!("{what}, output {at}, {dtype:?}: {difference:e}");
+            let limit = if dtype == Dtype::Float32 { 1e-5 } else { 8e-3 };
+            assert!(largest > 0.0 && difference < limit, "{what}: {difference}");
+        }
+    };
+    mlx_rs::with_new_default_stream(mlx_rs::Stream::gpu(), || {
+        for dtype in [Dtype::Bfloat16, Dtype::Float32] {
+            let mixer = StreamMixer {
+                streams: STREAMS,
+                norm: add(
+                    varied(1, &[STREAMS * HIDDEN], Dtype::Float32),
+                    Array::from_f32(3.0),
+                )
+                .unwrap(),
+                down: linear(2, 256, STREAMS * HIDDEN, dtype),
+                up: linear(3, STREAMS * HIDDEN, 256, dtype),
+                inject: Some(linear(4, STREAMS, STREAMS * HIDDEN, dtype)),
+            };
+            let moes = [(256, 8), (60, 4)].map(|(experts, chosen)| {
+                let moe = tiny_moe(experts, chosen, dtype).for_qwen4();
+                (experts, moe)
+            });
+            // The layer's dense projections at their published widths, and one that ends in an
+            // unfinished run of columns.
+            for (columns, width) in [(4, 8192), (256, 8192), (8192, 256), (2048, 512), (258, 64)] {
+                let projection = linear(12, columns, width, dtype);
+                for s in [1, 2, 3, 4, 8, 9] {
+                    let x = varied(13, &[1, s, width], dtype);
+                    let what = format!("{columns} of {width}, {s} rows");
+                    let kernels = usize::from((2..=8).contains(&s));
+                    compare(what, dtype, kernels, &|| {
+                        Ok(vec![
+                            projection.forward_with_dense(&x, decode_kernels::linear)?
+                        ])
+                    });
+                }
+            }
+            for (b, s) in FORWARDS {
+                let rows = b * s;
+                let forward = format!("{b} of {s}");
+                // Each dense projection of a few rows is a kernel too.
+                let few = (2..=8).contains(&rows);
+                let dense = |projections| if few { projections } else { 0 };
+                let x = varied(20, &[b, s, STREAMS * HIDDEN], dtype);
+                let normed = varied(21, &[b, s, STREAMS * HIDDEN], dtype);
+                let output = varied(22, &[b, s, HIDDEN], dtype);
+                compare(
+                    format!("streams read, {forward}"),
+                    dtype,
+                    3 + dense(2),
+                    &|| mixer.read(&x, 1e-6).map(|(input, flat)| vec![input, flat]),
+                );
+                compare(
+                    format!("streams written, {forward}"),
+                    dtype,
+                    1 + dense(1),
+                    &|| Ok(vec![mixer.write(&x, &normed, &output)?]),
+                );
+
+                for width in [128, 100] {
+                    let (heads, gate) = (
+                        varied(23, &[b, s, 32, width], Dtype::Float32),
+                        varied(24, &[b, s, 32, width], dtype),
+                    );
+                    let norm = varied(25, &[width], dtype);
+                    let what = format!("norm of {width}, {forward}");
+                    compare(what, dtype, 1, &|| {
+                        let weight = norm.as_dtype(Dtype::Float32)?;
+                        Ok(vec![precision.norm(&gate, &weight, 1e-6)?])
+                    });
+                    for kind in [OutputGate::Sigmoid, OutputGate::Silu] {
+                        let precision = PrecisionProfile::Qwen4 { gate: kind };
+                        let what = format!("gated norm of {width}, {forward}, {kind:?}");
+                        compare(what, dtype, 1, &|| {
+                            Ok(vec![precision.gated_norm(&heads, &norm, &gate, 1e-6)?])
+                        });
+                    }
+                }
+
+                let (weight, past) = (
+                    varied(26, &[8192, 4], dtype),
+                    varied(27, &[b, 3, 8192], dtype),
+                );
+                let tokens = varied(28, &[b, s, 8192], dtype);
+                let kernels = usize::from(b == 1 && s <= 16);
+                compare(format!("convolution, {forward}"), dtype, kernels, &|| {
+                    Ok(vec![precision.convolve(&tokens, &weight, &past)?.0])
+                });
+
+                for (experts, moe) in &moes {
+                    let x = varied(29, &[b, s, MOE_WIDTH], dtype);
+                    let what = format!("{experts} experts, {forward}");
+                    compare(what, dtype, 4 + dense(5), &|| Ok(vec![moe.forward(&x)?]));
+                    // The same experts in the same order, the first of equals first.
+                    let flat = x.reshape(&[rows, MOE_WIDTH]).unwrap();
+                    let chosen = || -> Vec<f32> { host(&moe.route(&flat).unwrap().0) };
+                    assert_eq!(chosen(), with_unfused_prep(chosen));
+                    let tied = zeros_dtype(&[rows, MOE_WIDTH], dtype).unwrap();
+                    let chosen = || -> Vec<f32> { host(&moe.route(&tied).unwrap().0) };
+                    assert_eq!(chosen(), with_unfused_prep(chosen));
+                }
+            }
+        }
+        // Every sigmoid and SiLU is computed in f32 and rounded once. What the kernels do besides is
+        // exact here: they multiply by one or two and add zero.
+        let x = rounding::inputs();
+        let n = x.shape()[1];
+        let ones = |shape: &[i32]| mlx_rs::ops::ones_dtype(shape, x.dtype()).unwrap();
+        let zeros = |shape: &[i32], dtype| zeros_dtype(shape, dtype).unwrap();
+        let rounded_once = |what: &str, got: Result<Option<Array>>, exact: fn(f64) -> f64| {
+            let furthest = rounding::steps(&got.unwrap().unwrap(), &x, exact);
+            println!("{what}: {furthest} bf16 steps");
+            assert!(furthest < 0.51, "{what}: {furthest} steps");
+        };
+        let sigmoid: fn(f64) -> f64 = rounding::sigmoid;
+        let silu: fn(f64) -> f64 = |x| x * rounding::sigmoid(x);
+        let row = ones(&[1, n]);
+        let pairs = concatenate_axis(&[&x, &row], 1).unwrap();
+        rounded_once(
+            "silu_times",
+            decode_kernels::silu_times(&x, Some(&row)),
+            silu,
+        );
+        rounded_once(
+            "silu_times, joined",
+            decode_kernels::silu_times(&pairs, None),
+            silu,
+        );
+        rounded_once("divided_silu", decode_kernels::divided_silu(&x, 1), silu);
+        rounded_once(
+            "mix_streams",
+            decode_kernels::mix_streams(&x, &row, 1),
+            sigmoid,
+        );
+        let column = x.reshape(&[n, 1]).unwrap();
+        rounded_once(
+            "write_streams",
+            decode_kernels::write_streams(&zeros(&[n, 1], x.dtype()), &ones(&[n, 1]), &column),
+            |x| 2.0 * rounding::sigmoid(x),
+        );
+        rounded_once(
+            "join_experts",
+            decode_kernels::join_experts(
+                &zeros(&[n, 1, 1], x.dtype()),
+                &zeros(&[n, 1], Dtype::Float32),
+                &ones(&[n, 1]),
+                &column,
+            ),
+            sigmoid,
+        );
+        for (is_silu, exact) in [(false, sigmoid), (true, silu)] {
+            rounded_once(
+                "rms_norm_gated_f32",
+                decode_kernels::rms_norm_gated_f32(&row, &ones(&[n]), &x, 0.0, is_silu),
+                exact,
+            );
+        }
+        crate::model_inference_device::record_model_inference_device();
+    });
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::metal_fused_kernels_compute_what_the_operations_do");
 }
 
 const HEADS: i32 = 2;
@@ -516,7 +849,7 @@ fn long_sparse_attention_does_not_depend_on_the_piece_size() {
 
             // The index as the earlier tokens left it.
             let mut before = IndexState::new(sparse);
-            let projected = index.projection.forward(&x).unwrap();
+            let projected = index.project(&x).unwrap();
             let index_keys = projected.try_index((.., .., HEADS * HEAD_DIM..)).unwrap();
             let earlier = |x: &Array| x.try_index((.., ..start, ..)).unwrap();
             index
@@ -533,7 +866,7 @@ fn long_sparse_attention_does_not_depend_on_the_piece_size() {
                 let past = |x: &Array| x.try_index((.., .., ..to, ..)).unwrap();
                 let out = index
                     .attend(
-                        &rows(&x),
+                        &rows(&projected),
                         &queries.try_index((.., .., from..to, ..)).unwrap(),
                         &past(&keys),
                         &past(&values),
@@ -553,5 +886,596 @@ fn long_sparse_attention_does_not_depend_on_the_piece_size() {
             println!("{groups} groups: {difference}");
             assert!(difference < 1e-4, "{groups} groups: {difference}");
         }
+    });
+}
+
+/// How many queries of a sparse attention layer gathered their keys and values without being
+/// evaluated yet, and the most at once, on this thread.
+pub(super) mod held {
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<usize> = const { Cell::new(0) };
+        static MOST: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(in super::super) fn add(queries: usize) {
+        NOW.set(NOW.get() + queries);
+        MOST.set(MOST.get().max(NOW.get()));
+    }
+
+    pub(in super::super) fn evaluated() {
+        NOW.set(0);
+    }
+
+    /// The most held while `f` ran.
+    pub(super) fn most(f: impl FnOnce()) -> usize {
+        NOW.set(0);
+        MOST.set(0);
+        f();
+        MOST.get()
+    }
+}
+
+/// A prompt's queries are evaluated before more than 128 of them hold their keys and values, which is
+/// what admission charges a request for. A verify step's are not evaluated apart from the step.
+#[test]
+fn sparse_attention_holds_few_unevaluated_queries() {
+    let (index, sparse) = published_index();
+    let held = |sparse_queries: i32| {
+        let s = (index.budget + 1) * index.group - 1 + sparse_queries;
+        let projected = whole_numbers(5, 4, &[1, s, (HEADS + 1) * HEAD_DIM]);
+        let heads = |seed| whole_numbers(seed, 2, &[1, 2, s, HEAD_DIM]);
+        let (queries, keys, values) = (heads(8), heads(9), heads(10));
+        let rotary = whole_numbers(11, 2, &[1, s, HEAD_DIM]);
+        held::most(|| {
+            index
+                .attend(
+                    &projected,
+                    &queries,
+                    &keys,
+                    &values,
+                    (&rotary, &rotary),
+                    0.5,
+                    &mut IndexState::new(sparse),
+                )
+                .unwrap();
+        })
+    };
+    on_cpu(|| {
+        assert_eq!(held(0), 0);
+        assert_eq!(held(4), 4);
+        for queries in [128, 129, 150, 600] {
+            let most = held(queries);
+            assert!((97..=128).contains(&most), "{queries} queries: {most}");
+        }
+    });
+}
+
+/// The head's logits for `next`, the tokens from position `at` on, after the target's `rows`.
+fn head_logits(
+    model: &Qwen35Model,
+    cache: &mut MtpCache,
+    next: &[i32],
+    rows: &Array,
+    at: i32,
+) -> (Array, Array) {
+    let embeds = model.embed_input_ids(&input_ids(next)).unwrap();
+    let positions: Vec<i32> = (at..at + next.len() as i32).collect();
+    let (streams, normalized) = model
+        .mtp_hidden_from_embeds(&embeds, rows, cache, [&positions, &positions, &positions])
+        .unwrap();
+    let logits = model.language_head().unwrap().forward(&normalized).unwrap();
+    (streams, logits)
+}
+
+fn rows(x: &Array, range: Range<i32>) -> Array {
+    x.try_index((.., range, ..)).unwrap()
+}
+
+/// The head gets the streams before the final mix and the next token. It has its own cache and
+/// index, whose first row is the token at position 1.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn the_mtp_head_matches_the_reference_however_its_rows_arrive() {
+    on_cpu(|| {
+        with_compute_dtype(Dtype::Float32, || {
+            let model = tiny();
+            let reference = Reference::open();
+            let ids = reference.ids("long.input_ids");
+            let next = &ids[1..];
+            let expected = reference.floats("long.mtp_logits");
+            let (streams, logits) = model
+                .hidden_and_logits(&input_ids(&ids), &mut model.new_cache(), 0)
+                .unwrap();
+            // The streams are up to four times as large as the logits.
+            let difference = max_difference(&host(&streams), &reference.floats("long.streams.7"));
+            assert!(difference <= 4.0 * TOLERANCE, "streams: {difference}");
+            assert_close(&host(&logits), &reference.floats("long.logits"), "target");
+
+            let divisions: [&[usize]; 4] = [&[63], &[1; 63], &[2, 11, 25, 1, 24], &[35, 28]];
+            for sizes in divisions {
+                let mut cache = model.new_mtp_cache().unwrap();
+                let (mut got, mut at) = (Vec::new(), 0);
+                for &n in sizes {
+                    let piece = rows(&streams, at as i32..(at + n) as i32);
+                    let next = &next[at..at + n];
+                    got.extend(host(
+                        &head_logits(&model, &mut cache, next, &piece, at as i32 + 1).1,
+                    ));
+                    at += n;
+                }
+                println!("head in {sizes:?}: {}", max_difference(&got, &expected));
+                assert_close(&got, &expected, &format!("head in {sizes:?}"));
+            }
+
+            // A second draft continues the streams the head's own layer left, as one more row of
+            // the same sequence, below and above the budget and at every place in a group. The copy
+            // of the cache taken before it is as it was.
+            for at in [5usize, 14, 15, 16, 17, 40, 62] {
+                let warm = rows(&streams, 0..at as i32);
+                let mut cache = model.new_mtp_cache().unwrap();
+                head_logits(&model, &mut cache, &next[..at], &warm, 1);
+                let row = rows(&streams, at as i32..at as i32 + 1);
+                let position = at as i32 + 1;
+                let (first, _) = head_logits(&model, &mut cache, &next[at..at + 1], &row, position);
+                let mut kept = cache.clone();
+                let (_, second) = head_logits(&model, &mut cache, &[9], &first, position + 1);
+                let (_, again) = head_logits(&model, &mut kept, &[9], &first, position + 1);
+
+                let all = concatenate_axis(&[&warm, &row, &first], 1).unwrap();
+                let tokens = [&next[..at + 1], &[9]].concat();
+                let mut whole = model.new_mtp_cache().unwrap();
+                let (_, whole) = head_logits(&model, &mut whole, &tokens, &all, 1);
+                let expected = host(&rows(&whole, at as i32 + 1..at as i32 + 2));
+                for draft in [second, again] {
+                    assert_close(&host(&draft), &expected, &format!("second draft at {at}"));
+                }
+            }
+
+            // A warm-up longer than one piece leaves the state of one pass.
+            let long: Vec<i32> = ids.iter().cycle().take(2 * 2048 + 21).copied().collect();
+            let (streams, _) = model
+                .hidden_and_logits(&input_ids(&long), &mut model.new_cache(), 0)
+                .unwrap();
+            let n = long.len() as i32 - 2;
+            let embeds = model
+                .embed_input_ids(&input_ids(&long[1..=n as usize]))
+                .unwrap();
+            let positions: Vec<i32> = (1..=n).collect();
+            let positions = [&positions[..], &positions, &positions];
+            let warm = rows(&streams, 0..n);
+            let (mut pieces, mut whole) = (
+                model.new_mtp_cache().unwrap(),
+                model.new_mtp_cache().unwrap(),
+            );
+            model
+                .mtp_warm_from_embeds(&embeds, &warm, &mut pieces, positions)
+                .unwrap();
+            model
+                .mtp_hidden_from_embeds(&embeds, &warm, &mut whole, positions)
+                .unwrap();
+            let last = rows(&streams, n..n + 1);
+            let token = &long[n as usize + 1..];
+            let [pieces, whole] = [&mut pieces, &mut whole]
+                .map(|cache| host(&head_logits(&model, cache, token, &last, n + 1).1));
+            assert_close(&pieces, &whole, "after a warm-up in pieces");
+        });
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::the_mtp_head_matches_the_reference_however_its_rows_arrive");
+    });
+}
+
+/// Bytes of what Qwen4 adds to the cache.
+fn state_bytes_held(cache: &Qwen35Cache) -> u64 {
+    let indexes = cache.layers.iter().map(|layer| match layer {
+        Qwen35LayerCache::Attn(a) => a.index.as_ref().unwrap().bytes(),
+        Qwen35LayerCache::Delta(_) => 0,
+    });
+    (indexes.sum::<usize>() + cache.streams.as_ref().unwrap().bytes()) as u64
+}
+
+/// A copy of the cache at any position, taken where it is or inside the prefill that passed it,
+/// continues as the whole run does: at every place in a group, below and above the budget, inside
+/// and at the ends of the pieces a long prompt runs in. Its state costs no more than its price, and
+/// the copies taken inside the prompt are gone after the first step of the reply.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_restored_prefix_continues_as_the_whole_prompt_does() {
+    on_cpu(|| {
+        with_compute_dtype(Dtype::Float32, || {
+            let model = tiny();
+            let reference = Reference::open();
+            let ids = reference.ids("long.input_ids");
+            let expected = reference.floats("long.logits");
+            let run = |cache: &mut Qwen35Cache, ids: &[i32], at: usize| {
+                host(&model.forward(&input_ids(ids), cache, at as i32).unwrap())
+            };
+            let assert_priced = |cache: &Qwen35Cache, tokens: usize| {
+                let held = state_bytes_held(cache);
+                let priced = model.config().qwen4_state_bytes(4, tokens, 0, false);
+                let priced = priced.unwrap();
+                assert!(held <= priced, "{tokens}: {held}, {priced}");
+                (held, priced)
+            };
+            let inside: Vec<i32> = (1..64).collect();
+            let mut whole = model.new_cache();
+            whole.capture_boundaries(&inside);
+            assert_close(&run(&mut whole, &ids, 0), &expected, "with captures");
+            for at in 1..64 {
+                let mut stopped = model.new_cache();
+                run(&mut stopped, &ids[..at], 0);
+                assert_priced(&stopped, at);
+                for mut cache in [stopped, whole.at_boundary(at as i32).unwrap()] {
+                    assert_eq!(cache.offset(), at as i32);
+                    // A draft rejected right after the copy returns to it.
+                    cache.arm_checkpoints(3);
+                    run(&mut cache, &[7, 7, 7], at);
+                    cache.truncate(at as i32).unwrap();
+                    let rest = run(&mut cache, &ids[at..], at);
+                    assert_close(&rest, &expected[at * 256..], &format!("resumed at {at}"));
+                }
+            }
+
+            let piece = PREFILL_TOKENS as usize;
+            let length = 2 * piece + 133;
+            let ids: Vec<i32> = (0..length as i32).map(|i| (i * i + 7 * i) % 249).collect();
+            let places = [1, 1000, piece - 1, piece, piece + 2, 2 * piece, length - 5];
+            let mut whole = model.new_cache();
+            whole.capture_boundaries(&places.map(|at| at as i32));
+            let logits = |cache: &mut Qwen35Cache, at: usize| {
+                host(
+                    &model
+                        .decode_logits(&input_ids(&ids[at..]), cache, at as i32)
+                        .unwrap(),
+                )
+            };
+            let expected = logits(&mut whole, 0);
+            let (held, priced) = assert_priced(&whole, length);
+            assert!(priced < 2 * held, "{held}, {priced}");
+            for at in places {
+                let mut cache = whole.at_boundary(at as i32).unwrap();
+                let got = logits(&mut cache, at);
+                assert_close(&got, &expected, &format!("resumed at {at} of {length}"));
+            }
+            // The first step of the reply lets go of them.
+            let captures = |cache: &Qwen35Cache| {
+                let layers = cache.layers.iter().map(|layer| match layer {
+                    Qwen35LayerCache::Attn(a) => a.index.as_ref().unwrap().tail.copied.len(),
+                    Qwen35LayerCache::Delta(c) => c.captured_arrays().count(),
+                });
+                let lookups = &cache.streams.as_ref().unwrap().lookups;
+                let lookups = lookups.iter().map(|lookup| lookup.rows.copied.len());
+                layers.chain(lookups).collect::<Vec<usize>>()
+            };
+            assert!(captures(&whole).iter().all(|&held| held >= places.len()));
+            model
+                .decode_logits(&input_ids(&[5]), &mut whole, length as i32)
+                .unwrap();
+            assert!(captures(&whole).iter().all(|&held| held == 0));
+        });
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_restored_prefix_continues_as_the_whole_prompt_does");
+    });
+}
+
+fn config(max_new_tokens: usize, sampling: SamplingParams, seed: u64) -> GenerationConfig {
+    GenerationConfig {
+        max_new_tokens,
+        sampling,
+        seed: Some(seed),
+        stop_tokens: Vec::new(),
+    }
+}
+
+fn speculate<'a>(
+    model: &'a Qwen35Model,
+    proposer: &mut dyn Proposer<Qwen35Model>,
+    prompt: &'a [i32],
+    config: &GenerationConfig,
+    drafts: usize,
+) -> SpeculativeRun {
+    generate_speculative(
+        model,
+        proposer,
+        SpeculativePrompt::Tokens(prompt),
+        config,
+        drafts,
+        &CancelFlag::new(),
+        &mut |_| {},
+        EngineOptions::default(),
+    )
+    .unwrap()
+}
+
+/// The head, whose drafts are exchanged for ones that are right for a known number of tokens: for
+/// none, for one, and so on in turn. What the head itself proposed is kept.
+struct Corrected<'a> {
+    head: MtpProposer<'a>,
+    /// The prompt and the reply.
+    truth: &'a [i32],
+    wrong: i32,
+    proposed: Vec<(usize, Vec<i32>)>,
+}
+
+impl Proposer<Qwen35Model> for Corrected<'_> {
+    fn kind(&self) -> core_llm::ProposerKind {
+        Proposer::kind(&self.head)
+    }
+    fn wants_hidden(&self) -> bool {
+        true
+    }
+    fn warm(
+        &mut self,
+        model: &Qwen35Model,
+        prompt: &[i32],
+        hidden: Option<&Array>,
+    ) -> Result<Option<Array>> {
+        self.head.warm(model, prompt, hidden)
+    }
+    fn propose(
+        &mut self,
+        model: &Qwen35Model,
+        ctx: &ProposeContext<'_>,
+        sampler: &mut DraftSampler<'_, '_>,
+    ) -> Result<Proposal> {
+        let Drafts::Host(ids) = self.head.propose(model, ctx, sampler)?.drafts else {
+            panic!("the head's drafts are on the host");
+        };
+        let at = ctx.history.len();
+        let kept = self.proposed.len() % (ids.len() + 1);
+        let drafts = (0..ids.len())
+            .map(|i| match self.truth.get(at + i) {
+                Some(&token) if i < kept => token,
+                Some(&token) if token == self.wrong => token - 1,
+                _ => self.wrong,
+            })
+            .collect();
+        self.proposed.push((at, ids));
+        Ok(Proposal {
+            drafts: Drafts::Host(drafts),
+            dists: Vec::new(),
+            device_draft_logits: Vec::new(),
+        })
+    }
+    fn commit(
+        &mut self,
+        model: &Qwen35Model,
+        cur: i32,
+        accepted: &[i32],
+        kept: Option<&Array>,
+        at: i32,
+    ) -> Result<()> {
+        self.head.commit(model, cur, accepted, kept, at)
+    }
+}
+
+/// Every draft length from none to all of it is accepted at every place in a group, around an end of
+/// text in the prompt and in a rejected draft, below the attention budget and above it. The reply
+/// stays the plain one, and what the head proposes after each rejection is what a head proposes that
+/// saw nothing but the accepted tokens.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
+    on_cpu(|| {
+        with_compute_dtype(Dtype::Float32, || {
+            let ids = Reference::open().ids("long.input_ids");
+            let end_of_text = ids[37];
+            for budget in [12, 2048] {
+                let model = tiny_with_budget(budget);
+                let mut rejected_after = std::collections::BTreeSet::new();
+                for length in [1, 9, 10, 11, 12, 36, 37, 38, 39, 40, 64] {
+                    let prompt = &ids[..length];
+                    let greedy = config(24, SamplingParams::default(), 0);
+                    let plain = generate(&model, prompt, &greedy, &CancelFlag::new(), &mut |_| {});
+                    let plain = plain.unwrap().tokens;
+                    let what = format!("budget {budget}, {length} tokens");
+                    let run = speculate(&model, &mut MtpProposer::new(), prompt, &greedy, 3);
+                    assert_eq!(run.output.tokens, plain, "{what}");
+
+                    let truth = [prompt, &plain].concat();
+                    let mut proposer = Corrected {
+                        head: MtpProposer::new(),
+                        truth: &truth,
+                        wrong: end_of_text,
+                        proposed: Vec::new(),
+                    };
+                    let run = speculate(&model, &mut proposer, prompt, &greedy, 3);
+                    assert_eq!(run.output.tokens, plain, "{what}");
+                    assert!(run.stats.accepted > 0 && run.stats.direct_rollbacks > 0);
+                    assert_eq!(run.stats.replays, 0);
+
+                    // `truth[..at]` is committed, and its last token is the first that is fed. The
+                    // target's rows for all of it but that one warm the head.
+                    let (streams, _) = model
+                        .hidden_and_logits(&input_ids(&truth), &mut model.new_cache(), 0)
+                        .unwrap();
+                    for (step, (at, proposed)) in proposer.proposed.iter().enumerate() {
+                        rejected_after.insert((at + step % (proposed.len() + 1)) % 4);
+                        let mut cache = model.new_mtp_cache().unwrap();
+                        let seen = rows(&streams, 0..*at as i32 - 1);
+                        let (hidden, logits) =
+                            head_logits(&model, &mut cache, &truth[1..*at], &seen, 1);
+                        let last = |x: &Array| rows(x, *at as i32 - 2..*at as i32 - 1);
+                        let (mut hidden, mut logits) = (last(&hidden), last(&logits));
+                        for (depth, &draft) in proposed.iter().enumerate() {
+                            let scores = host(&logits);
+                            let best = scores.iter().copied().fold(f32::MIN, f32::max);
+                            assert!(
+                                scores[draft as usize] > best - 2.0 * TOLERANCE,
+                                "{what}: draft {depth} at {at}"
+                            );
+                            let next = (at + depth) as i32;
+                            (hidden, logits) =
+                                head_logits(&model, &mut cache, &[draft], &hidden, next);
+                        }
+                    }
+                }
+                assert_eq!(rejected_after.len(), 4, "{rejected_after:?}");
+            }
+        });
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::rejected_drafts_leave_no_trace_in_the_model_or_its_head");
+    });
+}
+
+/// Sampled tokens follow the model's own distribution when the head drafts them: the first three
+/// tokens of many replies against the product of their probabilities.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn sampled_mtp_drafts_keep_the_target_distribution() {
+    on_cpu(|| {
+        with_compute_dtype(Dtype::Float32, || {
+            // The random head's drafts are nearly all rejected, and the other's often accepted.
+            let agreeing = snapshot_with_budget(12, true);
+            // Above the budget, with an end of text four tokens back.
+            let prompt = &Reference::open().ids("long.input_ids")[..42];
+            let sampling = SamplingParams {
+                temperature: 1.0,
+                top_k: 3,
+                top_p: 1.0,
+                ..SamplingParams::default()
+            };
+            for weights in [
+                tiny_weights(),
+                Weights::from_lookup_dir(agreeing.path()).unwrap(),
+            ] {
+                let model = build(&weights, None);
+                let distribution = |history: &[i32]| {
+                    let logits =
+                        model.decode_logits(&input_ids(history), &mut model.new_cache(), 0);
+                    let some =
+                        shaped_candidates(&logits.unwrap(), history, &sampling, None).unwrap();
+                    let p = dense(&some, 256);
+                    p.into_iter().enumerate().filter(|&(_, p)| p > 0.0)
+                };
+                let mut cells = HashMap::new();
+                let mut p = Vec::new();
+                for (a, pa) in distribution(prompt) {
+                    let one = [prompt, &[a as i32]].concat();
+                    for (b, pb) in distribution(&one) {
+                        let two = [&one[..], &[b as i32]].concat();
+                        for (c, pc) in distribution(&two) {
+                            cells.insert([a as i32, b as i32, c as i32], p.len());
+                            p.push(pa * pb * pc);
+                        }
+                    }
+                }
+                let mut counts = vec![0u64; p.len()];
+                let (mut proposed, mut accepted) = (0, 0);
+                for seed in 0..500 {
+                    let config = config(4, sampling, seed);
+                    let run = speculate(&model, &mut MtpProposer::new(), prompt, &config, 2);
+                    counts[cells[&run.output.tokens[..3]]] += 1;
+                    proposed += run.stats.proposed;
+                    accepted += run.stats.accepted;
+                }
+                let (chi2, critical) = chi_square(&counts, &p);
+                println!("{accepted} of {proposed} accepted, chi-square {chi2:.1} < {critical:.1}");
+                assert!(accepted > 0 && chi2 < critical, "{chi2:.1}");
+            }
+        });
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::sampled_mtp_drafts_keep_the_target_distribution");
+    });
+}
+
+/// Prompts of different lengths decode together as they do alone, in either way to run a batch:
+/// three at a time, so that the others join while the first ones are somewhere in their replies.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn requests_join_and_leave_a_batch_unchanged() {
+    on_cpu(|| {
+        with_compute_dtype(Dtype::Float32, || {
+            let ids = Reference::open().ids("long.input_ids");
+            for budget in [12, 2048] {
+                let model = tiny_with_budget(budget);
+                let requests: Vec<BatchRequest> = [1, 9, 64, 38, 12, 39, 3, 50]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, length)| BatchRequest {
+                        prompt_ids: ids[..length].to_vec(),
+                        sampling: SamplingParams::default(),
+                        seed: Some(0),
+                        max_new_tokens: 2 + 5 * (i % 4),
+                        stop_tokens: Vec::new(),
+                    })
+                    .collect();
+                for exactness in [BatchExactness::Exact, BatchExactness::Throughput] {
+                    let batch = ContinuousConfig {
+                        max_batch: 3,
+                        block_size: 4,
+                        exactness,
+                    };
+                    let cancel = CancelFlag::new();
+                    let replies = generate_continuous_qwen35(
+                        &model,
+                        &requests,
+                        &batch,
+                        &cancel,
+                        &mut |_, _| {},
+                    );
+                    for (request, together) in requests.iter().zip(replies.unwrap()) {
+                        let greedy = config(request.max_new_tokens, SamplingParams::default(), 0);
+                        let prompt = &request.prompt_ids;
+                        let alone = generate(&model, prompt, &greedy, &cancel, &mut |_| {});
+                        assert_eq!(
+                            together.tokens,
+                            alone.unwrap().tokens,
+                            "{budget}, {exactness:?}, {}",
+                            prompt.len()
+                        );
+                    }
+                }
+            }
+        });
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::requests_join_and_leave_a_batch_unchanged");
+    });
+}
+
+/// A cancelled request stops between two pieces of its prompt, in the decoder and in the head.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_cancelled_prompt_stops_after_the_piece_it_is_in() {
+    on_cpu(|| {
+        with_compute_dtype(Dtype::Float32, || {
+            let model = tiny();
+            let length = 2 * PREFILL_TOKENS + 1;
+            let ids = input_ids(&(0..length).map(|i| i % 249).collect::<Vec<_>>());
+            let cancel = CancelFlag::new();
+            cancel.cancel();
+            let stopped = {
+                let _cancel = watch_prefill(&cancel);
+                let mut cache = model.new_cache();
+                let result = model.decode_logits(&ids, &mut cache, 0);
+                assert!(matches!(result, Err(Error::Canceled)), "{result:?}");
+                cache.offset()
+            };
+            assert_eq!(stopped, PREFILL_TOKENS);
+
+            // Nothing watches any more.
+            let mut cache = model.new_cache();
+            let (rows, _) = model
+                .prefill_hidden_and_last_logits(&ids, &mut cache, 0)
+                .unwrap();
+            assert_eq!(cache.offset(), length);
+            let _cancel = watch_prefill(&cancel);
+            let embeds = model.embed_input_ids(&ids).unwrap();
+            let positions: Vec<i32> = (0..length).collect();
+            let mut head = model.new_mtp_cache().unwrap();
+            let result =
+                model.mtp_warm_from_embeds(&embeds, &rows, &mut head, [positions.as_slice(); 3]);
+            assert!(matches!(result, Err(Error::Canceled)), "{result:?}");
+            assert_eq!(head.steps, PREFILL_TOKENS as usize);
+        });
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_cancelled_prompt_stops_after_the_piece_it_is_in");
     });
 }

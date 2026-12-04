@@ -1,0 +1,355 @@
+//! Load a snapshot once, play scripted conversations against it and record every reply, its
+//! timings and the device memory it took (SW-7385). The scenario and the record are described in
+//! [`core_llm_testkit::conversations`].
+//!
+//! ```text
+//! cargo run --release --features cuda --example run_conversations -- estimate <snapshot>
+//! cargo run --release --features cuda --example run_conversations -- run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>]
+//! cargo run --release --features cuda --example run_conversations -- profile <snapshot> <profile.json>
+//! ```
+//!
+//! `estimate` prints what a load would have to find free, read from the headers alone. With a
+//! reference directory, `run` also writes the files that compare the model with it
+//! ([`core_llm_testkit::run_reference_sequence`]). `profile` plays no scenario: it times the parts of
+//! a decode step ([`candle_llm::decode::step_profile`]).
+
+use candle_llm::decode::step_profile::{self, StepTiming};
+use candle_llm::primitives::MAX_DEVICE_STEP_TOKENS;
+use candle_llm::LlamaProvider;
+use core_llm::{
+    Error, LoadSpec, Message, Role, Sampling, Speculative, SpeculativeProposer, StreamEvent,
+    TextLlm, TextLlmRequest, ThinkingMode,
+};
+use core_llm_testkit::{run_reference_sequence, SequenceTrace};
+use serde_json::{json, Map};
+use std::path::Path;
+use std::time::Instant;
+
+#[cfg(feature = "cuda")]
+#[path = "../../test-support/cuda_memory.rs"]
+mod cuda_memory;
+
+/// The card's high-water marks, read by a thread every 20 ms: a prefill allocates and frees its
+/// largest tensors between two streamed tokens, where a per-token reading cannot see them.
+///
+/// `live` is what tensors (and other processes) hold, `used` what the driver reports, which also
+/// counts the memory of freed tensors that the process keeps for reuse.
+#[cfg(feature = "cuda")]
+mod high_water {
+    use super::cuda_memory::cuda_used_and_live_bytes;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static PEAK: AtomicU64 = AtomicU64::new(0);
+    static USED_PEAK: AtomicU64 = AtomicU64::new(0);
+
+    pub fn live() -> Option<u64> {
+        let (used, live) = cuda_used_and_live_bytes()?;
+        USED_PEAK.fetch_max(used, Relaxed);
+        Some(live)
+    }
+
+    /// The highest the driver reported since the process started.
+    pub fn used_peak() -> u64 {
+        USED_PEAK.load(Relaxed)
+    }
+
+    pub fn start() {
+        std::thread::spawn(|| {
+            while let Some(live) = live() {
+                PEAK.fetch_max(live, Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+    }
+
+    pub fn reset() {
+        PEAK.store(0, Relaxed);
+    }
+
+    pub fn read() -> Option<u64> {
+        live().map(|now| PEAK.fetch_max(now, Relaxed).max(now))
+    }
+}
+
+fn main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["estimate", snapshot] => {
+            println!("{}", estimate(&LoadSpec::dense(snapshot))?);
+            Ok(())
+        }
+        ["run", snapshot, scenario, record] => {
+            run(&LoadSpec::dense(snapshot), scenario.as_ref(), record.as_ref()).map(|_| ())
+        }
+        ["run", snapshot, scenario, record, reference, output] => {
+            let provider = run(
+                &LoadSpec::dense(snapshot),
+                scenario.as_ref(),
+                record.as_ref(),
+            )?;
+            run_reference_sequence(
+                &|request, continuation, on_row| {
+                    let inputs = provider
+                        .sequence_logits(request, continuation, on_row)
+                        .map_err(|e| format!("sequence_logits: {e}"))?;
+                    Ok(SequenceTrace {
+                        ids: inputs.ids,
+                        positions: inputs.positions,
+                        pixels: inputs.pixels,
+                        image_features: inputs.image_features,
+                    })
+                },
+                scenario.as_ref(),
+                reference.as_ref(),
+                output.as_ref(),
+            )
+        }
+        ["profile", snapshot, output] => profile(&LoadSpec::dense(snapshot), output.as_ref()),
+        _ => Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | profile <snapshot> <profile.json>".into()),
+    }
+}
+
+fn estimate(spec: &LoadSpec) -> Result<serde_json::Value, String> {
+    let e = LlamaProvider::load_memory_estimate(spec, cfg!(feature = "cuda"))
+        .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "payload_bytes": e.payload_bytes,
+        "host_required_bytes": e.host_required_bytes,
+        "device_required_bytes": e.device_required_bytes,
+        "prefix_cache_bytes": e.prefix_cache_bytes,
+    }))
+}
+
+fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider, String> {
+    #[cfg(feature = "cuda")]
+    let memory = {
+        high_water::start();
+        Some(core_llm_testkit::BenchMemory {
+            source: "cuda_device_used_without_idle_pool",
+            used: &high_water::live,
+            peak: Some((&high_water::reset, &high_water::read)),
+        })
+    };
+    #[cfg(not(feature = "cuda"))]
+    let memory: Option<core_llm_testkit::BenchMemory<'_>> = None;
+    let used = || memory.as_ref().and_then(|m| (m.used)());
+    let peak = || memory.as_ref().and_then(|m| m.peak).and_then(|p| (p.1)());
+
+    let mut header = Map::new();
+    header.insert("backend".into(), json!("candle"));
+    header.insert("load_estimate".into(), estimate(spec)?);
+    header.insert("device_bytes_before_load".into(), json!(used()));
+    let started = Instant::now();
+    let provider = LlamaProvider::load(spec).map_err(|e| format!("load: {e}"))?;
+    header.insert(
+        "load_seconds".into(),
+        json!(started.elapsed().as_secs_f64()),
+    );
+    header.insert("device_bytes_after_load".into(), json!(used()));
+    header.insert("device_bytes_load_peak".into(), json!(peak()));
+    header.insert("provider".into(), json!(provider.descriptor().id));
+    header.insert("family".into(), json!(provider.descriptor().family));
+    #[cfg(feature = "cuda")]
+    header.insert(
+        "driver_used_bytes_after_load".into(),
+        json!(cuda_memory::cuda_used_and_live_bytes().map(|(used, _)| used)),
+    );
+    #[cfg_attr(not(feature = "cuda"), allow(unused))]
+    let mut document =
+        core_llm_testkit::run_conversations(&provider, scenario, record, header, memory.as_ref())?;
+    #[cfg(feature = "cuda")]
+    {
+        document["driver_used_bytes_peak"] = json!(high_water::used_peak());
+        std::fs::write(record, document.to_string())
+            .map_err(|e| format!("write {}: {e}", record.display()))?;
+    }
+    println!("wrote {}", record.display());
+    Ok(provider)
+}
+
+/// Tokens generated per request of [`profile`].
+const PROFILED_TOKENS: u32 = 96;
+
+/// Time the parts of a decode step, plain and with the loaded model's drafts. The first passes repeat
+/// one request, which an earlier one has put in memory: unprofiled as the model is served, then with
+/// each part timed as the host issues it, then with the device drained around each part. The next two
+/// each tell of something else, so a lookup table's rows are read from the disk, as in a first reply.
+/// The "long context" passes repeat a request of about 34,000 tokens, the context and reply budget of
+/// the acceptance chat: a step at fixed addresses works over all of it. The "large reply budget"
+/// passes ask the short question again and allow the longest reply that the context and the card do, to
+/// within an eighth, and stop after [`PROFILED_TOKENS`].
+fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
+    let provider = LlamaProvider::load(spec).map_err(|e| format!("load: {e}"))?;
+    let context = provider.descriptor().capabilities.max_context_tokens;
+    // About 14 tokens each.
+    let log = |days: usize| -> String {
+        (1..=days.min(context / 80))
+            .map(|day| format!("Day {day}: the lamp burned {} hours.\n", day * 7 % 13))
+            .collect()
+    };
+    let (short, long) = (log(150), log(2500));
+    let repeated = "Continue the log for the next twenty days in the same form.";
+    // Another keeper and number per run and pass, so that no earlier reply read these rows.
+    let mut number = std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |t| t.subsec_nanos());
+    let mut unseen = || {
+        number = number.wrapping_mul(48_271).wrapping_add(11) % 999_983;
+        let name: String = (0..4)
+            .map(|at| {
+                [
+                    "ka", "ro", "vel", "shu", "min", "tor", "ey", "dru", "bo", "zan",
+                ][(number / 10u32.pow(at) % 10) as usize]
+            })
+            .collect();
+        format!(
+            "Tell a story about the keeper {name} and what {name} found in crate {number}. Use \
+             unusual words."
+        )
+    };
+    let mut passes = Vec::new();
+    let mtp = SpeculativeProposer::Mtp;
+    let loaded = provider.descriptor().capabilities.proposer(mtp).is_some();
+    let drafts = loaded.then_some(Speculative::proposer(mtp, 3));
+    let mut short_tokens = 0;
+    for speculative in std::iter::once(Speculative::Off).chain(drafts) {
+        // The first request compiles kernels, and the first of the long ones reads its prompt.
+        for (pass, log, timing) in [
+            ("warm-up", &short, None),
+            ("as served", &short, None),
+            ("issue", &short, Some(StepTiming::Issue)),
+            ("device", &short, Some(StepTiming::Device)),
+            ("new text, as served", &short, None),
+            ("new text, issue", &short, Some(StepTiming::Issue)),
+            ("long context, warm-up", &long, None),
+            ("long context, as served", &long, None),
+            ("long context, device", &long, Some(StepTiming::Device)),
+            ("large reply budget, as served", &short, None),
+            (
+                "large reply budget, device",
+                &short,
+                Some(StepTiming::Device),
+            ),
+        ] {
+            let question = match pass.starts_with("new text") {
+                true => unseen(),
+                false => repeated.into(),
+            };
+            let large = pass.starts_with("large reply budget");
+            let mut max_new_tokens = match large {
+                // Drafts need room past the reply.
+                true => (context - short_tokens - MAX_DEVICE_STEP_TOKENS) as u32,
+                false => PROFILED_TOKENS,
+            };
+            let (reply, steps) = loop {
+                let request = TextLlmRequest {
+                    sampling: Sampling::greedy(),
+                    seed: Some(0),
+                    thinking: ThinkingMode::Disabled,
+                    speculative: Some(speculative),
+                    ..TextLlmRequest::new(
+                        vec![Message::text(Role::User, format!("{log}\n{question}"))],
+                        max_new_tokens,
+                    )
+                };
+                if let Some(timing) = timing {
+                    step_profile::start(timing);
+                }
+                let mut read = 0;
+                let reply = provider.generate(&request, &mut |event| {
+                    read += u32::from(matches!(event, StreamEvent::Token { .. }));
+                    if large && read == PROFILED_TOKENS {
+                        request.cancel.cancel();
+                    }
+                });
+                let steps = step_profile::finish();
+                // Not admitted, or only without the head.
+                let refused = match &reply {
+                    Err(Error::RequestResourceExhausted(_)) => true,
+                    Ok(reply) => reply.decode.as_ref().is_some_and(|report| {
+                        let withheld = |reason: &String| reason == core_llm::MTP_NOT_ADMITTED;
+                        report.fallbacks.iter().any(withheld)
+                    }),
+                    Err(_) => false,
+                };
+                if !(large && refused && max_new_tokens > PROFILED_TOKENS) {
+                    let reply = reply.map_err(|e| format!("{speculative:?} {pass}: {e}"))?;
+                    break (reply, steps);
+                }
+                max_new_tokens = (max_new_tokens / 8 * 7).max(PROFILED_TOKENS);
+            };
+            if pass == "as served" {
+                short_tokens = reply.usage.prompt_tokens as usize;
+            }
+            let decode_seconds = reply.timings.map(|t| t.decode.as_secs_f64());
+            let per_step =
+                |time: std::time::Duration| time.as_secs_f64() * 1e3 / steps.steps.max(1) as f64;
+            let mut parts: Vec<_> = steps.parts.iter().collect();
+            parts.sort_by_key(|(_, (time, _))| std::cmp::Reverse(*time));
+            println!(
+                "{speculative:?}, {pass}: {} prompt tokens, {} generated of at most {max_new_tokens}, decode {decode_seconds:?} s",
+                reply.usage.prompt_tokens, reply.usage.generated_tokens
+            );
+            if timing.is_some() {
+                println!(
+                    "  {} steps, {:.2} ms each, {:.2} ms between two",
+                    steps.steps,
+                    per_step(steps.in_steps),
+                    per_step(steps.between_steps)
+                );
+                for (name, (time, runs)) in &parts {
+                    println!("  {:8.2} ms {runs:6} runs  {name}", per_step(*time));
+                }
+            }
+            #[cfg(feature = "cuda")]
+            let graphs = cuda_memory::graph_high_water_bytes();
+            #[cfg(not(feature = "cuda"))]
+            let graphs = None::<u64>;
+            passes.push(json!({
+                "speculative": format!("{speculative:?}"),
+                "graph_high_water_bytes": graphs,
+                "pass": pass,
+                "prompt_tokens": reply.usage.prompt_tokens,
+                "generated_tokens": reply.usage.generated_tokens,
+                "max_new_tokens": max_new_tokens,
+                "decode_seconds": decode_seconds,
+                "decode": provider.last_decode_record().map(|r| format!("{r:?}")),
+                "steps": steps.steps,
+                "step_ms": per_step(steps.in_steps),
+                "between_steps_ms": per_step(steps.between_steps),
+                "parts": parts
+                    .iter()
+                    .map(|(name, (time, runs))| {
+                        json!({"part": name, "ms_per_step": per_step(*time), "runs": runs})
+                    })
+                    .collect::<Vec<_>>(),
+            }));
+        }
+    }
+    let document =
+        json!({"small_kernel_us": small_kernel().map_err(|e| e.to_string())?, "passes": passes});
+    let text = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
+    std::fs::write(output, text + "\n").map_err(|e| format!("write {}: {e}", output.display()))?;
+    println!("small kernel: {}", document["small_kernel_us"]);
+    Ok(())
+}
+
+/// What one operation on a single value costs: the host's time to issue it, and the time until the
+/// device has finished them all, per operation.
+fn small_kernel() -> candle_llm::Result<serde_json::Value> {
+    const RUNS: usize = 4_000;
+    let device = candle_llm::select_device()?;
+    let mut x = candle_core::Tensor::ones(1, candle_core::DType::F32, &device)?;
+    for _ in 0..16 {
+        x = x.affine(1.0, 1.0)?;
+    }
+    device.synchronize()?;
+    let started = Instant::now();
+    for _ in 0..RUNS {
+        x = x.affine(1.0, 1.0)?;
+    }
+    let issued = started.elapsed();
+    device.synchronize()?;
+    let us = |time: std::time::Duration| time.as_secs_f64() * 1e6 / RUNS as f64;
+    Ok(json!({"issue": us(issued), "finished": us(started.elapsed())}))
+}

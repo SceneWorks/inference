@@ -27,6 +27,8 @@ pub mod proposers;
 pub mod record;
 pub mod speculative;
 pub mod step;
+#[doc(hidden)]
+pub mod step_profile;
 pub mod stream;
 
 pub use batch::{generate_batch, BatchRequest};

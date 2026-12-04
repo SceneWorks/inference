@@ -86,7 +86,9 @@ mod descriptor;
 mod generate;
 #[cfg(any(feature = "test-kv-arm", feature = "model-inference-proof"))]
 mod sensenova_proof;
+mod sequence_logits;
 mod snapshot_headers;
+mod vision_tower;
 pub use admission::LoadMemoryEstimate;
 #[cfg(test)]
 pub(crate) use admission::MAX_SAFETENSORS_HEADER_BYTES;
@@ -102,9 +104,11 @@ pub use descriptor::{
 };
 #[cfg(test)]
 use generate::*;
+pub use sequence_logits::SequenceInputs;
 #[cfg(test)]
 pub(crate) use snapshot_headers::write_test_snapshot_tensors;
 use snapshot_headers::*;
+use vision_tower::{is_vision_tensor, VisionTower};
 
 /// The prefix-cache reason for a failed [`PrefixCache::store`]: the paged backing's typed refusal
 /// (`Unsupported` — the only one a snapshot raises) is named as such; anything else is a failed
@@ -260,25 +264,6 @@ fn priced_request_bytes_tapped(
     cuda_graphs: bool,
     tap_width: Option<u64>,
 ) -> Option<u64> {
-    // The shared estimate would charge Qwen4 K and V for every layer, the whole prompt at once, and
-    // copies of its experts for every token of it. No CUDA graph is ever captured for it.
-    if let (Decoder::Qwen35(decoder), Some(_)) = (model, model.qwen4()) {
-        let keep = match route {
-            DecodeRoute::Engine { drafts, .. } => drafts as usize + 1,
-            DecodeRoute::Reference => crate::models::qwen35::REFERENCE_MAX_CHECKPOINTS,
-        };
-        let positions = admitted_prompt
-            .checked_add(max_new_tokens as usize)?
-            .checked_add(route.drafts() as usize)?;
-        let head = route.proposer() == ProposerKind::Mtp;
-        let [kept, working] =
-            decoder.qwen4_request_bytes(admitted_prompt, positions, keep, head)?;
-        return kept.checked_add(working)?.checked_add(vision_workspace);
-    }
-    let geometry = match route {
-        DecodeRoute::Engine { drafts, .. } => model.step_memory_geometry(drafts as usize),
-        DecodeRoute::Reference => model.memory_geometry(),
-    };
     let graph_workspace = match route {
         DecodeRoute::Engine { proposer, drafts } => {
             let positions = u64::try_from(admitted_prompt)
@@ -297,6 +282,34 @@ fn priced_request_bytes_tapped(
         }
         DecodeRoute::Reference => 0,
     };
+    // The shared estimate would charge Qwen4 K and V for every layer, the whole prompt at once, and
+    // copies of its experts for every token of it.
+    if let (Decoder::Qwen35(decoder), Some(_)) = (model, model.qwen4()) {
+        let keep = match route {
+            DecodeRoute::Engine { drafts, .. } => drafts as usize + 1,
+            DecodeRoute::Reference => crate::models::qwen35::REFERENCE_MAX_CHECKPOINTS,
+        };
+        let positions = admitted_prompt
+            .checked_add(max_new_tokens as usize)?
+            .checked_add(route.drafts() as usize)?;
+        let head = route.proposer() == ProposerKind::Mtp;
+        let [kept, working] =
+            decoder.qwen4_request_bytes(admitted_prompt, positions, keep, head)?;
+        let fixed = match route {
+            DecodeRoute::Engine { .. } => decoder.qwen4_fixed_bytes(positions, keep),
+            DecodeRoute::Reference => 0,
+        };
+        return kept
+            .checked_add(working)?
+            .checked_add(fixed)?
+            .checked_add(graph_workspace)?
+            .checked_add(vision_workspace);
+    }
+    let retained = match route {
+        DecodeRoute::Engine { drafts, .. } => drafts as usize + 1,
+        DecodeRoute::Reference => crate::models::qwen35::REFERENCE_MAX_CHECKPOINTS,
+    };
+    let geometry = model.prompt_memory_geometry(admitted_prompt, retained);
     core_llm::estimate_chunked_request_bytes_with_recurrent_copies(
         admitted_prompt,
         max_new_tokens,
@@ -437,6 +450,14 @@ fn spliced_prompt_bytes(
         .checked_add(model.device_step_bytes(drafts, positions)?)
 }
 
+/// The MLP width with which an estimate that charges `3 · width · element_bytes` for each of
+/// `charged` rows covers both the `dense` MLP's width and the `experts` bytes a Mixture-of-Experts
+/// dispatch allocates for the whole forward (sc-24440): its `slots` expert projections, and the
+/// indexed kernels' outputs and Q8_1 activation copies or the gathered dispatch's expert copies.
+fn mlp_width(dense: u64, experts: u64, charged: usize) -> u64 {
+    dense.max(experts.div_ceil(3 * 4 * charged.max(1) as u64))
+}
+
 impl Decoder {
     /// The Qwen4 settings of a Qwen4 decoder.
     fn qwen4(&self) -> Option<&Qwen4Moe> {
@@ -543,62 +564,55 @@ impl Decoder {
     /// positions: `1 + retained_checkpoints` recurrent states per linear layer, priced exactly
     /// ([`Qwen35Model::recurrent_state_bytes`]).
     fn memory_geometry_with_checkpoints(&self, retained_checkpoints: usize) -> LlmMemoryGeometry {
-        let (query_heads, kv_heads, head_dim, layers, hidden, intermediate, vocab, recurrent) =
-            match self {
-                Decoder::Causal(m) => {
-                    let c = m.config();
-                    // The widest layer's KV geometry — the one layer with the largest
-                    // `kv_heads × head width` — so `layers × kv_heads × head_dim` covers every
-                    // layer's cache whatever its type, without crossing one layer type's head count
-                    // with another's width: Gemma 4's full-attention layers can be wider than the
-                    // scalar `head_dim` / `num_key_value_heads` (its sliding layers'), and
-                    // DeepSeek-V2's materialized MLA caches full-head `qk_nope + qk_rope` keys
-                    // (sc-24138, E6 — the step seam's static preallocation is this layout, and the
-                    // engine path the provider runs for this family allocates it).
-                    let (kv_heads, head_dim) = m.kv_layout().widest_layer();
-                    (
-                        c.num_heads,
-                        kv_heads as i32,
-                        head_dim as i32,
-                        c.num_layers,
-                        c.hidden_size,
-                        c.intermediate_size,
-                        c.vocab_size,
-                        0,
-                    )
-                }
-                Decoder::Qwen35(m) => {
-                    let c = m.config();
-                    (
-                        c.num_heads,
-                        c.num_kv_heads,
-                        c.head_dim,
-                        if let Some(plan) = c.sensenova_loop {
-                            plan.visits().filter(|&i| !c.is_linear(i)).count()
-                        } else {
-                            c.num_layers
+        let (query_heads, kv_heads, head_dim, layers, hidden, vocab, recurrent) = match self {
+            Decoder::Causal(m) => {
+                let c = m.config();
+                // The widest layer's KV geometry — the one layer with the largest
+                // `kv_heads × head width` — so `layers × kv_heads × head_dim` covers every
+                // layer's cache whatever its type, without crossing one layer type's head count
+                // with another's width: Gemma 4's full-attention layers can be wider than the
+                // scalar `head_dim` / `num_key_value_heads` (its sliding layers'), and
+                // DeepSeek-V2's materialized MLA caches full-head `qk_nope + qk_rope` keys
+                // (sc-24138, E6 — the step seam's static preallocation is this layout, and the
+                // engine path the provider runs for this family allocates it).
+                let (kv_heads, head_dim) = m.kv_layout().widest_layer();
+                (
+                    c.num_heads,
+                    kv_heads as i32,
+                    head_dim as i32,
+                    c.num_layers,
+                    c.hidden_size,
+                    c.vocab_size,
+                    0,
+                )
+            }
+            Decoder::Qwen35(m) => {
+                let c = m.config();
+                (
+                    c.num_heads,
+                    c.num_kv_heads,
+                    c.head_dim,
+                    if let Some(plan) = c.sensenova_loop {
+                        plan.visits().filter(|&i| !c.is_linear(i)).count()
+                    } else {
+                        c.num_layers
+                    },
+                    // The shared estimator charges eight hidden-width FP32
+                    // rows per token and uses this term for CUDA graph shapes
+                    // too. The Loop carries two residual streams through both
+                    // branches (including the FP32 router normalization), and
+                    // Qwen4 its own residual streams.
+                    c.hidden_size
+                        * match (&c.sensenova_loop, &c.qwen4) {
+                            (Some(_), _) => 2,
+                            (_, Some(qwen4)) => qwen4.residual_streams.count as i32,
+                            _ => 1,
                         },
-                        // The shared estimator charges eight hidden-width FP32
-                        // rows per token and uses this term for CUDA graph shapes
-                        // too. The Loop carries two residual streams through both
-                        // branches (including the FP32 router normalization).
-                        c.hidden_size * if c.sensenova_loop.is_some() { 2 } else { 1 },
-                        c.intermediate_size,
-                        c.vocab_size,
-                        m.recurrent_state_bytes(1 + retained_checkpoints) as u64,
-                    )
-                }
-            };
-        // A Mixture-of-Experts step's routed dispatch (sc-24440) holds its own per-token working
-        // set — `slots` expert projections, the indexed kernels' outputs and Q8_1 activation
-        // copies — which the dense `3 · intermediate` term must cover: the estimators charge
-        // `3 · intermediate · element_bytes` per token row for the MLP, so the MoE bytes are
-        // folded in as an equivalent intermediate width when they are the larger.
-        let moe_bytes = match self {
-            Decoder::Causal(m) => m.moe_step_bytes_per_token(),
-            Decoder::Qwen35(m) => m.moe_step_bytes_per_token(),
+                    c.vocab_size,
+                    m.recurrent_state_bytes(1 + retained_checkpoints) as u64,
+                )
+            }
         };
-        let intermediate = (intermediate.max(0) as u64).max(moe_bytes.div_ceil(3 * 4));
         LlmMemoryGeometry {
             query_heads: query_heads.max(0) as u64,
             kv_heads: kv_heads.max(0) as u64,
@@ -607,10 +621,34 @@ impl Decoder {
             element_bytes: 4,
             score_element_bytes: 4,
             hidden_size: hidden as u64,
-            intermediate_size: intermediate,
+            intermediate_size: self.mlp_width(1, 1),
             vocab_size: vocab as u64,
             recurrent_bytes: recurrent,
         }
+    }
+
+    /// [`memory_geometry_with_checkpoints`](Self::memory_geometry_with_checkpoints) for an estimate
+    /// that charges every row of a `prompt` at once. That geometry's MLP width holds what a row of
+    /// a decode step may allocate, copies of its experts included; a prompt copies them for no more
+    /// rows than such a step has.
+    fn prompt_memory_geometry(
+        &self,
+        prompt: usize,
+        retained_checkpoints: usize,
+    ) -> LlmMemoryGeometry {
+        LlmMemoryGeometry {
+            intermediate_size: self.mlp_width(prompt.max(retained_checkpoints), prompt),
+            ..self.memory_geometry_with_checkpoints(retained_checkpoints)
+        }
+    }
+
+    /// [`mlp_width`] of this decoder for a forward of `rows` rows.
+    fn mlp_width(&self, rows: usize, charged: usize) -> u64 {
+        let (dense, experts) = match self {
+            Decoder::Causal(m) => (m.config().intermediate_size, m.moe_forward_bytes(rows)),
+            Decoder::Qwen35(m) => (m.config().intermediate_size, m.moe_forward_bytes(rows)),
+        };
+        mlp_width(dense.max(0) as u64, experts, charged)
     }
 
     fn is_quantized(&self) -> bool {
@@ -653,7 +691,7 @@ impl Decoder {
 /// checkpoint carries `model.visual.*`. The two share the identical Qwen3-VL ViT tower
 /// ([`Qwen35VisionModel`]); only the decoder prefill differs (hybrid vs generic-causal).
 struct Qwen35Vision {
-    tower: Qwen35VisionModel,
+    tower: VisionTower,
     processor: Qwen35ImageProcessor,
     image_token_id: i32,
     /// The `<|video_pad|>` placeholder token id (151656 for Qwen3-VL) — the per-frame video
@@ -710,6 +748,8 @@ fn prefix_path_for(
 }
 
 impl Qwen35Vision {
+    /// The visual tokens of `images` and `videos`, and the bytes encoding them needs beside the
+    /// encoder ([`VisionTower::load_bytes`]).
     fn estimate_workspace(
         &self,
         images: &[&ImageRef],
@@ -776,8 +816,12 @@ impl Qwen35Vision {
             .and_then(|v| v.checked_mul(merge as u64))
             .ok_or_else(|| CoreError::InvalidRequest("visual patch geometry overflow".into()))?;
         let attention = patches
-            .checked_mul(patches)
-            .and_then(|v| v.checked_mul(cfg.num_heads.max(0) as u64))
+            .checked_mul(cfg.num_heads.max(0) as u64)
+            .and_then(|row| {
+                let scores = row.checked_mul(patches)?;
+                // A block computes a tile of them at a time, of one patch's row at least.
+                Some(scores.min(row.max(self.tower.attention_scores())))
+            })
             .and_then(|v| v.checked_mul(12))
             .ok_or_else(|| {
                 CoreError::InvalidRequest("visual attention workspace overflow".into())
@@ -811,9 +855,33 @@ impl Qwen35Vision {
             .map_err(to_core)?;
         let out = self
             .tower
+            .get()?
             .forward_with_deepstack(&pixels, &grid)
             .map_err(to_core)?;
         Ok((out.pooler_output, out.deepstack_features, grid[0]))
+    }
+
+    /// What a request that needs `required` bytes, `encoding` of them to encode its images, needs
+    /// when the encoder is freed as soon as it has run (before the request, if it has no images):
+    /// the larger of encoding and decoding, where decoding also holds the encoder's output and
+    /// gains the bytes of an encoder that is loaded now. `None` for an encoder that stays loaded.
+    fn required_freeing_tower(
+        &self,
+        required: u64,
+        encoding: u64,
+        visual_tokens: usize,
+    ) -> Option<u64> {
+        let freed = self.tower.freeable_bytes()?;
+        let cfg = self.tower.config();
+        let features = (visual_tokens as u64)
+            .saturating_mul(cfg.out_hidden_size.max(0) as u64)
+            .saturating_mul(1 + cfg.deepstack_visual_indexes.len() as u64)
+            .saturating_mul(4);
+        let decoding = required
+            .saturating_sub(encoding)
+            .saturating_add(features)
+            .saturating_sub(freed);
+        Some(encoding.max(decoding))
     }
 
     /// Encode one **video** (sampled frames) to its merged patch rows `[grid_t·n_per_frame, hidden]`,
@@ -834,6 +902,7 @@ impl Qwen35Vision {
             .map_err(to_core)?;
         let out = self
             .tower
+            .get()?
             .forward_with_deepstack(&pixels, &[grid])
             .map_err(to_core)?;
         Ok((out.pooler_output, out.deepstack_features, grid))
@@ -1341,7 +1410,10 @@ fn draft_request_bytes(
     core_llm::estimate_chunked_request_bytes_with_recurrent_copies(
         admitted_prompt,
         budget,
-        draft.memory_geometry_with_checkpoints(usize::try_from(drafts).ok()?.checked_add(2)?),
+        draft.prompt_memory_geometry(
+            admitted_prompt,
+            usize::try_from(drafts).ok()?.checked_add(2)?,
+        ),
         0,
         0,
         EAGER_ATTN_QUERY_CHUNK_SIZE,
@@ -1897,6 +1969,7 @@ impl LlamaProvider {
                     .ok()?
                     .checked_add(u64::try_from(m.recurrent_state_bytes(1)).ok()?)?
                     .checked_add(m.qwen4_state_bytes(b, 0))?
+                    .checked_add(m.qwen4_fixed_bytes(b, 0))?
                     .checked_add(head)
             }
             (Decoder::Qwen35(_), None) => Some(0),
@@ -2739,6 +2812,8 @@ impl LlamaProvider {
         let overflow = || CoreError::Load("load memory estimate overflow".into());
         // What the load holds on its device while it builds the decoder.
         let mut moe_tables = 0u64;
+        // The token embedding a CUDA load keeps in system memory.
+        let mut host_embedding = 0u64;
         // Whether the load can run steps that ask for hidden rows — an MTP head, native (a
         // Qwen3.5 snapshot configuring one) or a companion — which the graph runner captures as
         // shapes of their own (sc-24446).
@@ -2776,9 +2851,15 @@ impl LlamaProvider {
                 PricedDecoder::Causal(_) | PricedDecoder::Qwen35(..)
             );
             let mut resident_payload = payload;
-            let (cast, copy, held) = if builds && (cuda || format.is_some() || device.is_some()) {
+            let mut headroom_limit = None;
+            let (cast, copy, blocks, held) = if builds
+                && (cuda || format.is_some() || device.is_some())
+            {
                 let mut tensors = snapshot_tensor_headers(source)?;
-                tensors.retain(|name, _| !(without_head && is_mtp_tensor(name)));
+                tensors.retain(|name, _| {
+                    !(qwen4.is_some() && is_vision_tensor(name)
+                        || without_head && is_mtp_tensor(name))
+                });
                 let decoder_root = decoder.snapshot_root(&tensors);
                 if let Some(device) = device {
                     if let Some((encoded_source, encoded_resident)) = price_checkpoint_rows(
@@ -2794,6 +2875,11 @@ impl LlamaProvider {
                             .ok_or_else(overflow)?;
                     }
                 }
+                if cuda {
+                    host_embedding =
+                        host_embedding_bytes(&decoder, decoder_root.as_deref(), format, &tensors)
+                            .ok_or_else(overflow)?;
+                }
                 let (copy, consumed) = match format {
                     Some(format) => snapshot_quantized_copy_bytes(
                         &decoder,
@@ -2805,7 +2891,7 @@ impl LlamaProvider {
                     None => (0, Default::default()),
                 };
                 // Off CUDA the compute dtype is f32 and the host rule's three payloads cover it.
-                let (cast, held) = if cuda {
+                let (cast, blocks, held) = if cuda {
                     let horiz_window = qwen35_horiz_dense_window_bytes(
                         &decoder,
                         decoder_root.as_deref(),
@@ -2813,23 +2899,40 @@ impl LlamaProvider {
                         &tensors,
                     )
                     .ok_or_else(overflow)?;
+                    let blocks = stored_block_bytes(&tensors);
+                    let held = match decoder {
+                        PricedDecoder::Qwen35(..) => stored_block_window_bytes(&tensors),
+                        _ => blocks,
+                    };
+                    let modelopt = modelopt_host_bytes(&tensors).ok_or_else(overflow)?;
+                    let with_modelopt = |b: Option<u64>| b.and_then(|b| b.checked_add(modelopt));
                     (
                         snapshot_cast_copy_bytes(&tensors, &consumed)
                             .and_then(|b| b.checked_add(horiz_window))
                             .ok_or_else(overflow)?,
-                        stored_block_bytes(&tensors)
-                            .and_then(|b| b.checked_add(modelopt_host_bytes(&tensors)?))
-                            .ok_or_else(overflow)?,
+                        with_modelopt(blocks).ok_or_else(overflow)?,
+                        with_modelopt(held).ok_or_else(overflow)?,
                     )
                 } else {
-                    (0, 0)
+                    (0, 0, 0)
                 };
-                (cast, copy, held)
+                if qwen4.is_some() && requested.is_none() {
+                    headroom_limit = Some(qwen4_headroom_bytes(&tensors).ok_or_else(overflow)?);
+                }
+                (cast, copy, blocks, held)
             } else {
-                (0, 0, 0)
+                (0, 0, 0, 0)
             };
-            LoadWorkingSet::resident_payload(resident_payload, cast, copy, decoder.is_packed())
-                .holding_on_host(held)
+            LoadWorkingSet {
+                headroom_limit,
+                ..LoadWorkingSet::resident_payload(
+                    resident_payload,
+                    cast,
+                    copy,
+                    decoder.is_packed(),
+                )
+                .holding_on_host(blocks, held)
+            }
         };
         let base_working_source = working.source;
         let mut adapter_host_bytes = 0u64;
@@ -2862,6 +2965,7 @@ impl LlamaProvider {
         }
         host_required = host_required
             .checked_add(adapter_host_bytes)
+            .and_then(|bytes| bytes.checked_add(host_embedding))
             .ok_or_else(overflow)?;
         let on_device = |bytes: u64| if cuda { bytes } else { 0 };
         let graphs = target
@@ -2960,17 +3064,26 @@ impl LlamaProvider {
         } else {
             None
         };
+        if requested.is_none() && modelopt_format.is_none() {
+            refuse_undeclared_blocks(dir, &cfg_value)?;
+        }
         let loop_model = core_llm::sensenova_loop::SenseNovaLoop::from_config(&cfg_value)
             .map_err(CoreError::Load)?;
         if loop_model.is_some() {
             let q = crate::sensenova_loop::tier(&cfg_value, requested).map_err(to_core)?;
             crate::sensenova_loop::validate_snapshot(dir, q).map_err(to_core)?;
         }
-        // Settled before any weight is read: a Qwen4 head that will not run is not read either.
+        // Settled before any weight is read: a Qwen4 head that will not run is not read either, and
+        // the encoder stays in its files until a request needs it.
         let qwen4_head = Qwen4Moe::from_config(&cfg_value)
             .map_err(CoreError::Unsupported)?
             .map(|qwen4| qwen4_native_mtp(dir, &qwen4))
             .transpose()?;
+        let is_qwen4 = qwen4_head.is_some();
+        let later = match Qwen35VisionConfig::from_json(&cfg_value) {
+            Ok(vcfg) if is_qwen4 => VisionTower::on_demand(dir, device, &vcfg)?,
+            _ => None,
+        };
         let (mut weights, prism) = if is_prism {
             let checkpoint =
                 crate::prism_checkpoint::PrismMlxCheckpoint::open(dir, device, &cfg_value)
@@ -2984,9 +3097,9 @@ impl LlamaProvider {
             )
         } else {
             let build = native_head && qwen4_head == Some(core_llm::NativeMtp::Build);
-            let skip_head = qwen4_head.is_some() && !build;
-            let weights =
-                Weights::from_dir_without(dir, device, |name| skip_head && is_mtp_tensor(name));
+            let weights = Weights::from_dir_without(dir, device, |name| {
+                is_qwen4 && (is_vision_tensor(name) || !build && is_mtp_tensor(name))
+            });
             (weights.map_err(to_core)?, None)
         };
         // What the decoder's own load could not attach (E2): a configured native MTP head the
@@ -3089,15 +3202,19 @@ impl LlamaProvider {
         // VLM) and the config exposes a `vision_config`. Covers Qwen3.6 (`qwen3_5`) and Qwen3-VL
         // (`qwen3_vl`), which share the identical Qwen3-VL ViT tower (Qwen3-VL adds DeepStack taps).
         // Absent → a text-only checkpoint.
-        let dense_vision = weights.contains("model.visual.patch_embed.proj.weight");
+        let dense_vision =
+            later.is_some() || weights.contains("model.visual.patch_embed.proj.weight");
         let prism_vision = is_prism && weights.contains("vision_tower.patch_embed.proj.weight");
         let vision = if (arch == Architecture::Qwen35 || arch == Architecture::Qwen3Vl)
             && cfg_value.get("vision_config").is_some()
             && (dense_vision || prism_vision)
         {
             let vcfg = Qwen35VisionConfig::from_json(&cfg_value).map_err(to_core)?;
-            let tower = if prism_vision {
+            let tower = if let Some(later) = later {
+                Ok(later)
+            } else if prism_vision {
                 Qwen35VisionModel::from_mlx_weights(&weights, "vision_tower", vcfg.clone())
+                    .map(VisionTower::resident)
             } else if loop_model.is_some() {
                 Qwen35VisionModel::from_weights_dtype(
                     &weights,
@@ -3105,8 +3222,10 @@ impl LlamaProvider {
                     vcfg.clone(),
                     crate::device::compute_dtype(device),
                 )
+                .map(VisionTower::resident)
             } else {
                 Qwen35VisionModel::from_weights(&weights, "model.visual", vcfg.clone())
+                    .map(VisionTower::resident)
             }
             .map_err(to_core)?;
             // Both real configs carry `image_token_id`; the fallback is the family's canonical id
@@ -3371,7 +3490,7 @@ impl LlamaProvider {
                 descriptor.capabilities.supports_vision = true;
                 descriptor.capabilities.supports_video = true;
                 Some(Qwen35Vision {
-                    tower: loaded.model,
+                    tower: VisionTower::resident(loaded.model),
                     processor: Qwen35ImageProcessor::default(),
                     image_token_id,
                     video_token_id,

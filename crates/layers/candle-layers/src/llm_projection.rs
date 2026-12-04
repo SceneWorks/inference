@@ -7,7 +7,7 @@
 //! (`AP13 class (a)`).
 
 use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
-use candle_core::{DType, Device, Tensor};
+use candle_core::{DType, Device, Tensor, D};
 use candle_nn::{Linear, Module};
 use candle_quant_kernels::{nvfp4_shape_refusal, Nvfp4Context, Nvfp4Weight};
 use thiserror::Error;
@@ -536,10 +536,14 @@ pub fn from_ggml_block_tensor(stored: &Tensor, device: &Device) -> Result<QTenso
             stored.shape()
         )));
     };
-    let bytes = stored
-        .to_device(&Device::Cpu)?
-        .flatten_all()?
-        .to_vec1::<u8>()?;
+    // Read the host blocks in place, as `Q8RowEmbedding::from_stored` does.
+    let host = stored.to_device(&Device::Cpu)?.contiguous()?;
+    let (storage, layout) = host.storage_and_layout();
+    let candle_core::Storage::Cpu(cpu) = &*storage else {
+        return Err(Error::Config("ggml blocks are not on the host".into()));
+    };
+    let start = layout.start_offset();
+    let bytes = &cpu.as_slice::<u8>()?[start..start + host.elem_count()];
     // candle reinterprets the byte slice as a block slice (2-byte aligned `f16` fields), so hand
     // it u64-backed storage rather than rely on the byte vector's allocation alignment.
     let mut words = vec![0u64; bytes.len().div_ceil(8)];
@@ -547,7 +551,7 @@ pub fn from_ggml_block_tensor(stored: &Tensor, device: &Device) -> Result<QTenso
     // alignment requirement; the byte view does not outlive `words`.
     let aligned =
         unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), bytes.len()) };
-    aligned.copy_from_slice(&bytes);
+    aligned.copy_from_slice(bytes);
     Ok(candle_core::quantized::ggml_file::qtensor_from_ggml(
         dtype,
         aligned,
@@ -636,6 +640,11 @@ impl Q8RowEmbedding {
             .to_dtype(DType::F32)?
             .unsqueeze(2)?;
         Ok(codes.broadcast_mul(&scales)?.reshape((b, s, cols))?)
+    }
+
+    /// The device the table is on.
+    pub fn device(&self) -> &Device {
+        self.codes.device()
     }
 
     /// `(rows, cols)` of the logical table.
@@ -1033,6 +1042,13 @@ impl QuantizedLinear {
     /// Forward pass: `x @ dequant(weight)ᵀ (+ bias)`. The quantized matmul runs in f32; the result is
     /// cast back to `x`'s dtype so it composes with a bf16 decoder.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if x.rank() > 3 && matches!(self.inner, QuantizedWeight::Matmul(_)) {
+            // Candle's CUDA product takes one leading dimension or two.
+            let (rows, mut dims) = (x.flatten_to(D::Minus2)?, x.dims().to_vec());
+            dims.pop();
+            dims.push(self.dims().0);
+            return Ok(self.forward(&rows)?.reshape(dims)?);
+        }
         let y = match &self.inner {
             QuantizedWeight::Matmul(inner) if native_mmvq(inner, x) => {
                 // CUDA MMVQ quantizes a bf16/f16 activation and writes a bf16/f16 result with the
@@ -1580,6 +1596,43 @@ impl Projection {
         mode: QuantizedMode,
         device: &Device,
     ) -> Result<Self> {
+        let mode = Self::stored_mode(stem, source, format, mode)?;
+        let qt = from_ggml_block_tensor(source, device)?;
+        Ok(Self::Quantized(QuantizedLinear::from_qtensor_with_mode(
+            qt, bias, mode,
+        )?))
+    }
+
+    /// `parts` projections of as many rows each, without a bias, from one stored matrix. On CUDA they
+    /// share its one allocation: an MoE layer has hundreds of experts, each smaller than a page of
+    /// device memory.
+    pub fn load_stored_block_parts(
+        stem: &str,
+        source: &Tensor,
+        parts: usize,
+        format: Option<&ProjectionFormat>,
+        device: &Device,
+    ) -> Result<Vec<Self>> {
+        let mode = Self::stored_mode(stem, source, format, QuantizedMode::Matmul)?;
+        let matrix = from_ggml_block_tensor(source, device)?;
+        let rows = matrix.shape().dims2()?.0 / parts;
+        (0..parts)
+            .map(|part| {
+                let part = matrix.narrow_rows(part * rows, rows)?;
+                Ok(Self::Quantized(QuantizedLinear::from_qtensor_with_mode(
+                    part, None, mode,
+                )?))
+            })
+            .collect()
+    }
+
+    /// How the blocks stored in `source` are served: as `format` asks, where it can read them.
+    fn stored_mode(
+        stem: &str,
+        source: &Tensor,
+        format: Option<&ProjectionFormat>,
+        mode: QuantizedMode,
+    ) -> Result<QuantizedMode> {
         let Some((stored, _, _)) =
             ggml_block_storage(source.dtype() == candle_core::DType::U8, source.dims())
         else {
@@ -1588,7 +1641,7 @@ impl Projection {
             )));
         };
         let bits = if stored == GgmlDType::Q8_0 { 8 } else { 4 };
-        let effective_mode = match format {
+        Ok(match format {
             Some(ProjectionFormat::Ggml(quant)) if quant.bits() == bits => {
                 if mode == QuantizedMode::Dequant || quant.dequantizes_forward() {
                     QuantizedMode::Dequant
@@ -1610,13 +1663,7 @@ impl Projection {
                 )))
             }
             None => mode,
-        };
-        let qt = from_ggml_block_tensor(source, device)?;
-        Ok(Self::Quantized(QuantizedLinear::from_qtensor_with_mode(
-            qt,
-            bias,
-            effective_mode,
-        )?))
+        })
     }
 
     /// Load an MLX affine packed triple (`4-bit` → lossless GGML `Q4_1` at group size 32/64/128,
@@ -2235,6 +2282,66 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(census.resident_quantization(), R::Unknown);
+    }
+
+    #[test]
+    fn the_parts_of_a_stored_matrix_are_its_rows() {
+        let device = Device::Cpu;
+        let blocks = |projection: &Projection| {
+            let Projection::Quantized(linear) = projection else {
+                panic!("not stored in blocks");
+            };
+            let QuantizedWeight::Matmul(QMatMul::QTensor(weight)) = &linear.inner else {
+                panic!("not multiplied as blocks");
+            };
+            (weight.shape().clone(), weight.data().unwrap().into_owned())
+        };
+        for (dtype, cols) in [
+            (GgmlDType::Q8_0, 64),
+            (GgmlDType::Q4_0, 64),
+            (GgmlDType::Q4K, 256),
+        ] {
+            let values: Vec<f32> = (0..6 * cols).map(|i| (i as f32 * 0.7).sin()).collect();
+            let matrix = Tensor::from_vec(values, (6, cols), &device).unwrap();
+            let matrix = QTensor::quantize(&matrix, dtype).unwrap();
+            let stored = to_ggml_block_tensor(&matrix).unwrap();
+            let parts = Projection::load_stored_block_parts("experts", &stored, 3, None, &device);
+            let parts = parts.unwrap();
+            assert_eq!(parts.len(), 3);
+            for (i, part) in parts.iter().enumerate() {
+                let rows = stored.narrow(0, 2 * i, 2).unwrap();
+                let alone = Projection::load_stored_blocks("expert", &rows, None, None, &device);
+                assert_eq!(blocks(part), blocks(&alone.unwrap()), "{dtype:?} {i}");
+            }
+            assert!(matrix.narrow_rows(5, 2).is_err());
+        }
+    }
+
+    /// The CUDA product refuses a fourth dimension, the CPU one takes it. The CPU one refuses a view
+    /// that is not contiguous, so it answers here only if it was given rows.
+    #[test]
+    fn a_quantized_product_is_given_rows_whatever_the_rank() {
+        let device = Device::Cpu;
+        let wave = |shape: &[usize]| {
+            let n = shape.iter().product::<usize>();
+            let values: Vec<f32> = (0..n).map(|i| (i as f32 * 0.7).sin()).collect();
+            Tensor::from_vec(values, shape, &device).unwrap()
+        };
+        let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        for (dtype, bias) in [(GgmlDType::Q8_0, None), (GgmlDType::Q4_0, Some(wave(&[5])))] {
+            let linear = QuantizedLinear::quantize(&wave(&[5, 64]), dtype, bias).unwrap();
+            let view = wave(&[2, 4, 3, 64]).transpose(1, 2).unwrap();
+            assert!(!view.is_contiguous());
+            let rows = view.contiguous().unwrap().reshape((24, 64)).unwrap();
+            let expected = flat(&linear.forward(&rows).unwrap());
+            let out = linear.forward(&view).unwrap();
+            assert_eq!(out.dims(), [2, 3, 4, 5]);
+            assert_eq!(flat(&out), expected);
+            let out = rows.reshape((2, 1, 3, 4, 64)).unwrap();
+            let out = linear.forward(&out).unwrap();
+            assert_eq!(out.dims(), [2, 1, 3, 4, 5]);
+            assert_eq!(flat(&out), expected);
+        }
     }
 
     #[test]
