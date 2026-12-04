@@ -109,6 +109,38 @@ impl SwitchLinear {
         Self::load(weight, quant)
     }
 
+    /// A bank of `shape` stored quantized: `{key}.weight`, `{key}.scales` and `{key}.biases`.
+    pub(crate) fn from_stored(
+        w: &super::weights::Weights,
+        key: &str,
+        [experts, out, input]: [i32; 3],
+        spec: QuantSpec,
+        compute: Dtype,
+    ) -> Result<Self> {
+        let part = |name: &str, width: i32| -> Result<Array> {
+            let key = format!("{key}.{name}");
+            let part = w.require(&key)?;
+            let expected = [experts, out, width];
+            if part.shape() != expected {
+                return Err(Error::Config(format!(
+                    "{key}: expected {expected:?} for Q{} in groups of {}, got {:?}",
+                    spec.bits,
+                    spec.group_size,
+                    part.shape()
+                )));
+            }
+            Ok(part.clone())
+        };
+        let groups = input / spec.group_size;
+        Ok(Self::Quantized {
+            weight: part("weight", input * spec.bits / 32)?,
+            scales: part("scales", groups)?.as_dtype(compute)?,
+            biases: part("biases", groups)?.as_dtype(compute)?,
+            group_size: spec.group_size,
+            bits: spec.bits,
+        })
+    }
+
     /// Bind source scalar FP8 bank axes in declared architecture order. Some publishers
     /// store each expert in input-major order and keep a separate per-expert bias.
     pub fn from_scalar_source(

@@ -5,7 +5,9 @@
 //! fp32 while the weights are bf16.
 use std::ops::Range;
 
-use core_llm::qwen4::{NgramHasher, NgramTable, Qwen4Moe, ResidualStreams, SparseAttention};
+use core_llm::qwen4::{
+    NgramHasher, NgramTable, Qwen4Moe, ResidualStreams, RowBlocks, SparseAttention,
+};
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::ops::indexing::{TryIndexMutOp, TryIndexOp};
@@ -200,6 +202,7 @@ impl Lookup {
         prefix: &str,
         cfg: &Qwen4Moe,
         index: usize,
+        table_format: Option<RowBlocks>,
         precision: PrecisionProfile,
     ) -> Result<Self> {
         let layer = cfg.ngram.layers[index];
@@ -215,7 +218,9 @@ impl Lookup {
         Ok(Self {
             layer,
             hasher: NgramHasher::new(cfg, index),
-            table: NgramTable::open(dir, cfg, index).map_err(core)?,
+            table: NgramTable::open(dir, cfg, index)
+                .map_err(core)?
+                .rounded_to(table_format),
             embed_dim: cfg.ngram.embed_dim as i32,
             streams: cfg.residual_streams.count as i32,
             key: dense(w, &format!("{root}.key_proj"))?,
@@ -349,16 +354,18 @@ pub(super) struct Streams {
 }
 
 impl Streams {
+    /// `table_format` is the format of the tier a load quantizes to, whose table rows it then reads.
     pub(super) fn load(
         w: &Weights,
         prefix: &str,
         cfg: &Qwen4Moe,
+        table_format: Option<RowBlocks>,
         precision: PrecisionProfile,
     ) -> Result<Self> {
         Ok(Self {
             count: cfg.residual_streams.count as i32,
             lookups: (0..cfg.ngram.layers.len())
-                .map(|index| Lookup::load(w, prefix, cfg, index, precision))
+                .map(|index| Lookup::load(w, prefix, cfg, index, table_format, precision))
                 .collect::<Result<_>>()?,
         })
     }

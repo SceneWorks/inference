@@ -33,7 +33,7 @@ use core_llm::schedule::{Scheduler, SeqId, SeqSpec};
 use core_llm::FinishReason as CoreFinish;
 
 use crate::decode::batch::BatchRequest;
-use crate::decode::cancel::CancelFlag;
+use crate::decode::cancel::{cancel_scope, CancelFlag};
 use crate::decode::stream::{
     default_seed, ConstraintMask, FinishReason, GenerationOutput, StreamEvent,
 };
@@ -611,7 +611,11 @@ impl<'a> ContinuousDriver<'a> for Qwen35Driver<'_, 'a> {
     ) -> PreparedLane<'a, Qwen35Cache, Tensor> {
         let slot = self.slots[ri].take().expect("slot admitted once");
         core_llm::report_generation_phase_for(ri, Some(core_llm::GenerationPhase::Prefilling));
-        let prefilled = match (slot.prefill)(self.model, &self.pool) {
+        let prefilled = {
+            let _cancel = self.cancels.get(ri).map(cancel_scope);
+            (slot.prefill)(self.model, &self.pool)
+        };
+        let prefilled = match prefilled {
             Ok(prefilled) => prefilled,
             Err(err) => {
                 core_llm::report_generation_phase_for(ri, None);
@@ -737,6 +741,7 @@ pub fn generate_continuous_qwen35(
                 should_stop: None,
                 prefill: Box::new(move |m, pool| {
                     let mut cache = m.new_paged_cache(pool.clone());
+                    cache.set_prompt_ids(&prompt_ids);
                     let ids =
                         input_ids(&prompt_ids, m.device()).map_err(HybridPrefillError::Backend)?;
                     let logits = m
@@ -1004,6 +1009,7 @@ fn step_logits_qwen35(
             let mut logits = Vec::with_capacity(lanes.len());
             for lane in lanes.iter_mut() {
                 let off = lane.cache.offset() + lane.position_delta;
+                lane.cache.set_prompt_ids(&[lane.next_token]);
                 let ids = input_ids(&[lane.next_token], model.device())?;
                 logits.push(model.decode_logits(&ids, &mut lane.cache, off)?);
             }
@@ -1017,8 +1023,13 @@ fn step_logits_qwen35(
                 .iter()
                 .map(|l| l.cache.offset() + l.position_delta)
                 .collect();
-            let mut caches: Vec<&mut Qwen35Cache> =
-                lanes.iter_mut().map(|l| &mut l.cache).collect();
+            let mut caches: Vec<&mut Qwen35Cache> = lanes
+                .iter_mut()
+                .map(|l| {
+                    l.cache.set_prompt_ids(&[l.next_token]);
+                    &mut l.cache
+                })
+                .collect();
             let logits = model.decode_logits_per_seq(&ids, &mut caches, &positions)?;
             (0..b).map(|i| Ok(logits.narrow(0, i, 1)?)).collect()
         }

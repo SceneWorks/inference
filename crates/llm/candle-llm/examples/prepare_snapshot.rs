@@ -13,6 +13,10 @@
 //! `q8-full` keeps no language-model matrix bf16 and `q4-full` is a 4-bit body with a Q8_0 head and
 //! embedding. The vision tower stays dense and the MTP head is stored as in the plain tier.
 //!
+//! A Qwen4 snapshot has `q4` and `q8` only. Its embedding and LM head are Q8 in both, its lookup
+//! table is stored in rows of the tier's width, its MTP head as the body is, and its vision encoder
+//! as published. Its bf16 tier is the published snapshot itself, which `dense` returns untouched.
+//!
 //! Runs on the CPU (the preparer never opens an accelerator). Prints the [`PrepareReport`] as one
 //! JSON line on success.
 

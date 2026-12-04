@@ -46,6 +46,10 @@ pub(crate) fn modelopt_host_tensor(name: &str, is_u8: bool, shape: &[usize]) -> 
 pub struct Weights {
     tensors: HashMap<String, Tensor>,
     device: Device,
+    /// A prepared tier's GGML blocks, still in their files.
+    blocks: HashMap<String, BlockRow>,
+    /// The files `blocks` are read from, where no `source` holds them.
+    mapped: Option<MmapedSafetensors>,
     encoded: HashMap<String, EncodedRow>,
     source: Option<ProjectionSource>,
     /// Pre-resolved native projection operators bridged from a `VarBuilder` or `candle_gen::Weights`
@@ -54,6 +58,19 @@ pub struct Weights {
     native_census: std::sync::Mutex<super::ProjectionCensus>,
     /// The directory the files were read from.
     snapshot_dir: Option<PathBuf>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The most bytes of stored blocks a [`Weights`] of this thread has held at once.
+    pub(crate) static MOST_BLOCK_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One stored GGML block tensor, read onto the host when it is first asked for.
+struct BlockRow {
+    key: String,
+    shape: Vec<usize>,
+    read: OnceLock<Tensor>,
 }
 
 // Models may address a logical key through a different prefix (e.g. a companion MTP head).
@@ -69,6 +86,7 @@ impl std::fmt::Debug for Weights {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Weights")
             .field("tensors", &self.len())
+            .field("blocks", &self.blocks.len())
             .field("encoded", &self.encoded.len())
             .field("native_weights", &self.native_weights.len())
             .field("device", &self.device)
@@ -82,6 +100,8 @@ impl Weights {
         Self {
             tensors,
             device,
+            blocks: HashMap::new(),
+            mapped: None,
             encoded: HashMap::new(),
             source: None,
             native_weights: HashMap::new(),
@@ -101,11 +121,20 @@ impl Weights {
         Self {
             tensors,
             device,
+            blocks: HashMap::new(),
+            mapped: None,
             encoded: HashMap::new(),
             source: None,
             native_weights,
             native_census: Default::default(),
             snapshot_dir: None,
+        }
+    }
+
+    /// Free the host copies of the stored GGML blocks read so far. Asking for one again reads it again.
+    pub(crate) fn release_blocks(&mut self) {
+        for row in self.blocks.values_mut() {
+            row.read = OnceLock::new();
         }
     }
 
@@ -133,7 +162,7 @@ impl Weights {
     /// Load every tensor from a single `.safetensors` file onto `device`.
     pub fn from_file(path: impl AsRef<Path>, device: &Device) -> Result<Self> {
         let path = path.as_ref();
-        let weights = Self::mapped(&[path.to_owned()], device, None, false)?;
+        let weights = Self::mapped(&[path.to_owned()], device, None, false, &|_| false)?;
         #[cfg(feature = "model-inference-proof")]
         crate::model_input_proof::record_reader_paths(
             "candle-llm::primitives::Weights::from_file",
@@ -153,7 +182,7 @@ impl Weights {
         register_load_activity_files(&[path.to_path_buf()]);
         let mapped = unsafe { MmapedSafetensors::new(path)? };
         Ok(Self::from_map(
-            Self::plain_tensors(&mapped, &Device::Cpu, None, true, None)?,
+            Self::plain_tensors(&mapped, &Device::Cpu, None, true, &is_table_tensor)?,
             Device::Cpu,
         ))
     }
@@ -182,10 +211,20 @@ impl Weights {
     ///
     /// A prepared tier's stored GGML block tensors (sc-19375: `U8` `[.., rows, blocks,
     /// block_bytes]`, see [`from_ggml_block_tensor`](crate::primitives::quant::from_ggml_block_tensor))
-    /// are read onto the **host** instead: the loader rebuilds each as a `QTensor` on `device` straight from those
-    /// bytes, so a copy of them on `device` would only be a second, transient device residency of
-    /// every quantized projection. Load admission prices them on the host accordingly.
+    /// stay in their files until they are asked for, and are then read onto the **host**: the loader
+    /// rebuilds each as a `QTensor` on `device` straight from those bytes, so a copy of them on
+    /// `device` would only be a second, transient device residency of every quantized projection.
+    /// [`Self::release_blocks`] frees what has been read. Load admission prices them accordingly.
     pub fn from_dir(dir: impl AsRef<Path>, device: &Device) -> Result<Self> {
+        Self::from_dir_without(dir, device, |_| false)
+    }
+
+    /// [`Self::from_dir`] that leaves the tensors `skip` names in their files.
+    pub(crate) fn from_dir_without(
+        dir: impl AsRef<Path>,
+        device: &Device,
+        skip: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
         let dir = dir.as_ref();
         let mut shards: Vec<_> = std::fs::read_dir(dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -198,11 +237,19 @@ impl Weights {
             )));
         }
         shards.sort();
-        Self::from_shards(shards, device)
+        Self::from_shards_without(shards, device, &skip)
     }
 
     pub(crate) fn from_shards(shards: Vec<std::path::PathBuf>, device: &Device) -> Result<Self> {
-        let weights = Self::mapped(&shards, device, None, true)?;
+        Self::from_shards_without(shards, device, &|_| false)
+    }
+
+    fn from_shards_without(
+        shards: Vec<std::path::PathBuf>,
+        device: &Device,
+        skip: &dyn Fn(&str) -> bool,
+    ) -> Result<Self> {
+        let weights = Self::mapped(&shards, device, None, true, skip)?;
         #[cfg(feature = "model-inference-proof")]
         crate::model_input_proof::record_reader_paths(
             "candle-llm::primitives::Weights::from_dir",
@@ -236,7 +283,7 @@ impl Weights {
             )));
         }
         shards.sort();
-        let weights = Self::mapped(&shards, &device, Some(&place), false)?;
+        let weights = Self::mapped(&shards, &device, Some(&place), false, &|_| false)?;
         #[cfg(feature = "model-inference-proof")]
         crate::model_input_proof::record_reader_paths(
             "candle-llm::primitives::Weights::from_dir_sharded",
@@ -291,29 +338,42 @@ impl Weights {
         device: &Device,
         place: Option<&dyn Fn(&str) -> Device>,
         host_packed: bool,
+        skip: &dyn Fn(&str) -> bool,
     ) -> Result<Self> {
+        // A Qwen4 lookup table is larger than the rest of the model together, and is read row by
+        // row from its file instead.
+        let skip = |name: &str| is_table_tensor(name) || skip(name);
         check_load_canceled()?;
         register_load_activity_files(files);
         let snapshot_dir = files.first().and_then(|f| f.parent()).map(Path::to_owned);
         match Self::checkpoint_source(files, device)? {
-            Err(plain) => Ok(Self {
-                snapshot_dir,
-                ..Self::from_map(
-                    Self::plain_tensors(&plain, device, place, host_packed, None)?,
-                    device.clone(),
-                )
-            }),
+            Err(plain) => {
+                let blocks = Self::block_rows(&plain, host_packed, &skip);
+                let skip = |name: &str| blocks.contains_key(name) || skip(name);
+                let tensors = Self::plain_tensors(&plain, device, place, host_packed, &skip)?;
+                Ok(Self {
+                    snapshot_dir,
+                    mapped: (!blocks.is_empty()).then_some(plain),
+                    blocks,
+                    ..Self::from_map(tensors, device.clone())
+                })
+            }
             Ok(source) => {
                 let plan = source.reader().plan();
                 let claimed = plan
                     .all_physical_keys()
                     .collect::<std::collections::HashSet<_>>();
+                let skip = |name: &str| claimed.contains(name) || skip(name);
+                let blocks = Self::block_rows(source.mmap(), host_packed, &skip);
+                let skip = |name: &str| blocks.contains_key(name) || skip(name);
                 let tensors =
-                    Self::plain_tensors(source.mmap(), device, place, host_packed, Some(&claimed))?;
+                    Self::plain_tensors(source.mmap(), device, place, host_packed, &skip)?;
                 let encoded = Self::encoded_rows(&source, device, place);
                 Ok(Self {
                     tensors,
                     device: device.clone(),
+                    blocks,
+                    mapped: None,
                     encoded,
                     source: Some(source),
                     native_weights: HashMap::new(),
@@ -322,6 +382,60 @@ impl Weights {
                 })
             }
         }
+    }
+
+    /// The stored GGML block tensors among `mapped`'s, unread.
+    fn block_rows(
+        mapped: &MmapedSafetensors,
+        host_packed: bool,
+        skip: &dyn Fn(&str) -> bool,
+    ) -> HashMap<String, BlockRow> {
+        if !host_packed {
+            return HashMap::new();
+        }
+        mapped
+            .tensors()
+            .into_iter()
+            .filter(|(name, view)| {
+                let is_u8 = DType::try_from(view.dtype()).is_ok_and(|d| d == DType::U8);
+                !skip(name)
+                    && !modelopt_host_tensor(name, is_u8, view.shape())
+                    && ggml_block_storage(is_u8, view.shape()).is_some()
+            })
+            .map(|(name, view)| {
+                let row = BlockRow {
+                    key: name.clone(),
+                    shape: view.shape().to_vec(),
+                    read: OnceLock::new(),
+                };
+                (name, row)
+            })
+            .collect()
+    }
+
+    fn read_block(&self, row: &BlockRow) -> Result<Tensor> {
+        check_load_canceled()?;
+        let mapped = match &self.source {
+            Some(source) => source.mmap(),
+            None => self.mapped.as_ref().expect("blocks are read from files"),
+        };
+        Ok(mapped.load(&row.key, &Device::Cpu)?)
+    }
+
+    /// The blocks stored as `key`.
+    fn block(&self, key: &str) -> Result<Option<&Tensor>> {
+        let Some(row) = self.blocks.get(key) else {
+            return Ok(None);
+        };
+        if row.read.get().is_none() {
+            let _ = row.read.set(self.read_block(row)?);
+            #[cfg(test)]
+            MOST_BLOCK_BYTES.with(|most| {
+                let held = self.blocks.values().filter_map(|row| row.read.get());
+                most.set(most.get().max(held.map(Tensor::elem_count).sum()));
+            });
+        }
+        Ok(row.read.get())
     }
 
     fn encoded_rows(
@@ -354,14 +468,12 @@ impl Weights {
         device: &Device,
         place: Option<&dyn Fn(&str) -> Device>,
         host_packed: bool,
-        claimed: Option<&std::collections::HashSet<&str>>,
+        skip: &dyn Fn(&str) -> bool,
     ) -> Result<HashMap<String, Tensor>> {
         let mut tensors = HashMap::new();
         for (name, view) in mapped.tensors() {
             check_load_canceled()?;
-            // A Qwen4 lookup table is larger than the rest of the model together, and is read row
-            // by row from its file instead.
-            if claimed.is_some_and(|keys| keys.contains(name.as_str())) || is_table_tensor(&name) {
+            if skip(&name) {
                 continue;
             }
             let is_u8 = DType::try_from(view.dtype()).is_ok_and(|d| d == DType::U8);
@@ -404,6 +516,9 @@ impl Weights {
         if let Some(op) = self.native_weights.get(key) {
             return Ok(op.device());
         }
+        if self.blocks.contains_key(key) {
+            return Ok(&Device::Cpu);
+        }
         Ok(self.require(key)?.device())
     }
 
@@ -426,12 +541,20 @@ impl Weights {
             }
             return Some(&self.source.as_ref()?.reader().planned(&row.key)?.shape);
         }
+        if let Some(row) = self.blocks.get(key) {
+            return Some(&row.shape);
+        }
         self.tensors.get(key).map(Tensor::dims)
     }
 
     pub(crate) fn add_key_prefix(&mut self, prefix: &str) {
         self.tensors = self
             .tensors
+            .drain()
+            .map(|(k, v)| (format!("{prefix}{k}"), v))
+            .collect();
+        self.blocks = self
+            .blocks
             .drain()
             .map(|(k, v)| (format!("{prefix}{k}"), v))
             .collect();
@@ -579,14 +702,18 @@ impl Weights {
 
     /// Preserve the published dtype for plain matrices in models that use it as compute dtype.
     pub(crate) fn linear_dtype(&self, key: &str) -> Result<DType> {
-        Ok(match self.plain(key) {
+        Ok(match self.plain(key)? {
             Some(t) => t.dtype(),
             None => crate::compute_dtype(self.tensor_device(key)?),
         })
     }
 
-    pub(crate) fn plain(&self, key: &str) -> Option<&Tensor> {
-        self.tensors.get(key)
+    /// The tensor stored as `key`, where no codec describes it.
+    pub(crate) fn plain(&self, key: &str) -> Result<Option<&Tensor>> {
+        match self.tensors.get(key) {
+            Some(tensor) => Ok(Some(tensor)),
+            None => self.block(key),
+        }
     }
 
     /// Honor the native projection's bias storage when a model binds its named parameter.
@@ -648,8 +775,7 @@ impl Weights {
             let _ = row.dense.set(t);
             return Ok(row.dense.get().expect("initialized"));
         }
-        self.tensors
-            .get(key)
+        self.plain(key)?
             .ok_or_else(|| Error::MissingTensor(key.to_owned()))
     }
 
@@ -666,24 +792,26 @@ impl Weights {
     /// Whether a key is present.
     pub fn contains(&self, key: &str) -> bool {
         self.tensors.contains_key(key)
+            || self.blocks.contains_key(key)
             || self.encoded.contains_key(key)
             || self.native_weights.contains_key(key)
     }
 
     /// Number of loaded tensors.
     pub fn len(&self) -> usize {
-        self.tensors.len() + self.encoded.len() + self.native_weights.len()
+        self.tensors.len() + self.blocks.len() + self.encoded.len() + self.native_weights.len()
     }
 
     /// Whether no tensors are loaded.
     pub fn is_empty(&self) -> bool {
-        self.tensors.is_empty() && self.encoded.is_empty() && self.native_weights.is_empty()
+        self.len() == 0
     }
 
     /// All loaded tensor keys.
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.tensors
             .keys()
+            .chain(self.blocks.keys())
             .chain(self.encoded.keys())
             .chain(self.native_weights.keys())
             .map(|s| s.as_str())
@@ -706,6 +834,13 @@ impl Weights {
 
     /// Explicit coefficient export. Releases the mapping after the logical weights are read.
     pub fn try_into_map(mut self) -> Result<HashMap<String, Tensor>> {
+        for (name, row) in std::mem::take(&mut self.blocks) {
+            let t = match row.read.get() {
+                Some(t) => t.clone(),
+                None => self.read_block(&row)?,
+            };
+            self.tensors.insert(name, t);
+        }
         for (name, op) in self.native_weights {
             self.tensors.insert(name, op.dense_weight()?);
         }
@@ -774,7 +909,7 @@ mod tests {
         .unwrap();
         let mut w = Weights::from_dir_sharded(dir.path(), dev.clone(), |_| dev.clone()).unwrap();
         assert_eq!(w.keys().collect::<Vec<_>>(), ["proj.weight"]);
-        assert!(w.plain("proj.weight").is_none());
+        assert!(w.plain("proj.weight").unwrap().is_none());
         w.add_key_prefix("mtp.");
         assert_eq!(w.shape("mtp.proj.weight"), Some([4, 4].as_slice()));
         let op = w.linear("mtp.proj.weight", DType::F32, None).unwrap();
