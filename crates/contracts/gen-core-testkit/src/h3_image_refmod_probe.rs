@@ -1,14 +1,15 @@
-//! **The MiniMax-H3-Image RefMod identity probe** (SW-7366), the same on both backends.
+//! **The MiniMax-H3-Image RefMod identity probe** (SW-7366, SW-7368), the same on both backends.
 //!
 //! The probe needs no supplied image. It renders one distinctive knitted owl with H3-Image's own
 //! text-to-image, extracts every kind of RefMod from that render, and then renders one new scene at
 //! the same seeds with each of: nothing, the render as a native edit reference, and each RefMod. It
-//! also renders a zero-strength RefMod, a RefMod beside two native references, and a RefMod with an
-//! H3-Image LoRA on the streamed rung.
+//! also renders a zero-strength RefMod, a RefMod beside two native references, a RefMod with an
+//! H3-Image LoRA on the streamed rung, and the denoising-step curve cases ([`StepCurveCase`]).
 //!
 //! **What is asserted** is structural: every render completed, each RefMod holds the latent frames
-//! its source makes, the render's own execution report lists that many reference slots, and zero
-//! strength renders the text-to-image bytes. **What is reported, never gated,** is the identity
+//! its source makes, the render's own execution report lists that many reference slots and the
+//! per-step mix its step curve asks for, zero strength renders the text-to-image bytes, a flat step
+//! curve renders the bytes of the same RefMod without one, and a fading one does not. **What is reported, never gated,** is the identity
 //! score, see [`ReferencePatches::score`].
 //!
 //! A backend supplies rendering, extraction and the frozen DINOv2 patch encoder through
@@ -18,8 +19,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use gen_core::refmod::{
-    RefModArtifact, RefModEntryOptions, RefModExtractRequest, RefModExtractor, RefModRecipe,
-    RefModSource,
+    RefModArtifact, RefModComposition, RefModCurveDirection, RefModCurveEnvelope, RefModCurveShape,
+    RefModEntryOptions, RefModExtractRequest, RefModExtractor, RefModRecipe, RefModSource,
 };
 use gen_core::{CancelFlag, Conditioning, GenerationRequest, Image};
 use serde_json::{json, Value};
@@ -137,6 +138,62 @@ impl ProbeCase {
                 RefModRecipe::refined(name),
             ),
         })
+    }
+}
+
+/// One render with a denoising-step curve, at the first seed: the `encode` RefMod, or the source
+/// render as a native reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepCurveCase {
+    /// The RefMod at full strength on the first step, fading to its blur.
+    FadeOut,
+    /// The RefMod from its blur on the first step towards full strength.
+    FadeIn,
+    /// A native reference fading out, with no RefMod in the request.
+    NativeFadeOut,
+    /// A flat curve: the same bytes as the RefMod without a curve.
+    Flat,
+}
+
+impl StepCurveCase {
+    /// Every case, in contact-sheet order.
+    pub const ALL: [Self; 4] = [Self::FadeOut, Self::FadeIn, Self::NativeFadeOut, Self::Flat];
+
+    /// The case's render label.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FadeOut => "refmod-step-curve-1-to-0",
+            Self::FadeIn => "refmod-step-curve-0-to-1",
+            Self::NativeFadeOut => "native-reference-step-curve-1-to-0",
+            Self::Flat => "refmod-step-curve-flat",
+        }
+    }
+
+    /// The request's step curve.
+    pub fn curve(self) -> RefModCurveEnvelope {
+        let direction = match self {
+            Self::FadeOut | Self::NativeFadeOut => RefModCurveDirection::ConceptAtEnd,
+            Self::FadeIn => RefModCurveDirection::ConceptAtStart,
+            Self::Flat => return RefModCurveEnvelope::FLAT,
+        };
+        RefModCurveEnvelope {
+            direction,
+            shape: RefModCurveShape::Linear,
+            value: 1.0,
+        }
+    }
+
+    /// Whether `mixes`, one value per step, are this curve's. The first step is at the very start of
+    /// the schedule, so a fade starts exactly at 1 or 0 and never turns back.
+    fn accepts(self, mixes: &[f32]) -> bool {
+        let first = |v: f32| mixes.first() == Some(&v);
+        match self {
+            Self::Flat => mixes.iter().all(|&m| m == 1.0) && !mixes.is_empty(),
+            Self::FadeOut | Self::NativeFadeOut => {
+                first(1.0) && mixes.windows(2).all(|w| w[1] < w[0] && w[1] >= 0.0)
+            }
+            Self::FadeIn => first(0.0) && mixes.windows(2).all(|w| w[1] > w[0] && w[1] <= 1.0),
+        }
     }
 }
 
@@ -313,22 +370,35 @@ impl ReferencePatches {
     }
 }
 
+fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    match v {
+        Value::Object(m) => m.get(key).or_else(|| m.values().find_map(|v| find(v, key))),
+        Value::Array(a) => a.iter().find_map(|v| find(v, key)),
+        _ => None,
+    }
+}
+
 /// How many reference slots `execution` (a serialized execution identity) says were packed; 0 when
 /// it lists none. `None` when the identity is unavailable, as Candle's is with an adapter loaded.
 pub fn reported_slots(execution: &Value) -> Option<usize> {
-    fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
-        match v {
-            Value::Object(m) => m.get(key).or_else(|| m.values().find_map(|v| find(v, key))),
-            Value::Array(a) => a.iter().find_map(|v| find(v, key)),
-            _ => None,
-        }
-    }
     find(execution, "quality_policy").map(|policy| {
         find(policy, "h3_image_reference_slots")
             .and_then(|fact| find(fact, "slots"))
             .and_then(Value::as_array)
             .map_or(0, Vec::len)
     })
+}
+
+/// The share of the unblurred reference rows each step saw, from `execution`'s
+/// `h3_image_reference_slots`; empty when it lists no slots.
+pub fn reported_step_mixes(execution: &Value) -> Vec<f32> {
+    find(execution, "h3_image_reference_slots")
+        .and_then(|fact| find(fact, "step_mix_bits"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|bits| f32::from_bits(bits.as_u64().expect("f32 bits") as u32))
+        .collect()
 }
 
 /// Tiles of [`TILE`] px, one row per inner slice, on white.
@@ -415,14 +485,22 @@ impl Run<'_> {
         &mut self,
         label: &str,
         load: ProbeLoad,
-        request: GenerationRequest,
+        mut request: GenerationRequest,
         slots: usize,
+        curve: Option<StepCurveCase>,
     ) -> (Image, f64) {
         let seed = request.seed;
+        if let Some(case) = curve {
+            request.extensions.h3_mut().refmods = Some(RefModComposition {
+                step_curve: Some(case.curve()),
+                ..Default::default()
+            });
+        }
         let done = self.backend.render(label, load, request);
         let tokens = self.backend.patch_tokens(&done.image);
         let score = self.reference.score(&tokens);
         let reported = reported_slots(&done.execution);
+        let mixes = reported_step_mixes(&done.execution);
         println!(
             "H3_IMAGE_REFMOD_PROBE {label}: identity score {score:.4} | {slots} reference slot(s) | \
              {} | {:.1} s | peak {:.2} GB",
@@ -435,6 +513,7 @@ impl Run<'_> {
             json!({
                 "label": label, "file": format!("{label}.png"), "seed": seed,
                 "identityScore": score, "referenceSlots": slots, "reportedSlots": reported,
+                "stepMixes": &mixes,
                 "memoryStrategy": done.strategy, "seconds": done.seconds,
                 "peakBytes": done.peak_bytes, "execution": done.execution,
             }),
@@ -443,6 +522,12 @@ impl Run<'_> {
         if reported != Some(slots) && !(reported.is_none() && load == ProbeLoad::StreamedLora) {
             self.failures.push(format!(
                 "{label}: the execution report lists {reported:?} reference slots, expected {slots}"
+            ));
+        }
+        let expected = curve.unwrap_or(StepCurveCase::Flat);
+        if !mixes.is_empty() && !expected.accepts(&mixes) || mixes.is_empty() && curve.is_some() {
+            self.failures.push(format!(
+                "{label}: the execution report's step mixes {mixes:?} are not {expected:?}'s"
             ));
         }
         (done.image, score)
@@ -463,8 +548,8 @@ pub fn run(backend: &mut dyn ProbeBackend, out: &Path) {
     let mut receipt = Receipt {
         path: out.join("receipt.json"),
         value: json!({
-            "schemaVersion": 1,
-            "item": "SW-7366",
+            "schemaVersion": 2,
+            "items": ["SW-7366", "SW-7368"],
             "backend": backend.name(),
             "size": [RENDER_SIDE, RENDER_SIDE],
             "seeds": SEEDS,
@@ -570,6 +655,7 @@ pub fn run(backend: &mut dyn ProbeBackend, out: &Path) {
                 load,
                 request(SCENE_PROMPT, seed, conditioning),
                 slots,
+                None,
             );
             scores[i].push(score);
             row.push(image);
@@ -586,6 +672,7 @@ pub fn run(backend: &mut dyn ProbeBackend, out: &Path) {
         ProbeLoad::Plain,
         request(SCENE_PROMPT, seed, vec![refmod(encode, 0.0)]),
         0,
+        None,
     );
     let (beside_natives, _) = run.render(
         "refmod-with-two-native-references",
@@ -601,12 +688,14 @@ pub fn run(backend: &mut dyn ProbeBackend, out: &Path) {
             ],
         ),
         3,
+        None,
     );
     let (with_lora, _) = run.render(
         "refmod-with-lora-streamed",
         ProbeLoad::StreamedLora,
         request(SCENE_PROMPT, seed, vec![refmod(encode, 1.0)]),
         1,
+        None,
     );
     let zero_is_text_to_image = zero.pixels == rows[1][0].pixels;
     rows.push(vec![zero, beside_natives, with_lora]);
@@ -619,6 +708,38 @@ pub fn run(backend: &mut dyn ProbeBackend, out: &Path) {
         .map(String::from)
         .to_vec(),
     );
+    let (mut row, mut names) = (Vec::new(), Vec::new());
+    for case in StepCurveCase::ALL {
+        let (load, conditioning, plain) = match case {
+            StepCurveCase::NativeFadeOut => (
+                ProbeLoad::Vision,
+                Conditioning::MultiReference {
+                    images: vec![source.clone()],
+                },
+                ProbeCase::NativeReference,
+            ),
+            _ => (ProbeLoad::Plain, refmod(encode, 1.0), ProbeCase::Encode),
+        };
+        let (image, _) = run.render(
+            case.name(),
+            load,
+            request(SCENE_PROMPT, seed, vec![conditioning]),
+            1,
+            Some(case),
+        );
+        let without_curve = &rows[1][plain as usize];
+        if (image.pixels == without_curve.pixels) != (case == StepCurveCase::Flat) {
+            run.failures.push(format!(
+                "{}: only a flat step curve may render the bytes of `{}` without one",
+                case.name(),
+                plain.name()
+            ));
+        }
+        row.push(image);
+        names.push(case.name().to_owned());
+    }
+    rows.push(row);
+    labels.push(names);
 
     contact_sheet(&rows)
         .save(out.join("contact-sheet.png"))
@@ -731,6 +852,36 @@ mod tests {
         let without = json!({ "identity": { "quality_policy": { "value": {} } } });
         assert_eq!(reported_slots(&without), Some(0));
         assert_eq!(reported_slots(&json!({ "reason": {} })), None);
+    }
+
+    #[test]
+    fn each_step_curve_case_accepts_only_its_own_reported_mixes() {
+        let report = |mixes: &[f32]| {
+            let bits: Vec<u32> = mixes.iter().map(|m| m.to_bits()).collect();
+            json!({ "identity": { "quality_policy": { "value": { "operations": {
+                "h3_image_reference_slots": [{ "value": { "slots": [{}], "step_mix_bits": bits } }]
+            } } } } })
+        };
+        let (out, into, flat) = ([1.0, 0.75, 0.25], [0.0, 0.25, 0.75], [1.0; 3]);
+        for case in StepCurveCase::ALL {
+            let own = match case {
+                StepCurveCase::FadeOut | StepCurveCase::NativeFadeOut => out,
+                StepCurveCase::FadeIn => into,
+                StepCurveCase::Flat => flat,
+            };
+            for mixes in [out, into, flat] {
+                let reported = reported_step_mixes(&report(&mixes));
+                assert_eq!(reported, mixes);
+                assert_eq!(case.accepts(&reported), mixes == own, "{case:?} {mixes:?}");
+            }
+            assert!(!case.accepts(&[]));
+            // The curve itself agrees, through the function the engine mixes with.
+            let curve = case.curve();
+            let mixes = [0.0, 0.25, 0.75]
+                .map(|t| gen_core::refmod::step_curve_mix(&curve, t).unwrap_or(1.0));
+            assert!(case.accepts(&mixes), "{case:?} {mixes:?}");
+        }
+        assert!(reported_step_mixes(&json!({ "quality_policy": {} })).is_empty());
     }
 
     #[test]

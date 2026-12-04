@@ -37,7 +37,9 @@
 //! sequence: a native reference is encoded by the vision tower and the image VAE, a RefMod is a
 //! stored H3 video-VAE latent that takes one slot per latent frame per copy after every native slot
 //! (`gen_core_h3::h3_image_refmod`) and reaches neither encoder. A RefMod-only request encodes its
-//! prompt as text-to-image does; RefMods that contribute nothing leave the request unchanged.
+//! prompt as text-to-image does; RefMods that contribute nothing leave the request unchanged. The
+//! composition's denoising-step curve (SW-7368) re-mixes every slot, native references too, toward
+//! its blur per step, as on H3 video.
 //!
 //! # Streamed route (rung 4, SW-7095)
 //!
@@ -707,10 +709,11 @@ impl MiniMaxH3Image {
         let references = contract::edit_reference_images(&req.conditioning)
             .map_err(|r| CandleError::Msg(r.to_string()))?;
         let slots = gen_core_h3::h3_image_refmod::request_image_slots(req)?;
+        let step_mixes = slots.remixed_steps(schedule.timesteps());
         if !slots.is_empty() {
             candle_gen::execution::policy(
                 "h3_image_reference_slots",
-                slots.execution_fact(&[seed]),
+                slots.execution_fact(&[seed], schedule.timesteps()),
             );
         }
 
@@ -759,7 +762,13 @@ impl MiniMaxH3Image {
             on_progress,
         )?;
         // RefMod slots follow every native slot; from here on a slot is a slot.
-        slot_latents.extend(refmod_latents(&slots, &self.device)?);
+        let blurred_latents = extend_with_refmod_latents(
+            &mut slot_latents,
+            &slots,
+            &req.conditioning,
+            step_mixes.is_some(),
+            &self.device,
+        )?;
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
@@ -835,6 +844,7 @@ impl MiniMaxH3Image {
         let noise = initial_image_rows(latent_h, latent_w, patch, seed, &self.device)?;
         // The reference slots' rows lead the packed image stream, noised to 0.999 with one draw per
         // slot after the generated image's own.
+        let mut step_rows = None;
         let initial = if slot_latents.is_empty() {
             noise
         } else {
@@ -852,13 +862,23 @@ impl MiniMaxH3Image {
                 })
                 .collect::<Result<Vec<_>>>()?;
             let condition = reference_condition_rows(&slot_latents, &aug, patch)?;
+            if let (Some(blurred), Some(mixes)) = (&blurred_latents, step_mixes) {
+                let blurred = reference_condition_rows(blurred, &aug, patch)?;
+                step_rows = Some(gen_core_h3::h3_image_refmod::H3ImageStepRows::new(
+                    condition.clone(),
+                    blurred,
+                    mixes,
+                ));
+            }
             Tensor::cat(&[&condition, &noise], 1)?
         };
-        drop(slot_latents);
+        drop((slot_latents, blurred_latents));
         let total = schedule.num_evals() as u32;
         let phase = PhaseLog::start("denoise");
+        // The step curve wraps the DiT for this render only: the warm DiT never holds its rows.
+        let mut curved = crate::step_curve::StepCurveImageVelocity::new(&mut model, step_rows);
         let rows = denoise_image_with_pag(
-            &mut model,
+            &mut curved,
             &schedule,
             &sampler,
             seed,
@@ -874,6 +894,7 @@ impl MiniMaxH3Image {
                 })
             },
         )?;
+        drop(curved);
         phase.done();
         if resident {
             warm.dit = Some(model.into_prepared());
@@ -922,19 +943,33 @@ impl MiniMaxH3Image {
     }
 }
 
-/// Each RefMod slot's latent on the device, `[1, 24, h, w]` like an encoded native reference's.
-fn refmod_latents(
+/// Append each RefMod slot's latent, `[1, 24, h, w]` like an encoded native reference's, to the
+/// native `latents`. `blur` also returns the blur of every slot's latent, natives first.
+fn extend_with_refmod_latents(
+    latents: &mut Vec<Tensor>,
     slots: &gen_core_h3::h3_image_refmod::H3ImageSlots,
+    conditioning: &[candle_gen::gen_core::Conditioning],
+    blur: bool,
     device: &Device,
-) -> Result<Vec<Tensor>> {
-    slots
-        .refmod_latents()?
-        .iter()
-        .map(|l| {
-            let shape = (1, l.channels(), l.height(), l.width());
-            Ok(Tensor::from_slice(l.data(), shape, device)?)
+) -> Result<Option<Vec<Tensor>>> {
+    let to_device = |l: &candle_gen::gen_core::refmod::RefModLatentTensor| -> Result<Tensor> {
+        let shape = (1, l.channels(), l.height(), l.width());
+        Ok(Tensor::from_slice(l.data(), shape, device)?)
+    };
+    let refmods = slots.refmod_latents(conditioning, blur)?;
+    let blurred = refmods
+        .blurred
+        .map(|blurred| -> Result<Vec<Tensor>> {
+            let natives = latents.iter().map(|l| {
+                Ok(crate::step_curve::blurred_latent(&l.unsqueeze(2)?, device)?.squeeze(2)?)
+            });
+            natives.chain(blurred.iter().map(to_device)).collect()
         })
-        .collect()
+        .transpose()?;
+    for l in &refmods.clean {
+        latents.push(to_device(l)?);
+    }
+    Ok(blurred)
 }
 
 /// Whether the resolved DiT and text encoder sources support byte-preserving host-to-device block
@@ -1384,7 +1419,7 @@ mod tests {
     }
 
     /// SW-7366: RefMods validate alone and beside native references, up to 16 slots in all; the
-    /// one that goes over is named. A non-flat denoising-step curve is refused, never ignored.
+    /// one that goes over is named. The composition's denoising-step curve is admitted (SW-7368).
     #[test]
     fn refmods_validate_alone_and_with_references_up_to_sixteen_slots() {
         use candle_gen::gen_core::refmod::{RefModComposition, RefModCurveEnvelope};
@@ -1412,8 +1447,7 @@ mod tests {
             step_curve: Some(RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT),
             ..Default::default()
         });
-        let e = admit(r).unwrap_err().to_string();
-        assert!(e.contains("denoising-step curve"), "{e}");
+        admit(r).unwrap();
     }
 
     /// SW-7366: RefMod slots are packed exactly as native reference slots are, after them. The
@@ -1444,13 +1478,25 @@ mod tests {
         assert_eq!(rows[7][1..], rows[15][1..]);
         assert!((rows[7][2] - (1.0 - 8.0 / 32f64.sqrt()) / 2.0 * 32.0).abs() < 1e-12);
         // The stored latent reaches the rows unchanged, one slot per frame.
-        let latents = refmod_latents(&slots, &Device::Cpu).unwrap();
-        assert_eq!(latents.len(), 2);
+        let host = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let native = Tensor::full(0.5f32, (1, 24, 4, 4), &Device::Cpu).unwrap();
+        let extend = |latents: &mut Vec<Tensor>, blur| {
+            extend_with_refmod_latents(latents, &slots, &r.conditioning, blur, &Device::Cpu)
+                .unwrap()
+        };
+        let mut latents = vec![native.clone()];
+        let blurred = extend(&mut latents, true).unwrap();
+        assert_eq!((latents.len(), blurred.len()), (3, 3));
+        assert_eq!(host(&blurred[0]), host(&native));
+        let mut clean = vec![native];
+        assert!(extend(&mut clean, false).is_none() && clean.len() == 3);
         let candle_gen::gen_core::Conditioning::RefModLatent { latent, .. } = &r.conditioning[0]
         else {
             unreachable!()
         };
-        for (frame, l) in latents.iter().enumerate() {
+        for (frame, (l, blurred)) in latents[1..].iter().zip(&blurred[1..]).enumerate() {
+            let want = candle_gen::gen_core::refmod::blur_latent(&host(l), [24, 1, 4, 8]);
+            assert_eq!(host(blurred), want);
             assert_eq!(l.dims(), &[1, 24, 4, 8]);
             assert_eq!(
                 l.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
@@ -1458,7 +1504,7 @@ mod tests {
             );
         }
         // Noise indices continue the native references'.
-        let fact = slots.execution_fact(&[7]);
+        let fact = slots.execution_fact(&[7], &[0.0]);
         for slot in 0..3 {
             assert_eq!(
                 fact["augmentation_seeds"][0][slot],

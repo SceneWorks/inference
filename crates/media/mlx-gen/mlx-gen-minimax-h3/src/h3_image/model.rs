@@ -15,7 +15,8 @@
 //!   after the native references exactly as a native reference's latent is
 //!   ([`gen_core_h3::h3_image_refmod`]). They reach neither the vision tower nor the prompt, so a
 //!   RefMod-only request encodes its prompt as `text2image` does. RefMods that contribute nothing
-//!   leave the request the one it is without them.
+//!   leave the request the one it is without them. The composition's denoising-step curve (SW-7368)
+//!   re-mixes every slot, native references too, toward its blur per step, as on H3 video.
 //!
 //! # Phases (staged; nothing is co-resident)
 //!
@@ -522,18 +523,37 @@ pub fn reference_condition_rows(
     Ok(mlx_rs::ops::concatenate_axis(&rows, 1)?)
 }
 
-/// Each RefMod slot's latent on the device, `[1, 24, h, w]` like an encoded native reference's.
-fn refmod_latents(slots: &gen_core_h3::h3_image_refmod::H3ImageSlots) -> Result<Vec<Array>> {
-    Ok(slots
-        .refmod_latents()?
-        .iter()
-        .map(|l| {
-            Array::from_slice(
-                l.data(),
-                &[1, l.channels() as i32, l.height() as i32, l.width() as i32],
-            )
+/// Append each RefMod slot's latent, `[1, 24, h, w]` like an encoded native reference's, to the
+/// native `latents`. `blur` also returns the blur of every slot's latent, natives first.
+fn extend_with_refmod_latents(
+    latents: &mut Vec<Array>,
+    slots: &gen_core_h3::h3_image_refmod::H3ImageSlots,
+    conditioning: &[mlx_gen::gen_core::Conditioning],
+    blur: bool,
+) -> Result<Option<Vec<Array>>> {
+    let to_device = |l: &mlx_gen::gen_core::refmod::RefModLatentTensor| {
+        Array::from_slice(
+            l.data(),
+            &[1, l.channels() as i32, l.height() as i32, l.width() as i32],
+        )
+    };
+    let refmods = slots.refmod_latents(conditioning, blur)?;
+    let blurred = refmods
+        .blurred
+        .map(|blurred| -> Result<Vec<Array>> {
+            let mut all = latents
+                .iter()
+                .map(|l| {
+                    let blurred = crate::step_curve::blurred_latent(&l.expand_dims(2)?)?;
+                    Ok(blurred.squeeze_axes(&[2])?)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            all.extend(blurred.iter().map(to_device));
+            Ok(all)
         })
-        .collect())
+        .transpose()?;
+    latents.extend(refmods.clean.iter().map(to_device));
+    Ok(blurred)
 }
 
 /// Drop a component and drain MLX's allocator cache (H3's retried drain).
@@ -808,14 +828,16 @@ impl MiniMaxH3Image {
 
         let references = edit_reference_images(&req.conditioning)
             .map_err(|r| Error::from(mlx_gen::gen_core::Error::from(r)))?;
+        let schedule = SigmaSchedule::h3_image(scheduler)?;
         let slots = gen_core_h3::h3_image_refmod::request_image_slots(req)?;
+        let step_mixes = slots.remixed_steps(schedule.timesteps());
         if !slots.is_empty() {
             let image_seeds: Vec<u64> = (0..count)
                 .map(|n| seed.wrapping_add(u64::from(n)))
                 .collect();
             mlx_gen::image_execution::policy(
                 "h3_image_reference_slots",
-                slots.execution_fact(&image_seeds),
+                slots.execution_fact(&image_seeds, schedule.timesteps()),
             );
         }
         mlx_gen::image_execution::policy(
@@ -871,7 +893,12 @@ impl MiniMaxH3Image {
             (context, tags, latents)
         };
         // RefMod slots follow every native slot; from here on a slot is a slot.
-        slot_latents.extend(refmod_latents(&slots)?);
+        let blurred_latents = extend_with_refmod_latents(
+            &mut slot_latents,
+            &slots,
+            &req.conditioning,
+            step_mixes.is_some(),
+        )?;
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
@@ -912,17 +939,12 @@ impl MiniMaxH3Image {
             )?
         };
         let mut denoiser = match window {
-            None => ImageDenoiser::new(
-                dit,
-                layout.clone(),
-                &context,
-                SigmaSchedule::h3_image(scheduler)?,
-            )?,
+            None => ImageDenoiser::new(dit, layout.clone(), &context, schedule)?,
             Some(window) => ImageDenoiser::new_windowed(
                 dit,
                 layout.clone(),
                 &context,
-                SigmaSchedule::h3_image(scheduler)?,
+                schedule,
                 window as usize,
                 req.cancel.clone(),
             )?,
@@ -945,6 +967,7 @@ impl MiniMaxH3Image {
             let noise = initial_rows(&layout, image_seed)?;
             // The reference slots' rows lead the packed image stream, noised to 0.999 with one draw
             // per slot after the generated image's own.
+            let mut step_rows = None;
             let packed = if slot_latents.is_empty() {
                 noise
             } else {
@@ -954,15 +977,24 @@ impl MiniMaxH3Image {
                     .map(|(i, l)| reference_noise(image_seed, REFERENCE_AUG_STREAM, i, l.shape()))
                     .collect::<Result<Vec<_>>>()?;
                 let condition = reference_condition_rows(&slot_latents, &aug, patch)?;
+                if let (Some(blurred), Some(mixes)) = (&blurred_latents, &step_mixes) {
+                    let blurred = reference_condition_rows(blurred, &aug, patch)?;
+                    step_rows = Some(gen_core_h3::h3_image_refmod::H3ImageStepRows::new(
+                        condition.clone(),
+                        blurred,
+                        mixes.clone(),
+                    ));
+                }
                 mlx_rs::ops::concatenate_axis(&[condition, noise], 1)?
             };
             let done = n * steps;
             // Image `n`'s LCM noise is seeded from its own seed, like its initial latent.
-            let rows = denoiser.denoise_with_pag(
+            let rows = denoiser.denoise_with_step_curve(
                 &sampler,
                 resolved_pag.as_ref(),
                 image_seed,
                 &packed,
+                step_rows,
                 &req.cancel,
                 &mut |s| {
                     on_progress(Progress::Step {
@@ -1034,7 +1066,7 @@ impl MiniMaxH3Image {
             mlx_gen::exec_policy::materialize(&latent)?;
             latents.push(latent);
         }
-        release((denoiser, slot_latents));
+        release((denoiser, slot_latents, blurred_latents));
 
         // --- 3. decode ---------------------------------------------------------------------
         on_progress(Progress::Decoding);
@@ -1539,7 +1571,7 @@ mod tests {
     }
 
     /// SW-7366: RefMods validate alone and beside native references, up to 16 slots in all; the
-    /// one that goes over is named. A non-flat denoising-step curve is refused, never ignored.
+    /// one that goes over is named. The composition's denoising-step curve is admitted (SW-7368).
     #[test]
     fn refmods_validate_alone_and_with_references_up_to_sixteen_slots() {
         use mlx_gen::gen_core::refmod::{RefModComposition, RefModCurveEnvelope};
@@ -1567,8 +1599,7 @@ mod tests {
             step_curve: Some(RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT),
             ..Default::default()
         });
-        let e = admit(r).unwrap_err().to_string();
-        assert!(e.contains("denoising-step curve"), "{e}");
+        admit(r).unwrap();
     }
 
     /// SW-7366: RefMod slots are packed exactly as native reference slots are, after them. The
@@ -1604,13 +1635,23 @@ mod tests {
         assert_eq!(rows[7][1..], rows[15][1..]);
         assert!((rows[7][2] - (1.0 - 8.0 / 32f64.sqrt()) / 2.0 * 32.0).abs() < 1e-12);
         // The stored latent reaches the rows unchanged, one slot per frame.
-        let latents = refmod_latents(&slots).unwrap();
-        assert_eq!(latents.len(), 2);
+        let native = Array::from_slice(&[0.5f32; 24 * 16], &[1, 24, 4, 4]);
+        let mut latents = vec![native.clone()];
+        let blurred = extend_with_refmod_latents(&mut latents, &slots, &r.conditioning, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!((latents.len(), blurred.len()), (3, 3));
+        assert_eq!(blurred[0].as_slice::<f32>(), native.as_slice::<f32>());
+        let mut clean = vec![native];
+        let none = extend_with_refmod_latents(&mut clean, &slots, &r.conditioning, false).unwrap();
+        assert!(none.is_none() && clean.len() == 3);
         let mlx_gen::gen_core::Conditioning::RefModLatent { latent, .. } = &r.conditioning[0]
         else {
             unreachable!()
         };
-        for (frame, l) in latents.iter().enumerate() {
+        for (frame, (l, blurred)) in latents[1..].iter().zip(&blurred[1..]).enumerate() {
+            let want = mlx_gen::gen_core::refmod::blur_latent(l.as_slice::<f32>(), [24, 1, 4, 8]);
+            assert_eq!(blurred.as_slice::<f32>(), want);
             assert_eq!(l.shape(), &[1, 24, 4, 8]);
             assert_eq!(
                 l.as_slice::<f32>(),
@@ -1618,7 +1659,7 @@ mod tests {
             );
         }
         // Noise indices continue the native references'.
-        let fact = slots.execution_fact(&[7]);
+        let fact = slots.execution_fact(&[7], &[0.0]);
         for slot in 0..3 {
             assert_eq!(
                 fact["augmentation_seeds"][0][slot],

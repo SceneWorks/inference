@@ -135,7 +135,7 @@ impl ProbeBackend for Mlx {
 }
 
 #[test]
-#[ignore = "needs MINIMAX_H3_IMAGE_SNAPSHOT + MINIMAX_H3_SNAPSHOT (text_encoder/ shards 1-12 and 14, vae/) + MINIMAX_H3_IMAGE_COMMUNITY_LORAS + IRIS_REPA_TEACHER_DIR + MINIMAX_H3_IMAGE_ACCEPTANCE_OUT; eighteen 1024² renders"]
+#[ignore = "needs MINIMAX_H3_IMAGE_SNAPSHOT + MINIMAX_H3_SNAPSHOT (text_encoder/ shards 1-12 and 14, vae/) + MINIMAX_H3_IMAGE_COMMUNITY_LORAS + IRIS_REPA_TEACHER_DIR + MINIMAX_H3_IMAGE_ACCEPTANCE_OUT; twenty-two 1024² renders"]
 fn h3_image_renders_from_every_refmod_kind() {
     let mut backend = Mlx {
         teacher: Teacher::load(

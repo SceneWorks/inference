@@ -201,12 +201,6 @@ pub enum H3ImageRefusal {
         used: usize,
         native: usize,
     },
-    #[error(
-        "the RefMod denoising-step curve (`step_curve`) is not supported by MiniMax-H3-Image; \
-         remove it or set it flat, or choose MiniMax-H3 video (per-frame curves, retention, axes, \
-         copies and scramble all work here)"
-    )]
-    RefModStepCurve,
     #[error("sampler {name:?} refused: H3-Image samples with one of {SAMPLER_NAMES:?}")]
     UnknownSampler { name: String },
     #[error(
