@@ -336,6 +336,64 @@ fn a_non_causal_draft_scores_its_rows_over_the_whole_block() {
     );
 }
 
+/// The candidates and scores the proposer reads are the draft's, row by row. On the CPU device the
+/// candidates lie in memory column by column.
+#[ignore = "model inference; explicit model-proof workflow"]
+#[test]
+fn the_proposer_reads_the_drafts_rows() {
+    on_cpu(|| {
+        let model = tiny_random_target();
+        for (format, draft) in tiny_drafts(None) {
+            let target = TappedQwen35::for_draft(&model, &draft);
+            let (cur, depth) = (5, draft.config().block_size - 1);
+            let prefill = target
+                .forward(
+                    &mut target.new_cache(),
+                    &input_ids(&PROMPT),
+                    0,
+                    LogitsScope::Last,
+                    true,
+                )
+                .unwrap();
+            let mut proposer = BlockDraftProposer::new(&draft);
+            proposer
+                .warm(&target, &PROMPT, prefill.hidden.as_ref())
+                .unwrap();
+            let history: Vec<i32> = PROMPT.into_iter().chain([cur]).collect();
+            let ctx = ProposeContext {
+                cur,
+                history: &history,
+                previous_hidden: None,
+                position: PROMPT.len() as i32,
+                max_drafts: depth,
+                budget_drafts: depth,
+                max_rows: depth,
+            };
+            proposer.run_draft(&target, &ctx).unwrap();
+
+            let (_, embeds, context) = proposer.draft_block_inputs(&model, &ctx).unwrap();
+            let (cand, table) = draft
+                .propose(
+                    context,
+                    &embeds,
+                    depth,
+                    cur,
+                    &|rows| model.lm_head(rows),
+                    &|ids| model.lm_head_rows(ids),
+                )
+                .unwrap();
+            let read = proposer.candidates().concat();
+            let read: Vec<f32> = read.into_iter().map(|id| id as f32).collect();
+            assert_eq!(read, host(&cand), "{format}: candidates");
+            assert_eq!(proposer.table, host(&table), "{format}: scores");
+        }
+        crate::model_inference_device::record_model_inference_device();
+        println!(
+            "MODEL_INFERENCE_BODY_COMPLETED decode::block_draft::tests::the_proposer_reads_the_drafts_rows"
+        );
+    });
+}
+
 /// The rows of `x` as host f32.
 fn host(x: &Array) -> Vec<f32> {
     x.as_dtype(Dtype::Float32)

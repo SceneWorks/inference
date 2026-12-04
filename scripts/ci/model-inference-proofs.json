@@ -308427,6 +308427,39 @@
       "model-inference-proof"
     ],
     "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "decode::block_draft::tests::the_proposer_reads_the_drafts_rows",
+    "source": "crates/llm/mlx-llm/src/decode/block_draft/tests.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/decode/block_draft/tests.rs::decode::block_draft::tests::the_proposer_reads_the_drafts_rows; tiny random target and drafts built in code",
+    "configuration_source": "crates/llm/mlx-llm/src/decode/block_draft/tests.rs::decode::block_draft::tests::the_proposer_reads_the_drafts_rows",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/decode/block_draft/tests.rs::decode::block_draft::tests::the_proposer_reads_the_drafts_rows",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
     "fqn": "models::qwen35::qwen4::tests::rejected_drafts_leave_no_trace_in_the_model_or_its_head",
     "source": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests.rs",
     "fixture_identity": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests.rs::models::qwen35::qwen4::tests::rejected_drafts_leave_no_trace_in_the_model_or_its_head; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/qwen4",
