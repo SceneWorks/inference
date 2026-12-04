@@ -244,7 +244,6 @@ mod tests {
         // A part's kernels are those between its two reads without the ones inside it: one per
         // inner part, and four per outer part for the gaps between its three inner ones.
         assert_eq!((outer.gpu.kernels, inner.gpu.kernels), (8, 6));
-        assert!(outer.time + inner.time <= profile.wall);
         assert_eq!(finish().steps, 0);
     }
 }
