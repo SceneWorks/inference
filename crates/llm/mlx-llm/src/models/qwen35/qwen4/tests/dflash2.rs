@@ -73,6 +73,28 @@ fn host_ids(ids: &Array) -> Vec<i32> {
 /// fp32.
 const DRAFT_TOLERANCE: f32 = 0.1;
 
+const HIDDEN: usize = 32;
+
+/// How far the draft's block is from SGLang's when the draft is fed `rows`, the last of the prompt's.
+fn distance_of_the_block(
+    model: &Qwen35Model,
+    draft: &BlockDraft,
+    reference: &Reference,
+    rows: &Array,
+) -> f32 {
+    let BlockDraft::DFlash2(dflash2) = draft else {
+        unreachable!()
+    };
+    let prompt = (reference.floats("taps").len() / draft.config().tap_width()) as i32;
+    let mut context = draft.new_context(prompt - rows.shape()[1]);
+    draft.append_context(&mut context, rows).unwrap();
+    let embeds = input_ids(&reference.ids("block_ids"));
+    let embeds = model.embed_input_ids(&embeds).unwrap();
+    let block = host(&dflash2.block(&context, &embeds).unwrap());
+    // SGLang's first row belongs to the anchor and drafts nothing.
+    max_difference(&block, &reference.floats("block")[HIDDEN..])
+}
+
 /// The draft's inputs and its block are SGLang's. For SGLang's block its candidates, their scores and the
 /// tokens it picks are SGLang's too: BF16 alone could swap two close candidates.
 #[test]
@@ -96,22 +118,17 @@ fn a_dflash2_draft_matches_sglang() {
             let last = &expected[expected.len() - kept * draft.config().tap_width()..];
             assert!(max_difference(&host(&rows), last) < TOLERANCE);
 
-            let mut context = draft.new_context((prompt.len() - kept) as i32);
-            draft.append_context(&mut context, &rows).unwrap();
-            let block = reference.ids("block_ids");
-            let n = block.len() - 1;
-            let embeds = model.embed_input_ids(&input_ids(&block)).unwrap();
-            let BlockDraft::DFlash2(dflash2) = &draft else {
-                unreachable!()
-            };
-            let rows = host(&dflash2.block(&context, &embeds).unwrap());
-            // SGLang's first row belongs to the anchor and drafts nothing.
-            let expected = &reference.floats("block")[rows.len() / n..];
-            let distance = max_difference(&rows, expected);
+            let distance = distance_of_the_block(&model, &draft, &reference, &rows);
             println!("block: {distance:e}");
             assert!(distance < DRAFT_TOLERANCE, "{distance}");
 
-            let rows = Array::from_slice(expected, &[n as i32, (expected.len() / n) as i32]);
+            let BlockDraft::DFlash2(dflash2) = &draft else {
+                unreachable!()
+            };
+            let block = reference.ids("block_ids");
+            let n = block.len() - 1;
+            let expected = &reference.floats("block")[HIDDEN..];
+            let rows = Array::from_slice(expected, &[n as i32, HIDDEN as i32]);
             let (candidates, scores) = dflash2
                 .table(&rows, block[0], &|rows| model.lm_head(rows))
                 .unwrap();
@@ -149,6 +166,23 @@ fn a_dflash2_draft_matches_sglang() {
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::dflash2::a_dflash2_draft_matches_sglang");
     });
+}
+
+/// On the GPU the draft's convolutions run in a kernel of their own.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn metal_runs_the_block_of_a_dflash2_draft() {
+    let draft = draft(&testdata().join("tiny_dflash2"));
+    let file = testdata().join("tiny_dflash2_reference.safetensors");
+    let reference = Reference(Array::load_safetensors(file).unwrap());
+    let (taps, width) = (reference.floats("taps"), draft.config().tap_width());
+    let rows = Array::from_slice(&taps, &[1, (taps.len() / width) as i32, width as i32]);
+    let distance = distance_of_the_block(&tiny(), &draft, &reference, &rows);
+    println!("block: {distance:e}");
+    assert!(distance < DRAFT_TOLERANCE, "{distance}");
+    crate::model_inference_device::record_model_inference_device();
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::dflash2::metal_runs_the_block_of_a_dflash2_draft");
 }
 
 /// As with the MTP head: whatever number of drafts is accepted, wherever that happens, the reply

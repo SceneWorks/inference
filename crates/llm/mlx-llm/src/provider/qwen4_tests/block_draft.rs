@@ -387,3 +387,27 @@ fn a_block_draft_runs_on_every_tier() {
         println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::qwen4_tests::block_draft::a_block_draft_runs_on_every_tier");
     });
 }
+
+/// The precision a request runs in by default, on the device it runs on.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn metal_drafts_with_a_block_draft() {
+    let dir = snapshot_a_draft_agrees_with(12);
+    let draft = draft_that_agrees();
+    let mut provider = load(dir.path());
+    attach(&mut provider, draft.path());
+    for (name, request) in kinds() {
+        let (out, ids) = run(&provider, &asking(&request, block_draft(7)));
+        let report = out.decode.unwrap();
+        println!(
+            "{name}: {} of {}",
+            report.accepted_tokens, report.proposed_tokens
+        );
+        assert!(!ids.is_empty());
+        assert_eq!(report.proposer, ProposerKind::BlockDraft, "{name}");
+        assert!(report.accepted_tokens > 0, "{name}");
+    }
+    crate::model_inference_device::record_model_inference_device();
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::qwen4_tests::block_draft::metal_drafts_with_a_block_draft");
+}
