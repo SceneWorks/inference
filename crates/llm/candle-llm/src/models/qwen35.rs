@@ -42,10 +42,11 @@ use crate::primitives::decode_cache::{tensor_bytes, CacheMemory, DecodeCache};
 use crate::primitives::device_positions::{DevicePositions, DeviceRope, MAX_DEVICE_STEP_TOKENS};
 use crate::primitives::gated_delta::{
     causal_depthwise_conv_traced, compute_g, gated_delta_step_batched, rms_norm_gated,
-    tree_conv_windows, tree_depthwise_conv, DeltaNetCache, RingSpec, TreePlan,
+    tree_conv_windows, tree_depthwise_conv_for_plan, tree_verify_serves_layer, DeltaNetCache,
+    DeltaTreeWorkspace, RingSpec, TreePlan,
 };
 mod mhc;
-use crate::primitives::kv_cache::{KvCacheKind, StaticKvCache};
+use crate::primitives::kv_cache::{storage_address, KvCacheKind, StaticKvCache};
 use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu};
 use crate::primitives::nn::{embed, rms_norm, rms_norm_residual, swiglu};
 use crate::primitives::paged_kv_cache::ThroughputGather;
@@ -1155,8 +1156,13 @@ impl GatedDeltaNet {
             }
             Some(plan) => {
                 let windows = tree_conv_windows(plan, self.conv_kernel);
-                let (out, cat) =
-                    tree_depthwise_conv(&mixed, &self.conv_weight, &conv_state, &windows)?;
+                let (out, cat) = tree_depthwise_conv_for_plan(
+                    &mixed,
+                    &self.conv_weight,
+                    &conv_state,
+                    plan,
+                    &windows,
+                )?;
                 (out, Err((cat, windows)))
             }
         };
@@ -1181,6 +1187,51 @@ impl GatedDeltaNet {
             Ok(trace) => cache.advance_at(&trace, &q, &k, &v, &g, &beta, positions)?,
         };
 
+        self.finish_output(&y, &z, b, s, dt)
+    }
+
+    /// Capture-safe bucketed tree verify forward reading pre-staged `parents` (`[P]` `U32`) and
+    /// writing compact rank-1 replay data in place into `dws` (`0 B` global intermediate SSM state
+    /// allocation, single conv dispatch + single recurrence dispatch).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_tree_bucket(
+        &self,
+        x: &Tensor,
+        cache: &mut DeltaNetCache,
+        positions: &DevicePositions,
+        parents: &Tensor,
+        dws: &DeltaTreeWorkspace,
+        padded_rows: usize,
+    ) -> Result<Tensor> {
+        if self.sensenova {
+            return Err(Error::Unsupported(SENSENOVA_TREE_UNSUPPORTED.into()));
+        }
+        let (b, s, _) = x.dims3()?;
+        if b != 1 || s != padded_rows {
+            return Err(Error::Msg(format!(
+                "GatedDeltaNet::forward_tree_bucket: expected [1, {padded_rows}, _], got {:?}",
+                x.dims()
+            )));
+        }
+        let (mixed, dt, z, a_in, b_in) = self.project_conv_inputs(x)?;
+        let conv_state = cache.live_conv_state(Some(positions))?.ok_or_else(|| {
+            Error::Msg(format!(
+                "GatedDeltaNet::forward_tree_bucket: no conv state at offset {}",
+                cache.offset()
+            ))
+        })?;
+        let (cat_slot, conv_out_slot) = dws.conv_views(padded_rows)?;
+        candle_quant_kernels::gdn_tree_conv_silu_into(
+            &conv_state,
+            &mixed,
+            &self.conv_weight,
+            parents,
+            &cat_slot,
+            &conv_out_slot,
+        )?;
+        let (q, k, v, g, beta) =
+            self.prepare_recurrence_inputs(&conv_out_slot, &a_in, &b_in, b, s, dt)?;
+        let y = cache.advance_tree_staged(parents, positions, dws, &q, &k, &v, &g, &beta)?;
         self.finish_output(&y, &z, b, s, dt)
     }
 
@@ -1442,6 +1493,10 @@ enum KvSlot<'a> {
     GrowingTree(&'a mut AttnKv, &'a Tensor),
     /// A tree verify forward on the static slot, written at its host offset.
     StaticTree(&'a mut StaticKvCache, &'a Tensor),
+    /// A capture-safe bucketed tree verify forward on the static slot (`SW-F391`): writes rows at
+    /// device index `start` (`[1]` `U32`) and attends across full static buffers using the
+    /// staged additive mask `[1, 1, P, kv_cap]`.
+    IndexedTree(&'a mut StaticKvCache, &'a Tensor, &'a Tensor),
     /// A pooled continuous-batching full-attention slot (`attn_idx` in `0..full_attention_layers`).
     Paged(&'a mut PagedKvCache, usize),
 }
@@ -1522,6 +1577,10 @@ impl Qwen35Attention {
             }
             (KvSlot::StaticTree(fixed, mask), _) => {
                 let (k_all, v_all) = fixed.update(0, &k, &v)?;
+                sdpa_gqa(&q, &k_all, &v_all, self.scale, AttnMask::Additive(mask))?
+            }
+            (KvSlot::IndexedTree(fixed, start, mask), _) => {
+                let (k_all, v_all) = fixed.update_at(0, &k, &v, start)?;
                 sdpa_gqa(&q, &k_all, &v_all, self.scale, AttnMask::Additive(mask))?
             }
             // A short cached step of a model with device positions (sc-24441): the static
@@ -2054,6 +2113,178 @@ impl Qwen35LayerCache {
     }
 }
 
+/// Padded candidate-count buckets captured as CUDA graphs for Qwen3.5/3.8 tree verification (`SW-F391`).
+/// Physical rows forwarded for a bucket are `bucket + 1` (anchor + `bucket` candidate slots).
+pub const TREE_GRAPH_BUCKETS: [usize; 2] = [8, 16];
+
+/// Select the smallest padded candidate bucket in [`TREE_GRAPH_BUCKETS`] serving `candidates`.
+pub fn tree_graph_bucket_for_candidates(candidates: usize) -> Option<usize> {
+    TREE_GRAPH_BUCKETS
+        .iter()
+        .copied()
+        .find(|&cap| candidates > 0 && candidates <= cap)
+}
+
+/// Shared fixed-address buffers on [`Qwen35Cache`] for bucketed tree verification graphs
+/// (`max_rows = 1 + MAX_TREE_ROWS`).
+#[derive(Debug)]
+pub(crate) struct BucketWorkspace {
+    ids: Tensor,
+    rope_pos: Tensor,
+    parents: Tensor,
+    vis: Tensor,
+    attn_mask: Tensor,
+    max_rows: usize,
+}
+
+impl BucketWorkspace {
+    fn new(max_rows: usize, kv_capacity: usize, dtype: DType, device: &Device) -> Result<Self> {
+        if max_rows == 0 || kv_capacity == 0 {
+            return Err(Error::Msg(format!(
+                "BucketWorkspace: invalid max_rows={max_rows}, kv_capacity={kv_capacity}"
+            )));
+        }
+        Ok(Self {
+            ids: Tensor::zeros((1, max_rows), DType::U32, device)?,
+            rope_pos: Tensor::zeros(max_rows, DType::F32, device)?,
+            parents: Tensor::zeros(max_rows, DType::U32, device)?,
+            vis: Tensor::zeros(max_rows * max_rows, DType::U32, device)?,
+            attn_mask: Tensor::zeros((1, 1, max_rows, kv_capacity), dtype, device)?,
+            max_rows,
+        })
+    }
+
+    fn addresses(&self) -> Result<[usize; 5]> {
+        Ok([
+            storage_address(&self.ids)?,
+            storage_address(&self.rope_pos)?,
+            storage_address(&self.parents)?,
+            storage_address(&self.vis)?,
+            storage_address(&self.attn_mask)?,
+        ])
+    }
+
+    fn bytes(&self) -> usize {
+        [
+            &self.ids,
+            &self.rope_pos,
+            &self.parents,
+            &self.vis,
+            &self.attn_mask,
+        ]
+        .into_iter()
+        .fold(0usize, |acc, t| acc.saturating_add(tensor_bytes(t)))
+    }
+
+    fn views(&self, padded_rows: usize) -> Result<(Tensor, Tensor, Tensor, Tensor, Tensor)> {
+        if padded_rows == 0 || padded_rows > self.max_rows {
+            return Err(Error::Msg(format!(
+                "BucketWorkspace: padded_rows={padded_rows} outside 1..={}",
+                self.max_rows
+            )));
+        }
+        Ok((
+            self.ids.narrow(1, 0, padded_rows)?,
+            self.rope_pos.narrow(0, 0, padded_rows)?,
+            self.parents.narrow(0, 0, padded_rows)?,
+            self.vis.narrow(0, 0, padded_rows * padded_rows)?,
+            self.attn_mask.narrow(2, 0, padded_rows)?,
+        ))
+    }
+
+    fn stage(
+        &self,
+        base: i32,
+        rope_delta: i32,
+        tree: &TreeVerify<'_>,
+        padded_rows: usize,
+    ) -> Result<()> {
+        let active_rows = tree.tree.rows();
+        if padded_rows > self.max_rows || active_rows > padded_rows {
+            return Err(Error::Msg(format!(
+                "BucketWorkspace::stage: active_rows={active_rows} / padded_rows={padded_rows} exceeds max_rows={}",
+                self.max_rows
+            )));
+        }
+        let dev = self.ids.device();
+        let mut ids = Vec::with_capacity(padded_rows);
+        ids.push(u32::try_from(tree.anchor).map_err(|_| {
+            Error::Msg(format!(
+                "stage_tree_verify: negative anchor {}",
+                tree.anchor
+            ))
+        })?);
+        for n in tree.tree.nodes() {
+            ids.push(u32::try_from(n.token).map_err(|_| {
+                Error::Msg(format!(
+                    "stage_tree_verify: negative node token {}",
+                    n.token
+                ))
+            })?);
+        }
+        ids.resize(padded_rows, 0u32);
+        self.ids
+            .slice_set(&Tensor::from_vec(ids, (1, padded_rows), dev)?, 1, 0)?;
+
+        let start_rope = base + rope_delta;
+        let mut rope_pos: Vec<f32> = tree
+            .positions(start_rope)
+            .into_iter()
+            .map(|p| p as f32)
+            .collect();
+        rope_pos.resize(padded_rows, start_rope as f32);
+        self.rope_pos
+            .slice_set(&Tensor::from_vec(rope_pos, padded_rows, dev)?, 0, 0)?;
+
+        let plan = TreePlan::new(tree.tree);
+        let mut parents: Vec<u32> = plan
+            .parents
+            .iter()
+            .map(|p| p.map_or(u32::MAX, |r| r as u32))
+            .collect();
+        parents.resize(padded_rows, 0u32);
+        self.parents
+            .slice_set(&Tensor::from_vec(parents, padded_rows, dev)?, 0, 0)?;
+
+        let visible = tree.tree.visibility();
+        let mut vis = vec![0u32; padded_rows * padded_rows];
+        for i in 0..active_rows {
+            for j in 0..active_rows {
+                if visible[i * active_rows + j] {
+                    vis[i * padded_rows + j] = 1;
+                }
+            }
+        }
+        for i in active_rows..padded_rows {
+            vis[i * padded_rows] = 1;
+            vis[i * padded_rows + i] = 1;
+        }
+        self.vis.slice_set(
+            &Tensor::from_vec(vis, padded_rows * padded_rows, dev)?,
+            0,
+            0,
+        )?;
+        Ok(())
+    }
+}
+
+/// Fixed-address workspace lazily allocated on [`Qwen35Cache`] for bucketed tree CUDA graphs
+/// (`SW-F391` / `SW-7354`): separate from [`Qwen35Cache::graph_identity`] so lazy allocation never
+/// invalidates linear decode/verify graphs.
+#[derive(Debug)]
+pub(crate) struct TreeGraphWorkspace {
+    pub(crate) shared: BucketWorkspace,
+    pub(crate) delta: Vec<DeltaTreeWorkspace>,
+}
+
+impl TreeGraphWorkspace {
+    fn bytes(&self) -> usize {
+        self.delta
+            .iter()
+            .fold(self.shared.bytes(), |acc, d| acc.saturating_add(d.bytes()))
+    }
+}
+
 /// The hybrid decoder's cache: one slot per decoder layer, with the linear layers' per-token
 /// checkpoint rings that make it a [`DecodeCache`].
 ///
@@ -2091,6 +2322,8 @@ pub struct Qwen35Cache {
     /// Shared paged KV cache for full-attention layers during continuous batching; `None`
     /// otherwise.
     paged_kv: Option<PagedKvCache>,
+    /// Lazily allocated fixed buffers for bucketed tree CUDA graphs (`None` until used).
+    tree_workspace: Option<TreeGraphWorkspace>,
 }
 
 impl Qwen35Cache {
@@ -2121,7 +2354,15 @@ impl Qwen35Cache {
                 .map(|p| DevicePositions::new(p.device()))
                 .transpose()?,
             paged_kv: None,
+            tree_workspace: None,
         })
+    }
+
+    /// Bytes currently held by the lazily allocated bucketed tree CUDA-graph workspace, if any.
+    pub fn tree_graph_workspace_bytes(&self) -> usize {
+        self.tree_workspace
+            .as_ref()
+            .map_or(0, TreeGraphWorkspace::bytes)
     }
 
     /// The staged device positions, when this cache keeps them (sc-24441).
@@ -2419,11 +2660,13 @@ impl Qwen35Cache {
                     Qwen35LayerCache::Attn(a) => (live.saturating_add(a.bytes()), checkpoint),
                     Qwen35LayerCache::StaticAttn(s) => (live.saturating_add(s.bytes()), checkpoint),
                 });
-        let live_bytes = live_bytes.saturating_add(
-            self.paged_kv
-                .as_ref()
-                .map_or(0, PagedKvCache::reserved_bytes),
-        );
+        let live_bytes = live_bytes
+            .saturating_add(
+                self.paged_kv
+                    .as_ref()
+                    .map_or(0, PagedKvCache::reserved_bytes),
+            )
+            .saturating_add(self.tree_graph_workspace_bytes());
         CacheMemory {
             live_bytes,
             checkpoint_bytes,
@@ -2790,6 +3033,32 @@ impl DecodeCache for Qwen35Cache {
         }
         if let Some(Ok(positions)) = self.positions.as_ref().map(DevicePositions::addresses) {
             id = fold_graph_identity(id, [positions]);
+        }
+        id
+    }
+
+    fn tree_graph_identity(&self) -> usize {
+        use crate::primitives::decode_cache::fold_graph_identity;
+        let mut id = DecodeCache::graph_identity(self);
+        if let Some(ws) = &self.tree_workspace {
+            if let Ok(addrs) = ws.shared.addresses() {
+                id = fold_graph_identity(
+                    id,
+                    [(addrs[0], addrs[1]), (addrs[2], addrs[3]), (addrs[4], 0)],
+                );
+            }
+            for dws in &ws.delta {
+                if let Ok(addrs) = dws.addresses() {
+                    id = fold_graph_identity(
+                        id,
+                        [
+                            (addrs[0], addrs[1]),
+                            (addrs[2], addrs[3]),
+                            (addrs[4], addrs[5]),
+                        ],
+                    );
+                }
+            }
         }
         id
     }
@@ -4379,6 +4648,70 @@ impl Qwen35Model {
             .saturating_mul(linear_layers)
     }
 
+    /// Bytes held by compact rank-1 tree replay metadata across all linear layers for `tree_rows`
+    /// total tree nodes (anchor + candidates).
+    pub fn tree_replay_bytes(&self, tree_rows: usize) -> usize {
+        self.visits
+            .iter()
+            .filter_map(|&physical| match &self.layers[physical].mixer {
+                Mixer::Delta(d) => Some(DeltaTreeWorkspace::compact_tree_replay_bytes(
+                    d.conv_kernel.saturating_sub(1),
+                    d.conv_dim,
+                    self.dtype,
+                    d.num_k_heads,
+                    d.head_k_dim,
+                    d.num_v_heads,
+                    d.head_v_dim,
+                    tree_rows,
+                )),
+                Mixer::Attn(_) => None,
+            })
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// Resident bytes allocated by `TreeGraphWorkspace` (fixed `max_rows = 1 + max(TREE_GRAPH_BUCKETS)`)
+    /// across all linear layers (including `conv_out`) plus `BucketWorkspace::attn_mask` and staging
+    /// tensors for `kv_capacity`.
+    pub fn tree_graph_workspace_estimate_bytes(&self, kv_capacity: usize) -> usize {
+        let max_rows = 1 + *TREE_GRAPH_BUCKETS.last().unwrap_or(&16);
+        let conv_elem = self.dtype.size_in_bytes();
+        let delta_bytes = self
+            .visits
+            .iter()
+            .filter_map(|&physical| match &self.layers[physical].mixer {
+                Mixer::Delta(d) => {
+                    let replay = DeltaTreeWorkspace::compact_tree_replay_bytes(
+                        d.conv_kernel.saturating_sub(1),
+                        d.conv_dim,
+                        self.dtype,
+                        d.num_k_heads,
+                        d.head_k_dim,
+                        d.num_v_heads,
+                        d.head_v_dim,
+                        max_rows,
+                    );
+                    let conv_out = max_rows
+                        .saturating_mul(d.conv_dim)
+                        .saturating_mul(conv_elem);
+                    Some(replay.saturating_add(conv_out))
+                }
+                Mixer::Attn(_) => None,
+            })
+            .fold(0usize, usize::saturating_add);
+        let attn_mask_bytes = max_rows
+            .saturating_mul(kv_capacity)
+            .saturating_mul(conv_elem);
+        let u32_bytes = DType::U32.size_in_bytes();
+        // BucketWorkspace staging tensors: ids [1, P], rope_pos [3, 1, P], parents [P], vis [P*P], meta [4].
+        let staging_bytes = max_rows
+            .saturating_mul(5usize.saturating_add(max_rows))
+            .saturating_add(4)
+            .saturating_mul(u32_bytes);
+        delta_bytes
+            .saturating_add(attn_mask_bytes)
+            .saturating_add(staging_bytes)
+    }
+
     /// Number of full-attention decoder visits per pass.
     pub fn full_attention_layers(&self) -> usize {
         self.visits
@@ -4427,6 +4760,7 @@ impl Qwen35Model {
             rope_delta: 0,
             positions: None,
             paged_kv: Some(PagedKvCache::with_pool(pool, full_layers)),
+            tree_workspace: None,
         }
     }
 
@@ -4456,6 +4790,7 @@ impl Qwen35Model {
             rope_delta: 0,
             positions: None,
             paged_kv: None,
+            tree_workspace: None,
         }
     }
 
@@ -4523,6 +4858,7 @@ impl Qwen35Model {
             rope_delta: 0,
             positions,
             paged_kv: None,
+            tree_workspace: None,
         })
     }
 
@@ -5184,6 +5520,251 @@ impl Qwen35Model {
             step: StepOutput { logits, hidden },
             mask_bytes,
         })
+    }
+
+    /// Bucketed tree verify forward with **hidden-state taps** (`SW-F391` / `SW-7198`).
+    pub fn forward_tree_bucket_tapped(
+        &self,
+        cache: &mut Qwen35Cache,
+        bucket: usize,
+        layers: &[usize],
+    ) -> Result<TreeOutput> {
+        self.forward_tree_bucket_internal(cache, bucket, true, Some(layers))
+    }
+
+    fn tree_graph_bucket_impl(
+        &self,
+        cache: &Qwen35Cache,
+        tree: &TreeVerify<'_>,
+    ) -> Result<Option<usize>> {
+        if self.cfg.tree_unsupported().is_some()
+            || self.lm_head.is_none()
+            || cache.kv_kind() != KvCacheKind::Static
+            || cache.positions.is_none()
+            || cache.paged_kv.is_some()
+        {
+            return Ok(None);
+        }
+        let base = cache.offset();
+        if base <= 0 {
+            return Ok(None);
+        }
+        let Some(bucket) = tree_graph_bucket_for_candidates(tree.tree.len()) else {
+            return Ok(None);
+        };
+        let padded_rows = bucket + 1;
+        let Some(kv_cap) = cache.kv_capacity() else {
+            return Ok(None);
+        };
+        if (base as usize).saturating_add(padded_rows) > kv_cap {
+            return Ok(None);
+        }
+        for (&physical, slot) in self.visits.iter().zip(cache.layers.iter()) {
+            let layer = &self.layers[physical];
+            if layer.routers.is_some() {
+                return Ok(None);
+            }
+            match (&layer.mixer, slot) {
+                (Mixer::Delta(d), Qwen35LayerCache::Delta(c)) => {
+                    if d.sensenova
+                        || c.ring_spec().is_none()
+                        || !tree_verify_serves_layer(
+                            &self.device,
+                            d.conv_kernel,
+                            d.head_k_dim,
+                            padded_rows,
+                        )
+                    {
+                        return Ok(None);
+                    }
+                }
+                (Mixer::Attn(_), Qwen35LayerCache::StaticAttn(_)) => {}
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(bucket))
+    }
+
+    fn prepare_tree_workspace_impl(&self, cache: &mut Qwen35Cache) -> Result<()> {
+        self.validate_cache(cache)?;
+        if cache.tree_workspace.is_some() {
+            return Ok(());
+        }
+        let max_rows = 1 + TREE_GRAPH_BUCKETS[TREE_GRAPH_BUCKETS.len() - 1];
+        let kv_capacity = cache.kv_capacity().ok_or_else(|| {
+            Error::Unsupported(
+                "Qwen35Model::prepare_tree_workspace: requires static KV cache".into(),
+            )
+        })?;
+        let shared = BucketWorkspace::new(max_rows, kv_capacity, self.dtype, &self.device)?;
+        let mut delta = Vec::new();
+        for &physical in self.visits.iter() {
+            if let Mixer::Delta(d) = &self.layers[physical].mixer {
+                delta.push(DeltaTreeWorkspace::new(
+                    d.conv_kernel,
+                    d.conv_dim,
+                    self.dtype,
+                    d.num_k_heads,
+                    d.head_k_dim,
+                    d.num_v_heads,
+                    d.head_v_dim,
+                    max_rows,
+                    &self.device,
+                )?);
+            }
+        }
+        cache.tree_workspace = Some(TreeGraphWorkspace { shared, delta });
+        Ok(())
+    }
+
+    fn stage_tree_verify_impl(
+        &self,
+        cache: &mut Qwen35Cache,
+        tree: &TreeVerify<'_>,
+        bucket: usize,
+    ) -> Result<()> {
+        self.validate_cache(cache)?;
+        if !TREE_GRAPH_BUCKETS.contains(&bucket) {
+            return Err(Error::Msg(format!(
+                "Qwen35Model::stage_tree_verify: unsupported bucket {bucket}"
+            )));
+        }
+        cache.stage_positions()?;
+        let base = cache.offset();
+        let rope_delta = cache.rope_delta();
+        let ws = cache.tree_workspace.as_ref().ok_or_else(|| {
+            Error::Msg("Qwen35Model::stage_tree_verify: tree workspace not prepared".into())
+        })?;
+        ws.shared.stage(base, rope_delta, tree, bucket + 1)
+    }
+
+    fn forward_tree_bucket_internal(
+        &self,
+        cache: &mut Qwen35Cache,
+        bucket: usize,
+        want_hidden: bool,
+        layers: Option<&[usize]>,
+    ) -> Result<TreeOutput> {
+        self.validate_cache(cache)?;
+        if !TREE_GRAPH_BUCKETS.contains(&bucket) {
+            return Err(Error::Msg(format!(
+                "Qwen35Model::forward_tree_bucket: unsupported bucket {bucket}"
+            )));
+        }
+        let padded_rows = bucket + 1;
+        cache.begin_forward(padded_rows)?;
+        let Qwen35Cache {
+            layers: cache_layers,
+            positions,
+            tree_workspace,
+            ..
+        } = cache;
+        let positions = positions.as_ref().ok_or_else(|| {
+            Error::Unsupported("Qwen35Model::forward_tree_bucket: requires device positions".into())
+        })?;
+        let ws = tree_workspace.as_ref().ok_or_else(|| {
+            Error::Msg("Qwen35Model::forward_tree_bucket: tree workspace not prepared".into())
+        })?;
+        let (ids, rope_pos, parents, vis, mask_view) = ws.shared.views(padded_rows)?;
+        let mask_bytes = tensor_bytes(&mask_view);
+        let start = positions.start()?;
+        candle_quant_kernels::gdn_tree_attn_mask(&vis, &start, &mask_view)?;
+        let (cos, sin) = self.device_rope.cos_sin(&rope_pos, self.dtype)?;
+        let mut h = self.embed_tokens.forward(&ids)?.to_dtype(self.dtype)?;
+        let mut taps = layers.map(|l| Taps::new(l, None));
+        let mut delta_idx = 0usize;
+        for (i, (&physical, slot)) in self.visits.iter().zip(cache_layers.iter_mut()).enumerate() {
+            let layer = &self.layers[physical];
+            if layer.routers.is_some() {
+                return Err(Error::Unsupported(SENSENOVA_TREE_UNSUPPORTED.into()));
+            }
+            let normed = rms_norm(&h, &layer.input_ln, layer.eps)?;
+            let r =
+                match (&layer.mixer, slot) {
+                    (Mixer::Delta(d), Qwen35LayerCache::Delta(c)) => {
+                        let dws = ws.delta.get(delta_idx).ok_or_else(|| {
+                            Error::Msg(
+                                "Qwen35Model::forward_tree_bucket: delta workspace index mismatch"
+                                    .into(),
+                            )
+                        })?;
+                        delta_idx += 1;
+                        d.forward_tree_bucket(&normed, c, positions, &parents, dws, padded_rows)?
+                    }
+                    (Mixer::Attn(a), Qwen35LayerCache::StaticAttn(s)) => a.forward(
+                        &normed,
+                        &cos,
+                        &sin,
+                        KvSlot::IndexedTree(s, &start, &mask_view),
+                        AttnFormulation::Gqa,
+                    )?,
+                    _ => return Err(Error::Msg(
+                        "Qwen35Model::forward_tree_bucket: requires static KV and DeltaNet slots"
+                            .into(),
+                    )),
+                };
+            h = layer.finish(&h, &r)?;
+            if let Some(taps) = taps.as_mut() {
+                taps.take(i, &h)?;
+            }
+        }
+        let normalized = self.normalize(&h)?;
+        let logits = self.project_normalized(&normalized)?;
+        let hidden = match taps {
+            Some(taps) => Some(taps.finish(self.layers.len())?),
+            None => want_hidden.then_some(normalized),
+        };
+        Ok(TreeOutput {
+            step: StepOutput { logits, hidden },
+            mask_bytes,
+        })
+    }
+
+    fn attach_tree_replay_impl(
+        &self,
+        cache: &mut Qwen35Cache,
+        tree: &TreeVerify<'_>,
+        bucket: usize,
+        is_graph_replay: bool,
+    ) -> Result<()> {
+        let padded_rows = bucket + 1;
+        let plan = TreePlan::new(tree.tree);
+        let Qwen35Cache {
+            layers,
+            tree_workspace,
+            ..
+        } = cache;
+        let ws = tree_workspace.as_ref().ok_or_else(|| {
+            Error::Msg("Qwen35Model::attach_tree_replay: tree workspace not prepared".into())
+        })?;
+        let mut delta_idx = 0usize;
+        for slot in layers.iter_mut() {
+            match slot {
+                Qwen35LayerCache::Delta(c) => {
+                    let dws = ws.delta.get(delta_idx).ok_or_else(|| {
+                        Error::Msg(
+                            "Qwen35Model::attach_tree_replay: delta workspace index mismatch"
+                                .into(),
+                        )
+                    })?;
+                    delta_idx += 1;
+                    let windows = tree_conv_windows(&plan, dws.conv_kernel());
+                    c.attach_tree_replay(dws, windows)?;
+                }
+                Qwen35LayerCache::StaticAttn(s) => {
+                    if is_graph_replay {
+                        s.advance(padded_rows)?;
+                    }
+                }
+                Qwen35LayerCache::Attn(_) => {
+                    return Err(Error::Msg(
+                        "Qwen35Model::attach_tree_replay: growing KV cannot back tree graph replay"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The decoder layer count.
@@ -6223,6 +6804,46 @@ impl StepModel for Qwen35Model {
     /// states, until the cache commits a branch or aborts.
     fn forward_tree(&self, cache: &mut Qwen35Cache, tree: &TreeVerify<'_>) -> Result<TreeOutput> {
         self.tree_forward(cache, tree, None)
+    }
+
+    fn tree_graph_bucket(
+        &self,
+        cache: &Qwen35Cache,
+        tree: &TreeVerify<'_>,
+    ) -> Result<Option<usize>> {
+        self.tree_graph_bucket_impl(cache, tree)
+    }
+
+    fn prepare_tree_workspace(&self, cache: &mut Qwen35Cache, _bucket: usize) -> Result<()> {
+        self.prepare_tree_workspace_impl(cache)
+    }
+
+    fn stage_tree_verify(
+        &self,
+        cache: &mut Qwen35Cache,
+        tree: &TreeVerify<'_>,
+        bucket: usize,
+    ) -> Result<()> {
+        self.stage_tree_verify_impl(cache, tree, bucket)
+    }
+
+    fn forward_tree_bucket(
+        &self,
+        cache: &mut Qwen35Cache,
+        bucket: usize,
+        want_hidden: bool,
+    ) -> Result<TreeOutput> {
+        self.forward_tree_bucket_internal(cache, bucket, want_hidden, None)
+    }
+
+    fn attach_tree_replay(
+        &self,
+        cache: &mut Qwen35Cache,
+        tree: &TreeVerify<'_>,
+        bucket: usize,
+        is_graph_replay: bool,
+    ) -> Result<()> {
+        self.attach_tree_replay_impl(cache, tree, bucket, is_graph_replay)
     }
 }
 

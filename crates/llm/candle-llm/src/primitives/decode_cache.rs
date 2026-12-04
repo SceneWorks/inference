@@ -148,6 +148,13 @@ pub trait DecodeCache {
         self as *const Self as *const u8 as usize
     }
 
+    /// Cache identity for bucketed tree CUDA graphs (includes [`graph_identity`](Self::graph_identity)
+    /// plus any lazily-allocated tree graph workspace addresses so lazy tree allocation never
+    /// invalidates existing linear CUDA graphs).
+    fn tree_graph_identity(&self) -> usize {
+        self.graph_identity()
+    }
+
     /// Why this cache cannot keep an arbitrary branch of a tree verify forward (feature
     /// SW-F328), or `None` when [`commit_tree`](Self::commit_tree) can. The default refuses, so a
     /// cache that never learned the tree verifies linearly with the reason named.

@@ -1071,6 +1071,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
     } else {
         tree_rows.min(core_llm::MAX_TREE_ROWS as usize)
     };
+    controller = controller.with_tree_rows(tree_rows as u32);
     if tree_rows > 0 {
         stats.tree = Some(TreeVerifyReport {
             max_rows: tree_rows as u32,
@@ -1221,6 +1222,13 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
         let rollback_ns;
         let remaining = config.max_new_tokens - generated.len();
         let active_depth = (step_plan.depth as usize).min(provisioned_width);
+        let active_tree_rows = if demoted || probing || tree_rows == 0 {
+            0
+        } else if step_plan.proposer.builds_trees() {
+            (step_plan.tree_rows as usize).min(tree_rows)
+        } else {
+            tree_rows
+        };
         let k = if demoted || probing || step_plan.proposer == ProposerKind::None {
             0
         } else {
@@ -1316,7 +1324,11 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                 position,
                 max_drafts: k,
                 budget_drafts: remaining.saturating_sub(1),
-                max_rows: if tree_rows > 0 { tree_rows } else { k },
+                max_rows: if active_tree_rows > 0 {
+                    active_tree_rows
+                } else {
+                    k
+                },
             };
             let device_greedy = plain_greedy && constraint.is_none();
             let mut sampler = DraftSampler {
@@ -1327,7 +1339,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             };
             let prop_clock = clock.as_ref().map(|c| c.now());
             let draft_started = std::time::Instant::now();
-            let tree = if tree_rows > 0 {
+            let tree = if active_tree_rows > 0 {
                 if use_lookup {
                     // Only build a branching lookup tree when tree workspace was provisioned and
                     // admitted for the primary route (`kind.builds_trees()`); otherwise fall
@@ -1343,41 +1355,42 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             } else {
                 None
             };
-            let proposed =
-                match tree.map(|t| t.pruned(k, tree_rows, |t| config.stop_tokens.contains(&t))) {
-                    Some(tree) if !tree.is_chain() => (Proposal::default(), Some(tree)),
-                    Some(chain) => (
-                        Proposal {
-                            drafts: Some(Drafts::Host(
-                                chain.nodes().iter().map(|n| n.token).collect(),
-                            )),
-                            dists: chain.nodes().iter().map_while(|n| n.dist.clone()).collect(),
-                            device_draft_logits: Vec::new(),
-                        },
-                        None,
-                    ),
-                    // A one-branch proposer (MTP, a draft model): its linear proposal is the tree,
-                    // capped at the row bound as MLX prunes it (`pruned(k, tree_rows, …)`), so a pass
-                    // never verifies more candidate rows than the request allows.
-                    None if tree_rows > 0 => {
-                        let capped = ProposeContext {
-                            max_drafts: k.min(tree_rows),
-                            ..ctx
-                        };
-                        if use_lookup {
-                            (lookup_proposer.propose(&capped, &mut sampler)?, None)
-                        } else {
-                            (proposer.propose(&capped, &mut sampler)?, None)
-                        }
+            let proposed = match tree
+                .map(|t| t.pruned(k, active_tree_rows, |t| config.stop_tokens.contains(&t)))
+            {
+                Some(tree) if !tree.is_chain() => (Proposal::default(), Some(tree)),
+                Some(chain) => (
+                    Proposal {
+                        drafts: Some(Drafts::Host(
+                            chain.nodes().iter().map(|n| n.token).collect(),
+                        )),
+                        dists: chain.nodes().iter().map_while(|n| n.dist.clone()).collect(),
+                        device_draft_logits: Vec::new(),
+                    },
+                    None,
+                ),
+                // A one-branch proposer (MTP, a draft model): its linear proposal is the tree,
+                // capped at the row bound as MLX prunes it (`pruned(k, active_tree_rows, …)`), so a pass
+                // never verifies more candidate rows than the request allows.
+                None if active_tree_rows > 0 => {
+                    let capped = ProposeContext {
+                        max_drafts: k.min(active_tree_rows),
+                        ..ctx
+                    };
+                    if use_lookup {
+                        (lookup_proposer.propose(&capped, &mut sampler)?, None)
+                    } else {
+                        (proposer.propose(&capped, &mut sampler)?, None)
                     }
-                    None => {
-                        if use_lookup {
-                            (lookup_proposer.propose(&ctx, &mut sampler)?, None)
-                        } else {
-                            (proposer.propose(&ctx, &mut sampler)?, None)
-                        }
+                }
+                None => {
+                    if use_lookup {
+                        (lookup_proposer.propose(&ctx, &mut sampler)?, None)
+                    } else {
+                        (proposer.propose(&ctx, &mut sampler)?, None)
                     }
-                };
+                }
+            };
             proposal_ns = proposal_ns.saturating_add(elapsed_ns(prop_clock));
             // A proposal left on the device was timed only up to its enqueue (SW-7200).
             let on_device = matches!(proposed.0.drafts, Some(Drafts::Device(_)));
@@ -1390,6 +1403,11 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
         if let (Some(c), Some(checkpoint)) = (constraint.as_mut(), constraint_checkpoint) {
             c.rewind(checkpoint);
         }
+        let verified_tree_rows = if branching.is_some() {
+            1 + branching.as_ref().map_or(0, DraftTree::len)
+        } else {
+            0
+        };
         let (draft_ids, committed, accepted, kept_hidden, num_drafts) = if let Some(tree) =
             branching
         {
@@ -1404,7 +1422,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             let verify = TreeVerify {
                 tree: &tree,
                 anchor: cur,
-                want_hidden: keep_primary_hidden,
+                want_hidden: step_want_hidden,
             };
             let ver_clock = clock.as_ref().map(|c| c.now());
             let out = match model.forward_tree(cache, &verify) {
@@ -1688,6 +1706,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
         } else {
             0
         };
+        controller.note_step_tree_rows(verified_tree_rows);
         let action = controller.observe_step(AdaptiveStepInput {
             accepted,
             drafts: num_drafts,

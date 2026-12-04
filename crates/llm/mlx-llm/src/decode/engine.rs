@@ -2130,6 +2130,7 @@ where
     } else {
         tree_rows.min(core_llm::MAX_TREE_ROWS as usize)
     };
+    controller = controller.with_tree_rows(tree_rows as u32);
     if tree_rows > 0 {
         stats.tree = Some(TreeVerifyReport {
             max_rows: tree_rows as u32,
@@ -2292,6 +2293,13 @@ where
         let mut step_host_syncs = 0u64;
         let remaining = config.max_new_tokens - generated.len();
         let active_depth = (step_plan.depth as usize).min(provisioned_width);
+        let active_tree_rows = if demoted || probing || tree_rows == 0 {
+            0
+        } else if step_plan.proposer.builds_trees() {
+            (step_plan.tree_rows as usize).min(tree_rows)
+        } else {
+            tree_rows
+        };
         let k = if demoted || probing || step_plan.proposer == ProposerKind::None {
             0
         } else {
@@ -2384,7 +2392,11 @@ where
                 position,
                 max_drafts: k,
                 budget_drafts: remaining.saturating_sub(1),
-                max_rows: if tree_rows > 0 { tree_rows } else { k },
+                max_rows: if active_tree_rows > 0 {
+                    active_tree_rows
+                } else {
+                    k
+                },
             };
             let mut draft_sampler = DraftSampler {
                 config,
@@ -2400,10 +2412,10 @@ where
                 // Only build a branching lookup tree when tree workspace was provisioned and
                 // admitted for the primary route (`kind.builds_trees()`); otherwise run linear
                 // lookup within `k <= provisioned_width`.
-                if tree_rows > 0 && kind.builds_trees() {
+                if active_tree_rows > 0 && kind.builds_trees() {
                     let tree = lookup_proposer
                         .propose_tree(target, &ctx, &mut draft_sampler)?
-                        .pruned(k, tree_rows, |t| config.stop_tokens.contains(&t));
+                        .pruned(k, active_tree_rows, |t| config.stop_tokens.contains(&t));
                     if tree.is_chain() {
                         let drafts = tree.nodes().iter().map(|n| n.token).collect();
                         let dists = tree.nodes().iter().map_while(|n| n.dist.clone()).collect();
@@ -2433,10 +2445,10 @@ where
                         None,
                     )
                 }
-            } else if tree_rows > 0 {
+            } else if active_tree_rows > 0 {
                 let tree = proposer
                     .propose_tree(target, &ctx, &mut draft_sampler)?
-                    .pruned(k, tree_rows, |t| config.stop_tokens.contains(&t));
+                    .pruned(k, active_tree_rows, |t| config.stop_tokens.contains(&t));
                 if tree.is_chain() {
                     let drafts = tree.nodes().iter().map(|n| n.token).collect();
                     let dists = tree.nodes().iter().map_while(|n| n.dist.clone()).collect();
@@ -2469,6 +2481,11 @@ where
                 }
             }
             proposed
+        };
+        let verified_tree_rows = if branching.is_some() {
+            1 + branching.as_ref().map_or(0, DraftTree::len)
+        } else {
+            0
         };
         let (committed, accepted, last, kept_hidden, draft_ids, num_drafts) = if let Some(tree) =
             branching
@@ -2782,6 +2799,7 @@ where
         } else {
             0
         };
+        controller.note_step_tree_rows(verified_tree_rows);
         let action = controller.observe_step(AdaptiveStepInput {
             accepted,
             drafts: num_drafts,

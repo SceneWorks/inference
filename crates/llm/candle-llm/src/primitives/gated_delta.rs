@@ -534,6 +534,95 @@ fn plan_fused_step_dtypes(q: &Tensor, dtypes_ok: bool) -> std::result::Result<()
     )
 }
 
+/// Plan for single-dispatch tree causal depthwise conv + SiLU (`B = 1`, `K <= GDN_TREE_MAX_CONV_K`).
+pub(crate) fn plan_fused_tree_conv(
+    x: &Tensor,
+    weight: &Tensor,
+    conv_state: &Tensor,
+    k: usize,
+) -> std::result::Result<(), GdnRefusal> {
+    #[cfg(test)]
+    if FORCE_PER_TOKEN.with(std::cell::Cell::get) {
+        return Err(GdnRefusal::Disabled);
+    }
+    if x.dim(0).ok() != Some(1) || !(1..=candle_quant_kernels::GDN_TREE_MAX_CONV_K).contains(&k) {
+        return Err(GdnRefusal::Variant);
+    }
+    let dtypes_ok = matches!(x.dtype(), DType::BF16 | DType::F32)
+        && weight.dtype() == x.dtype()
+        && conv_state.dtype() == x.dtype();
+    plan_gdn(
+        GdnFacts {
+            enabled: crate::primitives::fused::fused_kernels_enabled(),
+            cuda: x.device().is_cuda(),
+            dtypes_ok,
+            key_dim_ok: true,
+        },
+        || candle_quant_kernels::gdn_tree_unavailable_label(x.device()),
+    )
+}
+
+/// Plan for single-dispatch fused tree GDN recurrence (`B = 1`, `F32`, shared-memory bound `rows`).
+pub(crate) fn plan_fused_tree_recurrence(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    ssm: Option<&Tensor>,
+    rows: usize,
+) -> std::result::Result<(), GdnRefusal> {
+    #[cfg(test)]
+    if FORCE_PER_TOKEN.with(std::cell::Cell::get) {
+        return Err(GdnRefusal::Disabled);
+    }
+    if rows == 0 || q.dim(0).ok() != Some(1) {
+        return Err(GdnRefusal::Variant);
+    }
+    let dk = q.dim(3).unwrap_or(0);
+    let key_dim_ok = candle_quant_kernels::gdn_tree_serves_key_dim(dk)
+        && rows <= candle_quant_kernels::gdn_tree_max_rows_for_dk(dk);
+    let dtypes_ok = [q, k, v, g, beta].iter().all(|t| t.dtype() == DType::F32)
+        && ssm.is_none_or(|s| s.dtype() == DType::F32);
+    plan_gdn(
+        GdnFacts {
+            enabled: crate::primitives::fused::fused_kernels_enabled(),
+            cuda: q.device().is_cuda(),
+            dtypes_ok,
+            key_dim_ok,
+        },
+        || candle_quant_kernels::gdn_tree_unavailable_label(q.device()),
+    )
+}
+
+/// Whether single-dispatch fused tree conv + recurrence serves a DeltaNet layer of `(conv_kernel, dk)`
+/// at `padded_rows` on `device`.
+pub(crate) fn tree_verify_serves_layer(
+    device: &Device,
+    conv_kernel: usize,
+    dk: usize,
+    padded_rows: usize,
+) -> bool {
+    if conv_kernel == 0
+        || conv_kernel > candle_quant_kernels::GDN_TREE_MAX_CONV_K
+        || padded_rows == 0
+    {
+        return false;
+    }
+    let dk_ok = candle_quant_kernels::gdn_tree_serves_key_dim(dk)
+        && padded_rows <= candle_quant_kernels::gdn_tree_max_rows_for_dk(dk);
+    plan_gdn(
+        GdnFacts {
+            enabled: crate::primitives::fused::fused_kernels_enabled(),
+            cuda: device.is_cuda(),
+            dtypes_ok: true,
+            key_dim_ok: dk_ok,
+        },
+        || candle_quant_kernels::gdn_tree_unavailable_label(device),
+    )
+    .is_ok()
+}
+
 /// Batched `B >= 1` Gated DeltaNet recurrence without a checkpoint ring (for continuous batching).
 /// On CUDA (`F32` operands/state, `Dk` in `{32, 64, 128, 256}`, fused kernels enabled, and short
 /// step `< CHUNKED_PREFILL_MIN_TOKENS`), runs [`candle_quant_kernels::gated_delta_step`] into a
@@ -1026,6 +1115,38 @@ pub fn tree_conv_windows(plan: &TreePlan, k: usize) -> Vec<Vec<u32>> {
         .collect()
 }
 
+/// Convert a [`TreePlan`] into the `parents: [R]` `U32` device tensor expected by
+/// `candle_quant_kernels::gdn_tree_*` (`u32::MAX` for the root node).
+pub fn tree_parents_tensor(plan: &TreePlan, device: &Device) -> Result<Tensor> {
+    let raw: Vec<u32> = plan
+        .parents
+        .iter()
+        .map(|p| p.map_or(u32::MAX, |r| r as u32))
+        .collect();
+    Ok(Tensor::from_vec(raw, plan.rows(), device)?)
+}
+
+/// [`tree_depthwise_conv`] preferring the single-dispatch CUDA tree conv + SiLU kernel when
+/// planned, falling back to the op-chain gather off CUDA or when refused. Returns
+/// `(silu(conv) [1, rows, C], [conv_state ‖ x])`.
+pub fn tree_depthwise_conv_for_plan(
+    x: &Tensor,
+    weight: &Tensor,
+    conv_state: &Tensor,
+    plan: &TreePlan,
+    windows: &[Vec<u32>],
+) -> Result<(Tensor, Tensor)> {
+    let kk = weight.dim(1)?;
+    let conv_plan = plan_fused_tree_conv(x, weight, conv_state, kk);
+    note_gdn(conv_plan);
+    if conv_plan.is_ok() {
+        let parents = tree_parents_tensor(plan, x.device())?;
+        let (cat, out) = candle_quant_kernels::gdn_tree_conv_silu(conv_state, x, weight, &parents)?;
+        return Ok((out, cat));
+    }
+    tree_depthwise_conv(x, weight, conv_state, windows)
+}
+
 /// [`causal_depthwise_conv_traced`] over a verify **tree**: each row convolves its own branch
 /// ([`TreePlan::conv_windows`]) instead of the rows packed before it, with the same per-tap
 /// arithmetic as the linear op chain (so a chain is bit-identical to it). Returns
@@ -1054,15 +1175,152 @@ pub fn tree_depthwise_conv(
     Ok((silu(&acc.expect("conv kernel size must be >= 1"))?, cat))
 }
 
-/// A tree verify forward's per-row states, held until the engine keeps one branch.
+/// Per-layer compact rank-1 tree replay metadata held until [`DeltaNetCache::commit_tree`] keeps
+/// one accepted branch (no full `[R, Hv, Dv, Dk]` SSM states are retained per layer).
 #[derive(Clone, Debug)]
 struct TreeStates {
-    /// The conv input `[conv_state ‖ tree rows]`.
+    /// The conv input `[1, K - 1 + active_rows, C]`.
     cat: Tensor,
-    /// Every row's conv taps ([`TreePlan::conv_windows`]).
+    /// Every active row's conv taps ([`TreePlan::conv_windows`]).
     windows: Vec<Vec<u32>>,
-    /// Every row's recurrent state after the row, `[1, Hv, Dv, Dk]`.
-    states: Vec<Tensor>,
+    /// Compact rank-1 recurrence keys `[1, active_rows, Hk, Dk]`.
+    k: Tensor,
+    /// Compact rank-1 recurrence values `[1, active_rows, Hv, Dv]`.
+    v: Tensor,
+    /// Compact decay gates `[1, active_rows, Hv]`.
+    g: Tensor,
+    /// Compact update strengths `[1, active_rows, Hv]`.
+    beta: Tensor,
+    /// Target dtype of the recurrent state on commit.
+    state_dtype: DType,
+}
+
+/// Preallocated fixed-address per-layer buffers for single-dispatch bucketed tree verification
+/// inside CUDA graphs (`SW-F391` / `SW-7354`): holds conv scratch and compact rank-1 replay
+/// vectors for up to `max_rows` (`1 + MAX_TREE_ROWS`) padded rows (`0 B` global SSM intermediate
+/// state allocation).
+#[derive(Debug)]
+pub struct DeltaTreeWorkspace {
+    /// Conv history scratch `[1, k_tail + max_rows, conv_dim]`.
+    pub cat: Tensor,
+    /// Conv + SiLU output scratch `[1, max_rows, conv_dim]`.
+    pub conv_out: Tensor,
+    /// Compact key vectors `[1, max_rows, Hk, Dk]` (`F32`).
+    pub k: Tensor,
+    /// Compact value vectors `[1, max_rows, Hv, Dv]` (`F32`).
+    pub v: Tensor,
+    /// Compact decay gates `[1, max_rows, Hv]` (`F32`).
+    pub g: Tensor,
+    /// Compact update strengths `[1, max_rows, Hv]` (`F32`).
+    pub beta: Tensor,
+    k_tail: usize,
+    max_rows: usize,
+}
+
+impl DeltaTreeWorkspace {
+    /// Allocate fixed buffers for one linear layer serving trees up to `max_rows` nodes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        conv_kernel: usize,
+        conv_dim: usize,
+        conv_dtype: DType,
+        hk: usize,
+        dk: usize,
+        hv: usize,
+        dv: usize,
+        max_rows: usize,
+        device: &Device,
+    ) -> Result<Self> {
+        if conv_kernel == 0 || max_rows == 0 {
+            return Err(Error::Msg(format!(
+                "DeltaTreeWorkspace: invalid conv_kernel={conv_kernel} or max_rows={max_rows}"
+            )));
+        }
+        let k_tail = conv_kernel - 1;
+        Ok(Self {
+            cat: Tensor::zeros((1, k_tail + max_rows, conv_dim), conv_dtype, device)?,
+            conv_out: Tensor::zeros((1, max_rows, conv_dim), conv_dtype, device)?,
+            k: Tensor::zeros((1, max_rows, hk, dk), DType::F32, device)?,
+            v: Tensor::zeros((1, max_rows, hv, dv), DType::F32, device)?,
+            g: Tensor::zeros((1, max_rows, hv), DType::F32, device)?,
+            beta: Tensor::zeros((1, max_rows, hv), DType::F32, device)?,
+            k_tail,
+            max_rows,
+        })
+    }
+
+    /// Bytes retained by one layer's compact tree replay metadata for `rows` tree nodes (`conv_cat`
+    /// plus rank-1 `(k, v, g, beta)` vectors, excluding shared/reusable intermediates).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compact_tree_replay_bytes(
+        k_tail: usize,
+        conv_dim: usize,
+        conv_dtype: DType,
+        hk: usize,
+        dk: usize,
+        hv: usize,
+        dv: usize,
+        rows: usize,
+    ) -> usize {
+        let cat = k_tail
+            .saturating_add(rows)
+            .saturating_mul(conv_dim)
+            .saturating_mul(conv_dtype.size_in_bytes());
+        let f32_bytes = DType::F32.size_in_bytes();
+        let vectors = rows
+            .saturating_mul(
+                hk.saturating_mul(dk)
+                    .saturating_add(hv.saturating_mul(dv))
+                    .saturating_add(hv.saturating_mul(2)),
+            )
+            .saturating_mul(f32_bytes);
+        cat.saturating_add(vectors)
+    }
+
+    /// Stable storage addresses of all six buffers (folded into `DecodeCache::tree_graph_identity`).
+    pub fn addresses(&self) -> Result<[usize; 6]> {
+        Ok([
+            storage_address(&self.cat)?,
+            storage_address(&self.conv_out)?,
+            storage_address(&self.k)?,
+            storage_address(&self.v)?,
+            storage_address(&self.g)?,
+            storage_address(&self.beta)?,
+        ])
+    }
+
+    /// Device bytes held by this layer's workspace.
+    pub fn bytes(&self) -> usize {
+        [
+            &self.cat,
+            &self.conv_out,
+            &self.k,
+            &self.v,
+            &self.g,
+            &self.beta,
+        ]
+        .into_iter()
+        .fold(0usize, |acc, t| acc.saturating_add(tensor_bytes(t)))
+    }
+
+    /// Conv kernel width `K` (`k_tail + 1`) this workspace was sized for.
+    pub fn conv_kernel(&self) -> usize {
+        self.k_tail + 1
+    }
+
+    /// Narrow views of `(cat, conv_out)` for a `padded_rows` (`<= max_rows`) bucket (`start_offset == 0`).
+    pub fn conv_views(&self, padded_rows: usize) -> Result<(Tensor, Tensor)> {
+        if padded_rows == 0 || padded_rows > self.max_rows {
+            return Err(Error::Msg(format!(
+                "DeltaTreeWorkspace: padded_rows={padded_rows} outside 1..={}",
+                self.max_rows
+            )));
+        }
+        Ok((
+            self.cat.narrow(1, 0, self.k_tail + padded_rows)?,
+            self.conv_out.narrow(1, 0, padded_rows)?,
+        ))
+    }
 }
 
 /// Gated RMSNorm (`Qwen3NextRMSNormGated`): `rms_norm(x, weight, eps) · silu(gate)`. Applied to the
@@ -1812,15 +2070,14 @@ impl DeltaNetCache {
         Ok(y)
     }
 
-    /// Run the recurrence over a verify **tree** (feature SW-F328): every row continues the state
-    /// of its parent row (the live state for the anchor), so each row's state is the one a linear
-    /// decode of its branch reaches. The rows of one depth run as one batched single-token step,
-    /// so a tree costs one recurrence dispatch per depth level. The live state, the ring and the
-    /// position are untouched until [`commit_tree`](Self::commit_tree) keeps one branch
-    /// ([`abort_tree`](Self::abort_tree) drops them all). `cat` and `windows` are the forward's
-    /// [`tree_depthwise_conv`] input and taps; `q`, `k`, `v`, `g`, `beta` are shaped as for
-    /// [`gated_delta_recurrence`] with `B = 1`, `T = rows`. Returns `y` `[1, rows, Hv, Dv]` in
-    /// row order.
+    /// Run the recurrence over a verify **tree** (feature SW-F328 / SW-F391): every row continues
+    /// the state of its parent row (the live state for the anchor), so each row's state is the one
+    /// a linear decode of its branch reaches. When [`plan_fused_tree_recurrence`] succeeds (CUDA,
+    /// `F32`, shared-memory-fitted `Dk` and rows), runs ONE [`candle_quant_kernels::gdn_tree_recurrence`]
+    /// dispatch across all layers' warps with `0 B` global intermediate state allocation; otherwise
+    /// steps level-by-level locally and drops per-row intermediate states before returning. Only
+    /// compact rank-1 `(cat, windows, k, v, g, beta)` replay metadata is retained until
+    /// [`commit_tree`](Self::commit_tree) (or dropped by [`abort_tree`](Self::abort_tree)).
     #[allow(clippy::too_many_arguments)]
     pub fn advance_tree(
         &mut self,
@@ -1848,99 +2105,355 @@ impl DeltaNetCache {
             )));
         }
         self.tree = None;
-        let device = q.device();
-        let mut states: Vec<Option<Tensor>> = vec![None; rows];
-        let mut ys = Vec::with_capacity(rows);
-        let mut order = Vec::with_capacity(rows);
-        for level in plan.levels() {
-            let m = level.len();
-            let idx: Vec<u32> = level.iter().map(|&r| r as u32).collect();
-            let idx = Tensor::from_vec(idx, m, device)?;
-            // `[1, rows, ...]` → `[m, 1, ...]`: the level's rows are one decode step's batch.
-            let batch = |x: &Tensor| -> Result<Tensor> {
-                let picked = x.index_select(&idx, 1)?;
-                let mut shape = picked.dims().to_vec();
-                shape[0] = m;
-                shape[1] = 1;
-                Ok(picked.reshape(shape)?)
+        let live_ssm = self.ssm_state.as_ref().filter(|_| self.offset > 0);
+        let rec_plan = plan_fused_tree_recurrence(q, k, v, g, beta, live_ssm, rows);
+        note_gdn(rec_plan);
+        let y = if rec_plan.is_ok() {
+            let parents = tree_parents_tensor(plan, q.device())?;
+            let state_ref = match live_ssm {
+                Some(s) => candle_quant_kernels::GatedDeltaState::Tensor(s),
+                None => candle_quant_kernels::GatedDeltaState::Zero,
             };
-            let start = match plan.parents[level[0]] {
-                // The anchor level: the live state (a fresh cache starts from zeros).
-                None => self.ssm_state.clone(),
-                Some(_) => {
-                    let parents = level
-                        .iter()
-                        .map(|&r| {
-                            plan.parents[r]
-                                .and_then(|p| states[p].as_ref())
-                                .ok_or_else(|| Error::Msg("tree row before its parent".into()))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    Some(Tensor::cat(&parents, 0)?)
+            candle_quant_kernels::gdn_tree_recurrence(q, k, v, g, beta, &parents, state_ref)?
+        } else {
+            let device = q.device();
+            let mut states: Vec<Option<Tensor>> = vec![None; rows];
+            let mut ys = Vec::with_capacity(rows);
+            let mut order = Vec::with_capacity(rows);
+            for level in plan.levels() {
+                let m = level.len();
+                let idx: Vec<u32> = level.iter().map(|&r| r as u32).collect();
+                let idx = Tensor::from_vec(idx, m, device)?;
+                let batch = |x: &Tensor| -> Result<Tensor> {
+                    let picked = x.index_select(&idx, 1)?;
+                    let mut shape = picked.dims().to_vec();
+                    shape[0] = m;
+                    shape[1] = 1;
+                    Ok(picked.reshape(shape)?)
+                };
+                let start = match plan.parents[level[0]] {
+                    None => live_ssm.cloned(),
+                    Some(_) => {
+                        let parents = level
+                            .iter()
+                            .map(|&r| {
+                                plan.parents[r]
+                                    .and_then(|p| states[p].as_ref())
+                                    .ok_or_else(|| Error::Msg("tree row before its parent".into()))
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        Some(Tensor::cat(&parents, 0)?)
+                    }
+                };
+                let (y, next) = gated_delta_recurrence(
+                    &batch(q)?,
+                    &batch(k)?,
+                    &batch(v)?,
+                    &batch(g)?,
+                    &batch(beta)?,
+                    start.as_ref(),
+                )?;
+                for (i, &r) in level.iter().enumerate() {
+                    states[r] = Some(next.narrow(0, i, 1)?);
                 }
-            };
-            let (y, next) = gated_delta_recurrence(
-                &batch(q)?,
-                &batch(k)?,
-                &batch(v)?,
-                &batch(g)?,
-                &batch(beta)?,
-                start.as_ref(),
-            )?;
-            for (i, &r) in level.iter().enumerate() {
-                states[r] = Some(next.narrow(0, i, 1)?);
+                let (_, _, hv, dv) = y.dims4()?; // [m, 1, Hv, Dv]
+                ys.push(y.reshape((1, m, hv, dv))?);
+                order.extend(level);
             }
-            let (_, _, hv, dv) = y.dims4()?; // [m, 1, Hv, Dv]
-            ys.push(y.reshape((1, m, hv, dv))?);
-            order.extend(level);
-        }
-        // Back from level order to row order.
-        let mut inverse = vec![0u32; rows];
-        for (packed, &row) in order.iter().enumerate() {
-            inverse[row] = packed as u32;
-        }
-        let inverse = Tensor::from_vec(inverse, rows, device)?;
-        let y = Tensor::cat(&ys, 1)?.index_select(&inverse, 1)?;
+            let mut inverse = vec![0u32; rows];
+            for (packed, &row) in order.iter().enumerate() {
+                inverse[row] = packed as u32;
+            }
+            let inverse = Tensor::from_vec(inverse, rows, device)?;
+            Tensor::cat(&ys, 1)?.index_select(&inverse, 1)?
+        };
+        let state_dtype = self
+            .ssm_state
+            .as_ref()
+            .map_or_else(|| q.dtype(), Tensor::dtype);
         self.tree = Some(TreeStates {
             cat,
             windows,
-            states: states
-                .into_iter()
-                .map(|s| s.expect("every row ran"))
-                .collect(),
+            k: k.contiguous()?,
+            v: v.contiguous()?,
+            g: g.contiguous()?,
+            beta: beta.contiguous()?,
+            state_dtype,
         });
         Ok(y)
     }
 
+    /// Capture-safe tree recurrence reading live SSM state from [`DevicePositions::ring_read`]
+    /// and writing compact `(k, v, g, beta)` replay vectors in place into `dws` (`slice_set` at
+    /// `offset = 0`, zero global intermediate SSM allocations, zero mutation to `self.tree`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_tree_staged(
+        &mut self,
+        parents: &Tensor,
+        positions: &DevicePositions,
+        dws: &DeltaTreeWorkspace,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+    ) -> Result<Tensor> {
+        if self.offset == 0 || self.ssm_state.is_none() {
+            return Err(Error::Msg(format!(
+                "DeltaNetCache::advance_tree_staged: no live state at position {} to replay from",
+                self.offset
+            )));
+        }
+        let rows = parents.dim(0)?;
+        if q.dims()[..2] != [1, rows] {
+            return Err(Error::Msg(format!(
+                "DeltaNetCache::advance_tree_staged: inputs {:?} for a {rows}-row bucket",
+                q.dims()
+            )));
+        }
+        let Some(ring) = self.ring.as_ref() else {
+            note_gdn(Err(GdnRefusal::NoRing));
+            return Err(Error::Unsupported(
+                "DeltaNetCache::advance_tree_staged: requires a checkpoint ring".into(),
+            ));
+        };
+        let plan = plan_fused_tree_recurrence(q, k, v, g, beta, Some(&ring.ssm), rows);
+        note_gdn(plan);
+        if let Err(refusal) = plan {
+            return Err(Error::Unsupported(format!(
+                "DeltaNetCache::advance_tree_staged: {}",
+                refusal.label()
+            )));
+        }
+        let read = positions.ring_read()?;
+        let state = candle_quant_kernels::GatedDeltaState::Slot {
+            ring: &ring.ssm,
+            index: &read,
+        };
+        let y = candle_quant_kernels::gdn_tree_recurrence(q, k, v, g, beta, parents, state)?;
+        dws.k.slice_set(&k.contiguous()?, 1, 0)?;
+        dws.v.slice_set(&v.contiguous()?, 1, 0)?;
+        dws.g.slice_set(&g.contiguous()?, 1, 0)?;
+        dws.beta.slice_set(&beta.contiguous()?, 1, 0)?;
+        Ok(y)
+    }
+
+    /// Attach compact rank-1 tree replay metadata populated inside `dws` during a staged or
+    /// CUDA-graph-replayed tree forward, narrowed to `windows.len()` active tree rows.
+    pub fn attach_tree_replay(
+        &mut self,
+        dws: &DeltaTreeWorkspace,
+        windows: Vec<Vec<u32>>,
+    ) -> Result<()> {
+        if self.offset > 0 && self.ssm_state.is_none() {
+            return Err(Error::Msg(format!(
+                "DeltaNetCache::attach_tree_replay: the live state at position {} was lost; \
+                 reset the cache first",
+                self.offset
+            )));
+        }
+        let active_rows = windows.len();
+        if active_rows == 0 || active_rows > dws.max_rows {
+            return Err(Error::Msg(format!(
+                "DeltaNetCache::attach_tree_replay: active_rows={active_rows} outside 1..={}",
+                dws.max_rows
+            )));
+        }
+        self.tree = Some(TreeStates {
+            cat: dws.cat.narrow(1, 0, dws.k_tail + active_rows)?,
+            windows,
+            k: dws.k.narrow(1, 0, active_rows)?,
+            v: dws.v.narrow(1, 0, active_rows)?,
+            g: dws.g.narrow(1, 0, active_rows)?,
+            beta: dws.beta.narrow(1, 0, active_rows)?,
+            state_dtype: self.ssm_state.as_ref().map_or(DType::F32, Tensor::dtype),
+        });
+        Ok(())
+    }
+
     /// Keep the tree branch `path` (rows from the anchor) of the last tree forward (feature
-    /// SW-F328): each kept row's conv tail and recurrent state are committed as a linear step of
-    /// one token would commit them — written into the ring slot of its position, the live state
-    /// a view of the newest — so the cache equals a linear decode of the branch, rollback window
-    /// included.
+    /// SW-F328 / SW-F391): replays the kept branch's compact rank-1 vectors `(k, v, g, beta)` and
+    /// conv tails onto the live state — via a single [`candle_quant_kernels::gated_delta_step`]
+    /// dispatch into the checkpoint ring on CUDA when served, else the op-chain recurrence — so
+    /// the cache equals a linear decode of the branch, rollback window included.
     pub fn commit_tree(&mut self, path: &[usize]) -> Result<()> {
         let tree = self.tree.take().ok_or_else(|| {
             Error::Msg("DeltaNetCache::commit_tree: no tree forward to keep a branch of".into())
         })?;
+        if path.is_empty() {
+            return Ok(());
+        }
+        let dev = tree.cat.device();
+        let m = path.len();
+        for &row in path {
+            if row >= tree.windows.len() {
+                return Err(Error::Msg(format!(
+                    "DeltaNetCache::commit_tree: row {row} out of range (rows={})",
+                    tree.windows.len()
+                )));
+            }
+        }
+        let mut convs = Vec::with_capacity(m);
         for &row in path {
             let taps = &tree.windows[row];
-            let tail = Tensor::from_slice(&taps[1..], taps.len() - 1, tree.cat.device())?;
-            let conv = tree.cat.index_select(&tail, 1)?;
-            self.update(conv, tree.states[row].clone(), 1)?;
+            let tail = Tensor::from_slice(&taps[1..], taps.len() - 1, dev)?;
+            convs.push(tree.cat.index_select(&tail, 1)?.contiguous()?);
+        }
+        let path_u32: Vec<u32> = path.iter().map(|&r| r as u32).collect();
+        let pidx = Tensor::from_vec(path_u32, m, dev)?;
+        let kp = tree.k.index_select(&pidx, 1)?.contiguous()?;
+        let vp = tree.v.index_select(&pidx, 1)?.contiguous()?;
+        let gp = tree.g.index_select(&pidx, 1)?.contiguous()?;
+        let betap = tree.beta.index_select(&pidx, 1)?.contiguous()?;
+
+        self.preallocate()?;
+        let offset = self.offset;
+        let next = offset + m as i32;
+        let can_fuse_ring = match self.ring.as_ref() {
+            Some(ring) => {
+                let first_write = m.saturating_sub(ring.slots);
+                !runs_chunked(first_write.min(m), dev)
+                    && kp.dtype() == DType::F32
+                    && vp.dtype() == DType::F32
+                    && gp.dtype() == DType::F32
+                    && betap.dtype() == DType::F32
+                    && tree.state_dtype == DType::F32
+                    && plan_fused_step(&kp, &ring.ssm, &gp).is_ok()
+            }
+            None => false,
+        };
+        if can_fuse_ring {
+            let clobbers_live;
+            let run = {
+                let ring = self.ring.as_mut().expect("checked ring");
+                let slots = ring.slots;
+                clobbers_live = m >= slots;
+                let first_write = m.saturating_sub(slots);
+                ring.lo = ring.lo.max(offset + m.min(slots) as i32 + 1 - slots as i32);
+                (|| -> Result<(Tensor, Tensor)> {
+                    for (ti, conv) in convs.iter().enumerate().skip(first_write) {
+                        ring.write_conv(offset + ti as i32 + 1, conv)?;
+                    }
+                    let write_slots: Vec<u32> = (0..m)
+                        .map(|ti| ring.slot(offset + ti as i32 + 1) as u32)
+                        .collect();
+                    let write = Tensor::from_vec(write_slots, m, ring.ssm.device())?;
+                    let state = match self.ssm_state.as_ref() {
+                        Some(live) if offset > 0 => {
+                            candle_quant_kernels::GatedDeltaState::Tensor(live)
+                        }
+                        _ => candle_quant_kernels::GatedDeltaState::Zero,
+                    };
+                    let _y = candle_quant_kernels::gated_delta_step(
+                        &kp,
+                        &kp,
+                        &vp,
+                        &gp,
+                        &betap,
+                        state,
+                        candle_quant_kernels::GatedDeltaRing {
+                            ssm: &ring.ssm,
+                            write: &write,
+                            first_write,
+                        },
+                    )?;
+                    ring.views(next)
+                })()
+            };
+            let (conv_state, ssm_state) = match run {
+                Ok(views) => views,
+                Err(e) => {
+                    if clobbers_live {
+                        self.conv_state = None;
+                        self.ssm_state = None;
+                    }
+                    return Err(e);
+                }
+            };
+            let ring = self.ring.as_mut().expect("checked ring");
+            ring.lo = ring.lo.max(next + 1 - ring.slots as i32).max(1);
+            self.conv_state = Some(conv_state);
+            self.ssm_state = Some(ssm_state);
+            self.offset = next;
+            return Ok(());
+        }
+
+        let start_state = self
+            .ssm_state
+            .as_ref()
+            .filter(|_| self.offset > 0)
+            .map(|s| {
+                if s.dtype() != kp.dtype() {
+                    s.to_dtype(kp.dtype())
+                } else {
+                    Ok(s.clone())
+                }
+            })
+            .transpose()?;
+        let first_write = self
+            .ring
+            .as_ref()
+            .map_or(m.saturating_sub(1), |r| m.saturating_sub(r.slots));
+        let mut post_states: Vec<(usize, Tensor)> = Vec::with_capacity(m - first_write);
+        let (_, _) = gated_delta_recurrence_with_sink(
+            &kp,
+            &kp,
+            &vp,
+            &gp,
+            &betap,
+            start_state.as_ref(),
+            first_write,
+            &mut |ti, state| {
+                let s = if state.dtype() != tree.state_dtype {
+                    state.to_dtype(tree.state_dtype)?
+                } else {
+                    state.clone()
+                };
+                post_states.push((ti, s));
+                Ok(())
+            },
+        )?;
+        if let Some(ring) = self.ring.as_mut() {
+            let slots = ring.slots;
+            let clobbers_live = m >= slots;
+            ring.lo = ring.lo.max(offset + m.min(slots) as i32 + 1 - slots as i32);
+            for (ti, s) in post_states {
+                if let Err(e) = ring.write(offset + ti as i32 + 1, &convs[ti], &s) {
+                    if clobbers_live {
+                        self.conv_state = None;
+                        self.ssm_state = None;
+                    }
+                    return Err(e);
+                }
+            }
+            ring.lo = ring.lo.max(next + 1 - slots as i32).max(1);
+            let (c, s) = ring.views(next)?;
+            self.conv_state = Some(c);
+            self.ssm_state = Some(s);
+            self.offset = next;
+        } else {
+            let (_, final_s) = post_states.pop().expect("m >= 1 produces final state");
+            let last_conv = convs.pop().expect("m >= 1 produces final conv");
+            self.conv_state = Some(last_conv);
+            self.ssm_state = Some(final_s);
+            self.offset = next;
         }
         Ok(())
     }
 
-    /// Drop a tree forward's per-row states, keeping the live state (feature SW-F328).
+    /// Drop a tree forward's compact replay metadata, keeping the live state (feature SW-F328).
     pub fn abort_tree(&mut self) {
         self.tree = None;
     }
 
-    /// Bytes a pending tree forward holds (its conv input and per-row states).
+    /// Bytes a pending tree forward holds (its conv input and compact rank-1 replay vectors).
     pub fn tree_bytes(&self) -> usize {
         self.tree.as_ref().map_or(0, |t| {
-            t.states.iter().fold(tensor_bytes(&t.cat), |acc, s| {
-                acc.saturating_add(tensor_bytes(s))
-            })
+            tensor_bytes(&t.cat)
+                .saturating_add(tensor_bytes(&t.k))
+                .saturating_add(tensor_bytes(&t.v))
+                .saturating_add(tensor_bytes(&t.g))
+                .saturating_add(tensor_bytes(&t.beta))
         })
     }
 
@@ -4195,6 +4708,281 @@ mod tests {
                 let (conv, ssm) = one.captured(b as i32).expect("captured boundary");
                 assert_eq!(host(conv), conv_b, "b={b}: conv tail");
                 close(&host(ssm), &ssm_b, &format!("a={a} b={b} t={t}: ssm"));
+            }
+        }
+    }
+
+    /// SW-7354 AC2: compact rank-1 tree replay across all 48 GatedDeltaNet layers of a 27B hybrid
+    /// retains `(cat, k, v, g, beta)` instead of `[R, Hv, Dv, Dk]` SSM states per layer, shrinking
+    /// tree state retention by >50× (under 50 MiB instead of >2.3 GiB).
+    #[test]
+    fn compact_tree_replay_bytes_stays_bounded() {
+        let per_layer_compact = DeltaTreeWorkspace::compact_tree_replay_bytes(
+            3,
+            10_240,
+            DType::BF16,
+            16,
+            128,
+            48,
+            128,
+            17,
+        );
+        let total_48_layers = per_layer_compact * 48;
+        let naive_full_states_48 = 48usize * 17 * 48 * 128 * 128 * 4;
+        assert!(
+            total_48_layers < 64 * 1024 * 1024,
+            "48-layer compact tree replay ({total_48_layers} B) must stay below 64 MiB"
+        );
+        assert!(
+            naive_full_states_48 > 2 * 1024 * 1024 * 1024,
+            "naive replication baseline sanity check: {naive_full_states_48}"
+        );
+        assert!(
+            !tree_verify_serves_layer(&Device::Cpu, 4, 128, 17),
+            "CPU device is refused cleanly by fused GDN tree planner"
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU parity: run on the CUDA box / exhaustive suite"]
+    fn single_dispatch_gdn_tree_kernel_matches_sequential_branch_replay() {
+        use crate::primitives::fused::fused_policy_guard;
+
+        let Ok(device) = crate::device::new_cuda_for_test() else {
+            eprintln!("skipped: no CUDA device");
+            return;
+        };
+        if candle_quant_kernels::gdn_tree_available(&device).is_err() {
+            eprintln!("skipped: the gdn_tree kernel does not compile here");
+            return;
+        }
+        let _policy = fused_policy_guard(Some(true));
+
+        let mut tree = core_llm::DraftTree::new();
+        let b1 = tree.push(0, 1, None).unwrap(); // row 1
+        let b2 = tree.push(0, 2, None).unwrap(); // row 2
+        let c11 = tree.push(b1, 3, None).unwrap(); // row 3
+        let _ = tree.push(b1, 4, None).unwrap(); // row 4
+        let c21 = tree.push(b2, 5, None).unwrap(); // row 5
+        let _ = tree.push(b2, 6, None).unwrap(); // row 6
+        let d111 = tree.push(c11, 7, None).unwrap(); // row 7
+        let _ = tree.push(c11, 8, None).unwrap(); // row 8
+        let _ = tree.push(d111, 9, None).unwrap(); // row 9
+        let e1111 = tree.push(d111, 10, None).unwrap(); // row 10
+        let _ = tree.push(c21, 11, None).unwrap(); // row 11
+        let _ = tree.push(b1, 12, None).unwrap(); // row 12
+        let _ = tree.push(b2, 13, None).unwrap(); // row 13
+        let _ = tree.push(0, 14, None).unwrap(); // row 14
+        let _ = tree.push(c21, 15, None).unwrap(); // row 15
+        let _ = tree.push(d111, 16, None).unwrap(); // row 16
+        assert_eq!(tree.rows(), 17);
+        let plan = TreePlan::new(&tree);
+        let k_size = 4usize;
+        let windows = tree_conv_windows(&plan, k_size);
+        let parents_t = tree_parents_tensor(&plan, &device).unwrap();
+
+        for dk in [32usize, 64, 128] {
+            let (b, hk, hv, dv) = (1usize, 2usize, 6usize, 16usize);
+            let conv_dim = 2 * hk * dk + hv * dv;
+            let rows = plan.rows();
+            let mut seed = 0x7354_c0de_u32 ^ dk as u32;
+            let mut sample = |n: usize, scale: f32, bias: f32| -> Vec<f32> {
+                (0..n)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        bias + ((seed % 20001) as f32 / 10000.0 - 1.0) * scale
+                    })
+                    .collect()
+            };
+            let pre = 3usize;
+            let total = pre + rows;
+            let q = Tensor::from_vec(
+                sample(total * hk * dk, 0.1, 0.0),
+                (b, total, hk, dk),
+                &device,
+            )
+            .unwrap();
+            let k = Tensor::from_vec(
+                sample(total * hk * dk, 0.1, 0.0),
+                (b, total, hk, dk),
+                &device,
+            )
+            .unwrap();
+            let v = Tensor::from_vec(
+                sample(total * hv * dv, 0.2, 0.0),
+                (b, total, hv, dv),
+                &device,
+            )
+            .unwrap();
+            let g =
+                Tensor::from_vec(sample(total * hv, 0.04, 0.95), (b, total, hv), &device).unwrap();
+            let beta =
+                Tensor::from_vec(sample(total * hv, 0.3, 0.5), (b, total, hv), &device).unwrap();
+            let x = Tensor::from_vec(
+                sample(total * conv_dim, 0.2, 0.0),
+                (b, total, conv_dim),
+                &device,
+            )
+            .unwrap();
+            let weight = Tensor::from_vec(
+                sample(conv_dim * k_size, 0.2, 0.0),
+                (conv_dim, k_size),
+                &device,
+            )
+            .unwrap();
+
+            let q_tree = q.narrow(1, pre, rows).unwrap().contiguous().unwrap();
+            let k_tree = k.narrow(1, pre, rows).unwrap().contiguous().unwrap();
+            let v_tree = v.narrow(1, pre, rows).unwrap().contiguous().unwrap();
+            let g_tree = g.narrow(1, pre, rows).unwrap().contiguous().unwrap();
+            let beta_tree = beta.narrow(1, pre, rows).unwrap().contiguous().unwrap();
+            let x_tree = x.narrow(1, pre, rows).unwrap().contiguous().unwrap();
+
+            let spec = RingSpec {
+                slots: 12,
+                conv_dims: (1, k_size - 1, conv_dim),
+                conv_dtype: DType::F32,
+                ssm_dims: (1, hv, dv, dk),
+                ssm_dtype: DType::F32,
+                device: device.clone(),
+            };
+            for target_row in [0usize, c21, e1111] {
+                let path = tree.path(target_row);
+                // 1. Eager single-dispatch tree forward + compact commit_tree.
+                let mut tree_cache = DeltaNetCache::with_ring(spec.clone()).unwrap();
+                let pre_conv0 =
+                    Tensor::zeros((1, k_size - 1, conv_dim), DType::F32, &device).unwrap();
+                let (_, pre_trace) = causal_depthwise_conv_traced(
+                    &x.narrow(1, 0, pre).unwrap(),
+                    &weight,
+                    &pre_conv0,
+                )
+                .unwrap();
+                tree_cache
+                    .advance(
+                        &pre_trace,
+                        &q.narrow(1, 0, pre).unwrap(),
+                        &k.narrow(1, 0, pre).unwrap(),
+                        &v.narrow(1, 0, pre).unwrap(),
+                        &g.narrow(1, 0, pre).unwrap(),
+                        &beta.narrow(1, 0, pre).unwrap(),
+                    )
+                    .unwrap();
+                let conv_state = tree_cache.conv_state().unwrap().clone();
+                let (conv_fused, cat_fused) =
+                    tree_depthwise_conv_for_plan(&x_tree, &weight, &conv_state, &plan, &windows)
+                        .unwrap();
+                let (conv_ref, _) =
+                    tree_depthwise_conv(&x_tree, &weight, &conv_state, &windows).unwrap();
+                assert!(max_abs_diff(&host(&conv_fused), &host(&conv_ref)) < 1e-5);
+                let y_tree = tree_cache
+                    .advance_tree(
+                        &plan,
+                        cat_fused,
+                        windows.clone(),
+                        &q_tree,
+                        &k_tree,
+                        &v_tree,
+                        &g_tree,
+                        &beta_tree,
+                    )
+                    .unwrap();
+                assert!(
+                    tree_cache.tree_bytes() < rows * hv * dv * dk * 4,
+                    "compact tree retention must be below full state replication"
+                );
+                tree_cache.commit_tree(&path).unwrap();
+
+                // 2. Staged workspace path (`DeltaTreeWorkspace` + `DevicePositions`).
+                let mut staged_cache = DeltaNetCache::with_ring(spec.clone()).unwrap();
+                staged_cache
+                    .advance(
+                        &pre_trace,
+                        &q.narrow(1, 0, pre).unwrap(),
+                        &k.narrow(1, 0, pre).unwrap(),
+                        &v.narrow(1, 0, pre).unwrap(),
+                        &g.narrow(1, 0, pre).unwrap(),
+                        &beta.narrow(1, 0, pre).unwrap(),
+                    )
+                    .unwrap();
+                let dws = DeltaTreeWorkspace::new(
+                    k_size,
+                    conv_dim,
+                    DType::F32,
+                    hk,
+                    dk,
+                    hv,
+                    dv,
+                    rows,
+                    &device,
+                )
+                .unwrap();
+                let dpos = DevicePositions::new(&device).unwrap();
+                dpos.stage(pre as i32, 0, Some(spec.slots)).unwrap();
+                let (cat_slot, conv_out_slot) = dws.conv_views(rows).unwrap();
+                let live_conv = staged_cache.live_conv_state(Some(&dpos)).unwrap().unwrap();
+                candle_quant_kernels::gdn_tree_conv_silu_into(
+                    &live_conv,
+                    &x_tree,
+                    &weight,
+                    &parents_t,
+                    &cat_slot,
+                    &conv_out_slot,
+                )
+                .unwrap();
+                let y_staged = staged_cache
+                    .advance_tree_staged(
+                        &parents_t, &dpos, &dws, &q_tree, &k_tree, &v_tree, &g_tree, &beta_tree,
+                    )
+                    .unwrap();
+                staged_cache
+                    .attach_tree_replay(&dws, windows.clone())
+                    .unwrap();
+                staged_cache.commit_tree(&path).unwrap();
+
+                // 3. Linear branch reference.
+                let mut linear = DeltaNetCache::with_ring(spec.clone()).unwrap();
+                linear
+                    .advance(
+                        &pre_trace,
+                        &q.narrow(1, 0, pre).unwrap(),
+                        &k.narrow(1, 0, pre).unwrap(),
+                        &v.narrow(1, 0, pre).unwrap(),
+                        &g.narrow(1, 0, pre).unwrap(),
+                        &beta.narrow(1, 0, pre).unwrap(),
+                    )
+                    .unwrap();
+                let p_idx: Vec<u32> = path.iter().map(|&r| r as u32).collect();
+                let pidx = Tensor::from_vec(p_idx, path.len(), &device).unwrap();
+                let pick = |t: &Tensor| t.index_select(&pidx, 1).unwrap().contiguous().unwrap();
+                let lin_cs = linear.conv_state().unwrap().clone();
+                let (_, branch_trace) =
+                    causal_depthwise_conv_traced(&pick(&x_tree), &weight, &lin_cs).unwrap();
+                let y_lin = linear
+                    .advance(
+                        &branch_trace,
+                        &pick(&q_tree),
+                        &pick(&k_tree),
+                        &pick(&v_tree),
+                        &pick(&g_tree),
+                        &pick(&beta_tree),
+                    )
+                    .unwrap();
+
+                let y_tree_path = pick(&y_tree);
+                let y_staged_path = pick(&y_staged);
+                assert!(max_abs_diff(&host(&y_tree_path), &host(&y_lin)) < 1e-5);
+                assert!(max_abs_diff(&host(&y_staged_path), &host(&y_lin)) < 1e-5);
+                let (tc, ts) = live(&tree_cache).unwrap();
+                let (sc, ss) = live(&staged_cache).unwrap();
+                let (lc, ls) = live(&linear).unwrap();
+                assert!(max_abs_diff(&tc, &lc) < 1e-5 && max_abs_diff(&ts, &ls) < 1e-5);
+                assert!(max_abs_diff(&sc, &lc) < 1e-5 && max_abs_diff(&ss, &ls) < 1e-5);
+                assert_eq!(tree_cache.restorable(), linear.restorable());
+                assert_eq!(staged_cache.restorable(), linear.restorable());
             }
         }
     }

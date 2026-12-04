@@ -37,7 +37,7 @@ use crate::primitives::attention::{sdpa_capped, AttnMask};
 use crate::primitives::gated_delta::compute_g;
 use crate::primitives::gated_delta::{
     causal_depthwise_conv_traced, causal_depthwise_conv_traced_f32_accum, gated_delta_recurrence,
-    prepare_gdn_recurrence_inputs, rms_norm_gated, tree_conv_windows, tree_depthwise_conv,
+    prepare_gdn_recurrence_inputs, rms_norm_gated, tree_conv_windows, tree_depthwise_conv_for_plan,
     ConvTrace, DeltaNetCache, TreePlan,
 };
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache};
@@ -127,9 +127,10 @@ impl PrecisionProfile {
         x: &Array,
         weight: &Array,
         state: &Array,
+        plan: &TreePlan,
         windows: &[Vec<i32>],
     ) -> Result<(Array, Array)> {
-        tree_depthwise_conv(x, weight, state, windows, self == Self::MossFrozenHf)
+        tree_depthwise_conv_for_plan(x, weight, state, plan, windows, self == Self::MossFrozenHf)
     }
 
     fn silu(self, x: &Array) -> Result<Array> {
@@ -1431,6 +1432,7 @@ impl GatedDeltaNet {
                     &mixed,
                     &self.conv_weight,
                     &conv_state,
+                    plan,
                     &windows,
                 )?;
                 (out, Err((cat, windows)))
@@ -2502,14 +2504,14 @@ impl Qwen35Cache {
     /// cache a linear decode of the branch would have left (feature SW-F328).
     pub fn commit_tree(&mut self, base: i32, path: &[usize]) -> Result<()> {
         let rows: Vec<i32> = path.iter().map(|&r| r as i32).collect();
-        let last = *path
-            .last()
-            .ok_or_else(|| Error::Msg("commit_tree: empty path".into()))?;
+        if path.is_empty() {
+            return Err(Error::Msg("commit_tree: empty path".into()));
+        }
         let mut kept = Vec::new();
         for l in &mut self.layers {
             match l {
                 Qwen35LayerCache::Delta(c) => {
-                    c.commit_tree(last, rows.len() as i32)?;
+                    c.commit_tree(path)?;
                     if let Some((conv, ssm)) = c.live_state() {
                         kept.extend([conv.clone(), ssm.clone()]);
                     }
@@ -3666,6 +3668,40 @@ impl Qwen35Model {
         linear
             .checked_mul(states)?
             .checked_mul(ssm_bytes.checked_add(conv_bytes)?)
+    }
+
+    /// Bytes retained per active tree verification pass for compact branch replay (`SW-7354`):
+    /// per linear layer, `[K - 1 + tree_rows + 1, conv_dim]` conv input + `(k, v, g, beta)`
+    /// rank-1 vectors for `tree_rows + 1` physical rows (`~47 MiB` on 27B at `tree_rows = 16`,
+    /// replacing `~2.45 GiB` of `[R, Hv, Dv, Dk]` SSM states). `None` on overflow.
+    pub fn tree_replay_bytes(&self, tree_rows: usize) -> Option<u64> {
+        let c = &self.cfg;
+        let n = |v: i32| u64::try_from(v).ok();
+        let linear = u64::try_from(self.linear_layers()).ok()?;
+        let rows = u64::try_from(tree_rows).ok()?.checked_add(1)?;
+        let hk = n(c.linear_num_key_heads)?;
+        let dk = n(c.linear_key_head_dim)?;
+        let hv = n(c.linear_num_value_heads)?;
+        let dv = n(c.linear_value_head_dim)?;
+        let conv_tail = n(c.linear_conv_kernel_dim.max(1) - 1)?;
+        let conv_dim = hk
+            .checked_mul(dk)?
+            .checked_mul(2)?
+            .checked_add(hv.checked_mul(dv)?)?;
+        let conv_elem = crate::primitives::nn::dtype_bytes(self.compute_dtype());
+        let cat_bytes = conv_tail
+            .checked_add(rows)?
+            .checked_mul(conv_dim)?
+            .checked_mul(conv_elem)?;
+        let k_bytes = rows.checked_mul(hk)?.checked_mul(dk)?.checked_mul(4)?;
+        let v_bytes = rows.checked_mul(hv)?.checked_mul(dv)?.checked_mul(4)?;
+        let gates_bytes = rows.checked_mul(hv)?.checked_mul(8)?; // g + beta (f32 each)
+        linear.checked_mul(
+            cat_bytes
+                .checked_add(k_bytes)?
+                .checked_add(v_bytes)?
+                .checked_add(gates_bytes)?,
+        )
     }
 
     /// Batched forward over `[B, S]` token ids with independent per-sequence [`Qwen35Cache`]s and

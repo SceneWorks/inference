@@ -656,3 +656,15 @@ fn vocabulary_sized_sibling_sampling_merges_and_normalizes() {
         "resampled {token}, expected ~{expected}"
     );
 }
+
+#[test]
+fn tree_graph_bucket_maps_candidate_counts_to_8_or_16() {
+    assert_eq!(select_tree_graph_bucket(0), None);
+    for c in 1..=8 {
+        assert_eq!(select_tree_graph_bucket(c), Some(8), "candidates={c}");
+    }
+    for c in 9..=16 {
+        assert_eq!(select_tree_graph_bucket(c), Some(16), "candidates={c}");
+    }
+    assert_eq!(select_tree_graph_bucket(17), None);
+}

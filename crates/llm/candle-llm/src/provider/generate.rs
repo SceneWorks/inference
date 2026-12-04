@@ -737,7 +737,7 @@ impl LlamaProvider {
                 vision_workspace,
             )
             .and_then(|bytes| {
-                bytes.checked_add(tree_request_bytes(
+                let mut total = bytes.checked_add(tree_request_bytes(
                     &self.model,
                     admission_route.proposer(),
                     admission_route.drafts(),
@@ -745,7 +745,39 @@ impl LlamaProvider {
                     admitted_prompt,
                     req.max_new_tokens,
                     self.tree_tap_width(admission_route.proposer()),
-                )?)
+                )?)?;
+                if cuda_graphs_on && tree_rows > 0 && admission_route.proposer().builds_trees() {
+                    if let Decoder::Qwen35(qwen35) = &self.model {
+                        let reach = u64::try_from(admitted_prompt)
+                            .ok()?
+                            .checked_add(u64::from(req.max_new_tokens))?
+                            .checked_add(u64::from(admission_route.drafts()))?;
+                        let geometry = self
+                            .model
+                            .step_memory_geometry(admission_route.drafts() as usize);
+                        let tap_w = self.tree_tap_width(admission_route.proposer());
+                        let hidden_row = if tap_w > 0 {
+                            tap_w
+                        } else {
+                            geometry.hidden_size
+                        };
+                        let tree_graphs = crate::decode::graph_workspace_tree_admission_bytes(
+                            &geometry, reach, hidden_row, tree_rows,
+                        )?;
+                        let replay_already =
+                            u64::try_from(qwen35.tree_replay_bytes(1 + tree_rows)).ok()?;
+                        let workspace_full = u64::try_from(
+                            qwen35
+                                .tree_graph_workspace_estimate_bytes(usize::try_from(reach).ok()?),
+                        )
+                        .ok()?;
+                        let workspace_delta = workspace_full.saturating_sub(replay_already);
+                        total = total
+                            .checked_add(tree_graphs)?
+                            .checked_add(workspace_delta)?;
+                    }
+                }
+                Some(total)
             })
             .ok_or_else(|| CoreError::InvalidRequest("request memory estimate overflow".into()))?;
         // The cross-turn prefix cache (sc-24437 / SW-F356 / SW-7357) serves text routes and the

@@ -1068,8 +1068,12 @@ fn linear_requests_and_one_branch_trees_keep_the_linear_path() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::engine::tree_tests::linear_requests_and_one_branch_trees_keep_the_linear_path");
 }
 
-fn check_graphs<M: StepModel>(name: &str, model: &M, vocab: i32) {
-    let runner = GraphRunner::new(model);
+fn check_graphs<M: StepModel>(name: &str, model: &M, vocab: i32, disable_tree_graphs: bool) {
+    let runner = if disable_tree_graphs {
+        GraphRunner::new(model).without_tree_graphs()
+    } else {
+        GraphRunner::new(model)
+    };
     // One tree step through the runner: counted eager with the tree reason, never a replay.
     let mut cache = prefilled(&runner);
     let base = cache.len();
@@ -1159,12 +1163,123 @@ fn check_graphs<M: StepModel>(name: &str, model: &M, vocab: i32) {
 #[ignore = "model inference; explicit model workflow only"]
 fn tree_steps_run_eager_through_the_graph_runner_with_the_reason_named() {
     let (_guard, device) = proof_device();
-    check_graphs("causal", &causal(&device), 24);
+    check_graphs("causal", &causal(&device), 24, false);
     let (_cfg, hybrid) = text_model_on(&device);
-    check_graphs("hybrid", &hybrid, 50);
+    check_graphs("hybrid", &hybrid, 50, true);
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::engine::tree_tests::tree_steps_run_eager_through_the_graph_runner_with_the_reason_named");
+}
+
+/// SW-F391 / SW-7354: Bucketed `[8, 16]` single-dispatch GDN tree verification on the hybrid
+/// (`Qwen35Model`) captures and replays CUDA graphs across both buckets on CUDA while declining
+/// cleanly to eager [`REASON_TREE_VERIFY`] on CPU, preserving exact greedy decode and logits parity.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn bucketed_tree_verify_captures_and_replays_cuda_graphs_on_hybrid() {
+    let (_guard, device) = proof_device();
+    let (_cfg, hybrid) = text_model_on(&device);
+    let runner = GraphRunner::new(&hybrid);
+    let tol = tol(&device);
+
+    let make_tree = |n: usize| {
+        let mut t = DraftTree::new();
+        for r in 0..n {
+            t.push(
+                if r < 2 { 0 } else { r - 1 },
+                ((r * 7 + 3) % 50) as i32,
+                None,
+            )
+            .unwrap();
+        }
+        t
+    };
+    let bucket_8 = make_tree(4);
+    let bucket_16 = make_tree(12);
+
+    let mut cache = runner.new_cache_for(PROMPT.len() + 96, 16).unwrap();
+    runner
+        .forward_step(&mut cache, StepRequest::last(&PROMPT).as_prefill())
+        .unwrap();
+    let mut tree_replayed_any = false;
+    for tree in [&bucket_8, &bucket_16] {
+        for step in 0..5 {
+            let base = cache.len();
+            let before = graph_tally();
+            let out = runner
+                .forward_tree(
+                    &mut cache,
+                    &TreeVerify {
+                        tree,
+                        anchor: 5,
+                        want_hidden: false,
+                    },
+                )
+                .unwrap();
+            let tally = graph_tally().since(&before);
+            if tally.replayed > 0 {
+                tree_replayed_any = true;
+            }
+            assert_eq!(out.step.logits.dims(), [1, tree.rows(), 50]);
+
+            // Compare every active row against an independent ungraphed eager forward at the same state.
+            let mut ref_cache = cache.try_clone().unwrap();
+            ref_cache.abort_tree(base).unwrap();
+            let ref_out = hybrid
+                .forward_tree(
+                    &mut ref_cache,
+                    &TreeVerify {
+                        tree,
+                        anchor: 5,
+                        want_hidden: false,
+                    },
+                )
+                .unwrap();
+            let diff = max_diff(&host(&out.step.logits), &host(&ref_out.step.logits));
+            assert!(diff <= tol, "bucket tree logits diff {diff} > {tol}");
+            let commit_target = if step == 4 { tree.rows() - 1 } else { 1 };
+            cache.commit_tree(base, &tree.path(commit_target)).unwrap();
+        }
+    }
+    if device.is_cuda() {
+        assert!(
+            tree_replayed_any,
+            "CUDA hybrid must capture and replay bucketed tree CUDA graphs"
+        );
+        assert!(
+            runner.captured_graphs() >= 2,
+            "expected >= 2 bucketed tree CUDA graphs captured, got {}",
+            runner.captured_graphs()
+        );
+        assert_eq!(runner.refusal(), None);
+        assert!(runner.workspace().total_bytes() > 0);
+    } else {
+        assert!(!tree_replayed_any);
+    }
+
+    // End-to-end greedy engine equivalence with tree + linear interleaving.
+    let config = greedy(24);
+    let expected = plain(&hybrid, &config, None);
+    let run = tree_run(
+        &runner,
+        &mut TreeThenLinear {
+            noisy: NoisyTree {
+                rng: SplitMix64::new(0x7354),
+                vocab: 50,
+            },
+            passes: 0,
+        },
+        &config,
+        16,
+        None,
+    );
+    assert_eq!(run.output.tokens, expected.tokens);
+    if device.is_cuda() {
+        assert!(run.record.cuda_graphs.replayed > 0);
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::engine::tree_tests::bucketed_tree_verify_captures_and_replays_cuda_graphs_on_hybrid");
 }
 
 /// Tensor-free: every fixture shape is built through `core_llm`'s validating
