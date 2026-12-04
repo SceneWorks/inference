@@ -60,8 +60,8 @@ import numpy as np
 import psutil
 import torch
 import transformers
-from PIL import Image
 from tokenizers import Tokenizer
+from torchvision.io import ImageReadMode, decode_image
 from transformers import Qwen2VLImageProcessor, Qwen4MoeForConditionalGeneration
 from transformers.models.qwen4_moe import modeling_qwen4_moe
 
@@ -165,8 +165,7 @@ def reference(model, snapshot, conversation):
     if conversation["thinking"] != "off" or conversation["sampling"] != "greedy" or len(turn["images"]) != 1:
         raise SystemExit("the reference conversation must be greedy, without thinking, with one image")
     processor = Qwen2VLImageProcessor.from_pretrained(snapshot)
-    with Image.open(turn["images"][0]) as image:
-        processed = processor(images=[image.convert("RGB")], return_tensors="pt")
+    processed = processor(images=[decode_image(turn["images"][0], ImageReadMode.RGB)], return_tensors="pt")
     pixels, grid = processed["pixel_values"], processed["image_grid_thw"]
     tokenizer = Tokenizer.from_file(str(snapshot / "tokenizer-compat" / "tokenizer.json"))
     placeholders = int(grid.prod()) // processor.merge_size**2
