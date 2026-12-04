@@ -3034,6 +3034,9 @@ impl LlamaProvider {
         } else {
             None
         };
+        if requested.is_none() && modelopt_format.is_none() {
+            refuse_undeclared_blocks(dir, &cfg_value)?;
+        }
         let loop_model = core_llm::sensenova_loop::SenseNovaLoop::from_config(&cfg_value)
             .map_err(CoreError::Load)?;
         if loop_model.is_some() {
