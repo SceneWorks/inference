@@ -76,6 +76,14 @@ class ModelWorkflowRoutes(unittest.TestCase):
         self.assertIn("inputs.flux1_pair == 'eng4b-tier1'", proof['env']['MODEL_PROOF_SCRIPT'])
         self.assertIn("inputs.flux1_pair == 'eng4b-tier2'", proof['env']['MODEL_PROOF_SCRIPT'])
         self.assertIn("inputs.flux1_pair == 'eng4b-conditional-tier1'", proof['env']['MODEL_PROOF_SCRIPT'])
+        self.assertIn("inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'sga-dec1-pilots' && 'sga_dec1_pilot_comparison.py'",
+                      proof['env']['MODEL_PROOF_SCRIPT'])
+        dec1_baseline = [step for step in proof['jobs']['prove']['steps']
+                         if step.get('with', {}).get('path') == 'sga-dec1-baseline']
+        self.assertEqual(len(dec1_baseline), 1)
+        self.assertEqual(dec1_baseline[0]['if'], "matrix.asset_setup == 'sga-dec1-pilot-comparison'")
+        self.assertEqual(dec1_baseline[0]['with']['ref'], '89c06f33a51d72ae7104db7cf2eacd80273e93a4')
+        self.assertIs(dec1_baseline[0]['with']['persist-credentials'], False)
         baselines = {step['if']: step['with']['ref'] for step in proof['jobs']['prove']['steps']
                      if step.get('with', {}).get('path') == 'flux1-baseline'}
         self.assertEqual(baselines, {
@@ -191,7 +199,8 @@ class ModelWorkflowRoutes(unittest.TestCase):
         self.assertEqual(source["with"]["ref"], "${{ github.sha }}")
         self.assertEqual(source["with"]["fetch-depth"],
                          "${{ matrix.paired_source && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py'"
-                         " || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py') && '128' || '1' }}")
+                         " || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py'"
+                         " || env.MODEL_PROOF_SCRIPT == 'sga_dec1_pilot_comparison.py') && '128' || '1' }}")
         self.assertIs(source["with"]["persist-credentials"], False)
         self.assertLess(steps.index(create), steps.index(source))
         self.assertEqual(cleanup["if"], "always() && steps.fresh_checkout.outcome == 'success'")

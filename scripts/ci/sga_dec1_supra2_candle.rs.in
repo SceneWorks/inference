@@ -1,0 +1,203 @@
+// Installed only into disposable exact source checkouts by sga_dec1_pilot_comparison.py.
+use candle_gen::candle_core::{DType, Device, Tensor};
+#[cfg(feature = "cuda")]
+use candle_gen::candle_core::DeviceLocation;
+use candle_gen::gen_core::{CancelFlag, Progress};
+use candle_gen_supra2::sampling::{self, ContextBatch};
+use candle_gen_supra2::SupraDit;
+use gen_core_checkpoint::supra2::Supra2Config;
+use serde_json::json;
+#[cfg(feature = "cuda")]
+use std::fs;
+use std::{collections::HashMap, env, path::{Path, PathBuf}, time::Instant};
+
+type ProofResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const SEED: u64 = 2026_1201;
+const STEPS: u32 = 8;
+const GUIDANCE: f32 = 3.0;
+
+// __SGA_DEC1_COMMON__
+
+// __SGA_CUDA_RECEIPT__
+
+fn pilot_config() -> Supra2Config {
+    Supra2Config {
+        latent_channels: 4,
+        latent_size: 64,
+        patch: 2,
+        d_model: 1152,
+        depth: 24,
+        num_heads: 16,
+        mlp_hidden: 4608,
+        ctx_dim: 768,
+        ctx_len: 120,
+        freq_dim: 256,
+    }
+}
+
+fn pilot_device() -> ProofResult<(Device, &'static str)> {
+    #[cfg(feature = "cuda")]
+    {
+        let device = Device::new_cuda(0)?;
+        assert_eq!(device.location(), DeviceLocation::Cuda { gpu_id: 0 });
+        Ok((device, "candle-cuda:0"))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        Ok((Device::Cpu, "candle-cpu"))
+    }
+}
+
+fn main() -> ProofResult<()> {
+    let cfg = pilot_config();
+    let param_count = cfg.parameter_count();
+    let backend = if cfg!(feature = "cuda") {
+        "candle-cuda"
+    } else {
+        "candle-cpu"
+    };
+    let plan = json!({
+        "profile": "supra2",
+        "backend": backend,
+        "config": {
+            "latent_channels": cfg.latent_channels,
+            "latent_size": cfg.latent_size,
+            "patch": cfg.patch,
+            "d_model": cfg.d_model,
+            "depth": cfg.depth,
+            "num_heads": cfg.num_heads,
+            "mlp_hidden": cfg.mlp_hidden,
+            "ctx_dim": cfg.ctx_dim,
+            "ctx_len": cfg.ctx_len,
+            "freq_dim": cfg.freq_dim,
+        },
+        "steps": STEPS,
+        "guidance_bits": GUIDANCE.to_bits(),
+        "seed": SEED,
+        "param_count": param_count,
+    });
+    match env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => (),
+        [flag] if flag == "--preflight" => {
+            println!("SGA_DEC1_PILOT_PREFLIGHT {plan}");
+            return Ok(());
+        }
+        _ => return Err("unknown sga-dec1 supra2 option".into()),
+    }
+
+    let output = PathBuf::from(env::var_os("PAIR_OUT").ok_or("missing proof output")?);
+    let (device, device_label) = pilot_device()?;
+    let init_start = Instant::now();
+
+    let mut weight_map = HashMap::new();
+    for (name, shape) in cfg.expected_tensors() {
+        let numel: usize = shape.iter().product();
+        let vals = fill_f32(&name, SEED, 0.02, 0.0, numel);
+        let tensor = Tensor::from_vec(vals, shape.as_slice(), &device)?;
+        weight_map.insert(name, tensor);
+    }
+    let dit = SupraDit::from_tensors(&weight_map, &cfg)?;
+    drop(weight_map);
+
+    let z0 = Tensor::from_vec(
+        fill_f32("input.z0", SEED, 1.0, 0.0, cfg.latent_numel()),
+        (1, cfg.latent_channels, cfg.latent_size, cfg.latent_size),
+        &device,
+    )?;
+    let cond_ctx = Tensor::from_vec(
+        fill_f32("input.cond_ctx", SEED, 0.5, 0.0, cfg.ctx_len * cfg.ctx_dim),
+        (1, cfg.ctx_len, cfg.ctx_dim),
+        &device,
+    )?;
+    let uncond_ctx = Tensor::from_vec(
+        fill_f32("input.uncond_ctx", SEED, 0.5, 0.0, cfg.ctx_len * cfg.ctx_dim),
+        (1, cfg.ctx_len, cfg.ctx_dim),
+        &device,
+    )?;
+    let mut cond_mask01 = vec![0.0f32; cfg.ctx_len];
+    cond_mask01[..77].fill(1.0);
+    let mut uncond_mask01 = vec![0.0f32; cfg.ctx_len];
+    uncond_mask01[0] = 1.0;
+    let cond_mask = SupraDit::additive_mask(&cond_mask01, 1, cfg.ctx_len, &device)?;
+    let uncond_mask = SupraDit::additive_mask(&uncond_mask01, 1, cfg.ctx_len, &device)?;
+    device.synchronize()?;
+    let init_seconds = init_start.elapsed().as_secs_f64();
+
+    let cond = ContextBatch {
+        context: &cond_ctx,
+        mask: &cond_mask,
+    };
+    let uncond = ContextBatch {
+        context: &uncond_ctx,
+        mask: &uncond_mask,
+    };
+    let cancel = CancelFlag::new();
+    let mut progress = Vec::with_capacity(STEPS as usize);
+    let mut step_host_seconds = Vec::with_capacity(STEPS as usize);
+
+    let e2e_start = Instant::now();
+    let denoise_start = Instant::now();
+    let mut prev_step = denoise_start;
+    let out = sampling::denoise(
+        &dit,
+        z0,
+        STEPS,
+        GUIDANCE,
+        cond,
+        Some(uncond),
+        &cancel,
+        &mut |event| {
+            if let Progress::Step { current, total } = event {
+                assert_eq!(total, STEPS);
+                progress.push(current);
+                let now = Instant::now();
+                step_host_seconds.push(now.duration_since(prev_step).as_secs_f64());
+                prev_step = now;
+            }
+        },
+    )?;
+    device.synchronize()?;
+    let denoise_seconds = denoise_start.elapsed().as_secs_f64();
+
+    assert_eq!(out.dtype(), DType::F32);
+    assert_eq!(
+        out.dims(),
+        [1, cfg.latent_channels, cfg.latent_size, cfg.latent_size]
+    );
+    let host_vals = out.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+    let output_sha256 = verify_and_hash_f32_slice(&host_vals, "supra2")?;
+    let end_to_end_seconds = e2e_start.elapsed().as_secs_f64();
+    let seconds_per_step = denoise_seconds / f64::from(STEPS);
+
+    assert_eq!(progress, (1..=STEPS).collect::<Vec<_>>());
+    let row = json!({
+        "plan": plan,
+        "sample": {
+            "dtype": "F32",
+            "device": device_label,
+            "output_shape": [1, cfg.latent_channels, cfg.latent_size, cfg.latent_size],
+            "output_numel": cfg.latent_numel(),
+        },
+        "progress": progress,
+        "output_sha256": output_sha256,
+        "timing": {
+            "seconds_per_step": seconds_per_step,
+            "end_to_end_seconds": end_to_end_seconds,
+        },
+        "diagnostics": {
+            "init_seconds": init_seconds,
+            "denoise_seconds": denoise_seconds,
+            "step_host_seconds": step_host_seconds,
+            "param_count": param_count,
+            "finite_checked": true,
+        },
+    });
+    write_result_atomic(&output, &row)?;
+    #[cfg(feature = "cuda")]
+    retain_cuda_pool(&output, &device)?;
+    #[cfg(not(feature = "cuda"))]
+    let _ = retain_cuda_pool;
+    println!("SGA_DEC1_PILOT_COMPLETE supra2");
+    Ok(())
+}
