@@ -109,7 +109,7 @@ HIDDEN, VOCAB, LAYERS, HEADS, KV_HEADS, HEAD_DIM = 32, 256, 2, 4, 2, 32
 TARGET_LAYER_IDS = [0, 2, 6]
 BLOCK, WINDOW, MASK = 8, 20, 249
 KERNEL, GROUP, RANK, TOP_K = 2, 16, 8, 4
-# MLX runs a draft in BF16. A seed counts only if no choice is closer than that can tell apart.
+# A seed counts only if rounding cannot change a choice.
 CLEAR_LEAD = 0.02
 
 
