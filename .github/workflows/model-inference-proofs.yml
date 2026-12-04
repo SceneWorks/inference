@@ -38,6 +38,7 @@ env:
     ${{ inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'scail2-plural-fit' && 'scail2_plural_fit.py'
     || inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'wan-curated-tier1' && 'wan_tier1_comparison.py'
     || inputs.flux1_pair == 'none' && contains(fromJSON('["mochi-svd-tier1","scail2-tier1"]'), fromJSON(inputs.request).selection) && 'video_tier1_comparison.py'
+    || inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'sga-dec1-pilots' && 'sga_dec1_pilot_comparison.py'
     || inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'sga-terminal-tier2' && 'sga_terminal_comparison.py'
     || inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'sga-adapter-tier1' && 'sga_adapter_comparison.py'
     || inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'flux1-asset-inventory' && 'flux1_conditional_asset_inventory.py'
@@ -61,8 +62,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           # Paired video proofs verify their migration base as an ancestor before building; the
-          # adapter and terminal pairs verify their exact ENG-4a ancestor with bounded history.
-          fetch-depth: ${{ (fromJSON(inputs.request).selection == 'wan-curated-tier1' || contains(fromJSON('["mochi-svd-tier1","scail2-tier1"]'), fromJSON(inputs.request).selection)) && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py') && '128' || '1' }}
+          # adapter, terminal and Dec 1 pilot pairs verify their exact ancestor with bounded history.
+          fetch-depth: ${{ (fromJSON(inputs.request).selection == 'wan-curated-tier1' || contains(fromJSON('["mochi-svd-tier1","scail2-tier1"]'), fromJSON(inputs.request).selection)) && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_dec1_pilot_comparison.py') && '128' || '1' }}
           persist-credentials: false
       - name: Install pinned uv on Linux
         if: runner.os == 'Linux'
@@ -147,7 +148,7 @@ jobs:
           path: ${{ env.MODEL_PROOF_CWD }}
           ref: ${{ github.sha }}
           # Paired video proofs verify their migration base as an ancestor before building.
-          fetch-depth: ${{ matrix.paired_source && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py') && '128' || '1' }}
+          fetch-depth: ${{ matrix.paired_source && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_dec1_pilot_comparison.py') && '128' || '1' }}
           persist-credentials: false
       - name: Own disposable Windows proof storage
         if: runner.os == 'Windows' && !matrix.fresh_source
@@ -192,6 +193,13 @@ jobs:
         with:
           ref: 481a982db44b58937c15c2d3f0cbf918b116d04d
           path: sga-terminal-baseline
+          persist-credentials: false
+      - name: Check out the exact Dec 1 pilot comparison baseline
+        if: matrix.asset_setup == 'sga-dec1-pilot-comparison'
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: 89c06f33a51d72ae7104db7cf2eacd80273e93a4
+          path: sga-dec1-baseline
           persist-credentials: false
       - name: Check out the merged ENG-4a engine for the FLUX.1 ENG-4b proof
         if: matrix.asset_setup == 'flux1-eng4b-comparison'
