@@ -2459,7 +2459,7 @@ impl Qwen35Cache {
     }
 
     /// The `(keys, values)` storage addresses of every static attention layer's buffers, in layer
-    /// order (see [`storage_address`](crate::primitives::storage_address)) — empty for a growing
+    /// order (see [`crate::primitives::storage_address`]) — empty for a growing
     /// cache. The pointer-stability gate (AC3) reads these across steps and rollbacks.
     pub fn static_kv_addresses(&self) -> Result<Vec<(usize, usize)>> {
         self.layers
@@ -2472,7 +2472,7 @@ impl Qwen35Cache {
     }
 
     /// The storage addresses of every linear layer's `(conv, ssm)` checkpoint ring, in layer
-    /// order (see [`storage_address`](crate::primitives::storage_address)) — empty for a cache
+    /// order (see [`crate::primitives::storage_address`]) — empty for a cache
     /// without rings or whose rings are not yet allocated. The pointer-stability gate reads these
     /// across verify steps and rollbacks; the CUDA-graph runner (S6) captures them.
     pub fn recurrent_ring_addresses(&self) -> Result<Vec<(usize, usize)>> {

@@ -337,7 +337,7 @@ impl TextLlm for LlamaProvider {
     ///   through [`crate::decode::generate_continuous`].
     /// - On [`Qwen35Model`] (`is_continuous_capable()`), text and multimodal image/video requests
     ///   (with JSON constraints, stop strings, tools, thinking, and `Speculative::Off | Auto`)
-    ///   batch through [`crate::decode::continuous::generate_continuous_qwen35_slots`] up to the
+    ///   batch through `crate::decode::continuous::generate_continuous_qwen35_slots` up to the
     ///   exact hybrid memory admission ceiling (clamping cleanly down to `B = 1` under tight
     ///   memory without OOM or job refusal).
     ///

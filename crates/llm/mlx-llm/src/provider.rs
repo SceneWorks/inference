@@ -3666,7 +3666,7 @@ impl TextLlm for LlamaProvider {
     ///   [`crate::decode::generate_continuous_kv`] with dense paged KV (`BatchedDecode`).
     /// - On [`Qwen35Model`] (`is_continuous_capable()`), text and multimodal image/video requests
     ///   (with JSON constraints, stop strings, tools, thinking, and `Speculative::Off | Auto`)
-    ///   run through [`crate::decode::continuous::generate_continuous_qwen35_slots`] up to the
+    ///   run through `crate::decode::continuous::generate_continuous_qwen35_slots` up to the
     ///   per-slot hybrid memory admission ceiling (clamping cleanly down to `B = 1` under tight
     ///   memory without refusal).
     ///

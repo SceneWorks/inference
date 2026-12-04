@@ -2072,7 +2072,7 @@ impl DeltaNetCache {
 
     /// Run the recurrence over a verify **tree** (feature SW-F328 / SW-F391): every row continues
     /// the state of its parent row (the live state for the anchor), so each row's state is the one
-    /// a linear decode of its branch reaches. When [`plan_fused_tree_recurrence`] succeeds (CUDA,
+    /// a linear decode of its branch reaches. When `plan_fused_tree_recurrence` succeeds (CUDA,
     /// `F32`, shared-memory-fitted `Dk` and rows), runs ONE [`candle_quant_kernels::gdn_tree_recurrence`]
     /// dispatch across all layers' warps with `0 B` global intermediate state allocation; otherwise
     /// steps level-by-level locally and drops per-row intermediate states before returning. Only
