@@ -4131,6 +4131,37 @@ mod cuda_tests {
             }
         }
 
+        // Past the attention budget, 12 tokens in groups of four: every query of every step
+        // leaves groups out, which moves one of its logits by at least 0.05.
+        let tokens: Vec<i32> = (0..64).map(|i| (i * 37 + 11) % 249).collect();
+        for dtype in [DType::F32, DType::BF16] {
+            let (model, _) = with_head(&device, dtype, 12);
+            for rows in [1, 4] {
+                let what = format!("qwen4 {dtype:?}, groups left out, {rows} tokens");
+                let runner = GraphRunner::new(&model);
+                let [mut cache, mut bare] = [(); 2].map(|()| model.new_cache_for(72, 4).unwrap());
+                for cache in [&mut cache, &mut bare] {
+                    let prompt = StepRequest::last(&tokens[..17]);
+                    model.forward_step(cache, prompt).unwrap();
+                }
+                let start = graph_tally();
+                for step in tokens[17..].chunks_exact(rows) {
+                    let at = bare.len();
+                    let request = || StepRequest::all(step);
+                    let graph = runner.forward_step(&mut cache, request()).unwrap();
+                    let eager = model.forward_step(&mut bare, request()).unwrap();
+                    let same = bit_identical(&graph.logits, &eager.logits).unwrap();
+                    assert!(same, "{what}: logits at {at}");
+                }
+                let tally = graph_tally().since(&start);
+                eprintln!("[runner] {what}: {}", tally.describe());
+                assert_eq!(tally.fallback_reason, None, "{what}");
+                assert_eq!(tally.captured, 1, "{what}");
+                // All but the one that warms up and the one that is captured.
+                assert_eq!(tally.replayed as usize, 47 / rows - 2, "{what}");
+            }
+        }
+
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::graph::cuda_tests::a_qwen4_step_replays_with_its_embedding_in_system_memory");
     }

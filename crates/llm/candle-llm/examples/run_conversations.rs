@@ -14,10 +14,11 @@
 //! a decode step ([`candle_llm::decode::step_profile`]).
 
 use candle_llm::decode::step_profile::{self, StepTiming};
+use candle_llm::primitives::MAX_DEVICE_STEP_TOKENS;
 use candle_llm::LlamaProvider;
 use core_llm::{
-    LoadSpec, Message, Role, Sampling, Speculative, SpeculativeProposer, TextLlm, TextLlmRequest,
-    ThinkingMode,
+    Error, LoadSpec, Message, Role, Sampling, Speculative, SpeculativeProposer, StreamEvent,
+    TextLlm, TextLlmRequest, ThinkingMode,
 };
 use core_llm_testkit::{run_reference_sequence, SequenceTrace};
 use serde_json::{json, Map};
@@ -173,8 +174,10 @@ const PROFILED_TOKENS: u32 = 96;
 /// one request, which an earlier one has put in memory: unprofiled as the model is served, then with
 /// each part timed as the host issues it, then with the device drained around each part. The next two
 /// each tell of something else, so a lookup table's rows are read from the disk, as in a first reply.
-/// The last repeat a request of about 34,000 tokens, the context and reply budget of the acceptance
-/// chat: a step at fixed addresses works over all of it.
+/// The "long context" passes repeat a request of about 34,000 tokens, the context and reply budget of
+/// the acceptance chat: a step at fixed addresses works over all of it. The "large reply budget"
+/// passes ask the short question again and allow the longest reply that the context and the card do, to
+/// within an eighth, and stop after [`PROFILED_TOKENS`].
 fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
     let provider = LlamaProvider::load(spec).map_err(|e| format!("load: {e}"))?;
     let context = provider.descriptor().capabilities.max_context_tokens;
@@ -208,6 +211,7 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
     let mtp = SpeculativeProposer::Mtp;
     let loaded = provider.descriptor().capabilities.proposer(mtp).is_some();
     let drafts = loaded.then_some(Speculative::proposer(mtp, 3));
+    let mut short_tokens = 0;
     for speculative in std::iter::once(Speculative::Off).chain(drafts) {
         // The first request compiles kernels, and the first of the long ones reads its prompt.
         for (pass, log, timing) in [
@@ -220,34 +224,70 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
             ("long context, warm-up", &long, None),
             ("long context, as served", &long, None),
             ("long context, device", &long, Some(StepTiming::Device)),
+            ("large reply budget, as served", &short, None),
+            (
+                "large reply budget, device",
+                &short,
+                Some(StepTiming::Device),
+            ),
         ] {
             let question = match pass.starts_with("new text") {
                 true => unseen(),
                 false => repeated.into(),
             };
-            let request = TextLlmRequest {
-                sampling: Sampling::greedy(),
-                seed: Some(0),
-                thinking: ThinkingMode::Disabled,
-                speculative: Some(speculative),
-                ..TextLlmRequest::new(
-                    vec![Message::text(Role::User, format!("{log}\n{question}"))],
-                    PROFILED_TOKENS,
-                )
+            let large = pass.starts_with("large reply budget");
+            let mut max_new_tokens = match large {
+                // Drafts need room past the reply.
+                true => (context - short_tokens - MAX_DEVICE_STEP_TOKENS) as u32,
+                false => PROFILED_TOKENS,
             };
-            if let Some(timing) = timing {
-                step_profile::start(timing);
+            let (reply, steps) = loop {
+                let request = TextLlmRequest {
+                    sampling: Sampling::greedy(),
+                    seed: Some(0),
+                    thinking: ThinkingMode::Disabled,
+                    speculative: Some(speculative),
+                    ..TextLlmRequest::new(
+                        vec![Message::text(Role::User, format!("{log}\n{question}"))],
+                        max_new_tokens,
+                    )
+                };
+                if let Some(timing) = timing {
+                    step_profile::start(timing);
+                }
+                let mut read = 0;
+                let reply = provider.generate(&request, &mut |event| {
+                    read += u32::from(matches!(event, StreamEvent::Token { .. }));
+                    if large && read == PROFILED_TOKENS {
+                        request.cancel.cancel();
+                    }
+                });
+                let steps = step_profile::finish();
+                // Not admitted, or only without the head.
+                let refused = match &reply {
+                    Err(Error::RequestResourceExhausted(_)) => true,
+                    Ok(reply) => reply.decode.as_ref().is_some_and(|report| {
+                        let withheld = |reason: &String| reason == core_llm::MTP_NOT_ADMITTED;
+                        report.fallbacks.iter().any(withheld)
+                    }),
+                    Err(_) => false,
+                };
+                if !(large && refused && max_new_tokens > PROFILED_TOKENS) {
+                    let reply = reply.map_err(|e| format!("{speculative:?} {pass}: {e}"))?;
+                    break (reply, steps);
+                }
+                max_new_tokens = (max_new_tokens / 8 * 7).max(PROFILED_TOKENS);
+            };
+            if pass == "as served" {
+                short_tokens = reply.usage.prompt_tokens as usize;
             }
-            let reply = provider.generate(&request, &mut |_| ());
-            let steps = step_profile::finish();
-            let reply = reply.map_err(|e| format!("{speculative:?} {pass}: {e}"))?;
             let decode_seconds = reply.timings.map(|t| t.decode.as_secs_f64());
             let per_step =
                 |time: std::time::Duration| time.as_secs_f64() * 1e3 / steps.steps.max(1) as f64;
             let mut parts: Vec<_> = steps.parts.iter().collect();
             parts.sort_by_key(|(_, (time, _))| std::cmp::Reverse(*time));
             println!(
-                "{speculative:?}, {pass}: {} prompt tokens, {} generated, decode {decode_seconds:?} s",
+                "{speculative:?}, {pass}: {} prompt tokens, {} generated of at most {max_new_tokens}, decode {decode_seconds:?} s",
                 reply.usage.prompt_tokens, reply.usage.generated_tokens
             );
             if timing.is_some() {
@@ -271,6 +311,7 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
                 "pass": pass,
                 "prompt_tokens": reply.usage.prompt_tokens,
                 "generated_tokens": reply.usage.generated_tokens,
+                "max_new_tokens": max_new_tokens,
                 "decode_seconds": decode_seconds,
                 "decode": provider.last_decode_record().map(|r| format!("{r:?}")),
                 "steps": steps.steps,
