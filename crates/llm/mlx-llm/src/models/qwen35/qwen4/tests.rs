@@ -294,7 +294,8 @@ fn one_tensor_per_expert_loads_as_the_fused_bank_does() {
 /// On the GPU, because MLX multiplies by a chosen expert in bf16 there only. An fp32 product of two
 /// or more rows is off by 1e-3 of its largest value on an M5, so whole pieces are held to what the
 /// most sensitive tokens make of that. One token at a time the products are exact, and a wrongly
-/// chosen group (0.07 and more) shows.
+/// chosen group (0.07 and more) shows. The quantized loads also round the embedding, the head and
+/// the lookup table, which moves a model this small by 1e-3 at 8 bits and 2e-2 at 4.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn metal_runs_every_precision_the_loader_offers() {
@@ -328,8 +329,8 @@ fn metal_runs_every_precision_the_loader_offers() {
     };
     for (what, quant, closest) in [
         ("bf16", None, 0.999),
-        ("q8", quantized(8), 0.999),
-        ("q4", quantized(4), 0.9),
+        ("q8", quantized(8), 0.99),
+        ("q4", quantized(4), 0.85),
     ] {
         let model = Qwen35Model::build_lazy(&wide, PREFIX, wide_cfg.clone(), quant).unwrap();
         let logits = model
