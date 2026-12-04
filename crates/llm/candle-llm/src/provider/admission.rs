@@ -290,10 +290,11 @@ pub(super) fn stored_block_bytes(tensors: &SnapshotTensors) -> Option<u64> {
         })
 }
 
-/// The headroom a Qwen4 load needs beside its source when it does not quantize: twice its largest
-/// layer. A dense load copies a layer's experts into stacks and frees what it read when the layer is
-/// built, so it holds one layer twice at most. The second is for the rounding of its allocations.
-/// The vision encoder, whose f32 cast is most of what other loads' headroom is for, is read later.
+/// The headroom a Qwen4 load needs beside its source when it does not quantize: three times its
+/// largest layer. A dense load copies a layer's experts into stacks and frees what it read when the
+/// layer is built, so it holds one layer twice at most. The other two are for what the CUDA
+/// allocator rounds up and keeps of the tensors a layer freed. The vision encoder, whose f32 cast
+/// is most of what other loads' headroom is for, is read later.
 pub(super) fn qwen4_headroom_bytes(tensors: &SnapshotTensors) -> Option<u64> {
     let mut layers = std::collections::HashMap::<&str, u64>::new();
     for (name, tensor) in tensors {
@@ -313,7 +314,7 @@ pub(super) fn qwen4_headroom_bytes(tensors: &SnapshotTensors) -> Option<u64> {
         let held = layers.entry(layer).or_default();
         *held = held.checked_add(bytes)?;
     }
-    layers.into_values().max().unwrap_or(0).checked_mul(2)
+    layers.into_values().max().unwrap_or(0).checked_mul(3)
 }
 
 /// Bytes of the token embedding a CUDA load keeps in system memory

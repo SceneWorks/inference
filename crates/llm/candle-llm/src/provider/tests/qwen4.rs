@@ -667,7 +667,7 @@ fn the_published_model_is_charged_what_it_holds() {
             // not store in blocks.
             let (least, most) = match quantize {
                 Some(_) => (0.0, 0.6),
-                None => (embedding + 2.0 * 1.5, embedding + 2.0 * 1.7),
+                None => (embedding + 3.0 * 1.5, embedding + 3.0 * 1.7),
             };
             assert!((on_the_card + least..on_the_card + most).contains(&device));
             assert!(price.host_required_bytes as f64 / GIB > embedding);
