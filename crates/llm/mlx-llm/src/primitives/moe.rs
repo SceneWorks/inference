@@ -31,7 +31,7 @@ use crate::error::{Error, Result};
 use crate::primitives::decode_kernels;
 #[cfg(test)]
 use crate::primitives::nn::linear;
-use crate::primitives::nn::silu;
+use crate::primitives::nn::{sigmoid_fp32, silu, silu_fp32};
 use crate::primitives::projection::{Projection, QuantSpec};
 
 /// Routed (token, slot) pairs at or above this count are sorted by expert before the gathered
@@ -370,19 +370,21 @@ impl GateUp {
         idx: &Array,
         sorted: bool,
         offsets: Option<&[i32]>,
+        fp32: bool,
     ) -> Result<Array> {
         match self {
             Self::Fused(bank) => {
                 let gu = bank.forward(x, idx, sorted, offsets)?;
-                if let Some(out) = decode_kernels::silu_times(&gu, None)? {
+                if let Some(out) = decode_kernels::silu_times(&gu, None, fp32)? {
                     return Ok(out);
                 }
                 let halves = split_sections(&gu, &[bank.out_features() / 2], -1)?;
-                Ok(multiply(&silu(&halves[0])?, &halves[1])?)
+                silu_times(&halves[0], &halves[1], fp32)
             }
             Self::Split { gate, up } => silu_times(
                 &gate.forward(x, idx, sorted, offsets)?,
                 &up.forward(x, idx, sorted, offsets)?,
+                fp32,
             ),
         }
     }
@@ -403,11 +405,20 @@ fn mixed_bank() -> Error {
     )
 }
 
-/// `silu(gate) * up`.
-fn silu_times(gate: &Array, up: &Array) -> Result<Array> {
-    match decode_kernels::silu_times(gate, Some(up))? {
-        Some(out) => Ok(out),
-        None => Ok(multiply(&silu(gate)?, up)?),
+/// `silu(gate) * up`, the SiLU as `fp32` says in [`SparseMoe::for_qwen4`].
+fn silu_times(gate: &Array, up: &Array, fp32: bool) -> Result<Array> {
+    if let Some(out) = decode_kernels::silu_times(gate, Some(up), fp32)? {
+        return Ok(out);
+    }
+    let gate = if fp32 { silu_fp32(gate)? } else { silu(gate)? };
+    Ok(multiply(&gate, up)?)
+}
+
+/// `x` through `projection`, which takes a few rows as [`SparseMoe::for_qwen4`] says.
+fn project(projection: &Projection, x: &Array, qwen4: bool) -> Result<Array> {
+    match qwen4 {
+        true => projection.forward_with_dense(x, decode_kernels::linear),
+        false => projection.forward(x),
     }
 }
 
@@ -423,10 +434,10 @@ pub struct SwiGlu {
 }
 
 impl SwiGlu {
-    fn forward(&self, x: &Array) -> Result<Array> {
-        let gate = self.gate.forward(x)?;
-        let up = self.up.forward(x)?;
-        self.down.forward(&silu_times(&gate, &up)?)
+    fn forward(&self, x: &Array, qwen4: bool) -> Result<Array> {
+        let gate = project(&self.gate, x, qwen4)?;
+        let up = project(&self.up, x, qwen4)?;
+        project(&self.down, &silu_times(&gate, &up, qwen4)?, qwen4)
     }
 
     /// The arrays the three projections hold, for load-time materialization (sc-24446).
@@ -465,6 +476,7 @@ pub struct SparseMoe {
     /// Shared-expert sigmoid gate `[1, hidden]`; `None` ⇒ the shared expert is added ungated.
     shared_gate: Option<Projection>,
     routing: MoeRouting,
+    qwen4: bool,
 }
 
 impl SparseMoe {
@@ -556,7 +568,17 @@ impl SparseMoe {
             shared: Box::new(shared),
             shared_gate,
             routing,
+            qwen4: false,
         })
+    }
+
+    /// Run as Qwen4 does. The SiLU of every expert and the shared expert's sigmoid are computed in
+    /// f32 and rounded once, as in Transformers; MLX otherwise rounds after each step inside them,
+    /// which in bf16 is 1.6 to 1.8 times the error. A few rows are multiplied by
+    /// [`few_rows`](decode_kernels::few_rows).
+    pub(crate) fn for_qwen4(mut self) -> Self {
+        self.qwen4 = true;
+        self
     }
 
     /// The routed-expert count.
@@ -598,7 +620,7 @@ impl SparseMoe {
     /// weights `[t, k]` (f32), from `xf` `[t, hidden]`.
     pub fn route(&self, xf: &Array) -> Result<(Array, Array)> {
         let k = self.routing.experts_per_tok.clamp(1, self.num_experts) as i32;
-        let logits = self.router.forward(xf)?; // [t, E]
+        let logits = project(&self.router, xf, self.qwen4)?; // [t, E]
         let (normalize, factor) = match self.routing.norm_topk_prob {
             true => (true, f32::MIN_POSITIVE),
             false => (false, self.routing.routed_scaling_factor),
@@ -639,7 +661,7 @@ impl SparseMoe {
             || matches!(self.down, SwitchLinear::Source { .. });
         let swiglu =
             |x: &Array, idx: &Array, sorted: bool, offsets: Option<&[i32]>| -> Result<Array> {
-                let gated = self.gate_up.swiglu(x, idx, sorted, offsets)?;
+                let gated = self.gate_up.swiglu(x, idx, sorted, offsets, self.qwen4)?;
                 self.down.forward(&gated, idx, sorted, offsets)
             };
         if has_source || t * k >= SORT_THRESHOLD {
@@ -678,14 +700,14 @@ impl SparseMoe {
         step_profile::end(part, &[&y])?;
 
         let part = step_profile::part("experts: the shared one and the sum");
-        let shared = self.shared.forward(&xf)?;
+        let shared = self.shared.forward(&xf, self.qwen4)?;
         let gate = self
             .shared_gate
             .as_ref()
-            .map(|g| g.forward(&xf))
+            .map(|g| project(g, &xf, self.qwen4))
             .transpose()?;
         let joined = match &gate {
-            Some(gate) => decode_kernels::join_experts(&y, &weights, &shared, gate)?,
+            Some(gate) => decode_kernels::join_experts(&y, &weights, &shared, gate, self.qwen4)?,
             None => None,
         };
         let out = match joined {
@@ -694,6 +716,7 @@ impl SparseMoe {
                 let w = weights.as_dtype(dtype)?.expand_dims(-1)?; // [t, k, 1]
                 let routed = sum_axis(&multiply(&y, &w)?, 1, false)?; // [t, h]
                 let shared = match &gate {
+                    Some(gate) if self.qwen4 => multiply(&shared, &sigmoid_fp32(gate)?)?,
                     Some(gate) => multiply(&shared, &sigmoid(gate)?)?,
                     None => shared,
                 };
@@ -974,7 +997,7 @@ mod tests {
                 .iter()
                 .map(|ws| ws.clone().map(|w| Projection::load(w, Some(q)).unwrap()))
                 .collect();
-            let shared = host(&f.moe.shared.forward(&x).unwrap());
+            let shared = host(&f.moe.shared.forward(&x, false).unwrap());
             let sg = host(&sigmoid(linear(&x, &f.shared_gate, None).unwrap()).unwrap());
             let h = f.h as usize;
             let mut want = vec![0.0f32; t as usize * h];

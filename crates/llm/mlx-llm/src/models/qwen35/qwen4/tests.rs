@@ -21,6 +21,7 @@ use crate::primitives::gated_delta::{causal_depthwise_conv_traced_f32_accum, wit
 use crate::primitives::input_ids;
 use crate::primitives::kv_cache::testing::{host, on_cpu};
 use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu, SwitchLinear};
+use crate::primitives::nn::rounding;
 use crate::primitives::projection::QuantSpec;
 use crate::primitives::sampler::{shaped_candidates, SamplingParams};
 use crate::provider::qwen4_tests::snapshot_with_budget;
@@ -463,17 +464,38 @@ fn metal_fused_kernels_compute_what_the_operations_do() {
                 Some(varied(11, &[1, width], dtype)),
                 routing,
             )
-            .unwrap();
+            .unwrap()
+            .for_qwen4();
+            // The layer's dense projections at their published widths, and one that ends in an
+            // unfinished run of columns.
+            for (columns, width) in [(4, 8192), (256, 8192), (8192, 256), (2048, 512), (258, 64)] {
+                let projection = linear(12, columns, width, dtype);
+                for s in [1, 2, 3, 4, 8, 9] {
+                    let x = varied(13, &[1, s, width], dtype);
+                    let what = format!("{columns} of {width}, {s} rows");
+                    let kernels = usize::from((2..=8).contains(&s));
+                    compare(what, dtype, kernels, &|| {
+                        Ok(vec![
+                            projection.forward_with_dense(&x, decode_kernels::linear)?
+                        ])
+                    });
+                }
+            }
             for s in [1, 3] {
+                // Each dense projection of more than one row is a kernel too.
+                let dense = |projections| if s > 1 { projections } else { 0 };
                 let x = varied(20, &[1, s, STREAMS * HIDDEN], dtype);
                 let normed = varied(21, &[1, s, STREAMS * HIDDEN], dtype);
                 let output = varied(22, &[1, s, HIDDEN], dtype);
-                compare(format!("streams read, {s}"), dtype, 3, &|| {
+                compare(format!("streams read, {s}"), dtype, 3 + dense(2), &|| {
                     mixer.read(&x, 1e-6).map(|(input, flat)| vec![input, flat])
                 });
-                compare(format!("streams written, {s}"), dtype, 1, &|| {
-                    Ok(vec![mixer.write(&x, &normed, &output)?])
-                });
+                compare(
+                    format!("streams written, {s}"),
+                    dtype,
+                    1 + dense(1),
+                    &|| Ok(vec![mixer.write(&x, &normed, &output)?]),
+                );
 
                 let (heads, gate) = (
                     varied(23, &[1, s, 32, 128], Dtype::Float32),
@@ -506,7 +528,7 @@ fn metal_fused_kernels_compute_what_the_operations_do() {
                 });
 
                 let x = varied(29, &[1, s, width], dtype);
-                compare(format!("experts, {s}"), dtype, 4, &|| {
+                compare(format!("experts, {s}"), dtype, 4 + dense(5), &|| {
                     Ok(vec![moe.forward(&x)?])
                 });
                 // The same experts in the same order, the first of equals first.
@@ -518,6 +540,15 @@ fn metal_fused_kernels_compute_what_the_operations_do() {
                 assert_eq!(chosen(), with_unfused_prep(chosen));
             }
         }
+        // The gates are computed in fp32 and rounded once.
+        let x = rounding::inputs();
+        let ones = mlx_rs::ops::ones_dtype(x.shape(), x.dtype()).unwrap();
+        let silu = decode_kernels::silu_times(&x, Some(&ones), true).unwrap();
+        let furthest = rounding::steps(&silu.unwrap(), &x, |x| x * rounding::sigmoid(x));
+        assert!(furthest < 0.51, "SiLU: {furthest} steps");
+        let gates = decode_kernels::mix_streams(&x, &ones, 1).unwrap();
+        let furthest = rounding::steps(&gates.unwrap(), &x, rounding::sigmoid);
+        assert!(furthest < 0.51, "sigmoid: {furthest} steps");
         crate::model_inference_device::record_model_inference_device();
     });
     #[cfg(feature = "model-inference-proof")]

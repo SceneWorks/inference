@@ -11,7 +11,7 @@ use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::ops::indexing::{TryIndexMutOp, TryIndexOp};
 use mlx_rs::ops::{
     abs, add, argsort_axis, concatenate_axis, divide, ge, matmul, maximum, mean_axis, multiply,
-    r#where, sigmoid, sign, split, split_sections, sqrt, sum_axis, zeros_dtype,
+    r#where, sign, split, split_sections, sqrt, sum_axis, zeros_dtype,
 };
 use mlx_rs::{Array, Dtype};
 
@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::primitives::attention::{sdpa, AttnMask};
 use crate::primitives::decode_kernels;
 use crate::primitives::gated_delta::dilated_causal_depthwise_conv;
-use crate::primitives::nn::rms_norm_unscaled;
+use crate::primitives::nn::{rms_norm_unscaled, sigmoid_fp32};
 use crate::primitives::projection::Projection;
 use crate::primitives::rope::apply_rope;
 use crate::primitives::Weights;
@@ -48,8 +48,9 @@ pub(super) fn prefill_piece(x: &Array, piece: &Range<i32>) -> Result<Array> {
 /// Queries attended together once they select their keys: each brings its own copy of the selected
 /// keys and values, 4 MB per query on `Qwen/Qwen4-35B-A3B`.
 pub(crate) const SPARSE_TILE: usize = 32;
-/// Queries after which those copies are computed and freed.
-pub(crate) const SPARSE_EVAL_TILES: usize = 4;
+/// The most queries whose copies exist before they are computed and freed. Fewer do not interrupt
+/// the step: a verify step's queries are a tile each.
+pub(crate) const SPARSE_EVAL_QUERIES: usize = 4 * SPARSE_TILE;
 
 /// Reads the streams into one block's input and writes the block's output back to each of them
 /// (the reference's `GatedResidual`).
@@ -96,7 +97,7 @@ impl StreamMixer {
         let dtype = x.dtype();
         let normed = stream_norm(x, &self.norm, self.streams, eps)?;
         let flat = normed.reshape(x.shape())?;
-        let low = self.down.forward(&flat)?;
+        let low = forward(&self.down, &flat)?;
         let low = match decode_kernels::divided_silu(&low, self.streams)? {
             Some(low) => low,
             None => {
@@ -104,11 +105,11 @@ impl StreamMixer {
                 PrecisionProfile::SenseNovaFrozenHf.silu(&divide(&low, &count)?)?
             }
         };
-        let gates = self.up.forward(&low)?;
+        let gates = forward(&self.up, &low)?;
         let input = match decode_kernels::mix_streams(&gates, &flat, self.streams)? {
             Some(input) => input,
             None => {
-                let gates = sigmoid(&gates)?.reshape(normed.shape())?;
+                let gates = sigmoid_fp32(&gates)?.reshape(normed.shape())?;
                 let mixed = multiply(&gates, &normed)?.as_dtype(Dtype::Float32)?;
                 mean_axis(&mixed, -2, false)?.as_dtype(dtype)?
             }
@@ -124,14 +125,14 @@ impl StreamMixer {
             .inject
             .as_ref()
             .ok_or_else(|| Error::Msg("qwen4: the final stream mixer writes nothing".into()))?;
-        let weights = inject.forward(normed)?;
+        let weights = forward(inject, normed)?;
         let out = match decode_kernels::write_streams(x, output, &weights)? {
             Some(out) => out,
             None => {
                 let dtype = x.dtype();
                 let count = Array::from_f32(self.streams as f32).as_dtype(dtype)?;
                 let two = Array::from_f32(2.0).as_dtype(dtype)?;
-                let weights = multiply(&two, &sigmoid(&divide(&weights, &count)?)?)?;
+                let weights = multiply(&two, &sigmoid_fp32(&divide(&weights, &count)?)?)?;
                 let update = multiply(&output.expand_dims(-2)?, &weights.expand_dims(-1)?)?;
                 add(x, &update.reshape(x.shape())?)?
             }
@@ -166,6 +167,11 @@ fn dense(w: &Weights, stem: &str) -> Result<Projection> {
         w.require(&format!("{stem}.weight"))?.as_dtype(compute())?,
         None,
     )
+}
+
+/// `x` through one of them.
+fn forward(projection: &Projection, x: &Array) -> Result<Array> {
+    projection.forward_with_dense(x, decode_kernels::linear)
 }
 
 /// The token lookup of one layer: rows of a table far larger than memory, chosen by hashing the
@@ -284,7 +290,7 @@ impl Lookup {
             &sign(&gate)?,
         )?;
         let value = self.value.forward(rows)?.expand_dims(-2)?;
-        let gated = multiply(&sigmoid(&gate)?, &value)?
+        let gated = multiply(&sigmoid_fp32(&gate)?, &value)?
             .reshape(&per_stream)?
             .reshape(sh)?;
 
@@ -701,7 +707,7 @@ impl SparseIndex {
 
     /// The index queries and keys of an attention layer's input, for [`attend`](Self::attend).
     pub(super) fn project(&self, x: &Array) -> Result<Array> {
-        self.projection.forward(x)
+        forward(&self.projection, x)
     }
 
     /// Attention of `queries` `[1, H, S, hd]` over the cached `keys` and `values`
@@ -784,8 +790,8 @@ impl SparseIndex {
                     queries, keys, values, &selected, rows, scale,
                 )?);
                 order.extend_from_slice(rows);
-                unevaluated += 1;
-                if unevaluated == SPARSE_EVAL_TILES {
+                unevaluated += rows.len();
+                if unevaluated + SPARSE_TILE > SPARSE_EVAL_QUERIES {
                     MlxExecPolicy::new().materialize_all(outputs.iter())?;
                     unevaluated = 0;
                 }
