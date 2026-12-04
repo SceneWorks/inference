@@ -1431,7 +1431,7 @@ mod cuda_tests {
         .unwrap();
         // Mask allows {1,2} on row 0 (0b0110), {0,2} on row 1 (0b0101), {2,3} on row 2 (0b1100).
         let masks = Tensor::from_vec(vec![0b0110u32, 0b0101, 0b1100], (3, 1), &dev).unwrap();
-        let pres = Tensor::from_vec(vec![1u32 << 2], &dev).unwrap();
+        let pres = Tensor::from_vec(vec![1u32 << 2], 1, &dev).unwrap();
         let prepared = prepare_masked_penalized_f32(
             &logits,
             Some(&masks),

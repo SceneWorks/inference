@@ -2329,6 +2329,7 @@ mod dflash_graphs {
             self.refused = Some(reason);
         }
 
+        #[cfg(test)]
         pub(super) fn stats(&self) -> (u64, u64, Option<&'static str>) {
             (self.captured, self.replayed, self.refused)
         }
