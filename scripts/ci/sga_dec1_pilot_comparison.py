@@ -111,6 +111,10 @@ FLUX3_STEPS = 4
 FLUX3_ALPHA_BITS = struct.unpack("<I", struct.pack("<f", 6.93))[0]
 FLUX3_PAG_LAYERS = [0, 2, 5, 10]
 EXPECTED_DEVICE = {"mlx": "mlx-metal:0", "candle-cuda": "candle-cuda:0"}
+EXPECTED_WORK_SCOPES = {
+    "supra2": ("denoise",),
+    "flux3": ("denoise", "forward", "forward_pag"),
+}
 HERE = Path(__file__).resolve().parent
 
 
@@ -405,17 +409,19 @@ def observe(stdout, result_path, profile_name, backend, deadline_seconds):
         raise ValueError("Dec 1 pilot diagnostics lack finite/param verification")
     timing = _require_timing(row.get("timing"), deadline_seconds)
     device = EXPECTED_DEVICE[backend]
+    expected_observations = {scope: [device] for scope in EXPECTED_WORK_SCOPES[profile_name]}
     if profile_name == "supra2":
         if set(row) != {"plan", "sample", "progress", "output_sha256", "timing", "diagnostics"}:
             raise ValueError("unexpected supra2 result keys")
         expected_sample = {
             "dtype": "F32",
             "device": device,
+            "device_observations": expected_observations,
             "output_shape": [1, 4, 64, 64],
             "output_numel": 4 * 64 * 64,
         }
         if row["sample"] != expected_sample or row["progress"] != list(range(1, SUPRA2_STEPS + 1)):
-            raise ValueError("supra2 sample shape, device or progress differs from contract")
+            raise ValueError("supra2 sample shape, device observations or progress differs from contract")
         _require_sha256(row["output_sha256"], "supra2.output_sha256")
         return {
             "identity": {
@@ -445,11 +451,12 @@ def observe(stdout, result_path, profile_name, backend, deadline_seconds):
         "forward_dtype": "BF16",
         "pag_dtype": "BF16",
         "device": device,
+        "device_observations": expected_observations,
         "denoise_shape": [4096, 128],
         "pag_shape": [4096, 128],
     }
     if row["sample"] != expected_sample or row["progress"] != list(range(1, FLUX3_STEPS + 1)):
-        raise ValueError("flux3 sample shape, device, dtype or progress differs from contract")
+        raise ValueError("flux3 sample shape, device observations, dtype or progress differs from contract")
     for key in ("denoise_sha256", "forward_sha256", "pag_sha256", "output_sha256"):
         _require_sha256(row[key], f"flux3.{key}")
     if row["forward_sha256"] == row["pag_sha256"]:

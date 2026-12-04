@@ -2,13 +2,19 @@
 use gen_core_checkpoint::supra2::Supra2Config;
 use mlx_gen::array::contiguous;
 use mlx_gen::exec_policy::{materialize, materialize_all};
+use mlx_gen::gen_core::vector::sha256_hex;
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Progress};
 use mlx_gen_supra2::sampling::{self, ContextBatch};
 use mlx_gen_supra2::SupraDit;
 use mlx_rs::{Array, DeviceType, Dtype, Stream};
 use serde_json::json;
-use std::{collections::HashMap, env, path::PathBuf, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap},
+    env,
+    path::PathBuf,
+    time::Instant,
+};
 
 type ProofResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -33,10 +39,18 @@ fn pilot_config() -> Supra2Config {
     }
 }
 
-fn check_device() -> ProofResult<()> {
+fn observe_stream_device() -> ProofResult<String> {
     let device = Stream::task_local_or_default().get_device()?;
-    assert!(matches!(device.get_type()?, DeviceType::Gpu));
-    assert_eq!(device.get_index()?, 0);
+    let index = device.get_index()?;
+    let label = match device.get_type()? {
+        DeviceType::Gpu => format!("mlx-metal:{index}"),
+        DeviceType::Cpu => format!("mlx-cpu:{index}"),
+    };
+    Ok(label)
+}
+
+fn record_stream_device(set: &mut BTreeSet<String>) -> ProofResult<()> {
+    set.insert(observe_stream_device()?);
     Ok(())
 }
 
@@ -72,7 +86,8 @@ fn main() -> ProofResult<()> {
         _ => return Err("unknown sga-dec1 supra2 option".into()),
     }
 
-    check_device()?;
+    let initial_device = observe_stream_device()?;
+    assert_eq!(initial_device, "mlx-metal:0");
     let output = PathBuf::from(env::var_os("PAIR_OUT").ok_or("missing proof output")?);
     let init_start = Instant::now();
 
@@ -121,10 +136,12 @@ fn main() -> ProofResult<()> {
     let cancel = CancelFlag::new();
     let mut progress = Vec::with_capacity(STEPS as usize);
     let mut step_seconds = Vec::with_capacity(STEPS as usize);
+    let mut denoise_devices = BTreeSet::new();
 
     let e2e_start = Instant::now();
     let denoise_start = Instant::now();
     let mut prev_step = denoise_start;
+    record_stream_device(&mut denoise_devices)?;
     let out = sampling::denoise(
         &dit,
         z0,
@@ -136,6 +153,11 @@ fn main() -> ProofResult<()> {
         &mut |event| {
             if let Progress::Step { current, total } = event {
                 assert_eq!(total, STEPS);
+                if let Ok(dev) = observe_stream_device() {
+                    denoise_devices.insert(dev);
+                } else {
+                    denoise_devices.insert("mlx-unknown".to_string());
+                }
                 progress.push(current);
                 let now = Instant::now();
                 step_seconds.push(now.duration_since(prev_step).as_secs_f64());
@@ -144,6 +166,7 @@ fn main() -> ProofResult<()> {
         },
     )?;
     materialize(&out)?;
+    record_stream_device(&mut denoise_devices)?;
     let denoise_seconds = denoise_start.elapsed().as_secs_f64();
 
     assert_eq!(out.dtype(), Dtype::Float32);
@@ -156,14 +179,18 @@ fn main() -> ProofResult<()> {
     let output_sha256 = verify_and_hash_f32_slice(host_out.as_slice::<f32>(), "supra2")?;
     let end_to_end_seconds = e2e_start.elapsed().as_secs_f64();
     let seconds_per_step = denoise_seconds / f64::from(STEPS);
-    check_device()?;
+    let observed_device = single_observed_device(&[("denoise", &denoise_devices)])?;
+    assert_eq!(observed_device, "mlx-metal:0");
 
     assert_eq!(progress, (1..=STEPS).collect::<Vec<_>>());
     let row = json!({
         "plan": plan,
         "sample": {
             "dtype": "F32",
-            "device": "mlx-metal:0",
+            "device": observed_device,
+            "device_observations": {
+                "denoise": denoise_devices.iter().collect::<Vec<_>>(),
+            },
             "output_shape": [1, cfg.latent_channels, cfg.latent_size, cfg.latent_size],
             "output_numel": cfg.latent_numel(),
         },

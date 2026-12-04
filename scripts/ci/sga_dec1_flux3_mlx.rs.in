@@ -3,13 +3,19 @@ use gen_core_flux3::quantization::{expected_tensors, DitFormat};
 use gen_core_flux3::{assemble_window, flow_map_schedule, text_ids, DitConfig};
 use mlx_gen::array::contiguous;
 use mlx_gen::exec_policy::{materialize, materialize_all};
+use mlx_gen::gen_core::vector::sha256_hex;
 use mlx_gen::weights::Weights;
 use mlx_gen::CancelFlag;
 use mlx_gen_flux3::pipeline::{denoise_flow_map, image_ids};
 use mlx_gen_flux3::{Flux3Dit, SampleTokens, TextConditioning};
 use mlx_rs::{Array, DeviceType, Dtype, Stream};
 use serde_json::json;
-use std::{collections::HashMap, env, path::PathBuf, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap},
+    env,
+    path::PathBuf,
+    time::Instant,
+};
 
 type ProofResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -43,10 +49,18 @@ fn pilot_config() -> DitConfig {
     }
 }
 
-fn check_device() -> ProofResult<()> {
+fn observe_stream_device() -> ProofResult<String> {
     let device = Stream::task_local_or_default().get_device()?;
-    assert!(matches!(device.get_type()?, DeviceType::Gpu));
-    assert_eq!(device.get_index()?, 0);
+    let index = device.get_index()?;
+    let label = match device.get_type()? {
+        DeviceType::Gpu => format!("mlx-metal:{index}"),
+        DeviceType::Cpu => format!("mlx-cpu:{index}"),
+    };
+    Ok(label)
+}
+
+fn record_stream_device(set: &mut BTreeSet<String>) -> ProofResult<()> {
+    set.insert(observe_stream_device()?);
     Ok(())
 }
 
@@ -126,7 +140,8 @@ fn main() -> ProofResult<()> {
         _ => return Err("unknown sga-dec1 flux3 option".into()),
     }
 
-    check_device()?;
+    let initial_device = observe_stream_device()?;
+    assert_eq!(initial_device, "mlx-metal:0");
     let output = PathBuf::from(env::var_os("PAIR_OUT").ok_or("missing proof output")?);
     let init_start = Instant::now();
 
@@ -165,10 +180,14 @@ fn main() -> ProofResult<()> {
     let cancel = CancelFlag::new();
     let mut progress = Vec::with_capacity(STEPS as usize);
     let mut step_seconds = Vec::with_capacity(STEPS as usize);
+    let mut denoise_devices = BTreeSet::new();
+    let mut forward_devices = BTreeSet::new();
+    let mut pag_devices = BTreeSet::new();
 
     let e2e_start = Instant::now();
     let denoise_start = Instant::now();
     let mut prev_step = denoise_start;
+    record_stream_device(&mut denoise_devices)?;
     let denoised = denoise_flow_map(
         &dit,
         &text,
@@ -177,6 +196,11 @@ fn main() -> ProofResult<()> {
         &schedule,
         &cancel,
         |step| {
+            if let Ok(dev) = observe_stream_device() {
+                denoise_devices.insert(dev);
+            } else {
+                denoise_devices.insert("mlx-unknown".to_string());
+            }
             progress.push(step);
             let now = Instant::now();
             step_seconds.push(now.duration_since(prev_step).as_secs_f64());
@@ -184,6 +208,7 @@ fn main() -> ProofResult<()> {
         },
     )?;
     materialize(&denoised)?;
+    record_stream_device(&mut denoise_devices)?;
     let denoise_seconds = denoise_start.elapsed().as_secs_f64();
 
     assert_eq!(denoised.dtype(), Dtype::Float32);
@@ -203,8 +228,10 @@ fn main() -> ProofResult<()> {
     };
 
     let fwd_start = Instant::now();
+    record_stream_device(&mut forward_devices)?;
     let fwd_out = dit.forward(std::slice::from_ref(&sample))?;
     materialize(&fwd_out)?;
+    record_stream_device(&mut forward_devices)?;
     let forward_seconds = fwd_start.elapsed().as_secs_f64();
     assert_eq!(fwd_out.dtype(), Dtype::Bfloat16);
     assert_eq!(
@@ -213,8 +240,10 @@ fn main() -> ProofResult<()> {
     );
 
     let pag_start = Instant::now();
+    record_stream_device(&mut pag_devices)?;
     let pag_out = dit.forward_pag(std::slice::from_ref(&sample), Some(&PAG_LAYERS))?;
     materialize(&pag_out)?;
+    record_stream_device(&mut pag_devices)?;
     let pag_seconds = pag_start.elapsed().as_secs_f64();
     assert_eq!(pag_out.dtype(), Dtype::Bfloat16);
     assert_eq!(
@@ -229,17 +258,18 @@ fn main() -> ProofResult<()> {
         forward_sha256, pag_sha256,
         "flux3 PAG perturbation must change DiT velocity output"
     );
-    let mut combined = PilotSha256::new();
-    combined.update(denoise_sha256.as_bytes());
-    combined.update(b":");
-    combined.update(forward_sha256.as_bytes());
-    combined.update(b":");
-    combined.update(pag_sha256.as_bytes());
-    let output_sha256 = combined.finalize_hex();
+    let output_sha256 = sha256_hex(
+        format!("{denoise_sha256}:{forward_sha256}:{pag_sha256}").as_bytes(),
+    );
 
     let end_to_end_seconds = e2e_start.elapsed().as_secs_f64();
     let seconds_per_step = denoise_seconds / f64::from(STEPS);
-    check_device()?;
+    let observed_device = single_observed_device(&[
+        ("denoise", &denoise_devices),
+        ("forward", &forward_devices),
+        ("forward_pag", &pag_devices),
+    ])?;
+    assert_eq!(observed_device, "mlx-metal:0");
 
     assert_eq!(progress, (1..=STEPS as usize).collect::<Vec<_>>());
     let row = json!({
@@ -249,7 +279,12 @@ fn main() -> ProofResult<()> {
             "denoise_dtype": "F32",
             "forward_dtype": "BF16",
             "pag_dtype": "BF16",
-            "device": "mlx-metal:0",
+            "device": observed_device,
+            "device_observations": {
+                "denoise": denoise_devices.iter().collect::<Vec<_>>(),
+                "forward": forward_devices.iter().collect::<Vec<_>>(),
+                "forward_pag": pag_devices.iter().collect::<Vec<_>>(),
+            },
             "denoise_shape": [img_tokens, cfg.image_in_channels],
             "pag_shape": [img_tokens, cfg.image_in_channels],
         },

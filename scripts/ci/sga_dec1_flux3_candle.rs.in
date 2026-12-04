@@ -1,8 +1,7 @@
 // Installed only into disposable exact source checkouts by sga_dec1_pilot_comparison.py.
-use candle_gen::candle_core::{DType, Device, Tensor};
-#[cfg(feature = "cuda")]
-use candle_gen::candle_core::DeviceLocation;
+use candle_gen::candle_core::{DType, Device, DeviceLocation, Tensor};
 use candle_gen::candle_nn::VarBuilder;
+use candle_gen::gen_core::vector::sha256_hex;
 use candle_gen::gen_core::CancelFlag;
 use candle_gen_flux3::pipeline::{denoise_flow_map, image_ids};
 use candle_gen_flux3::{Flux3Dit, SampleTokens, TextConditioning};
@@ -11,7 +10,12 @@ use gen_core_flux3::{assemble_window, flow_map_schedule, text_ids, DitConfig};
 use serde_json::json;
 #[cfg(feature = "cuda")]
 use std::fs;
-use std::{collections::HashMap, env, path::{Path, PathBuf}, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap},
+    env,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 type ProofResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -44,6 +48,14 @@ fn pilot_config() -> DitConfig {
         vec_in_dim: None,
         image_rope_scale: 0.5,
         flow_map: true,
+    }
+}
+
+fn device_location_label(device: &Device) -> String {
+    match device.location() {
+        DeviceLocation::Cuda { gpu_id } => format!("candle-cuda:{gpu_id}"),
+        DeviceLocation::Metal { gpu_id } => format!("candle-metal:{gpu_id}"),
+        DeviceLocation::Cpu => "candle-cpu".to_string(),
     }
 }
 
@@ -181,10 +193,14 @@ fn main() -> ProofResult<()> {
     let cancel = CancelFlag::new();
     let mut progress = Vec::with_capacity(STEPS as usize);
     let mut step_host_seconds = Vec::with_capacity(STEPS as usize);
+    let mut denoise_devices = BTreeSet::new();
+    let mut forward_devices = BTreeSet::new();
+    let mut pag_devices = BTreeSet::new();
 
     let e2e_start = Instant::now();
     let denoise_start = Instant::now();
     let mut prev_step = denoise_start;
+    denoise_devices.insert(device_location_label(noise.device()));
     let denoised = denoise_flow_map(
         &dit,
         &text,
@@ -193,6 +209,7 @@ fn main() -> ProofResult<()> {
         &schedule,
         &cancel,
         |step| {
+            denoise_devices.insert(device_location_label(&device));
             progress.push(step);
             let now = Instant::now();
             step_host_seconds.push(now.duration_since(prev_step).as_secs_f64());
@@ -200,6 +217,7 @@ fn main() -> ProofResult<()> {
         },
     )?;
     device.synchronize()?;
+    denoise_devices.insert(device_location_label(denoised.device()));
     let denoise_seconds = denoise_start.elapsed().as_secs_f64();
 
     assert_eq!(denoised.dtype(), DType::F32);
@@ -216,15 +234,19 @@ fn main() -> ProofResult<()> {
     };
 
     let fwd_start = Instant::now();
+    forward_devices.insert(device_location_label(sample.image.device()));
     let fwd_out = dit.forward(std::slice::from_ref(&sample))?;
     device.synchronize()?;
+    forward_devices.insert(device_location_label(fwd_out.device()));
     let forward_seconds = fwd_start.elapsed().as_secs_f64();
     assert_eq!(fwd_out.dtype(), DType::BF16);
     assert_eq!(fwd_out.dims(), [img_tokens, cfg.image_in_channels]);
 
     let pag_start = Instant::now();
+    pag_devices.insert(device_location_label(sample.image.device()));
     let pag_out = dit.forward_pag(std::slice::from_ref(&sample), Some(&PAG_LAYERS))?;
     device.synchronize()?;
+    pag_devices.insert(device_location_label(pag_out.device()));
     let pag_seconds = pag_start.elapsed().as_secs_f64();
     assert_eq!(pag_out.dtype(), DType::BF16);
     assert_eq!(pag_out.dims(), [img_tokens, cfg.image_in_channels]);
@@ -236,16 +258,18 @@ fn main() -> ProofResult<()> {
         forward_sha256, pag_sha256,
         "flux3 PAG perturbation must change DiT velocity output"
     );
-    let mut combined = PilotSha256::new();
-    combined.update(denoise_sha256.as_bytes());
-    combined.update(b":");
-    combined.update(forward_sha256.as_bytes());
-    combined.update(b":");
-    combined.update(pag_sha256.as_bytes());
-    let output_sha256 = combined.finalize_hex();
+    let output_sha256 = sha256_hex(
+        format!("{denoise_sha256}:{forward_sha256}:{pag_sha256}").as_bytes(),
+    );
 
     let end_to_end_seconds = e2e_start.elapsed().as_secs_f64();
     let seconds_per_step = denoise_seconds / f64::from(STEPS);
+    let observed_device = single_observed_device(&[
+        ("denoise", &denoise_devices),
+        ("forward", &forward_devices),
+        ("forward_pag", &pag_devices),
+    ])?;
+    assert_eq!(observed_device, device_label);
 
     assert_eq!(progress, (1..=STEPS as usize).collect::<Vec<_>>());
     let row = json!({
@@ -255,7 +279,12 @@ fn main() -> ProofResult<()> {
             "denoise_dtype": "F32",
             "forward_dtype": "BF16",
             "pag_dtype": "BF16",
-            "device": device_label,
+            "device": observed_device,
+            "device_observations": {
+                "denoise": denoise_devices.iter().collect::<Vec<_>>(),
+                "forward": forward_devices.iter().collect::<Vec<_>>(),
+                "forward_pag": pag_devices.iter().collect::<Vec<_>>(),
+            },
             "denoise_shape": [img_tokens, cfg.image_in_channels],
             "pag_shape": [img_tokens, cfg.image_in_channels],
         },

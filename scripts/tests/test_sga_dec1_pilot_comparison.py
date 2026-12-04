@@ -58,12 +58,14 @@ def _preflight_row(profile, backend):
 def _sample_result(profile, backend, *, per_step=0.25, e2e=2.1, sha_override=None):
     plan = _preflight_row(profile, backend)
     device = pilots.EXPECTED_DEVICE[backend]
+    observations = {scope: [device] for scope in pilots.EXPECTED_WORK_SCOPES[profile]}
     if profile == "supra2":
         return {
             "plan": plan,
             "sample": {
                 "dtype": "F32",
                 "device": device,
+                "device_observations": observations,
                 "output_shape": [1, 4, 64, 64],
                 "output_numel": 4 * 64 * 64,
             },
@@ -82,6 +84,7 @@ def _sample_result(profile, backend, *, per_step=0.25, e2e=2.1, sha_override=Non
             "forward_dtype": "BF16",
             "pag_dtype": "BF16",
             "device": device,
+            "device_observations": observations,
             "denoise_shape": [4096, 128],
             "pag_shape": [4096, 128],
         },
@@ -208,7 +211,9 @@ class Dec1PilotComparisonTests(unittest.TestCase):
                 body = overlay_base[expected_path]
                 self.assertNotIn(b"__SGA_DEC1_COMMON__", body)
                 self.assertNotIn(b"__SGA_CUDA_RECEIPT__", body)
-                self.assertIn(b"struct PilotSha256", body)
+                self.assertIn(b"gen_core::vector::sha256_hex", body)
+                self.assertIn(b"device_observations", body)
+                self.assertNotIn(b"struct PilotSha256", body)
                 if backend == "candle-cuda":
                     self.assertIn(f"(0, {cap})".encode(), body)
 
@@ -241,6 +246,20 @@ class Dec1PilotComparisonTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "completion marker"):
                 pilots.observe("wrong\n", root / "supra2-mlx.json", "supra2", "mlx", 300)
+
+            for label, mut in (
+                ("missing-obs", lambda s: s["sample"].pop("device_observations")),
+                ("missing-scope", lambda s: s["sample"]["device_observations"].pop("forward_pag")),
+                ("cpu-fallback", lambda s: s["sample"]["device_observations"].__setitem__("denoise", ["mlx-cpu:0", "mlx-metal:0"])),
+                ("cpu-only", lambda s: s["sample"]["device_observations"].__setitem__("forward", ["mlx-cpu:0"])),
+            ):
+                bad_dev = _sample_result("flux3", "mlx")
+                mut(bad_dev)
+                dev_path = root / f"bad-{label}.json"
+                dev_path.write_text(json.dumps(bad_dev), encoding="utf-8")
+                with self.subTest(case=label):
+                    with self.assertRaisesRegex(ValueError, "device observations"):
+                        pilots.observe("SGA_DEC1_PILOT_COMPLETE flux3\n", dev_path, "flux3", "mlx", 600)
 
     def test_verify_preflight_validates_exact_schedule_and_rejects_bad_schedules(self):
         valid_flux = _preflight_row("flux3", "mlx")

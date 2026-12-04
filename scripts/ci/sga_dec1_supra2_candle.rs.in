@@ -1,7 +1,6 @@
 // Installed only into disposable exact source checkouts by sga_dec1_pilot_comparison.py.
-use candle_gen::candle_core::{DType, Device, Tensor};
-#[cfg(feature = "cuda")]
-use candle_gen::candle_core::DeviceLocation;
+use candle_gen::candle_core::{DType, Device, DeviceLocation, Tensor};
+use candle_gen::gen_core::vector::sha256_hex;
 use candle_gen::gen_core::{CancelFlag, Progress};
 use candle_gen_supra2::sampling::{self, ContextBatch};
 use candle_gen_supra2::SupraDit;
@@ -9,7 +8,12 @@ use gen_core_checkpoint::supra2::Supra2Config;
 use serde_json::json;
 #[cfg(feature = "cuda")]
 use std::fs;
-use std::{collections::HashMap, env, path::{Path, PathBuf}, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap},
+    env,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 type ProofResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -33,6 +37,14 @@ fn pilot_config() -> Supra2Config {
         ctx_dim: 768,
         ctx_len: 120,
         freq_dim: 256,
+    }
+}
+
+fn device_location_label(device: &Device) -> String {
+    match device.location() {
+        DeviceLocation::Cuda { gpu_id } => format!("candle-cuda:{gpu_id}"),
+        DeviceLocation::Metal { gpu_id } => format!("candle-metal:{gpu_id}"),
+        DeviceLocation::Cpu => "candle-cpu".to_string(),
     }
 }
 
@@ -135,10 +147,12 @@ fn main() -> ProofResult<()> {
     let cancel = CancelFlag::new();
     let mut progress = Vec::with_capacity(STEPS as usize);
     let mut step_host_seconds = Vec::with_capacity(STEPS as usize);
+    let mut denoise_devices = BTreeSet::new();
 
     let e2e_start = Instant::now();
     let denoise_start = Instant::now();
     let mut prev_step = denoise_start;
+    denoise_devices.insert(device_location_label(z0.device()));
     let out = sampling::denoise(
         &dit,
         z0,
@@ -150,6 +164,7 @@ fn main() -> ProofResult<()> {
         &mut |event| {
             if let Progress::Step { current, total } = event {
                 assert_eq!(total, STEPS);
+                denoise_devices.insert(device_location_label(&device));
                 progress.push(current);
                 let now = Instant::now();
                 step_host_seconds.push(now.duration_since(prev_step).as_secs_f64());
@@ -158,6 +173,7 @@ fn main() -> ProofResult<()> {
         },
     )?;
     device.synchronize()?;
+    denoise_devices.insert(device_location_label(out.device()));
     let denoise_seconds = denoise_start.elapsed().as_secs_f64();
 
     assert_eq!(out.dtype(), DType::F32);
@@ -169,13 +185,18 @@ fn main() -> ProofResult<()> {
     let output_sha256 = verify_and_hash_f32_slice(&host_vals, "supra2")?;
     let end_to_end_seconds = e2e_start.elapsed().as_secs_f64();
     let seconds_per_step = denoise_seconds / f64::from(STEPS);
+    let observed_device = single_observed_device(&[("denoise", &denoise_devices)])?;
+    assert_eq!(observed_device, device_label);
 
     assert_eq!(progress, (1..=STEPS).collect::<Vec<_>>());
     let row = json!({
         "plan": plan,
         "sample": {
             "dtype": "F32",
-            "device": device_label,
+            "device": observed_device,
+            "device_observations": {
+                "denoise": denoise_devices.iter().collect::<Vec<_>>(),
+            },
             "output_shape": [1, cfg.latent_channels, cfg.latent_size, cfg.latent_size],
             "output_numel": cfg.latent_numel(),
         },
