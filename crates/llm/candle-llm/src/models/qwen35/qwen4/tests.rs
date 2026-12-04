@@ -1316,9 +1316,14 @@ fn a_pause_loses_none_of_the_rows_its_head_needs() {
         );
         assert_head_saw_only(&truth, &model, &head, &proposer.proposed, &what);
         if device.is_cuda() {
-            // One graph per number of tokens: a step of the pause replays the plain probe's.
+            // One graph per number of tokens: a step of the pause replays the plain probe's. The one
+            // forward too long for a graph is the prompt's.
             let graphs = run.record.cuda_graphs;
-            assert_eq!(graphs.fallback_reason, None, "{what}");
+            assert_eq!(
+                graphs.fallback_reason,
+                Some(crate::decode::graph::REASON_SHAPE),
+                "{what}"
+            );
             assert!(
                 (1..=4).contains(&graphs.captured) && graphs.replayed > 48,
                 "{what}: {}",

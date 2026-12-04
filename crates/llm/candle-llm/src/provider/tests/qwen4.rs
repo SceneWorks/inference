@@ -49,7 +49,11 @@ const THINK_END: u32 = 245;
 const END_OF_TEXT: u32 = 250;
 
 fn load(dir: &std::path::Path) -> LlamaProvider {
-    let mut provider = LlamaProvider::load(&spec_at(dir, None)).unwrap();
+    load_spec(&spec_at(dir, None))
+}
+
+fn load_spec(spec: &LoadSpec) -> LlamaProvider {
+    let mut provider = LlamaProvider::load(spec).unwrap();
     // The tiny patches are 4 pixels wide, so the published minimum is more tokens than the tiny
     // context holds.
     provider.vision.as_mut().unwrap().processor.min_pixels = 64;
@@ -373,18 +377,25 @@ fn largest_gap(a: &[f32], b: &[f32]) -> f32 {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_prepared_tier_answers_as_a_tier_quantized_at_load() {
+    // `spec_at` switches the graph runner off. These loads leave it to its default, as a user's do.
+    let _switch = crate::decode::graph::cuda_graphs_policy_guard(None);
+    let load = |dir: &std::path::Path, quantize| {
+        load_spec(&LoadSpec {
+            cuda_graphs: None,
+            ..spec_at(dir, quantize)
+        })
+    };
     let mut tiers = Vec::new();
     for source in [false, true].map(snapshot_to_quantize) {
-        let bf16 = logits_of(&load(source.path()), "image");
+        let bf16 = logits_of(&load(source.path(), None), "image");
         for quantize in [Quantize::Q8, Quantize::Q4] {
             let out = tempfile::tempdir().unwrap();
             let out = out.path().join("tier");
             let spec = tier(source.path(), &out, quantize);
             assert!(crate::prepare::can_prepare(&spec));
             crate::prepare::prepare(&spec).unwrap();
-            let prepared = load(&out);
-            let mut at_load = LlamaProvider::load(&spec_at(source.path(), Some(quantize))).unwrap();
-            at_load.vision.as_mut().unwrap().processor.min_pixels = 64;
+            let prepared = load(&out, None);
+            let at_load = load(source.path(), Some(quantize));
             for (proposer, speculative) in [
                 (ProposerKind::None, Speculative::Off),
                 (
@@ -402,11 +413,14 @@ fn a_prepared_tier_answers_as_a_tier_quantized_at_load() {
                     );
                     let report = out.decode.unwrap();
                     assert_eq!(report.proposer, proposer);
-                    // On a GPU a tier's steps replay, as the dense model's do.
+                    // On a GPU a tier's steps replay, as the dense model's do. The one forward too
+                    // long for a graph is the prompt's.
                     if provider.model.device().is_cuda() {
                         let graphs = &report.cuda_graphs;
-                        assert!(
-                            graphs.enabled && graphs.fallback_reason.is_none(),
+                        assert!(graphs.enabled, "{graphs:?}");
+                        assert_eq!(
+                            graphs.fallback_reason.as_deref(),
+                            Some(crate::decode::graph::REASON_SHAPE),
                             "{graphs:?}"
                         );
                         assert!(graphs.captured > 0 && graphs.replayed > 0, "{graphs:?}");
