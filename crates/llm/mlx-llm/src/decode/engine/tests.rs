@@ -3827,21 +3827,22 @@ fn a_timed_clear_loser_is_demoted_within_its_first_window_and_a_winner_never() {
 }
 
 /// On MLX's pipelined path a measured loss demotes and hands the rest to the pipelined loop
-/// (a lookup accepting one draft per step at r = 2.4 — above the static 0.4), while the static
+/// (a lookup accepting one draft per step at r = 2.4 — above the static 0.4 — once a depth of one
+/// draft, which would accept as many, has measured as dear on this clock), while the static
 /// threshold still demotes where the measured gain does not (accepting nothing at r = 1.0) —
 /// the plain loop's tokens either way.
 #[ignore = "model inference; explicit model-proof workflow"]
 #[test]
 fn a_timed_pipelined_run_demotes_on_a_measured_loss_or_its_static_threshold() {
     let model = causal();
-    let config = greedy(48);
+    let config = greedy(64);
     let expected = plain(&model, &PROMPT, &config, None).tokens;
     for (script, ratio, basis, demoted_at) in [
         (
             Script::Pattern(|_| 1),
             2.4,
             core_llm::DemotionBasis::Measured,
-            1 + PROBE + 2 * WINDOW,
+            1 + PROBE + 2 * (WINDOW + core_llm::ADAPTIVE_PROBE_STEPS as usize),
         ),
         (
             Script::Wrong,
@@ -3862,7 +3863,7 @@ fn a_timed_pipelined_run_demotes_on_a_measured_loss_or_its_static_threshold() {
         assert_eq!((d.basis, d.demoted), (basis, true), "{ratio}");
         assert_eq!(
             run.stats.pipelined,
-            48 - demoted_at - 1,
+            64 - demoted_at - 1,
             "{ratio}: the rest is pipelined"
         );
     }
@@ -3870,23 +3871,58 @@ fn a_timed_pipelined_run_demotes_on_a_measured_loss_or_its_static_threshold() {
     println!("MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::a_timed_pipelined_run_demotes_on_a_measured_loss_or_its_static_threshold");
 }
 
-/// A clock that moves a fixed tick at every reading: every timed step measures the same
-/// (`r = 1`), whatever the target.
-#[derive(Default)]
-struct TickClock(std::cell::Cell<std::time::Duration>);
+/// The MTP head, which drafts for its own model, on that model [`Timed`].
+struct TimedHead<'a>(MtpProposer<'a>);
 
-impl core_llm::DecodeClock for TickClock {
-    fn now(&self) -> std::time::Duration {
-        let now = self.0.get() + std::time::Duration::from_millis(5);
-        self.0.set(now);
-        now
+impl Proposer<Timed<'_, Qwen35Model>> for TimedHead<'_> {
+    fn kind(&self) -> ProposerKind {
+        self.0.kind()
+    }
+    fn wants_hidden(&self) -> bool {
+        self.0.wants_hidden()
+    }
+    fn warm(
+        &mut self,
+        target: &Timed<'_, Qwen35Model>,
+        prompt: &[i32],
+        hidden: Option<&Array>,
+    ) -> Result<Option<Array>> {
+        self.0.warm(target.inner, prompt, hidden)
+    }
+    fn propose(
+        &mut self,
+        target: &Timed<'_, Qwen35Model>,
+        ctx: &ProposeContext<'_>,
+        sampler: &mut DraftSampler<'_, '_>,
+    ) -> Result<Proposal> {
+        self.0.propose(target.inner, ctx, sampler)
+    }
+    fn commit(
+        &mut self,
+        target: &Timed<'_, Qwen35Model>,
+        anchor: i32,
+        accepted: &[i32],
+        hidden: Option<&Array>,
+        position: i32,
+    ) -> Result<()> {
+        self.0
+            .commit(target.inner, anchor, accepted, hidden, position)
+    }
+    fn catch_up(
+        &mut self,
+        target: &Timed<'_, Qwen35Model>,
+        tokens: &[i32],
+        preceding_hidden: Option<&Array>,
+        position: i32,
+    ) -> Result<()> {
+        self.0
+            .catch_up(target.inner, tokens, preceding_hidden, position)
     }
 }
 
-/// The real MTP head through a timed run (the head is bound to its own model, so a
-/// [`TickClock`] times it: every step the same, `r = 1`): the plain probe, the head caught up
-/// on the probed tokens, its proposals — the plain loop's tokens throughout. Accepting nothing
-/// at `r = 1` breaks even (measured gain 1.0), so on the unpipelined path the measured gain
+/// The real MTP head through a timed run where every step costs the same (`r = 1`): the plain
+/// probe, the head caught up on the probed tokens, its proposals — the plain loop's tokens
+/// throughout. Accepting nothing at `r = 1` breaks even (measured gain 1.0), so on the unpipelined path the measured gain
 /// keeps the head where the static 0.725 would have demoted it.
 #[ignore = "model inference; explicit model-proof workflow"]
 #[test]
@@ -3894,18 +3930,8 @@ fn a_timed_mtp_head_catches_up_after_the_probe() {
     let model = qwen35(true);
     let config = greedy(48);
     let expected = plain(&model, &PROMPT, &config, None).tokens;
-    let clock = std::rc::Rc::new(TickClock::default());
-    let run = core_llm::with_decode_clock(Some(clock), || {
-        run_streamed(
-            &model,
-            &mut MtpProposer::new(),
-            &PROMPT,
-            &config,
-            2,
-            AUTO,
-            Pipelining::Off,
-        )
-    });
+    let mut head = TimedHead(MtpProposer::new());
+    let run = timed_run(&model, &mut head, &config, 2, 1.0, Pipelining::Off);
     assert_eq!(run.output.tokens, expected);
     assert_eq!(
         run.report.accepted_tokens, 0,

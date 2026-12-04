@@ -4757,8 +4757,9 @@ mod tests {
     /// E5 (sc-24446): prompt lookup under `auto` is demoted on Candle below its measured
     /// break-even (cuda-campaign-a; 0.21 accepted drafts per verify at depth 4): a never-accepting
     /// lookup at the end of its first window, with the reference loop's tokens; a lookup accepting
-    /// 3 drafts per 16-verify window (0.1875) is demoted at its first window too, one accepting 4
-    /// (0.25) is kept to the end.
+    /// 2 drafts per 16-verify window (0.125, below the break-even of every depth that could accept
+    /// them) is demoted at its first window too; one accepting 3 together (0.1875) goes on at depth
+    /// 3, whose break-even is 0.17 (SW-7386); one accepting 4 (0.25) is kept as it is.
     #[test]
     #[ignore = "model inference; explicit model workflow only"]
     fn auto_demotes_prompt_lookup_on_candle_below_its_threshold() {
@@ -4776,7 +4777,8 @@ mod tests {
 
         let config = greedy(96);
         let expected = reference(&model, &PROMPT, &config).tokens;
-        for (right, demoted) in [(3, true), (4, false)] {
+        for (right, depth) in [(2, 0), (3, 3), (4, 4)] {
+            let demoted = depth == 0;
             let script = Script::Partial {
                 every: WINDOW,
                 right,
@@ -4791,6 +4793,8 @@ mod tests {
                 demoted.then_some(first_window),
                 "{right} right"
             );
+            let adaptive = run.record.adaptive_speculative.as_ref().unwrap();
+            assert_eq!(adaptive.final_depth, depth, "{right} right: {adaptive:?}");
             if !demoted {
                 assert!(run.stats.verify_steps > 3 * WINDOW, "{:?}", run.stats);
                 assert!(partial.proposals + 1 >= run.stats.verify_steps);
