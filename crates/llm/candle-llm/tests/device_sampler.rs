@@ -1194,7 +1194,55 @@ mod cuda {
     #[ignore = "model inference; explicit model workflow only"]
     fn ac3_cuda_penalties_and_constraints_take_the_host_path() {
         let model = tiny_qwen35(&gpu());
-        assert_host_routes_are_reported(&model);
+        // SW-7356 AC1: penalties and constraints run on CUDA device by default (zero logits copied).
+        let mut penalized = stochastic(TOKENS);
+        penalized.sampling.repetition_penalty = 1.3;
+        penalized.sampling.repetition_context = 16;
+        let (tokens, record) = run_step(&model, &penalized);
+        assert_eq!(tokens.len(), TOKENS);
+        assert_eq!(record.sampler.path, Some(SamplerPath::Device));
+        assert_eq!(record.sampler.logits_to_host, 0);
+        assert_eq!(record.sampler.device_draws, TOKENS as u64);
+        assert_eq!(record.sampler.host_draws, 0);
+
+        let mut presence = stochastic(TOKENS);
+        presence.sampling.presence_penalty = 0.4;
+        let (_, record) = run_step(&model, &presence);
+        assert_eq!(record.sampler.path, Some(SamplerPath::Device));
+        assert_eq!(record.sampler.logits_to_host, 0);
+
+        let mut mask = EvenOnly((0..TINY_VOCAB).map(|i| i % 2 == 0).collect());
+        let (out, record) = generate_step(
+            &model,
+            &PROMPT,
+            &stochastic(TOKENS),
+            &CancelFlag::new(),
+            &mut |_| {},
+            Some(&mut mask),
+        )
+        .unwrap();
+        assert!(out.tokens.iter().all(|t| t % 2 == 0), "mask honoured");
+        assert_eq!(record.sampler.path, Some(SamplerPath::Device));
+        assert_eq!(record.sampler.logits_to_host, 0);
+        assert_eq!(record.host_syncs, TOKENS as u64);
+
+        // Forced reference path falls back explicitly with `host:reference`.
+        let (_, ref_rec) = with_reference_sampler(|| {
+            generate_step(
+                &model,
+                &PROMPT,
+                &penalized,
+                &CancelFlag::new(),
+                &mut |_| {},
+                None,
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            ref_rec.sampler.path,
+            Some(SamplerPath::Host(HostSampleReason::Reference))
+        );
+
         assert_greedy_unchanged(&tiny_llama(&gpu()));
         assert_greedy_unchanged(&model);
 
@@ -1303,6 +1351,285 @@ mod cuda {
                 "rows": rows,
             })
         );
+    }
+
+    #[test]
+    fn ac1_packed_mask_and_penalties_match_host_distribution() {
+        use candle_llm::primitives::{sample_with_packed_mask, sampler_counters, PackedMaskSlice};
+        use std::borrow::Cow;
+
+        let device = gpu();
+        for vocab in [256usize, 248_320] {
+            let logits: Vec<f32> = (0..vocab)
+                .map(|i| {
+                    if i % 9_973 == 17 || (vocab < 1_000 && i % 5 == 0) {
+                        5.5 + ((i as f32) * 0.29).sin() * 2.0
+                    } else {
+                        -6.0 + ((i as f32) * 0.017).sin() * 2.0
+                    }
+                })
+                .collect();
+            let history = vec![17, 17, 34, 9_990.min(vocab as i32 - 1), 0];
+            let mut allow_bool = vec![false; vocab];
+            for i in (0..vocab).step_by(3) {
+                allow_bool[i] = true;
+            }
+            allow_bool[17.min(vocab - 1)] = true;
+            allow_bool[34.min(vocab - 1)] = true;
+            let words = core_llm::pack_allow_mask(&allow_bool);
+            let any = core_llm::mask_has_any_allowed(&words, vocab);
+
+            let params = SamplingParams {
+                temperature: 0.4,
+                top_p: 0.9,
+                top_k: 16,
+                repetition_penalty: 1.25,
+                repetition_context: 16,
+                presence_penalty: 0.5,
+                presence_penalty_generated_only: false,
+                presence_penalty_prompt_len: 0,
+            };
+            assert_eq!(
+                sampler_path(&device, vocab, &params, true),
+                SamplerPath::Device
+            );
+
+            let host_t = Tensor::from_vec(logits.clone(), (1, vocab), &Device::Cpu).unwrap();
+            let shaped = shaped_candidates(&host_t, &history, &params, Some(&allow_bool)).unwrap();
+            let total: f64 = shaped.iter().map(|x| f64::from(x.1)).sum();
+            let probs: HashMap<i32, f64> = shaped
+                .into_iter()
+                .filter(|x| x.1 > 0.0)
+                .map(|(t, w)| (t, f64::from(w) / total))
+                .collect();
+
+            let dev_t = Tensor::from_vec(logits, (1, vocab), &device)
+                .unwrap()
+                .to_dtype(DType::BF16)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap();
+            let n = if vocab > 10_000 { 4_000u64 } else { 15_000u64 };
+            let mut rng = SplitMix64::new(0x7356_u64 + vocab as u64);
+            let before = sampler_counters();
+            let draws: Vec<i32> = (0..n)
+                .map(|_| {
+                    sample_with_packed_mask(
+                        &dev_t,
+                        &history,
+                        &params,
+                        &mut rng,
+                        Some(PackedMaskSlice {
+                            words: Cow::Borrowed(&words),
+                            cache_id: Some(0x9001),
+                            any_allowed: any,
+                        }),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let after = sampler_counters();
+            assert_eq!(after.logits_to_host - before.logits_to_host, 0);
+            assert_eq!(after.device_draws - before.device_draws, n);
+            let (p, bins) = chi_square_p(&tally(draws), &probs, n);
+            eprintln!("[sw-7356 ac1] V={vocab} packed_mask+penalties: p={p:.4} bins={bins}");
+            assert!(p > 0.001, "V={vocab} p={p}");
+        }
+    }
+
+    #[test]
+    fn ac1_verify_linear_device_matches_target_distribution() {
+        use candle_llm::primitives::{verify_linear_device, DeviceDraftDist, PackedMaskSlice};
+        use std::borrow::Cow;
+
+        let device = gpu();
+        let vocab = 12usize;
+        let params = SamplingParams {
+            temperature: 0.4,
+            top_p: 0.9,
+            repetition_penalty: 1.3,
+            repetition_context: 8,
+            presence_penalty: 0.4,
+            presence_penalty_generated_only: false,
+            presence_penalty_prompt_len: 0,
+            ..Default::default()
+        };
+        let row0 = vec![
+            1.0, 2.2, 0.3, 1.7, -0.5, 1.2, 0.0, 1.9, -1.0, 0.8, 0.4, -0.2,
+        ];
+        let row1 = vec![
+            0.5, -0.2, 2.5, 0.9, 1.6, 0.1, -0.4, 0.8, 1.3, -0.6, 0.2, 1.1,
+        ];
+        let mut combined = row0.clone();
+        combined.extend_from_slice(&row1);
+        let target_logits = Tensor::from_vec(combined, (1, 2, vocab), &device).unwrap();
+
+        let allow0: Vec<bool> = (0..vocab).map(|i| i != 1).collect();
+        let allow1: Vec<bool> = vec![true; vocab];
+        let w0 = core_llm::pack_allow_mask(&allow0);
+        let w1 = core_llm::pack_allow_mask(&allow1);
+        let m0 = PackedMaskSlice {
+            words: Cow::Borrowed(&w0),
+            cache_id: Some(101),
+            any_allowed: true,
+        };
+        let m1 = PackedMaskSlice {
+            words: Cow::Borrowed(&w1),
+            cache_id: Some(102),
+            any_allowed: true,
+        };
+        let history = [3, 7];
+
+        // Expected marginal distribution on position 0 from host shaped candidates.
+        let host0 = Tensor::from_vec(row0.clone(), (1, vocab), &Device::Cpu).unwrap();
+        let shaped0 = shaped_candidates(&host0, &history, &params, Some(&allow0)).unwrap();
+        let total0: f64 = shaped0.iter().map(|x| f64::from(x.1)).sum();
+        let probs0: HashMap<i32, f64> = shaped0
+            .into_iter()
+            .filter(|x| x.1 > 0.0)
+            .map(|(t, w)| (t, f64::from(w) / total0))
+            .collect();
+
+        let draft_q = vec![(0, 0.25f32), (2, 0.15), (3, 0.35), (7, 0.25)];
+        let q_logits_vec: Vec<f32> = vec![
+            0.25f32.ln(),
+            -50.0,
+            0.15f32.ln(),
+            0.35f32.ln(),
+            -50.0,
+            -50.0,
+            -50.0,
+            0.25f32.ln(),
+            -50.0,
+            -50.0,
+            -50.0,
+            -50.0,
+        ];
+        let q_logits_t = Tensor::from_vec(q_logits_vec.clone(), (1, vocab), &device).unwrap();
+        let host_q_t = Tensor::from_vec(q_logits_vec, (1, vocab), &Device::Cpu).unwrap();
+        let q_from_logits = shaped_candidates(&host_q_t, &history, &params, Some(&allow0)).unwrap();
+
+        let n = 15_000u64;
+        for kind in ["point_mass", "sparse", "device_logits"] {
+            let mut rng = SplitMix64::new(0x5678);
+            let mut first_draws = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                let d = match kind {
+                    "point_mass" => 2,
+                    "sparse" => core_llm::speculative::sample_weighted(&draft_q, rng.next_f32(), 0),
+                    _ => core_llm::speculative::sample_weighted(&q_from_logits, rng.next_f32(), 0),
+                };
+                let (committed, _acc) = match kind {
+                    "point_mass" => verify_linear_device(
+                        &target_logits,
+                        &[d],
+                        &[DeviceDraftDist::PointMass],
+                        &history,
+                        &params,
+                        &[],
+                        &mut rng,
+                        &[Some(m0.clone()), Some(m1.clone())],
+                    )
+                    .unwrap(),
+                    "sparse" => verify_linear_device(
+                        &target_logits,
+                        &[d],
+                        &[DeviceDraftDist::Sparse(&draft_q)],
+                        &history,
+                        &params,
+                        &[],
+                        &mut rng,
+                        &[Some(m0.clone()), Some(m1.clone())],
+                    )
+                    .unwrap(),
+                    _ => verify_linear_device(
+                        &target_logits,
+                        &[d],
+                        &[DeviceDraftDist::DeviceLogits(&q_logits_t)],
+                        &history,
+                        &params,
+                        &[],
+                        &mut rng,
+                        &[Some(m0.clone()), Some(m1.clone())],
+                    )
+                    .unwrap(),
+                };
+                first_draws.push(committed[0]);
+            }
+            let (p, bins) = chi_square_p(&tally(first_draws), &probs0, n);
+            eprintln!("[sw-7356 linear verify] {kind}: p={p:.4} bins={bins}");
+            assert!(p > 0.001, "{kind}: p={p}");
+        }
+    }
+
+    #[test]
+    fn ac1_verify_tree_device_matches_target_distribution() {
+        use candle_llm::primitives::{verify_tree_device, PackedMaskSlice};
+        use core_llm::DraftTree;
+        use std::borrow::Cow;
+
+        let device = gpu();
+        let vocab = 6usize;
+        let params = SamplingParams {
+            temperature: 0.7,
+            top_p: 0.9,
+            repetition_penalty: 1.2,
+            repetition_context: 8,
+            ..Default::default()
+        };
+        let anchor_row = vec![1.0, 2.0, 0.4, 1.5, -0.3, 0.9];
+        let bonus_row = vec![0.1, 0.2, 2.5, 0.3, 0.4, 0.5];
+        let mut all_rows = anchor_row.clone();
+        all_rows.extend_from_slice(&bonus_row);
+        all_rows.extend_from_slice(&bonus_row);
+        let logits = Tensor::from_vec(all_rows, (1, 3, vocab), &device).unwrap();
+
+        let history = [0];
+        let host0 = Tensor::from_vec(anchor_row, (1, vocab), &Device::Cpu).unwrap();
+        let shaped0 = shaped_candidates(&host0, &history, &params, None).unwrap();
+        let total0: f64 = shaped0.iter().map(|x| f64::from(x.1)).sum();
+        let probs0: HashMap<i32, f64> = shaped0
+            .into_iter()
+            .filter(|x| x.1 > 0.0)
+            .map(|(t, w)| (t, f64::from(w) / total0))
+            .collect();
+
+        let q: Vec<(i32, f32)> = vec![(1, 0.5), (3, 0.3), (5, 0.2)];
+        let allow_all = vec![true; vocab];
+        let w_all = core_llm::pack_allow_mask(&allow_all);
+        let m_all = PackedMaskSlice {
+            words: Cow::Borrowed(&w_all),
+            cache_id: Some(777),
+            any_allowed: true,
+        };
+        let extra_histories: Vec<&[i32]> = vec![&[], &[1], &[3]];
+        let masks = vec![Some(m_all.clone()), Some(m_all.clone()), Some(m_all)];
+
+        let n = 15_000u64;
+        let mut rng = SplitMix64::new(0x4321);
+        let mut first_draws = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let drawn = core_llm::speculative::sample_weighted(&q, rng.next_f32(), 1);
+            let sib = if drawn == 1 { 3 } else { 1 };
+            let mut tree = DraftTree::new();
+            tree.push(0, drawn, Some(q.clone()));
+            tree.push(0, sib, None);
+            let walk = verify_tree_device(
+                &logits,
+                &tree,
+                &history,
+                &extra_histories,
+                &params,
+                &[],
+                &mut rng,
+                &masks,
+            )
+            .unwrap();
+            first_draws.push(walk.committed[0]);
+        }
+        let (p, bins) = chi_square_p(&tally(first_draws), &probs0, n);
+        eprintln!("[sw-7356 tree verify]: p={p:.4} bins={bins}");
+        assert!(p > 0.001, "tree verify p={p}");
     }
 }
 

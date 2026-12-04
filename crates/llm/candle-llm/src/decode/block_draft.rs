@@ -317,6 +317,7 @@ impl Proposer for BlockDraftProposer<'_> {
             return Ok(Proposal {
                 drafts: Some(Drafts::Host(Vec::new())),
                 dists: Vec::new(),
+                ..Proposal::default()
             });
         }
         if sampler.device_greedy() {
@@ -324,6 +325,7 @@ impl Proposer for BlockDraftProposer<'_> {
             return Ok(Proposal {
                 drafts: Some(Drafts::Device(drafts)),
                 dists: Vec::new(),
+                ..Proposal::default()
             });
         }
         let width = self.run_draft(ctx)?;
@@ -354,6 +356,7 @@ impl Proposer for BlockDraftProposer<'_> {
         Ok(Proposal {
             drafts: Some(Drafts::Host(drafts)),
             dists,
+            ..Proposal::default()
         })
     }
 

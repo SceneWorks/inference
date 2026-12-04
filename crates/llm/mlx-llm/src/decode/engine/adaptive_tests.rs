@@ -336,6 +336,7 @@ impl Proposer<ScriptedTarget> for MockPrimaryProposer {
         Ok(Proposal {
             drafts: Drafts::Host(drafts),
             dists,
+            ..Proposal::default()
         })
     }
 

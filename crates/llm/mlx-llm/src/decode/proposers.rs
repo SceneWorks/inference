@@ -59,6 +59,7 @@ impl<T: SpeculativeTarget + ?Sized> Proposer<T> for NgramProposer {
         Ok(Proposal {
             drafts: Drafts::Host(ngram_propose(ctx.history, self.max_ngram, ctx.max_drafts)),
             dists: Vec::new(),
+            ..Proposal::default()
         })
     }
 
@@ -240,10 +241,17 @@ where
         let mut fed = 0usize;
         let mut drafts = Vec::with_capacity(ctx.max_drafts);
         let mut dists = Vec::with_capacity(ctx.max_drafts);
+        let mut device_draft_logits = Vec::with_capacity(ctx.max_drafts);
         let mut draft_history = ctx.history.to_vec();
         for step in 0..ctx.max_drafts {
-            let (token, dist) = sampler.sample_draft(&logits, &draft_history)?;
-            dists.extend(dist);
+            let (token, dist, dev_logits) =
+                sampler.sample_draft_for_verify(&logits, &draft_history)?;
+            if let Some(dist) = dist {
+                dists.push(dist);
+            }
+            if let Some(dl) = dev_logits {
+                device_draft_logits.push(dl);
+            }
             drafts.push(token);
             draft_history.push(token);
             if sampler.is_stop(token) || step + 1 == ctx.max_drafts {
@@ -256,6 +264,7 @@ where
         Ok(Proposal {
             drafts: Drafts::Host(drafts),
             dists,
+            device_draft_logits,
         })
     }
 
@@ -610,10 +619,17 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
 
         let mut drafts = Vec::with_capacity(ctx.max_drafts);
         let mut dists = Vec::with_capacity(ctx.max_drafts);
+        let mut device_draft_logits = Vec::with_capacity(ctx.max_drafts);
         let mut draft_history = ctx.history.to_vec();
         for step in 0..ctx.max_drafts {
-            let (draft, dist) = sampler.sample_draft(&logits, &draft_history)?;
-            dists.extend(dist);
+            let (draft, dist, dev_logits) =
+                sampler.sample_draft_for_verify(&logits, &draft_history)?;
+            if let Some(dist) = dist {
+                dists.push(dist);
+            }
+            if let Some(dl) = dev_logits {
+                device_draft_logits.push(dl);
+            }
             drafts.push(draft);
             draft_history.push(draft);
             if sampler.is_stop(draft) {
@@ -634,6 +650,7 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
         Ok(Proposal {
             drafts: Drafts::Host(drafts),
             dists,
+            device_draft_logits,
         })
     }
 

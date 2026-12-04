@@ -2972,6 +2972,7 @@ mod cuda_tests {
             Ok(Proposal {
                 drafts: Some(Drafts::Host(drafts)),
                 dists: Vec::new(),
+                ..Proposal::default()
             })
         }
         fn commit(&mut self, _: i32, _: &[i32], _: Option<&Tensor>, _: i32) -> Result<()> {

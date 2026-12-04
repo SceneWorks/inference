@@ -953,6 +953,7 @@ impl Proposer for OneBranch {
         Ok(Proposal {
             drafts: Some(Drafts::Host(vec![ctx.cur; ctx.max_drafts])),
             dists: Vec::new(),
+            ..Proposal::default()
         })
     }
     fn commit(&mut self, _: i32, _: &[i32], _: Option<&Tensor>, _: i32) -> Result<()> {

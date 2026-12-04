@@ -28,9 +28,10 @@
 //! Every decision is counted per thread ([`super::host_sync`]) so the request's
 //! [`DecodeRecord`](crate::decode::DecodeRecord) names the path and why — never a silent downgrade.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use candle_core::{DType, Device, Tensor};
 
@@ -213,7 +214,27 @@ pub fn with_reference_sampler<T>(f: impl FnOnce() -> T) -> T {
 /// load — reported once with `tracing::warn!` and on every such draw as
 /// [`HostSampleReason::DeviceUnavailable`], never a hard error.
 pub fn device_sampler_available(device: &Device, vocab: usize) -> bool {
-    device.is_cuda() && (1..=DEVICE_SAMPLER_MAX_VOCAB).contains(&vocab) && kernel_available(device)
+    device_sampler_available_for(device, vocab, false, false)
+}
+
+fn device_sampler_available_for(
+    device: &Device,
+    vocab: usize,
+    constrained: bool,
+    has_penalty: bool,
+) -> bool {
+    let max_vocab = if constrained || has_penalty {
+        candle_quant_kernels::SPEC_MAX_VOCAB.min(DEVICE_SAMPLER_MAX_VOCAB)
+    } else {
+        DEVICE_SAMPLER_MAX_VOCAB
+    };
+    if !device.is_cuda() || !(1..=max_vocab).contains(&vocab) || !kernel_available(device) {
+        return false;
+    }
+    if constrained || has_penalty {
+        return candle_quant_kernels::speculative_verify_available(device).is_ok();
+    }
+    true
 }
 
 #[cfg(feature = "cuda")]
@@ -240,20 +261,18 @@ fn degenerate_temperature(temperature: f32) -> bool {
 }
 
 /// Where [`sample`] draws for `params` on `device` over a `vocab`-wide row, with or without a
-/// constraint mask. The request half of the decision is the backend-neutral policy
-/// ([`core_llm::Sampling::sampler_path`]); the device half is [`device_sampler_available`].
+/// constraint mask. Plain unconstrained greedy runs on device everywhere; CUDA additionally serves
+/// constrained and repetition/presence-penalized rows (greedy and stochastic) on device via
+/// packed bitmasks and history kernels.
 pub fn sampler_path(
     device: &Device,
     vocab: usize,
     params: &SamplingParams,
     constrained: bool,
 ) -> SamplerPath {
-    let policy = params.to_core().sampler_path(constrained);
-    if policy != SamplerPath::Device {
-        return policy;
-    }
-    if params.temperature <= 0.0 {
-        return SamplerPath::Device; // greedy: the on-device argmax, on every device
+    let has_penalty = params.repetition_penalty != 1.0 || params.presence_penalty != 0.0;
+    if params.temperature <= 0.0 && !constrained && !has_penalty {
+        return SamplerPath::Device; // plain greedy: the on-device argmax, on every device
     }
     if degenerate_temperature(params.temperature) {
         return SamplerPath::Host(HostSampleReason::DegenerateTemperature);
@@ -265,17 +284,37 @@ pub fn sampler_path(
     {
         return SamplerPath::Host(HostSampleReason::Reference);
     }
-    if device_sampler_available(device, vocab) {
+    if device_sampler_available_for(device, vocab, constrained, has_penalty) {
         SamplerPath::Device
+    } else if constrained {
+        SamplerPath::Host(HostSampleReason::Constraint)
+    } else if has_penalty {
+        SamplerPath::Host(HostSampleReason::Penalty)
     } else {
         SamplerPath::Host(HostSampleReason::DeviceUnavailable)
     }
 }
 
+/// Borrowed or cached LSB-first `u32` packed allow bitset for one decode step.
+#[derive(Clone)]
+pub struct PackedMaskSlice<'a> {
+    pub words: Cow<'a, [u32]>,
+    pub cache_id: Option<u64>,
+    pub any_allowed: bool,
+}
+
+/// Draft proposal distribution descriptor for on-device speculative verification.
+pub enum DeviceDraftDist<'a> {
+    PointMass,
+    DeviceLogits(&'a Tensor),
+    Sparse(&'a [(i32, f32)]),
+    DenseHost(&'a [(i32, f32)]),
+}
+
 /// Sample the next token id from `logits`.
 ///
 /// * `logits` — `[vocab]` or `[1, vocab]` for the current (last) position.
-/// * `history` — token ids already in the sequence (prompt + generated), for the repetition penalty.
+/// * `history` — token ids already in the sequence (prompt + generated), for penalties.
 /// * `allowed` — an optional per-vocab mask (e.g. a JSON-constraint grammar); `false` (or
 ///   out-of-range) entries are forced to `-inf`.
 ///
@@ -288,26 +327,190 @@ pub fn sample(
     rng: &mut impl TokenRng,
     allowed: Option<&[bool]>,
 ) -> Result<i32> {
-    let path = sampler_path(
-        logits.device(),
-        logits.elem_count(),
-        params,
-        allowed.is_some(),
-    );
+    let vocab = logits.elem_count();
+    let path = sampler_path(logits.device(), vocab, params, allowed.is_some());
     match path {
-        SamplerPath::Device if params.temperature <= 0.0 => {
+        SamplerPath::Device if params.is_plain_greedy() && allowed.is_none() => {
             note_sampler_path(path);
             argmax_device(logits)
         }
-        SamplerPath::Device => {
+        SamplerPath::Device
+            if allowed.is_none()
+                && params.repetition_penalty == 1.0
+                && params.presence_penalty == 0.0 =>
+        {
             let row = logits.flatten_all()?.unsqueeze(0)?;
             let id = sample_device(&row, params, rng)?; // notes the device draw
             Ok(read_token_id(&id.get(0)?)? as i32) // the chosen id: the one host sync
+        }
+        SamplerPath::Device => {
+            let packed = allowed.map(|a| {
+                let len = vocab.min(a.len());
+                let mut words = core_llm::pack_allow_mask(&a[..len]);
+                let need = vocab.div_ceil(32);
+                if words.len() < need {
+                    words.resize(need, 0);
+                }
+                let any = core_llm::mask_has_any_allowed(&words, vocab);
+                PackedMaskSlice {
+                    words: Cow::Owned(words),
+                    cache_id: None,
+                    any_allowed: any,
+                }
+            });
+            sample_with_packed_mask(logits, history, params, rng, packed)
         }
         SamplerPath::Host(_) => {
             note_sampler_path(path);
             sample_host(logits, history, params, rng, allowed)
         }
+    }
+}
+
+/// Like [`sample`], accepting a pre-packed `u32` constraint bitset (with optional cached GPU mask
+/// identifier) so constrained steps avoid allocating/packing full boolean vocab arrays and avoid
+/// redundant HtoD uploads when cached.
+pub fn sample_with_packed_mask(
+    logits: &Tensor,
+    history: &[i32],
+    params: &SamplingParams,
+    rng: &mut impl TokenRng,
+    mask: Option<PackedMaskSlice<'_>>,
+) -> Result<i32> {
+    let vocab = logits.elem_count();
+    let path = sampler_path(logits.device(), vocab, params, mask.is_some());
+    if path == SamplerPath::Device && params.is_plain_greedy() && mask.is_none() {
+        note_sampler_path(path);
+        return argmax_device(logits);
+    }
+    #[cfg(feature = "cuda")]
+    if path == SamplerPath::Device && logits.device().is_cuda() {
+        let row = logits.flatten_all()?.unsqueeze(0)?;
+        let id = cuda::sample_single_row_masked_penalized(&row, history, params, rng, mask)?;
+        note_sampler_path(SamplerPath::Device);
+        return Ok(id);
+    }
+    let bool_mask = mask.map(|m| unpack_allow_mask(&m.words, vocab));
+    note_sampler_path(path);
+    sample_host(logits, history, params, rng, bool_mask.as_deref())
+}
+
+fn unpack_allow_mask(words: &[u32], vocab: usize) -> Vec<bool> {
+    (0..vocab)
+        .map(|i| {
+            let w = words.get(i >> 5).copied().unwrap_or(0);
+            ((w >> (i & 31)) & 1) != 0
+        })
+        .collect()
+}
+
+/// On-device masked and/or repetition/presence-penalized greedy argmax over `[rows, vocab]`
+/// logits (`<= 64` syncs via one `[rows]` transfer of `u32` IDs, zero logits copies).
+pub fn argmax_masked_rows_device(
+    logits: &Tensor,
+    base_history: &[i32],
+    extra_histories: &[&[i32]],
+    params: &SamplingParams,
+    masks: &[Option<PackedMaskSlice<'_>>],
+) -> Result<Vec<i32>> {
+    #[cfg(feature = "cuda")]
+    {
+        cuda::argmax_masked_rows_device(logits, base_history, extra_histories, params, masks)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (logits, base_history, extra_histories, params, masks);
+        Err(Error::Msg(
+            "argmax_masked_rows_device requires a CUDA device".into(),
+        ))
+    }
+}
+
+/// Run exact Leviathan/Chen linear speculative verification on CUDA over target `logits: [k+1, vocab]`,
+/// transferring only `[k + 3]` `u32` scalars back to the host.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_linear_device(
+    logits: &Tensor,
+    draft_ids: &[i32],
+    draft_dists: &[DeviceDraftDist<'_>],
+    base_history: &[i32],
+    params: &SamplingParams,
+    stop_tokens: &[i32],
+    rng: &mut impl TokenRng,
+    masks: &[Option<PackedMaskSlice<'_>>],
+) -> Result<(Vec<i32>, usize)> {
+    #[cfg(feature = "cuda")]
+    {
+        cuda::verify_linear_device(
+            logits,
+            draft_ids,
+            draft_dists,
+            base_history,
+            params,
+            stop_tokens,
+            rng,
+            masks,
+        )
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (
+            logits,
+            draft_ids,
+            draft_dists,
+            base_history,
+            params,
+            stop_tokens,
+            rng,
+            masks,
+        );
+        Err(Error::Msg(
+            "verify_linear_device requires a CUDA device".into(),
+        ))
+    }
+}
+
+/// Run exact SpecInfer recursive rejection-sampling tree verification on CUDA over `logits: [rows, vocab]`,
+/// transferring only `[3 + 2 * rows]` `u32` scalars back to the host.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_tree_device(
+    logits: &Tensor,
+    tree: &core_llm::DraftTree,
+    extra_histories: &[Vec<i32>],
+    base_history: &[i32],
+    params: &SamplingParams,
+    stop_tokens: &[i32],
+    rng: &mut impl TokenRng,
+    masks: &[Option<PackedMaskSlice<'_>>],
+) -> Result<core_llm::TreeWalk> {
+    #[cfg(feature = "cuda")]
+    {
+        cuda::verify_tree_device(
+            logits,
+            tree,
+            extra_histories,
+            base_history,
+            params,
+            stop_tokens,
+            rng,
+            masks,
+        )
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (
+            logits,
+            tree,
+            extra_histories,
+            base_history,
+            params,
+            stop_tokens,
+            rng,
+            masks,
+        );
+        Err(Error::Msg(
+            "verify_tree_device requires a CUDA device".into(),
+        ))
     }
 }
 
@@ -716,6 +919,179 @@ fn nucleus_weights(v: &[f32], params: &SamplingParams) -> Vec<(usize, f32)> {
     weights
 }
 
+fn sparse_penalized_candidates(
+    candidates: &[i32],
+    scores: &[f32],
+    width: usize,
+    history: &[i32],
+    params: &SamplingParams,
+    allowed: Option<&[bool]>,
+) -> Vec<(usize, f32)> {
+    let mut entries: Vec<(usize, f32)> = Vec::with_capacity(candidates.len());
+    let mut id_to_slots: HashMap<i32, Vec<usize>> = HashMap::with_capacity(candidates.len());
+    for (&tok, &score) in candidates.iter().zip(scores) {
+        let Ok(u) = usize::try_from(tok) else {
+            continue;
+        };
+        if u >= width {
+            continue;
+        }
+        if let Some(mask) = allowed {
+            if !mask.get(u).copied().unwrap_or(false) {
+                continue;
+            }
+        }
+        let idx = entries.len();
+        entries.push((u, score));
+        id_to_slots.entry(tok).or_default().push(idx);
+    }
+    if entries.is_empty() {
+        return entries;
+    }
+
+    if params.repetition_penalty != 1.0 && params.repetition_context > 0 {
+        let rep_start = history.len().saturating_sub(params.repetition_context);
+        let mut seen = HashSet::with_capacity(entries.len());
+        for &tok in &history[rep_start..] {
+            if let Some(slots) = id_to_slots.get(&tok) {
+                if seen.insert(tok) {
+                    for &slot_idx in slots {
+                        let slot = &mut entries[slot_idx].1;
+                        *slot = if *slot < 0.0 {
+                            *slot * params.repetition_penalty
+                        } else {
+                            *slot / params.repetition_penalty
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    if params.presence_penalty != 0.0 {
+        let pres_start = if params.presence_penalty_generated_only {
+            params.presence_penalty_prompt_len.min(history.len())
+        } else {
+            0
+        };
+        let mut seen = HashSet::with_capacity(entries.len());
+        for &tok in &history[pres_start..] {
+            if let Some(slots) = id_to_slots.get(&tok) {
+                if seen.insert(tok) {
+                    for &slot_idx in slots {
+                        entries[slot_idx].1 -= params.presence_penalty;
+                    }
+                }
+            }
+        }
+    }
+
+    entries.sort_unstable_by_key(|&(u, _)| u);
+    entries
+}
+
+fn sparse_argmax(entries: &[(usize, f32)]) -> i32 {
+    let Some(&(mut best_u, mut best_s)) = entries.first() else {
+        return 0;
+    };
+    for &(u, s) in &entries[1..] {
+        if !s.is_nan() && (best_s.is_nan() || s > best_s || (s == best_s && u < best_u)) {
+            best_s = s;
+            best_u = u;
+        } else if s.is_nan() && best_s.is_nan() && u < best_u {
+            best_u = u;
+        }
+    }
+    best_u as i32
+}
+
+fn sparse_nucleus_weights(entries: &[(usize, f32)], params: &SamplingParams) -> Vec<(i32, f32)> {
+    let max = entries
+        .iter()
+        .map(|x| x.1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max.is_finite() {
+        return Vec::new();
+    }
+    let inv_t = 1.0 / params.temperature;
+    let mut weights: Vec<(usize, f32)> = entries
+        .iter()
+        .filter_map(|&(u, s)| {
+            let w = ((s - max) * inv_t).exp();
+            (w > 0.0).then_some((u, w))
+        })
+        .collect();
+    if weights.is_empty() {
+        return Vec::new();
+    }
+    if params.top_k > 0 && params.top_k < weights.len() {
+        weights.select_nth_unstable_by(params.top_k - 1, |a, b| weight_desc_index_asc(*a, *b));
+        weights.truncate(params.top_k);
+    }
+    if params.top_p < 1.0 {
+        weights = nucleus_select(&weights, params.top_p);
+    }
+    weights.into_iter().map(|(u, w)| (u as i32, w)).collect()
+}
+
+/// Sparse equivalent of [`shaped_candidates`] over `candidates` / `scores` without allocating a
+/// full `width`-wide dense logits row on the host.
+pub fn shape_sparse_candidates(
+    candidates: &[i32],
+    scores: &[f32],
+    width: usize,
+    history: &[i32],
+    params: &SamplingParams,
+    allowed: Option<&[bool]>,
+) -> Vec<(i32, f32)> {
+    let entries = sparse_penalized_candidates(candidates, scores, width, history, params, allowed);
+    sparse_nucleus_weights(&entries, params)
+}
+
+type SparseSampleResult = (i32, Option<Vec<(i32, f32)>>);
+
+/// Sparse equivalent of sampling from `candidates` / `scores` without allocating a `width`-wide
+/// dense logits row or pulling logits from device. Returns `(chosen, dist_opt)`.
+pub fn sample_sparse_candidates(
+    candidates: &[i32],
+    scores: &[f32],
+    width: usize,
+    history: &[i32],
+    params: &SamplingParams,
+    rng: &mut impl TokenRng,
+    allowed: Option<&[bool]>,
+) -> Option<SparseSampleResult> {
+    let entries = sparse_penalized_candidates(candidates, scores, width, history, params, allowed);
+    if entries.is_empty() {
+        return None;
+    }
+    if params.temperature <= 0.0 {
+        let mut best: Option<(usize, f32)> = None;
+        for &(u, s) in &entries {
+            best = match best {
+                Some((bu, bs)) if s < bs || (s == bs && u > bu) || s.is_nan() => Some((bu, bs)),
+                _ => Some((u, s)),
+            };
+        }
+        return best.map(|(u, _)| (u as i32, None));
+    }
+    let weights = sparse_nucleus_weights(&entries, params);
+    let total: f32 = weights.iter().map(|x| x.1).sum();
+    if total <= 0.0 || !total.is_finite() {
+        let _ = rng.next_f32();
+        return Some((sparse_argmax(&entries), Some(Vec::new())));
+    }
+    let mut target = rng.next_f32() * total;
+    for &(i, w) in &weights {
+        target -= w;
+        if target <= 0.0 {
+            return Some((i, Some(weights)));
+        }
+    }
+    let chosen = weights.last().map(|x| x.0).unwrap_or(0);
+    Some((chosen, Some(weights)))
+}
+
 /// On-device argmax of a `[vocab]` / `[1, vocab]` logits row. Greedy fast path — avoids pulling the
 /// full vocabulary to the host.
 ///
@@ -1041,6 +1417,796 @@ mod cuda {
         }
         let storage = Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev));
         Ok(Tensor::from_storage(storage, n, BackpropOp::none(), false))
+    }
+
+    const MASK_CACHE_CAP: usize = 64;
+
+    struct MaskGpuCache {
+        entries: std::collections::VecDeque<((usize, u64, usize), Tensor)>,
+    }
+
+    impl Default for MaskGpuCache {
+        fn default() -> Self {
+            Self {
+                entries: std::collections::VecDeque::with_capacity(MASK_CACHE_CAP),
+            }
+        }
+    }
+
+    thread_local! {
+        static MASK_GPU_CACHE: std::cell::RefCell<MaskGpuCache> =
+            std::cell::RefCell::new(MaskGpuCache::default());
+    }
+
+    fn upload_or_cached_mask(
+        mask: &super::PackedMaskSlice<'_>,
+        vocab: usize,
+        device: &Device,
+    ) -> Result<Tensor> {
+        let dev = device.as_cuda_device()?;
+        let ordinal = dev.cuda_stream().context().ordinal();
+        let need_words = vocab.div_ceil(32);
+        if let Some(cache_id) = mask.cache_id {
+            if let Some(hit) = MASK_GPU_CACHE.with(|c| {
+                let mut cache = c.borrow_mut();
+                cache
+                    .entries
+                    .iter()
+                    .find(|(k, t)| *k == (ordinal, cache_id, vocab) && t.elem_count() >= need_words)
+                    .map(|(_, t)| t.clone())
+            }) {
+                return Ok(hit);
+            }
+            let uploaded = upload_mask_words(&mask.words, need_words, device)?;
+            MASK_GPU_CACHE.with(|c| {
+                let mut cache = c.borrow_mut();
+                if cache.entries.len() >= MASK_CACHE_CAP {
+                    cache.entries.pop_front();
+                }
+                cache
+                    .entries
+                    .push_back(((ordinal, cache_id, vocab), uploaded.clone()));
+            });
+            return Ok(uploaded);
+        }
+        upload_mask_words(&mask.words, need_words, device)
+    }
+
+    fn upload_mask_words(words: &[u32], need_words: usize, device: &Device) -> Result<Tensor> {
+        if words.len() == need_words {
+            Ok(Tensor::from_slice(words, need_words, device)?)
+        } else if words.len() > need_words {
+            Ok(Tensor::from_slice(
+                &words[..need_words],
+                need_words,
+                device,
+            )?)
+        } else {
+            let mut padded = Vec::with_capacity(need_words);
+            padded.extend_from_slice(words);
+            padded.resize(need_words, 0);
+            Ok(Tensor::from_vec(padded, need_words, device)?)
+        }
+    }
+
+    fn prepare_batch_masks(
+        row_masks: &[Option<super::PackedMaskSlice<'_>>],
+        vocab: usize,
+        device: &Device,
+    ) -> Result<(Option<Tensor>, Option<Tensor>)> {
+        let mut unique: Vec<(Option<u64>, Tensor)> = Vec::new();
+        let mut row_idx = Vec::with_capacity(row_masks.len());
+        for opt in row_masks {
+            match opt {
+                None => row_idx.push(candle_quant_kernels::SPEC_NO_INDEX),
+                Some(mask) => {
+                    let existing = mask
+                        .cache_id
+                        .and_then(|cid| unique.iter().position(|(id, _)| *id == Some(cid)));
+                    let slot = if let Some(pos) = existing {
+                        pos
+                    } else {
+                        let t = upload_or_cached_mask(mask, vocab, device)?;
+                        unique.push((mask.cache_id, t));
+                        unique.len() - 1
+                    };
+                    row_idx.push(slot as u32);
+                }
+            }
+        }
+        if unique.is_empty() {
+            return Ok((None, None));
+        }
+        let masks_2d = if unique.len() == 1 {
+            unique[0].1.unsqueeze(0)?
+        } else {
+            let refs: Vec<&Tensor> = unique.iter().map(|(_, t)| t).collect();
+            Tensor::stack(&refs, 0)?
+        };
+        let rmi_t = Tensor::from_vec(row_idx, row_masks.len(), device)?;
+        Ok((Some(masks_2d), Some(rmi_t)))
+    }
+
+    struct BatchPenaltyTensors {
+        pres_bitset: Option<Tensor>,
+        extra_pres_ids: Option<Tensor>,
+        extra_pres_offsets: Option<Tensor>,
+        rep_ids: Option<Tensor>,
+        rep_offsets: Option<Tensor>,
+    }
+
+    fn build_batch_penalties(
+        base_history: &[i32],
+        extra_histories: &[&[i32]],
+        params: &SamplingParams,
+        vocab: usize,
+        device: &Device,
+    ) -> Result<BatchPenaltyTensors> {
+        let rows = extra_histories.len();
+        let mut pres_bitset = None;
+        let mut extra_pres_ids = None;
+        let mut extra_pres_offsets = None;
+        if params.presence_penalty != 0.0 {
+            let words_len = vocab.div_ceil(32);
+            let mut bitset = vec![0u32; words_len];
+            let pres_boundary = if params.presence_penalty_generated_only {
+                params.presence_penalty_prompt_len
+            } else {
+                0
+            };
+            let base_start = pres_boundary.min(base_history.len());
+            let mut any_base = false;
+            for &tok in &base_history[base_start..] {
+                if let Ok(u) = usize::try_from(tok) {
+                    if u < vocab {
+                        bitset[u >> 5] |= 1u32 << (u & 31);
+                        any_base = true;
+                    }
+                }
+            }
+            let mut ep_ids = Vec::new();
+            let mut ep_offs = Vec::with_capacity(rows + 1);
+            ep_offs.push(0u32);
+            for extra in extra_histories {
+                for (offset_in_extra, &tok) in extra.iter().enumerate() {
+                    if base_history.len() + offset_in_extra < pres_boundary {
+                        continue;
+                    }
+                    if let Ok(u) = usize::try_from(tok) {
+                        if u < vocab && ((bitset[u >> 5] >> (u & 31)) & 1) == 0 {
+                            ep_ids.push(u as u32);
+                        }
+                    }
+                }
+                ep_offs.push(ep_ids.len() as u32);
+            }
+            if any_base {
+                pres_bitset = Some(Tensor::from_vec(bitset, words_len, device)?);
+            }
+            if !ep_ids.is_empty() {
+                extra_pres_ids = Some(Tensor::from_vec(ep_ids, ep_ids.len(), device)?);
+                extra_pres_offsets = Some(Tensor::from_vec(ep_offs, rows + 1, device)?);
+            }
+        }
+
+        let mut rep_ids = None;
+        let mut rep_offsets = None;
+        if params.repetition_penalty != 1.0 && params.repetition_context > 0 {
+            let mut all_ids = Vec::new();
+            let mut offs = Vec::with_capacity(rows + 1);
+            offs.push(0u32);
+            let mut seen = super::HashSet::with_capacity(
+                params.repetition_context.min(base_history.len() + 32),
+            );
+            for extra in extra_histories {
+                seen.clear();
+                let total_len = base_history.len() + extra.len();
+                let tail_start = total_len.saturating_sub(params.repetition_context);
+                let base_start = tail_start.min(base_history.len());
+                for &tok in &base_history[base_start..] {
+                    if let Ok(u) = usize::try_from(tok) {
+                        if u < vocab && seen.insert(u as u32) {
+                            all_ids.push(u as u32);
+                        }
+                    }
+                }
+                let extra_start = tail_start.saturating_sub(base_history.len());
+                for &tok in &extra[extra_start..] {
+                    if let Ok(u) = usize::try_from(tok) {
+                        if u < vocab && seen.insert(u as u32) {
+                            all_ids.push(u as u32);
+                        }
+                    }
+                }
+                offs.push(all_ids.len() as u32);
+            }
+            if !all_ids.is_empty() {
+                rep_ids = Some(Tensor::from_vec(all_ids, all_ids.len(), device)?);
+                rep_offsets = Some(Tensor::from_vec(offs, rows + 1, device)?);
+            }
+        }
+
+        Ok(BatchPenaltyTensors {
+            pres_bitset,
+            extra_pres_ids,
+            extra_pres_offsets,
+            rep_ids,
+            rep_offsets,
+        })
+    }
+
+    fn prepare_and_shape_with_state(
+        logits: &Tensor,
+        masks: Option<&Tensor>,
+        rmi: Option<&Tensor>,
+        penalties: &BatchPenaltyTensors,
+        params: &SamplingParams,
+        rng_state: u64,
+        u_override: f32,
+        want_probs: bool,
+        want_ids: bool,
+    ) -> Result<(Option<Tensor>, Option<Tensor>)> {
+        let logits_f32 = logits.to_dtype(candle_core::DType::F32)?.contiguous()?;
+        let needs_prepare = penalties.rep_ids.is_some()
+            || penalties.pres_bitset.is_some()
+            || penalties.extra_pres_ids.is_some();
+        let shaped_input = if needs_prepare {
+            candle_quant_kernels::prepare_masked_penalized_f32(
+                &logits_f32,
+                masks,
+                rmi,
+                penalties.pres_bitset.as_ref(),
+                penalties.extra_pres_ids.as_ref(),
+                penalties.extra_pres_offsets.as_ref(),
+                params.presence_penalty,
+                penalties.rep_ids.as_ref(),
+                penalties.rep_offsets.as_ref(),
+                params.repetition_penalty,
+            )?
+        } else {
+            logits_f32
+        };
+        let inv_t = if params.temperature <= 0.0 {
+            0.0
+        } else {
+            1.0 / params.temperature
+        };
+        let top_k = u32::try_from(params.top_k).unwrap_or(u32::MAX);
+        Ok(candle_quant_kernels::shape_and_sample_f32(
+            &shaped_input,
+            masks,
+            rmi,
+            inv_t,
+            top_k,
+            params.top_p,
+            rng_state,
+            u_override,
+            want_probs,
+            want_ids,
+        )?)
+    }
+
+    pub(super) fn sample_single_row_masked_penalized(
+        logits: &Tensor,
+        history: &[i32],
+        params: &SamplingParams,
+        rng: &mut impl super::TokenRng,
+        mask: Option<super::PackedMaskSlice<'_>>,
+    ) -> Result<i32> {
+        let (_rows, vocab) = logits.dims2()?;
+        let dev = logits.device();
+        let (masks_t, rmi_t) = prepare_batch_masks(&[mask], vocab, dev)?;
+        let penalties = build_batch_penalties(history, &[&[]], params, vocab, dev)?;
+        let (rng_state, u_override) = if params.temperature <= 0.0 {
+            (0, -1.0)
+        } else if let Some(state) = rng.reserve_counter_draws(1) {
+            (state, -1.0)
+        } else {
+            (0, rng.next_f32())
+        };
+        let (_, ids_opt) = prepare_and_shape_with_state(
+            logits,
+            masks_t.as_ref(),
+            rmi_t.as_ref(),
+            &penalties,
+            params,
+            rng_state,
+            u_override,
+            false,
+            true,
+        )?;
+        let ids = ids_opt.ok_or_else(|| {
+            crate::error::Error::Msg("sample_single_row_masked_penalized missing ids output".into())
+        })?;
+        Ok(super::read_token_id(&ids.get(0)?)? as i32)
+    }
+
+    pub(super) fn argmax_masked_rows_device(
+        logits: &Tensor,
+        base_history: &[i32],
+        extra_histories: &[&[i32]],
+        params: &SamplingParams,
+        masks: &[Option<super::PackedMaskSlice<'_>>],
+    ) -> Result<Vec<i32>> {
+        let (rows, vocab) = match logits.dims() {
+            [1, n, v] | [n, v] => (*n, *v),
+            dims => {
+                return Err(crate::error::Error::Msg(format!(
+                    "argmax_masked_rows_device: expected [1, n, v] or [n, v], got {dims:?}"
+                )))
+            }
+        };
+        let rows_2d = logits.reshape((rows, vocab))?;
+        let dev = rows_2d.device();
+        let (masks_t, rmi_t) = prepare_batch_masks(masks, vocab, dev)?;
+        let penalties = build_batch_penalties(base_history, extra_histories, params, vocab, dev)?;
+        let mut greedy_params = *params;
+        greedy_params.temperature = 0.0;
+        let (_, ids_opt) = prepare_and_shape_with_state(
+            &rows_2d,
+            masks_t.as_ref(),
+            rmi_t.as_ref(),
+            &penalties,
+            &greedy_params,
+            0,
+            -1.0,
+            false,
+            true,
+        )?;
+        let ids = ids_opt.ok_or_else(|| {
+            crate::error::Error::Msg("argmax_masked_rows_device missing ids output".into())
+        })?;
+        Ok(super::read_token_ids(&ids)?
+            .into_iter()
+            .map(|id| id as i32)
+            .collect())
+    }
+
+    fn stop_tokens_tensor(stop_tokens: &[i32], device: &Device) -> Result<Option<Tensor>> {
+        let valid: Vec<u32> = stop_tokens
+            .iter()
+            .filter_map(|&t| u32::try_from(t).ok())
+            .collect();
+        if valid.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Tensor::from_vec(valid, valid.len(), device)?))
+        }
+    }
+
+    fn reserve_verify_draws(
+        rng: &mut impl super::TokenRng,
+        draws_needed: usize,
+        device: &Device,
+    ) -> Result<(u64, Option<Tensor>)> {
+        if let Some(state) = rng.reserve_counter_draws(draws_needed as u64) {
+            Ok((state, None))
+        } else {
+            let u: Vec<f32> = (0..draws_needed).map(|_| rng.next_f32()).collect();
+            Ok((0, Some(Tensor::from_vec(u, draws_needed, device)?)))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_linear_device(
+        logits: &Tensor,
+        draft_ids: &[i32],
+        draft_dists: &[super::DeviceDraftDist<'_>],
+        base_history: &[i32],
+        params: &SamplingParams,
+        stop_tokens: &[i32],
+        rng: &mut impl super::TokenRng,
+        masks: &[Option<super::PackedMaskSlice<'_>>],
+    ) -> Result<(Vec<i32>, usize)> {
+        let (rows, vocab) = match logits.dims() {
+            [1, n, v] | [n, v] => (*n, *v),
+            dims => {
+                return Err(crate::error::Error::Msg(format!(
+                    "verify_linear_device: expected [1, n, v] or [n, v], got {dims:?}"
+                )))
+            }
+        };
+        let k = draft_ids.len();
+        if rows != k + 1 {
+            return Err(crate::error::Error::Msg(format!(
+                "verify_linear_device: expected {} rows, got {rows}",
+                k + 1
+            )));
+        }
+        let rows_2d = logits.reshape((rows, vocab))?;
+        let dev = rows_2d.device();
+        let mut extra_slices: Vec<&[i32]> = Vec::with_capacity(rows);
+        for r in 0..rows {
+            extra_slices.push(&draft_ids[..r.min(k)]);
+        }
+        let (masks_t, rmi_t) = prepare_batch_masks(masks, vocab, dev)?;
+        let penalties = build_batch_penalties(base_history, &extra_slices, params, vocab, dev)?;
+        let (probs_opt, _) = prepare_and_shape_with_state(
+            &rows_2d,
+            masks_t.as_ref(),
+            rmi_t.as_ref(),
+            &penalties,
+            params,
+            0,
+            -1.0,
+            true,
+            false,
+        )?;
+        let p_probs = probs_opt.ok_or_else(|| {
+            crate::error::Error::Msg("verify_linear_device missing target probs".into())
+        })?;
+
+        let mut q_modes = vec![0u32; k];
+        let mut sparse_rows: Vec<(usize, &[(i32, f32)])> = Vec::new();
+        let mut device_logits_rows: Vec<Option<Tensor>> = vec![None; k];
+        let mut any_dense_logits = false;
+        let mut any_host_dense = false;
+        for (i, ddist) in draft_dists.iter().enumerate() {
+            match ddist {
+                super::DeviceDraftDist::PointMass => q_modes[i] = 0,
+                super::DeviceDraftDist::DeviceLogits(t) => {
+                    q_modes[i] = 1;
+                    device_logits_rows[i] = Some((*t).reshape((1, vocab))?);
+                    any_dense_logits = true;
+                }
+                super::DeviceDraftDist::Sparse(s) if s.len() <= 1 => {
+                    if s.first().is_some_and(|&(t, _)| t == draft_ids[i]) {
+                        q_modes[i] = 0;
+                    } else {
+                        q_modes[i] = 2;
+                        sparse_rows.push((i, *s));
+                    }
+                }
+                super::DeviceDraftDist::Sparse(s) if s.len() <= 64 => {
+                    q_modes[i] = 2;
+                    sparse_rows.push((i, *s));
+                }
+                super::DeviceDraftDist::Sparse(s) | super::DeviceDraftDist::DenseHost(s) => {
+                    if s.len() <= 64 {
+                        q_modes[i] = 2;
+                        sparse_rows.push((i, *s));
+                    } else {
+                        q_modes[i] = 1;
+                        any_host_dense = true;
+                    }
+                }
+            }
+        }
+
+        let q_dense_from_logits = if any_dense_logits {
+            let zero_row = Tensor::zeros((1, vocab), candle_core::DType::F32, dev)?;
+            let stacked_refs: Vec<Tensor> = device_logits_rows
+                .into_iter()
+                .map(|opt| match opt {
+                    Some(t) => t.to_dtype(candle_core::DType::F32),
+                    None => Ok(zero_row.clone()),
+                })
+                .collect::<candle_core::Result<Vec<_>>>()?;
+            let refs: Vec<&Tensor> = stacked_refs.iter().collect();
+            let q_raw = Tensor::cat(&refs, 0)?;
+            let rmi_k = rmi_t.as_ref().map(|r| r.narrow(0, 0, k)).transpose()?;
+            let ep_offs_k = penalties
+                .extra_pres_offsets
+                .as_ref()
+                .map(|o| o.narrow(0, 0, k + 1))
+                .transpose()?;
+            let rep_offs_k = penalties
+                .rep_offsets
+                .as_ref()
+                .map(|o| o.narrow(0, 0, k + 1))
+                .transpose()?;
+            let q_pen = BatchPenaltyTensors {
+                pres_bitset: penalties.pres_bitset.clone(),
+                extra_pres_ids: penalties.extra_pres_ids.clone(),
+                extra_pres_offsets: ep_offs_k,
+                rep_ids: penalties.rep_ids.clone(),
+                rep_offsets: rep_offs_k,
+            };
+            let (q_probs_opt, _) = prepare_and_shape_with_state(
+                &q_raw,
+                masks_t.as_ref(),
+                rmi_k.as_ref(),
+                &q_pen,
+                params,
+                0,
+                -1.0,
+                true,
+                false,
+            )?;
+            q_probs_opt
+        } else {
+            None
+        };
+
+        let q_dense = if any_host_dense {
+            let mut rows_out: Vec<Tensor> = Vec::with_capacity(k);
+            for (i, ddist) in draft_dists.iter().enumerate() {
+                if q_modes[i] == 1 {
+                    match ddist {
+                        super::DeviceDraftDist::DeviceLogits(_) => {
+                            rows_out.push(
+                                q_dense_from_logits
+                                    .as_ref()
+                                    .ok_or_else(|| {
+                                        crate::error::Error::Msg(
+                                            "verify_linear_device missing q_dense_from_logits"
+                                                .into(),
+                                        )
+                                    })?
+                                    .narrow(0, i, 1)?,
+                            );
+                        }
+                        super::DeviceDraftDist::Sparse(s)
+                        | super::DeviceDraftDist::DenseHost(s) => {
+                            let mut row_v = vec![0.0f32; vocab];
+                            let mut sum = 0.0f32;
+                            for &(tok, w) in *s {
+                                if let Ok(u) = usize::try_from(tok) {
+                                    if u < vocab && w > 0.0 {
+                                        row_v[u] += w;
+                                        sum += w;
+                                    }
+                                }
+                            }
+                            if sum > 0.0 {
+                                for v in &mut row_v {
+                                    *v /= sum;
+                                }
+                            }
+                            rows_out.push(Tensor::from_vec(row_v, (1, vocab), dev)?);
+                        }
+                        super::DeviceDraftDist::PointMass => {
+                            rows_out.push(Tensor::zeros((1, vocab), candle_core::DType::F32, dev)?);
+                        }
+                    }
+                } else {
+                    rows_out.push(Tensor::zeros((1, vocab), candle_core::DType::F32, dev)?);
+                }
+            }
+            let refs: Vec<&Tensor> = rows_out.iter().collect();
+            Some(Tensor::cat(&refs, 0)?)
+        } else {
+            q_dense_from_logits
+        };
+
+        let (q_sparse_ids, q_sparse_probs) = if !sparse_rows.is_empty() {
+            let max_stride = sparse_rows
+                .iter()
+                .map(|(_, s)| s.len())
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let mut s_ids = vec![candle_quant_kernels::SPEC_NO_INDEX; k * max_stride];
+            let mut s_probs = vec![0.0f32; k * max_stride];
+            for (row, items) in sparse_rows {
+                for (j, &(tok, w)) in items.iter().enumerate() {
+                    if let Ok(u) = usize::try_from(tok) {
+                        if u < vocab && w > 0.0 {
+                            s_ids[row * max_stride + j] = u as u32;
+                            s_probs[row * max_stride + j] = w;
+                        }
+                    }
+                }
+            }
+            (
+                Some(Tensor::from_vec(s_ids, (k, max_stride), dev)?),
+                Some(Tensor::from_vec(s_probs, (k, max_stride), dev)?),
+            )
+        } else {
+            (None, None)
+        };
+
+        let draft_u32: Vec<u32> = draft_ids.iter().map(|&d| d as u32).collect();
+        let draft_t = Tensor::from_vec(draft_u32, k, dev)?;
+        let q_mode_t = Tensor::from_vec(q_modes, k, dev)?;
+        let stop_t = stop_tokens_tensor(stop_tokens, dev)?;
+        let (rng_state, u_buf_t) = reserve_verify_draws(rng, 2 * k + 1, dev)?;
+
+        let out_t = candle_quant_kernels::verify_linear_f32(
+            &p_probs,
+            &draft_t,
+            Some(&q_mode_t),
+            q_dense.as_ref(),
+            q_sparse_ids.as_ref(),
+            q_sparse_probs.as_ref(),
+            stop_t.as_ref(),
+            rng_state,
+            u_buf_t.as_ref(),
+        )?;
+        let out = super::read_token_ids(&out_t)?;
+        let accepted = (out[0] as usize).min(k);
+        let clen = (out[1] as usize).min(k + 1);
+        let committed: Vec<i32> = out[2..2 + clen].iter().map(|&t| t as i32).collect();
+        Ok((committed, accepted))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_tree_device(
+        logits: &Tensor,
+        tree: &core_llm::DraftTree,
+        extra_histories: &[Vec<i32>],
+        base_history: &[i32],
+        params: &SamplingParams,
+        stop_tokens: &[i32],
+        rng: &mut impl super::TokenRng,
+        masks: &[Option<super::PackedMaskSlice<'_>>],
+    ) -> Result<core_llm::TreeWalk> {
+        let (rows, vocab) = match logits.dims() {
+            [1, n, v] | [n, v] => (*n, *v),
+            dims => {
+                return Err(crate::error::Error::Msg(format!(
+                    "verify_tree_device: expected [1, n, v] or [n, v], got {dims:?}"
+                )))
+            }
+        };
+        if rows != tree.rows() || rows > candle_quant_kernels::SPEC_MAX_TREE_ROWS {
+            return Err(crate::error::Error::Msg(format!(
+                "verify_tree_device: invalid rows {rows} (tree={})",
+                tree.rows()
+            )));
+        }
+        let rows_2d = logits.reshape((rows, vocab))?;
+        let dev = rows_2d.device();
+        let extra_slices: Vec<&[i32]> = extra_histories.iter().map(Vec::as_slice).collect();
+        let (masks_t, rmi_t) = prepare_batch_masks(masks, vocab, dev)?;
+        let penalties = build_batch_penalties(base_history, &extra_slices, params, vocab, dev)?;
+        let (probs_opt, _) = prepare_and_shape_with_state(
+            &rows_2d,
+            masks_t.as_ref(),
+            rmi_t.as_ref(),
+            &penalties,
+            params,
+            0,
+            -1.0,
+            true,
+            false,
+        )?;
+        let p_probs = probs_opt.ok_or_else(|| {
+            crate::error::Error::Msg("verify_tree_device missing target probs".into())
+        })?;
+
+        let mut child_counts = Vec::with_capacity(rows);
+        let mut child_offsets = Vec::with_capacity(rows);
+        let mut children_flat = Vec::new();
+        for r in 0..rows {
+            child_offsets.push(children_flat.len() as u32);
+            let ch = tree.children(r);
+            child_counts.push(ch.len() as u32);
+            for c in ch {
+                children_flat.push(c as u32);
+            }
+        }
+        let mut node_tokens = vec![0u32; rows];
+        let mut q_mode = vec![0u32; rows];
+        let mut q_dense_idx = vec![candle_quant_kernels::SPEC_NO_INDEX; rows];
+        let mut q_sparse_idx = vec![candle_quant_kernels::SPEC_NO_INDEX; rows];
+        let mut dense_vecs: Vec<Vec<f32>> = Vec::new();
+        let mut sparse_rows: Vec<&[(i32, f32)]> = Vec::new();
+
+        for (i, node) in tree.nodes().iter().enumerate() {
+            let r = i + 1;
+            node_tokens[r] = node.token as u32;
+            match node.dist.as_deref() {
+                None => q_mode[r] = 0,
+                Some(d) if d.len() <= 1 => {
+                    if d.first().is_some_and(|&(t, _)| t == node.token) {
+                        q_mode[r] = 0;
+                    } else {
+                        q_mode[r] = 2;
+                        q_sparse_idx[r] = sparse_rows.len() as u32;
+                        sparse_rows.push(d);
+                    }
+                }
+                Some(d) if d.len() <= 64 => {
+                    q_mode[r] = 2;
+                    q_sparse_idx[r] = sparse_rows.len() as u32;
+                    sparse_rows.push(d);
+                }
+                Some(d) => {
+                    q_mode[r] = 1;
+                    q_dense_idx[r] = dense_vecs.len() as u32;
+                    let mut row_v = vec![0.0f32; vocab];
+                    let mut sum = 0.0f32;
+                    for &(tok, w) in d {
+                        if let Ok(u) = usize::try_from(tok) {
+                            if u < vocab && w > 0.0 {
+                                row_v[u] += w;
+                                sum += w;
+                            }
+                        }
+                    }
+                    if sum > 0.0 {
+                        for x in &mut row_v {
+                            *x /= sum;
+                        }
+                    }
+                    dense_vecs.push(row_v);
+                }
+            }
+        }
+
+        let cc_t = Tensor::from_vec(child_counts, rows, dev)?;
+        let co_t = Tensor::from_vec(child_offsets, rows, dev)?;
+        let cf_t = if children_flat.is_empty() {
+            Tensor::from_vec(vec![0u32], 1, dev)?
+        } else {
+            Tensor::from_vec(children_flat, children_flat.len(), dev)?
+        };
+        let nt_t = Tensor::from_vec(node_tokens, rows, dev)?;
+        let q_mode_t = Tensor::from_vec(q_mode, rows, dev)?;
+        let q_dense_idx_t = if dense_vecs.is_empty() {
+            None
+        } else {
+            Some(Tensor::from_vec(q_dense_idx, rows, dev)?)
+        };
+        let q_dense_t = if dense_vecs.is_empty() {
+            None
+        } else {
+            let n_d = dense_vecs.len();
+            let flat: Vec<f32> = dense_vecs.into_iter().flatten().collect();
+            Some(Tensor::from_vec(flat, (n_d, vocab), dev)?)
+        };
+        let (q_sparse_idx_t, q_sparse_ids_t, q_sparse_probs_t) = if !sparse_rows.is_empty() {
+            let max_stride = sparse_rows
+                .iter()
+                .map(|s| s.len())
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let n_s = sparse_rows.len();
+            let mut s_ids = vec![candle_quant_kernels::SPEC_NO_INDEX; n_s * max_stride];
+            let mut s_probs = vec![0.0f32; n_s * max_stride];
+            for (r, items) in sparse_rows.into_iter().enumerate() {
+                for (j, &(tok, w)) in items.iter().enumerate() {
+                    if let Ok(u) = usize::try_from(tok) {
+                        if u < vocab && w > 0.0 {
+                            s_ids[r * max_stride + j] = u as u32;
+                            s_probs[r * max_stride + j] = w;
+                        }
+                    }
+                }
+            }
+            (
+                Some(Tensor::from_vec(q_sparse_idx, rows, dev)?),
+                Some(Tensor::from_vec(s_ids, (n_s, max_stride), dev)?),
+                Some(Tensor::from_vec(s_probs, (n_s, max_stride), dev)?),
+            )
+        } else {
+            (None, None, None)
+        };
+        let stop_t = stop_tokens_tensor(stop_tokens, dev)?;
+        let (rng_state, u_buf_t) = reserve_verify_draws(rng, rows, dev)?;
+
+        let out_t = candle_quant_kernels::verify_tree_f32(
+            &p_probs,
+            &cc_t,
+            &co_t,
+            &cf_t,
+            &nt_t,
+            Some(&q_mode_t),
+            q_dense_idx_t.as_ref(),
+            q_dense_t.as_ref(),
+            q_sparse_idx_t.as_ref(),
+            q_sparse_ids_t.as_ref(),
+            q_sparse_probs_t.as_ref(),
+            stop_t.as_ref(),
+            rng_state,
+            u_buf_t.as_ref(),
+        )?;
+        let out = super::read_token_ids(&out_t)?;
+        let accepted = (out[0] as usize).min(rows.saturating_sub(1));
+        let plen = (out[1] as usize).min(rows);
+        let clen = (out[2] as usize).min(rows);
+        let path: Vec<usize> = out[3..3 + plen].iter().map(|&r| r as usize).collect();
+        let committed: Vec<i32> = out[3 + rows..3 + rows + clen]
+            .iter()
+            .map(|&t| t as i32)
+            .collect();
+        Ok(core_llm::TreeWalk {
+            path,
+            committed,
+            accepted,
+        })
     }
 }
 

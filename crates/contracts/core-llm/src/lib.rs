@@ -123,7 +123,8 @@ pub use capabilities::{
     TextLlmCapabilities, TextLlmDescriptor, TreeVerifyCapabilities,
 };
 pub use constraint::{
-    Constraint, ConstraintDecodeTable, ConstraintKind, JsonConstraint, JsonState,
+    mask_has_any_allowed, pack_allow_mask, pack_allow_mask_into, Constraint, ConstraintDecodeTable,
+    ConstraintKind, JsonConstraint, JsonState,
 };
 pub use defaults::{speculative_default, DecodeBackend, DecodeDefaults, RecommendedDepths};
 pub use detok::IncrementalDetok;

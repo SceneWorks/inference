@@ -336,6 +336,7 @@ impl Proposer for MockPrimaryProposer {
         Ok(Proposal {
             drafts: Some(Drafts::Host(drafts)),
             dists,
+            ..Proposal::default()
         })
     }
 

@@ -98,6 +98,7 @@ pub mod nvrtc;
 pub mod sage_attention;
 pub mod sm120_gate;
 pub mod sol_attention;
+pub mod speculative_verify_kernels;
 pub mod training_attention;
 pub mod vae_norm_silu_pad;
 pub mod veda_int8;
@@ -197,6 +198,7 @@ pub const NVRTC_SOURCES: &[KernelSource] = &[
     flux3_quant::FLUX3_QUANT_SRC,
     DECODE_ATTENTION_SRC,
     BLOCK_DRAFT_KERNELS_SRC,
+    SPECULATIVE_VERIFY_KERNELS_SRC,
     GATED_DELTA_SRC,
     GDN_PREP_SRC,
     MOE_GEMV_SRC,
@@ -210,6 +212,13 @@ pub const NVRTC_SOURCES: &[KernelSource] = &[
     vae_norm_silu_pad::VAE_NORM_SILU_PAD_SRC,
 ];
 pub use sm120_gate::{skip_without_sm120, sm120_required, REQUIRE_SM120_ENV};
+pub use speculative_verify_kernels::{
+    available as speculative_verify_available, check_mask_prepare, check_shape_and_sample,
+    check_verify_linear, check_verify_tree, prepare_masked_penalized_f32, shape_and_sample_f32,
+    verify_linear_f32, verify_tree_f32, MaskPreparePlan, ShapeSamplePlan, VerifyLinearPlan,
+    VerifyTreePlan, SPECULATIVE_VERIFY_KERNELS_SRC, SPEC_MAX_TREE_ROWS, SPEC_MAX_VOCAB,
+    SPEC_NO_INDEX,
+};
 
 /// Poison-tolerant `Mutex` lock for the handle's overwrite-on-miss caches — the same recovery
 /// `candle_gen::lock_recover` documents (sc-9015): every cache on [`cublaslt::CublasLt`] is a
