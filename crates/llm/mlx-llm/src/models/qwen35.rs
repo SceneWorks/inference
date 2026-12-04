@@ -4418,6 +4418,11 @@ impl Qwen35Model {
                 format!("{prefix}.{s}")
             }
         };
+        // A Qwen4 load that quantizes holds what the prepared tier holds: the embedding and the LM
+        // head at 8 bits, and lookup rows at the tier's precision.
+        let vocabulary_quant = quant
+            .filter(|_| cfg.qwen4.is_some())
+            .map(|spec| QuantSpec { bits: 8, ..spec });
 
         let embed_key = dp("embed_tokens.weight");
         let embed_tokens = if let Some(pack) = prism {
@@ -4443,6 +4448,22 @@ impl Qwen35Model {
                 )
                 .map_err(|e| Error::Config(format!("stored quantized `{stem}`: {e}")))?,
             )
+        } else if let Some(spec) = vocabulary_quant {
+            let q = QuantizedLinear::quantize(
+                &req(embed_key.clone())?,
+                spec.group_size,
+                spec.bits,
+                None,
+            )?;
+            let (group, bits) = (q.group_size, q.bits);
+            TokenEmbedding::Quantized(QuantizedEmbedding::from_quantized(
+                q.weight,
+                q.scales,
+                q.biases,
+                group,
+                bits,
+                compute(),
+            )?)
         } else {
             TokenEmbedding::Dense(req(embed_key.clone())?)
         };
@@ -4466,7 +4487,13 @@ impl Qwen35Model {
                     false,
                     precision,
                 )?)),
-                Some(qwen4::Streams::load(w, prefix, q, precision)?),
+                Some(qwen4::Streams::load(
+                    w,
+                    prefix,
+                    q,
+                    quant.map(crate::snapshot::qwen4_table_format).transpose()?,
+                    precision,
+                )?),
             ),
         };
         let lm_head = if !with_lm_head {
@@ -4482,6 +4509,8 @@ impl Qwen35Model {
                 embed_tokens.tied_projection()
             } else if let Some(pack) = prism {
                 Projection::Prism(pack.linear(w, "language_model.lm_head.weight", compute())?)
+            } else if vocabulary_quant.is_some() {
+                load_projection(w, "lm_head.weight", None, vocabulary_quant, &saw_stored)?
             } else {
                 proj_dense("lm_head.weight".to_string())?
             })
@@ -4676,7 +4705,8 @@ impl Qwen35Model {
 /// `linear(x, gate_up_proj[e]).chunk(2, -1)`) and `experts.down_proj` `[E, hidden, moe_inter]`.
 /// A snapshot that stores each expert under its own key — the bf16 Qwen3.5 release
 /// (`experts.{e}.{gate,up,down}_proj.weight`) or a quantized conversion (their `.scales` /
-/// `.biases` parts) — is stacked from its per-expert projections instead.
+/// `.biases` parts) — is stacked from its per-expert projections instead. A Qwen4 tier stores the
+/// fused banks quantized (`experts.gate_up_proj.{weight,scales,biases}`).
 fn build_ffn(
     w: &Weights,
     lp: &str,
@@ -4708,7 +4738,10 @@ fn build_ffn(
         }
         Projection::load(req(key)?, None)
     };
-    let (gate, up, down) = if cfg.quantization.is_some() || per_expert {
+    let stored_bank = cfg
+        .quantization
+        .filter(|_| w.contains(&lp("mlp.experts.gate_up_proj.scales")));
+    let (gate, up, down) = if stored_bank.is_none() && (cfg.quantization.is_some() || per_expert) {
         let (mut gate, mut up, mut down) = (Vec::new(), Vec::new(), Vec::new());
         for e in 0..moe.num_experts {
             gate.push(proj_q(lp(&format!("mlp.experts.{e}.gate_proj.weight")))?);
@@ -4725,22 +4758,12 @@ fn build_ffn(
         // The fused bank stays fused (sc-24446): one gathered matmul over gate‖up rows, its
         // output split per token. Splitting the weights here held a second, gathered copy of
         // the whole bank (~44 GB on Qwen3.6-35B-A3B).
-        let gate_key = lp("mlp.experts.gate_up_proj");
-        let down_key = lp("mlp.experts.down_proj");
-        let gate_up = SwitchLinear::from_checkpoint(
-            w,
-            &gate_key,
-            [e, 2 * mi, h],
-            || req(gate_key.clone()),
-            quant,
-        )?;
-        let down = SwitchLinear::from_checkpoint(
-            w,
-            &down_key,
-            [e, h, mi],
-            || req(down_key.clone()),
-            quant,
-        )?;
+        let bank = |key: String, shape: [i32; 3]| match stored_bank {
+            Some(spec) => SwitchLinear::from_stored(w, &key, shape, spec, compute()),
+            None => SwitchLinear::from_checkpoint(w, &key, shape, || req(key.clone()), quant),
+        };
+        let gate_up = bank(lp("mlp.experts.gate_up_proj"), [e, 2 * mi, h])?;
+        let down = bank(lp("mlp.experts.down_proj"), [e, h, mi])?;
         return Ok(Ffn::Moe(SparseMoe::with_gate_up(
             gate_projection(lp("mlp.gate.weight"))?,
             crate::primitives::moe::GateUp::Fused(gate_up),
