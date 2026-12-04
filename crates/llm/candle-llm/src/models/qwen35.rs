@@ -3509,9 +3509,17 @@ fn build_ffn(
         dtype,
         base_format: format,
         device,
+        consumed,
         ..
     } = ctx;
     let lp = |s: &str| format!("{lp}{s}");
+    // Dense experts are copied into stacks, and the experts are most of a checkpoint: their sources
+    // go with their layer, or a load holds nearly the whole model twice.
+    let consume = |key: String| {
+        if let Some(consumed) = consumed {
+            consumed.borrow_mut().push(key);
+        }
+    };
     let Some(moe) = &cfg.moe else {
         let gate_key = lp("mlp.gate_proj.weight");
         let up_key = lp("mlp.up_proj.weight");
@@ -3543,7 +3551,11 @@ fn build_ffn(
     let mut experts = Vec::with_capacity(moe.num_experts as usize);
     if w.contains(&lp("mlp.experts.0.gate_proj.weight")) {
         for e in 0..moe.num_experts as usize {
-            let part = |p: &str| proj_q(lp(&format!("mlp.experts.{e}.{p}_proj.weight")));
+            let part = |p: &str| {
+                let key = lp(&format!("mlp.experts.{e}.{p}_proj.weight"));
+                consume(key.clone());
+                proj_q(key)
+            };
             experts.push(SwiGlu {
                 gate: part("gate")?,
                 up: part("up")?,
@@ -3572,6 +3584,8 @@ fn build_ffn(
             [ne, hidden, mi],
             1,
         )?;
+        consume(lp("mlp.experts.gate_up_proj"));
+        consume(lp("mlp.experts.down_proj"));
         let mut gate_up = gate_up.into_iter();
         for down in down {
             experts.push(SwiGlu {
