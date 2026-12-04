@@ -1106,7 +1106,15 @@ impl PrefixCache {
     ) -> (core_llm::PrefixInsertOutcome, u64) {
         if let Some(target_only) = entry.without_block_draft() {
             let full_bytes = entry.bytes();
-            if full_bytes <= self.store.budget_bytes() {
+            let fits_full = full_bytes <= self.store.budget_bytes()
+                && (!protected
+                    || self.store.fits_protected_for_adapter(
+                        adapter_key,
+                        &tokens,
+                        kind,
+                        full_bytes,
+                    ));
+            if fits_full {
                 let out = self.insert_entry_for_adapter(
                     adapter_key,
                     tokens.clone(),

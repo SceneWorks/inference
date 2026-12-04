@@ -869,21 +869,21 @@ impl LlamaProvider {
                     })?;
                 items.push((b, bytes));
             }
+            let conv_pos = if mm_prefix_candidate {
+                raw_pre_vision_len
+            } else {
+                prompt_ids.len()
+            };
             if reuse_mode == PrefixReuse::AnyPrefix
                 && !items
                     .iter()
-                    .any(|(b, _)| b.kind == PrefixKind::Conversation)
+                    .any(|(b, _)| b.kind == PrefixKind::Conversation || b.position == conv_pos)
                 && if mm_prefix_candidate {
                     raw_pre_vision_len > reused
                 } else {
                     !prompt_ids.is_empty()
                 }
             {
-                let conv_pos = if mm_prefix_candidate {
-                    raw_pre_vision_len
-                } else {
-                    prompt_ids.len()
-                };
                 let conv_bytes = self
                     .prefix_snapshot_bytes(
                         if mm_prefix_candidate {

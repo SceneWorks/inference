@@ -1270,6 +1270,7 @@ impl DeltaNetCache {
     /// — its state exists only at its own position, and it is charged exactly the live state.
     pub fn discard_checkpoints(&mut self) {
         self.window = None;
+        self.captured.clear();
     }
 
     /// Stop recording: later forwards run the final-state-only recurrence and drop the window.

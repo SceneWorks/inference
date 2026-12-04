@@ -5419,10 +5419,15 @@ impl LlamaProvider {
             // Softmax caches store their live Conversation KV after completion with 0 extra
             // request-time peak bytes on text prompts, or slice cleanly up to `raw_pre_vision_len`
             // on multimodal prompts.
+            let conv_pos = if mm_prefix_candidate {
+                raw_pre_vision_len
+            } else {
+                prompt_ids.len()
+            };
             if reuse_mode == PrefixReuse::AnyPrefix
                 && !items
                     .iter()
-                    .any(|(b, _)| b.kind == PrefixKind::Conversation)
+                    .any(|(b, _)| b.kind == PrefixKind::Conversation || b.position == conv_pos)
                 && if mm_prefix_candidate {
                     raw_pre_vision_len > reused
                 } else {
@@ -5430,11 +5435,7 @@ impl LlamaProvider {
                 }
             {
                 let conv_b = PlannedBoundary {
-                    position: if mm_prefix_candidate {
-                        raw_pre_vision_len
-                    } else {
-                        prompt_ids.len()
-                    },
+                    position: conv_pos,
                     kind: PrefixKind::Conversation,
                     protected: false,
                 };

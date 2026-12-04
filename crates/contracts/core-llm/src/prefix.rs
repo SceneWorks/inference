@@ -1572,6 +1572,41 @@ impl<S> PrefixStore<S> {
         )
     }
 
+    /// Whether storing `(adapter_key, tokens)` as a `protected` boundary of `kind` and `bytes`
+    /// fits within `protected_cap_for(kind)` alongside higher-priority protected entries without
+    /// demoting protection.
+    pub fn fits_protected_for_adapter(
+        &self,
+        adapter_key: Option<&str>,
+        tokens: &[i32],
+        kind: PrefixKind,
+        bytes: u64,
+    ) -> bool {
+        let adapter_key = normalize_adapter_key_ref(adapter_key);
+        let mut effective_kind = kind;
+        if let Some(existing) = self
+            .entries
+            .iter()
+            .find(|e| e.adapter_key.as_deref() == adapter_key && e.tokens == tokens)
+        {
+            if existing.protected && existing.kind.priority() > effective_kind.priority() {
+                effective_kind = existing.kind;
+            }
+        }
+        let cap = self.protected_cap_for(effective_kind);
+        let higher_protected: u64 = self
+            .entries
+            .iter()
+            .filter(|e| {
+                !(e.adapter_key.as_deref() == adapter_key && e.tokens == tokens)
+                    && e.protected
+                    && e.kind.priority() > effective_kind.priority()
+            })
+            .map(|e| e.bytes)
+            .sum();
+        bytes <= cap && higher_protected.saturating_add(bytes) <= cap
+    }
+
     /// Adapter-isolated [`Self::insert_with_meta`].
     #[allow(clippy::too_many_arguments)]
     pub fn insert_with_meta_for_adapter(
