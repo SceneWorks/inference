@@ -742,6 +742,7 @@ fn a_head_that_does_not_fit_is_left_out() {
 /// at a shallower depth before prompt lookup, and that before plain decoding. An explicit `mtp`
 /// that does not fit runs plain. A model without a head names that. The memory is chosen from the
 /// prices: every choice's own, one byte less, and one between plain decoding and a single draft.
+/// Another model's request is refused where its proposer does not fit.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_request_without_room_for_the_head_runs_without_it() {
@@ -868,6 +869,30 @@ fn a_request_without_room_for_the_head_runs_without_it() {
             "{:?}",
             report.fallbacks
         );
+
+        // Only Qwen4 does this.
+        let provider = super::tests::qwen35_mtp_provider();
+        let req = asking(&text_request("t3 t9 t4"), Speculative::Auto);
+        let prompt = provider.render_prompt(&req, &req.messages).unwrap().1.len();
+        let width = core_llm::MTP_RECOMMENDED_DEPTH as usize;
+        let route = SpeculativeRoute::Mtp { width };
+        let memory = provider.speculative_request_bytes(route, None, prompt, req.max_new_tokens, 0);
+        let memory = memory.unwrap();
+        {
+            let _memory = super::tests::MemoryOverride::set(memory);
+            let report = run(&provider, &req).0.decode.unwrap();
+            assert!(report.fallbacks.is_empty(), "{:?}", report.fallbacks);
+            let adaptive = report.adaptive_speculative.unwrap();
+            let started = (adaptive.initial_proposer, adaptive.initial_depth as usize);
+            assert_eq!(started, (ProposerKind::Mtp, width));
+        }
+        provider.clear_prefix_cache();
+        let _memory = super::tests::MemoryOverride::set(memory - 1);
+        let refused = provider.generate(&req, &mut |_| {});
+        assert!(matches!(
+            refused,
+            Err(CoreError::RequestResourceExhausted(_))
+        ));
         crate::model_inference_device::record_model_inference_device();
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::qwen4_tests::a_request_without_room_for_the_head_runs_without_it");

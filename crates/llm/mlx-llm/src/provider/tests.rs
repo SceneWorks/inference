@@ -1037,7 +1037,7 @@ fn causal_provider() -> LlamaProvider {
     )
 }
 
-fn qwen35_mtp_provider() -> LlamaProvider {
+pub(super) fn qwen35_mtp_provider() -> LlamaProvider {
     qwen35_provider(crate::decode::engine::tests::qwen35(true))
 }
 
