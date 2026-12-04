@@ -148,6 +148,9 @@ autotests = false
 # Backend-neutral host-side test helpers (`gen_core_testkit::host`, sc-27323), re-exported from
 # `testing`. Zero tensor deps; only compiled with the test-only `test-support` feature.
 sceneworks-gen-core-testkit = { workspace = true, optional = true }
+# Shared Layer Kit II backend trait impl (`mlx_gen::backend`, SW-7023); enabled only by
+# backend-generic model crates, keeping `runtime-ios` / `mlx-gen-ios-catalog` untouched.
+sceneworks-gen-backend = { workspace = true, optional = true }
 # Shared pins live in [workspace.dependencies] above (F-151).
 mlx-rs = { workspace = true }
 mlx-sys = { workspace = true }
@@ -204,3 +207,5 @@ model-inference-proof = ["sceneworks-gen-core/model-inference-proof", "mlx-layer
 # Shared test-only comparison helpers (`mlx_gen::testing`, sc-27323) for provider tests; enabled
 # through a provider dev-dependency, never by a runtime bundle.
 test-support = ["dep:sceneworks-gen-core-testkit", "mlx-layers/test-support"]
+# Shared Layer Kit II backend trait impl (`mlx_gen::backend::MlxLayerBackend`, SW-7023).
+backend = ["dep:sceneworks-gen-backend"]

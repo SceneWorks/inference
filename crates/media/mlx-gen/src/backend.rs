@@ -1,0 +1,440 @@
+//! Shared [`gen_backend::TensorBackend`] and [`gen_backend::LayerBackend`] implementation for MLX
+//! (`MlxLayerBackend`, SGA DEC-1c / `SW-7023`).
+
+use gen_backend::{
+    ActivationKind, ConvLayout, DType, LayerBackend, NormDtype, OpMode, PatchOrder, RopeDtype,
+    RopeStyle, RotationAxes, TensorBackend,
+};
+use mlx_rs::ops::{
+    add, broadcast_to, concatenate_axis, divide, matmul, multiply, split, subtract, zeros,
+};
+use mlx_rs::{Array, Dtype as MlxDtype};
+
+use crate::adapters::AdaptableLinear;
+use crate::attention::{AttentionOp, AttnMask, AttnPolicy};
+use crate::exec_policy::MlxExecPolicy;
+use crate::patchify::{patchify_2d, unpatchify_2d};
+use crate::qkv::{merge_heads, split_heads, transpose_heads};
+use crate::{Error, MlxLatentOps, Result};
+
+/// Stateless MLX Layer Kit II backend handle executing native Metal/CPU MLX operations.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MlxLayerBackend;
+
+fn shape_i32(shape: &[usize]) -> Result<Vec<i32>> {
+    shape
+        .iter()
+        .map(|&d| i32::try_from(d).map_err(|_| Error::Msg(format!("dim {d} exceeds i32::MAX"))))
+        .collect()
+}
+
+fn to_mlx_dtype(dtype: DType) -> MlxDtype {
+    match dtype {
+        DType::F32 => MlxDtype::Float32,
+        DType::F16 => MlxDtype::Float16,
+        DType::BF16 => MlxDtype::Bfloat16,
+        DType::I32 => MlxDtype::Int32,
+        DType::I64 => MlxDtype::Int64,
+        DType::U32 => MlxDtype::Uint32,
+        DType::U8 => MlxDtype::Uint8,
+    }
+}
+
+fn from_mlx_dtype(dtype: MlxDtype) -> Result<DType> {
+    Ok(match dtype {
+        MlxDtype::Float32 => DType::F32,
+        MlxDtype::Float16 => DType::F16,
+        MlxDtype::Bfloat16 => DType::BF16,
+        MlxDtype::Int32 => DType::I32,
+        MlxDtype::Int64 => DType::I64,
+        MlxDtype::Uint32 => DType::U32,
+        MlxDtype::Uint8 => DType::U8,
+        other => {
+            return Err(Error::Msg(format!(
+                "mlx-backend: unsupported MLX dtype {other:?}"
+            )))
+        }
+    })
+}
+
+impl TensorBackend for MlxLayerBackend {
+    type Tensor = Array;
+    type Device = ();
+    type Error = Error;
+    type Exec = MlxExecPolicy;
+
+    fn tensor_from_f32(&self, data: &[f32], shape: &[usize], _device: &()) -> Result<Array> {
+        let expected: usize = shape.iter().product();
+        if data.len() != expected {
+            return Err(Error::Msg(format!(
+                "mlx-backend: expected {expected} f32 values for {shape:?}, got {}",
+                data.len()
+            )));
+        }
+        Ok(Array::from_slice(data, &shape_i32(shape)?))
+    }
+
+    fn zeros(&self, shape: &[usize], dtype: DType, _device: &()) -> Result<Array> {
+        let sh = shape_i32(shape)?;
+        let z = zeros::<f32>(&sh)?;
+        Ok(if dtype == DType::F32 {
+            z
+        } else {
+            z.as_dtype(to_mlx_dtype(dtype))?
+        })
+    }
+
+    fn ones(&self, shape: &[usize], dtype: DType, _device: &()) -> Result<Array> {
+        let sh = shape_i32(shape)?;
+        let o = mlx_rs::ops::ones::<f32>(&sh)?;
+        Ok(if dtype == DType::F32 {
+            o
+        } else {
+            o.as_dtype(to_mlx_dtype(dtype))?
+        })
+    }
+
+    fn dims(&self, t: &Array) -> Result<Vec<usize>> {
+        Ok(t.shape().iter().map(|&d| d as usize).collect())
+    }
+
+    fn dtype(&self, t: &Array) -> Result<DType> {
+        from_mlx_dtype(t.dtype())
+    }
+
+    fn device(&self, _t: &Array) -> Result<()> {
+        Ok(())
+    }
+
+    fn to_dtype(&self, t: &Array, dtype: DType) -> Result<Array> {
+        let target = to_mlx_dtype(dtype);
+        if t.dtype() == target {
+            Ok(t.clone())
+        } else {
+            Ok(t.as_dtype(target)?)
+        }
+    }
+
+    fn reshape(&self, t: &Array, shape: &[usize]) -> Result<Array> {
+        Ok(t.reshape(&shape_i32(shape)?)?)
+    }
+
+    fn transpose(&self, t: &Array, dim0: usize, dim1: usize) -> Result<Array> {
+        let mut axes: Vec<i32> = (0..t.ndim() as i32).collect();
+        axes.swap(dim0, dim1);
+        Ok(t.transpose_axes(&axes)?)
+    }
+
+    fn permute(&self, t: &Array, dims: &[usize]) -> Result<Array> {
+        Ok(t.transpose_axes(&shape_i32(dims)?)?)
+    }
+
+    fn unsqueeze(&self, t: &Array, dim: usize) -> Result<Array> {
+        Ok(t.expand_dims(dim as i32)?)
+    }
+
+    fn squeeze(&self, t: &Array, dim: usize) -> Result<Array> {
+        Ok(t.squeeze_axes(&[dim as i32])?)
+    }
+
+    fn contiguous(&self, t: &Array) -> Result<Array> {
+        crate::array::contiguous(t)
+    }
+
+    fn broadcast_to(&self, t: &Array, shape: &[usize]) -> Result<Array> {
+        Ok(broadcast_to(t, &shape_i32(shape)?)?)
+    }
+
+    fn repeat(&self, t: &Array, repeats: &[usize]) -> Result<Array> {
+        if repeats.is_empty() || repeats.iter().all(|&r| r == 1) {
+            return Ok(t.clone());
+        }
+        let mut out = t.clone();
+        for (axis, &count) in repeats.iter().enumerate() {
+            if count > 1 {
+                let copies = vec![out.clone(); count];
+                out = concatenate_axis(&copies, axis as i32)?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn narrow(&self, t: &Array, dim: usize, start: usize, len: usize) -> Result<Array> {
+        mlx_layers::slice_axis(t, dim as i32, start as i32, len as i32)
+    }
+
+    fn cat(&self, tensors: &[&Array], dim: usize) -> Result<Array> {
+        Ok(concatenate_axis(tensors, dim as i32)?)
+    }
+
+    fn chunk(&self, t: &Array, chunks: usize, dim: usize) -> Result<Vec<Array>> {
+        Ok(split(t, chunks as i32, dim as i32)?)
+    }
+
+    fn add(&self, lhs: &Array, rhs: &Array) -> Result<Array> {
+        Ok(add(lhs, rhs)?)
+    }
+
+    fn sub(&self, lhs: &Array, rhs: &Array) -> Result<Array> {
+        Ok(subtract(lhs, rhs)?)
+    }
+
+    fn mul(&self, lhs: &Array, rhs: &Array) -> Result<Array> {
+        Ok(multiply(lhs, rhs)?)
+    }
+
+    fn div(&self, lhs: &Array, rhs: &Array) -> Result<Array> {
+        Ok(divide(lhs, rhs)?)
+    }
+
+    fn add_f32(&self, lhs: &Array, rhs: f32) -> Result<Array> {
+        Ok(add(lhs, Array::from_f32(rhs))?)
+    }
+
+    fn mul_f32(&self, lhs: &Array, rhs: f32) -> Result<Array> {
+        Ok(multiply(Array::from_f32(rhs), lhs)?)
+    }
+
+    fn matmul(&self, lhs: &Array, rhs: &Array) -> Result<Array> {
+        Ok(matmul(lhs, rhs)?)
+    }
+
+    fn silu(&self, x: &Array) -> Result<Array> {
+        crate::nn::silu(x)
+    }
+
+    fn activate(&self, x: &Array, kind: ActivationKind) -> Result<Array> {
+        match kind {
+            ActivationKind::Silu => crate::nn::silu(x),
+            ActivationKind::GeluTanh => crate::nn::gelu_tanh(x),
+            ActivationKind::GeluExact => crate::nn::gelu_exact(x),
+            ActivationKind::GeluQuick => crate::nn::gelu_quick(x),
+        }
+    }
+
+    fn cfg_combine(&self, cond: &Array, uncond: &Array, guidance: f32) -> Result<Array> {
+        Ok(crate::gen_core::guidance::cfg(
+            &MlxLatentOps,
+            cond,
+            uncond,
+            guidance,
+        )?)
+    }
+
+    fn exec(&self, _device: &()) -> MlxExecPolicy {
+        MlxExecPolicy::new()
+    }
+
+    fn current_op_mode(&self) -> OpMode {
+        crate::op_mode::current_op_mode()
+    }
+
+    fn with_op_mode<R>(&self, mode: OpMode, f: impl FnOnce() -> R) -> R {
+        crate::op_mode::with_op_mode(mode, f)
+    }
+}
+
+impl LayerBackend for MlxLayerBackend {
+    type Linear = AdaptableLinear;
+
+    fn apply_linear(&self, layer: &AdaptableLinear, x: &Array) -> Result<Array> {
+        layer.forward(x)
+    }
+
+    fn layer_norm(
+        &self,
+        x: &Array,
+        weight: Option<&Array>,
+        bias: Option<&Array>,
+        eps: f64,
+        norm_dtype: NormDtype,
+    ) -> Result<Array> {
+        match norm_dtype {
+            NormDtype::Native => crate::norm::layer_norm(x, weight, bias, eps as f32),
+            NormDtype::PromoteToF32 | NormDtype::EagerF32 => {
+                let xf = x.as_dtype(MlxDtype::Float32)?;
+                let wf = weight.map(|w| w.as_dtype(MlxDtype::Float32)).transpose()?;
+                let bf = bias.map(|b| b.as_dtype(MlxDtype::Float32)).transpose()?;
+                crate::norm::layer_norm(&xf, wf.as_ref(), bf.as_ref(), eps as f32)
+            }
+            NormDtype::F32RoundTrip => {
+                let orig = x.dtype();
+                let xf = x.as_dtype(MlxDtype::Float32)?;
+                let wf = weight.map(|w| w.as_dtype(MlxDtype::Float32)).transpose()?;
+                let bf = bias.map(|b| b.as_dtype(MlxDtype::Float32)).transpose()?;
+                let out = crate::norm::layer_norm(&xf, wf.as_ref(), bf.as_ref(), eps as f32)?;
+                Ok(if out.dtype() == orig {
+                    out
+                } else {
+                    out.as_dtype(orig)?
+                })
+            }
+        }
+    }
+
+    fn rms_norm(
+        &self,
+        x: &Array,
+        weight: Option<&Array>,
+        eps: f64,
+        norm_dtype: NormDtype,
+    ) -> Result<Array> {
+        match weight {
+            Some(w) => crate::norm::rms_norm_with_dtype(x, w, eps as f32, norm_dtype),
+            None => crate::norm::rms_norm_unscaled(x, eps as f32),
+        }
+    }
+
+    fn adaln_layer_no_affine(
+        &self,
+        x: &Array,
+        shift: &Array,
+        scale: &Array,
+        eps: f64,
+        norm_dtype: NormDtype,
+    ) -> Result<Array> {
+        let normed = self.layer_norm_no_affine(x, eps, norm_dtype)?;
+        crate::nn::modulate_eager(
+            &normed,
+            &scale.expand_dims(1)?,
+            &shift.expand_dims(1)?,
+            false,
+        )
+    }
+
+    fn adaln_rms_no_affine(
+        &self,
+        x: &Array,
+        shift: &Array,
+        scale: &Array,
+        eps: f64,
+        norm_dtype: NormDtype,
+    ) -> Result<Array> {
+        let ones = Array::ones::<f32>(&[x.shape()[x.ndim() - 1]])?.as_dtype(x.dtype())?;
+        let normed = self.rms_norm(x, Some(&ones), eps, norm_dtype)?;
+        crate::nn::modulate_eager(
+            &normed,
+            &scale.expand_dims(1)?,
+            &shift.expand_dims(1)?,
+            false,
+        )
+    }
+
+    fn modulate_affine(
+        &self,
+        x: &Array,
+        shift: &Array,
+        scale: &Array,
+        one_matches_scale: bool,
+    ) -> Result<Array> {
+        crate::nn::modulate_eager(x, scale, shift, one_matches_scale)
+    }
+
+    fn gated_residual(&self, residual: &Array, gate: &Array, y: &Array) -> Result<Array> {
+        Ok(add(residual, &multiply(&gate.expand_dims(1)?, y)?)?)
+    }
+
+    fn split_heads(&self, x: &Array, heads: usize) -> Result<Array> {
+        let sh = x.shape();
+        let h = heads as i32;
+        transpose_heads(&split_heads(x, h, sh[2] / h)?)
+    }
+
+    fn merge_heads(&self, x: &Array) -> Result<Array> {
+        merge_heads(x)
+    }
+
+    fn split_qkv(&self, qkv: &Array, heads: usize) -> Result<[Array; 3]> {
+        let sh = qkv.shape();
+        let h = heads as i32;
+        let qkv = qkv.reshape(&[sh[0], sh[1], 3, h, sh[2] / (3 * h)])?;
+        let take = |i: i32| -> Result<Array> {
+            Ok(qkv
+                .take_axis(Array::from_int(i), 2)?
+                .transpose_axes(&[0, 2, 1, 3])?)
+        };
+        Ok([take(0)?, take(1)?, take(2)?])
+    }
+
+    fn split_kv(&self, kv: &Array, heads: usize) -> Result<[Array; 2]> {
+        let ks = kv.shape();
+        let h = heads as i32;
+        let kv = kv.reshape(&[ks[0], ks[1], 2, h, ks[2] / (2 * h)])?;
+        let take = |i: i32| -> Result<Array> {
+            Ok(kv
+                .take_axis(Array::from_int(i), 2)?
+                .transpose_axes(&[0, 2, 1, 3])?)
+        };
+        Ok([take(0)?, take(1)?])
+    }
+
+    fn sdpa_bhsd(
+        &self,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: Option<f64>,
+        additive_mask: Option<&Array>,
+    ) -> Result<Array> {
+        let d = q.shape()[3];
+        let s = scale
+            .map(|v| v as f32)
+            .unwrap_or_else(|| 1.0 / (d as f32).sqrt());
+        AttentionOp::attend_bhsd(
+            q,
+            k,
+            v,
+            s,
+            additive_mask.map_or(AttnMask::None, AttnMask::Additive),
+            AttnPolicy::dense(),
+        )
+    }
+
+    fn patchify_2d(&self, x: &Array, patch_size: usize, order: PatchOrder) -> Result<Array> {
+        patchify_2d(x, patch_size, order)
+    }
+
+    fn unpatchify_2d(
+        &self,
+        tokens: &Array,
+        h_patches: usize,
+        w_patches: usize,
+        patch_size: usize,
+        channels: usize,
+        order: PatchOrder,
+    ) -> Result<Array> {
+        unpatchify_2d(tokens, h_patches, w_patches, patch_size, channels, order)
+    }
+
+    fn conv2d(
+        &self,
+        x: &Array,
+        weight: &Array,
+        bias: Option<&Array>,
+        stride: usize,
+        padding: usize,
+        layout: ConvLayout,
+    ) -> Result<Array> {
+        crate::patchify::conv2d(x, weight, bias, stride as i32, padding as i32, layout)
+    }
+
+    fn apply_rope(
+        &self,
+        x: &Array,
+        cos: &Array,
+        sin: &Array,
+        style: RopeStyle,
+        axes: RotationAxes,
+        rot_dims: Option<usize>,
+        dtype: RopeDtype,
+    ) -> Result<Array> {
+        crate::rope::apply_rope(
+            x,
+            crate::rope::RopeTables::new(cos, sin),
+            style,
+            axes,
+            rot_dims.map(|r| r as i32),
+            dtype,
+        )
+    }
+}

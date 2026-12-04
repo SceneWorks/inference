@@ -197,6 +197,7 @@ def select_lanes(paths: Iterable[str], force_all: bool = False) -> dict[str, boo
         if any(
             _under(path, f"crates/contracts/{crate}")
             for crate in (
+                "gen-backend",
                 "gen-core",
                 "gen-core-testkit",
                 "gen-core-checkpoint",
@@ -249,6 +250,15 @@ def select_lanes(paths: Iterable[str], force_all: bool = False) -> dict[str, boo
 
         if _under(path, "crates/bundles/runtime-cuda"):
             lanes.update(windows_cuda=True, real_weights=True, release=True)
+            continue
+
+        if _under(path, "crates/media/gen-model-supra2"):
+            lanes.update(
+                candle_cpu=True,
+                macos_metal=True,
+                windows_cuda=True,
+                real_weights=True,
+            )
             continue
 
         # The shared low-precision kernels (sc-24135) and Candle layer primitives (SW-6955) are

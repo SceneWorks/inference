@@ -524,6 +524,7 @@ dependencies = [
  "rayon",
  "regex",
  "safetensors 0.7.0",
+ "sceneworks-gen-backend",
  "sceneworks-gen-core",
  "sceneworks-gen-core-testkit",
  "sceneworks-gen-core-train",
@@ -1138,7 +1139,9 @@ dependencies = [
  "candle-gen-sdxl",
  "candle-transformers",
  "image",
+ "sceneworks-gen-backend",
  "sceneworks-gen-core-checkpoint",
+ "sceneworks-gen-model-supra2",
  "serde_json",
  "tempfile",
 ]
@@ -2532,6 +2535,7 @@ dependencies = [
  "pmetal-mlx-rs",
  "pmetal-mlx-sys",
  "safetensors 0.7.0",
+ "sceneworks-gen-backend",
  "sceneworks-gen-core",
  "sceneworks-gen-core-checkpoint",
  "sceneworks-gen-core-iris",
@@ -3125,6 +3129,7 @@ dependencies = [
  "mlx-gen-sdxl",
  "pmetal-mlx-rs",
  "sceneworks-gen-core-checkpoint",
+ "sceneworks-gen-model-supra2",
  "serde_json",
  "tempfile",
 ]
@@ -3993,6 +3998,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sceneworks-gen-backend"
+version = "0.1.0"
+dependencies = [
+ "sceneworks-gen-core",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "sceneworks-gen-core"
 version = "0.1.0"
 dependencies = [
@@ -4229,6 +4242,15 @@ dependencies = [
  "sceneworks-gen-core",
  "thiserror 2.0.18",
  "tracing",
+]
+
+[[package]]
+name = "sceneworks-gen-model-supra2"
+version = "0.1.0"
+dependencies = [
+ "sceneworks-gen-backend",
+ "sceneworks-gen-core",
+ "sceneworks-gen-core-checkpoint",
 ]
 
 [[package]]

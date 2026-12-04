@@ -251,6 +251,9 @@ pub use transform::{
     TransformRequest,
 };
 
+#[cfg(feature = "backend")]
+pub mod backend;
+
 #[cfg(test)]
 pub(crate) mod model_inference_device;
 

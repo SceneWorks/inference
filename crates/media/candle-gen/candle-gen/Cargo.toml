@@ -54,6 +54,7 @@ fs2 = "0.4"
 rand = { workspace = true }
 rand_distr = { workspace = true }
 image = { workspace = true }
+sceneworks-gen-backend = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # `geteuid` for the per-user, owner-checked temp-dir cache fallback (sc-27414). Already in the lock.
@@ -82,6 +83,8 @@ cuda = ["candle-checkpoint/cuda", "candle-core/cuda", "candle-nn/cuda", "candle-
 # materialized, query-chunked path (SW-6130). Same crate and rev as `candle-llm/flash-attn`.
 # (sc-9032 removed an earlier no-op alias of this name; this one gates real code.)
 flash-attn = ["cuda", "dep:candle-flash-attn", "candle-layers/flash-attn"]
+# Shared Layer Kit II backend trait impl (`candle_gen::backend::CandleLayerBackend`, SW-7023).
+backend = ["dep:sceneworks-gen-backend"]
 
 [dev-dependencies]
 # Self-removing fixture roots for the training-driver tests (sc-17704).
