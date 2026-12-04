@@ -5641,6 +5641,11 @@ impl Qwen35Model {
         &self.device
     }
 
+    /// The device the token embedding is held on, which may be the host beside a decoder on CUDA.
+    pub fn token_embedding_device(&self) -> &Device {
+        self.embed_tokens.device(&self.device)
+    }
+
     fn validate_cache(&self, cache: &Qwen35Cache) -> Result<()> {
         if !std::sync::Arc::ptr_eq(&self.visits, &cache.owner)
             || cache.layers.len() != self.visits.len()

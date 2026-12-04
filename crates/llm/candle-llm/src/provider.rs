@@ -1880,6 +1880,12 @@ impl LlamaProvider {
         self.prefix_cache().stats()
     }
 
+    /// Whether the vision encoder is in the device's memory now; `None` for a model without one. A
+    /// Qwen4 model reads its encoder for the first image and frees it when a request needs the room.
+    pub fn vision_encoder_loaded(&self) -> Option<bool> {
+        Some(self.vision.as_ref()?.tower.load_bytes() == 0)
+    }
+
     /// Drop every entry from the cross-turn prefix cache.
     pub fn clear_prefix_cache(&self) {
         self.prefix_cache().clear();
