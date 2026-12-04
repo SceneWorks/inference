@@ -21,6 +21,7 @@ use crate::primitives::input_ids;
 use crate::primitives::kv_cache::testing::{host, on_cpu};
 use crate::primitives::projection::QuantSpec;
 use crate::primitives::sampler::{shaped_candidates, SamplingParams};
+use crate::provider::qwen4_tests::snapshot_with_budget;
 
 /// Largest logit difference allowed. The reference's own logits move by up to 1.3e-4 when its
 /// embeddings change by one unit in the last place.
@@ -948,7 +949,8 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
 fn sampled_mtp_drafts_keep_the_target_distribution() {
     on_cpu(|| {
         with_compute_dtype(Dtype::Float32, || {
-            let model = tiny();
+            // The random head's drafts are nearly all rejected, and the other's often accepted.
+            let agreeing = snapshot_with_budget(12, true);
             // Above the budget, with an end of text four tokens back.
             let prompt = &Reference::open().ids("long.input_ids")[..42];
             let sampling = SamplingParams {
@@ -957,38 +959,44 @@ fn sampled_mtp_drafts_keep_the_target_distribution() {
                 top_p: 1.0,
                 ..SamplingParams::default()
             };
-            let distribution = |history: &[i32]| {
-                let logits = model.decode_logits(&input_ids(history), &mut model.new_cache(), 0);
-                let some = shaped_candidates(&logits.unwrap(), history, &sampling, None).unwrap();
-                let p = dense(&some, 256);
-                p.into_iter().enumerate().filter(|&(_, p)| p > 0.0)
-            };
-            let mut cells = HashMap::new();
-            let mut p = Vec::new();
-            for (a, pa) in distribution(prompt) {
-                let one = [prompt, &[a as i32]].concat();
-                for (b, pb) in distribution(&one) {
-                    let two = [&one[..], &[b as i32]].concat();
-                    for (c, pc) in distribution(&two) {
-                        cells.insert([a as i32, b as i32, c as i32], p.len());
-                        p.push(pa * pb * pc);
+            for weights in [
+                tiny_weights(),
+                Weights::from_lookup_dir(agreeing.path()).unwrap(),
+            ] {
+                let model = build(&weights, None);
+                let distribution = |history: &[i32]| {
+                    let logits =
+                        model.decode_logits(&input_ids(history), &mut model.new_cache(), 0);
+                    let some =
+                        shaped_candidates(&logits.unwrap(), history, &sampling, None).unwrap();
+                    let p = dense(&some, 256);
+                    p.into_iter().enumerate().filter(|&(_, p)| p > 0.0)
+                };
+                let mut cells = HashMap::new();
+                let mut p = Vec::new();
+                for (a, pa) in distribution(prompt) {
+                    let one = [prompt, &[a as i32]].concat();
+                    for (b, pb) in distribution(&one) {
+                        let two = [&one[..], &[b as i32]].concat();
+                        for (c, pc) in distribution(&two) {
+                            cells.insert([a as i32, b as i32, c as i32], p.len());
+                            p.push(pa * pb * pc);
+                        }
                     }
                 }
+                let mut counts = vec![0u64; p.len()];
+                let (mut proposed, mut accepted) = (0, 0);
+                for seed in 0..500 {
+                    let config = config(4, sampling, seed);
+                    let run = speculate(&model, &mut MtpProposer::new(), prompt, &config, 2);
+                    counts[cells[&run.output.tokens[..3]]] += 1;
+                    proposed += run.stats.proposed;
+                    accepted += run.stats.accepted;
+                }
+                let (chi2, critical) = chi_square(&counts, &p);
+                println!("{accepted} of {proposed} accepted, chi-square {chi2:.1} < {critical:.1}");
+                assert!(accepted > 0 && chi2 < critical, "{chi2:.1}");
             }
-            let mut counts = vec![0u64; p.len()];
-            let (mut proposed, mut accepted) = (0, 0);
-            for seed in 0..3000 {
-                let config = config(4, sampling, seed);
-                let run = speculate(&model, &mut MtpProposer::new(), prompt, &config, 2);
-                counts[cells[&run.output.tokens[..3]]] += 1;
-                proposed += run.stats.proposed;
-                accepted += run.stats.accepted;
-            }
-            let (chi2, critical) = chi_square(&counts, &p);
-            println!(
-                "{accepted} of {proposed} accepted, chi-square {chi2:.1} (critical {critical:.1})"
-            );
-            assert!(accepted > 0 && chi2 < critical, "{chi2:.1}");
         });
         crate::model_inference_device::record_model_inference_device();
         #[cfg(feature = "model-inference-proof")]

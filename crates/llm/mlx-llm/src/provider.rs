@@ -9052,7 +9052,7 @@ fn gemma4_multimodal(v: &serde_json::Value, block: &str, token_key: &str) -> boo
 }
 
 #[cfg(test)]
-mod qwen4_tests;
+pub(crate) mod qwen4_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 

@@ -69,7 +69,7 @@ fn headless() -> tempfile::TempDir {
 /// The random head's drafts are right by chance only. Where `head_agrees`, every block adds a tenth
 /// of what it did, so a reply depends on the last token more than on the others, and the head mixes
 /// the next token's embedding as the target does: its drafts are right if it gets the right token.
-fn snapshot_with_budget(budget: usize, head_agrees: bool) -> tempfile::TempDir {
+pub(crate) fn snapshot_with_budget(budget: usize, head_agrees: bool) -> tempfile::TempDir {
     let dir = snapshot_with(|tensors| {
         let scaled = |tensor: &Array, by: Array| {
             let tensor = tensor.as_dtype(Dtype::Float32).unwrap();
@@ -1065,6 +1065,9 @@ fn the_lookup_table_stays_in_its_file() {
 fn a_request_cancelled_during_its_prompt_ends_there() {
     fp32_on_cpu(|| {
         let dir = snapshot_with_budget(12, false);
+        edit_config(dir.path(), |config| {
+            config["max_position_embeddings"] = json!(8192);
+        });
         let provider = load(dir.path());
         let cancelled = |speculative| {
             let mut request = asking(&text_request(&"a ".repeat(2000)), speculative);
