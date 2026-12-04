@@ -1,0 +1,266 @@
+//! The tiny DFlash2 draft of `testdata/qwen4/tiny_dflash2` over the tiny Qwen4 checkpoint. The draft
+//! has the config and the tensors of `RadixArk/Qwen4-35B-A3B-Dflash2` at a small size.
+
+use core_llm::BlockDraftConfig;
+
+use super::*;
+use crate::decode::{BlockDraftProposer, TappedQwen35};
+use crate::models::dflash2::DFlash2Draft;
+use crate::models::{BlockDraft, BlockDraftContext};
+use crate::provider::qwen4_tests::block_draft::{draft_that_agrees, snapshot_a_draft_agrees_with};
+
+/// The draft in `dir` with its weights as they are stored. It computes in BF16.
+fn draft(dir: &Path) -> BlockDraft {
+    let cfg = BlockDraftConfig::read(dir).unwrap();
+    let mut weights = Weights::from_dir(dir).unwrap();
+    BlockDraft::DFlash2(DFlash2Draft::from_weights(&mut weights, cfg, None).unwrap())
+}
+
+/// What the draft is fed for `ids`: the last `keep` rows, or all of them.
+fn taps(model: &Qwen35Model, draft: &BlockDraft, ids: &[i32], keep: Option<usize>) -> Array {
+    let layers = &draft.config().target_layer_ids;
+    let mut cache = model.new_cache();
+    model
+        .forward_tapped(&input_ids(ids), &mut cache, 0, layers, keep, false)
+        .unwrap()
+        .0
+}
+
+/// The candidates and scores of the block that starts with `anchor` and proposes `n` tokens.
+fn propose(
+    model: &Qwen35Model,
+    draft: &BlockDraft,
+    context: &BlockDraftContext,
+    anchor: i32,
+    n: usize,
+) -> (Vec<i32>, Vec<f32>) {
+    let mut block = vec![anchor];
+    block.resize(n + 1, draft.config().mask_token_id as i32);
+    let embeds = model.embed_input_ids(&input_ids(&block)).unwrap();
+    let (candidates, scores) = draft
+        .propose(
+            context,
+            &embeds,
+            n,
+            anchor,
+            &|rows| model.lm_head(rows),
+            &|ids| model.lm_head_rows(ids),
+        )
+        .unwrap();
+    let candidates = crate::primitives::nn::contiguous(&candidates).unwrap();
+    candidates.eval().unwrap();
+    (candidates.as_slice().to_vec(), host(&scores))
+}
+
+/// What BF16 moves a score by that is about 10 in size. The reference ran in fp32.
+const DRAFT_TOLERANCE: f32 = 0.1;
+
+/// The draft's inputs, its candidates, their scores and the tokens it picks are SGLang's.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_dflash2_draft_matches_sglang() {
+    on_cpu(|| {
+        with_compute_dtype(Dtype::Float32, || {
+            let model = tiny();
+            let draft = draft(&testdata().join("tiny_dflash2"));
+            let file = testdata().join("tiny_dflash2_reference.safetensors");
+            let reference = Reference(Array::load_safetensors(file).unwrap());
+            let prompt = Reference::open().ids("long.input_ids");
+
+            // Every row, then what a request keeps of them: the window's.
+            let expected = reference.floats("taps");
+            let distance = max_difference(&host(&taps(&model, &draft, &prompt, None)), &expected);
+            println!("taps: {distance:e}");
+            assert!(distance < TOLERANCE, "{distance}");
+            let kept = draft.config().context_rows().unwrap();
+            let rows = taps(&model, &draft, &prompt, Some(kept));
+            let last = &expected[expected.len() - kept * draft.config().tap_width()..];
+            assert!(max_difference(&host(&rows), last) < TOLERANCE);
+
+            let mut context = draft.new_context((prompt.len() - kept) as i32);
+            draft.append_context(&mut context, &rows).unwrap();
+            let block = reference.ids("block_ids");
+            let n = block.len() - 1;
+            let (candidates, scores) = propose(&model, &draft, &context, block[0], n);
+            // SGLang orders the candidates by their score, this runtime by their id.
+            let (theirs, their_scores) = (reference.ids("candidates"), reference.floats("scores"));
+            let k = candidates.len() / n;
+            let column = |row: usize, id: i32| {
+                let of_row = &theirs[row * k..][..k];
+                let found = of_row.iter().position(|&other| other == id);
+                found.unwrap_or_else(|| panic!("row {row}: {id} is not in {of_row:?}"))
+            };
+            let mut largest = 0f32;
+            for row in 0..n {
+                for from in 0..k {
+                    // The first row's previous token is the same one whatever the column.
+                    let their_from = match row {
+                        0 => from,
+                        _ => column(row - 1, candidates[(row - 1) * k + from]),
+                    };
+                    for to in 0..k {
+                        let their_to = column(row, candidates[row * k + to]);
+                        let score = scores[(row * k + from) * k + to];
+                        let their = their_scores[(row * k + their_from) * k + their_to];
+                        largest = largest.max((score - their).abs());
+                    }
+                }
+            }
+            println!("scores: {largest:e}");
+            assert!(largest < DRAFT_TOLERANCE, "{largest}");
+
+            let path = reference.ids("path");
+            let mut from = 0;
+            for (row, &token) in path.iter().enumerate() {
+                let scores = &scores[(row * k + from) * k..][..k];
+                let best = (0..k)
+                    .max_by(|&a, &b| scores[a].total_cmp(&scores[b]))
+                    .unwrap();
+                assert_eq!(candidates[row * k + best], token, "row {row}");
+                from = best;
+            }
+        });
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::dflash2::a_dflash2_draft_matches_sglang");
+    });
+}
+
+/// As with the MTP head: whatever number of drafts is accepted, wherever that happens, the reply
+/// stays the plain one, and what the draft proposes next is what one proposes that was fed nothing but
+/// the accepted tokens.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft() {
+    on_cpu(|| {
+        with_compute_dtype(Dtype::Float32, || {
+            let ids = Reference::open().ids("long.input_ids");
+            let end_of_text = ids[37];
+            let draft = draft(&testdata().join("tiny_dflash2"));
+            for budget in [12, 2048] {
+                let model = tiny_with_budget(budget);
+                let target = TappedQwen35::for_draft(&model, &draft);
+                let mut rejected_after = std::collections::BTreeSet::new();
+                for length in [1, 9, 10, 11, 12, 36, 37, 38, 39, 40, 64] {
+                    let prompt = &ids[..length];
+                    let greedy = config(40, SamplingParams::default(), 0);
+                    let plain = generate(&model, prompt, &greedy, &CancelFlag::new(), &mut |_| {});
+                    let plain = plain.unwrap().tokens;
+                    let what = format!("budget {budget}, {length} tokens");
+                    let mut proposer = BlockDraftProposer::new(&draft);
+                    let run = speculate(&target, &mut proposer, prompt, &greedy, 7);
+                    assert_eq!(run.output.tokens, plain, "{what}");
+
+                    let truth = [prompt, &plain].concat();
+                    let mut proposer = Corrected {
+                        proposer: BlockDraftProposer::new(&draft),
+                        truth: &truth,
+                        wrong: end_of_text,
+                        proposed: Vec::new(),
+                    };
+                    let run = speculate(&target, &mut proposer, prompt, &greedy, 7);
+                    assert_eq!(run.output.tokens, plain, "{what}");
+                    assert!(run.stats.accepted > 0 && run.stats.direct_rollbacks > 0);
+                    assert_eq!(run.stats.replays, 0);
+
+                    for (step, (at, proposed)) in proposer.proposed.iter().enumerate() {
+                        rejected_after.insert((at + step % (proposed.len() + 1)) % 4);
+                        let mut context = draft.new_context(0);
+                        let rows = taps(&model, &draft, &truth[..at - 1], None);
+                        draft.append_context(&mut context, &rows).unwrap();
+                        let (candidates, scores) =
+                            propose(&model, &draft, &context, truth[at - 1], proposed.len());
+                        let k = candidates.len() / proposed.len();
+                        let mut from = 0;
+                        for (row, token) in proposed.iter().enumerate() {
+                            let what = format!("{what}: draft {row} at {at}");
+                            let scores = &scores[(row * k + from) * k..][..k];
+                            let best = scores.iter().copied().fold(f32::MIN, f32::max);
+                            let of_row = &candidates[row * k..][..k];
+                            from = of_row.iter().position(|id| id == token).expect(&what);
+                            assert!(scores[from] > best - 2.0 * DRAFT_TOLERANCE, "{what}");
+                        }
+                    }
+                }
+                assert_eq!(rejected_after.len(), 4, "{rejected_after:?}");
+            }
+        });
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::dflash2::rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft");
+    });
+}
+
+/// Sampled tokens follow the model's own distribution when the draft proposes them.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn sampled_block_drafts_keep_the_target_distribution() {
+    on_cpu(|| {
+        with_compute_dtype(Dtype::Float32, || {
+            let snapshot = snapshot_a_draft_agrees_with(12);
+            let model = build(&Weights::from_lookup_dir(snapshot.path()).unwrap(), None);
+            let draft_dir = draft_that_agrees();
+            let draft = draft(draft_dir.path());
+            let target = TappedQwen35::for_draft(&model, &draft);
+            sampled_drafts_keep_the_distribution(&model, |prompt, config, drafts| {
+                let mut proposer = BlockDraftProposer::new(&draft);
+                speculate(&target, &mut proposer, prompt, config, drafts)
+            });
+        });
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::dflash2::sampled_block_drafts_keep_the_target_distribution");
+    });
+}
+
+/// A prompt longer than a piece, as tokens and as embeddings: the draft is fed what forwards of those
+/// pieces would feed it, also where its window reaches back into the piece before the last.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_long_prompt_feeds_the_draft_from_every_piece() {
+    on_cpu(|| {
+        with_compute_dtype(Dtype::Float32, || {
+            let model = tiny();
+            let draft = draft(&testdata().join("tiny_dflash2"));
+            let layers = &draft.config().target_layer_ids;
+            let length = PREFILL_TOKENS + 7;
+            let ids: Vec<i32> = (0..length).map(|i| (i * i + 7 * i) % 249).collect();
+            let mut cache = model.new_cache();
+            let mut pieces = Vec::new();
+            for (at, piece) in [0, PREFILL_TOKENS]
+                .into_iter()
+                .zip(ids.chunks(PREFILL_TOKENS as usize))
+            {
+                let (rows, _) = model
+                    .forward_tapped(&input_ids(piece), &mut cache, at, layers, None, false)
+                    .unwrap();
+                pieces.extend(host(&rows));
+            }
+            let embeds = model.embed_input_ids(&input_ids(&ids)).unwrap();
+            let positions: Vec<i32> = (0..length).collect();
+            for kept in [5, 19, length as usize] {
+                let expected = &pieces[pieces.len() - kept * draft.config().tap_width()..];
+                let rows = taps(&model, &draft, &ids, Some(kept));
+                assert_eq!(max_difference(&host(&rows), expected), 0.0, "{kept}");
+                let (rows, _) = model
+                    .prefill_tapped_from_embeds_with_deepstack(
+                        &ids,
+                        &embeds,
+                        [positions.as_slice(); 3],
+                        &mut model.new_cache(),
+                        &vec![false; length as usize],
+                        &[],
+                        layers,
+                        Some(kept),
+                    )
+                    .unwrap();
+                // The positions of embeddings are roped by another function, which rounds its own way.
+                let distance = max_difference(&host(&rows), expected);
+                assert!(distance < TOLERANCE, "{kept}: {distance}");
+            }
+        });
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::dflash2::a_long_prompt_feeds_the_draft_from_every_piece");
+    });
+}
