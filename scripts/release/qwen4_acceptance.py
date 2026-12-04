@@ -59,8 +59,8 @@ DEVICE_MARGIN_BYTES = 1 * GIB
 #: The default cap of an MLX run beyond its weights: the caches and activations of a context over
 #: 16,000 tokens, and the buffers the allocator keeps.
 MLX_MARGIN_GIB = 20
-#: What a loaded model may hold beyond its weights: the MTP head, the CUDA context, kernels and rope
-#: tables.
+#: What a model may hold beyond its weights between two requests: the MTP head, the CUDA context,
+#: kernels, rope tables and the prefix cache.
 RESIDENT_MARGIN_BYTES = 6 * GIB
 #: What the transformers reference needs beyond its weights: the logits of the whole sequence, the
 #: eager attention's scores and the float32 copy of the vision tower.
@@ -408,13 +408,16 @@ def check_memory(record: dict[str, Any], run: dict[str, Any], expect) -> dict[st
     if before is None or after is None:
         return None
     weights, shards = run["weight_bytes"], run["shard_bytes"]
-    replies = [reply["sample"]["peak_memory_bytes"]
-               for conversation in record["conversations"] for reply in conversation["replies"]]
+    samples = [reply["sample"] for conversation in record["conversations"] for reply in conversation["replies"]]
+    replies = [sample["peak_memory_bytes"] for sample in samples]
     memory = {
         "weights_without_table_bytes": weights,
         "table_bytes": shards - weights,
         "other_use_before_load_bytes": before,
-        "resident_bytes": after - before,
+        "in_use_after_load_bytes": after - before,
+        # A backend may bring weights to the device when it first uses them, so only the second request
+        # starts with all of them there.
+        "resident_bytes": samples[1]["memory_before_bytes"] - before if len(samples) > 1 else None,
         "load_peak_bytes": record["device_bytes_load_peak"] - before,
         # Without a reply there is only the load, and its peak is not what a request needs.
         "peak_bytes": max([record["device_bytes_load_peak"], *replies]) - before if replies else None,
@@ -425,9 +428,10 @@ def check_memory(record: dict[str, Any], run: dict[str, Any], expect) -> dict[st
                       ("driver_used_bytes_peak", "reported_by_the_driver_peak_bytes")):
         if record.get(key) is not None:
             memory[name] = record[key] - before
-    expect("memory: the loaded model holds its weights and not the n-gram table",
-           weights * 0.9 <= memory["resident_bytes"] <= weights + RESIDENT_MARGIN_BYTES,
-           memory["resident_bytes"])
+    if memory["resident_bytes"] is not None:
+        expect("memory: after a request, the model holds its weights and not the n-gram table",
+               weights * 0.9 <= memory["resident_bytes"] <= weights + RESIDENT_MARGIN_BYTES,
+               memory["resident_bytes"])
     expect("memory: the peak is below the weights plus the n-gram table",
            bool(replies) and memory["peak_bytes"] < shards,
            memory["peak_bytes"] if replies else "not measured: no request ran")
@@ -457,7 +461,7 @@ def markdown(summary: dict[str, Any]) -> str:
     if summary["memory"]:
         lines += ["", "| device memory | GiB |", "|---|---|"]
         lines += [f"| {key.removesuffix('_bytes').replace('_', ' ')} | "
-                  f"{'not measured: no request ran' if value is None else f'{value / GIB:.2f}'} |"
+                  f"{'not measured: too few requests ran' if value is None else f'{value / GIB:.2f}'} |"
                   for key, value in summary["memory"].items()]
     lines += ["", "| reply | prompt | prefilled | generated | prefill tok/s | decode tok/s | proposer |",
               "|---|---|---|---|---|---|---|"]
