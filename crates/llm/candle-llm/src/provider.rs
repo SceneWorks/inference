@@ -303,10 +303,11 @@ fn priced_request_bytes_tapped(
             .checked_add(graph_workspace)?
             .checked_add(vision_workspace);
     }
-    let geometry = match route {
-        DecodeRoute::Engine { drafts, .. } => model.step_memory_geometry(drafts as usize),
-        DecodeRoute::Reference => model.memory_geometry(),
+    let retained = match route {
+        DecodeRoute::Engine { drafts, .. } => drafts as usize + 1,
+        DecodeRoute::Reference => crate::models::qwen35::REFERENCE_MAX_CHECKPOINTS,
     };
+    let geometry = model.prompt_memory_geometry(admitted_prompt, retained);
     core_llm::estimate_chunked_request_bytes_with_recurrent_copies(
         admitted_prompt,
         max_new_tokens,
@@ -455,6 +456,14 @@ fn spliced_prompt_bytes(
         .checked_add(model.device_step_bytes(drafts, positions)?)
 }
 
+/// The MLP width with which an estimate that charges `3 · width · element_bytes` for each of
+/// `charged` rows covers both the `dense` MLP's width and the `experts` bytes a Mixture-of-Experts
+/// dispatch allocates for the whole forward (sc-24440): its `slots` expert projections, and the
+/// indexed kernels' outputs and Q8_1 activation copies or the gathered dispatch's expert copies.
+fn mlp_width(dense: u64, experts: u64, charged: usize) -> u64 {
+    dense.max(experts.div_ceil(3 * 4 * charged.max(1) as u64))
+}
+
 impl Decoder {
     /// The Qwen4 settings of a Qwen4 decoder.
     fn qwen4(&self) -> Option<&Qwen4Moe> {
@@ -561,68 +570,55 @@ impl Decoder {
     /// positions: `1 + retained_checkpoints` recurrent states per linear layer, priced exactly
     /// ([`Qwen35Model::recurrent_state_bytes`]).
     fn memory_geometry_with_checkpoints(&self, retained_checkpoints: usize) -> LlmMemoryGeometry {
-        let (query_heads, kv_heads, head_dim, layers, hidden, intermediate, vocab, recurrent) =
-            match self {
-                Decoder::Causal(m) => {
-                    let c = m.config();
-                    // The widest layer's KV geometry — the one layer with the largest
-                    // `kv_heads × head width` — so `layers × kv_heads × head_dim` covers every
-                    // layer's cache whatever its type, without crossing one layer type's head count
-                    // with another's width: Gemma 4's full-attention layers can be wider than the
-                    // scalar `head_dim` / `num_key_value_heads` (its sliding layers'), and
-                    // DeepSeek-V2's materialized MLA caches full-head `qk_nope + qk_rope` keys
-                    // (sc-24138, E6 — the step seam's static preallocation is this layout, and the
-                    // engine path the provider runs for this family allocates it).
-                    let (kv_heads, head_dim) = m.kv_layout().widest_layer();
-                    (
-                        c.num_heads,
-                        kv_heads as i32,
-                        head_dim as i32,
-                        c.num_layers,
-                        c.hidden_size,
-                        c.intermediate_size,
-                        c.vocab_size,
-                        0,
-                    )
-                }
-                Decoder::Qwen35(m) => {
-                    let c = m.config();
-                    (
-                        c.num_heads,
-                        c.num_kv_heads,
-                        c.head_dim,
-                        if let Some(plan) = c.sensenova_loop {
-                            plan.visits().filter(|&i| !c.is_linear(i)).count()
-                        } else {
-                            c.num_layers
+        let (query_heads, kv_heads, head_dim, layers, hidden, vocab, recurrent) = match self {
+            Decoder::Causal(m) => {
+                let c = m.config();
+                // The widest layer's KV geometry — the one layer with the largest
+                // `kv_heads × head width` — so `layers × kv_heads × head_dim` covers every
+                // layer's cache whatever its type, without crossing one layer type's head count
+                // with another's width: Gemma 4's full-attention layers can be wider than the
+                // scalar `head_dim` / `num_key_value_heads` (its sliding layers'), and
+                // DeepSeek-V2's materialized MLA caches full-head `qk_nope + qk_rope` keys
+                // (sc-24138, E6 — the step seam's static preallocation is this layout, and the
+                // engine path the provider runs for this family allocates it).
+                let (kv_heads, head_dim) = m.kv_layout().widest_layer();
+                (
+                    c.num_heads,
+                    kv_heads as i32,
+                    head_dim as i32,
+                    c.num_layers,
+                    c.hidden_size,
+                    c.vocab_size,
+                    0,
+                )
+            }
+            Decoder::Qwen35(m) => {
+                let c = m.config();
+                (
+                    c.num_heads,
+                    c.num_kv_heads,
+                    c.head_dim,
+                    if let Some(plan) = c.sensenova_loop {
+                        plan.visits().filter(|&i| !c.is_linear(i)).count()
+                    } else {
+                        c.num_layers
+                    },
+                    // The shared estimator charges eight hidden-width FP32
+                    // rows per token and uses this term for CUDA graph shapes
+                    // too. The Loop carries two residual streams through both
+                    // branches (including the FP32 router normalization), and
+                    // Qwen4 its own residual streams.
+                    c.hidden_size
+                        * match (&c.sensenova_loop, &c.qwen4) {
+                            (Some(_), _) => 2,
+                            (_, Some(qwen4)) => qwen4.residual_streams.count as i32,
+                            _ => 1,
                         },
-                        // The shared estimator charges eight hidden-width FP32
-                        // rows per token and uses this term for CUDA graph shapes
-                        // too. The Loop carries two residual streams through both
-                        // branches (including the FP32 router normalization), and
-                        // Qwen4 its own residual streams.
-                        c.hidden_size
-                            * match (&c.sensenova_loop, &c.qwen4) {
-                                (Some(_), _) => 2,
-                                (_, Some(qwen4)) => qwen4.residual_streams.count as i32,
-                                _ => 1,
-                            },
-                        c.intermediate_size,
-                        c.vocab_size,
-                        m.recurrent_state_bytes(1 + retained_checkpoints) as u64,
-                    )
-                }
-            };
-        // A Mixture-of-Experts step's routed dispatch (sc-24440) holds its own per-token working
-        // set — `slots` expert projections, the indexed kernels' outputs and Q8_1 activation
-        // copies — which the dense `3 · intermediate` term must cover: the estimators charge
-        // `3 · intermediate · element_bytes` per token row for the MLP, so the MoE bytes are
-        // folded in as an equivalent intermediate width when they are the larger.
-        let moe_bytes = match self {
-            Decoder::Causal(m) => m.moe_step_bytes_per_token(),
-            Decoder::Qwen35(m) => m.moe_step_bytes_per_token(),
+                    c.vocab_size,
+                    m.recurrent_state_bytes(1 + retained_checkpoints) as u64,
+                )
+            }
         };
-        let intermediate = (intermediate.max(0) as u64).max(moe_bytes.div_ceil(3 * 4));
         LlmMemoryGeometry {
             query_heads: query_heads.max(0) as u64,
             kv_heads: kv_heads.max(0) as u64,
@@ -631,10 +627,34 @@ impl Decoder {
             element_bytes: 4,
             score_element_bytes: 4,
             hidden_size: hidden as u64,
-            intermediate_size: intermediate,
+            intermediate_size: self.mlp_width(1, 1),
             vocab_size: vocab as u64,
             recurrent_bytes: recurrent,
         }
+    }
+
+    /// [`memory_geometry_with_checkpoints`](Self::memory_geometry_with_checkpoints) for an estimate
+    /// that charges every row of a `prompt` at once. That geometry's MLP width holds what a row of
+    /// a decode step may allocate, copies of its experts included; a prompt copies them for no more
+    /// rows than such a step has.
+    fn prompt_memory_geometry(
+        &self,
+        prompt: usize,
+        retained_checkpoints: usize,
+    ) -> LlmMemoryGeometry {
+        LlmMemoryGeometry {
+            intermediate_size: self.mlp_width(prompt.max(retained_checkpoints), prompt),
+            ..self.memory_geometry_with_checkpoints(retained_checkpoints)
+        }
+    }
+
+    /// [`mlp_width`] of this decoder for a forward of `rows` rows.
+    fn mlp_width(&self, rows: usize, charged: usize) -> u64 {
+        let (dense, experts) = match self {
+            Decoder::Causal(m) => (m.config().intermediate_size, m.moe_forward_bytes(rows)),
+            Decoder::Qwen35(m) => (m.config().intermediate_size, m.moe_forward_bytes(rows)),
+        };
+        mlp_width(dense.max(0) as u64, experts, charged)
     }
 
     fn is_quantized(&self) -> bool {
@@ -1365,7 +1385,10 @@ fn draft_request_bytes(
     core_llm::estimate_chunked_request_bytes_with_recurrent_copies(
         admitted_prompt,
         budget,
-        draft.memory_geometry_with_checkpoints(usize::try_from(drafts).ok()?.checked_add(2)?),
+        draft.prompt_memory_geometry(
+            admitted_prompt,
+            usize::try_from(drafts).ok()?.checked_add(2)?,
+        ),
         0,
         0,
         EAGER_ATTN_QUERY_CHUNK_SIZE,

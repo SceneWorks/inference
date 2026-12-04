@@ -2639,9 +2639,9 @@ fn a_cuda_load_estimate_requires_the_moe_expert_tables_on_the_device() {
     assert_eq!(moe_host, device(false), "off CUDA there are no tables");
 }
 
-/// sc-24440: admission's MLP term covers the MoE dispatch's per-token working set — the
-/// geometry's intermediate width is at least the routed experts' bytes per token row over the
-/// `3 · element_bytes` the estimators charge per intermediate unit.
+/// sc-24440: admission's MLP term covers the MoE dispatch's working set. The geometry of a step
+/// (CUDA graphs, the batch step) charges each row what a decode step may allocate for it, copies of
+/// its experts included; a prompt's charges what one forward of the whole prompt does.
 #[test]
 fn the_admission_geometry_covers_the_moe_dispatch() {
     use core_llm::Quantize;
@@ -2651,11 +2651,41 @@ fn the_admission_geometry_covers_the_moe_dispatch() {
     let Decoder::Qwen35(m) = &provider.model else {
         panic!("the qwen3_5 MoE snapshot loads the hybrid decoder")
     };
-    let moe = m.moe_step_bytes_per_token();
+    let moe = m.moe_forward_bytes(1);
     assert!(moe > 0, "an MoE model prices its routed dispatch");
+    let dense = m.config().intermediate_size.max(0) as u64;
     let geometry = provider.model.memory_geometry();
-    assert!(geometry.intermediate_size * 3 * geometry.element_bytes >= moe);
-    assert!(geometry.intermediate_size >= m.config().intermediate_size.max(0) as u64);
+    let row = 3 * geometry.element_bytes;
+    assert!(geometry.intermediate_size * row >= moe);
+    assert!(geometry.intermediate_size >= dense);
+
+    // A prompt shorter than a verify step still pays for that step.
+    for (prompt, step) in [(1, 4), (8, 4), (4096, 4)] {
+        let width = provider
+            .model
+            .prompt_memory_geometry(prompt, step)
+            .intermediate_size;
+        let (charged, rows) = (prompt as u64 * row, prompt.max(step));
+        assert!(width >= dense);
+        assert!(width * charged >= m.moe_forward_bytes(rows));
+        assert!(width <= dense.max(m.moe_forward_bytes(rows).div_ceil(charged)));
+    }
+}
+
+/// A dense expert bank on a GPU, at the published Qwen3.5-35B-A3B widths: the rows of a decode step
+/// may copy their experts, 50 MB each, and the rows of a long prompt do not.
+#[test]
+fn a_long_prompt_is_not_charged_a_copy_of_its_experts() {
+    let copied =
+        crate::primitives::moe::gathered_bytes_per_token(8, 512, 2048, candle_core::DType::BF16);
+    let routed = (8 * (3 * 512 + 2 * 2048) * 2) as u64;
+    let forward = |rows: usize| (routed * rows as u64).max(copied * rows.min(8) as u64);
+    let charged = |rows: usize, charged: usize| {
+        super::mlp_width(5_632, forward(rows), charged) * 12 * charged as u64
+    };
+    assert!(charged(1, 1) >= copied && copied > 50_000_000);
+    assert!(charged(8, 8) >= 8 * copied);
+    assert!(charged(16_384, 16_384) < copied * 16_384 / 400);
 }
 
 /// Last-position logits of a loaded provider (either decoder) over a fixed prompt, on the

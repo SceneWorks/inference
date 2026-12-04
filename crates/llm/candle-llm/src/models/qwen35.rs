@@ -5381,15 +5381,14 @@ impl Qwen35Model {
         })
     }
 
-    /// The widest per-token working set of this model's Mixture-of-Experts dispatch in bytes
-    /// ([`SparseMoe::step_bytes_per_token`](crate::primitives::moe::SparseMoe::step_bytes_per_token)
-    /// over every MoE layer; sc-24440) — `0` for a dense model. Admission prices it per token row
-    /// on top of the dense step working set.
-    pub fn moe_step_bytes_per_token(&self) -> u64 {
+    /// The most bytes the routed experts of any layer allocate for a forward of up to `rows` token
+    /// rows ([`SparseMoe::forward_bytes`](crate::primitives::moe::SparseMoe::forward_bytes);
+    /// sc-24440) — `0` for a dense model.
+    pub(crate) fn moe_forward_bytes(&self, rows: usize) -> u64 {
         self.layers
             .iter()
             .filter_map(|l| match &l.ffn {
-                Ffn::Moe(m) => Some(m.step_bytes_per_token()),
+                Ffn::Moe(m) => Some(m.forward_bytes(rows)),
                 Ffn::Dense(_) => None,
             })
             .max()
@@ -5406,13 +5405,6 @@ impl Qwen35Model {
         keep: usize,
         head: bool,
     ) -> Option<[u64; 2]> {
-        let experts = |rows| {
-            let bytes = self.layers.iter().filter_map(|l| match &l.ffn {
-                Ffn::Moe(m) => Some(m.forward_bytes(rows)),
-                Ffn::Dense(_) => None,
-            });
-            bytes.max().unwrap_or(0)
-        };
         qwen4::request_bytes(
             &self.cfg,
             self.cfg.qwen4.as_ref()?,
@@ -5420,7 +5412,7 @@ impl Qwen35Model {
             [prompt, positions, keep],
             u64::try_from(self.recurrent_state_bytes(1 + keep)).ok()?,
             head,
-            experts,
+            |rows| self.moe_forward_bytes(rows),
         )
     }
 
