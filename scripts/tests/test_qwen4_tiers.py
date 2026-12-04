@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import struct
 import sys
 import tempfile
@@ -20,10 +21,49 @@ from scripts.release import qwen4_tiers as tiers  # noqa: E402
 
 SOURCE = "aimeri/Qwen4-35B-A3B-heretic"
 TARGET = "SceneWorks/qwen4-35b-a3b-heretic-candle"
+LAYER = "model.language_model.layers.0."
+TABLE = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+SIZES = {"BF16": 2, "I64": 8, "U8": 1, "U32": 4}
+
+
+def tensor(dtype, *shape, fill=b"s"):
+    return dtype, list(shape), fill * (math.prod(shape) * SIZES[dtype])
+
+
 TENSORS = {
-    "model-1.safetensors": {"model.visual.a.weight": b"vvvv", "model.language_model.b.weight": b"bbbb"},
-    "model-2.safetensors": {"mtp.c.weight": b"cccc", "x.ple.ple_embedding.ngram_embedding.shard_0.weight": b"tttt"},
+    "model-1.safetensors": {
+        "model.visual.a.weight": tensor("BF16", 2, fill=b"v"),
+        "model.language_model.b.weight": tensor("BF16", 2, fill=b"b"),
+        "lm_head.weight": tensor("BF16", 3, 256),
+        LAYER + "self_attn.o_proj.weight": tensor("BF16", 2, 256),
+        LAYER + "mlp.experts.down_proj": tensor("BF16", 3, 2, 64),
+    },
+    "model-2.safetensors": {"mtp.c.weight": tensor("BF16", 2, fill=b"c"), TABLE: tensor("BF16", 5, 128)},
 }
+#: What each preparer stores for the quantized ones, written out.
+MADE = {
+    ("candle", "q4"): {
+        "lm_head.weight": tensor("U8", 3, 8, 34), LAYER + "self_attn.o_proj.weight": tensor("U8", 2, 1, 144),
+        LAYER + "mlp.experts.down_proj": tensor("U8", 3, 2, 2, 18), TABLE: tensor("U8", 5, 4, 18)},
+    ("candle", "q8"): {
+        "lm_head.weight": tensor("U8", 3, 8, 34), LAYER + "self_attn.o_proj.weight": tensor("U8", 2, 8, 34),
+        LAYER + "mlp.experts.down_proj": tensor("U8", 3, 2, 2, 34), TABLE: tensor("U8", 5, 4, 34)},
+    ("mlx", "q4"): {
+        "lm_head.weight": tensor("U32", 3, 64), "lm_head.scales": tensor("BF16", 3, 4),
+        "lm_head.biases": tensor("BF16", 3, 4),
+        LAYER + "self_attn.o_proj.weight": tensor("U32", 2, 32), LAYER + "self_attn.o_proj.scales": tensor("BF16", 2, 4),
+        LAYER + "self_attn.o_proj.biases": tensor("BF16", 2, 4),
+        LAYER + "mlp.experts.down_proj.weight": tensor("U32", 3, 2, 8),
+        LAYER + "mlp.experts.down_proj.scales": tensor("BF16", 3, 2, 1),
+        LAYER + "mlp.experts.down_proj.biases": tensor("BF16", 3, 2, 1), TABLE: tensor("U8", 5, 4, 18)},
+}
+
+
+def tier_shards(backend, tier):
+    """The shards a preparer writes for `TENSORS`."""
+    copied = {name: value for entries in TENSORS.values() for name, value in entries.items()
+              if name not in MADE["candle", "q4"]}
+    return {"model-1.safetensors": copied, "model-2.safetensors": dict(MADE[backend, tier])}
 
 
 def plan(**request):
@@ -32,8 +72,8 @@ def plan(**request):
 
 def write_shard(path, entries):
     header, data = {}, b""
-    for name, value in entries.items():
-        header[name] = {"dtype": "U8", "shape": [len(value)], "data_offsets": [len(data), len(data) + len(value)]}
+    for name, (dtype, shape, value) in entries.items():
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [len(data), len(data) + len(value)]}
         data += value
     text = json.dumps(header).encode()
     path.write_bytes(struct.pack("<Q", len(text)) + text + data)
@@ -68,13 +108,18 @@ class FakeHub(types.ModuleType):
     def __init__(self, copies=True):
         super().__init__("huggingface_hub")
         self.repositories, self.commits = {}, []
+        self.before_commit = []  # each is called once, when a commit is about to be made
+        self.operations = []  # what was made for any commit, accepted or not
         errors = types.ModuleType("huggingface_hub.errors")
         errors.HfHubHTTPError = type("HfHubHTTPError", (Exception,), {})
         errors.FileDuplicationError = type("FileDuplicationError", (Exception,), {})
         self.errors = errors
 
         def operation(kind):
-            return lambda **fields: types.SimpleNamespace(kind=kind, **fields)
+            def make(**fields):
+                self.operations.append((kind, fields["path_in_repo"]))
+                return types.SimpleNamespace(kind=kind, **fields)
+            return make
         self.CommitOperationAdd, self.CommitOperationCopy, self.CommitOperationDelete = map(
             operation, ("add", "copy", "delete"))
         hub = self
@@ -86,13 +131,14 @@ class FakeHub(types.ModuleType):
             def create_repo(self, repo, **_):
                 hub.repositories.setdefault(repo, {})
 
-            def repo_exists(self, repo):
-                return repo in hub.repositories
-
             def model_info(self, repo, revision=None, files_metadata=False):
                 return types.SimpleNamespace(sha=f"c{len(hub.commits)}", siblings=hub_files(hub.repositories[repo]))
 
-            def create_commit(self, repo_id, operations, commit_message, repo_type):
+            def create_commit(self, repo_id, operations, commit_message, repo_type, parent_commit):
+                if hub.before_commit:
+                    hub.before_commit.pop(0)()
+                if parent_commit != f"c{len(hub.commits)}":
+                    raise errors.HfHubHTTPError("412: the branch does not point to the parent commit")
                 files = dict(hub.repositories[repo_id])
                 for item in operations:
                     if item.kind == "delete":
@@ -163,20 +209,23 @@ class DifferenceTests(unittest.TestCase):
 
     def test_a_changed_decoder_tensor_is_recorded_and_accepted(self):
         passed, record = self.compare(
-            lambda shards: shards["model-1.safetensors"].update({"model.language_model.b.weight": b"bbbx"}))
+            lambda shards: shards["model-1.safetensors"].update(
+                {"model.language_model.b.weight": tensor("BF16", 2, fill=b"x")}))
         self.assertTrue(passed)
         self.assertEqual([(row["tensor"], row["change"]) for row in record["different_tensors"]],
                          [("model.language_model.b.weight", "other values")])
         self.assertEqual(self.staged, {"model-1.safetensors"})  # the rest of Qwen's release is not needed
         self.assertEqual((record["shards"], record["shards_with_the_same_digest"],
-                          record["tensors_compared_byte_for_byte"]), (2, 1, 2))
+                          record["tensors_compared_byte_for_byte"]), (2, 1, 5))
         self.assertEqual(record["other_files_that_differ"], [])
 
     def test_a_difference_in_a_protected_part_fails(self):
         for file, name, part in (("model-1.safetensors", "model.visual.a.weight", "vision encoder"),
                                  ("model-2.safetensors", "mtp.c.weight", "MTP head"),
                                  ("model-2.safetensors", list(TENSORS["model-2.safetensors"])[1], "lookup table")):
-            for change, value in (("other values", b"????"), ("another type or shape", b"?"), ("removed", None)):
+            shape = TENSORS[file][name][1]
+            for change, value in (("other values", tensor("BF16", *shape, fill=b"?")),
+                                  ("another type or shape", tensor("BF16", 1)), ("removed", None)):
                 def edit(shards):
                     shards[file].pop(name)
                     if value is not None:
@@ -201,13 +250,16 @@ class BuildTests(unittest.TestCase):
                        for path in self.snapshot.rglob("*") if path.is_file()}
         self.hub = FakeHub()
         self.hub.repositories[SOURCE] = self.source
-        self.shards = TENSORS
+        self.shards = None
+        self.differences = {"source": {"repository": SOURCE, "revision": tiers.SOURCES["heretic"]["pin"].split("@")[1]},
+                            "different_in": dict.fromkeys(tiers.PROTECTED, 0)}
 
     def build(self, run="1", **request):
         output = self.root / f"output-{run}"
         output.mkdir()
         acceptance.write_json(output / "plan.json", {**plan(**request), "snapshot": str(self.snapshot)})
-        (output / tiers.DIFFERENCES).write_text("{}", encoding="utf-8")
+        if self.differences is not None:
+            acceptance.write_json(output / tiers.DIFFERENCES, self.differences)
         rows = [{"path": row.rfilename, "bytes": row.size, "kind": "lfs_sha256" if row.lfs else "git_blob_sha1",
                  "digest": row.lfs["sha256"] if row.lfs else row.blob_id} for row in hub_files(self.source)]
         acceptance.write_json(output / "hub-snapshots-receipt.json",
@@ -215,15 +267,16 @@ class BuildTests(unittest.TestCase):
 
         def prepare(preparer, source, folder, tier, wrapper):
             self.assertEqual((preparer, source, wrapper), (Path("preparer"), self.snapshot, []))
-            write_snapshot(folder, self.shards, bits=int(tier[1:]), tokenizer="tokenizer.json")
+            write_snapshot(folder, self.shards or tier_shards("candle", tier), bits=int(tier[1:]),
+                           tokenizer="tokenizer.json")
         with mock.patch.object(tiers, "prepare_tier", prepare), mock.patch("builtins.print"), \
                 mock.patch.dict("sys.modules", {"huggingface_hub": self.hub,
                                                 "huggingface_hub.errors": self.hub.errors}), \
                 mock.patch.dict("os.environ", {"GITHUB_SHA": "f" * 40, "GITHUB_RUN_ID": run}):
             try:
-                tiers.build(output, "candle", Path("preparer"), self.root / "scratch")
+                tiers.build(output, "candle", Path("preparer"), self.root / f"scratch-{run}")
             finally:
-                self.left = sorted(path.name for path in (self.root / "scratch").glob("*/*") if path.is_file())
+                self.left = sorted(path.name for path in (self.root / f"scratch-{run}").glob("*/*") if path.is_file())
         return acceptance.read_json(output / "tiers.json")
 
     def test_a_dry_run_reports_every_file_and_publishes_nothing(self):
@@ -271,7 +324,7 @@ class BuildTests(unittest.TestCase):
         self.build("3", publish=True)
         self.assertEqual(len(self.hub.commits), 4)
         self.assertEqual(self.hub.commits[3][1], {
-            "q8/stray": "delete", "q8/model-1.safetensors": "copy", "q8/SOURCE_REVISION.json": "add"})
+            "q8/stray": "delete", "q8/model-1.safetensors": "add", "q8/SOURCE_REVISION.json": "add"})
 
     def test_the_weights_are_uploaded_when_the_hub_does_not_copy_them(self):
         hub = FakeHub(copies=False)
@@ -281,6 +334,42 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(set(hub.commits[0][1].values()), {"add"})
         self.assertEqual(hub.repositories[TARGET]["bf16/model-1.safetensors"], self.source["model-1.safetensors"])
 
+    def other_commit(self, **files):
+        self.hub.repositories[TARGET].update(files)
+        self.hub.commits.append(("someone else", {}))
+
+    def test_a_tier_is_not_published_on_another_revision_than_it_was_made_for(self):
+        self.hub.before_commit = [lambda: self.other_commit(**{"bf16/stray": b""})]
+        with self.assertRaisesRegex(SystemExit, "changed while"):
+            self.build(publish=True, tiers=["bf16"])
+        # It did not take the refusal for a copy the Hub cannot make, and upload the weights.
+        self.assertEqual([message for message, _ in self.hub.commits], ["someone else"])
+        self.assertEqual([kind for kind, path in self.hub.operations if path == "bf16/model-1.safetensors"], ["copy"])
+        self.build("2", publish=True, tiers=["bf16"])
+        self.assertNotIn("bf16/stray", self.hub.repositories[TARGET])
+
+    def test_the_card_names_the_tiers_that_are_there(self):
+        for run, tier, present in (("1", "q8", {"q8"}), ("2", "q4", {"q4", "q8"}), ("3", "bf16", set(tiers.TIERS)),
+                                   ("4", "q8", set(tiers.TIERS))):
+            self.build(run, publish=True, tiers=[tier])
+            card = self.hub.repositories[TARGET]["README.md"].decode()
+            self.assertEqual({name for name in tiers.TIERS if f"- `{name}/`:" in card}, present)
+        self.assertEqual(len(self.hub.commits), 3)
+
+    def test_nothing_is_published_without_a_good_record_of_the_differences(self):
+        good = self.differences
+        for run, record, message in (
+            ("1", None, "is not of"), ("2", {}, "is not of"),
+            ("3", {**good, "source": {**good["source"], "revision": "0" * 40}}, "is not of"),
+            ("4", {**good, "different_in": {**good["different_in"], "MTP head": 1}}, "protected part"),
+            ("5", {**good, "different_in": {}}, "protected part"),
+        ):
+            self.differences = record
+            with self.subTest(record=record), self.assertRaisesRegex(acceptance.RequestError, message):
+                self.build(run, publish=True)
+        self.assertEqual(list(self.hub.repositories), [SOURCE])
+        self.assertEqual(self.left, [])
+
     def test_an_incomplete_tier_is_refused_before_it_is_published(self):
         self.shards = {"model-1.safetensors": TENSORS["model-1.safetensors"]}
         with self.assertRaisesRegex(acceptance.RequestError, "not the source's tensors"):
@@ -289,31 +378,116 @@ class BuildTests(unittest.TestCase):
 
 
 class CheckTierTests(unittest.TestCase):
-    def test_every_way_a_tier_can_be_incomplete(self):
-        names = {name for entries in TENSORS.values() for name in entries}
+    def check(self, backend, tier, change=lambda shards, files: None, bits=None):
+        """`check_tier` of what `backend` writes for `TENSORS`, after `change`."""
         with tempfile.TemporaryDirectory() as root:
-            folder = Path(root, "q4")
-            # A matrix in MLX groups is three tensors.
-            shards = {**TENSORS, "model-1.safetensors": {
-                **TENSORS["model-1.safetensors"], "model.language_model.b.scales": b"s",
-                "model.language_model.b.biases": b"b"}}
-            write_snapshot(folder, shards, bits=4, tokenizer="tokenizer.json")
+            snapshot, folder = Path(root, "source"), Path(root, "tier")
+            write_snapshot(snapshot)
+            shards, files = tier_shards(backend, tier), {}
+            change(shards, files)
+            write_snapshot(folder, shards, bits=bits or int(tier[1:]), tokenizer="tokenizer.json")
             for name in ("LICENSE", *tiers.DOCUMENTS):
                 (folder / name).write_text("x", encoding="utf-8")
-            files = {path.name: path for path in folder.iterdir()}
-            tiers.check_tier("q4", files, names)
-            for message, broken in (
-                ("bits", ("q8", files, names)),
-                ("tokenizer.json", ("q4", {k: v for k, v in files.items() if k != "tokenizer.json"}, names)),
-                ("the index and the files", ("q4", {k: v for k, v in files.items() if k != "model-2.safetensors"}, names)),
-                ("not the source's tensors", ("q4", files, names | {"another"})),
-            ):
-                with self.subTest(message=message), self.assertRaisesRegex(acceptance.RequestError, message):
-                    tiers.check_tier(*broken)
-            shard = folder / "model-2.safetensors"
-            shard.write_bytes(shard.read_bytes()[:-1])
-            with self.assertRaisesRegex(acceptance.RequestError, "cut off"):
-                tiers.check_tier("q4", files, names)
+            files = {path.name: path for path in folder.iterdir()} | files
+            files = {name: path for name, path in files.items() if path is not None}
+            if files.pop("cut", None):
+                shard = folder / "model-2.safetensors"
+                shard.write_bytes(shard.read_bytes()[:-1])
+            tiers.check_tier(tier, backend, files, snapshot, tiers.tensors(snapshot, list(TENSORS)))
+
+    def test_what_both_backends_write_is_accepted(self):
+        for backend, tier in MADE:
+            with self.subTest(backend=backend, tier=tier):
+                self.check(backend, tier)
+
+    def test_every_way_a_tier_can_be_wrong(self):
+        def put(name, value):
+            return lambda shards, files: shards["model-2.safetensors"].update({name: value})
+
+        def copied(name, value):
+            return lambda shards, files: shards["model-1.safetensors"].update({name: value})
+        source = TENSORS["model-1.safetensors"]
+        for message, change in (
+            ("has no .*tokenizer.json", lambda shards, files: files.update({"tokenizer.json": None})),
+            ("the index and the files", lambda shards, files: files.update({"model-2.safetensors": None})),
+            ("cut off", lambda shards, files: files.update(cut=Path("cut"))),
+            ("not the source's tensors", lambda shards, files: shards["model-1.safetensors"].pop("mtp.c.weight")),
+            ("not the source's tensors", put("another.weight", tensor("BF16", 1))),
+            # The same size as the source's, and other values.
+            ("visual.a.weight does not have the source's values", copied("model.visual.a.weight", tensor("BF16", 2))),
+            ("mtp.c.weight does not have the source's values", copied("mtp.c.weight", tensor("BF16", 2))),
+            ("visual.a.weight is I64", copied("model.visual.a.weight", tensor("I64", 2))),
+            ("lm_head.weight is BF16", put("lm_head.weight", source["lm_head.weight"])),
+            ("lm_head.weight is U8", put("lm_head.weight", tensor("U8", 3, 1, 144))),  # 4 bits in place of 8
+            ("o_proj.weight is U8", put(LAYER + "self_attn.o_proj.weight", tensor("U8", 2, 8, 34))),  # 8 for 4
+            ("shard_0.weight is U8", put(TABLE, tensor("U8", 4, 4, 18))),  # a row is missing
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(acceptance.RequestError, message):
+                self.check("candle", "q4", change)
+        with self.assertRaisesRegex(acceptance.RequestError, "config.json says 8 bits"):
+            self.check("candle", "q4", bits=8)
+        with self.assertRaisesRegex(acceptance.RequestError, "o_proj.scales is BF16"):
+            self.check("mlx", "q4", put(LAYER + "self_attn.o_proj.scales", tensor("BF16", 2, 8)))
+
+
+class PublishTests(unittest.TestCase):
+    """The command line the other model repositories are published with."""
+
+    def publish(self, hub, folder):
+        arguments = ["publish_hf_tiers.py", "--repo", TARGET, "--map", f"{folder}=q4", "--message", "q4",
+                     "--report", f"{folder}.json"]
+        with mock.patch.dict("sys.modules", {"huggingface_hub": hub, "huggingface_hub.errors": hub.errors}), \
+                mock.patch("sys.argv", arguments), mock.patch("builtins.print"):
+            self.assertEqual(publish_hf_tiers.main(), 0)
+        return acceptance.read_json(Path(f"{folder}.json"))
+
+    def test_two_jobs_can_publish_other_folders_of_a_repository_at_the_same_time(self):
+        """`minimax-h3-image-publish` does: its MLX and its Candle job write to one repository."""
+        hub = FakeHub()
+
+        def other_job():
+            hub.repositories[TARGET]["candle-q4/weights"] = b"theirs"
+            hub.commits.append(("candle", {}))
+        hub.before_commit = [other_job]
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root, "q4")
+            folder.mkdir()
+            (folder / "weights").write_bytes(b"ours")
+            report = self.publish(hub, folder)
+        self.assertEqual(hub.repositories[TARGET], {"candle-q4/weights": b"theirs", "q4/weights": b"ours"})
+        self.assertEqual([message for message, _ in hub.commits], ["candle", "q4"])
+        self.assertEqual(report["revision"], "c2")
+
+    def test_two_jobs_that_publish_the_same_folder_leave_one_whole_tier(self):
+        hub = FakeHub()
+        add = hub.CommitOperationAdd
+
+        def other_job_first(**fields):  # after the repository was read, before the commit is sent
+            if not hub.commits:
+                hub.repositories[TARGET] = {"q4/weights": b"theirs", "q4/more-weights": b"theirs"}
+                hub.commits.append(("the other", {}))
+            return add(**fields)
+        hub.CommitOperationAdd = other_job_first
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root, "q4")
+            folder.mkdir()
+            (folder / "weights").write_bytes(b"ours")
+            self.publish(hub, folder)
+        self.assertEqual(hub.repositories[TARGET], {"q4/weights": b"ours"})
+
+    def test_a_commit_the_hub_refuses_for_another_reason_is_an_error(self):
+        hub = FakeHub()
+
+        def refuse():
+            raise hub.errors.HfHubHTTPError("403")
+        hub.before_commit = [refuse]
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root, "q4")
+            folder.mkdir()
+            (folder / "weights").write_bytes(b"ours")
+            with self.assertRaisesRegex(hub.errors.HfHubHTTPError, "403"):
+                self.publish(hub, folder)
+        self.assertEqual(hub.commits, [])
 
 
 if __name__ == "__main__":

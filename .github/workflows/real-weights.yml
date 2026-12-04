@@ -309,7 +309,7 @@ permissions:
 concurrency:
   group: >-
     ${{ github.event_name == 'workflow_dispatch' &&
-        (inputs.profile == 'model-inference-proofs' || inputs.profile == 'ios-selected-captures' || inputs.profile == 'ios-prequant' || inputs.profile == 'ios-simulator-sana' || inputs.profile == 'synthetic-w4a8-mlx' || inputs.profile == 'synthetic-w4a8-cuda' || inputs.profile == 'synthetic-w4a8-both' || inputs.profile == 'moss-edit-cuda' || inputs.profile == 'moss-edit-metal' || inputs.profile == 'moss-cpu-fixture' || inputs.profile == 'moss-metal-fixture' || inputs.profile == 'llm-decoder-fixture' || inputs.profile == 'moss-cuda-unit' || inputs.profile == 'qwen4-cuda' || inputs.profile == 'qwen4-mlx' || inputs.profile == 'qwen4-reference' || inputs.profile == 'qwen4-tiers-candle' || inputs.profile == 'qwen4-tiers-mlx') &&
+        (inputs.profile == 'model-inference-proofs' || inputs.profile == 'ios-selected-captures' || inputs.profile == 'ios-prequant' || inputs.profile == 'ios-simulator-sana' || inputs.profile == 'synthetic-w4a8-mlx' || inputs.profile == 'synthetic-w4a8-cuda' || inputs.profile == 'synthetic-w4a8-both' || inputs.profile == 'moss-edit-cuda' || inputs.profile == 'moss-edit-metal' || inputs.profile == 'moss-cpu-fixture' || inputs.profile == 'moss-metal-fixture' || inputs.profile == 'llm-decoder-fixture' || inputs.profile == 'moss-cuda-unit' || inputs.profile == 'qwen4-cuda' || inputs.profile == 'qwen4-mlx' || inputs.profile == 'qwen4-reference') &&
         format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
         github.event_name == 'workflow_dispatch' &&
         inputs.profile == 'qwen-image-2-1-lora-mlx' &&
@@ -320,7 +320,11 @@ concurrency:
         'inference-qwen38-full-tiers-mlx' ||
         github.event_name == 'workflow_dispatch' &&
         (inputs.profile == 'qwen38-full-tiers-describer-candle' || inputs.profile == 'qwen38-full-tiers-expander-candle' || inputs.profile == 'qwen38-full-tiers-describer-candle-convert-only' || inputs.profile == 'qwen38-full-tiers-expander-candle-convert-only') &&
-        'inference-qwen38-full-tiers-candle' || 'inference-real-weights-physical-host' }}
+        'inference-qwen38-full-tiers-candle' ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'qwen4-tiers-mlx' &&
+        'inference-qwen4-tiers-mlx' ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'qwen4-tiers-candle' &&
+        'inference-qwen4-tiers-candle' || 'inference-real-weights-physical-host' }}
   cancel-in-progress: false
 
 # BUILD ARTIFACTS OUTSIDE THE DIRECTORY `actions/checkout` CLEANS.

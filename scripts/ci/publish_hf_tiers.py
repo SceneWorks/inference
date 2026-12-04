@@ -26,8 +26,11 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 EXCLUDED_TOP_LEVEL = {"prompt"}
+#: How often a commit is tried when the repository changes under it.
+ATTEMPTS = 5
 
 
 def file_digests(path: Path) -> tuple[int, str, str]:
@@ -80,15 +83,27 @@ def matches(sibling, size: int, sha256: str, blob_sha1: str) -> bool:
     return getattr(sibling, "blob_id", None) == blob_sha1
 
 
+def repository_head(api: Any, repo: str) -> Any:
+    """The latest revision of `repo` and its files, after creating it if it does not exist."""
+    # Public, matching the other SceneWorks re-hosts (SceneWorks/minimax-h3-mlx is public and
+    # ungated). An existing repository keeps whatever visibility it already has.
+    api.create_repo(repo, repo_type="model", private=False, exist_ok=True)
+    return api.model_info(repo, files_metadata=True)
+
+
 def publish(repo: str, local: dict[str, Path], prefixes: list[str], message: str, *,
             digests: dict[str, tuple[int, str, str]] | None = None,
-            copy_from: tuple[str, str] | None = None) -> dict:
+            copy_from: tuple[str, str] | None = None, head: Any = None) -> dict:
     """Commit `local` (repository path -> file) to `repo` and return the report of what it holds.
 
     A file that `repo` has already is not sent again, and what it holds under `prefixes` and `local`
     does not name is deleted in the same commit. `digests` are the files' `file_digests`, if known. A
     file that the model repository and revision `copy_from` stores on the Hub's large-file storage is
-    copied there by the Hub, and only uploaded if the Hub refuses that."""
+    copied there by the Hub, and only uploaded if the Hub refuses that.
+
+    The commit is made on the revision it was compared with. If someone else commits meanwhile, it is
+    compared with the new one, because other tiers of a repository may be published at the same time.
+    `head` is the `repository_head` that `local` was made for; then that is an error instead."""
     from huggingface_hub import CommitOperationAdd, CommitOperationCopy, CommitOperationDelete, HfApi
     from huggingface_hub.errors import FileDuplicationError, HfHubHTTPError
 
@@ -105,52 +120,62 @@ def publish(repo: str, local: dict[str, Path], prefixes: list[str], message: str
             size, sha, _ = digests[remote_path]
             print(f"local {remote_path} {size} B sha256 {sha}")
 
-    # Public, matching the other SceneWorks re-hosts (SceneWorks/minimax-h3-mlx is public and
-    # ungated). An existing repository keeps whatever visibility it already has.
-    api.create_repo(repo, repo_type="model", private=False, exist_ok=True)
-
     def under_prefixes(path: str) -> bool:
         return any(path.startswith(f"{prefix}/") for prefix in prefixes)
 
-    head = api.model_info(repo, files_metadata=True)
-    remote = {s.rfilename: s for s in head.siblings or []}
-    deletions = [
-        CommitOperationDelete(path_in_repo=path)
-        for path in sorted(remote.keys() - local.keys()) if under_prefixes(path)
-    ]
-    absent = [path for path in sorted(local) if not matches(remote.get(path), *digests[path])]
-    copies = {}
-    if copy_from and absent:
-        source, source_revision = copy_from
-        stored = {lfs_sha256(s): s.rfilename for s in
-                  api.model_info(source, revision=source_revision, files_metadata=True).siblings or []}
-        copies = {
-            path: CommitOperationCopy(src_path_in_repo=stored[digests[path][1]], path_in_repo=path,
-                                      src_revision=source_revision, src_repo_id=source,
-                                      src_repo_type="model")
-            for path in absent if digests[path][1] in stored
-        }
+    refusals = (FileDuplicationError, HfHubHTTPError, ValueError)
+    for attempt in range(1, ATTEMPTS + 1):
+        base = head or repository_head(api, repo)
+        remote = {s.rfilename: s for s in base.siblings or []}
+        deletions = [
+            CommitOperationDelete(path_in_repo=path)
+            for path in sorted(remote.keys() - local.keys()) if under_prefixes(path)
+        ]
+        absent = [path for path in sorted(local) if not matches(remote.get(path), *digests[path])]
+        if not deletions and not absent:
+            print(f"{repo} already holds every file; nothing to upload")
+            revision = base.sha
+            break
+        copies = {}
+        if copy_from and absent:
+            source, source_revision = copy_from
+            stored = {lfs_sha256(s): s.rfilename for s in
+                      api.model_info(source, revision=source_revision, files_metadata=True).siblings or []}
+            copies = {
+                path: CommitOperationCopy(src_path_in_repo=stored[digests[path][1]], path_in_repo=path,
+                                          src_revision=source_revision, src_repo_id=source,
+                                          src_repo_type="model")
+                for path in absent if digests[path][1] in stored
+            }
 
-    def commit(copies: dict) -> str:
-        operations = [*deletions, *copies.values()]
-        operations.extend(CommitOperationAdd(path_in_repo=path, path_or_fileobj=str(local[path]))
-                          for path in absent if path not in copies)
-        return api.create_commit(repo_id=repo, repo_type="model", operations=operations,
-                                 commit_message=message).oid
+        def commit(copies: dict) -> str:
+            operations = [*deletions, *copies.values()]
+            operations.extend(CommitOperationAdd(path_in_repo=path, path_or_fileobj=str(local[path]))
+                              for path in absent if path not in copies)
+            # What to send was decided from `base`, so the Hub refuses the commit on anything else.
+            return api.create_commit(repo_id=repo, repo_type="model", operations=operations,
+                                     commit_message=message, parent_commit=base.sha).oid
 
-    if deletions or absent:
+        def changed() -> bool:
+            return api.model_info(repo).sha != base.sha
+
         print(f"committing {len(deletions) + len(absent)} operation(s) to {repo}, "
               f"{len(copies)} of them copies on the Hub")
         try:
-            revision = commit(copies)
-        except (FileDuplicationError, HfHubHTTPError, ValueError) as error:
-            if not copies:
+            try:
+                revision = commit(copies)
+            except refusals as error:
+                if not copies or changed():
+                    raise
+                print(f"::warning::the Hub did not copy the files ({error}); uploading them instead")
+                revision = commit({})
+            break
+        except refusals as error:
+            if not changed():
                 raise
-            print(f"::warning::the Hub did not copy the files ({error}); uploading them instead")
-            revision = commit({})
-    else:
-        print(f"{repo} already holds every file; nothing to upload")
-        revision = head.sha
+            if head or attempt == ATTEMPTS:
+                raise SystemExit(f"{repo} changed while this commit was made; run this again") from error
+            print(f"{repo} changed while this commit was made; comparing with its new content")
 
     published = api.model_info(repo, revision=revision, files_metadata=True)
     siblings = {s.rfilename: s for s in published.siblings or []}

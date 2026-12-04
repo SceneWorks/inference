@@ -6,7 +6,8 @@ name: Real-weight validation (Qwen4-35B-A3B)
 # `scripts/release/qwen4_acceptance.py` documents the request, the conversations and the checks.
 #
 # The `qwen4-tiers-*` profiles build the q4, q8 and bf16 tiers of a checkpoint and, when the request says
-# `"publish": true`, publish them (SW-7383). `scripts/release/qwen4_tiers.py` documents that request.
+# `"publish": true`, publish them (SW-7383). `scripts/release/qwen4_tiers.py` documents that request. One
+# run per backend at a time: GitHub keeps one waiting run of each and cancels an older waiting one.
 
 on:
   workflow_call:

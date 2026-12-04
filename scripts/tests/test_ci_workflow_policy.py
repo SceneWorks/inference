@@ -356,11 +356,14 @@ def qwen21_primary_concurrency_errors(workflow: dict) -> list[str]:
                     "synthetic-w4a8-mlx", "synthetic-w4a8-cuda", "synthetic-w4a8-both",
                     "moss-edit-cuda", "moss-edit-metal", "moss-cpu-fixture",
                     "moss-metal-fixture", "llm-decoder-fixture", "moss-cuda-unit", "qwen4-cuda",
-                    "qwen4-mlx", "qwen4-reference", "qwen4-tiers-candle", "qwen4-tiers-mlx"}
+                    "qwen4-mlx", "qwen4-reference"}
                 expected = "inference-real-weights-qwen21-primary-mac" if primary else "inference-real-weights-physical-host"
                 # SW-7202: the full-tier conversions serialize per backend, outside the shared group.
                 if event == "workflow_dispatch" and profile in QWEN38_FULL_TIERS_PROFILES:
                     expected = "inference-qwen38-full-tiers-" + ("candle" if "-candle" in profile else "mlx")
+                # SW-7383: one run per backend, because a backend's tiers go to one repository.
+                if event == "workflow_dispatch" and profile in ("qwen4-tiers-mlx", "qwen4-tiers-candle"):
+                    expected = f"inference-{profile}"
                 # Separate runs, revisions and phases on the primary must all share one group.
                 variants = (("1", "a" * 40, "probe"), ("2", "b" * 40, "edit"),
                             ("3", "c" * 40, "imports"), ("4", "d" * 40, "full"),

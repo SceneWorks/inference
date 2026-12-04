@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -68,6 +69,14 @@ DOCUMENTS = ("README.md", "SOURCE_REVISION.json")
 NOT_COPIED = {".gitattributes", "README.md"}
 NEEDED = {"config.json", "generation_config.json", "processor_config.json", "tokenizer.json",
           "tokenizer_config.json", "model.safetensors.index.json", "LICENSE", *DOCUMENTS}
+#: What a q4 or q8 tier quantizes: these matrices at its own width, the vocabulary's at 8 bits, and the
+#: rows of the lookup table. `write_qwen4_tier` (mlx-llm) and `prepare_hf` (candle-llm) have the recipe.
+BODY = re.compile(
+    r"\.(linear_attn\.(in_proj_qkv|in_proj_z|out_proj)|self_attn\.[qkvo]_proj"
+    r"|mlp\.shared_expert\.(gate|up|down)_proj)\.weight$"
+    r"|\.mlp\.experts\.(gate_up|down)_proj$|^mtp\.fc_(embedding|hidden)\.weight$")
+VOCABULARY = {"lm_head.weight", "model.language_model.embed_tokens.weight"}
+TABLE_ROWS = ".ngram_embedding.shard_"
 #: Where no difference from Qwen's release is accepted.
 PROTECTED = {
     "vision encoder": lambda name: name.startswith("model.visual."),
@@ -192,8 +201,28 @@ def compare(output: Path) -> bool:
     return not refused
 
 
-def check_tier(tier: str, files: dict[str, Path], source: set[str]) -> None:
-    """Refuse a tier that is not a whole snapshot by itself: `source` is the source's tensor names."""
+def stored(tier: str, backend: str, name: str, source: dict[str, Any]) -> dict[str, tuple[str, list[int]]]:
+    """The tensors a tier holds for the tensor `name` of the source, with their type and shape. One that
+    is not quantized keeps all three, and its bytes."""
+    table = TABLE_ROWS in name
+    if tier == "bf16" or not (table or name in VOCABULARY or BODY.search(name)):
+        return {name: (source["dtype"], source["shape"])}
+    *rows, width = source["shape"]
+    bits = 8 if name in VOCABULARY else int(tier[1:])
+    if backend == "mlx" and not table:
+        stem = name.removesuffix(".weight")
+        groups = [*rows, width // 64]
+        return {f"{stem}.weight": ("U32", [*rows, width * bits // 32]),
+                f"{stem}.scales": ("BF16", groups), f"{stem}.biases": ("BF16", groups)}
+    # GGML blocks (values, bytes): Q8_0, Q4_K, and Q4_0 in the table or where Q4_K does not divide a row.
+    values, size = (32, 34) if bits == 8 else (32, 18) if table or width % 256 else (256, 144)
+    return {name: ("U8", [*rows, -(-width // values), size])}
+
+
+def check_tier(tier: str, backend: str, files: dict[str, Path], snapshot: Path,
+               source: dict[str, dict[str, Any]]) -> None:
+    """Refuse a tier that is not a whole snapshot by itself, made from `snapshot`, whose `tensors` are
+    `source`: what is quantized has the tier's format, and the rest is the source's, byte for byte."""
     missing = NEEDED - files.keys()
     if missing:
         raise RequestError(f"{tier} has no {sorted(missing)}")
@@ -201,23 +230,39 @@ def check_tier(tier: str, files: dict[str, Path], source: set[str]) -> None:
     weights = {name for name in files if name.endswith(".safetensors")}
     if weights != set(index.values()):
         raise RequestError(f"{tier}: the index and the files differ: {sorted(weights ^ set(index.values()))}")
+    held = {}
     for file in sorted(weights):
-        start, header = safetensors_header(files[file])
-        header.pop("__metadata__", None)
-        if header.keys() != {name for name, holder in index.items() if holder == file}:
+        found = tensors(files[file].parent, [files[file].name])
+        if found.keys() != {name for name, holder in index.items() if holder == file}:
             raise RequestError(f"{tier}: the index does not have the tensors of {file}")
-        if start + max(entry["data_offsets"][1] for entry in header.values()) != files[file].stat().st_size:
+        if max(row["start"] + row["data_offsets"][1] - row["data_offsets"][0] for row in found.values()) \
+                != files[file].stat().st_size:
             raise RequestError(f"{tier}: {file} is cut off")
-
-    def stems(names: set[str]) -> set[str]:
-        # A matrix in MLX groups is three tensors: its name, `.scales` and `.biases`.
-        return {name.removesuffix(".weight") for name in names if not name.endswith((".scales", ".biases"))}
-
-    if stems(set(index)) != stems(source):
-        raise RequestError(f"{tier}: not the source's tensors: {sorted(stems(set(index)) ^ stems(source))[:5]}")
+        held |= found
+    expected = {made: (name, *form) for name, row in source.items()
+                for made, form in stored(tier, backend, name, row).items()}
+    if held.keys() != expected.keys():
+        raise RequestError(f"{tier}: not the source's tensors: {sorted(held.keys() ^ expected.keys())[:5]}")
+    for made, (name, dtype, shape) in expected.items():
+        row, original = held[made], source[name]
+        if (row["dtype"], row["shape"]) != (dtype, shape):
+            raise RequestError(f"{tier}: {made} is {row['dtype']} {row['shape']}, not {dtype} {shape}")
+        # bf16 is the source's own files.
+        if (dtype, shape) == (original["dtype"], original["shape"]) and files[row["file"]] != snapshot / original["file"] \
+                and not same_bytes((snapshot, files[row["file"]].parent), (original, row)):
+            raise RequestError(f"{tier}: {made} does not have the source's values")
     bits = read_json(files["config.json"]).get("quantization", {}).get("bits")
     if bits != {"q4": 4, "q8": 8, "bf16": None}[tier]:
         raise RequestError(f"{tier}: config.json says {bits} bits")
+
+
+def check_differences(output: Path, source: dict[str, str]) -> None:
+    """Refuse to publish without a record of `source`'s differences that has none in a protected part."""
+    record = read_json(output / DIFFERENCES) if (output / DIFFERENCES).is_file() else {}
+    if record.get("source") != {key: source[key] for key in ("repository", "revision")}:
+        raise RequestError(f"{DIFFERENCES} is not of {source['repository']}@{source['revision']}")
+    if record.get("different_in") != dict.fromkeys(PROTECTED, 0):
+        raise RequestError(f"{DIFFERENCES} has differences in a protected part: {record.get('different_in')}")
 
 
 def documents(folder: Path, tier: str, backend: str, source: dict[str, str]) -> None:
@@ -245,9 +290,10 @@ def documents(folder: Path, tier: str, backend: str, source: dict[str, str]) -> 
     (folder / "README.md").write_text(text, encoding="utf-8", newline="\n")
 
 
-def repository_readme(backend: str, source: dict[str, str]) -> str:
-    """The repository's card. It says nothing about one run, so every tier's commit has the same."""
-    tiers = "\n".join(f"- `{tier}/`: {text}." for tier, text in TIERS.items())
+def repository_readme(backend: str, source: dict[str, str], present: set[str]) -> str:
+    """The card of a repository with the tiers `present`. It says nothing about one run, so that a rerun
+    does not change it."""
+    tiers = "\n".join(f"- `{tier}/`: {text}." for tier, text in TIERS.items() if tier in present)
     return (f"---\nlicense: {LICENSE.lower()}\nbase_model: {source['repository']}\n"
             "base_model_relation: quantized\npipeline_tag: image-text-to-text\n---\n\n"
             f"# {source['repository'].split('/')[1]} for SceneWorks ({backend})\n\n"
@@ -260,16 +306,12 @@ def repository_readme(backend: str, source: dict[str, str]) -> str:
             f"License: {LICENSE}, see `LICENSE`.\n")
 
 
-def keep_published(repository: str, tier: str, files: dict[str, Path], digests: dict[str, tuple],
+def keep_published(repository: str, info: Any, tier: str, files: dict[str, Path], digests: dict[str, tuple],
                    scratch: Path) -> None:
-    """If `repository` has this tier's files already, take its README and SOURCE_REVISION.json instead of
+    """If `repository`, at its revision `info`, has this tier's files already, take its README and SOURCE_REVISION.json instead of
     this run's, so that nothing is committed and the tier keeps the record of the run that made it."""
-    from huggingface_hub import HfApi, hf_hub_download
+    from huggingface_hub import hf_hub_download
 
-    api = HfApi()
-    if not api.repo_exists(repository):
-        return
-    info = api.model_info(repository, files_metadata=True)
     remote = {row.rfilename.removeprefix(f"{tier}/"): row for row in info.siblings or []
               if row.rfilename.startswith(f"{tier}/")}
     if remote.keys() != files.keys() or not all(
@@ -288,9 +330,11 @@ def build(output: Path, backend: str, preparer: Path, scratch: Path) -> None:
     document, snapshot = read_json(output / "plan.json"), snapshot_of(output)
     source = document["hub_snapshots"][SNAPSHOT_ENV]
     target = SOURCES[document["source"]]["targets"].get(backend)
+    if document["publish"]:
+        check_differences(output, source)
     receipt = read_json(output / "hub-snapshots-receipt.json")["snapshots"][SNAPSHOT_ENV]
     staged = {row["path"]: row for row in receipt["files"]}
-    names = set(read_json(snapshot / "model.safetensors.index.json")["weight_map"])
+    source_tensors = tensors(snapshot, sorted(name for name in staged if name.endswith(".safetensors")))
     # Preparing a tier with MLX needs the Mac's GPU to itself. Publishing one does not.
     wrapper = [sys.executable, "-I", str(REPOSITORY / "scripts/ci/inference_metal_launcher.py"),
                "--wait-seconds", "21600", "--"] if backend == "mlx" else []
@@ -309,7 +353,7 @@ def build(output: Path, backend: str, preparer: Path, scratch: Path) -> None:
             files["LICENSE"] = snapshot / "LICENSE"
         documents(folder, tier, backend, source)
         files |= {name: folder / name for name in DOCUMENTS}
-        check_tier(tier, files, names)
+        check_tier(tier, backend, files, snapshot, source_tensors)
         digests = {}
         for name, path in files.items():
             # Staging has just read the source's files and checked these digests.
@@ -318,16 +362,21 @@ def build(output: Path, backend: str, preparer: Path, scratch: Path) -> None:
                              else publish_hf_tiers.file_digests(path))
         entry = {"revision": None}
         if document["publish"]:
-            keep_published(target, tier, files, digests, scratch)
+            from huggingface_hub import HfApi
+
+            # The card and the commit are both made for this revision.
+            head = publish_hf_tiers.repository_head(HfApi(), target)
+            keep_published(target, head, tier, files, digests, scratch)
+            present = {row.rfilename.split("/")[0] for row in head.siblings or []} | {tier}
             root = {"LICENSE": snapshot / "LICENSE", DIFFERENCES: output / DIFFERENCES,
                     "README.md": scratch / "README.md"}
-            root["README.md"].write_text(repository_readme(backend, source), encoding="utf-8", newline="\n")
+            root["README.md"].write_text(repository_readme(backend, source, present), encoding="utf-8", newline="\n")
             local = {f"{tier}/{name}": path for name, path in files.items()} | root
             known = {f"{tier}/{name}": digest for name, digest in digests.items()}
             known |= {name: publish_hf_tiers.file_digests(path) for name, path in root.items()}
             entry["revision"] = publish_hf_tiers.publish(
                 target, local, [tier], f"SW-7383: {tier} tier (inference {os.environ.get('GITHUB_SHA', '')})",
-                digests=known, copy_from=(source["repository"], source["revision"]))["revision"]
+                digests=known, copy_from=(source["repository"], source["revision"]), head=head)["revision"]
         entry["bytes"] = sum(digest[0] for digest in digests.values())
         entry["files"] = [{"path": f"{tier}/{name}", "size": digests[name][0], "sha256": digests[name][1]}
                           for name in sorted(files)]

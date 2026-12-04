@@ -253,7 +253,9 @@ def main():
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
     DTYPE = getattr(torch, args.dtype)
-    conversation = next(c for c in read_json(args.scenario)["conversations"] if c["id"] == "describe")
+    conversation = next((c for c in read_json(args.scenario)["conversations"] if c["id"] == "describe"), None)
+    if conversation is None:
+        parser.error(f"{args.scenario} has no conversation `describe`")
 
     host = {"before_load": host_memory()}
     print("host memory before the load:", json.dumps(host["before_load"]), flush=True)

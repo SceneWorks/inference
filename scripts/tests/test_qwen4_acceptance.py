@@ -202,6 +202,23 @@ class CheckTests(unittest.TestCase):
             self.assertIsNone(acceptance.read_json(output / "summary.json")["memory"])
             self.assertIn("PASS", (output / "summary.md").read_text(encoding="utf-8"))
 
+    def test_a_missing_reading_fails_a_run_on_a_device(self):
+        runs = {"device": {**RUN, "device": {"index": 0}},
+                "guard": {**RUN, "guard": {"max_process_lifetime_max_bytes": 90}}}
+        for name, run in runs.items():
+            self.assertTrue(acceptance.check(good_record(), run)["passed"], name)
+            for key in ("device_bytes_before_load", "device_bytes_after_load", "device_bytes_load_peak",
+                        "memory_before_bytes", "peak_memory_bytes"):
+                record = good_record()
+                where = record if key in record else record["conversations"][1]["replies"][1]["sample"]
+                where[key] = None
+                with self.subTest(run=name, reading=key):
+                    failed = [c for c in acceptance.check(record, run)["checks"] if not c["passed"]]
+                    self.assertEqual([c["check"] for c in failed], ["memory: every reading was taken"])
+                    self.assertIn(key, failed[0]["observed"][0])
+        failed = [c for c in acceptance.check(good_record(), {**RUN, "guard": None})["checks"] if not c["passed"]]
+        self.assertEqual([c["observed"] for c in failed], [["guard"]])
+
 
 class MlxTests(unittest.TestCase):
     """`run-mlx` with a stand-in for the Rust binary and the guard it runs under."""
@@ -375,6 +392,21 @@ class ReferenceTests(unittest.TestCase):
                         {"reference_run": 1, "model": f"hub:a/b@{'0' * 40}"}):
             with self.assertRaises(acceptance.RequestError):
                 plan(request)
+
+    def test_a_reference_is_recorded_of_the_official_describe_request_only(self):
+        def record(request):
+            with tempfile.TemporaryDirectory() as folder:
+                output = Path(folder)
+                document, scenario = plan(request)
+                acceptance.write_json(output / "plan.json", document)
+                acceptance.write_json(output / "scenario.json", scenario)
+                return acceptance.run_reference(output, 1, 1)
+        with mock.patch.object(acceptance, "snapshot_of", side_effect=InterruptedError):
+            for request in ({"model": f"hub:a/b@{'0' * 40}"}, {"prepare": "q4"}, {"conversations": ["chat"]}):
+                with self.subTest(request=request), self.assertRaisesRegex(acceptance.RequestError, "official bf16"):
+                    record(request)
+            with self.assertRaises(InterruptedError):  # goes on to the snapshot
+                record({"conversations": ["describe"]})
 
     def test_the_device_needs_room_for_the_weights_without_the_table_and_the_mtp_head(self):
         header = {"__metadata__": {}, "a": {"data_offsets": [0, 10]}, "mtp.b": {"data_offsets": [10, 30]},

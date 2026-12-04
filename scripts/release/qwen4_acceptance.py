@@ -427,12 +427,21 @@ def first_difference(a: list[Any], b: list[Any]) -> int | None:
 
 def check_memory(record: dict[str, Any], run: dict[str, Any], expect) -> dict[str, Any] | None:
     """The device memory the model took, against the weights without the n-gram table. `None` when
-    the record has no device readings (a CPU run)."""
+    a reading is missing, which is an error unless the run was on the CPU."""
     before, after = record["device_bytes_before_load"], record["device_bytes_after_load"]
-    if before is None or after is None:
+    samples = [reply["sample"] for conversation in record["conversations"] for reply in conversation["replies"]]
+    readings = {key: record[key] for key in (
+        "device_bytes_before_load", "device_bytes_after_load", "device_bytes_load_peak")}
+    for i, sample in enumerate(samples):
+        readings |= {f"reply {i} {key}": sample[key] for key in ("memory_before_bytes", "peak_memory_bytes")}
+    if "guard" in run:
+        readings["guard"] = run["guard"]
+    missing = [key for key, value in readings.items() if value is None]
+    if "device" in run or "guard" in run:
+        expect("memory: every reading was taken", not missing, missing)
+    if missing:
         return None
     weights, shards = run["weight_bytes"], run["shard_bytes"]
-    samples = [reply["sample"] for conversation in record["conversations"] for reply in conversation["replies"]]
     replies = [sample["peak_memory_bytes"] for sample in samples]
     memory = {
         "weights_without_table_bytes": weights,
@@ -672,6 +681,10 @@ def reference_python() -> str:
 
 
 def run_reference(output: Path, wait_minutes: float, run_minutes: float) -> bool:
+    document = read_json(output / "plan.json")
+    described = "describe" in [c["id"] for c in read_json(output / "scenario.json")["conversations"]]
+    if document["model"] != OFFICIAL or "prepare" in document or not described:
+        raise RequestError("the reference is of the official bf16 checkpoint's `describe` conversation")
     snapshot = snapshot_of(output)
     python = reference_python()  # complete before a card is claimed
     (output / "reference").mkdir()
