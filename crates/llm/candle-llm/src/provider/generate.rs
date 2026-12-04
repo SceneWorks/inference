@@ -1194,7 +1194,10 @@ impl LlamaProvider {
                     _ => None,
                 };
                 let tapped = block.map(|b| TappedQwen35::for_draft(target, &b.model));
-                let mut block_proposer = block.map(|b| BlockDraftProposer::new(&b.model, target));
+                let mut block_proposer = block.map(|b| {
+                    BlockDraftProposer::new(&b.model, target)
+                        .with_shadow_head(b.shadow_head.as_ref())
+                });
                 // A block draft over an image or video prompt (SW-7198) reads the target's own
                 // tapped rows at the visual positions, prefilled below.
                 let constraint = json_mask

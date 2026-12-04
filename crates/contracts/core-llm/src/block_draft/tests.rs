@@ -341,6 +341,85 @@ fn the_advertisement_is_bounded_by_the_verify_depth_and_the_trained_block() {
     assert_eq!((cap.max_depth, cap.recommended_depth), (8, 4));
     let shallow = block_draft_capabilities(8, 2, &depths);
     assert_eq!((shallow.max_depth, shallow.recommended_depth), (2, 2));
+
+    // Per-tier recommended depths: dense BF16 recommends deeper linear blocks (4..=12, default 8)
+    // than quantized tiers (4), configurable via `with_block_draft_bf16`.
+    assert_eq!(
+        depths.block_draft_for_tier(crate::ResidentQuantization::Dense),
+        crate::BLOCK_DRAFT_BF16_RECOMMENDED_DEPTH
+    );
+    assert_eq!(
+        depths.block_draft_for_tier(crate::ResidentQuantization::Bits(4)),
+        4
+    );
+    assert_eq!(
+        depths.block_draft_for_tier(crate::ResidentQuantization::Bits(8)),
+        4
+    );
+    let bf16_dspine =
+        block_draft_capabilities_for_tier(15, 15, &depths, crate::ResidentQuantization::Dense);
+    assert_eq!(
+        (bf16_dspine.max_depth, bf16_dspine.recommended_depth),
+        (15, 8)
+    );
+    let bf16_dflash2 =
+        block_draft_capabilities_for_tier(12, 7, &depths, crate::ResidentQuantization::Dense);
+    assert_eq!(
+        (bf16_dflash2.max_depth, bf16_dflash2.recommended_depth),
+        (7, 7)
+    );
+    let configured = depths.with_block_draft_bf16(20);
+    assert_eq!(configured.block_draft_bf16, 12);
+    assert_eq!(depths.with_block_draft_bf16(1).block_draft_bf16, 4);
+    let bf16_configured =
+        block_draft_capabilities_for_tier(15, 15, &configured, crate::ResidentQuantization::Dense);
+    assert_eq!(
+        (bf16_configured.max_depth, bf16_configured.recommended_depth),
+        (15, 12)
+    );
+}
+
+#[test]
+fn shadow_lm_head_precision_and_admission_pricing_work() {
+    assert_eq!(
+        BlockDraftPrecision::from_shadow_head_request(None).unwrap(),
+        None
+    );
+    assert_eq!(
+        BlockDraftPrecision::from_shadow_head_request(Some(crate::Quantize::Q8)).unwrap(),
+        Some(BlockDraftPrecision::Q8)
+    );
+    assert_eq!(
+        BlockDraftPrecision::from_shadow_head_request(Some(crate::Quantize::Q4)).unwrap(),
+        Some(BlockDraftPrecision::Q4)
+    );
+    let err = BlockDraftPrecision::from_shadow_head_request(Some(crate::Quantize::Nvfp4))
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("block draft: precision:"), "{err}");
+    assert!(err.contains("Nvfp4"), "{err}");
+
+    let cfg = BlockDraftConfig::from_json(&dspine_b16()).unwrap();
+    assert_eq!(
+        cfg.load_bytes_with_shadow_head(BlockDraftPrecision::Q8, None),
+        cfg.load_bytes(BlockDraftPrecision::Q8)
+    );
+    let q8_shadow = cfg.shadow_lm_head_resident_bytes(Some(BlockDraftPrecision::Q8));
+    let q4_shadow = cfg.shadow_lm_head_resident_bytes(Some(BlockDraftPrecision::Q4));
+    assert!(q4_shadow > 0 && q4_shadow < q8_shadow);
+    assert_eq!(
+        q8_shadow,
+        248_320 * 5120 + (248_320 * (5120 / BLOCK_DRAFT_GROUP_SIZE as u64)) * 4
+    );
+    let total_q4 =
+        cfg.load_bytes_with_shadow_head(BlockDraftPrecision::Q8, Some(BlockDraftPrecision::Q4));
+    let expected_staging = (cfg.vocab_size as u64).min(BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS as u64)
+        * cfg.hidden_size as u64
+        * 4;
+    assert_eq!(
+        total_q4,
+        cfg.load_bytes(BlockDraftPrecision::Q8) + q4_shadow + expected_staging
+    );
 }
 
 // ---- DFlash2 (SW-7194). ----

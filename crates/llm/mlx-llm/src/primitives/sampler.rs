@@ -42,8 +42,10 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use mlx_layers::exec_policy::MlxExecPolicy;
+use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::ops::indexing::{argmax, argmax_axis, IndexOp};
-use mlx_rs::ops::{cumsum, exp, maximum, minimum, sort, sum};
+use mlx_rs::ops::{concatenate_axis, cumsum, exp, maximum, minimum, sort, sum};
 use mlx_rs::{Array, Dtype};
 
 use core_llm::{HostSampleReason, SamplerPath};
@@ -97,7 +99,7 @@ pub(crate) fn counted_host_f32(a: &Array) -> Result<Vec<f32>> {
     Ok(values)
 }
 
-fn note_host_read(elements: usize) {
+pub(crate) fn note_host_read(elements: usize) {
     HOST_TRANSFERS.with(|t| {
         let mut v = t.get();
         v.reads += 1;
@@ -649,6 +651,14 @@ pub fn argmax_device(logits: &Array) -> Result<i32> {
     Ok(id)
 }
 
+/// On-device argmax of **every** row of a `[.., n, vocab]` logits block as a lazy `Int32` array
+/// `[n]`, keeping selection in the MLX graph until combined read-back (SW-7353 AC1).
+pub fn argmax_rows_array(logits: &Array) -> Result<Array> {
+    let vocab = logits.shape().last().copied().unwrap_or(0);
+    let rows = logits.reshape(&[-1, vocab])?;
+    Ok(argmax_axis(&rows, -1, None)?.as_dtype(Dtype::Int32)?)
+}
+
 /// On-device argmax of **every** row of a `[.., n, vocab]` logits block, brought to the host in one
 /// transfer — the speculative verify step's greedy decision (epic sc-24432, story sc-24434), where
 /// the per-row [`argmax_device`] would pay `n` transfers. Ties break to the lowest index, exactly as
@@ -660,6 +670,42 @@ pub fn argmax_rows_device(logits: &Array) -> Result<Vec<i32>> {
     let ids: Vec<i32> = idx.as_slice::<u32>().iter().map(|&t| t as i32).collect();
     note_host_read(ids.len());
     Ok(ids)
+}
+
+fn flatten_i32(a: &Array) -> Result<Array> {
+    if a.dtype() == Dtype::Int32 {
+        Ok(a.reshape(&[-1])?)
+    } else {
+        Ok(a.reshape(&[-1])?.as_dtype(Dtype::Int32)?)
+    }
+}
+
+/// Materialize an `Int32`-castable array and copy it into a host `Vec<i32>` through the counted
+/// host-read seam (SW-7353).
+pub(crate) fn read_i32_array(a: &Array) -> Result<Vec<i32>> {
+    let flat = flatten_i32(a)?;
+    MlxExecPolicy::new().materialize(&flat)?;
+    let ids = flat.as_slice::<i32>().to_vec();
+    note_host_read(ids.len());
+    Ok(ids)
+}
+
+/// Evaluate and read back `[argmax, flat_drafts]` (`Int32`) in **one** combined host transfer
+/// (counting as one [`host_transfers`] read), avoiding a host sync bubble between drafting and
+/// target verification (SW-7353 AC1).
+pub(crate) fn materialize_argmax_and_drafts(
+    argmax: &Array,
+    drafts: &Array,
+) -> Result<(Vec<i32>, Vec<i32>)> {
+    let n = argmax.size();
+    let arg_flat = flatten_i32(argmax)?;
+    let drafts_flat = flatten_i32(drafts)?;
+    let both = concatenate_axis(&[&arg_flat, &drafts_flat], 0)?;
+    MlxExecPolicy::new().materialize(&both)?;
+    let vals = both.as_slice::<i32>();
+    note_host_read(vals.len());
+    let (a, d) = vals.split_at(n);
+    Ok((a.to_vec(), d.to_vec()))
 }
 
 /// The target distribution a speculative acceptance test ([`core_llm::speculative::accept_token`])

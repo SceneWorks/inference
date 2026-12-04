@@ -2610,6 +2610,98 @@ impl Qwen35Model {
         self.language_head()?.forward(normalized)
     }
 
+    /// Build a quantized draft-only shadow `lm_head` over a dense BF16 target's head (respecting
+    /// `tie_word_embeddings` via `self.language_head()`), returning `Ok(None)` when the decoder is
+    /// already quantized or Prism-packed. Target verification still runs the unmodified dense
+    /// `self.lm_head`, and target quantization guards (`is_quantized()`, `resident_quant()`,
+    /// `apply_qwen_lora_adapter()`) stay untouched (SW-7353 AC2).
+    pub(crate) fn build_draft_shadow_lm_head(
+        &self,
+        precision: core_llm::BlockDraftPrecision,
+    ) -> Result<Option<Projection>> {
+        use mlx_rs::ops::indexing::TryIndexOp;
+        if self.is_quantized() || self.is_prism() {
+            return Ok(None);
+        }
+        let head = self.language_head()?;
+        let dense = match head {
+            Projection::Dense { weight, bias } => Some((weight.clone(), bias.clone())),
+            Projection::Adapted(a) if !a.is_quantized() && a.adapters().is_empty() => {
+                match Projection::from_adaptable_linear(a)? {
+                    Projection::Dense { weight, bias } => Some((weight, bias)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some((weight, bias)) = dense else {
+            return Ok(None);
+        };
+        let shape = weight.shape();
+        if shape.len() != 2 {
+            return Err(Error::Config(format!(
+                "draft shadow lm_head requires a rank-2 weight, got {shape:?}"
+            )));
+        }
+        let (vocab, hidden) = (shape[0] as usize, shape[1] as usize);
+        let group_size = core_llm::BLOCK_DRAFT_GROUP_SIZE as i32;
+        if !hidden.is_multiple_of(group_size as usize) {
+            return Err(Error::Config(format!(
+                "draft shadow lm_head hidden width {hidden} is not divisible by group size {group_size}"
+            )));
+        }
+        let bits = precision.bits() as i32;
+        let chunk_rows = core_llm::BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS.max(1);
+        let exec = MlxExecPolicy::new();
+        let proj = if vocab <= chunk_rows {
+            let p = Projection::load_with_bias(
+                weight.clone(),
+                bias.clone(),
+                Some(QuantSpec {
+                    group_size,
+                    bits,
+                    grid: crate::primitives::projection::QuantGrid::Computed,
+                }),
+            )?;
+            let mut arrs = Vec::new();
+            p.push_arrays(&mut arrs);
+            exec.materialize_all(arrs.iter())?;
+            p
+        } else {
+            let mut w_chunks = Vec::new();
+            let mut s_chunks = Vec::new();
+            let mut b_chunks = Vec::new();
+            for start in (0..vocab).step_by(chunk_rows) {
+                let end = (start + chunk_rows).min(vocab);
+                let slice = weight.try_index((start as i32..end as i32, ..))?;
+                let q =
+                    crate::primitives::QuantizedLinear::quantize(&slice, group_size, bits, None)?;
+                exec.materialize_all([&q.weight, &q.scales, &q.biases])?;
+                w_chunks.push(q.weight);
+                s_chunks.push(q.scales);
+                b_chunks.push(q.biases);
+            }
+            let w_refs: Vec<&Array> = w_chunks.iter().collect();
+            let s_refs: Vec<&Array> = s_chunks.iter().collect();
+            let b_refs: Vec<&Array> = b_chunks.iter().collect();
+            let w_all = concatenate_axis(&w_refs, 0)?;
+            let s_all = concatenate_axis(&s_refs, 0)?;
+            let b_all = concatenate_axis(&b_refs, 0)?;
+            let spec = QuantSpec {
+                group_size,
+                bits,
+                grid: crate::primitives::projection::QuantGrid::Computed,
+            };
+            let compute = s_all.dtype();
+            let p = Projection::from_quantized_with_bias(w_all, s_all, b_all, bias, spec, compute)?;
+            let mut arrs = Vec::new();
+            p.push_arrays(&mut arrs);
+            exec.materialize_all(arrs.iter())?;
+            p
+        };
+        Ok(Some(proj))
+    }
+
     /// Run the decoder over `input_ids` `[B, S]` at sequence `offset`, returning logits for **every**
     /// position `[B, S, vocab]`.
     pub fn forward(

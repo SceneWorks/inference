@@ -27,6 +27,20 @@ use serde_json::Value;
 /// targets on Apple silicon (the DSpine MLX reference).
 pub const BLOCK_DRAFT_RECOMMENDED_DEPTH: u32 = 4;
 
+/// Minimum and maximum configurable/recommended linear block-draft depths for dense BF16 targets
+/// (`4..=12`, SW-7353 AC2).
+pub const BLOCK_DRAFT_BF16_MIN_RECOMMENDED_DEPTH: u32 = 4;
+pub const BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH: u32 = 12;
+
+/// Default recommended linear block-draft depth for dense BF16 targets (deeper than quantized
+/// tiers' [`BLOCK_DRAFT_RECOMMENDED_DEPTH`], clamped by each draft's trained `max_depth()` and
+/// backend `verify_bound`).
+pub const BLOCK_DRAFT_BF16_RECOMMENDED_DEPTH: u32 = 8;
+
+/// Chunk size (in vocabulary rows) used when quantizing a dense BF16 target's `lm_head` into a
+/// draft-only quantized shadow head, keeping peak F32 conversion staging bounded.
+pub const BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS: usize = 8192;
+
 /// The quantization group size a block draft's projections are quantized with at load.
 pub const BLOCK_DRAFT_GROUP_SIZE: usize = 64;
 
@@ -138,6 +152,23 @@ impl BlockDraftPrecision {
             Some(crate::Quantize::Q4) => Ok(Self::Q4),
             Some(other) => Err(BlockDraftRefusal::Precision(format!(
                 "{other:?} is not a block-draft precision (8-bit or 4-bit)"
+            ))),
+        }
+    }
+
+    /// Optional quantization tier for a draft-only shadow copy of a dense BF16 target's `lm_head`
+    /// ([`LoadSpec::draft_lm_head_quantize`](crate::LoadSpec::draft_lm_head_quantize)): `None`
+    /// disables the shadow head; `Q8` / `Q4` enable an 8-bit or 4-bit draft-only copy; any other
+    /// format is refused by name.
+    pub fn from_shadow_head_request(
+        requested: Option<crate::Quantize>,
+    ) -> std::result::Result<Option<Self>, BlockDraftRefusal> {
+        match requested {
+            None => Ok(None),
+            Some(crate::Quantize::Q8) => Ok(Some(Self::Q8)),
+            Some(crate::Quantize::Q4) => Ok(Some(Self::Q4)),
+            Some(other) => Err(BlockDraftRefusal::Precision(format!(
+                "shadow lm_head: {other:?} is not a block-draft precision (8-bit or 4-bit)"
             ))),
         }
     }
@@ -1077,6 +1108,38 @@ impl BlockDraftConfig {
         self.resident_bytes(precision) + 2 * window
     }
 
+    /// Resident byte cost of a quantized draft-only shadow `lm_head` of shape
+    /// `[vocab_size, hidden_size]` at `shadow_head` (`Q8`/`Q4`, grouped by
+    /// [`BLOCK_DRAFT_GROUP_SIZE`]), zero when disabled (`None`) (SW-7353 AC2).
+    pub fn shadow_lm_head_resident_bytes(&self, shadow_head: Option<BlockDraftPrecision>) -> u64 {
+        let Some(precision) = shadow_head else {
+            return 0;
+        };
+        let out = self.vocab_size as u64;
+        let inp = self.hidden_size as u64;
+        let elements = out * inp;
+        let groups = out * inp.div_ceil(BLOCK_DRAFT_GROUP_SIZE as u64);
+        elements * u64::from(precision.bits()) / 8 + groups * 4
+    }
+
+    /// Peak load bytes of the draft (`load_bytes(precision)`) plus an optional quantized
+    /// draft-only shadow `lm_head` (`shadow_lm_head_resident_bytes(shadow_head)`) and its
+    /// bounded chunked conversion staging buffer ([`BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS`] rows).
+    pub fn load_bytes_with_shadow_head(
+        &self,
+        precision: BlockDraftPrecision,
+        shadow_head: Option<BlockDraftPrecision>,
+    ) -> u64 {
+        let staging = if shadow_head.is_some() {
+            let chunk_rows =
+                (self.vocab_size as u64).min(BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS as u64);
+            chunk_rows * self.hidden_size as u64 * 4
+        } else {
+            0
+        };
+        self.load_bytes(precision) + self.shadow_lm_head_resident_bytes(shadow_head) + staging
+    }
+
     /// The bytes one request holds for the draft beside the target, at `width` drafts per step
     /// over a `prompt_tokens + max_new_tokens` run (E8/E11): the target's tapped rows the draft
     /// reads (the prompt's, capped at the window, plus a verify step's), the draft's context
@@ -1198,11 +1261,29 @@ pub fn block_draft_capabilities(
     draft_max: u32,
     depths: &crate::RecommendedDepths,
 ) -> crate::ProposerCapabilities {
+    block_draft_capabilities_for_tier(
+        verify_bound,
+        draft_max,
+        depths,
+        crate::ResidentQuantization::Unknown,
+    )
+}
+
+/// Variant of [`block_draft_capabilities`] selecting the per-tier recommended linear depth from
+/// the target's `resident` quantization tier (SW-7353 AC2): dense BF16 targets recommend
+/// `depths.block_draft_for_tier(Dense)` (configurable in `4..=12`), quantized / unknown tiers
+/// keep `depths.block_draft`, always clamped to `max_depth = verify_bound.min(draft_max).max(1)`.
+pub fn block_draft_capabilities_for_tier(
+    verify_bound: u32,
+    draft_max: u32,
+    depths: &crate::RecommendedDepths,
+    resident: crate::ResidentQuantization,
+) -> crate::ProposerCapabilities {
     let max_depth = verify_bound.min(draft_max).max(1);
     crate::ProposerCapabilities {
         proposer: crate::SpeculativeProposer::BlockDraft,
         max_depth,
-        recommended_depth: depths.block_draft.min(max_depth),
+        recommended_depth: depths.block_draft_for_tier(resident).min(max_depth).max(1),
     }
 }
 

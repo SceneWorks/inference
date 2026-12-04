@@ -90,7 +90,8 @@ use crate::primitives::input_ids;
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache};
 pub use crate::primitives::sampler::SampledToken;
 use crate::primitives::sampler::{
-    acceptance_target, argmax_rows_device, sample_with_path, SamplingParams, SplitMix64, TokenRng,
+    acceptance_target, argmax_rows_array, argmax_rows_device, materialize_argmax_and_drafts,
+    read_i32_array, sample_with_path, SamplingParams, SplitMix64, TokenRng,
 };
 
 /// Constraint state that can be rewound after speculative exploration. The committed state is
@@ -902,6 +903,14 @@ pub trait TokenSampler {
     ) -> Result<SampledToken>;
     /// The argmax of every row of `[1, n, vocab]` — the plain-greedy verify decision.
     fn argmax_rows(&mut self, logits: &Array) -> Result<Vec<i32>>;
+    /// Lazy `[n]` `Int32` argmax array of every row of `[1, n, vocab]` for combined device
+    /// read-back (SW-7353 AC1).
+    fn argmax_rows_array(&mut self, logits: &Array) -> Result<Array> {
+        let ids = self.argmax_rows(logits)?;
+        let n =
+            i32::try_from(ids.len()).map_err(|_| Error::Msg("argmax rows overflow i32".into()))?;
+        Ok(Array::from_slice(&ids, &[n]))
+    }
     /// The shaped distribution of one row, never empty: the acceptance test's target `p` and a
     /// sampled draft's proposal `q`.
     fn distribution(
@@ -1001,6 +1010,19 @@ impl TokenSampler for MlxSampler {
         Ok(rows)
     }
 
+    fn argmax_rows_array(&mut self, logits: &Array) -> Result<Array> {
+        let count = {
+            let shape = logits.shape();
+            if shape.len() <= 1 {
+                1
+            } else {
+                shape[..shape.len() - 1].iter().product::<i32>().max(0) as u64
+            }
+        };
+        self.device_draws += count;
+        argmax_rows_array(logits)
+    }
+
     fn distribution(
         &mut self,
         logits: &Array,
@@ -1038,11 +1060,42 @@ impl TokenSampler for MlxSampler {
 // The proposer seam.
 // ---------------------------------------------------------------------------------------------
 
+/// A proposer's drafts: host ids, or a `[1, K]` `Int32` array that stays device-resident until the
+/// verify step's combined transfer (SW-7353 AC1).
+#[derive(Clone, Debug)]
+pub enum Drafts {
+    /// Draft ids on the host.
+    Host(Vec<i32>),
+    /// Draft ids on the device, `[1, K]` `Int32`.
+    Device(Array),
+}
+
+impl Default for Drafts {
+    fn default() -> Self {
+        Self::Host(Vec::new())
+    }
+}
+
+impl Drafts {
+    /// How many drafts were proposed.
+    pub fn len(&self) -> usize {
+        match self {
+            Drafts::Host(d) => d.len(),
+            Drafts::Device(a) => a.size(),
+        }
+    }
+
+    /// `len() == 0`.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// What a proposer returns for one step.
 #[derive(Clone, Debug, Default)]
 pub struct Proposal {
     /// The proposed continuation after `cur`, in order.
-    pub drafts: Vec<i32>,
+    pub drafts: Drafts,
     /// For a stochastic run, the proposal distribution `q` each draft was drawn from, one per
     /// draft. Empty for a greedy run, and for a deterministic proposer (a point mass is assumed).
     pub dists: Vec<Vec<(i32, f32)>>,
@@ -1087,6 +1140,12 @@ pub struct DraftSampler<'a, 'c> {
 }
 
 impl DraftSampler<'_, '_> {
+    /// Whether drafts may be taken as the on-device argmax and stay there (`[1, K]` `Int32`):
+    /// plain greedy (no temperature, no penalties) with no constraint (SW-7353 AC1).
+    pub fn device_greedy(&self) -> bool {
+        self.greedy() && self.constraint.is_none() && !self.sampler.reads_history()
+    }
+
     /// Whether the run is greedy (`temperature <= 0`).
     pub fn greedy(&self) -> bool {
         self.config.sampling.temperature <= 0.0
@@ -1368,6 +1427,10 @@ pub trait Proposer<T: SpeculativeTarget + ?Sized> {
         sampler: &mut DraftSampler<'_, '_>,
     ) -> Result<DraftTree> {
         let Proposal { drafts, dists } = self.propose(target, ctx, sampler)?;
+        let drafts = match drafts {
+            Drafts::Host(d) => d,
+            Drafts::Device(a) => read_i32_array(&a)?,
+        };
         Ok(DraftTree::chain(&drafts, &dists))
     }
 
@@ -2075,7 +2138,13 @@ where
                     if tree.is_chain() {
                         let drafts = tree.nodes().iter().map(|n| n.token).collect();
                         let dists = tree.nodes().iter().map_while(|n| n.dist.clone()).collect();
-                        (Proposal { drafts, dists }, None)
+                        (
+                            Proposal {
+                                drafts: Drafts::Host(drafts),
+                                dists,
+                            },
+                            None,
+                        )
                     } else {
                         (Proposal::default(), Some(tree))
                     }
@@ -2101,7 +2170,13 @@ where
                 if tree.is_chain() {
                     let drafts = tree.nodes().iter().map(|n| n.token).collect();
                     let dists = tree.nodes().iter().map_while(|n| n.dist.clone()).collect();
-                    (Proposal { drafts, dists }, None)
+                    (
+                        Proposal {
+                            drafts: Drafts::Host(drafts),
+                            dists,
+                        },
+                        None,
+                    )
                 } else {
                     (Proposal::default(), Some(tree))
                 }
@@ -2109,13 +2184,14 @@ where
                 (proposer.propose(target, &ctx, &mut draft_sampler)?, None)
             };
             proposal_ns = proposal_ns.saturating_add(elapsed_ns(prop_clock));
-            if !use_lookup && kind != ProposerKind::PromptLookup {
+            let on_device = matches!(proposed.0.drafts, Drafts::Device(_));
+            if !use_lookup && kind != ProposerKind::PromptLookup && !on_device {
                 step_host_syncs += 1;
             }
             stats
                 .draft_time
                 .get_or_insert_with(core_llm::DraftTime::default)
-                .record(draft_started.elapsed(), true);
+                .record(draft_started.elapsed(), !on_device);
             if draft_sampler.advanced {
                 if let (Some(c), Some(checkpoint)) = (constraint.as_mut(), checkpoint) {
                     c.rewind(checkpoint);
@@ -2123,174 +2199,213 @@ where
             }
             proposed
         };
-        let (committed, accepted, last, kept_hidden, draft_ids, num_drafts) =
-            if let Some(tree) = branching {
-                // A branching tree: verify every candidate in one forward, walk the tree, keep only
-                // the accepted branch (feature SW-F328).
-                stats.proposed += tree.len();
-                if cancel.is_cancelled() {
-                    // Nothing has been written to the target cache yet.
-                    finish = FinishReason::Cancelled;
-                    break;
+        let (committed, accepted, last, kept_hidden, draft_ids, num_drafts) = if let Some(tree) =
+            branching
+        {
+            // A branching tree: verify every candidate in one forward, walk the tree, keep only
+            // the accepted branch (feature SW-F328).
+            stats.proposed += tree.len();
+            if cancel.is_cancelled() {
+                // Nothing has been written to the target cache yet.
+                finish = FinishReason::Cancelled;
+                break;
+            }
+            let step = tree_step(
+                target,
+                cache,
+                &tree,
+                (cur, base, position),
+                keep_primary_hidden,
+                &history,
+                config,
+                sampler,
+                constraint.as_deref_mut(),
+                clock.as_deref(),
+            )?;
+            verify_ns = step.forward_ns;
+            sync_ns = step.walk_ns;
+            rollback_ns = step.commit_ns;
+            let (walk, kept_hidden, workspace) = (step.walk, step.kept_hidden, step.workspace);
+            step_host_syncs += 1;
+            if let (Some(c), Some(checkpoint)) = (constraint.as_mut(), checkpoint) {
+                c.rewind(checkpoint);
+            }
+            stats.forwards += 1;
+            stats.verify_steps += 1;
+            stats.accepted += walk.accepted;
+            if walk.accepted < tree.len() {
+                stats.direct_rollbacks += 1;
+            }
+            if let Some(report) = stats.tree.as_mut() {
+                report.tree_passes += 1;
+                report.tree_rows_verified += 1 + tree.len() as u64;
+                report.tree_accepted_tokens += walk.accepted as u64;
+                report.peak_workspace_bytes = report.peak_workspace_bytes.max(workspace);
+            }
+            let TreeWalk {
+                committed,
+                accepted,
+                ..
+            } = walk;
+            let accepted_drafts = committed[..accepted].to_vec();
+            (
+                committed,
+                accepted,
+                None,
+                kept_hidden,
+                accepted_drafts,
+                tree.len(),
+            )
+        } else {
+            let Proposal { drafts, dists } = proposal;
+            let drafted = match drafts {
+                Drafts::Host(mut host) => {
+                    // Nothing past the first stop token is a proposal: it could never be committed.
+                    if let Some(stop) = host.iter().position(|t| config.stop_tokens.contains(t)) {
+                        host.truncate(stop + 1);
+                    }
+                    host.truncate(k);
+                    Drafts::Host(host)
                 }
-                let step = tree_step(
-                    target,
-                    cache,
-                    &tree,
-                    (cur, base, position),
-                    keep_primary_hidden,
-                    &history,
-                    config,
-                    sampler,
-                    constraint.as_deref_mut(),
-                    clock.as_deref(),
-                )?;
-                verify_ns = step.forward_ns;
-                sync_ns = step.walk_ns;
-                rollback_ns = step.commit_ns;
-                let (walk, kept_hidden, workspace) = (step.walk, step.kept_hidden, step.workspace);
-                step_host_syncs += 1;
+                Drafts::Device(dev) => {
+                    let d_len = dev.size();
+                    if k == 0 {
+                        Drafts::Host(Vec::new())
+                    } else if d_len > k {
+                        let d_row = if dev.ndim() == 2 {
+                            dev
+                        } else {
+                            dev.reshape(&[1, d_len as i32])?
+                        };
+                        let idx = Array::arange::<i32, i32>(0, k as i32, None)?;
+                        Drafts::Device(d_row.take_axis(&idx, 1)?)
+                    } else {
+                        Drafts::Device(dev)
+                    }
+                }
+            };
+            let num_drafts = drafted.len();
+            stats.proposed += num_drafts;
+            if cancel.is_cancelled() {
+                // Nothing has been written to the target cache yet.
+                finish = FinishReason::Cancelled;
+                break;
+            }
+
+            // 2. Verify `[cur, drafts…]` in one target forward. A step without drafts feeds `cur` as
+            // it was drawn, and a device-resident greedy proposal stays on-device across verify so
+            // no host sync splits proposal from verify (SW-7353 AC1).
+            let (scope, input) = if num_drafts == 0 {
+                (LogitsScope::Last, cur_input)
+            } else {
+                rollback.begin(cache)?;
+                let verify_input = match &drafted {
+                    Drafts::Host(d) => {
+                        let mut verify = Vec::with_capacity(1 + d.len());
+                        verify.push(cur);
+                        verify.extend_from_slice(d);
+                        input_ids(&verify)
+                    }
+                    Drafts::Device(d) => {
+                        let d_row = if d.ndim() == 2 {
+                            d.clone()
+                        } else {
+                            d.reshape(&[1, num_drafts as i32])?
+                        };
+                        mlx_rs::ops::concatenate_axis(&[&cur_input, &d_row], 1)?
+                    }
+                };
+                (LogitsScope::All, verify_input)
+            };
+            let ver_clock = clock.as_ref().map(|c| c.now());
+            let out = target.forward(cache, &input, position, scope, keep_primary_hidden)?;
+            drop(input);
+            if let Some(hidden) = out.hidden.as_ref() {
+                MlxExecPolicy::new().materialize_all([hidden, &out.logits])?;
+            }
+            verify_ns = elapsed_ns(ver_clock);
+            stats.forwards += 1;
+            stats.verify_steps += 1;
+
+            // 3. Decide. Only a decision over drafts advances the constraint provisionally.
+            let sync_clock = clock.as_ref().map(|c| c.now());
+            let (
+                draft_ids,
+                Decision {
+                    committed,
+                    accepted,
+                    last,
+                },
+            ) = decide_with_drafts(
+                &out.logits,
+                &drafted,
+                &dists,
+                &history,
+                config,
+                sampler,
+                constraint.as_deref_mut(),
+            )?;
+            sync_ns = elapsed_ns(sync_clock);
+            step_host_syncs += 1;
+            if num_drafts > 0 {
                 if let (Some(c), Some(checkpoint)) = (constraint.as_mut(), checkpoint) {
                     c.rewind(checkpoint);
                 }
-                stats.forwards += 1;
-                stats.verify_steps += 1;
-                stats.accepted += walk.accepted;
-                if walk.accepted < tree.len() {
-                    stats.direct_rollbacks += 1;
-                }
-                if let Some(report) = stats.tree.as_mut() {
-                    report.tree_passes += 1;
-                    report.tree_rows_verified += 1 + tree.len() as u64;
-                    report.tree_accepted_tokens += walk.accepted as u64;
-                    report.peak_workspace_bytes = report.peak_workspace_bytes.max(workspace);
-                }
-                let TreeWalk {
-                    committed,
-                    accepted,
-                    ..
-                } = walk;
-                let accepted_drafts = committed[..accepted].to_vec();
-                (
-                    committed,
-                    accepted,
-                    None,
-                    kept_hidden,
-                    accepted_drafts,
-                    tree.len(),
-                )
+            }
+            // Device-resident greedy drafts cannot inspect stop tokens on-device; drop anything
+            // past the first stop token from proposed accounting just like Candle.
+            stats.proposed -= num_drafts - draft_ids.len();
+            stats.accepted += accepted;
+
+            // 4. Recover the cache to `[cur, accepted…]`.
+            let rb_clock = clock.as_ref().map(|c| c.now());
+            let keep_len = 1 + accepted;
+            let kept_hidden = if num_drafts == 0 {
+                out.hidden
             } else {
-                let Proposal {
-                    drafts: mut draft_ids,
-                    dists,
-                } = proposal;
-                // Nothing past the first stop token is a proposal: it could never be committed.
-                if let Some(stop) = draft_ids
-                    .iter()
-                    .position(|t| config.stop_tokens.contains(t))
-                {
-                    draft_ids.truncate(stop + 1);
-                }
-                draft_ids.truncate(k);
-                let num_drafts = draft_ids.len();
-                stats.proposed += num_drafts;
-                if cancel.is_cancelled() {
-                    // Nothing has been written to the target cache yet.
-                    finish = FinishReason::Cancelled;
-                    break;
-                }
-
-                // 2. Verify `[cur, drafts…]` in one target forward. A step without drafts feeds `cur` as
-                // it was drawn, so a device-resident token is never read back to build the input.
-                let mut verify = Vec::with_capacity(1 + num_drafts);
-                verify.push(cur);
-                verify.extend_from_slice(&draft_ids);
-                let (scope, input) = if num_drafts == 0 {
-                    (LogitsScope::Last, cur_input)
-                } else {
-                    rollback.begin(cache)?;
-                    (LogitsScope::All, input_ids(&verify))
-                };
-                let ver_clock = clock.as_ref().map(|c| c.now());
-                let out = target.forward(cache, &input, position, scope, keep_primary_hidden)?;
-                drop(input);
-                if let Some(hidden) = out.hidden.as_ref() {
-                    MlxExecPolicy::new().materialize_all([hidden, &out.logits])?;
-                }
-                verify_ns = elapsed_ns(ver_clock);
-                stats.forwards += 1;
-                stats.verify_steps += 1;
-
-                // 3. Decide. Only a decision over drafts advances the constraint provisionally.
-                let sync_clock = clock.as_ref().map(|c| c.now());
-                let Decision {
-                    committed,
-                    accepted,
-                    last,
-                } = decide(
-                    &out.logits,
-                    &draft_ids,
-                    &dists,
-                    &history,
-                    config,
-                    sampler,
-                    constraint.as_deref_mut(),
-                )?;
-                sync_ns = elapsed_ns(sync_clock);
-                step_host_syncs += 1;
-                if num_drafts > 0 {
-                    if let (Some(c), Some(checkpoint)) = (constraint.as_mut(), checkpoint) {
-                        c.rewind(checkpoint);
-                    }
-                }
-                stats.accepted += accepted;
-
-                // 4. Recover the cache to `[cur, accepted…]`.
-                let rb_clock = clock.as_ref().map(|c| c.now());
-                let keep_len = 1 + accepted;
-                let kept_hidden = if num_drafts == 0 {
-                    out.hidden
-                } else {
-                    match rollback.recover(cache, base + keep_len as i32)? {
-                        Rollback::Direct => {
-                            if accepted < num_drafts {
-                                stats.direct_rollbacks += 1;
-                            }
-                            match out.hidden {
-                                Some(h) if accepted < num_drafts => {
-                                    Some(seq_rows(&h, 0, keep_len as i32)?)
-                                }
-                                other => other,
-                            }
+                match rollback.recover(cache, base + keep_len as i32)? {
+                    Rollback::Direct => {
+                        if accepted < num_drafts {
+                            stats.direct_rollbacks += 1;
                         }
-                        Rollback::Restored => {
-                            drop(out);
-                            let replayed = target.forward(
-                                cache,
-                                &input_ids(&verify[..keep_len]),
-                                position,
-                                LogitsScope::Last,
-                                keep_primary_hidden,
-                            )?;
-                            if let Some(hidden) = replayed.hidden.as_ref() {
-                                MlxExecPolicy::new().materialize(hidden)?;
+                        match out.hidden {
+                            Some(h) if accepted < num_drafts => {
+                                Some(seq_rows(&h, 0, keep_len as i32)?)
                             }
-                            stats.forwards += 1;
-                            stats.replays += 1;
-                            replayed.hidden
+                            other => other,
                         }
                     }
-                };
-                rollback_ns = elapsed_ns(rb_clock);
-                (
-                    committed,
-                    accepted,
-                    last,
-                    kept_hidden,
-                    draft_ids,
-                    num_drafts,
-                )
+                    Rollback::Restored => {
+                        drop(out);
+                        let mut replay = Vec::with_capacity(keep_len);
+                        replay.push(cur);
+                        replay.extend_from_slice(&draft_ids[..accepted]);
+                        let replayed = target.forward(
+                            cache,
+                            &input_ids(&replay),
+                            position,
+                            LogitsScope::Last,
+                            keep_primary_hidden,
+                        )?;
+                        if let Some(hidden) = replayed.hidden.as_ref() {
+                            MlxExecPolicy::new().materialize(hidden)?;
+                        }
+                        stats.forwards += 1;
+                        stats.replays += 1;
+                        replayed.hidden
+                    }
+                }
             };
+            rollback_ns = elapsed_ns(rb_clock);
+            (
+                committed,
+                accepted,
+                last,
+                kept_hidden,
+                draft_ids,
+                num_drafts,
+            )
+        };
         if let Some(report) = stats.tree.as_mut() {
             report.passes += 1;
             report.rows_verified += 1 + num_drafts as u64;
@@ -2945,6 +3060,77 @@ struct Decision {
 /// in one transfer and applies [`greedy_commit`]; a penalized or constrained greedy run draws each
 /// row on the host with the running history; a stochastic run applies the distribution-preserving
 /// [`accept_token`] test per draft and draws the bonus from the row past the last accepted draft.
+fn decide_with_drafts(
+    logits: &Array,
+    drafts: &Drafts,
+    dists: &[Vec<(i32, f32)>],
+    history: &[i32],
+    config: &GenerationConfig,
+    sampler: &mut dyn TokenSampler,
+    mut constraint: Option<&mut (dyn RewindableConstraintMask + '_)>,
+) -> Result<(Vec<i32>, Decision)> {
+    if drafts.is_empty() {
+        let mask = constraint.as_mut().map(|c| c.allowed());
+        let token = sampler.sample(logits, history, mask)?;
+        return Ok((
+            Vec::new(),
+            Decision {
+                committed: vec![token.resolve()?],
+                accepted: 0,
+                last: Some(token),
+            },
+        ));
+    }
+    let rows = match logits.shape() {
+        [_, n, _] => *n as usize,
+        _ => 1,
+    };
+    if rows != drafts.len() + 1 {
+        return Err(Error::Msg(format!(
+            "verify returned {rows} positions for {} drafts",
+            drafts.len()
+        )));
+    }
+    if config.sampling.is_plain_greedy() && constraint.is_none() {
+        let (target_argmax, mut draft_ids) = match drafts {
+            Drafts::Host(d) => (sampler.argmax_rows(logits)?, d.clone()),
+            Drafts::Device(d) => {
+                let argmax = sampler.argmax_rows_array(logits)?;
+                materialize_argmax_and_drafts(&argmax, d)?
+            }
+        };
+        if let Some(stop) = draft_ids
+            .iter()
+            .position(|t| config.stop_tokens.contains(t))
+        {
+            draft_ids.truncate(stop + 1);
+        }
+        let (committed, accepted) = greedy_commit(&target_argmax[..=draft_ids.len()], &draft_ids);
+        return Ok((
+            draft_ids,
+            Decision {
+                committed,
+                accepted,
+                last: None,
+            },
+        ));
+    }
+    let mut draft_ids = match drafts {
+        Drafts::Host(d) => d.clone(),
+        Drafts::Device(d) => read_i32_array(d)?,
+    };
+    if let Some(stop) = draft_ids
+        .iter()
+        .position(|t| config.stop_tokens.contains(t))
+    {
+        draft_ids.truncate(stop + 1);
+    }
+    let decision = decide(
+        logits, &draft_ids, dists, history, config, sampler, constraint,
+    )?;
+    Ok((draft_ids, decision))
+}
+
 fn decide(
     logits: &Array,
     drafts: &[i32],
@@ -2962,16 +3148,6 @@ fn decide(
             accepted: 0,
             last: Some(token),
         });
-    }
-    let rows = match logits.shape() {
-        [_, n, _] => *n as usize,
-        _ => 1,
-    };
-    if rows != drafts.len() + 1 {
-        return Err(Error::Msg(format!(
-            "verify returned {rows} positions for {} drafts",
-            drafts.len()
-        )));
     }
     let greedy = config.sampling.temperature <= 0.0;
     if config.sampling.is_plain_greedy() && constraint.is_none() {

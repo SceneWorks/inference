@@ -772,6 +772,366 @@ fn the_dynamic_convolution_is_the_reference_grouped_causal_sum() {
     }
 }
 
+/// SW-7353 AC1: fused 2-tap `convolve2` (4D and 5D stage indexing, F32 and BF16) matches the
+/// reference dynamic convolution loop, and `top_k_ascending_device` + `greedy_chain` +
+/// `senders_device` match the host walk on the same score table.
+#[test]
+fn fused_convolve2_and_device_greedy_chain_match_references() {
+    let mut rng = SplitMix64::new(0x7353_AC10);
+    let cpu = &Device::Cpu;
+    let (h, gs, taps) = (32usize, 16usize, 2usize);
+    let groups = h / gs;
+    for dtype in [DType::F32, DType::BF16] {
+        for t in [1usize, 6] {
+            let mut draw =
+                |n: usize| -> Vec<f32> { (0..n).map(|_| rng.next_f32() - 0.5).collect() };
+            let x = Tensor::from_vec(draw(t * h), (1, t, h), cpu)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            let base = Tensor::from_vec(draw(2 * taps * h), (2, taps, h), cpu)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            let dyn5 = Tensor::from_vec(draw(t * 2 * taps * groups), (1, t, 2, taps, groups), cpu)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            let tol = if dtype == DType::F32 { 1e-5 } else { 2e-2 };
+            for stage in [0usize, 1] {
+                let stage_base = base.get(stage).unwrap();
+                let fused = convolve2(&x, &stage_base, &dyn5, gs, stage)
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let stage_dyn = dyn5.narrow(2, stage, 1).unwrap().squeeze(2).unwrap();
+                // Explicit reference loop avoids shortcutting back through convolve2.
+                let x_f = f32(&x)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let b_f = f32(&stage_base)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let d_f = f32(&stage_dyn)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                for row in 0..t {
+                    for c in 0..h {
+                        let want: f32 = (0..taps.min(row + 1))
+                            .map(|o| {
+                                (b_f[o * h + c] + d_f[(row * taps + o) * groups + c / gs])
+                                    * x_f[(row - o) * h + c]
+                            })
+                            .sum();
+                        let got = fused[row * h + c];
+                        assert!(
+                            (got - want).abs() <= tol,
+                            "{dtype:?} stage={stage} t={t} r={row} c={c}: {got} vs {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Device top-k + greedy_chain against host walk on synthetic `[n, vocab]` logits & `[n, K, K]`.
+    let n = 4usize;
+    let vocab = 64usize;
+    let k = 6usize;
+    let raw: Vec<f32> = (0..n * vocab).map(|_| rng.next_f32() * 6.0 - 3.0).collect();
+    let logits = Tensor::from_vec(raw, (n, vocab), cpu).unwrap();
+    let (host_cands, cand_u32) = top_k_ascending(&logits, k).unwrap();
+    let anchor = 13i32;
+    let anchor_t = Tensor::new(&[anchor as u32], cpu).unwrap();
+    assert_eq!(
+        senders(anchor, &cand_u32)
+            .unwrap()
+            .to_vec1::<u32>()
+            .unwrap(),
+        senders_device(&anchor_t, &cand_u32)
+            .unwrap()
+            .to_vec1::<u32>()
+            .unwrap()
+    );
+    let tbl_data: Vec<f32> = (0..n * k * k).map(|_| rng.next_f32() * 4.0 - 2.0).collect();
+    let tbl = Tensor::from_vec(tbl_data.clone(), (n, k, k), cpu).unwrap();
+    let chain = greedy_chain(&cand_u32, &tbl)
+        .unwrap()
+        .to_vec2::<u32>()
+        .unwrap();
+    let mut sender = 0usize;
+    let mut want = Vec::with_capacity(n);
+    for row in 0..n {
+        let scores = &tbl_data[(row * k + sender) * k..(row * k + sender + 1) * k];
+        let best_col =
+            scores.iter().enumerate().fold(
+                0usize,
+                |best, (col, &s)| {
+                    if s > scores[best] {
+                        col
+                    } else {
+                        best
+                    }
+                },
+            );
+        want.push(host_cands[row][best_col] as u32);
+        sender = best_col;
+    }
+    assert_eq!(chain[0], want);
+}
+
+/// SW-7353 AC1: `StaticRing` in [`BlockDraftContext`] maintains identical chronological K/V state
+/// across ring wrap-around (`cap = 7`) and matches explicit masked attention across causal /
+/// non-causal block queries in both `F32` and `BF16`.
+#[test]
+fn static_ring_context_matches_dynamic_wrapping_and_attention() {
+    let cpu = &Device::Cpu;
+    let mut rng = SplitMix64::new(0x7353_C702);
+    let mut cfg = tiny_config(BlockDraftFormat::DFlash2);
+    cfg.head_dim = 16;
+    cfg.num_attention_heads = 2;
+    cfg.num_key_value_heads = 1;
+    cfg.num_hidden_layers = 1;
+    cfg.sliding_window = Some(8); // cap = 7
+
+    for dtype in [DType::F32, DType::BF16] {
+        let mut ring_ctx = BlockDraftContext::new_ring(&cfg, cpu, dtype, 0).unwrap();
+        let mut dyn_ctx = BlockDraftContext::new(0);
+        assert!(ring_ctx.ring.is_some());
+
+        let (hkv, d) = (cfg.num_key_value_heads, cfg.head_dim);
+        for chunk in [3usize, 4, 5, 2] {
+            let k_data: Vec<f32> = (0..hkv * chunk * d).map(|_| rng.next_f32() - 0.5).collect();
+            let v_data: Vec<f32> = (0..hkv * chunk * d).map(|_| rng.next_f32() - 0.5).collect();
+            let k = Tensor::from_vec(k_data, (1, hkv, chunk, d), cpu)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            let v = Tensor::from_vec(v_data, (1, hkv, chunk, d), cpu)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            let ring = ring_ctx.ring.as_mut().unwrap();
+            ring.stage_state(ring.appended, cpu).unwrap();
+            ring.invalidate_snapshot();
+            write_ring_rows_at(&ring.keys[0], &k, &ring.state, 2).unwrap();
+            write_ring_rows_at(&ring.values[0], &v, &ring.state, 2).unwrap();
+            ring.appended += chunk;
+            ring_ctx.next += chunk as i32;
+
+            let nk = match dyn_ctx.keys.first() {
+                Some(old) => Tensor::cat(&[old, &k], 2).unwrap(),
+                None => k,
+            };
+            let nv = match dyn_ctx.values.first() {
+                Some(old) => Tensor::cat(&[old, &v], 2).unwrap(),
+                None => v,
+            };
+            let held = nk.dim(2).unwrap();
+            let cap = cfg.context_rows().unwrap();
+            let (nk, nv) = if held > cap {
+                (
+                    nk.narrow(2, held - cap, cap).unwrap().contiguous().unwrap(),
+                    nv.narrow(2, held - cap, cap).unwrap().contiguous().unwrap(),
+                )
+            } else {
+                (nk, nv)
+            };
+            dyn_ctx.keys = vec![nk];
+            dyn_ctx.values = vec![nv];
+            dyn_ctx.next += chunk as i32;
+
+            assert_eq!(ring_ctx.rows(), dyn_ctx.rows());
+            assert_eq!(ring_ctx.next_position(), dyn_ctx.next_position());
+            let r_tensors: Vec<_> = ring_ctx.tensors().collect();
+            let d_tensors: Vec<_> = dyn_ctx.tensors().collect();
+            assert_eq!(r_tensors.len(), d_tensors.len());
+            for (rt, dt) in r_tensors.iter().zip(&d_tensors) {
+                let ra = f32(rt)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let da = f32(dt)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                assert_eq!(ra, da);
+            }
+        }
+
+        let t = 4usize;
+        let nq = cfg.num_attention_heads;
+        let q_data: Vec<f32> = (0..nq * t * d).map(|_| rng.next_f32() - 0.5).collect();
+        let bk_data: Vec<f32> = (0..hkv * t * d).map(|_| rng.next_f32() - 0.5).collect();
+        let bv_data: Vec<f32> = (0..hkv * t * d).map(|_| rng.next_f32() - 0.5).collect();
+        let q = Tensor::from_vec(q_data, (1, nq, t, d), cpu)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap();
+        let bk = Tensor::from_vec(bk_data, (1, hkv, t, d), cpu)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap();
+        let bv = Tensor::from_vec(bv_data, (1, hkv, t, d), cpu)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap();
+        let ring = ring_ctx.ring.as_ref().unwrap();
+        ring.stage_state(ring.appended, cpu).unwrap();
+        for causal in [false, true] {
+            let spec = DFlashAttnSpec {
+                scale: (d as f32).powf(-0.5),
+                window: cfg.sliding_window,
+                causal,
+            };
+            let got = dflash_block_attention(
+                &q,
+                &ring.keys[0],
+                &ring.values[0],
+                &bk,
+                &bv,
+                &ring.state,
+                spec,
+            )
+            .unwrap();
+            let full_k = Tensor::cat(&[&dyn_ctx.keys[0], &bk], 2).unwrap();
+            let full_v = Tensor::cat(&[&dyn_ctx.values[0], &bv], 2).unwrap();
+            let rows = dyn_ctx.rows();
+            let win = cfg.sliding_window;
+            let mut m = vec![0f32; t * (rows + t)];
+            for i in 0..t {
+                for j in 0..(rows + t) {
+                    let keep = if j < rows {
+                        win.is_none_or(|w| i + rows - j < w)
+                    } else {
+                        !causal || j - rows <= i
+                    };
+                    if !keep {
+                        m[i * (rows + t) + j] = MASK_NEG;
+                    }
+                }
+            }
+            let mask = Tensor::from_vec(m, (1, 1, t, rows + t), cpu).unwrap();
+            let want = sdpa_gqa(
+                &f32(&q).unwrap(),
+                &f32(&full_k).unwrap(),
+                &f32(&full_v).unwrap(),
+                spec.scale,
+                AttnMask::Additive(&mask),
+            )
+            .unwrap();
+            let gf = f32(&got)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let wf = f32(&want)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let tol = if dtype == DType::F32 { 1e-4 } else { 2e-2 };
+            for (idx, (g, w)) in gf.iter().zip(&wf).enumerate() {
+                assert!(
+                    (g - w).abs() <= tol * w.abs().max(1.0),
+                    "{dtype:?} causal={causal} idx={idx}: {g} vs {w}"
+                );
+            }
+        }
+    }
+}
+
+/// SW-7353 AC2: `build_draft_shadow_lm_head` quantizes a dense target's head (respecting
+/// `tie_word_embeddings`), supports chunked quantization past `BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS`,
+/// and never marks the target quantized or alters its unmodified `weight_census()`.
+#[test]
+fn draft_shadow_head_respects_tied_embeddings_and_keeps_target_dense() {
+    use core_llm::ResidentQuantization;
+    let cpu = &Device::Cpu;
+    for tied in [false, true] {
+        let mut json = cfg_json();
+        json["text_config"]["hidden_size"] = 64.into();
+        json["text_config"]["intermediate_size"] = 128.into();
+        json["text_config"]["tie_word_embeddings"] = tied.into();
+        let cfg = Qwen35Config::from_json(&json).unwrap();
+        let mut map = synthetic_weights(&cfg).into_map();
+        if tied {
+            map.remove("lm_head.weight");
+        }
+        let target = Qwen35Model::from_weights(
+            &Weights::from_map(map, cpu.clone()),
+            "model.language_model",
+            cfg,
+        )
+        .unwrap();
+        let before = target.weight_census();
+        assert!(!target.is_quantized());
+        assert_eq!(
+            before.projections.resident_quantization(),
+            ResidentQuantization::Dense
+        );
+        let q8 = target
+            .build_draft_shadow_lm_head(BlockDraftPrecision::Q8)
+            .unwrap()
+            .expect("dense target builds Q8 shadow head");
+        assert!(q8.projection().is_quantized());
+        assert_eq!(target.weight_census(), before);
+        assert!(!target.is_quantized());
+
+        let rows = Tensor::rand(-0.5f32, 0.5, (2, 64), cpu).unwrap();
+        let want = target.lm_head(&rows).unwrap().to_vec2::<f32>().unwrap();
+        let got = q8.logits(&rows).unwrap().to_vec2::<f32>().unwrap();
+        for (w_row, g_row) in want.iter().zip(&got) {
+            let max_err = w_row
+                .iter()
+                .zip(g_row)
+                .map(|(w, g)| (w - g).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 0.1, "tied={tied}: shadow Q8 max_err={max_err}");
+        }
+        let ids = Tensor::from_vec(vec![0u32, 3, 7, 15], (1, 4), cpu).unwrap();
+        let row_scores = q8
+            .scores(&rows.unsqueeze(0).unwrap(), &ids)
+            .unwrap()
+            .to_vec3::<f32>()
+            .unwrap();
+        for s in 0..2 {
+            for (j, &id) in [0usize, 3, 7, 15].iter().enumerate() {
+                assert!((row_scores[0][s][j] - got[s][id]).abs() < 1e-4);
+            }
+        }
+    }
+
+    // Exercise chunk boundary > BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS (8192) on CPU.
+    let multi_rows = core_llm::BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS + 37;
+    let w = Tensor::rand(-1.0f32, 1.0, (multi_rows, 32), cpu).unwrap();
+    let shadow =
+        DraftShadowHead::from_dense_weight(&w, None, BlockDraftPrecision::Q8, cpu).unwrap();
+    assert!(shadow.projection().is_quantized());
+    let x = Tensor::rand(-0.5f32, 0.5, (1, 32), cpu).unwrap();
+    let got = shadow.logits(&x).unwrap();
+    assert_eq!(got.dims(), &[1, multi_rows]);
+}
+
 /// [`tiny_draft_on`] with every matrix but the norms scaled by a tenth, so the draft's layers
 /// barely move its residual stream — the target's embedding of its block, which over
 /// [`tiny_target_biased_on`] carries the boosted direction — and its rows score like the target's

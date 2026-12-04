@@ -159,6 +159,74 @@ fn a_reused_sampler_resets_its_generated_only_presence_boundary() {
     assert_eq!(config.sampling.presence_penalty_prompt_len, 0);
 }
 
+#[test]
+fn device_greedy_drafts_combine_readback_and_stop_counting_at_stop_token() {
+    let mut cfg = greedy(8);
+    cfg.stop_tokens = vec![2];
+    let mut sampler = MlxSampler::from_config(&cfg);
+    // 4 rows (`[1, 4, 4]`), argmaxes are `[1, 2, 3, 0]`.
+    let logits = Array::from_slice(
+        &[
+            0.0f32, 9.0, 0.0, 0.0, // row 0 -> 1
+            0.0, 0.0, 9.0, 0.0, // row 1 -> 2 (stop)
+            0.0, 0.0, 0.0, 9.0, // row 2 -> 3
+            9.0, 0.0, 0.0, 0.0, // row 3 -> 0
+        ],
+        &[1, 4, 4],
+    );
+    // Device draft chain contains stop token `2` at index 1 followed by `3` (which must be trimmed).
+    let dev_drafts = Drafts::Device(Array::from_slice(&[1i32, 2, 3], &[1, 3]));
+    let before = host_transfers();
+    let (ids, decision) =
+        decide_with_drafts(&logits, &dev_drafts, &[], &[], &cfg, &mut sampler, None).unwrap();
+    let xfer = host_transfers().since(before);
+    assert_eq!(
+        xfer.reads, 1,
+        "argmax_rows + Drafts::Device share one combined host read"
+    );
+    assert_eq!(xfer.elements, 4 + 3);
+    assert_eq!(ids, vec![1, 2], "device drafts stop at first stop token");
+    assert_eq!(decision.accepted, 2);
+    assert_eq!(decision.committed, vec![1, 2, 3]);
+
+    // Compare against Drafts::Host on a mismatch case (`target=[1, 0, ...]`, `drafts=[1, 2, 3]`).
+    let logits_mismatch = Array::from_slice(
+        &[
+            0.0f32, 9.0, 0.0, 0.0, // row 0 -> 1 (accepts draft[0]=1)
+            9.0, 0.0, 0.0, 0.0, // row 1 -> 0 (rejects draft[1]=2, corrects to 0)
+            0.0, 0.0, 0.0, 9.0, // row 2 -> 3
+            9.0, 0.0, 0.0, 0.0, // row 3 -> 0
+        ],
+        &[1, 4, 4],
+    );
+    let host_drafts = Drafts::Host(vec![1, 2]);
+    let dev_no_stop = Drafts::Device(Array::from_slice(&[1i32, 2, 3], &[1, 3]));
+    let host_logits = seq_rows(&logits_mismatch, 0, 3).unwrap();
+    let (_, want) = decide_with_drafts(
+        &host_logits,
+        &host_drafts,
+        &[],
+        &[],
+        &cfg,
+        &mut sampler,
+        None,
+    )
+    .unwrap();
+    let (got_ids, got) = decide_with_drafts(
+        &logits_mismatch,
+        &dev_no_stop,
+        &[],
+        &[],
+        &cfg,
+        &mut sampler,
+        None,
+    )
+    .unwrap();
+    assert_eq!(got_ids, vec![1, 2]);
+    assert_eq!(got.accepted, want.accepted);
+    assert_eq!(got.committed, want.committed);
+}
+
 fn penalized(max_new_tokens: usize) -> GenerationConfig {
     let mut config = greedy(max_new_tokens);
     config.sampling.repetition_penalty = 1.3;
@@ -821,11 +889,12 @@ fn the_hybrid_rolls_back_through_its_checkpoint_ring_without_replay_or_clone() {
                 self.steps += 1;
                 let next = self.expected.get(ctx.history.len() - PROMPT.len());
                 Ok(Proposal {
-                    drafts: next
-                        .filter(|_| self.steps % 2 == 1)
-                        .copied()
-                        .into_iter()
-                        .collect(),
+                    drafts: Drafts::Host(
+                        next.filter(|_| self.steps % 2 == 1)
+                            .copied()
+                            .into_iter()
+                            .collect(),
+                    ),
                     dists: Vec::new(),
                 })
             }
@@ -1279,7 +1348,11 @@ fn a_stochastic_draft_model_reports_one_q_per_draft_and_is_seeded() {
         proposal.drafts.len(),
         "one q per draft"
     );
-    for (i, (token, q)) in proposal.drafts.iter().zip(&proposal.dists).enumerate() {
+    let host_drafts = match &proposal.drafts {
+        Drafts::Host(d) => d.as_slice(),
+        Drafts::Device(_) => panic!("stochastic proposal returns host drafts"),
+    };
+    for (i, (token, q)) in host_drafts.iter().zip(&proposal.dists).enumerate() {
         assert!(
             q.iter().any(|&(t, w)| t == *token && w > 0.0),
             "{token} in {q:?}"
@@ -1287,7 +1360,7 @@ fn a_stochastic_draft_model_reports_one_q_per_draft_and_is_seeded() {
         // Each `q` is the draft model's own shaped distribution at its position: the
         // sampler's distribution over a fresh draft prefill of everything before the draft.
         let mut before = history.clone();
-        before.extend_from_slice(&proposal.drafts[..i]);
+        before.extend_from_slice(&host_drafts[..i]);
         let expected = MlxSampler::from_config(&config)
             .distribution(&last_logits(&draft, &before), &before, None)
             .unwrap();
@@ -3044,7 +3117,7 @@ impl<T: SpeculativeTarget + ?Sized> Proposer<T> for Scripted {
                 .collect(),
         };
         Ok(Proposal {
-            drafts,
+            drafts: Drafts::Host(drafts),
             dists: Vec::new(),
         })
     }
@@ -3922,7 +3995,11 @@ fn the_mtp_head_caught_up_on_plain_steps_matches_one_stepped_through_them() {
     };
     let (a, b, c) = (next(&mut caught), next(&mut stepped), next(&mut skipped));
     let close = |x: &Proposal, y: &Proposal| {
-        x.drafts == y.drafts
+        let drafts_match = match (&x.drafts, &y.drafts) {
+            (Drafts::Host(a), Drafts::Host(b)) => a == b,
+            _ => false,
+        };
+        drafts_match
             && x.dists.len() == y.dists.len()
             && x.dists.iter().zip(&y.dists).all(|(p, q)| {
                 p.len() == q.len()

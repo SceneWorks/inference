@@ -72,6 +72,7 @@ const _: fn() = || {
 pub mod act_quant;
 pub mod adaln;
 pub mod adaln_chain;
+pub mod block_draft_kernels;
 pub mod convrot;
 pub mod convrot_int8;
 pub mod cublaslt;
@@ -107,6 +108,14 @@ pub mod yue2_stable_conv;
 pub use act_quant::{
     check_act_quant, ActQuantPlan, ActQuantRefusal, DeviceQuantized, Fp8ScaleRule, Int8Output,
     ACT_QUANT_FP8_PATH, ACT_QUANT_INT8_PATH, ACT_QUANT_SRC,
+};
+pub use block_draft_kernels::{
+    check_convolve2, check_dflash_block_attention, check_greedy_chain, check_topk, convolve2,
+    dflash_block_attention, dflash_block_attn_reference, dflash_block_attn_workspace_bytes,
+    dflash_group_tile, greedy_chain, top_k_ascending, write_ring_rows_at, Convolve2Plan,
+    DFlashAttnPlan, DFlashAttnSpec, GreedyChainPlan, TopKPlan, BLOCK_DRAFT_KERNELS_SRC,
+    BLOCK_DRAFT_TOPK_COLS_PER_BLOCK, BLOCK_DRAFT_TOPK_MAX, DFLASH_ATTN_CHUNK,
+    DFLASH_ATTN_MAX_GROUP_TILE, DFLASH_ATTN_MAX_HEAD_DIM,
 };
 pub use cublaslt::{
     compute_cap_meets_fp8_floor, compute_cap_meets_nvfp4_floor, quantize_activation_fp8,
@@ -187,6 +196,7 @@ pub const NVRTC_SOURCES: &[KernelSource] = &[
     w4a8_gemm::W4A8_GEMM_SRC,
     flux3_quant::FLUX3_QUANT_SRC,
     DECODE_ATTENTION_SRC,
+    BLOCK_DRAFT_KERNELS_SRC,
     GATED_DELTA_SRC,
     GDN_PREP_SRC,
     MOE_GEMV_SRC,

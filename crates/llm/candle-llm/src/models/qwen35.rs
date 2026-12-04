@@ -4326,6 +4326,36 @@ impl Qwen35Model {
         Ok(self.head_rows.get_or_init(|| built))
     }
 
+    /// Build a quantized draft-only shadow `lm_head` at `precision` when the target is a dense
+    /// unquantized non-Prism model, leaving `self.lm_head`, `self.quantized`, `self.weight_census()`
+    /// and target verification untouched (`None` for quantized or Prism targets; SW-7353 AC2).
+    pub fn build_draft_shadow_lm_head(
+        &self,
+        precision: core_llm::BlockDraftPrecision,
+    ) -> Result<Option<crate::models::block_draft::DraftShadowHead>> {
+        if self.quantized || self.prism {
+            return Ok(None);
+        }
+        let Some(head) = self.lm_head.as_deref() else {
+            return Ok(None);
+        };
+        let (weight, bias) = match head {
+            Projection::Dense(linear) => (linear.weight().clone(), linear.bias().cloned()),
+            Projection::Adapted(adapted) => match adapted.dense_base() {
+                Some(linear) => (linear.weight().clone(), linear.bias().cloned()),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        crate::models::block_draft::DraftShadowHead::from_dense_weight(
+            &weight,
+            bias.as_ref(),
+            precision,
+            &self.device,
+        )
+        .map(Some)
+    }
+
     /// The LM head's logits of only `ids` `[groups, k]` (`U32`) for normalized `rows`
     /// `[groups, senders, hidden]`: `[groups, senders, k]` f32 — the head's columns of those ids,
     /// read without the rest of the vocabulary where the head's format allows

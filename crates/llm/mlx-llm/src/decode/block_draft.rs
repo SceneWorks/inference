@@ -32,12 +32,13 @@ use mlx_rs::{Array, Dtype};
 use core_llm::{build_lattice_tree, DraftLattice, DraftTree, ProposerKind};
 
 use crate::decode::engine::{
-    CheckpointRingRollback, DraftSampler, LogitsScope, Proposal, ProposeContext, Proposer,
+    CheckpointRingRollback, DraftSampler, Drafts, LogitsScope, Proposal, ProposeContext, Proposer,
     SpeculativeTarget, TargetOutput, TreeInputs,
 };
 use crate::error::{Error, Result};
 use crate::models::{BlockDraft, BlockDraftContext, Qwen35Cache, Qwen35Model};
 use crate::primitives::input_ids;
+use crate::primitives::projection::Projection;
 
 /// The Qwen35 hybrid as a block draft's target: its hidden rows are the outputs of `layers`
 /// (0-based), concatenated, and a forward returns at most the last `keep` of them (the draft's
@@ -173,6 +174,8 @@ impl SpeculativeTarget for TappedQwen35<'_> {
 /// and a rebuild is never needed: overwritten history never entered the context (E2).
 pub struct BlockDraftProposer<'d> {
     draft: &'d BlockDraft,
+    /// Optional quantized draft-only shadow `lm_head` for dense BF16 targets (SW-7353 AC2).
+    shadow: Option<&'d Projection>,
     context: Option<BlockDraftContext>,
     /// The last proposal's per-row candidates (top-`K` ids of each draft row, ascending; DFlash2's
     /// selector candidates) — what a tree verifier takes in place of the single chain (SW-7196).
@@ -189,11 +192,19 @@ impl<'d> BlockDraftProposer<'d> {
     pub fn new(draft: &'d BlockDraft) -> Self {
         Self {
             draft,
+            shadow: None,
             context: None,
             candidates: Vec::new(),
             table: Vec::new(),
             draft_forwards: 0,
         }
+    }
+
+    /// Use a quantized draft-only shadow `lm_head` when scoring draft proposals on a dense BF16
+    /// target; target verification still uses the unmodified dense head (SW-7353 AC2).
+    pub fn with_shadow_head(mut self, shadow: Option<&'d Projection>) -> Self {
+        self.shadow = shadow;
+        self
     }
 
     /// The last proposal's candidates per draft row.
@@ -212,28 +223,44 @@ impl<'d> BlockDraftProposer<'d> {
         &self.table[(row * k + sender) * k..(row * k + sender + 1) * k]
     }
 
-    /// One draft block forward for the step `ctx`: stores each scored row's candidates and the
-    /// score table, and returns the vocabulary width the rows are drawn over.
-    fn run_draft(&mut self, target: &TappedQwen35<'_>, ctx: &ProposeContext<'_>) -> Result<usize> {
+    fn draft_block_inputs(
+        &self,
+        model: &Qwen35Model,
+        ctx: &ProposeContext<'_>,
+    ) -> Result<(usize, Array, &BlockDraftContext)> {
         let draft = self.draft;
         let cfg = draft.config();
         let depth = ctx.max_drafts.min(cfg.block_size - 1);
         let len = block_len(draft.causal(), cfg.block_size, depth, ctx.budget_drafts);
         let mut block = vec![ctx.cur];
         block.resize(len, cfg.mask_token_id as i32);
-        let model = target.model;
         let embeds = model.embed_input_ids(&input_ids(&block))?;
         let context = self
             .context
             .as_ref()
             .ok_or_else(|| Error::Msg("BlockDraftProposer: propose before warm".into()))?;
-        let (cand, table) = draft.propose(
+        Ok((depth, embeds, context))
+    }
+
+    /// One draft block forward for the step `ctx`: stores each scored row's candidates and the
+    /// score table, and returns the vocabulary width the rows are drawn over.
+    fn run_draft(&mut self, target: &TappedQwen35<'_>, ctx: &ProposeContext<'_>) -> Result<usize> {
+        let model = target.model;
+        let shadow = self.shadow;
+        let (depth, embeds, context) = self.draft_block_inputs(model, ctx)?;
+        let (cand, table) = self.draft.propose(
             context,
             &embeds,
             depth,
             ctx.cur,
-            &|rows| model.lm_head(rows),
-            &|ids| model.lm_head_rows(ids),
+            &|rows| match shadow {
+                Some(s) => s.forward(rows),
+                None => model.lm_head(rows),
+            },
+            &|ids| match shadow {
+                Some(s) => s.rows(ids),
+                None => model.lm_head_rows(ids),
+            },
         )?;
         MlxExecPolicy::new().materialize_all([&cand, &table])?;
         self.draft_forwards += 1;
@@ -245,6 +272,36 @@ impl<'d> BlockDraftProposer<'d> {
             .collect();
         self.table = table.as_slice::<f32>().to_vec();
         Ok(model.config().vocab_size as usize)
+    }
+
+    /// Run one draft proposal completely on the device (`[1, depth]` `Int32`), clearing host
+    /// candidates/table so plain greedy proposals issue zero intermediate host sync (SW-7353 AC1).
+    fn run_draft_device(
+        &mut self,
+        target: &TappedQwen35<'_>,
+        ctx: &ProposeContext<'_>,
+    ) -> Result<Array> {
+        let model = target.model;
+        let shadow = self.shadow;
+        let (depth, embeds, context) = self.draft_block_inputs(model, ctx)?;
+        let drafted = self.draft.propose_device(
+            context,
+            &embeds,
+            depth,
+            ctx.cur,
+            &|rows| match shadow {
+                Some(s) => s.forward(rows),
+                None => model.lm_head(rows),
+            },
+            &|ids| match shadow {
+                Some(s) => s.rows(ids),
+                None => model.lm_head_rows(ids),
+            },
+        )?;
+        self.draft_forwards += 1;
+        self.candidates.clear();
+        self.table.clear();
+        Ok(drafted)
     }
 
     fn context_mut(&mut self) -> Result<&mut BlockDraftContext> {
@@ -286,6 +343,7 @@ impl Proposer<TappedQwen35<'_>> for BlockDraftProposer<'_> {
         let sync = context.arrays().next().cloned();
         self.context = Some(context);
         self.candidates.clear();
+        self.table.clear();
         Ok(sync)
     }
 
@@ -295,6 +353,16 @@ impl Proposer<TappedQwen35<'_>> for BlockDraftProposer<'_> {
         ctx: &ProposeContext<'_>,
         sampler: &mut DraftSampler<'_, '_>,
     ) -> Result<Proposal> {
+        if ctx.max_drafts.min(self.draft.config().block_size - 1) == 0 {
+            return Ok(Proposal::default());
+        }
+        if sampler.device_greedy() {
+            let drafts = self.run_draft_device(target, ctx)?;
+            return Ok(Proposal {
+                drafts: Drafts::Device(drafts),
+                dists: Vec::new(),
+            });
+        }
         let width = self.run_draft(target, ctx)?;
         // Walk the chain: row `i`'s scores are its candidates rescored for the sender chosen at
         // row `i - 1` (row 0's sender is the anchor, the same for every column).
@@ -320,7 +388,10 @@ impl Proposer<TappedQwen35<'_>> for BlockDraftProposer<'_> {
                 break;
             }
         }
-        Ok(Proposal { drafts, dists })
+        Ok(Proposal {
+            drafts: Drafts::Host(drafts),
+            dists,
+        })
     }
 
     /// The candidate tree of one draft forward (SW-7196), grown by the shared builder

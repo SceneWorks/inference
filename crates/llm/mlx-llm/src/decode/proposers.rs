@@ -15,9 +15,9 @@ use core_llm::{ngram_propose_tree, DraftTree, ProposerKind};
 
 use crate::decode::cancel::CancelFlag;
 use crate::decode::engine::{
-    generate_speculative, seq_rows, CacheRollback, DraftSampler, EngineOptions, LogitsScope,
-    Proposal, ProposeContext, Proposer, RewindableConstraintMask, Rollback, SpeculativePrompt,
-    SpeculativeTarget,
+    generate_speculative, seq_rows, CacheRollback, DraftSampler, Drafts, EngineOptions,
+    LogitsScope, Proposal, ProposeContext, Proposer, RewindableConstraintMask, Rollback,
+    SpeculativePrompt, SpeculativeTarget,
 };
 use crate::decode::speculative::SpeculativeStats;
 use crate::decode::stream::{GenerationConfig, GenerationOutput, StreamEvent};
@@ -57,7 +57,7 @@ impl<T: SpeculativeTarget + ?Sized> Proposer<T> for NgramProposer {
         _: &mut DraftSampler<'_, '_>,
     ) -> Result<Proposal> {
         Ok(Proposal {
-            drafts: ngram_propose(ctx.history, self.max_ngram, ctx.max_drafts),
+            drafts: Drafts::Host(ngram_propose(ctx.history, self.max_ngram, ctx.max_drafts)),
             dists: Vec::new(),
         })
     }
@@ -253,7 +253,10 @@ where
             fed += 1;
         }
         self.fed = Some(fed);
-        Ok(Proposal { drafts, dists })
+        Ok(Proposal {
+            drafts: Drafts::Host(drafts),
+            dists,
+        })
     }
 
     fn commit(
@@ -628,7 +631,10 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
             }
         }
         self.after_cur = Some(after_cur);
-        Ok(Proposal { drafts, dists })
+        Ok(Proposal {
+            drafts: Drafts::Host(drafts),
+            dists,
+        })
     }
 
     fn commit(

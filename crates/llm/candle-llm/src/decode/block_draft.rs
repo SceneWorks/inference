@@ -40,6 +40,7 @@ use core_llm::{build_lattice_tree, DraftLattice, DraftTree, ProposerKind};
 use crate::decode::engine::{DraftSampler, Drafts, Proposal, ProposeContext, Proposer};
 use crate::decode::step::{StepModel, StepOutput, StepRequest, TreeOutput, TreeVerify};
 use crate::error::{Error, Result};
+use crate::models::block_draft::{DraftShadowHead, TargetHead};
 use crate::models::{BlockDraft, BlockDraftContext, Qwen35Cache, Qwen35Model};
 use crate::primitives::attention::AttnFormulation;
 use crate::primitives::input_ids;
@@ -132,6 +133,7 @@ impl StepModel for TappedQwen35<'_> {
 pub struct BlockDraftProposer<'d> {
     draft: &'d BlockDraft,
     target: &'d Qwen35Model,
+    shadow: Option<&'d DraftShadowHead>,
     context: Option<BlockDraftContext>,
     /// The last proposal's per-row candidates (top-`K` ids of each scored draft row, ascending).
     candidates: Vec<Vec<i32>>,
@@ -151,11 +153,26 @@ impl<'d> BlockDraftProposer<'d> {
         Self {
             draft,
             target,
+            shadow: None,
             context: None,
             candidates: Vec::new(),
             table: Vec::new(),
             rope_delta: 0,
             draft_forwards: 0,
+        }
+    }
+
+    /// Attach a draft-only quantized shadow `lm_head` used solely for draft proposal scoring; target
+    /// verification continues to use `target`'s unmodified BF16 `lm_head` (SW-7353 AC2).
+    pub fn with_shadow_head(mut self, shadow: Option<&'d DraftShadowHead>) -> Self {
+        self.shadow = shadow;
+        self
+    }
+
+    fn draft_head(&self) -> &'d dyn TargetHead {
+        match self.shadow {
+            Some(shadow) => shadow,
+            None => self.target,
         }
     }
 
@@ -223,11 +240,41 @@ impl<'d> BlockDraftProposer<'d> {
                 context.next_position(),
             )));
         }
-        let (candidates, table) = draft.propose(context, &embeds, depth, ctx.cur, target)?;
+        let head = self.draft_head();
+        let (candidates, table) = draft.propose(context, &embeds, depth, ctx.cur, head)?;
         self.draft_forwards += 1;
         self.candidates = candidates;
         self.table = table;
         Ok(StepModel::vocab_size(target))
+    }
+
+    /// Run one draft proposal completely on the device (`[1, depth]` `U32`), clearing host-side
+    /// `candidates` and `table` so plain greedy proposals issue zero host syncs (SW-7353 AC1).
+    fn run_draft_device(&mut self, ctx: &ProposeContext<'_>) -> Result<Tensor> {
+        let position = ctx.position - self.rope_delta;
+        let (draft, target) = (self.draft, self.target);
+        let cfg = draft.config();
+        let depth = ctx.max_drafts.min(cfg.block_size - 1);
+        let len = block_len(draft.causal(), cfg.block_size, depth, ctx.budget_drafts);
+        let masks = Tensor::full(cfg.mask_token_id as u32, (1, len - 1), target.device())?;
+        let block_ids = Tensor::cat(&[ctx.cur_ids, &masks], 1)?;
+        let embeds = target.embed_input_ids(&block_ids)?;
+        let context = self
+            .context
+            .as_ref()
+            .ok_or_else(|| Error::Msg("BlockDraftProposer: propose before warm".into()))?;
+        if context.next_position() != position {
+            return Err(Error::Msg(format!(
+                "BlockDraftProposer: the context ends at {}, the anchor sits at {position}",
+                context.next_position(),
+            )));
+        }
+        let head = self.draft_head();
+        let drafted = draft.propose_device(context, &embeds, depth, ctx.cur_ids, ctx.cur, head)?;
+        self.draft_forwards += 1;
+        self.candidates.clear();
+        self.table.clear();
+        Ok(drafted)
     }
 }
 
@@ -266,6 +313,19 @@ impl Proposer for BlockDraftProposer<'_> {
         ctx: &ProposeContext<'_>,
         sampler: &mut DraftSampler<'_, '_>,
     ) -> Result<Proposal> {
+        if ctx.max_drafts.min(self.draft.config().block_size - 1) == 0 {
+            return Ok(Proposal {
+                drafts: Some(Drafts::Host(Vec::new())),
+                dists: Vec::new(),
+            });
+        }
+        if sampler.device_greedy() {
+            let drafts = self.run_draft_device(ctx)?;
+            return Ok(Proposal {
+                drafts: Some(Drafts::Device(drafts)),
+                dists: Vec::new(),
+            });
+        }
         let width = self.run_draft(ctx)?;
         // Walk the chain: row `i`'s scores are its candidates rescored for the sender chosen at
         // row `i - 1` (row 0's sender is the anchor, the same for every column).

@@ -333,7 +333,10 @@ impl Proposer<ScriptedTarget> for MockPrimaryProposer {
                 dists.push(vec![(tok, 0.7), (alt, 0.3)]);
             }
         }
-        Ok(Proposal { drafts, dists })
+        Ok(Proposal {
+            drafts: Drafts::Host(drafts),
+            dists,
+        })
     }
 
     fn commit(
