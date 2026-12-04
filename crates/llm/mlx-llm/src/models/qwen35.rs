@@ -18,6 +18,7 @@
 //! a per-layer [`Qwen35Cache`]. RMSNorm weights follow the Qwen3-Next `(1 + weight)` convention.
 
 mod sensenova;
+use core_llm::qwen4::Qwen4Moe;
 use core_llm::sensenova_loop::SenseNovaLoop;
 use sensenova::RoutedBlock;
 use std::cell::Cell;
@@ -302,6 +303,17 @@ pub struct MoeParams {
     pub shared_expert_intermediate_size: i32,
 }
 
+/// Refuse Qwen4 by name. Its config belongs to this family, but [`Qwen35Model`] has none of its
+/// residual streams, sparse attention and lookup table yet (SW-7376).
+pub(crate) fn refuse_qwen4(config: &serde_json::Value) -> Result<()> {
+    match Qwen4Moe::from_config(config).map_err(Error::Unsupported)? {
+        None => Ok(()),
+        Some(_) => Err(Error::Unsupported(
+            "Qwen4 (`qwen4_moe`) is not supported by the MLX backend yet".into(),
+        )),
+    }
+}
+
 /// Parsed Qwen3.6 (`qwen3_5` / `qwen3_5_moe`) text-decoder configuration. Read from the nested
 /// `text_config` of the VLM wrapper (or the top-level config if not wrapped).
 #[derive(Clone, Debug)]
@@ -351,6 +363,7 @@ pub struct Qwen35Config {
 impl Qwen35Config {
     /// Parse from a `config.json` value, descending into `text_config` for the VLM wrapper.
     pub fn from_json(v: &serde_json::Value) -> Result<Self> {
+        refuse_qwen4(v)?;
         let sensenova_loop = SenseNovaLoop::from_config(v).map_err(Error::Config)?;
         let c = v.get("text_config").unwrap_or(v);
         let int = |k: &str| -> Option<i32> { c.get(k).and_then(|x| x.as_i64()).map(|x| x as i32) };

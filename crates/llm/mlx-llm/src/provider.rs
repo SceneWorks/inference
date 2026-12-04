@@ -31,6 +31,7 @@ use core_llm::{
     PREFIX_MULTIMODAL_BYPASS, PREFIX_PROPOSER_INCOMPATIBLE,
 };
 
+use core_llm::merged_frame_timestamps;
 use core_llm::DraftReport;
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
@@ -51,6 +52,7 @@ use crate::decode::{
 use crate::error::to_core;
 use crate::image::{Qwen35ImageProcessor, Qwen35Preprocess};
 use crate::models::gemma4_mm;
+use crate::models::qwen35::refuse_qwen4;
 use crate::models::{
     BlockDraftPrefixSnapshot, CausalLm, Gemma4Layout, Gemma4Mm, Gemma4MmConfig, Qwen35Cache,
     Qwen35Config, Qwen35Model, Qwen35VisionConfig, Qwen35VisionModel, VlmDecode,
@@ -924,27 +926,6 @@ fn substitute_gemma4_placeholders(messages: &[Message]) -> CoreResult<Vec<Messag
                 tool_calls: m.tool_calls.clone(),
             })
         })
-        .collect()
-}
-
-/// Compute the Qwen3-VL **merged per-frame timestamps** for a sampled video, mirroring
-/// `Qwen3VLProcessor._calculate_timestamps`. The vision encoder folds `temporal_patch_size` frames
-/// into one temporal patch, so the per-sample timestamps are padded up to a multiple of
-/// `temporal_patch_size` (repeating the last) and then **averaged within each temporal patch**,
-/// yielding one timestamp per emitted vision frame (`grid_t = padded / temporal_patch_size`). These
-/// are the `<{t:.1f} seconds>` values the Text–Timestamp-Alignment placeholder uses.
-fn merged_frame_timestamps(timestamps: &[f32], temporal_patch_size: usize) -> Vec<f32> {
-    let tps = temporal_patch_size.max(1);
-    let mut ts: Vec<f32> = timestamps.to_vec();
-    if ts.is_empty() {
-        return ts;
-    }
-    while !ts.len().is_multiple_of(tps) {
-        ts.push(*ts.last().unwrap());
-    }
-    (0..ts.len())
-        .step_by(tps)
-        .map(|i| (ts[i] + ts[i + tps - 1]) / 2.0)
         .collect()
 }
 
@@ -1909,6 +1890,9 @@ impl LlamaProvider {
         // SW-7099: a ModelOpt NVFP4 snapshot is refused by name before admission too — MLX loads
         // the tier converted from it, never its packed U8 codes as dense weights.
         modelopt_refusal(spec.source_path())?;
+        if let Some(config) = read_json(spec.source_path(), "config.json") {
+            refuse_qwen4(&config).map_err(to_core)?;
+        }
         // sc-24135: NVFP4 is refused by name before admission, so a memory refusal cannot mask it.
         let quant = spec.quantize.map(quant_spec).transpose()?;
         let validated_adapter = if spec.adapter.is_some() {
@@ -8791,7 +8775,9 @@ fn can_load_value(v: &serde_json::Value) -> bool {
     if v.get("vision_config").is_some() && crate::joycaption::can_load_value(v) {
         return false;
     }
-    Architecture::from_config(v).is_ok() && crate::sensenova_snapshot::tier(v).is_ok()
+    Architecture::from_config(v).is_ok()
+        && refuse_qwen4(v).is_ok()
+        && crate::sensenova_snapshot::tier(v).is_ok()
 }
 
 /// **Weightless** per-snapshot vision probe (sc-8077): does `mlx-llama` serve the snapshot at

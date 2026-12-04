@@ -129,6 +129,17 @@ impl ThinkingSegmenter {
         spans
     }
 
+    /// Feed the text that `token` decoded to, for a tokenizer that has dedicated marker tokens.
+    /// `structural` is [`Tokenizer::is_structural`](crate::Tokenizer::is_structural) of that token.
+    /// Text of any other token is emitted as it is, even when it spells a marker.
+    pub fn push_token(&mut self, delta: &str, structural: bool) -> Vec<ThinkingSpan> {
+        if structural {
+            return self.push(delta);
+        }
+        self.pending.push_str(delta);
+        self.flush()
+    }
+
     /// Take any held-back tail — text that looked like it might begin a marker but that generation
     /// ended before completing. Call once, when generation finishes. Returns at most one span (in
     /// the current channel); empty if nothing was held back.

@@ -29,8 +29,8 @@ pub struct RenderOptions<'a> {
     /// [`TextLlmRequest::enable_thinking_kwarg`](crate::TextLlmRequest::enable_thinking_kwarg).
     pub enable_thinking: Option<bool>,
     /// The `reasoning_effort` chat-template kwarg. `None` omits it, preserving the template's
-    /// default. Values are typed because Qwen3.8 explicitly rejects any spelling outside
-    /// `xhigh`, `medium`, and `low`.
+    /// default. Values are typed because a template rejects a spelling its model does not know:
+    /// Qwen3.8 takes `xhigh`, `medium` and `low`, Qwen4 takes `xhigh`, `high` and `low`.
     pub reasoning_effort: Option<ReasoningEffort>,
     /// The `preserve_thinking` chat-template kwarg. `None` omits it, preserving the template's
     /// default; Qwen3.8 defaults to retaining reasoning from assistant history.
@@ -89,7 +89,34 @@ impl<'a> RenderOptions<'a> {
     }
 }
 
-/// Renders a conversation into a single prompt string the tokenizer then encodes.
+/// One piece of a rendered prompt. Pieces are encoded separately, so no token spans two of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptSegment {
+    pub text: String,
+    /// Whether the tokenizer recognises control tokens in [`text`](Self::text). `false` for text
+    /// that came from a message: a control token spelled there is encoded as ordinary text.
+    pub control: bool,
+}
+
+impl PromptSegment {
+    /// Text of the chat format itself, where control tokens are recognised.
+    pub fn control(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            control: true,
+        }
+    }
+
+    /// Text from a message, where they are not.
+    pub fn data(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            control: false,
+        }
+    }
+}
+
+/// Renders a conversation into a prompt the tokenizer then encodes.
 pub trait ChatTemplate {
     /// Render `messages`. When `add_generation_prompt` is set, append the opening of an assistant
     /// turn so the model continues as the assistant.
@@ -101,6 +128,21 @@ pub trait ChatTemplate {
     /// into the Jinja context.
     fn render_with(&self, messages: &[Message], opts: &RenderOptions<'_>) -> Result<String> {
         self.render(messages, opts.add_generation_prompt)
+    }
+
+    /// Render into the pieces [`Tokenizer::encode_segments`](crate::Tokenizer::encode_segments)
+    /// encodes. The default is [`render_with`](ChatTemplate::render_with)'s whole prompt as one
+    /// piece with control tokens recognised, which encodes exactly as the string does. A template
+    /// whose format keeps message text apart ([`Qwen4ChatTemplate`](crate::qwen4::Qwen4ChatTemplate))
+    /// overrides it.
+    fn render_segments(
+        &self,
+        messages: &[Message],
+        opts: &RenderOptions<'_>,
+    ) -> Result<Vec<PromptSegment>> {
+        Ok(vec![PromptSegment::control(
+            self.render_with(messages, opts)?,
+        )])
     }
 }
 

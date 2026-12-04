@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use candle_core::{DType, Device, Tensor};
+use core_llm::merged_frame_timestamps;
 use core_llm::DraftReport;
 use core_llm::{
     AudioRef, BoundaryCandidates, Channel, ChatTemplate, CheckpointTelemetry, Constraint,
@@ -44,6 +45,7 @@ use crate::error::to_core;
 use crate::gguf::GgufCheckpoint;
 use crate::image::{Qwen35ImageProcessor, Qwen35Preprocess};
 use crate::models::gemma4_mm;
+use crate::models::qwen35::refuse_qwen4;
 use crate::models::{
     BlockDraftIdentity, BlockDraftPrefixSnapshot, CausalLm, Gemma4Layout, Gemma4Mm, Gemma4MmConfig,
     Qwen35Cache, Qwen35Config, Qwen35Model, Qwen35Mtp, Qwen35VisionConfig, Qwen35VisionModel,
@@ -981,27 +983,6 @@ fn model_dtype(model: &Decoder) -> DType {
         // Gemma 4 never dispatches to the Qwen3.6 hybrid; this arm exists so the helper is total.
         Decoder::Qwen35(m) => m.compute_dtype(),
     }
-}
-
-/// Compute the Qwen3-VL **merged per-frame timestamps** for a sampled video, mirroring
-/// `Qwen3VLProcessor._calculate_timestamps`. The vision encoder folds `temporal_patch_size` frames
-/// into one temporal patch, so the per-sample timestamps are padded up to a multiple of
-/// `temporal_patch_size` (repeating the last) and then **averaged within each temporal patch**,
-/// yielding one timestamp per emitted vision frame (`grid_t = padded / temporal_patch_size`). These
-/// are the `<{t:.1f} seconds>` values the Text–Timestamp-Alignment placeholder uses.
-fn merged_frame_timestamps(timestamps: &[f32], temporal_patch_size: usize) -> Vec<f32> {
-    let tps = temporal_patch_size.max(1);
-    let mut ts: Vec<f32> = timestamps.to_vec();
-    if ts.is_empty() {
-        return ts;
-    }
-    while !ts.len().is_multiple_of(tps) {
-        ts.push(*ts.last().unwrap());
-    }
-    (0..ts.len())
-        .step_by(tps)
-        .map(|i| (ts[i] + ts[i + tps - 1]) / 2.0)
-        .collect()
 }
 
 /// The Text–Timestamp-Alignment placeholder text for one video: per merged frame, a
@@ -1973,6 +1954,9 @@ impl LlamaProvider {
         let source_path = spec.source_path();
         if spec.projector_source.is_some() && !crate::gguf::is_gguf_file_path(source_path) {
             return Err(CoreError::Load("an external projector is only valid with a GGUF language checkpoint; safetensors vision must be embedded".into()));
+        }
+        if let Some(config) = read_json(source_path, "config.json") {
+            refuse_qwen4(&config).map_err(to_core)?;
         }
         // Pre-allocation LoRA contract gate (SW-7292 / SW-F382): validate base family, density,
         // PEFT configuration, layer mapping, and tensor digests before selecting devices or reading weights.

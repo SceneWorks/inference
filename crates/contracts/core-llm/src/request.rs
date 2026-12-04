@@ -4,15 +4,19 @@ use crate::cancel::CancelFlag;
 use crate::constraint::Constraint;
 use crate::message::Message;
 
-/// Qwen3.8 reasoning budgets accepted by its frozen official chat template.
+/// Reasoning budgets the official Qwen chat templates accept. Qwen3.8 takes `xhigh` (its default),
+/// `medium` and `low`; Qwen4 takes `xhigh`, `high` (its default) and `low`. Which of them a loaded
+/// model offers is [`reasoning_efforts`](crate::TextLlmCapabilities::reasoning_efforts), and its
+/// template refuses the others.
 ///
-/// The spellings deliberately match the template kwargs. Keeping this typed prevents callers from
-/// passing a value the model would otherwise reject only while rendering the prompt.
+/// The spellings deliberately match the template kwargs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReasoningEffort {
-    /// The template default and most thorough reasoning budget.
+    /// The most thorough reasoning budget.
     XHigh,
-    /// The template's middle reasoning budget (no extra budget instruction is injected).
+    /// Qwen4's default budget.
+    High,
+    /// Qwen3.8's middle reasoning budget (no extra budget instruction is injected).
     Medium,
     /// The brief, focused reasoning budget.
     Low,
@@ -23,6 +27,7 @@ impl ReasoningEffort {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::XHigh => "xhigh",
+            Self::High => "high",
             Self::Medium => "medium",
             Self::Low => "low",
         }
@@ -377,10 +382,11 @@ impl std::str::FromStr for ReasoningEffort {
     fn from_str(value: &str) -> crate::Result<Self> {
         match value {
             "xhigh" => Ok(Self::XHigh),
+            "high" => Ok(Self::High),
             "medium" => Ok(Self::Medium),
             "low" => Ok(Self::Low),
             unsupported => Err(crate::Error::InvalidRequest(format!(
-                "unsupported reasoning_effort `{unsupported}`; expected xhigh, medium, or low"
+                "unsupported reasoning_effort `{unsupported}`; expected xhigh, high, medium, or low"
             ))),
         }
     }
@@ -927,24 +933,23 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_effort_accepts_only_the_frozen_qwen38_values() {
+    fn reasoning_effort_accepts_only_the_template_spellings() {
         use std::str::FromStr;
 
-        assert_eq!(
-            ReasoningEffort::from_str("xhigh").unwrap(),
-            ReasoningEffort::XHigh
-        );
-        assert_eq!(
-            ReasoningEffort::from_str("medium").unwrap(),
-            ReasoningEffort::Medium
-        );
-        assert_eq!(
-            ReasoningEffort::from_str("low").unwrap(),
-            ReasoningEffort::Low
-        );
-        let err = ReasoningEffort::from_str("high").unwrap_err();
+        for effort in [
+            ReasoningEffort::XHigh,
+            ReasoningEffort::High,
+            ReasoningEffort::Medium,
+            ReasoningEffort::Low,
+        ] {
+            assert_eq!(ReasoningEffort::from_str(effort.as_str()).unwrap(), effort);
+        }
+        // Turning thinking off is `ThinkingMode::Disabled`, not an effort.
+        let err = ReasoningEffort::from_str("off").unwrap_err();
         assert!(matches!(err, crate::Error::InvalidRequest(_)));
-        assert!(err.to_string().contains("expected xhigh, medium, or low"));
+        assert!(err
+            .to_string()
+            .contains("expected xhigh, high, medium, or low"));
     }
 
     #[test]

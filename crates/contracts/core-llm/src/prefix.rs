@@ -624,7 +624,7 @@ pub fn render_prefix_boundary(
     date_string: Option<&str>,
 ) -> Option<usize> {
     let rendered = template
-        .render_with(
+        .render_segments(
             prefix_messages,
             &crate::template::RenderOptions {
                 add_generation_prompt: false,
@@ -636,7 +636,7 @@ pub fn render_prefix_boundary(
             },
         )
         .ok()?;
-    let ids = tokenizer.encode(&rendered, false).ok()?;
+    let ids = tokenizer.encode_segments(&rendered).ok()?;
     let len = ids.len();
     (len > 0 && len < prompt_ids.len() && ids.iter().zip(prompt_ids).all(|(&a, &b)| a as i32 == b))
         .then_some(len)
@@ -696,7 +696,7 @@ pub fn resolve_document_boundary(
                     "{prefix_str}{sentinel}{suffix_str}"
                 ))];
                 let rendered = template
-                    .render_with(
+                    .render_segments(
                         &modified,
                         &crate::template::RenderOptions {
                             add_generation_prompt: true,
@@ -708,7 +708,7 @@ pub fn resolve_document_boundary(
                         },
                     )
                     .ok()?;
-                tokenizer.encode(&rendered, false).ok()
+                tokenizer.encode_segments(&rendered).ok()
             };
             let ids_a = tokenize_with_sentinel('\u{E000}')?;
             let ids_b = tokenize_with_sentinel('\u{E001}')?;
