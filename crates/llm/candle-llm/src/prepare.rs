@@ -101,6 +101,9 @@ pub fn can_prepare(spec: &PrepareSpec) -> bool {
             spec.source.is_dir()
                 && spec.source.join("config.json").is_file()
                 && !has_foreign_vision_config(&spec.source.join("config.json"))
+                && (spec.quantize.is_none()
+                    || !read_json(&spec.source.join("config.json"))
+                        .is_ok_and(|config| crate::provider::is_qwen4(&config)))
         }
         Err(_) => false,
     }
@@ -169,12 +172,17 @@ fn is_remaining_matrix(cfg: &Qwen35Config, prefix: &str, key: &str) -> bool {
 fn prepare_hf(spec: &PrepareSpec, quantize_remaining: bool) -> Result<PrepareReport> {
     let src = &spec.source;
     let config_path = src.join("config.json");
-    let tokenizer_path = src.join("tokenizer.json");
     if !config_path.is_file() {
         return Err(Error::Unsupported(format!(
             "prepare: HF source {} has no config.json",
             src.display()
         )));
+    }
+    let mut config = read_json(&config_path)?;
+    let qwen4 = crate::provider::is_qwen4(&config);
+    let mut tokenizer_path = src.join("tokenizer.json");
+    if qwen4 && !tokenizer_path.is_file() {
+        tokenizer_path = src.join("tokenizer-compat/tokenizer.json");
     }
     if !tokenizer_path.is_file() {
         return Err(Error::Unsupported(format!(
@@ -188,7 +196,12 @@ fn prepare_hf(spec: &PrepareSpec, quantize_remaining: bool) -> Result<PrepareRep
             "prepare: a fully quantized tier needs a body format (Q4 or Q8)".into(),
         ));
     }
-    let mut config = read_json(&config_path)?;
+    if qwen4 && spec.quantize.is_some() {
+        return Err(Error::Unsupported(
+            "prepare: Qwen4 tiers are not prepared yet; load the original snapshot with `quantize`"
+                .into(),
+        ));
+    }
     let loop_model =
         core_llm::sensenova_loop::SenseNovaLoop::from_config(&config).map_err(Error::Config)?;
     if loop_model.is_some() {

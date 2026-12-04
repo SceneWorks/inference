@@ -51,6 +51,38 @@ pub(crate) fn read_safetensors_header(
     }
 }
 
+/// Bytes of the checkpoint file `path` that a weight load reads: all of it but the rows of a Qwen4
+/// lookup table, which stay in the file.
+pub(crate) fn loaded_file_bytes(path: &Path) -> std::io::Result<u64> {
+    let table: u64 = safetensors_header(path)
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| core_llm::qwen4::is_table_tensor(name))
+        .filter_map(|(_, entry)| {
+            let offsets = &entry["data_offsets"];
+            offsets[1].as_u64()?.checked_sub(offsets[0].as_u64()?)
+        })
+        .sum();
+    Ok(path.metadata()?.len().saturating_sub(table))
+}
+
+/// Whether `config` is a Qwen4 snapshot's.
+pub(crate) fn is_qwen4(config: &Value) -> bool {
+    matches!(Qwen4Moe::from_config(config), Ok(Some(_)))
+}
+
+/// [`core_llm::checkpoint_payload_bytes`] and [`core_llm::checkpoint_staging_bytes`] of a Qwen4
+/// snapshot, without its lookup table ([`loaded_file_bytes`]).
+pub(super) fn qwen4_checkpoint_bytes(dir: &Path) -> CoreResult<(u64, u64)> {
+    let mut bytes = (0u64, 0u64);
+    for shard in snapshot_shards(dir)? {
+        let read = loaded_file_bytes(&shard)
+            .map_err(|e| CoreError::Load(format!("checkpoint admission: {e}")))?;
+        bytes = (bytes.0.saturating_add(read), bytes.1.max(read));
+    }
+    Ok(bytes)
+}
+
 /// Conservative load bounds for the two independent allocation domains.
 ///
 /// Candle reads one safetensors shard into a host `Vec`, copies each tensor directly to CUDA at its
@@ -420,7 +452,7 @@ pub(super) fn snapshot_tensor_headers(dir: &Path) -> CoreResult<SnapshotTensors>
             ))
         };
         for (name, entry) in safetensors_header(&shard).ok_or_else(malformed)? {
-            if name == "__metadata__" {
+            if name == "__metadata__" || core_llm::qwen4::is_table_tensor(&name) {
                 continue;
             }
             let dtype = entry.get("dtype").and_then(Value::as_str);
