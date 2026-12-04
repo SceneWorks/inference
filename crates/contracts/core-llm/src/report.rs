@@ -350,23 +350,25 @@ pub struct DecodeReport {
     /// on a stop token, a stop string or a cancel (MLX pipelined decode, story sc-24439) — never
     /// emitted. `0` on a loop that does not look ahead (every Candle path).
     pub discarded_forwards: u64,
-    /// Where `auto`'s acceptance monitor demoted this request's proposer (sc-24446, E5): the
-    /// generated-token count when the first losing window
-    /// ([`ACCEPTANCE_PROBE_VERIFIES`](crate::ACCEPTANCE_PROBE_VERIFIES) verify steps) closed — its
-    /// measured gain below break-even, or, where timing could not decide, its acceptance below
-    /// the proposer's static threshold ([`AcceptanceMonitor`](crate::AcceptanceMonitor),
-    /// [`speculative_monitor`](Self::speculative_monitor)); every later token decoded without a
-    /// proposer — on MLX through the pipelined token-at-a-time loop.
-    /// [`proposer`](Self::proposer) and [`draft_tokens`](Self::draft_tokens) still name the
-    /// proposer that ran before it, and the plain steps after it are counted in
-    /// [`verify_steps`](Self::verify_steps) (one-token verify passes, as on every path). `None` when
-    /// nothing was demoted — always for `off` and for an explicit `{proposer, depth}` request.
+    /// Where `auto` stopped drafting for the rest of this request (sc-24446, E5; SW-7386): the
+    /// generated-token count at which the pause it ended in began, because the proposer lost to
+    /// plain decoding on its measured gain or, where timing could not decide, on its static
+    /// break-even ([`speculative_monitor`](Self::speculative_monitor)). Every later token decoded
+    /// plainly — on MLX through the pipelined token-at-a-time loop — but for the short tries of the
+    /// proposer that did not gain. An earlier pause, after which the request drafted again, is not
+    /// here: [`adaptive_speculative`](Self::adaptive_speculative)'s events name every pause, try
+    /// and return. [`proposer`](Self::proposer) and [`draft_tokens`](Self::draft_tokens) still name
+    /// the proposer that ran, and the plain steps of a pause are counted in
+    /// [`verify_steps`](Self::verify_steps) (one-token verify passes, as on every path). `None`
+    /// when the request ended drafting — always for `off` and for an explicit `{proposer, depth}`
+    /// request.
     pub speculative_demoted_at: Option<u64>,
-    /// The last window `auto`'s acceptance monitor judged — the demoting one when
+    /// The last window `auto` judged — the one that paused drafting when
     /// [`speculative_demoted_at`](Self::speculative_demoted_at) is set (sc-24446): its acceptance,
     /// its timed steps' wall time, the request's measured plain-step cost and what decided it
     /// ([`MonitorDecision`](crate::MonitorDecision)), so a campaign row can check the decision.
-    /// `None` when no monitor ran or the request ended before its first window.
+    /// [`demoted`](crate::MonitorDecision::demoted) is cleared when drafting resumes. `None` when
+    /// no monitor ran or the request ended before its first window.
     pub speculative_monitor: Option<crate::MonitorDecision>,
     /// Leading prompt tokens whose cache state came from the cross-turn prefix cache instead of a
     /// prefill forward (story sc-24437): the prefill ran only the prompt past them. `0` on a miss,
@@ -447,8 +449,9 @@ impl DecodeReport {
     /// The realized mean accepted length: draft tokens accepted per verification pass
     /// (`accepted_tokens / verify_steps`), or `None` when no proposer ran or no verify step did.
     /// Each verify step also commits one target-chosen token, so tokens per verify step is this
-    /// plus one. On a request `auto` demoted ([`speculative_demoted_at`](Self::speculative_demoted_at))
-    /// the denominator includes the plain steps after the demotion.
+    /// plus one. On a request whose drafting `auto` paused
+    /// ([`adaptive_speculative`](Self::adaptive_speculative)) the denominator includes the plain
+    /// steps of the pause.
     pub fn mean_accepted_length(&self) -> Option<f64> {
         (self.proposer != ProposerKind::None && self.verify_steps > 0)
             .then(|| self.accepted_tokens as f64 / self.verify_steps as f64)

@@ -1781,7 +1781,7 @@ impl BenchStats {
 /// | `timing_source` | `backend` or `wall` |
 /// | `target_forwards`, `prefill_forwards`, `verify_steps`, `replay_forwards`, `discarded_forwards` | [`DecodeReport`] forward counts |
 /// | `proposed_tokens`, `accepted_tokens`, `mean_accepted_length` | draft accounting ([`DecodeReport::mean_accepted_length`]) |
-/// | `speculative_demoted_at` | tokens generated when `auto` demoted the proposer ([`DecodeReport::speculative_demoted_at`]); `null` when it was not |
+/// | `speculative_demoted_at` | tokens generated when `auto` stopped drafting for the rest of the request ([`DecodeReport::speculative_demoted_at`]); `null` when the request ended drafting |
 /// | `speculative_monitor` | the last window `auto`'s monitor judged ([`DecodeReport::speculative_monitor`]): `{"window", "basis", "demoted", "verifies", "accepted", "mean_accepted_length", "timed_steps", "plain_step_ms", "verify_step_ms", "verify_cost_ratio", "gain"}` (`plain_step_ms` … `gain` `null` when not measured); `null` when no window was judged |
 /// | `prefix_cache` | `{"path", "reason"}` — [`DecodeReport::prefix_cache`] |
 /// | `prefix_hit_tokens` | prompt tokens restored from the prefix cache |
