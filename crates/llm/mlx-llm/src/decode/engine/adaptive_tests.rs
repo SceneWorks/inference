@@ -5,7 +5,7 @@
 //! to verify:
 //! - AC1: Cost-aware depth adaptation within advertised/provisioned bounds, bounded mid-request
 //!   proposer switching (`Mtp <-> PromptLookup -> Plain`), catch-up continuity, pipelined plain
-//!   handoff on demotion, and anti-oscillation.
+//!   handoff on a pause, drafting again after it, and anti-oscillation.
 //! - AC2: Exact greedy parity and exact stochastic acceptance through rejection, penalties,
 //!   rewindable constraints, stop tokens, caller stop, cancellation, and prefix-cache resume.
 //! - AC3: Structured [`AdaptiveSpeculativeReport`] telemetry for adaptive runs, stayed-plain runs,
@@ -91,6 +91,10 @@ struct ScriptedTarget {
     last_provisioned_width: Cell<usize>,
     supports_tree: bool,
     tree_forwards: Cell<u64>,
+    /// Each forward's tokens, and the thread's read-backs before it.
+    forwarded: RefCell<Vec<(usize, u64)>>,
+    /// The position and the first token of each forward over drafts.
+    anchors: RefCell<Vec<(usize, i32)>>,
 }
 
 impl ScriptedTarget {
@@ -109,6 +113,8 @@ impl ScriptedTarget {
             last_provisioned_width: Cell::new(0),
             supports_tree: false,
             tree_forwards: Cell::new(0),
+            forwarded: RefCell::new(Vec::new()),
+            anchors: RefCell::new(Vec::new()),
         }
     }
 
@@ -162,9 +168,13 @@ impl SpeculativeTarget for ScriptedTarget {
         let call = self.forwards.get() + 1;
         self.forwards.set(call);
         let n = ids.shape()[1] as usize;
+        let reads = crate::primitives::sampler::host_transfers().reads;
+        self.forwarded.borrow_mut().push((n, reads));
         let start = cache.len as usize;
         let is_prefill = start == 0 && n == self.prompt_len;
         if !is_prefill && n > 1 {
+            MlxExecPolicy::new().materialize(ids)?;
+            self.anchors.borrow_mut().push((start, ids.as_slice()[0]));
             let provisioned = self.last_provisioned_width.get();
             if provisioned > 0 {
                 assert!(
@@ -1902,5 +1912,480 @@ fn adaptive_tree_sizing_updates_budget_on_mlx_engine() {
         )),
         "expected TreeDecreased/TreeDisabled adaptive event: {:?}",
         adaptive.events
+    );
+}
+
+/// A proposer with state of `kind` (`Mtp` or `BlockDraft`) that panics when the engine lets that
+/// state fall behind or feeds a token twice, and drafts right tokens only inside `right`.
+struct StatefulProposer {
+    kind: ProposerKind,
+    vocab: usize,
+    prompt_len: usize,
+    expected: Vec<i32>,
+    right: Vec<std::ops::Range<usize>>,
+    /// The tokens whose positions the state holds.
+    fed: Vec<i32>,
+    proposed: bool,
+    /// The generated length at each proposal, and the number of accepted drafts of its step.
+    steps: Vec<(usize, usize)>,
+    /// The most tokens one hand-over carried.
+    largest: usize,
+}
+
+impl StatefulProposer {
+    fn feed(&mut self, tokens: &[i32], rows: Option<&Array>, first_row: i32) -> Result<()> {
+        let rows = rows.expect("hidden rows");
+        MlxExecPolicy::new().materialize(rows)?;
+        let rows = rows.as_slice::<f32>();
+        let expected: Vec<f32> = (0..tokens.len())
+            .map(|i| (first_row + i as i32) as f32)
+            .collect();
+        assert_eq!(rows, &expected[..], "each token comes with its row");
+        self.fed.extend_from_slice(tokens);
+        self.largest = self.largest.max(tokens.len());
+        Ok(())
+    }
+}
+
+impl Proposer<ScriptedTarget> for StatefulProposer {
+    fn kind(&self) -> ProposerKind {
+        self.kind
+    }
+
+    fn wants_hidden(&self) -> bool {
+        true
+    }
+
+    fn warm(
+        &mut self,
+        _: &ScriptedTarget,
+        prompt: &[i32],
+        _: Option<&Array>,
+    ) -> Result<Option<Array>> {
+        self.fed = prompt.to_vec();
+        Ok(None)
+    }
+
+    fn propose(
+        &mut self,
+        _: &ScriptedTarget,
+        ctx: &ProposeContext<'_>,
+        _: &mut DraftSampler<'_, '_>,
+    ) -> Result<Proposal> {
+        assert_eq!(
+            self.fed,
+            ctx.history[..ctx.position as usize],
+            "the state holds every token before the anchor"
+        );
+        self.proposed = true;
+        let at = ctx.history.len() - self.prompt_len;
+        self.steps.push((at, 0));
+        let drafts: Vec<i32> = (at..at + ctx.max_drafts)
+            .map(|i| {
+                let token = self.expected.get(i).copied().unwrap_or(0);
+                let wrong = !self.right.iter().any(|r| r.contains(&i));
+                (token + i32::from(wrong)) % self.vocab as i32
+            })
+            .collect();
+        Ok(Proposal {
+            drafts: match self.kind {
+                // As the real ones do: the engine puts them after the token it has on the device.
+                ProposerKind::BlockDraft => Drafts::Device(input_ids(&drafts)),
+                _ => Drafts::Host(drafts),
+            },
+            ..Proposal::default()
+        })
+    }
+
+    fn commit(
+        &mut self,
+        _: &ScriptedTarget,
+        cur: i32,
+        accepted: &[i32],
+        rows: Option<&Array>,
+        position: i32,
+    ) -> Result<()> {
+        let proposed = std::mem::take(&mut self.proposed);
+        if proposed {
+            self.steps.last_mut().unwrap().1 = accepted.len();
+        }
+        let tokens: Vec<i32> = [&[cur], accepted].concat();
+        if self.kind == ProposerKind::BlockDraft {
+            assert_eq!(position - 1, self.fed.len() as i32);
+            self.feed(&tokens, rows, position - 1)?;
+        } else if proposed {
+            self.fed.extend_from_slice(&tokens);
+        }
+        Ok(())
+    }
+
+    fn catch_up(
+        &mut self,
+        _: &ScriptedTarget,
+        tokens: &[i32],
+        rows: Option<&Array>,
+        position: i32,
+    ) -> Result<()> {
+        assert_eq!(self.kind, ProposerKind::Mtp);
+        assert_eq!(position, self.fed.len() as i32);
+        self.feed(tokens, rows, position - 1)
+    }
+}
+
+/// A draft model that knows the target's text: right inside `right`, and panicking on a token
+/// that is neither the text's next one nor a draft following the token it was fed before.
+struct TextDraft {
+    vocab: usize,
+    text: Vec<i32>,
+    prompt_len: usize,
+    right: Vec<std::ops::Range<usize>>,
+    /// Where the last forward ended.
+    drafted_to: Cell<usize>,
+    /// The longest replay.
+    largest: Cell<usize>,
+}
+
+impl SpeculativeTarget for TextDraft {
+    type Cache = MockCache;
+    type Rollback = MockRollback;
+
+    fn new_cache(&self) -> MockCache {
+        MockCache { len: 0 }
+    }
+
+    fn cache_len(&self, cache: &MockCache) -> i32 {
+        cache.len
+    }
+
+    fn rollback(&self, width: usize) -> MockRollback {
+        MockRollback {
+            provisioned_width: width,
+            armed: false,
+        }
+    }
+
+    fn forward(
+        &self,
+        cache: &mut MockCache,
+        ids: &Array,
+        _: i32,
+        _: LogitsScope,
+        _: bool,
+    ) -> Result<TargetOutput> {
+        let start = cache.len as usize;
+        let tokens = read_i32_array(ids)?;
+        let end = start + tokens.len();
+        let text = self.text.get(start..end);
+        assert!(
+            text == Some(&tokens[..]) || (tokens.len() == 1 && self.drafted_to.get() == start),
+            "position {start} is fed {tokens:?}, the text holds {text:?}"
+        );
+        if start > 0 {
+            self.largest.set(self.largest.get().max(tokens.len()));
+        }
+        cache.len = end as i32;
+        let next = self.text.get(end).copied().unwrap_or(0);
+        let at = end - self.prompt_len;
+        let wrong = !self.right.iter().any(|r| r.contains(&at));
+        self.drafted_to.set(end);
+        let mut row = vec![-2.0f32; self.vocab];
+        row[(next + i32::from(wrong)) as usize % self.vocab] = 4.5;
+        Ok(TargetOutput {
+            logits: Array::from_slice(&row, &[1, self.vocab as i32]),
+            hidden: None,
+        })
+    }
+
+    fn attention_label(&self) -> &'static str {
+        "mock"
+    }
+}
+
+/// SW-7386: a proposer that stops working is paused, tried again and kept once it works, and the
+/// output is the plain loop's throughout: with a rejected draft just before the pause, on a reused
+/// prefix, and under a JSON constraint whose forced tokens jump ahead. The plain stretches of an
+/// unconstrained run stay pipelined, with one read-back per token. The proposer's state is
+/// current at every proposal, the engine hands it the paused stretch in bounded pieces, and the
+/// report ends with the proposer drafting.
+#[test]
+fn a_paused_proposer_drafts_again_with_the_plain_output() {
+    let keys: Vec<String> = (0..60).map(|i| format!("k{i}")).collect();
+    let json = core_llm::Constraint::JsonSchema(
+        core_llm::JsonSchema::compile(&serde_json::json!({
+            "type": "object",
+            "properties": keys
+                .iter()
+                .map(|key| (key.clone(), serde_json::json!({"type": "string"})))
+                .collect::<serde_json::Map<_, _>>(),
+            "required": keys,
+            "additionalProperties": false
+        }))
+        .unwrap(),
+    );
+    let table = core_llm::ConstraintDecodeTable {
+        pieces: ('a'..='i')
+            .map(|letter| letter.to_string())
+            .chain(["\",", "{", "\"}", ""].map(str::to_string))
+            .chain(keys.iter().map(|key| format!("\"{key}\":\"")))
+            .collect(),
+        special: std::collections::HashSet::from([12u32]),
+    };
+    for kind in [
+        ProposerKind::Mtp,
+        ProposerKind::BlockDraft,
+        ProposerKind::DraftModel,
+    ] {
+        for (prefilled, constrained, lookup) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            let case = format!("{kind:?}, {prefilled}, {constrained}, {lookup}");
+            let right = [0..60, if lookup { 300 } else { 260 }..460];
+            let vocab = if constrained { table.pieces.len() } else { 512 };
+            // Text that never repeats, or pseudo-random wishes the constraint turns into JSON; for
+            // lookup a stretch that repeats the prompt, then one that only starts to.
+            let sequence: Vec<i32> = (0..460u32)
+                .map(|i| match i {
+                    _ if constrained => (i.wrapping_mul(2_654_435_761) >> 16) % 12,
+                    60..140 if lookup => i % 10,
+                    140..300 if lookup && i % 2 == 0 => 0,
+                    _ => 20 + i,
+                })
+                .map(|token| token as i32)
+                .collect();
+            let prompt: Vec<i32> = (0..10).collect();
+            let mask = || crate::decode::engine::tests::RewindableJson::new(&json, &table, 12);
+            let clock = Rc::new(FakeClock::default());
+            let mut target = ScriptedTarget::new(vocab, prompt.len(), sequence, clock.clone());
+            // So dear that a failed try is followed by a wait longer than one hand-over.
+            target.verify_extra_per_draft = Duration::from_millis(8);
+            fn decode<P: Proposer<ScriptedTarget>>(
+                target: &ScriptedTarget,
+                proposer: &mut P,
+                prompt: &[i32],
+                prefilled: bool,
+                mask: Option<&mut dyn RewindableConstraintMask>,
+                plan: Option<AutoSpeculativePlan>,
+            ) -> SpeculativeRun {
+                let mut cache = target.new_cache();
+                let start = if prefilled {
+                    let ids = input_ids(prompt);
+                    let out = target
+                        .forward(&mut cache, &ids, 0, LogitsScope::Last, true)
+                        .unwrap();
+                    SpeculativePrompt::Prefilled {
+                        cache: &mut cache,
+                        logits: out.logits,
+                        hidden: out.hidden,
+                        history: prompt,
+                        position_delta: 0,
+                    }
+                } else {
+                    SpeculativePrompt::Tokens(prompt)
+                };
+                target.forwarded.borrow_mut().clear();
+                target.anchors.borrow_mut().clear();
+                with_decode_clock(Some(target.clock.clone()), || {
+                    generate_speculative(
+                        target,
+                        proposer,
+                        start,
+                        &greedy_config(target.sequence.len()),
+                        if plan.is_some() { 3 } else { 0 },
+                        &CancelFlag::new(),
+                        &mut |_| {},
+                        EngineOptions {
+                            constraint: mask,
+                            speculative_mode: Speculative::Auto,
+                            adaptive_plan: plan,
+                            provisioned_max_depth: Some(3),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .unwrap()
+            }
+            macro_rules! decode {
+                ($proposer:expr, $plan:expr) => {{
+                    let mut mask = constrained.then(mask);
+                    decode(
+                        &target,
+                        $proposer,
+                        &prompt,
+                        prefilled,
+                        mask.as_mut()
+                            .map(|m| m as &mut dyn RewindableConstraintMask),
+                        $plan,
+                    )
+                }};
+            }
+            let plain = decode!(&mut NoProposer, None).output.tokens;
+            let mut plan = mtp_and_lookup_plan(3, 3);
+            plan.candidates[0].proposer = kind;
+            plan.candidates[1].recommended_depth = 3;
+            plan.candidates[1].max_depth = 3;
+            if !lookup {
+                plan.candidates.remove(1);
+            }
+            let (run, largest) = if kind == ProposerKind::DraftModel {
+                let draft = TextDraft {
+                    vocab,
+                    text: [&prompt[..], &plain[..]].concat(),
+                    prompt_len: prompt.len(),
+                    right: right.to_vec(),
+                    drafted_to: Cell::new(0),
+                    largest: Cell::new(0),
+                };
+                let mut proposer = crate::decode::proposers::DraftModelProposer::new(&draft, 3);
+                (decode!(&mut proposer, Some(plan)), draft.largest.get())
+            } else {
+                let mut proposer = StatefulProposer {
+                    kind,
+                    vocab,
+                    prompt_len: prompt.len(),
+                    expected: plain.clone(),
+                    right: right.to_vec(),
+                    fed: Vec::new(),
+                    proposed: false,
+                    steps: Vec::new(),
+                    largest: 0,
+                };
+                let run = decode!(&mut proposer, Some(plan));
+                // The step before the first gap in the proposals had its drafts rejected.
+                let gap = proposer
+                    .steps
+                    .windows(2)
+                    .find(|w| w[1].0 > w[0].0 + w[0].1 + 8)
+                    .unwrap_or_else(|| panic!("{case}: no pause in {:?}", proposer.steps));
+                assert!(lookup || gap[0].1 == 0, "{case}");
+                (run, proposer.largest)
+            };
+            assert_eq!(run.output.tokens, plain, "{case}");
+            assert_eq!(run.stats.forwards, 1 + run.stats.verify_steps, "{case}");
+            for &(at, token) in target.anchors.borrow().iter() {
+                assert_eq!(token, plain[at - prompt.len()], "{case}: drafts after {at}");
+            }
+            // A draft model takes longer pieces, so its one is the whole wait.
+            let most = match kind {
+                ProposerKind::DraftModel => MAX_DRAFT_CATCHUP_TOKENS,
+                _ => MAX_MTP_CATCHUP_TOKENS + 8,
+            };
+            assert!(
+                (MAX_MTP_CATCHUP_TOKENS..most).contains(&largest),
+                "{case}: {largest} tokens handed over at once"
+            );
+            let forwarded = target.forwarded.borrow();
+            let single = forwarded.iter().filter(|&&(n, _)| n == 1).count();
+            let probe = core_llm::PLAIN_PROBE_MAX_STEPS as usize;
+            if constrained {
+                assert_eq!(run.stats.pipelined, 0, "{case}");
+            } else {
+                // Each stretch starts with one step that nothing is enqueued ahead of, and a lookup
+                // that finds nothing to draft takes some more.
+                let alone = single - probe - run.stats.pipelined;
+                assert!((1..8).contains(&alone) || lookup, "{case}: {alone}");
+                assert!(run.stats.pipelined > 100, "{case}: {:?}", run.stats);
+                for pair in forwarded.windows(2) {
+                    assert!(
+                        pair[1].1 - pair[0].1 <= 1 || pair[0].0 > 1 || pair[1].0 > 1,
+                        "{case}: more than one read-back between plain steps: {forwarded:?}"
+                    );
+                }
+            }
+            let report = &run.report;
+            assert_eq!(report.speculative_demoted_at, None, "{case}");
+            assert!(!report.speculative_monitor.unwrap().demoted, "{case}");
+            let adaptive = report.adaptive_speculative.as_ref().unwrap();
+            assert_eq!(adaptive.final_proposer, kind, "{case}");
+            assert_eq!(
+                lookup,
+                adaptive
+                    .events
+                    .iter()
+                    .any(|e| e.to_proposer == ProposerKind::PromptLookup),
+                "{case}"
+            );
+            let paused = adaptive
+                .events
+                .iter()
+                .position(|e| e.kind == AdaptiveEventKind::FallbackToPlain)
+                .unwrap_or_else(|| panic!("{case}: no pause in {:?}", adaptive.events));
+            assert!(
+                adaptive.events[paused..].iter().any(|e| {
+                    e.kind == AdaptiveEventKind::ProposerSwitched
+                        && e.from_proposer == ProposerKind::None
+                        && e.to_proposer == kind
+                }),
+                "{case}: {:?}",
+                adaptive.events
+            );
+        }
+    }
+}
+
+/// SW-7386: prompt lookup costs nothing to compare with the text while it is paused, so it drafts
+/// again soon after the text starts to repeat the prompt.
+#[test]
+fn a_paused_lookup_drafts_again_once_the_text_repeats() {
+    let prompt: Vec<i32> = (10..26).collect();
+    // Every third token starts a match the next token breaks, then the prompt repeats.
+    let mut sequence: Vec<i32> = (0..120)
+        .map(|i| if i % 3 == 0 { 10 } else { 100 + i })
+        .collect();
+    let repeats_at = sequence.len();
+    sequence.extend((0..120).map(|i| prompt[i % prompt.len()]));
+    let clock = Rc::new(FakeClock::default());
+    let mut target = ScriptedTarget::new(256, prompt.len(), sequence.clone(), clock.clone());
+    target.verify_extra_per_draft = Duration::from_millis(2);
+    let run = with_decode_clock(Some(clock), || {
+        generate_speculative(
+            &target,
+            &mut crate::decode::proposers::NgramProposer::default(),
+            SpeculativePrompt::Tokens(&prompt),
+            &greedy_config(sequence.len()),
+            4,
+            &CancelFlag::new(),
+            &mut |_| {},
+            EngineOptions {
+                speculative_mode: Speculative::Auto,
+                adaptive_plan: Some(AutoSpeculativePlan {
+                    candidates: vec![
+                        AutoCandidate {
+                            proposer: ProposerKind::PromptLookup,
+                            recommended_depth: 4,
+                            max_depth: 6,
+                        },
+                        AutoCandidate::plain(),
+                    ],
+                    fallbacks: Vec::new(),
+                }),
+                provisioned_max_depth: Some(6),
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(run.output.tokens, sequence);
+    let report = &run.report;
+    assert_eq!(report.speculative_demoted_at, None);
+    let adaptive = report.adaptive_speculative.as_ref().unwrap();
+    let at = |kind: AdaptiveEventKind| {
+        let event = adaptive.events.iter().find(|e| e.kind == kind);
+        event.unwrap_or_else(|| panic!("no {kind:?} in {:?}", adaptive.events))
+    };
+    let paused = at(AdaptiveEventKind::FallbackToPlain).token_offset as usize;
+    let resumed = at(AdaptiveEventKind::ProposerSwitched).token_offset as usize;
+    assert!(paused < 60, "paused at {paused}");
+    assert!(
+        (repeats_at..repeats_at + 40).contains(&resumed),
+        "resumed at {resumed}"
+    );
+    assert!(
+        run.stats.verify_steps < sequence.len() - 60,
+        "{:?}",
+        run.stats
     );
 }

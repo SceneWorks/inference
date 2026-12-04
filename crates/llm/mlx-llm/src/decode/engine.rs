@@ -1669,7 +1669,9 @@ pub trait Proposer<T: SpeculativeTarget + ?Sized> {
 
     /// The verify outcome: `accepted` is the accepted draft prefix; `kept_hidden` the target's
     /// hidden rows `[1, 1 + accepted.len(), hidden]` for `[cur, accepted…]` when
-    /// [`wants_hidden`](Self::wants_hidden); `position` the RoPE position of `accepted[0]`.
+    /// [`wants_hidden`](Self::wants_hidden); `position` the RoPE position of `accepted[0]`. A block
+    /// draft is also handed the steps the target ran without a proposal this way, many at once, as
+    /// one accepted run.
     fn commit(
         &mut self,
         target: &T,
@@ -1679,15 +1681,16 @@ pub trait Proposer<T: SpeculativeTarget + ?Sized> {
         position: i32,
     ) -> Result<()>;
 
-    /// Bring the proposer up to date with steps the target ran **without** a proposal — the
-    /// plain probe `auto`'s timed acceptance monitor runs before the first proposal (sc-24446,
-    /// [`core_llm::AcceptanceMonitor::probing`]) or an inactive `prompt_lookup` stretch under
-    /// adaptive `auto` (SW-7237): `tokens` were fed at RoPE positions `position..`, each paired
-    /// with its predecessor's target hidden row in `preceding_hidden` (`[1, tokens.len(), hidden]`,
-    /// when [`wants_hidden`](Self::wants_hidden)). Called once, before the next
-    /// [`propose`](Self::propose), inside the engine's `switch_overhead_ns` timing seam. The
-    /// default does nothing — right for a proposer whose state is the history alone (n-gram) or
-    /// that [`commit`](Self::commit) advances on a step without a proposal (a block draft);
+    /// Bring the proposer up to date with steps the target ran **without** a proposal — the plain
+    /// probe `auto`'s timed acceptance monitor runs before the first proposal (sc-24446,
+    /// [`core_llm::AcceptanceMonitor::probing`]), an inactive `prompt_lookup` stretch under
+    /// adaptive `auto` (SW-7237), or a pause of drafting (SW-7386): `tokens` were fed at RoPE
+    /// positions `position..`, each paired with its predecessor's target hidden row in
+    /// `preceding_hidden` (`[1, tokens.len(), hidden]`, when [`wants_hidden`](Self::wants_hidden)).
+    /// Called before the next [`propose`](Self::propose), and during a long stretch each time the
+    /// backlog is full, inside the engine's `switch_overhead_ns` timing seam. The default does
+    /// nothing — right for a proposer whose state is the history alone (n-gram) or that gets those
+    /// steps through [`commit`](Self::commit) (a block draft);
     /// [`MtpProposer`](super::proposers::MtpProposer) and
     /// [`DraftModelProposer`](super::proposers::DraftModelProposer) replay their inactive backlog
     /// here so catch-up cost is charged as switching overhead.
@@ -1779,9 +1782,9 @@ pub struct EngineOptions<'a, 'c> {
     pub pipelining: Pipelining,
     /// The request's speculative option (sc-24446). [`Speculative::Auto`] runs under `auto`'s
     /// acceptance monitor ([`core_llm::AcceptanceMonitor::for_request`], against the plain loop this run
-    /// would fall back to — pipelined or not), which demotes a proposer that is not paying for
-    /// itself to token-at-a-time decoding (see [`generate_speculative`]); any other option — an
-    /// explicit proposer, `off`, the default — runs the proposer to the end.
+    /// would fall back to — pipelined or not), which pauses a proposer that is not paying for
+    /// itself and decodes token at a time until it does (see [`generate_speculative`]); any other
+    /// option — an explicit proposer, `off`, the default — runs the proposer to the end.
     pub speculative_mode: Speculative,
     /// Candidate rows per tree verify pass (feature SW-F328); `0` (the default) verifies
     /// linearly. A target that cannot verify a tree on its cache
@@ -1891,7 +1894,7 @@ impl SpeculativeRun {
 /// constrained run is not pipelined either: its draws read the host history / grammar that the
 /// unread token would advance.
 ///
-/// ## Demotion (sc-24446)
+/// ## Pausing (sc-24446, SW-7386)
 /// Under `auto` ([`EngineOptions::speculative_mode`]), timed by this thread's
 /// [`decode_clock`](core_llm::decode_clock) (the wall clock), the run first takes a short plain
 /// probe — [`PLAIN_PROBE_MAX_STEPS`](core_llm::PLAIN_PROBE_MAX_STEPS) steps without a proposal,
@@ -1899,13 +1902,15 @@ impl SpeculativeRun {
 /// [`ACCEPTANCE_PROBE_VERIFIES`](core_llm::ACCEPTANCE_PROBE_VERIFIES) verify steps decides
 /// whether the proposer is paying for itself: on the window's measured gain against the
 /// request's own plain-step cost, or its static break-even where timing cannot decide (and, on
-/// the pipelined path, which the probe cannot time, on either). At the first losing window the
-/// run is **demoted**: no further step proposes, asks for hidden rows or commits to the proposer,
-/// and — where the draws allow pipelining — the rest of the run is handed to the pipelined
-/// token-at-a-time loop (otherwise it continues as unpipelined single-token verify steps). The
-/// output is unchanged: a step without drafts is the plain loop's draw.
-/// [`DecodeReport::speculative_demoted_at`] and [`DecodeReport::speculative_monitor`] record where
-/// and on what.
+/// the pipelined path, which the probe cannot time, on either). A losing one **pauses** drafting:
+/// where the draws allow pipelining the run goes on in the pipelined token-at-a-time loop, and
+/// otherwise as unpipelined single-token verify steps. Both keep the hidden rows a proposer needs,
+/// without reading them back, and hand them to it in pieces of at most [`MAX_MTP_CATCHUP_TOKENS`]
+/// tokens (a draft model [`MAX_DRAFT_CATCHUP_TOKENS`]) and before it drafts again, which the
+/// controller decides ([`AdaptiveSpeculativeController::observe_plain`]). The output is unchanged:
+/// a step without drafts is the plain loop's draw. [`DecodeReport::speculative_demoted_at`] and
+/// [`DecodeReport::speculative_monitor`] record where the run paused for good and on what, and
+/// [`DecodeReport::adaptive_speculative`] every pause and return.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_speculative<T, P>(
     target: &T,
@@ -2164,7 +2169,7 @@ where
     let first = draw_packed(&logits, &history, sampler, constraint.as_deref_mut())?;
     // Whether the token-at-a-time steps may pipeline: the draws are device-resident and
     // independent of the host. A run with no proposer pipelines from token 0; a speculative run
-    // `auto` demotes hands its remaining plain steps to the same loop.
+    // `auto` pauses hands its plain steps to the same loop.
     if can_pipeline && kind == ProposerKind::None && !wants_hidden {
         record_phase_step(
             &mut stats.phase_timings,
@@ -2177,7 +2182,7 @@ where
         }
         drop(warm);
         drop(prompt_hidden);
-        finish = pipelined_steps(
+        let end = pipelined_steps::<T, P>(
             target,
             cache,
             position_delta,
@@ -2189,6 +2194,7 @@ where
                 stats: &mut stats,
                 release: &mut BufferRelease::new(),
             },
+            None,
             config,
             &mut *sampler,
             should_stop,
@@ -2197,6 +2203,9 @@ where
             clock.as_deref(),
             on_event,
         )?;
+        if let PlainEnd::Finished(reason) = end {
+            finish = reason;
+        }
         let mut run = finished(
             generated,
             finish,
@@ -2268,7 +2277,7 @@ where
     let mut lookup_proposer = crate::decode::proposers::NgramProposer::default();
     let mut probed: Vec<(i32, Option<Array>)> = Vec::new();
     let mut probe_position = 0i32;
-    let mut demoted = controller.is_demoted();
+    let demoted = controller.is_demoted();
     let elapsed_ns =
         |start: Option<std::time::Duration>| -> u64 { clock_elapsed_ns(clock.as_deref(), start) };
     'outer: while generated.len() < config.max_new_tokens && finish != FinishReason::Stopped {
@@ -2278,6 +2287,61 @@ where
         }
         let step_plan = controller.next_step();
         let probing = step_plan.probing_plain;
+        let paused = step_plan.paused;
+        if paused && can_pipeline {
+            // Hand the pause to the pipelined loop: one plain step feeds `cur` (committed, emitted,
+            // not yet in the cache) and draws the next token, which the loop then dispatches,
+            // enqueues ahead of and reads back like any pipelined token.
+            let handoff_clock = clock.as_ref().map(|c| c.now());
+            let position = target.cache_len(cache) + position_delta;
+            let out =
+                target.forward(cache, &cur_input, position, LogitsScope::Last, wants_hidden)?;
+            stats.forwards += 1;
+            stats.verify_steps += 1;
+            let next = sampler.sample(&out.logits, &history, None)?;
+            record_phase_step(&mut stats.phase_timings, elapsed_ns(handoff_clock), 0, 0);
+            let mut waiting = PausedProposer {
+                controller: &mut controller,
+                proposer: &mut *proposer,
+                previous_hidden: &mut previous_hidden,
+                probed: &mut probed,
+                probe_position: &mut probe_position,
+            };
+            waiting.fed(target, cur, out.hidden, position)?;
+            drop(out.logits);
+            let end = pipelined_steps(
+                target,
+                cache,
+                position_delta,
+                next,
+                None,
+                PlainState {
+                    history: &mut history,
+                    generated: &mut generated,
+                    stats: &mut stats,
+                    release: &mut release,
+                },
+                Some(waiting),
+                config,
+                &mut *sampler,
+                should_stop,
+                delivered,
+                cancel,
+                clock.as_deref(),
+                on_event,
+            )?;
+            match end {
+                PlainEnd::Finished(reason) => {
+                    finish = reason;
+                    break;
+                }
+                PlainEnd::Draft { token, input } => {
+                    cur = token;
+                    cur_input = input;
+                    continue;
+                }
+            }
+        }
         let use_lookup = !demoted
             && !probing
             && step_plan.proposer == ProposerKind::PromptLookup
@@ -2318,7 +2382,12 @@ where
             forced.truncate(stop + 1);
         }
         let forced_jump = !forced.is_empty();
-        if !forced_jump && use_primary && !probed.is_empty() {
+        // A block draft is committed every step it is not paused for; the others once they propose.
+        let proposer_needs_steps = match kind {
+            ProposerKind::BlockDraft => !paused,
+            _ => use_primary && !forced_jump,
+        };
+        if proposer_needs_steps && !probed.is_empty() {
             let cu_clock = clock.as_ref().map(|c| c.now());
             catch_up(target, &mut *proposer, &mut probed, probe_position)?;
             catchup_ns = elapsed_ns(cu_clock);
@@ -2329,23 +2398,19 @@ where
                 step_host_syncs += 1;
             }
         }
-        let keep_primary_hidden =
-            wants_hidden && !demoted && (probing || use_primary || controller.can_switch_to(kind));
+        // A hidden-row route asks every step for its rows, whoever proposes, and while drafting is
+        // paused too: the proposer may need them later.
+        let step_want_hidden = wants_hidden && !demoted;
         let base = target.cache_len(cache);
         let position = base + position_delta;
-        let forced_mtp_defer = forced_jump
-            && kind == ProposerKind::Mtp
-            && !demoted
-            && (use_primary || controller.can_switch_to(ProposerKind::Mtp));
-        let record_catchup = !demoted
-            && (probing
-                || forced_mtp_defer
-                || (use_lookup
-                    && ((wants_hidden
-                        && kind == ProposerKind::Mtp
-                        && controller.can_switch_to(ProposerKind::Mtp))
-                        || (kind == ProposerKind::DraftModel
-                            && controller.can_switch_to(ProposerKind::DraftModel)))));
+        let forced_mtp_defer = forced_jump && kind == ProposerKind::Mtp && !demoted;
+        let record_catchup = match kind {
+            ProposerKind::BlockDraft => paused,
+            ProposerKind::Mtp | ProposerKind::DraftModel => {
+                probing || paused || forced_mtp_defer || use_lookup
+            }
+            ProposerKind::PromptLookup | ProposerKind::None => false,
+        };
         let prev_hidden_for_catchup = if record_catchup && wants_hidden {
             previous_hidden.clone()
         } else {
@@ -2503,7 +2568,7 @@ where
                 cache,
                 &tree,
                 (cur, base, position),
-                keep_primary_hidden,
+                step_want_hidden,
                 &history,
                 config,
                 sampler,
@@ -2610,7 +2675,7 @@ where
                 (LogitsScope::All, verify_input)
             };
             let ver_clock = clock.as_ref().map(|c| c.now());
-            let out = target.forward(cache, &input, position, scope, keep_primary_hidden)?;
+            let out = target.forward(cache, &input, position, scope, step_want_hidden)?;
             drop(input);
             if let Some(hidden) = out.hidden.as_ref() {
                 MlxExecPolicy::new().materialize_all([hidden, &out.logits])?;
@@ -2678,7 +2743,7 @@ where
                             &input_ids(&replay),
                             position,
                             LogitsScope::Last,
-                            keep_primary_hidden,
+                            step_want_hidden,
                         )?;
                         if let Some(hidden) = replayed.hidden.as_ref() {
                             MlxExecPolicy::new().materialize(hidden)?;
@@ -2712,8 +2777,13 @@ where
                 if probed.is_empty() {
                     probe_position = position;
                 }
-                probed.push((cur, prev_hidden_for_catchup));
-                if !probing && accepted > 0 {
+                // A block draft reads the row of the token itself, the others its predecessor's.
+                let row = match kind {
+                    ProposerKind::BlockDraft => kept_hidden.clone(),
+                    _ => prev_hidden_for_catchup,
+                };
+                probed.push((cur, row));
+                if accepted > 0 {
                     for (i, &tok) in draft_ids[..accepted].iter().enumerate() {
                         let pred = match kept_hidden.as_ref() {
                             Some(h) => Some(seq_rows(h, i as i32, 1)?),
@@ -2722,31 +2792,20 @@ where
                         probed.push((tok, pred));
                     }
                 }
-                if forced_mtp_defer {
-                    if probed.len() >= MAX_MTP_CATCHUP_TOKENS {
-                        let cu_clock = clock.as_ref().map(|c| c.now());
-                        catch_up(target, &mut *proposer, &mut probed, probe_position)?;
-                        commit_extra_ns = commit_extra_ns.saturating_add(elapsed_ns(cu_clock));
-                        if matches!(kind, ProposerKind::DraftModel) {
-                            step_host_syncs += 1;
-                        }
-                    }
-                } else if !probing {
-                    let catchup_limit = match kind {
-                        ProposerKind::Mtp => Some(MAX_MTP_CATCHUP_TOKENS),
-                        ProposerKind::DraftModel => Some(MAX_DRAFT_CATCHUP_TOKENS),
-                        _ => None,
-                    };
-                    if catchup_limit.is_some_and(|limit| probed.len() > limit) {
-                        probed.clear();
-                        controller.retire_proposer(kind);
+                if probed.len() >= most_catch_up_tokens(kind) {
+                    let cu_clock = clock.as_ref().map(|c| c.now());
+                    catch_up(target, &mut *proposer, &mut probed, probe_position)?;
+                    commit_extra_ns = commit_extra_ns.saturating_add(elapsed_ns(cu_clock));
+                    if matches!(kind, ProposerKind::DraftModel) {
+                        step_host_syncs += 1;
                     }
                 }
             }
             if !forced_mtp_defer
                 && (use_primary
                     || probing
-                    || (use_lookup && kind != ProposerKind::Mtp && controller.can_switch_to(kind)))
+                    || (use_lookup && kind != ProposerKind::Mtp)
+                    || (paused && kind == ProposerKind::DraftModel))
             {
                 let commit_clock = clock.as_ref().map(|c| c.now());
                 proposer.commit(
@@ -2756,20 +2815,16 @@ where
                     kept_hidden.as_ref(),
                     position + 1,
                 )?;
-                commit_extra_ns = elapsed_ns(commit_clock);
+                commit_extra_ns = commit_extra_ns.saturating_add(elapsed_ns(commit_clock));
             }
-            if keep_primary_hidden {
-                previous_hidden = match kept_hidden.as_ref() {
-                    Some(h) => {
-                        let row = seq_rows(h, accepted as i32, 1)?;
-                        MlxExecPolicy::new().async_eval([&row])?;
-                        Some(row)
-                    }
-                    None => None,
-                };
-            } else {
-                previous_hidden = None;
-            }
+            previous_hidden = match kept_hidden.as_ref() {
+                Some(h) => {
+                    let row = seq_rows(h, accepted as i32, 1)?;
+                    MlxExecPolicy::new().async_eval([&row])?;
+                    Some(row)
+                }
+                None => None,
+            };
         }
         record_phase_step(
             &mut stats.phase_timings,
@@ -2800,7 +2855,7 @@ where
             0
         };
         controller.note_step_tree_rows(verified_tree_rows);
-        let action = controller.observe_step(AdaptiveStepInput {
+        controller.observe_step(AdaptiveStepInput {
             accepted,
             drafts: num_drafts,
             committed: committed.len(),
@@ -2816,7 +2871,6 @@ where
             },
             lookup_peek_len,
         });
-        let demote_now = action == AdaptiveAction::DemoteToPlain;
 
         // 5. Commit through the shared event path.
         for &token in &committed {
@@ -2849,59 +2903,15 @@ where
             Some(token) => token.input()?,
             None => input_ids(&[cur]),
         };
-        if demote_now {
-            demoted = true;
-            stats.demoted_at = Some(generated.len());
-            previous_hidden = None;
-            probed.clear();
-            if can_pipeline {
-                // Hand the rest to the pipelined loop: one plain step feeds `cur` (committed,
-                // emitted, not yet in the cache) and draws the next token, which the loop then
-                // dispatches, enqueues ahead of and reads back like any pipelined token.
-                if cancel.is_cancelled() {
-                    finish = FinishReason::Cancelled;
-                    break;
-                }
-                let handoff_clock = clock.as_ref().map(|c| c.now());
-                let position = target.cache_len(cache) + position_delta;
-                let out = target.forward(cache, &cur_input, position, LogitsScope::Last, false)?;
-                stats.forwards += 1;
-                stats.verify_steps += 1;
-                let next = sampler.sample(&out.logits, &history, None)?;
-                record_phase_step(&mut stats.phase_timings, elapsed_ns(handoff_clock), 0, 0);
-                drop(out);
-                finish = pipelined_steps(
-                    target,
-                    cache,
-                    position_delta,
-                    next,
-                    None,
-                    PlainState {
-                        history: &mut history,
-                        generated: &mut generated,
-                        stats: &mut stats,
-                        release: &mut release,
-                    },
-                    config,
-                    &mut *sampler,
-                    should_stop,
-                    delivered,
-                    cancel,
-                    clock.as_deref(),
-                    on_event,
-                )?;
-                break;
-            }
+        if paused {
+            controller.observe_plain(&history, generated.len() as u64);
         }
     }
     stats.monitor = controller.last_monitor_decision();
-    // A window that demotes on the step that also ends the run (its budget, a stop token, the
-    // caller's stop, a cancel) leaves the loop before the demotion is recorded above: the run was
-    // still demoted there, so the report's `speculative_demoted_at` and its monitor decision
-    // agree (sc-24446).
-    if stats.demoted_at.is_none() && stats.monitor.is_some_and(|d| d.demoted) {
-        stats.demoted_at = Some(generated.len());
-    }
+    // The step that paused drafting can end the run inside its committed tokens.
+    stats.demoted_at = controller
+        .paused_at()
+        .map(|at| (at as usize).min(generated.len()));
 
     let mut run = finished(
         generated,
@@ -3201,8 +3211,9 @@ fn collect_tree_contexts(
     }
 }
 
-/// Hand the plain probe's steps to the proposer ([`Proposer::catch_up`]): each probed token with
-/// its predecessor's hidden row (when the proposer asked for rows), fed from `position`.
+/// Hand the proposer the steps the target ran without it, fed from `position`: each token with the
+/// hidden row it needs (when the proposer asked for rows). A block draft's are its next context
+/// rows ([`Proposer::commit`]); the others replay them ([`Proposer::catch_up`]).
 fn catch_up<T, P>(
     target: &T,
     proposer: &mut P,
@@ -3215,13 +3226,84 @@ where
 {
     let tokens: Vec<i32> = probed.iter().map(|(token, _)| *token).collect();
     let rows: Option<Vec<&Array>> = probed.iter().map(|(_, row)| row.as_ref()).collect();
-    let preceding = match rows {
+    let rows = match rows {
         Some(rows) if !rows.is_empty() => Some(mlx_rs::ops::concatenate_axis(&rows, 1)?),
         _ => None,
     };
-    proposer.catch_up(target, &tokens, preceding.as_ref(), position)?;
+    if proposer.kind() == ProposerKind::BlockDraft {
+        proposer.commit(target, tokens[0], &tokens[1..], rows.as_ref(), position + 1)?;
+    } else {
+        proposer.catch_up(target, &tokens, rows.as_ref(), position)?;
+    }
     probed.clear();
     Ok(())
+}
+
+/// The most tokens a proposer of `kind` is handed at once ([`catch_up`]).
+fn most_catch_up_tokens(kind: ProposerKind) -> usize {
+    match kind {
+        ProposerKind::DraftModel => MAX_DRAFT_CATCHUP_TOKENS,
+        _ => MAX_MTP_CATCHUP_TOKENS,
+    }
+}
+
+/// The paused proposer behind a pipelined stretch ([`pipelined_steps`]): the controller decides
+/// when it drafts again, and the stretch's tokens and hidden rows reach it as the unpipelined
+/// steps' do.
+struct PausedProposer<'s, P: ?Sized> {
+    controller: &'s mut AdaptiveSpeculativeController,
+    proposer: &'s mut P,
+    /// The row of the last token the target was fed.
+    previous_hidden: &'s mut Option<Array>,
+    probed: &'s mut Vec<(i32, Option<Array>)>,
+    probe_position: &'s mut i32,
+}
+
+impl<P: ?Sized> PausedProposer<'_, P> {
+    /// The target was fed `token` at RoPE position `position` and returned its hidden `row`.
+    /// Nothing here waits for the device, except a draft model's hand-over, once in
+    /// [`MAX_DRAFT_CATCHUP_TOKENS`] tokens.
+    fn fed<T>(&mut self, target: &T, token: i32, row: Option<Array>, position: i32) -> Result<()>
+    where
+        T: SpeculativeTarget + ?Sized,
+        P: Proposer<T>,
+    {
+        let kind = self.proposer.kind();
+        if kind == ProposerKind::PromptLookup {
+            return Ok(());
+        }
+        if self.probed.is_empty() {
+            *self.probe_position = position;
+        }
+        let preceding = std::mem::replace(self.previous_hidden, row.clone());
+        let row = match kind {
+            ProposerKind::BlockDraft => row,
+            _ => preceding,
+        };
+        self.probed.push((token, row));
+        if self.probed.len() >= most_catch_up_tokens(kind) {
+            catch_up(
+                target,
+                &mut *self.proposer,
+                self.probed,
+                *self.probe_position,
+            )?;
+        }
+        if kind == ProposerKind::DraftModel {
+            self.proposer
+                .commit(target, token, &[], None, position + 1)?;
+        }
+        Ok(())
+    }
+}
+
+/// How a pipelined stretch ended.
+enum PlainEnd {
+    /// The run is over.
+    Finished(FinishReason),
+    /// The paused proposer is to draft again after `token` — committed and emitted, its forward not
+    /// run — whose ids the next forward takes as `input`.
+    Draft { token: i32, input: Array },
 }
 
 /// The committed-sequence state the pipelined loop extends: the history (prompt + every committed
@@ -3240,9 +3322,10 @@ thread_local! {
 
 /// Hand a drawn, device-resident token to the device (`async_eval`) so it is computed before
 /// any later step enqueued behind it — the read-back then waits for this token only, never for the
-/// step enqueued after it. Counted ([`token_dispatches`]) so the order is observable.
-fn dispatch_token(id: &Array) -> Result<()> {
-    MlxExecPolicy::new().async_eval([id])?;
+/// step enqueued after it. `row` is the hidden row the same forward returned for a paused
+/// proposer. Counted ([`token_dispatches`]) so the order is observable.
+fn dispatch_token(id: &Array, row: Option<&Array>) -> Result<()> {
+    MlxExecPolicy::new().async_eval(std::iter::once(id).chain(row))?;
     TOKEN_DISPATCHES.with(|n| n.set(n.get() + 1));
     Ok(())
 }
@@ -3278,9 +3361,9 @@ fn token_dispatches() -> u64 {
 }
 
 /// The pipelined token-at-a-time loop (story sc-24439) from `pending` — a drawn token not yet
-/// emitted whose forward has not run, the next position of `cache` — to the end of the run;
-/// returns why it ended. `retire_on_first_read` is an array the first read-back retires (the
-/// prefill logits).
+/// emitted whose forward has not run, the next position of `cache` — to the end of the run, or
+/// until the `paused` proposer is to draft again (SW-7386); returns which. `retire_on_first_read`
+/// is an array the first read-back retires (the prefill logits).
 ///
 /// Step `t + 1`'s forward and draw are enqueued on step `t`'s unread token and handed to the
 /// device before step `t`'s id is read back, so the device computes the next step while the host
@@ -3295,13 +3378,14 @@ fn token_dispatches() -> u64 {
 /// ([`SpeculativeStats::discarded`]). The caller has checked the draws are device-resident and
 /// independent of the host (no constraint, a sampler that does not read the history).
 #[allow(clippy::too_many_arguments)]
-fn pipelined_steps<T: SpeculativeTarget + ?Sized>(
+fn pipelined_steps<T: SpeculativeTarget + ?Sized, P: Proposer<T> + ?Sized>(
     target: &T,
     cache: &mut T::Cache,
     position_delta: i32,
     mut pending: SampledToken,
     mut retire_on_first_read: Option<Array>,
     state: PlainState<'_>,
+    mut paused: Option<PausedProposer<'_, P>>,
     config: &GenerationConfig,
     sampler: &mut dyn TokenSampler,
     should_stop: Option<&dyn Fn() -> bool>,
@@ -3309,7 +3393,12 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized>(
     cancel: &CancelFlag,
     clock: Option<&dyn DecodeClock>,
     on_event: &mut dyn FnMut(StreamEvent),
-) -> Result<FinishReason> {
+) -> Result<PlainEnd> {
+    let want_hidden = paused
+        .as_ref()
+        .is_some_and(|paused| paused.proposer.wants_hidden());
+    // Whether the paused proposer drafts after the token `pending` holds.
+    let mut drafting = false;
     let PlainState {
         history,
         generated,
@@ -3318,7 +3407,7 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized>(
     } = state;
     if let SampledToken::Device(id) = &pending {
         let t0 = clock.map(|c| c.now());
-        dispatch_token(id)?;
+        dispatch_token(id, None)?;
         record_phase_step(&mut stats.phase_timings, clock_elapsed_ns(clock, t0), 0, 0);
     }
     // Until the caller has delivered its first token, every token is read back and emitted
@@ -3337,22 +3426,33 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized>(
     loop {
         // Enqueue step t + 1 on step t's unread token, then read step t back while the device
         // runs it. Never past the budget; a host draw is already read back, so it waits.
-        let ahead = if !holding(generated)
+        let ahead = if !drafting
+            && !holding(generated)
             && pending.is_device()
             && generated.len() + 1 < config.max_new_tokens
         {
             let t0 = clock.map(|c| c.now());
             let position = target.cache_len(cache) + position_delta;
-            let out =
-                target.forward(cache, &pending.input()?, position, LogitsScope::Last, false)?;
+            let out = target.forward(
+                cache,
+                &pending.input()?,
+                position,
+                LogitsScope::Last,
+                want_hidden,
+            )?;
             let next = sampler.sample(&out.logits, history, None)?;
             if let SampledToken::Device(id) = &next {
-                dispatch_token(id)?;
+                dispatch_token(id, out.hidden.as_ref())?;
             }
             record_phase_step(&mut stats.phase_timings, clock_elapsed_ns(clock, t0), 0, 0);
             stats.forwards += 1;
             stats.pipelined += 1;
-            Some(next)
+            Some((next, out.hidden, position))
+        } else {
+            None
+        };
+        let draft_input = if drafting {
+            Some(pending.input()?)
         } else {
             None
         };
@@ -3388,7 +3488,7 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized>(
             }
         };
         if let Some(end) = end {
-            if let Some(ahead) = ahead {
+            if let Some((ahead, ..)) = ahead {
                 // An end the loop could not foresee (a stop token, a caller stop, a cancel): the
                 // look-ahead is already on the device, enqueued but never read back or emitted.
                 // Wait for it here so its device time lands in this request rather than in the
@@ -3399,12 +3499,26 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized>(
                 drain_token(&ahead)?;
                 record_phase_step(&mut stats.phase_timings, clock_elapsed_ns(clock, t0), 0, 0);
             }
-            return Ok(end);
+            return Ok(PlainEnd::Finished(end));
         }
         release.advance(1);
-        stats.verify_steps += 1;
-        pending = match ahead {
-            Some(next) => next,
+        if let Some(input) = draft_input {
+            return Ok(PlainEnd::Draft { token, input });
+        }
+        if let Some(paused) = paused.as_mut() {
+            let generated_tokens = generated.len() as u64;
+            drafting = paused.controller.observe_plain(history, generated_tokens)
+                != AdaptiveAction::Continue;
+        }
+        let (next, row, position) = match ahead {
+            // The step after `token` is enqueued already: the proposer drafts after its token.
+            Some(ahead) => ahead,
+            None if drafting => {
+                return Ok(PlainEnd::Draft {
+                    token,
+                    input: input_ids(&[token]),
+                });
+            }
             None => {
                 let t0 = clock.map(|c| c.now());
                 let position = target.cache_len(cache) + position_delta;
@@ -3413,19 +3527,24 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized>(
                     &input_ids(&[token]),
                     position,
                     LogitsScope::Last,
-                    false,
+                    want_hidden,
                 )?;
                 stats.forwards += 1;
                 let next = sampler.sample(&out.logits, history, None)?;
                 // Handed to the device now, so its read-back never waits for the step enqueued
                 // behind it on the next iteration.
                 if let SampledToken::Device(id) = &next {
-                    dispatch_token(id)?;
+                    dispatch_token(id, out.hidden.as_ref())?;
                 }
                 record_phase_step(&mut stats.phase_timings, clock_elapsed_ns(clock, t0), 0, 0);
-                next
+                (next, out.hidden, position)
             }
         };
+        stats.verify_steps += 1;
+        if let Some(paused) = paused.as_mut() {
+            paused.fed(target, token, row, position)?;
+        }
+        pending = next;
     }
 }
 

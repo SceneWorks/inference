@@ -524,7 +524,14 @@ impl Proposer<TappedQwen35<'_>> for BlockDraftProposer<'_> {
             Error::Msg("BlockDraftProposer: no target rows for the committed tokens".into())
         })?;
         let draft = self.draft;
-        draft.append_context(self.context_mut()?, rows)
+        let context = self.context_mut()?;
+        draft.append_context(context, rows)?;
+        // The rows of a paused stretch (SW-7386) run now, behind the plain steps, and not at the
+        // next proposal, which may be several of these away.
+        if rows.shape()[1] > draft.config().block_size as i32 {
+            MlxExecPolicy::new().async_eval(context.arrays())?;
+        }
+        Ok(())
     }
 }
 

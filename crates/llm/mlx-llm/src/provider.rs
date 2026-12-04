@@ -5324,7 +5324,7 @@ impl LlamaProvider {
         // `fallbacks` (epic sc-24432 E2) — never a silent downgrade, never a failure. A request
         // that leaves the option unset runs the MLX defaults-table default (E5, sc-24446).
         // The engine also gets the option itself: under `auto` it monitors the proposer it runs
-        // against the plain loop it would fall back to, and demotes one measurably slower than
+        // against the plain loop it would fall back to, and pauses one measurably slower than
         // plain decoding (sc-24446, E5); an explicit `{proposer, depth}` runs as asked.
         // Under `auto`, a resident block draft runs ahead of MTP only where the SW-7200 paths
         // campaign recorded it faster for this backend, draft format and target tier — and not
