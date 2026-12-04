@@ -88,6 +88,12 @@ impl Weights {
         }
     }
 
+    /// Remove a loaded tensor by key, releasing its backing storage once a caller has copied or
+    /// fused it into a new tensor (SW-7358 per-layer load-memory discipline).
+    pub(crate) fn remove_tensor(&mut self, name: &str) -> Option<Tensor> {
+        self.tensors.remove(name)
+    }
+
     /// Adopt a pre-authenticated provider component without forcing its stored projections
     /// through a dense coefficient map.
     pub fn from_checkpoint_parts(

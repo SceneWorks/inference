@@ -978,18 +978,14 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                 match (stacked, cfg.moe, &tensor.shape[..]) {
                     (Some("gate_up_proj"), Some(moe), &[_, _, hidden]) => {
                         let inter = moe.moe_intermediate_size as usize;
-                        if !format.keeps_dense(inter, hidden) {
-                            consumed.insert(key.as_str());
-                        }
+                        consumed.insert(key.as_str());
                         let slice = format.projection_bytes(inter, hidden)?;
                         for _ in 0..2 * moe.num_experts {
                             add(slice)?;
                         }
                     }
                     (Some("down_proj"), Some(moe), &[_, rows, cols]) => {
-                        if !format.keeps_dense(rows, cols) {
-                            consumed.insert(key.as_str());
-                        }
+                        consumed.insert(key.as_str());
                         let slice = format.projection_bytes(rows, cols)?;
                         for _ in 0..moe.num_experts {
                             add(slice)?;
@@ -998,9 +994,7 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                     (Some(_), _, _) => {}
                     (None, _, _) => {
                         if let Some((rows, cols)) = tensor.dims2() {
-                            if !format.keeps_dense(rows, cols) {
-                                consumed.insert(key.as_str());
-                            }
+                            consumed.insert(key.as_str());
                             add(format.projection_bytes(rows, cols)?)?;
                         }
                     }
@@ -1073,6 +1067,106 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
 /// `.scales` / `.biases`, which the loader converts on the host. A tensor a multimodal tower casts
 /// to f32 instead is charged its bf16 size; the rest of that cast stays in the headroom, as it
 /// does for a bf16 snapshot. `None` on overflow.
+/// Peak single-layer dense horizontal concatenation transient on CUDA (`SW-7358`):
+/// `Qwen35Model::from_weights_format_consuming` drops fused source tensors from `Weights` right
+/// after each layer finishes, so at most one layer's dense concatenated projections exist beside
+/// their source tensors at a time. Returns `Some(0)` for non-`Qwen35` decoders or ModelOpt
+/// checkpoints; `None` on overflow.
+pub(super) fn qwen35_horiz_dense_window_bytes(
+    decoder: &PricedDecoder,
+    root: Option<&str>,
+    format: Option<CopyFormat>,
+    tensors: &SnapshotTensors,
+) -> Option<u64> {
+    let PricedDecoder::Qwen35(cfg, _) = decoder else {
+        return Some(0);
+    };
+    let Some(prefix) = root else {
+        return Some(0);
+    };
+    if tensors
+        .keys()
+        .any(|k| core_llm::modelopt::quantized_stem(k, |n| tensors.contains_key(n)).is_some())
+    {
+        return Some(0);
+    }
+    let join = |s: &str| {
+        if prefix.is_empty() {
+            s.to_string()
+        } else {
+            format!("{prefix}.{s}")
+        }
+    };
+    let dense_group_bytes = |keys: &[&str]| -> Option<u64> {
+        let mut total_rows = 0u64;
+        let mut cols0: Option<u64> = None;
+        for &k in keys {
+            let Some(t) = tensors.get(k) else {
+                return Some(0);
+            };
+            let stem = k.strip_suffix(".weight").unwrap_or(k);
+            if tensors.contains_key(&format!("{stem}.scales"))
+                || crate::primitives::quant::ggml_block_storage(t.dtype == "U8", &t.shape).is_some()
+            {
+                return Some(0);
+            }
+            let Some((r, c)) = t.dims2() else {
+                return Some(0);
+            };
+            match cols0 {
+                None => cols0 = Some(c as u64),
+                Some(c0) if c0 != c as u64 => return Some(0),
+                Some(_) => {}
+            }
+            total_rows = total_rows.checked_add(r as u64)?;
+        }
+        total_rows.checked_mul(cols0?)?.checked_mul(2)
+    };
+    let mut max_layer = 0u64;
+    for i in 0..cfg.num_layers {
+        let lp = |s: &str| join(&format!("layers.{i}.{s}"));
+        let mut layer_bytes = 0u64;
+        if cfg.is_linear(i) {
+            let k_qkv = lp("linear_attn.in_proj_qkv.weight");
+            let k_z = lp("linear_attn.in_proj_z.weight");
+            let k_a = lp("linear_attn.in_proj_a.weight");
+            let k_b = lp("linear_attn.in_proj_b.weight");
+            if format.is_none() {
+                layer_bytes =
+                    layer_bytes.checked_add(dense_group_bytes(&[&k_qkv, &k_z, &k_a, &k_b])?)?;
+            } else {
+                layer_bytes = layer_bytes.checked_add(dense_group_bytes(&[&k_a, &k_b])?)?;
+            }
+        } else if format.is_none() {
+            let k_q = lp("self_attn.q_proj.weight");
+            let k_k = lp("self_attn.k_proj.weight");
+            let k_v = lp("self_attn.v_proj.weight");
+            layer_bytes = layer_bytes.checked_add(dense_group_bytes(&[&k_q, &k_k, &k_v])?)?;
+        }
+        if format.is_none() && cfg.moe.is_none() {
+            let k_g = lp("mlp.gate_proj.weight");
+            let k_u = lp("mlp.up_proj.weight");
+            layer_bytes = layer_bytes.checked_add(dense_group_bytes(&[&k_g, &k_u])?)?;
+        }
+        max_layer = max_layer.max(layer_bytes);
+    }
+    if format.is_none() && cfg.mtp_num_hidden_layers == 1 {
+        let mut mtp_bytes = dense_group_bytes(&[
+            "mtp.layers.0.self_attn.q_proj.weight",
+            "mtp.layers.0.self_attn.k_proj.weight",
+            "mtp.layers.0.self_attn.v_proj.weight",
+        ])?;
+        if cfg.moe.is_none() {
+            mtp_bytes = mtp_bytes.checked_add(dense_group_bytes(&[
+                "mtp.layers.0.mlp.gate_proj.weight",
+                "mtp.layers.0.mlp.up_proj.weight",
+            ])?)?;
+        }
+        max_layer = max_layer.max(mtp_bytes);
+    }
+    Some(max_layer)
+}
+
 pub(super) fn snapshot_cast_copy_bytes(
     tensors: &SnapshotTensors,
     consumed: &std::collections::HashSet<&str>,

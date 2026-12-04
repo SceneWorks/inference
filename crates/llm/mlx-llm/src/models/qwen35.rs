@@ -1212,62 +1212,126 @@ impl DeltaInProj {
         match self {
             Self::FusedAll(g) => g.clear_adapters_and_refuse(eval_out),
             Self::Paired { qkvz, ab } => {
-                qkvz.clear_adapters_and_refuse(eval_out)?;
-                ab.clear_adapters_and_refuse(eval_out)?;
-                if !force_unfused_projections() {
-                    if let (
-                        HorizGroup::Fused { proj: p0, .. },
-                        HorizGroup::Fused { proj: p1, .. },
-                    ) = (&*qkvz, &*ab)
-                    {
-                        if can_fuse_projections(&[p0, p1]) {
-                            let placeholder = || {
-                                HorizGroup::Separate([
-                                    Projection::Dense {
-                                        weight: Array::zeros::<f32>(&[0, 0]).expect("placeholder"),
-                                        bias: None,
-                                    },
-                                    Projection::Dense {
-                                        weight: Array::zeros::<f32>(&[0, 0]).expect("placeholder"),
-                                        bias: None,
-                                    },
-                                ])
-                            };
-                            let Self::Paired { qkvz, ab } = std::mem::replace(
-                                self,
-                                Self::Paired {
-                                    qkvz: placeholder(),
-                                    ab: placeholder(),
-                                },
-                            ) else {
-                                unreachable!();
-                            };
-                            let (
-                                HorizGroup::Fused {
-                                    proj: p0,
-                                    widths: w0,
-                                },
-                                HorizGroup::Fused {
-                                    proj: p1,
-                                    widths: w1,
-                                },
-                            ) = (qkvz, ab)
+                // Clear adapters directly on the inner projections first so we can check 4-way
+                // fusion in one `concatenate_axis` without materializing throwaway 2-way pairs.
+                let mut had_any = false;
+                if let HorizGroup::Separate(parts) = qkvz {
+                    for p in parts.iter_mut() {
+                        had_any |= clear_projection_adapter(p)?;
+                    }
+                }
+                if let HorizGroup::Separate(parts) = ab {
+                    for p in parts.iter_mut() {
+                        had_any |= clear_projection_adapter(p)?;
+                    }
+                }
+                let can_fuse_all = !force_unfused_projections()
+                    && match (&*qkvz, &*ab) {
+                        (HorizGroup::Separate([p0, p1]), HorizGroup::Separate([p2, p3])) => {
+                            can_fuse_projections(&[p0, p1, p2, p3])
+                        }
+                        (HorizGroup::Fused { proj: p0, .. }, HorizGroup::Separate([p2, p3])) => {
+                            can_fuse_projections(&[p0, p2, p3])
+                        }
+                        (HorizGroup::Separate([p0, p1]), HorizGroup::Fused { proj: p2, .. }) => {
+                            can_fuse_projections(&[p0, p1, p2])
+                        }
+                        (
+                            HorizGroup::Fused { proj: p0, .. },
+                            HorizGroup::Fused { proj: p1, .. },
+                        ) => can_fuse_projections(&[p0, p1]),
+                    };
+                if can_fuse_all {
+                    let placeholder = || {
+                        HorizGroup::Separate([
+                            Projection::Dense {
+                                weight: Array::zeros::<f32>(&[0, 0]).expect("placeholder"),
+                                bias: None,
+                            },
+                            Projection::Dense {
+                                weight: Array::zeros::<f32>(&[0, 0]).expect("placeholder"),
+                                bias: None,
+                            },
+                        ])
+                    };
+                    let Self::Paired { qkvz, ab } = std::mem::replace(
+                        self,
+                        Self::Paired {
+                            qkvz: placeholder(),
+                            ab: placeholder(),
+                        },
+                    ) else {
+                        unreachable!();
+                    };
+                    let fused = match (qkvz, ab) {
+                        (HorizGroup::Separate([p0, p1]), HorizGroup::Separate([p2, p3])) => {
+                            HorizGroup::from_parts([p0, p1, p2, p3])?
+                        }
+                        (
+                            HorizGroup::Fused {
+                                proj: p0,
+                                widths: w0,
+                            },
+                            HorizGroup::Separate([p2, p3]),
+                        ) => {
+                            let HorizGroup::Fused {
+                                proj,
+                                widths: [_, w2, w3],
+                            } = HorizGroup::from_parts([p0, p2, p3])?
                             else {
-                                unreachable!();
+                                unreachable!("guarded by can_fuse_projections");
                             };
+                            HorizGroup::Fused {
+                                proj,
+                                widths: [w0[0], w0[1], w2, w3],
+                            }
+                        }
+                        (
+                            HorizGroup::Separate([p0, p1]),
+                            HorizGroup::Fused {
+                                proj: p2,
+                                widths: w1,
+                            },
+                        ) => {
+                            let HorizGroup::Fused {
+                                proj,
+                                widths: [w0, w2, _],
+                            } = HorizGroup::from_parts([p0, p1, p2])?
+                            else {
+                                unreachable!("guarded by can_fuse_projections");
+                            };
+                            HorizGroup::Fused {
+                                proj,
+                                widths: [w0, w2, w1[0], w1[1]],
+                            }
+                        }
+                        (
+                            HorizGroup::Fused {
+                                proj: p0,
+                                widths: w0,
+                            },
+                            HorizGroup::Fused {
+                                proj: p1,
+                                widths: w1,
+                            },
+                        ) => {
                             let HorizGroup::Fused { proj, .. } = HorizGroup::from_parts([p0, p1])?
                             else {
                                 unreachable!("guarded by can_fuse_projections");
                             };
-                            let fused = HorizGroup::Fused {
+                            HorizGroup::Fused {
                                 proj,
                                 widths: [w0[0], w0[1], w1[0], w1[1]],
-                            };
-                            fused.push_arrays(eval_out);
-                            *self = Self::FusedAll(fused);
+                            }
                         }
-                    }
+                    };
+                    fused.push_arrays(eval_out);
+                    *self = Self::FusedAll(fused);
+                    return Ok(());
                 }
+                let _ = had_any;
+                qkvz.clear_adapters_and_refuse(eval_out)?;
+                ab.clear_adapters_and_refuse(eval_out)?;
                 Ok(())
             }
         }

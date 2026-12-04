@@ -239,6 +239,21 @@ struct HorizLoadCtx<'a> {
     modelopt: bool,
     prism: Option<&'a PrismRegistry>,
     device: &'a Device,
+    consumed: Option<&'a std::cell::RefCell<Vec<String>>>,
+}
+
+enum WeightsAccess<'a> {
+    Shared(&'a Weights),
+    Consuming(&'a mut Weights),
+}
+
+impl WeightsAccess<'_> {
+    fn as_ref(&self) -> &Weights {
+        match self {
+            Self::Shared(w) => w,
+            Self::Consuming(w) => w,
+        }
+    }
 }
 
 enum HorizGroup<const N: usize> {
@@ -348,6 +363,11 @@ impl<const N: usize> HorizGroup<N> {
             let stem = parts[0].key.strip_suffix(".weight").unwrap_or(parts[0].key);
             let proj =
                 Projection::load_stored_blocks(stem, &fused_blocks, None, fmt0.as_ref(), device)?;
+            if let Some(consumed) = ctx.consumed {
+                consumed
+                    .borrow_mut()
+                    .extend(parts.iter().map(|p| p.key.to_string()));
+            }
             return Ok(Some(Self::Fused { proj, widths }));
         }
 
@@ -402,6 +422,11 @@ impl<const N: usize> HorizGroup<N> {
         let fused_dense = Tensor::cat(&refs, 0)?;
         drop(cast);
         let proj = Projection::load_as(fused_dense, None, fmt0.as_ref())?;
+        if let Some(consumed) = ctx.consumed {
+            consumed
+                .borrow_mut()
+                .extend(parts.iter().map(|p| p.key.to_string()));
+        }
         Ok(Some(Self::Fused { proj, widths }))
     }
 
@@ -414,6 +439,7 @@ impl<const N: usize> HorizGroup<N> {
             modelopt,
             prism,
             device,
+            ..
         } = ctx;
         for part in &parts {
             if part.quantized_slot {
@@ -3323,7 +3349,69 @@ impl Qwen35Mtp {
                 &target.device,
             )
         };
-        Self::assemble(w, target, format, modelopt, true, &proj_q)
+        Self::assemble(w, target, format, modelopt, true, None, &proj_q)
+    }
+
+    /// Consuming variant of [`Self::from_weights_format`] that drops fused source tensors from `w`
+    /// once copied into horizontal groups (SW-7358 load-memory discipline).
+    pub(crate) fn from_weights_format_consuming(
+        w: &mut Weights,
+        target: &Qwen35Model,
+        format: Option<&ProjectionFormat>,
+    ) -> Result<Self> {
+        let consumed = std::cell::RefCell::new(Vec::new());
+        let out = {
+            let w_ref: &Weights = w;
+            let cfg = &target.cfg;
+            if cfg.mtp_num_hidden_layers != 1 {
+                return Err(Error::Config(
+                    "the native Qwen3.8 MTP layout requires exactly one stored predictor layer"
+                        .into(),
+                ));
+            }
+            if cfg.mtp_use_dedicated_embeddings {
+                return Err(Error::Config(
+                    "qwen3_5 dedicated MTP embeddings are not represented by the frozen Qwen3.8 layout"
+                        .into(),
+                ));
+            }
+            let missing: Vec<String> = Self::required_keys(cfg, Self::per_expert_in(w_ref))
+                .into_iter()
+                .filter(|key| !w_ref.contains(key))
+                .collect();
+            if !missing.is_empty() {
+                return Err(Error::Msg(format!(
+                    "qwen3_5 MTP tensor set is incomplete; missing {}",
+                    missing.join(", ")
+                )));
+            }
+            let modelopt = crate::modelopt::is_modelopt_checkpoint(w_ref);
+            let proj_q = |key: &str| -> Result<Projection> {
+                debug_assert_priced(key, format);
+                let format = cfg.tensor_format(key, format);
+                keyed_projection(
+                    w_ref,
+                    key,
+                    target.dtype,
+                    format.as_ref(),
+                    modelopt,
+                    &target.device,
+                )
+            };
+            Self::assemble(
+                w_ref,
+                target,
+                format,
+                modelopt,
+                true,
+                Some(&consumed),
+                &proj_q,
+            )?
+        };
+        for key in consumed.into_inner() {
+            w.remove_tensor(&key);
+        }
+        Ok(out)
     }
 
     /// Build the one-layer predictor from `mtp.`-prefixed tensors in `w`, reading each projection
@@ -3337,6 +3425,7 @@ impl Qwen35Mtp {
         format: Option<&ProjectionFormat>,
         modelopt: bool,
         allow_horiz: bool,
+        consumed: Option<&std::cell::RefCell<Vec<String>>>,
         proj_q: &dyn Fn(&str) -> Result<Projection>,
     ) -> Result<Self> {
         let cfg = &target.cfg;
@@ -3361,6 +3450,7 @@ impl Qwen35Mtp {
             modelopt,
             prism: None,
             device: &target.device,
+            consumed,
         };
         let qkv = if allow_horiz {
             HorizGroup::keyed(
@@ -3546,7 +3636,7 @@ impl Qwen35Mtp {
                 None => keyed_projection(&w, key, target.dtype, None, false, &target.device),
             }
         };
-        Self::assemble(&w, target, None, false, quant.is_none(), &proj_q)
+        Self::assemble(&w, target, None, false, quant.is_none(), None, &proj_q)
     }
 
     /// The predictor's decoder layers (one for every head this runtime loads).
@@ -5506,7 +5596,16 @@ impl Qwen35Model {
     /// `prefix` is the exact decoder root, including any frozen `language_model` wrapper.
     /// Parse wrapped configurations with [`Qwen35Config::from_json`].
     pub fn from_weights_headless(w: &Weights, prefix: &str, cfg: Qwen35Config) -> Result<Self> {
-        Self::from_weights_dtype_impl(w, prefix, cfg, None, compute_dtype(w.device()), None, false)
+        let dtype = compute_dtype(w.device());
+        Self::from_weights_dtype_impl(
+            WeightsAccess::Shared(w),
+            prefix,
+            cfg,
+            None,
+            dtype,
+            None,
+            false,
+        )
     }
 
     /// Build from a loaded checkpoint, optionally quantizing the large projections on load. The
@@ -5528,12 +5627,34 @@ impl Qwen35Model {
         cfg: Qwen35Config,
         format: Option<&ProjectionFormat>,
     ) -> Result<Self> {
+        let dtype = compute_dtype(w.device());
         Self::from_weights_dtype_impl(
-            w,
+            WeightsAccess::Shared(w),
             prefix,
             cfg,
             format,
-            compute_dtype(w.device()),
+            dtype,
+            None,
+            true,
+        )
+    }
+
+    /// Consuming variant of [`Self::from_weights_format`] that drops fused source tensors from `w`
+    /// layer-by-layer right after horizontal concatenation so peak device memory never holds both
+    /// the full unfused checkpoint and all fused copies concurrently (SW-7358 AC2).
+    pub(crate) fn from_weights_format_consuming(
+        w: &mut Weights,
+        prefix: &str,
+        cfg: Qwen35Config,
+        format: Option<&ProjectionFormat>,
+    ) -> Result<Self> {
+        let dtype = compute_dtype(w.device());
+        Self::from_weights_dtype_impl(
+            WeightsAccess::Consuming(w),
+            prefix,
+            cfg,
+            format,
+            dtype,
             None,
             true,
         )
@@ -5555,7 +5676,15 @@ impl Qwen35Model {
         dtype: DType,
     ) -> Result<Self> {
         let format = quant.map(ProjectionFormat::from);
-        Self::from_weights_dtype_impl(w, prefix, cfg, format.as_ref(), dtype, None, true)
+        Self::from_weights_dtype_impl(
+            WeightsAccess::Shared(w),
+            prefix,
+            cfg,
+            format.as_ref(),
+            dtype,
+            None,
+            true,
+        )
     }
 
     /// Build Qwen3.5/3.8 with compact Prism matrices while retaining ordinary tensors for norms,
@@ -5567,11 +5696,19 @@ impl Qwen35Model {
         prism: &PrismRegistry,
         dtype: DType,
     ) -> Result<Self> {
-        Self::from_weights_dtype_impl(w, prefix, cfg, None, dtype, Some(prism), true)
+        Self::from_weights_dtype_impl(
+            WeightsAccess::Shared(w),
+            prefix,
+            cfg,
+            None,
+            dtype,
+            Some(prism),
+            true,
+        )
     }
 
     fn from_weights_dtype_impl(
-        w: &Weights,
+        mut w_access: WeightsAccess<'_>,
         prefix: &str,
         cfg: Qwen35Config,
         format: Option<&ProjectionFormat>,
@@ -5579,7 +5716,7 @@ impl Qwen35Model {
         prism: Option<&PrismRegistry>,
         with_lm_head: bool,
     ) -> Result<Self> {
-        let device = w.device().clone();
+        let device = w_access.as_ref().device().clone();
         let eps = cfg.rms_norm_eps as f64;
         let join = |s: &str| -> String {
             if prefix.is_empty() {
@@ -5588,121 +5725,117 @@ impl Qwen35Model {
                 format!("{prefix}.{s}")
             }
         };
-        let req = |key: String| -> Result<Tensor> { dense_weight(w, &key, dtype) };
-        let modelopt = crate::modelopt::is_modelopt_checkpoint(w);
+        let modelopt = crate::modelopt::is_modelopt_checkpoint(w_access.as_ref());
         let dense_format = scale_less_format(modelopt, format);
-        // Dense HF Qwen3.6 norms are zero-centered. Frozen Prism/Bonsai artifacts have already
-        // converted every ordinary RMSNorm tensor to its direct multiplier and must remain raw.
-        let norm_w = |key: String| -> Result<Tensor> {
-            let weight = if cfg.sensenova_loop.is_some() {
-                dense_weight(w, &key, DType::F32)?
-            } else {
-                req(key)?
+        let (embed_tokens, norm, lm_head) = {
+            let w = w_access.as_ref();
+            let req = |key: String| -> Result<Tensor> { dense_weight(w, &key, dtype) };
+            // Dense HF Qwen3.6 norms are zero-centered. Frozen Prism/Bonsai artifacts have already
+            // converted every ordinary RMSNorm tensor to its direct multiplier and must remain raw.
+            let norm_w = |key: String| -> Result<Tensor> {
+                let weight = if cfg.sensenova_loop.is_some() {
+                    dense_weight(w, &key, DType::F32)?
+                } else {
+                    req(key)?
+                };
+                checkpoint_norm_weight(weight, prism.is_some())
             };
-            checkpoint_norm_weight(weight, prism.is_some())
-        };
-        let proj_q = |key: String| -> Result<Projection> {
-            match prism.and_then(|registry| registry.get(&key)) {
-                Some(weight) => Ok(Projection::load_prism(weight.clone())),
-                None => {
-                    debug_assert_priced(&key, format);
-                    let format = cfg.tensor_format(&key, format);
-                    keyed_projection(w, &key, dtype, format.as_ref(), modelopt, &device)
-                }
-            }
-        };
-        // A matrix the plain tiers keep dense (`in_proj_a` / `in_proj_b`, the LM head, the
-        // embedding) is read as stored GGML blocks when a fully quantized tier (SW-7201) stores it
-        // so, in its per-tensor format.
-        let stored = |key: &str| -> Option<&Tensor> {
-            w.plain(key)
-                .filter(|t| prism.is_none() && is_ggml_block_tensor(t))
-        };
-        let load_stored = |key: &str, t: &Tensor| -> Result<Projection> {
-            let stem = key.strip_suffix(".weight").unwrap_or(key);
-            let format = cfg.tensor_format(key, format);
-            Projection::load_stored_blocks(stem, t, None, format.as_ref(), &device)
-        };
+            // A matrix the plain tiers keep dense (`in_proj_a` / `in_proj_b`, the LM head, the
+            // embedding) is read as stored GGML blocks when a fully quantized tier (SW-7201) stores it
+            // so, in its per-tensor format.
+            let stored = |key: &str| -> Option<&Tensor> {
+                w.plain(key)
+                    .filter(|t| prism.is_none() && is_ggml_block_tensor(t))
+            };
+            let load_stored = |key: &str, t: &Tensor| -> Result<Projection> {
+                let stem = key.strip_suffix(".weight").unwrap_or(key);
+                let format = cfg.tensor_format(key, format);
+                Projection::load_stored_blocks(stem, t, None, format.as_ref(), &device)
+            };
 
-        let embed_key = join("embed_tokens.weight");
-        let embed_tokens = match prism.and_then(|registry| registry.get(&embed_key)) {
-            Some(weight) => QwenEmbedding::Prism(weight.clone()),
-            None => match stored(&embed_key) {
-                Some(t) => {
-                    // The table's stored blocks must be what the config says they are.
-                    let stem = embed_key.strip_suffix(".weight").unwrap_or(&embed_key);
-                    match cfg.tensor_format(&embed_key, format) {
-                        Some(ProjectionFormat::Ggml(q)) if q.bits() == 8 => {}
-                        other => {
-                            return Err(Error::Config(format!(
-                                "embedding `{stem}` is stored as GGML blocks, which a table \
+            let embed_key = join("embed_tokens.weight");
+            let embed_tokens = match prism.and_then(|registry| registry.get(&embed_key)) {
+                Some(weight) => QwenEmbedding::Prism(weight.clone()),
+                None => match stored(&embed_key) {
+                    Some(t) => {
+                        // The table's stored blocks must be what the config says they are.
+                        let stem = embed_key.strip_suffix(".weight").unwrap_or(&embed_key);
+                        match cfg.tensor_format(&embed_key, format) {
+                            Some(ProjectionFormat::Ggml(q)) if q.bits() == 8 => {}
+                            other => {
+                                return Err(Error::Config(format!(
+                                    "embedding `{stem}` is stored as GGML blocks, which a table \
                                  is read from only as Q8; the config reads it as {}",
-                                match other {
-                                    Some(ProjectionFormat::Ggml(q)) => format!("Q{}", q.bits()),
-                                    Some(ProjectionFormat::Nvfp4(_)) => "NVFP4".into(),
-                                    None => "dense (no quantization block)".into(),
-                                }
-                            )))
-                        }
-                    }
-                    QwenEmbedding::Q8(std::sync::Arc::new(
-                        crate::primitives::quant::Q8RowEmbedding::from_stored(stem, t, &device)?,
-                    ))
-                }
-                None => QwenEmbedding::Dense(req(embed_key.clone())?),
-            },
-        };
-        let norm = norm_w(join("norm.weight"))?;
-        let head_key = if prism.is_some() {
-            prefix
-                .strip_suffix(".model")
-                .map(|root| format!("{root}.lm_head.weight"))
-                .unwrap_or_else(|| "lm_head.weight".to_string())
-        } else {
-            "lm_head.weight".to_string()
-        };
-        let lm_head = if !with_lm_head {
-            None
-        } else {
-            Some(std::sync::Arc::new(
-                if let Some(weight) = prism.and_then(|registry| registry.get(&head_key)) {
-                    Projection::load_prism(weight.clone())
-                } else if cfg.tie_word_embeddings {
-                    match &embed_tokens {
-                        QwenEmbedding::Dense(weight) => {
-                            match w.native_projection(&embed_key, dtype, &device, None)? {
-                                Some(head) => head,
-                                None => Projection::load_as(weight.clone(), None, dense_format)?,
+                                    match other {
+                                        Some(ProjectionFormat::Ggml(q)) => format!("Q{}", q.bits()),
+                                        Some(ProjectionFormat::Nvfp4(_)) => "NVFP4".into(),
+                                        None => "dense (no quantization block)".into(),
+                                    }
+                                )))
                             }
                         }
-                        // A tied stored table is the head's own blocks, as stored.
-                        QwenEmbedding::Q8(_) => load_stored(
-                            &embed_key,
-                            stored(&embed_key).expect("a Q8 table is stored"),
-                        )?,
-                        QwenEmbedding::Prism(_) => {
-                            return Err(Error::Config(
+                        QwenEmbedding::Q8(std::sync::Arc::new(
+                            crate::primitives::quant::Q8RowEmbedding::from_stored(
+                                stem, t, &device,
+                            )?,
+                        ))
+                    }
+                    None => QwenEmbedding::Dense(req(embed_key.clone())?),
+                },
+            };
+            let norm = norm_w(join("norm.weight"))?;
+            let head_key = if prism.is_some() {
+                prefix
+                    .strip_suffix(".model")
+                    .map(|root| format!("{root}.lm_head.weight"))
+                    .unwrap_or_else(|| "lm_head.weight".to_string())
+            } else {
+                "lm_head.weight".to_string()
+            };
+            let lm_head = if !with_lm_head {
+                None
+            } else {
+                Some(std::sync::Arc::new(
+                    if let Some(weight) = prism.and_then(|registry| registry.get(&head_key)) {
+                        Projection::load_prism(weight.clone())
+                    } else if cfg.tie_word_embeddings {
+                        match &embed_tokens {
+                            QwenEmbedding::Dense(weight) => {
+                                match w.native_projection(&embed_key, dtype, &device, None)? {
+                                    Some(head) => head,
+                                    None => {
+                                        Projection::load_as(weight.clone(), None, dense_format)?
+                                    }
+                                }
+                            }
+                            // A tied stored table is the head's own blocks, as stored.
+                            QwenEmbedding::Q8(_) => load_stored(
+                                &embed_key,
+                                stored(&embed_key).expect("a Q8 table is stored"),
+                            )?,
+                            QwenEmbedding::Prism(_) => return Err(Error::Config(
                                 "Prism tied embeddings require an explicit lm_head packed tensor"
                                     .into(),
-                            ))
+                            )),
                         }
-                    }
-                } else if cfg.sensenova_loop.is_some() {
-                    keyed_projection(w, &head_key, dtype, format, false, &device)?
-                } else if let Some(t) = stored(&head_key) {
-                    load_stored(&head_key, t)?
-                } else if let Some(head) =
-                    w.checkpoint_projection(&head_key, dtype, &device, None)?
-                {
-                    head
-                } else if let Some(head) =
-                    crate::modelopt::modelopt_projection(w, &head_key, format, &device)?
-                {
-                    head
-                } else {
-                    Projection::load_as(req(head_key)?, None, dense_format)?
-                },
-            ))
+                    } else if cfg.sensenova_loop.is_some() {
+                        keyed_projection(w, &head_key, dtype, format, false, &device)?
+                    } else if let Some(t) = stored(&head_key) {
+                        load_stored(&head_key, t)?
+                    } else if let Some(head) =
+                        w.checkpoint_projection(&head_key, dtype, &device, None)?
+                    {
+                        head
+                    } else if let Some(head) =
+                        crate::modelopt::modelopt_projection(w, &head_key, format, &device)?
+                    {
+                        head
+                    } else {
+                        Projection::load_as(req(head_key)?, None, dense_format)?
+                    },
+                ))
+            };
+            (embed_tokens, norm, lm_head)
         };
 
         let key_dim = (cfg.linear_key_head_dim * cfg.linear_num_key_heads) as usize;
@@ -5721,126 +5854,156 @@ impl Qwen35Model {
         let nh = cfg.num_heads as usize;
         let nkv = cfg.num_kv_heads as usize;
         let hd = cfg.head_dim as usize;
-        let horiz_ctx = HorizLoadCtx {
-            w,
-            cfg: &cfg,
-            dtype,
-            base_format: format,
-            modelopt,
-            prism,
-            device: &device,
-        };
         let mut layers = Vec::with_capacity(cfg.num_layers);
         for i in 0..cfg.num_layers {
-            let lp = |s: &str| join(&format!("layers.{i}.{s}"));
-            let mixer = if cfg.is_linear(i) {
-                // conv1d.weight is [conv_dim, 1, K] (HF) → squeeze the singleton to [conv_dim, K].
-                let conv_weight = req(lp("linear_attn.conv1d.weight"))?
-                    .reshape((conv_dim, cfg.linear_conv_kernel_dim as usize))?;
-                let qkv_key = lp("linear_attn.in_proj_qkv.weight");
-                let z_key = lp("linear_attn.in_proj_z.weight");
-                let a_key = lp("linear_attn.in_proj_a.weight");
-                let b_key = lp("linear_attn.in_proj_b.weight");
-                let in_proj = DeltaInProj::keyed(
-                    horiz_ctx,
-                    [
-                        HorizPart {
-                            key: &qkv_key,
-                            width: conv_dim,
-                            quantized_slot: true,
-                        },
-                        HorizPart {
-                            key: &z_key,
-                            width: value_dim,
-                            quantized_slot: true,
-                        },
-                        HorizPart {
-                            key: &a_key,
-                            width: hv,
-                            quantized_slot: false,
-                        },
-                        HorizPart {
-                            key: &b_key,
-                            width: hv,
-                            quantized_slot: false,
-                        },
-                    ],
-                )?;
-                Mixer::Delta(GatedDeltaNet {
-                    sensenova: cfg.sensenova_loop.is_some(),
-                    in_proj,
-                    conv_weight,
-                    a_log: dense_weight(w, &lp("linear_attn.A_log"), gate_dtype)?,
-                    dt_bias: dense_weight(w, &lp("linear_attn.dt_bias"), gate_dtype)?,
-                    norm_weight: req(lp("linear_attn.norm.weight"))?,
-                    out_proj: proj_q(lp("linear_attn.out_proj.weight"))?,
-                    num_k_heads: cfg.linear_num_key_heads as usize,
-                    num_v_heads: hv,
-                    head_k_dim: cfg.linear_key_head_dim as usize,
-                    head_v_dim: cfg.linear_value_head_dim as usize,
-                    key_dim,
-                    value_dim,
-                    conv_dim,
-                    conv_kernel: cfg.linear_conv_kernel_dim as usize,
-                    eps,
-                })
-            } else {
-                let q_key = lp("self_attn.q_proj.weight");
-                let k_key = lp("self_attn.k_proj.weight");
-                let v_key = lp("self_attn.v_proj.weight");
-                let qkv = HorizGroup::keyed(
-                    horiz_ctx,
-                    [
-                        HorizPart {
-                            key: &q_key,
-                            width: nh * hd * 2,
-                            quantized_slot: true,
-                        },
-                        HorizPart {
-                            key: &k_key,
-                            width: nkv * hd,
-                            quantized_slot: true,
-                        },
-                        HorizPart {
-                            key: &v_key,
-                            width: nkv * hd,
-                            quantized_slot: true,
-                        },
-                    ],
-                )?;
-                Mixer::Attn(Qwen35Attention {
-                    qkv,
-                    o_proj: proj_q(lp("self_attn.o_proj.weight"))?,
-                    q_norm: norm_w(lp("self_attn.q_norm.weight"))?,
-                    k_norm: norm_w(lp("self_attn.k_norm.weight"))?,
-                    num_heads: nh,
-                    num_kv_heads: nkv,
-                    head_dim: hd,
-                    groups,
-                    scale: (cfg.head_dim as f32).powf(-0.5),
-                    eps,
-                })
-            };
-            let ffn = build_ffn(horiz_ctx, &join(&format!("layers.{i}.")), &proj_q, true)?;
-            layers.push(DecoderLayer {
-                routers: cfg
-                    .sensenova_loop
-                    .filter(|plan| plan.mhc(i))
-                    .map(|_| {
-                        mhc::Routers::load(
-                            w,
-                            join(&format!("layers.{i}")),
-                            i,
-                            cfg.hidden_size as usize,
-                        )
+            let layer_consumed = std::cell::RefCell::new(Vec::new());
+            let layer = {
+                let w = w_access.as_ref();
+                let req = |key: String| -> Result<Tensor> { dense_weight(w, &key, dtype) };
+                let norm_w = |key: String| -> Result<Tensor> {
+                    let weight = if cfg.sensenova_loop.is_some() {
+                        dense_weight(w, &key, DType::F32)?
+                    } else {
+                        req(key)?
+                    };
+                    checkpoint_norm_weight(weight, prism.is_some())
+                };
+                let proj_q = |key: String| -> Result<Projection> {
+                    match prism.and_then(|registry| registry.get(&key)) {
+                        Some(weight) => Ok(Projection::load_prism(weight.clone())),
+                        None => {
+                            debug_assert_priced(&key, format);
+                            let format = cfg.tensor_format(&key, format);
+                            keyed_projection(w, &key, dtype, format.as_ref(), modelopt, &device)
+                        }
+                    }
+                };
+                let horiz_ctx = HorizLoadCtx {
+                    w,
+                    cfg: &cfg,
+                    dtype,
+                    base_format: format,
+                    modelopt,
+                    prism,
+                    device: &device,
+                    consumed: Some(&layer_consumed),
+                };
+                let lp = |s: &str| join(&format!("layers.{i}.{s}"));
+                let mixer = if cfg.is_linear(i) {
+                    // conv1d.weight is [conv_dim, 1, K] (HF) → squeeze the singleton to [conv_dim, K].
+                    let conv_weight = req(lp("linear_attn.conv1d.weight"))?
+                        .reshape((conv_dim, cfg.linear_conv_kernel_dim as usize))?;
+                    let qkv_key = lp("linear_attn.in_proj_qkv.weight");
+                    let z_key = lp("linear_attn.in_proj_z.weight");
+                    let a_key = lp("linear_attn.in_proj_a.weight");
+                    let b_key = lp("linear_attn.in_proj_b.weight");
+                    let in_proj = DeltaInProj::keyed(
+                        horiz_ctx,
+                        [
+                            HorizPart {
+                                key: &qkv_key,
+                                width: conv_dim,
+                                quantized_slot: true,
+                            },
+                            HorizPart {
+                                key: &z_key,
+                                width: value_dim,
+                                quantized_slot: true,
+                            },
+                            HorizPart {
+                                key: &a_key,
+                                width: hv,
+                                quantized_slot: false,
+                            },
+                            HorizPart {
+                                key: &b_key,
+                                width: hv,
+                                quantized_slot: false,
+                            },
+                        ],
+                    )?;
+                    Mixer::Delta(GatedDeltaNet {
+                        sensenova: cfg.sensenova_loop.is_some(),
+                        in_proj,
+                        conv_weight,
+                        a_log: dense_weight(w, &lp("linear_attn.A_log"), gate_dtype)?,
+                        dt_bias: dense_weight(w, &lp("linear_attn.dt_bias"), gate_dtype)?,
+                        norm_weight: req(lp("linear_attn.norm.weight"))?,
+                        out_proj: proj_q(lp("linear_attn.out_proj.weight"))?,
+                        num_k_heads: cfg.linear_num_key_heads as usize,
+                        num_v_heads: hv,
+                        head_k_dim: cfg.linear_key_head_dim as usize,
+                        head_v_dim: cfg.linear_value_head_dim as usize,
+                        key_dim,
+                        value_dim,
+                        conv_dim,
+                        conv_kernel: cfg.linear_conv_kernel_dim as usize,
+                        eps,
                     })
-                    .transpose()?,
-                input_ln: norm_w(lp("input_layernorm.weight"))?,
-                post_ln: norm_w(lp("post_attention_layernorm.weight"))?,
-                mixer,
-                ffn,
-                eps,
-            });
+                } else {
+                    let q_key = lp("self_attn.q_proj.weight");
+                    let k_key = lp("self_attn.k_proj.weight");
+                    let v_key = lp("self_attn.v_proj.weight");
+                    let qkv = HorizGroup::keyed(
+                        horiz_ctx,
+                        [
+                            HorizPart {
+                                key: &q_key,
+                                width: nh * hd * 2,
+                                quantized_slot: true,
+                            },
+                            HorizPart {
+                                key: &k_key,
+                                width: nkv * hd,
+                                quantized_slot: true,
+                            },
+                            HorizPart {
+                                key: &v_key,
+                                width: nkv * hd,
+                                quantized_slot: true,
+                            },
+                        ],
+                    )?;
+                    Mixer::Attn(Qwen35Attention {
+                        qkv,
+                        o_proj: proj_q(lp("self_attn.o_proj.weight"))?,
+                        q_norm: norm_w(lp("self_attn.q_norm.weight"))?,
+                        k_norm: norm_w(lp("self_attn.k_norm.weight"))?,
+                        num_heads: nh,
+                        num_kv_heads: nkv,
+                        head_dim: hd,
+                        groups,
+                        scale: (cfg.head_dim as f32).powf(-0.5),
+                        eps,
+                    })
+                };
+                let ffn = build_ffn(horiz_ctx, &join(&format!("layers.{i}.")), &proj_q, true)?;
+                DecoderLayer {
+                    routers: cfg
+                        .sensenova_loop
+                        .filter(|plan| plan.mhc(i))
+                        .map(|_| {
+                            mhc::Routers::load(
+                                w,
+                                join(&format!("layers.{i}")),
+                                i,
+                                cfg.hidden_size as usize,
+                            )
+                        })
+                        .transpose()?,
+                    input_ln: norm_w(lp("input_layernorm.weight"))?,
+                    post_ln: norm_w(lp("post_attention_layernorm.weight"))?,
+                    mixer,
+                    ffn,
+                    eps,
+                }
+            };
+            layers.push(layer);
+            if let WeightsAccess::Consuming(wm) = &mut w_access {
+                for key in layer_consumed.into_inner() {
+                    wm.remove_tensor(&key);
+                }
+            }
         }
 
         let (visits, rope) = if let Some(plan) = cfg.sensenova_loop {
