@@ -4817,10 +4817,6 @@ impl LlamaProvider {
         })
     }
 
-    /// Render `messages` with `req`'s template options and tokenize. The template already includes
-    /// BOS, so encode without auto special tokens. `enable_thinking` (sc-7585) flows into the
-    /// template kwarg so a no-think (Disabled) request injects the model's empty `<think></think>`
-    /// generation prompt; Auto omits the kwarg (template default).
     /// What the chat template renders for a multimodal (Qwen-VL + image/video content) request:
     /// image blocks replaced with the Qwen-VL image placeholder
     /// (`<|vision_start|><|image_pad|><|vision_end|>`) and video blocks with the per-frame
@@ -4849,6 +4845,10 @@ impl LlamaProvider {
         Ok(messages.into())
     }
 
+    /// Render `messages` with `req`'s template options and tokenize. The template already includes
+    /// BOS, so encode without auto special tokens. `enable_thinking` (sc-7585) flows into the
+    /// template kwarg so a no-think (Disabled) request injects the model's empty `<think></think>`
+    /// generation prompt; Auto omits the kwarg (template default).
     fn render_prompt(
         &self,
         req: &TextLlmRequest,
