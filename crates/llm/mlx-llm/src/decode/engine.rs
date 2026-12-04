@@ -81,6 +81,7 @@ use core_llm::{DraftTree, TreeVerifyReport, TreeWalk};
 
 use crate::decode::cancel::CancelFlag;
 use crate::decode::speculative::SpeculativeStats;
+use crate::decode::step_profile;
 use crate::decode::stream::{
     ConstraintMask, FinishReason, GenerationConfig, GenerationOutput, GenerationTimer, StreamEvent,
 };
@@ -2411,6 +2412,7 @@ where
             // includes the draft's device work (SW-7200).
             let prop_clock = clock.as_ref().map(|c| c.now());
             let draft_started = std::time::Instant::now();
+            let drafting = step_profile::part("draft");
             let proposed = if use_lookup {
                 // Only build a branching lookup tree when tree workspace was provisioned and
                 // admitted for the primary route (`kind.builds_trees()`); otherwise run linear
@@ -2469,6 +2471,7 @@ where
             } else {
                 (proposer.propose(target, &ctx, &mut draft_sampler)?, None)
             };
+            drop(drafting);
             proposal_ns = proposal_ns.saturating_add(elapsed_ns(prop_clock));
             let on_device = matches!(proposed.0.drafts, Drafts::Device(_));
             if !use_lookup && kind != ProposerKind::PromptLookup && !on_device {
@@ -2616,6 +2619,7 @@ where
             let out = target.forward(cache, &input, position, scope, keep_primary_hidden)?;
             drop(input);
             if let Some(hidden) = out.hidden.as_ref() {
+                let _part = step_profile::part("run the verify step");
                 MlxExecPolicy::new().materialize_all([hidden, &out.logits])?;
             }
             verify_ns = elapsed_ns(ver_clock);
@@ -2624,6 +2628,7 @@ where
 
             // 3. Decide. Only a decision over drafts advances the constraint provisionally.
             let sync_clock = clock.as_ref().map(|c| c.now());
+            let deciding = step_profile::part("decide");
             let (
                 draft_ids,
                 Decision {
@@ -2641,6 +2646,7 @@ where
                 sampler,
                 constraint.as_deref_mut(),
             )?;
+            drop(deciding);
             sync_ns = elapsed_ns(sync_clock);
             step_host_syncs += 1;
             if num_drafts > 0 {
@@ -2658,6 +2664,7 @@ where
 
             // 4. Recover the cache to `[cur, accepted…]`.
             let rb_clock = clock.as_ref().map(|c| c.now());
+            let _recovering = step_profile::part("keep the accepted tokens");
             let keep_len = 1 + accepted;
             let kept_hidden = if num_drafts == 0 {
                 out.hidden
@@ -3248,6 +3255,7 @@ thread_local! {
 /// any later step enqueued behind it — the read-back then waits for this token only, never for the
 /// step enqueued after it. Counted ([`token_dispatches`]) so the order is observable.
 fn dispatch_token(id: &Array) -> Result<()> {
+    let _part = step_profile::part("hand the step to the GPU");
     MlxExecPolicy::new().async_eval([id])?;
     TOKEN_DISPATCHES.with(|n| n.set(n.get() + 1));
     Ok(())
@@ -3363,7 +3371,9 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized>(
             None
         };
         let decide_clock = clock.map(|c| c.now());
+        let waiting = step_profile::part("wait for the token");
         let token = pending.resolve()?;
+        drop(waiting);
         record_phase_step(
             &mut stats.phase_timings,
             0,

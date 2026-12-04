@@ -5,14 +5,21 @@
 //! ```text
 //! cargo run --release --features cuda --example run_conversations -- estimate <snapshot>
 //! cargo run --release --features cuda --example run_conversations -- run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>]
+//! cargo run --release --features cuda --example run_conversations -- profile <snapshot> <profile.json>
 //! ```
 //!
 //! `estimate` prints what a load would have to find free, read from the headers alone. With a
 //! reference directory, `run` also writes the files that compare the model with it
-//! ([`core_llm_testkit::run_reference_sequence`]).
+//! ([`core_llm_testkit::run_reference_sequence`]). `profile` plays no scenario: it times the parts of
+//! a decode step ([`candle_llm::decode::step_profile`]).
 
+use candle_llm::decode::step_profile::{self, StepTiming};
+use candle_llm::primitives::MAX_DEVICE_STEP_TOKENS;
 use candle_llm::LlamaProvider;
-use core_llm::{LoadSpec, TextLlm};
+use core_llm::{
+    Error, LoadSpec, Message, Role, Sampling, Speculative, SpeculativeProposer, StreamEvent,
+    TextLlm, TextLlmRequest, ThinkingMode,
+};
 use core_llm_testkit::{run_reference_sequence, SequenceTrace};
 use serde_json::{json, Map};
 use std::path::Path;
@@ -97,7 +104,8 @@ fn main() -> Result<(), String> {
                 output.as_ref(),
             )
         }
-        _ => Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>]".into()),
+        ["profile", snapshot, output] => profile(&LoadSpec::dense(snapshot), output.as_ref()),
+        _ => Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | profile <snapshot> <profile.json>".into()),
     }
 }
 
@@ -157,4 +165,191 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
     }
     println!("wrote {}", record.display());
     Ok(provider)
+}
+
+/// Tokens generated per request of [`profile`].
+const PROFILED_TOKENS: u32 = 96;
+
+/// Time the parts of a decode step, plain and with the loaded model's drafts. The first passes repeat
+/// one request, which an earlier one has put in memory: unprofiled as the model is served, then with
+/// each part timed as the host issues it, then with the device drained around each part. The next two
+/// each tell of something else, so a lookup table's rows are read from the disk, as in a first reply.
+/// The "long context" passes repeat a request of about 34,000 tokens, the context and reply budget of
+/// the acceptance chat: a step at fixed addresses works over all of it. The "large reply budget"
+/// passes ask the short question again and allow the longest reply that the context and the card do, to
+/// within an eighth, and stop after [`PROFILED_TOKENS`].
+fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
+    let provider = LlamaProvider::load(spec).map_err(|e| format!("load: {e}"))?;
+    let context = provider.descriptor().capabilities.max_context_tokens;
+    // About 14 tokens each.
+    let log = |days: usize| -> String {
+        (1..=days.min(context / 80))
+            .map(|day| format!("Day {day}: the lamp burned {} hours.\n", day * 7 % 13))
+            .collect()
+    };
+    let (short, long) = (log(150), log(2500));
+    let repeated = "Continue the log for the next twenty days in the same form.";
+    // Another keeper and number per run and pass, so that no earlier reply read these rows.
+    let mut number = std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |t| t.subsec_nanos());
+    let mut unseen = || {
+        number = number.wrapping_mul(48_271).wrapping_add(11) % 999_983;
+        let name: String = (0..4)
+            .map(|at| {
+                [
+                    "ka", "ro", "vel", "shu", "min", "tor", "ey", "dru", "bo", "zan",
+                ][(number / 10u32.pow(at) % 10) as usize]
+            })
+            .collect();
+        format!(
+            "Tell a story about the keeper {name} and what {name} found in crate {number}. Use \
+             unusual words."
+        )
+    };
+    let mut passes = Vec::new();
+    let mtp = SpeculativeProposer::Mtp;
+    let loaded = provider.descriptor().capabilities.proposer(mtp).is_some();
+    let drafts = loaded.then_some(Speculative::proposer(mtp, 3));
+    let mut short_tokens = 0;
+    for speculative in std::iter::once(Speculative::Off).chain(drafts) {
+        // The first request compiles kernels, and the first of the long ones reads its prompt.
+        for (pass, log, timing) in [
+            ("warm-up", &short, None),
+            ("as served", &short, None),
+            ("issue", &short, Some(StepTiming::Issue)),
+            ("device", &short, Some(StepTiming::Device)),
+            ("new text, as served", &short, None),
+            ("new text, issue", &short, Some(StepTiming::Issue)),
+            ("long context, warm-up", &long, None),
+            ("long context, as served", &long, None),
+            ("long context, device", &long, Some(StepTiming::Device)),
+            ("large reply budget, as served", &short, None),
+            (
+                "large reply budget, device",
+                &short,
+                Some(StepTiming::Device),
+            ),
+        ] {
+            let question = match pass.starts_with("new text") {
+                true => unseen(),
+                false => repeated.into(),
+            };
+            let large = pass.starts_with("large reply budget");
+            let mut max_new_tokens = match large {
+                // Drafts need room past the reply.
+                true => (context - short_tokens - MAX_DEVICE_STEP_TOKENS) as u32,
+                false => PROFILED_TOKENS,
+            };
+            let (reply, steps) = loop {
+                let request = TextLlmRequest {
+                    sampling: Sampling::greedy(),
+                    seed: Some(0),
+                    thinking: ThinkingMode::Disabled,
+                    speculative: Some(speculative),
+                    ..TextLlmRequest::new(
+                        vec![Message::text(Role::User, format!("{log}\n{question}"))],
+                        max_new_tokens,
+                    )
+                };
+                if let Some(timing) = timing {
+                    step_profile::start(timing);
+                }
+                let mut read = 0;
+                let reply = provider.generate(&request, &mut |event| {
+                    read += u32::from(matches!(event, StreamEvent::Token { .. }));
+                    if large && read == PROFILED_TOKENS {
+                        request.cancel.cancel();
+                    }
+                });
+                let steps = step_profile::finish();
+                // Not admitted, or only without the head.
+                let refused = match &reply {
+                    Err(Error::RequestResourceExhausted(_)) => true,
+                    Ok(reply) => reply.decode.as_ref().is_some_and(|report| {
+                        let withheld = |reason: &String| reason == core_llm::MTP_NOT_ADMITTED;
+                        report.fallbacks.iter().any(withheld)
+                    }),
+                    Err(_) => false,
+                };
+                if !(large && refused && max_new_tokens > PROFILED_TOKENS) {
+                    let reply = reply.map_err(|e| format!("{speculative:?} {pass}: {e}"))?;
+                    break (reply, steps);
+                }
+                max_new_tokens = (max_new_tokens / 8 * 7).max(PROFILED_TOKENS);
+            };
+            if pass == "as served" {
+                short_tokens = reply.usage.prompt_tokens as usize;
+            }
+            let decode_seconds = reply.timings.map(|t| t.decode.as_secs_f64());
+            let per_step =
+                |time: std::time::Duration| time.as_secs_f64() * 1e3 / steps.steps.max(1) as f64;
+            let mut parts: Vec<_> = steps.parts.iter().collect();
+            parts.sort_by_key(|(_, (time, _))| std::cmp::Reverse(*time));
+            println!(
+                "{speculative:?}, {pass}: {} prompt tokens, {} generated of at most {max_new_tokens}, decode {decode_seconds:?} s",
+                reply.usage.prompt_tokens, reply.usage.generated_tokens
+            );
+            if timing.is_some() {
+                println!(
+                    "  {} steps, {:.2} ms each, {:.2} ms between two",
+                    steps.steps,
+                    per_step(steps.in_steps),
+                    per_step(steps.between_steps)
+                );
+                for (name, (time, runs)) in &parts {
+                    println!("  {:8.2} ms {runs:6} runs  {name}", per_step(*time));
+                }
+            }
+            #[cfg(feature = "cuda")]
+            let graphs = cuda_memory::graph_high_water_bytes();
+            #[cfg(not(feature = "cuda"))]
+            let graphs = None::<u64>;
+            passes.push(json!({
+                "speculative": format!("{speculative:?}"),
+                "graph_high_water_bytes": graphs,
+                "pass": pass,
+                "prompt_tokens": reply.usage.prompt_tokens,
+                "generated_tokens": reply.usage.generated_tokens,
+                "max_new_tokens": max_new_tokens,
+                "decode_seconds": decode_seconds,
+                "decode": provider.last_decode_record().map(|r| format!("{r:?}")),
+                "steps": steps.steps,
+                "step_ms": per_step(steps.in_steps),
+                "between_steps_ms": per_step(steps.between_steps),
+                "parts": parts
+                    .iter()
+                    .map(|(name, (time, runs))| {
+                        json!({"part": name, "ms_per_step": per_step(*time), "runs": runs})
+                    })
+                    .collect::<Vec<_>>(),
+            }));
+        }
+    }
+    let document =
+        json!({"small_kernel_us": small_kernel().map_err(|e| e.to_string())?, "passes": passes});
+    let text = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
+    std::fs::write(output, text + "\n").map_err(|e| format!("write {}: {e}", output.display()))?;
+    println!("small kernel: {}", document["small_kernel_us"]);
+    Ok(())
+}
+
+/// What one operation on a single value costs: the host's time to issue it, and the time until the
+/// device has finished them all, per operation.
+fn small_kernel() -> candle_llm::Result<serde_json::Value> {
+    const RUNS: usize = 4_000;
+    let device = candle_llm::select_device()?;
+    let mut x = candle_core::Tensor::ones(1, candle_core::DType::F32, &device)?;
+    for _ in 0..16 {
+        x = x.affine(1.0, 1.0)?;
+    }
+    device.synchronize()?;
+    let started = Instant::now();
+    for _ in 0..RUNS {
+        x = x.affine(1.0, 1.0)?;
+    }
+    let issued = started.elapsed();
+    device.synchronize()?;
+    let us = |time: std::time::Duration| time.as_secs_f64() * 1e6 / RUNS as f64;
+    Ok(json!({"issue": us(issued), "finished": us(started.elapsed())}))
 }

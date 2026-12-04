@@ -416,7 +416,7 @@ pub(crate) enum GdnRefusal {
     Dtype,
     /// The key head (`linear_key_head_dim`) is not one the kernel serves.
     KeyDim,
-    /// A layer variant with no fused kernel (the SenseNova conv wrapper).
+    /// A layer variant with no fused kernel (a verify tree over f32 gate math).
     Variant,
     /// The cache has no checkpoint ring to write the step's states into.
     NoRing,
@@ -1045,21 +1045,18 @@ fn depthwise_conv_traced(
 ) -> Result<(Tensor, ConvTrace)> {
     let (_b, s, c) = x.dims3()?;
     let kk = weight.dim(1)?; // kernel size K (weight is [C, K])
-    let conv_plan = if float_accumulate {
-        Err(GdnRefusal::Variant)
-    } else {
-        plan_fused_prep(x).and_then(|()| {
-            if weight.dtype() == DType::BF16 && conv_state.dtype() == DType::BF16 {
-                Ok(())
-            } else {
-                Err(GdnRefusal::Dtype)
-            }
-        })
-    };
+    let conv_plan = plan_fused_prep(x).and_then(|()| {
+        if weight.dtype() == DType::BF16 && conv_state.dtype() == DType::BF16 {
+            Ok(())
+        } else {
+            Err(GdnRefusal::Dtype)
+        }
+    });
     note_gdn(conv_plan);
     if conv_plan.is_ok() {
         // One kernel for the concat, the K-tap conv and the SiLU, bit-identical to the chain below.
-        let (cat, out) = candle_quant_kernels::gdn_conv_silu(conv_state, x, weight)?;
+        let (cat, out) =
+            candle_quant_kernels::gdn_conv_silu(conv_state, x, weight, float_accumulate)?;
         return Ok((
             out,
             ConvTrace {

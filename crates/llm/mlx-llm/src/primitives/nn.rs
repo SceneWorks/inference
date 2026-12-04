@@ -74,6 +74,17 @@ pub fn silu(x: &Array) -> Result<Array> {
     Ok(mlx_layers::mlp::silu(x)?)
 }
 
+/// [`silu`] computed in f32 and rounded to `x`'s dtype once, as PyTorch does. MLX rounds after each
+/// of its steps.
+pub fn silu_fp32(x: &Array) -> Result<Array> {
+    Ok(silu(&x.as_dtype(Dtype::Float32)?)?.as_dtype(x.dtype())?)
+}
+
+/// The sigmoid of `x`, computed in f32 and rounded once as [`silu_fp32`] is.
+pub fn sigmoid_fp32(x: &Array) -> Result<Array> {
+    Ok(mlx_rs::ops::sigmoid(x.as_dtype(Dtype::Float32)?)?.as_dtype(x.dtype())?)
+}
+
 /// Exact (erf) GELU — the LLaVA projector variant.
 pub fn gelu(x: &Array) -> Result<Array> {
     Ok(mlx_rs::nn::gelu(x)?)
@@ -268,5 +279,49 @@ mod tests {
         let down = Array::from_slice(&[1.0f32, 0.0, 1.0, 0.0, 1.0, 0.0], &[2, 3]);
         let y = swiglu(&x, &gate, &up, &down).unwrap();
         assert_eq!(y.shape(), &[1, 2]);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod rounding {
+    use super::*;
+
+    /// 4,001 bf16 values from -8 to 8.
+    pub(crate) fn inputs() -> Array {
+        let values: Vec<f32> = (-2000..=2000).map(|i| i as f32 * 0.004).collect();
+        Array::from_slice(&values, &[1, values.len() as i32])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap()
+    }
+
+    /// How far the furthest of `got` is from `exact` of its input, in bf16 steps. Rounding once
+    /// gives at most a half.
+    pub(crate) fn steps(got: &Array, x: &Array, exact: impl Fn(f64) -> f64) -> f64 {
+        assert_eq!(got.dtype(), Dtype::Bfloat16);
+        let (got, x) = (to_f32_host(got).unwrap(), to_f32_host(x).unwrap());
+        assert_eq!(got.len(), x.len());
+        got.iter()
+            .zip(&x)
+            .map(|(&got, &x)| {
+                let exact = exact(x.into());
+                let step = (exact.abs().max(1e-30).log2().floor() - 7.0).exp2();
+                (f64::from(got) - exact).abs() / step
+            })
+            .fold(0.0, f64::max)
+    }
+
+    pub(crate) fn sigmoid(x: f64) -> f64 {
+        1.0 / (1.0 + (-x).exp())
+    }
+
+    #[test]
+    fn an_fp32_activation_is_rounded_once() {
+        crate::primitives::kv_cache::testing::on_cpu(|| {
+            let x = inputs();
+            let silu_of = |x: f64| x * sigmoid(x);
+            assert!(steps(&sigmoid_fp32(&x).unwrap(), &x, sigmoid) < 0.501);
+            assert!(steps(&silu_fp32(&x).unwrap(), &x, silu_of) < 0.501);
+            assert!(steps(&silu(&x).unwrap(), &x, silu_of) > 1.0);
+        });
     }
 }

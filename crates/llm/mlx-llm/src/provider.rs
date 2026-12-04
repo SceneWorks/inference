@@ -4848,10 +4848,6 @@ impl LlamaProvider {
         })
     }
 
-    /// Render `messages` with `req`'s template options and tokenize. The template already includes
-    /// BOS, so encode without auto special tokens. `enable_thinking` (sc-7585) flows into the
-    /// template kwarg so a no-think (Disabled) request injects the model's empty `<think></think>`
-    /// generation prompt; Auto omits the kwarg (template default).
     /// What the chat template renders for a multimodal (Qwen-VL + image/video content) request:
     /// image blocks replaced with the Qwen-VL image placeholder
     /// (`<|vision_start|><|image_pad|><|vision_end|>`) and video blocks with the per-frame
@@ -4880,6 +4876,10 @@ impl LlamaProvider {
         Ok(messages.into())
     }
 
+    /// Render `messages` with `req`'s template options and tokenize. The template already includes
+    /// BOS, so encode without auto special tokens. `enable_thinking` (sc-7585) flows into the
+    /// template kwarg so a no-think (Disabled) request injects the model's empty `<think></think>`
+    /// generation prompt; Auto omits the kwarg (template default).
     fn render_prompt(
         &self,
         req: &TextLlmRequest,
@@ -5284,19 +5284,25 @@ impl LlamaProvider {
         &self,
         mut plan: core_llm::AutoSpeculativePlan,
         gemma4_mm_request: bool,
-        mtp_withheld: bool,
+        flags: AutoResolveFlags,
     ) -> core_llm::AutoSpeculativePlan {
-        if mtp_withheld {
+        if flags.mtp_withheld {
             plan.fallbacks.push(core_llm::MTP_NOT_ADMITTED.to_string());
         }
-        let has_mtp = !mtp_withheld && matches!(&self.model, Decoder::Qwen35(m) if m.has_mtp());
+        if flags.prompt_lookup_withheld {
+            plan.fallbacks
+                .push(core_llm::PROMPT_LOOKUP_NOT_ADMITTED.to_string());
+        }
+        let has_mtp =
+            !flags.mtp_withheld && matches!(&self.model, Decoder::Qwen35(m) if m.has_mtp());
         let has_block = self.block_draft.is_some() && matches!(&self.model, Decoder::Qwen35(_));
         let has_draft = self.draft.is_some();
         plan.candidates.retain(|c| match c.proposer {
             ProposerKind::Mtp => has_mtp && !gemma4_mm_request,
             ProposerKind::BlockDraft => has_block && !gemma4_mm_request,
             ProposerKind::DraftModel => has_draft,
-            ProposerKind::PromptLookup | ProposerKind::None => true,
+            ProposerKind::PromptLookup => !flags.prompt_lookup_withheld,
+            ProposerKind::None => true,
         });
         if !plan
             .candidates
@@ -5305,11 +5311,24 @@ impl LlamaProvider {
         {
             plan.candidates.push(core_llm::AutoCandidate::plain());
         }
+        let Some(limit) = flags.depth_limit else {
+            return plan;
+        };
+        let recommended = plan.primary();
+        let mut plan = plan.clamped_to(limit);
+        let admitted = plan.primary().recommended_depth;
+        if admitted < recommended.recommended_depth {
+            plan.fallbacks.push(core_llm::auto_depth_not_admitted(
+                recommended.proposer,
+                recommended.recommended_depth,
+                admitted,
+            ));
+        }
         plan
     }
 
-    /// [`generate_inner`](Self::generate_inner); `flags` retries `auto` with clamped adaptive
-    /// depth or without a resident draft when request memory admission refuses it.
+    /// [`generate_inner`](Self::generate_inner); `flags` retries `auto` with a lower depth
+    /// limit or without a proposer when request memory admission refuses it.
     fn generate_resolving(
         &self,
         req: &TextLlmRequest,
@@ -5411,58 +5430,57 @@ impl LlamaProvider {
         // campaign recorded it faster for this backend, draft format and target tier — and not
         // on a request whose memory refused it once already (resolved again without it, by name).
         let speculative_mode = req.speculative_or(self.speculative_default);
-        let (plan, mut fallbacks, mut adaptive_plan) = if speculative_mode
-            == core_llm::Speculative::Auto
-        {
-            let raw_plan = core_llm::resolve_auto_candidates(
-                &self.descriptor.capabilities,
-                core_llm::AutoCandidateContext {
-                    auto_prefers_block_draft: !flags.block_draft_withheld
-                        && self.auto_prefers_block_draft(),
-                    block_draft_withheld: flags.block_draft_withheld,
-                    draft_model_withheld: flags.draft_model_withheld,
-                    draft_context: self.draft_context(),
-                    prompt_tokens: admitted_prompt,
-                    max_new_tokens: req.max_new_tokens,
-                },
-            );
-            let filtered = self.filter_auto_plan(raw_plan, gemma4_mm_request, flags.mtp_withheld);
-            let primary = filtered.primary();
-            let plan = match primary.proposer {
-                ProposerKind::None => core_llm::SpeculativePlan::Off,
-                ProposerKind::Mtp => core_llm::SpeculativePlan::Run {
-                    proposer: SpeculativeProposer::Mtp,
-                    depth: primary.recommended_depth,
-                },
-                ProposerKind::PromptLookup => core_llm::SpeculativePlan::Run {
-                    proposer: SpeculativeProposer::PromptLookup,
-                    depth: primary.recommended_depth,
-                },
-                ProposerKind::DraftModel => core_llm::SpeculativePlan::Run {
-                    proposer: SpeculativeProposer::DraftModel,
-                    depth: primary.recommended_depth,
-                },
-                ProposerKind::BlockDraft => core_llm::SpeculativePlan::Run {
-                    proposer: SpeculativeProposer::BlockDraft,
-                    depth: primary.recommended_depth,
-                },
+        let (plan, mut fallbacks, mut adaptive_plan) =
+            if speculative_mode == core_llm::Speculative::Auto {
+                let raw_plan = core_llm::resolve_auto_candidates(
+                    &self.descriptor.capabilities,
+                    core_llm::AutoCandidateContext {
+                        auto_prefers_block_draft: !flags.block_draft_withheld
+                            && self.auto_prefers_block_draft(),
+                        block_draft_withheld: flags.block_draft_withheld,
+                        draft_model_withheld: flags.draft_model_withheld,
+                        draft_context: self.draft_context(),
+                        prompt_tokens: admitted_prompt,
+                        max_new_tokens: req.max_new_tokens,
+                    },
+                );
+                let filtered = self.filter_auto_plan(raw_plan, gemma4_mm_request, flags);
+                let primary = filtered.primary();
+                let plan = match primary.proposer {
+                    ProposerKind::None => core_llm::SpeculativePlan::Off,
+                    ProposerKind::Mtp => core_llm::SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::Mtp,
+                        depth: primary.recommended_depth,
+                    },
+                    ProposerKind::PromptLookup => core_llm::SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::PromptLookup,
+                        depth: primary.recommended_depth,
+                    },
+                    ProposerKind::DraftModel => core_llm::SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::DraftModel,
+                        depth: primary.recommended_depth,
+                    },
+                    ProposerKind::BlockDraft => core_llm::SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::BlockDraft,
+                        depth: primary.recommended_depth,
+                    },
+                };
+                let fb = filtered.fallbacks.clone();
+                (plan, fb, Some(filtered))
+            } else {
+                let resolution = core_llm::resolve_speculative_with(
+                    speculative_mode,
+                    &self.descriptor.capabilities,
+                    !flags.block_draft_withheld && self.auto_prefers_block_draft(),
+                );
+                let fb: Vec<String> = flags
+                    .block_draft_withheld
+                    .then(|| core_llm::AUTO_BLOCK_DRAFT_NOT_ADMITTED.to_string())
+                    .into_iter()
+                    .chain(resolution.fallback)
+                    .collect();
+                (resolution.plan, fb, None)
             };
-            let fb = filtered.fallbacks.clone();
-            (plan, fb, Some(filtered))
-        } else {
-            let resolution = core_llm::resolve_speculative_with(
-                speculative_mode,
-                &self.descriptor.capabilities,
-                !flags.block_draft_withheld && self.auto_prefers_block_draft(),
-            );
-            let fb: Vec<String> = flags
-                .block_draft_withheld
-                .then(|| core_llm::AUTO_BLOCK_DRAFT_NOT_ADMITTED.to_string())
-                .into_iter()
-                .chain(resolution.fallback)
-                .collect();
-            (resolution.plan, fb, None)
-        };
         let plan = match plan {
             SpeculativePlan::Run {
                 proposer: SpeculativeProposer::Mtp,
@@ -5484,8 +5502,8 @@ impl LlamaProvider {
             &mut fallbacks,
         );
         let adaptive_ceiling = if let Some(ref ap) = adaptive_plan {
-            if flags.clamp_adaptive_depth || route.width() == 0 {
-                route.width()
+            if route.width() == 0 {
+                0
             } else {
                 (ap.max_depth() as usize).max(route.width())
             }
@@ -5913,13 +5931,20 @@ impl LlamaProvider {
             planned_admission.admission.available,
         ) {
             // Under `auto`, first drop adaptive depth growth headroom back to `recommended_depth`
-            // so a tight request that previously fit is never refused for adaptive ceiling sizing;
-            // then withdraw an un-admitted block draft or draft model and re-resolve cleanly.
-            if speculative_mode == core_llm::Speculative::Auto
-                && matches!(error, CoreError::RequestResourceExhausted(_))
-                && adaptive_ceiling > route.width()
-                && !flags.clamp_adaptive_depth
-            {
+            // so a tight request that previously fit is never refused for adaptive ceiling sizing,
+            // and on Qwen4 further down to one draft; then withdraw an un-admitted proposer and
+            // re-resolve cleanly.
+            let auto_exhausted = speculative_mode == core_llm::Speculative::Auto
+                && matches!(error, CoreError::RequestResourceExhausted(_));
+            let qwen4 = self.model.qwen4().is_some();
+            let depth_limit = if adaptive_ceiling > route.width() {
+                route.width()
+            } else if qwen4 {
+                route.width() / 2
+            } else {
+                0
+            };
+            if auto_exhausted && depth_limit > 0 {
                 drop(compressed_outcome);
                 drop(_progress);
                 return self.generate_resolving(
@@ -5929,7 +5954,7 @@ impl LlamaProvider {
                     packed,
                     prefix_cache,
                     AutoResolveFlags {
-                        clamp_adaptive_depth: true,
+                        depth_limit: Some(depth_limit as u32),
                         ..flags
                     },
                 );
@@ -5946,7 +5971,7 @@ impl LlamaProvider {
                     prefix_cache,
                     AutoResolveFlags {
                         block_draft_withheld: true,
-                        clamp_adaptive_depth: false,
+                        depth_limit: None,
                         ..flags
                     },
                 );
@@ -5963,14 +5988,12 @@ impl LlamaProvider {
                     prefix_cache,
                     AutoResolveFlags {
                         draft_model_withheld: true,
-                        clamp_adaptive_depth: false,
+                        depth_limit: None,
                         ..flags
                     },
                 );
             }
-            if self.model.qwen4().is_some()
-                && core_llm::withdraws_mtp(route.proposer_kind(), &error)
-            {
+            if qwen4 && core_llm::withdraws_mtp(route.proposer_kind(), &error) {
                 drop(compressed_outcome);
                 drop(_progress);
                 return self.generate_resolving(
@@ -5981,7 +6004,23 @@ impl LlamaProvider {
                     prefix_cache,
                     AutoResolveFlags {
                         mtp_withheld: true,
-                        clamp_adaptive_depth: false,
+                        depth_limit: None,
+                        ..flags
+                    },
+                );
+            }
+            if qwen4 && auto_exhausted && route.proposer_kind() == ProposerKind::PromptLookup {
+                drop(compressed_outcome);
+                drop(_progress);
+                return self.generate_resolving(
+                    req,
+                    on_event,
+                    observer,
+                    packed,
+                    prefix_cache,
+                    AutoResolveFlags {
+                        prompt_lookup_withheld: true,
+                        depth_limit: None,
                         ..flags
                     },
                 );
@@ -7219,13 +7258,18 @@ fn tree_verify_capabilities(supported: bool) -> Option<core_llm::TreeVerifyCapab
 
 /// Retry flags for `auto` request admission (SW-7200 / SW-7237): clamp adaptive depth growth
 /// headroom before withdrawing a resident block draft or draft model on tight-memory requests.
-/// `mtp_withheld` withdraws a Qwen4 head, for an explicit `mtp` request too.
+///
+/// On Qwen4 each draft keeps a recurrent state per linear layer, so there `auto` tries its proposer
+/// at shallower depths before it withdraws it, MTP before prompt lookup, and then runs plain.
+/// `mtp_withheld` withdraws the head for an explicit `mtp` request too.
 #[derive(Clone, Copy, Debug, Default)]
 struct AutoResolveFlags {
     block_draft_withheld: bool,
     draft_model_withheld: bool,
     mtp_withheld: bool,
-    clamp_adaptive_depth: bool,
+    prompt_lookup_withheld: bool,
+    /// The deepest `auto` may draft, its adaptive growth included.
+    depth_limit: Option<u32>,
 }
 
 /// The proposer a request runs on the engine, after its resolved plan meets the request's shape
@@ -8448,7 +8492,7 @@ fn estimate_qwen4_decoder_bytes(
     mtp_width: u32,
     config: &Qwen35Config,
 ) -> Option<u64> {
-    use crate::models::qwen35::qwen4::{PREFILL_TOKENS, SPARSE_EVAL_TILES, SPARSE_TILE};
+    use crate::models::qwen35::qwen4::{PREFILL_TOKENS, SPARSE_EVAL_QUERIES, SPARSE_TILE};
     const F32: u64 = 4;
     let nonnegative = |value: i32| u64::try_from(value).ok();
     let (qwen4, moe) = (config.qwen4.as_ref()?, config.moe.as_ref()?);
@@ -8485,7 +8529,7 @@ fn estimate_qwen4_decoder_bytes(
     let sparse = if groups > budget {
         let scores = checked_product([groups, 2 * index.heads as u64 + 6, F32])?;
         piece
-            .min((SPARSE_TILE * SPARSE_EVAL_TILES) as u64)
+            .min(SPARSE_EVAL_QUERIES as u64)
             .checked_mul(checked_sum([gathered, gathered, scores])?)?
             .checked_add(checked_product([groups, index.head_dim as u64, F32])?)?
     } else {
@@ -9213,7 +9257,7 @@ fn gemma4_multimodal(v: &serde_json::Value, block: &str, token_key: &str) -> boo
 }
 
 #[cfg(test)]
-mod qwen4_tests;
+pub(crate) mod qwen4_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 

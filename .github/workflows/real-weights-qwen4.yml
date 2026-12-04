@@ -185,6 +185,9 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.profile == 'qwen4-tiers-candle'
     runs-on: [self-hosted, windows, cuda, real-weights]
     timeout-minutes: 720
+    permissions:
+      actions: read # the differences record of an earlier run
+      contents: read
     env:
       QWEN4_REQUEST: ${{ inputs.qwen4_request }}
       MODEL_PROOF_HUB_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
@@ -201,8 +204,19 @@ jobs:
         shell: cmd
         run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
       - name: Validate the request and initialize the evidence directory
+        id: plan
         shell: cmd
         run: call scripts\ci\real-weights\candle-qwen4-tiers\validate-the-request-and-initialize-the-evidence-directory.cmd
+      - name: Fetch the differences the request names
+        if: steps.plan.outputs.differences_run != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: qwen4-tiers-*-${{ steps.plan.outputs.differences_run }}-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/qwen4-${{ github.run_id }}-${{ github.run_attempt }}/differences-run
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.plan.outputs.differences_run }}
+          github-token: ${{ github.token }}
       - name: Stage the source and compare it with Qwen's release
         shell: cmd
         run: call scripts\ci\real-weights\candle-qwen4-tiers\stage-the-source-and-compare-it-with-the-official-release.cmd
@@ -242,6 +256,9 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.profile == 'qwen4-tiers-mlx'
     runs-on: [self-hosted, macOS, ARM64, "${{ fromJSON(inputs.qwen4_request || '{}').mac_runner == 'cv-validation' && 'cv-validation' || 'rw-llm' }}"]
     timeout-minutes: 720
+    permissions:
+      actions: read # the differences record of an earlier run
+      contents: read
     env:
       QWEN4_REQUEST: ${{ inputs.qwen4_request }}
       MODEL_PROOF_HUB_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
@@ -254,7 +271,18 @@ jobs:
         continue-on-error: true
         run: scripts/ci/report_runner_disk_headroom.sh MODEL_PROOF_HUB_ROOT
       - name: Validate the request and initialize the evidence directory
+        id: plan
         run: source scripts/ci/real-weights/mlx-qwen4-tiers/validate-the-request-and-initialize-the-evidence-directory.sh
+      - name: Fetch the differences the request names
+        if: steps.plan.outputs.differences_run != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: qwen4-tiers-*-${{ steps.plan.outputs.differences_run }}-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/qwen4-${{ github.run_id }}-${{ github.run_attempt }}/differences-run
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.plan.outputs.differences_run }}
+          github-token: ${{ github.token }}
       - name: Stage the source and compare it with Qwen's release
         run: source scripts/ci/real-weights/mlx-qwen4-tiers/stage-the-source-and-compare-it-with-the-official-release.sh
       - name: Build, check and publish the tiers

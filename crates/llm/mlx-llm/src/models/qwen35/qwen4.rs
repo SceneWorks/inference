@@ -13,15 +13,17 @@ use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::ops::indexing::{TryIndexMutOp, TryIndexOp};
 use mlx_rs::ops::{
     abs, add, argsort_axis, concatenate_axis, divide, ge, matmul, maximum, mean_axis, multiply,
-    r#where, sigmoid, sign, split, split_sections, sqrt, sum_axis, zeros_dtype,
+    r#where, sign, split, split_sections, sqrt, sum_axis, zeros_dtype,
 };
 use mlx_rs::{Array, Dtype};
 
 use super::{compute, PrecisionProfile, Qwen35Config};
+use crate::decode::step_profile;
 use crate::error::{Error, Result};
 use crate::primitives::attention::{sdpa, AttnMask};
+use crate::primitives::decode_kernels;
 use crate::primitives::gated_delta::dilated_causal_depthwise_conv;
-use crate::primitives::nn::rms_norm_unscaled;
+use crate::primitives::nn::{rms_norm_unscaled, sigmoid_fp32};
 use crate::primitives::projection::Projection;
 use crate::primitives::rope::apply_rope;
 use crate::primitives::Weights;
@@ -48,8 +50,13 @@ pub(super) fn prefill_piece(x: &Array, piece: &Range<i32>) -> Result<Array> {
 /// Queries attended together once they select their keys: each brings its own copy of the selected
 /// keys and values, 4 MB per query on `Qwen/Qwen4-35B-A3B`.
 pub(crate) const SPARSE_TILE: usize = 32;
-/// Queries after which those copies are computed and freed.
-pub(crate) const SPARSE_EVAL_TILES: usize = 4;
+/// The most queries whose copies exist before they are computed and freed. Fewer do not interrupt
+/// the step: a verify step's queries are a tile each.
+pub(crate) const SPARSE_EVAL_QUERIES: usize = 4 * SPARSE_TILE;
+
+/// Layers built before the GPU gets them. It runs them while the next ones are built, instead of
+/// waiting until the whole step is.
+const LAYERS_TO_HAND_OVER: usize = 4;
 
 /// Reads the streams into one block's input and writes the block's output back to each of them
 /// (the reference's `GatedResidual`).
@@ -92,29 +99,52 @@ impl StreamMixer {
 
     /// The block input `[B, S, hidden]`, and the normalized streams the write-back reads.
     pub(super) fn read(&self, x: &Array, eps: f32) -> Result<(Array, Array)> {
+        let part = step_profile::part("streams: read");
         let dtype = x.dtype();
-        let count = Array::from_f32(self.streams as f32).as_dtype(dtype)?;
         let normed = stream_norm(x, &self.norm, self.streams, eps)?;
         let flat = normed.reshape(x.shape())?;
-        let weights = divide(&self.down.forward(&flat)?, &count)?;
-        let weights = PrecisionProfile::SenseNovaFrozenHf.silu(&weights)?;
-        let weights = sigmoid(&self.up.forward(&weights)?)?.reshape(normed.shape())?;
-        let mixed = multiply(&weights, &normed)?.as_dtype(Dtype::Float32)?;
-        Ok((mean_axis(&mixed, -2, false)?.as_dtype(dtype)?, flat))
+        let low = forward(&self.down, &flat)?;
+        let low = match decode_kernels::divided_silu(&low, self.streams)? {
+            Some(low) => low,
+            None => {
+                let count = Array::from_f32(self.streams as f32).as_dtype(dtype)?;
+                PrecisionProfile::SenseNovaFrozenHf.silu(&divide(&low, &count)?)?
+            }
+        };
+        let gates = forward(&self.up, &low)?;
+        let input = match decode_kernels::mix_streams(&gates, &flat, self.streams)? {
+            Some(input) => input,
+            None => {
+                let gates = sigmoid_fp32(&gates)?.reshape(normed.shape())?;
+                let mixed = multiply(&gates, &normed)?.as_dtype(Dtype::Float32)?;
+                mean_axis(&mixed, -2, false)?.as_dtype(dtype)?
+            }
+        };
+        step_profile::end(part, &[&input, &flat])?;
+        Ok((input, flat))
     }
 
     /// `x` with the block's output added to each stream.
     pub(super) fn write(&self, x: &Array, normed: &Array, output: &Array) -> Result<Array> {
+        let part = step_profile::part("streams: write");
         let inject = self
             .inject
             .as_ref()
             .ok_or_else(|| Error::Msg("qwen4: the final stream mixer writes nothing".into()))?;
-        let dtype = x.dtype();
-        let count = Array::from_f32(self.streams as f32).as_dtype(dtype)?;
-        let two = Array::from_f32(2.0).as_dtype(dtype)?;
-        let weights = multiply(&two, &sigmoid(&divide(&inject.forward(normed)?, &count)?)?)?;
-        let update = multiply(&output.expand_dims(-2)?, &weights.expand_dims(-1)?)?;
-        Ok(add(x, &update.reshape(x.shape())?)?)
+        let weights = forward(inject, normed)?;
+        let out = match decode_kernels::write_streams(x, output, &weights)? {
+            Some(out) => out,
+            None => {
+                let dtype = x.dtype();
+                let count = Array::from_f32(self.streams as f32).as_dtype(dtype)?;
+                let two = Array::from_f32(2.0).as_dtype(dtype)?;
+                let weights = multiply(&two, &sigmoid_fp32(&divide(&weights, &count)?)?)?;
+                let update = multiply(&output.expand_dims(-2)?, &weights.expand_dims(-1)?)?;
+                add(x, &update.reshape(x.shape())?)?
+            }
+        };
+        step_profile::end(part, &[&out])?;
+        Ok(out)
     }
 }
 
@@ -123,11 +153,13 @@ impl StreamMixer {
 fn stream_norm(x: &Array, weight: &Array, streams: i32, eps: f32) -> Result<Array> {
     let sh = x.shape();
     let hidden = sh[2] / streams;
-    let per_stream = x
-        .reshape(&[sh[0], sh[1], streams, hidden])?
-        .as_dtype(Dtype::Float32)?;
-    let normed = rms_norm_unscaled(&per_stream, eps)?;
-    Ok(multiply(&normed, &weight.reshape(&[streams, hidden])?)?.as_dtype(x.dtype())?)
+    let per_stream = x.reshape(&[sh[0], sh[1], streams, hidden])?;
+    let weight = weight.reshape(&[streams, hidden])?;
+    if let Some(normed) = decode_kernels::rms_norm_f32(&per_stream, &weight, eps)? {
+        return Ok(normed);
+    }
+    let normed = rms_norm_unscaled(&per_stream.as_dtype(Dtype::Float32)?, eps)?;
+    Ok(multiply(&normed, &weight)?.as_dtype(x.dtype())?)
 }
 
 fn norm_weight(w: &Weights, stem: &str, precision: PrecisionProfile) -> Result<Array> {
@@ -141,6 +173,11 @@ fn dense(w: &Weights, stem: &str) -> Result<Projection> {
         w.require(&format!("{stem}.weight"))?.as_dtype(compute())?,
         None,
     )
+}
+
+/// `x` through one of them.
+fn forward(projection: &Projection, x: &Array) -> Result<Array> {
+    projection.forward_with_dense(x, decode_kernels::linear)
 }
 
 /// The token lookup of one layer: rows of a table far larger than memory, chosen by hashing the
@@ -235,10 +272,12 @@ impl Lookup {
             let mut history = self.hasher.history_after(before);
             rows.extend(self.hasher.rows(&mut history, new));
         }
+        let part = step_profile::part("table: read");
         let values = self
             .table
             .read(&rows)
             .map_err(|e| Error::Msg(e.to_string()))?;
+        drop(part);
         let shape = [states.len() as i32, len as i32, self.embed_dim];
         Ok(Array::from_slice(&values, &shape).as_dtype(compute())?)
     }
@@ -260,7 +299,7 @@ impl Lookup {
             &sign(&gate)?,
         )?;
         let value = self.value.forward(rows)?.expand_dims(-2)?;
-        let gated = multiply(&sigmoid(&gate)?, &value)?
+        let gated = multiply(&sigmoid_fp32(&gate)?, &value)?
             .reshape(&per_stream)?
             .reshape(sh)?;
 
@@ -374,6 +413,12 @@ impl Streams {
         let mut x = if layer == 0 {
             copy_to_streams(x, self.count)?
         } else {
+            // A lookup waits for the disk, so the layers before one go to the GPU too.
+            let reads = self.lookups.iter().any(|lookup| lookup.layer == layer);
+            if reads || layer.is_multiple_of(LAYERS_TO_HAND_OVER) {
+                let _part = step_profile::part("hand layers to the GPU");
+                MlxExecPolicy::new().async_eval([x])?;
+            }
             x.clone()
         };
         for (index, lookup) in self.lookups.iter().enumerate() {
@@ -383,7 +428,9 @@ impl Streams {
                     .iter_mut()
                     .map(|state| &mut state.lookups[index].rows)
                     .collect();
+                let part = step_profile::part("table: rows into the streams");
                 x = add(&x, &lookup.forward(&x, &rows, pasts, eps)?)?;
+                step_profile::end(part, &[&x])?;
             }
         }
         Ok(x)
@@ -435,7 +482,7 @@ impl StreamState {
 
     pub(super) fn capture_across(&mut self, end: i32) {
         for lookup in &mut self.lookups {
-            lookup.rows.capture_end = end;
+            lookup.rows.capture_across(end);
         }
     }
 
@@ -549,6 +596,12 @@ impl Rows {
     fn capture(&mut self, ranges: impl Iterator<Item = Range<i32>>) {
         let end = self.end();
         self.wanted = ranges.filter(|range| range.end > end).collect();
+    }
+
+    fn capture_across(&mut self, end: i32) {
+        if !self.wanted.is_empty() {
+            self.capture_end = end;
+        }
     }
 
     fn clear_capture(&mut self) {
@@ -677,7 +730,7 @@ impl SparseIndex {
 
     /// The index queries and keys of an attention layer's input, for [`attend`](Self::attend).
     pub(super) fn project(&self, x: &Array) -> Result<Array> {
-        self.projection.forward(x)
+        forward(&self.projection, x)
     }
 
     /// Attention of `queries` `[1, H, S, hd]` over the cached `keys` and `values`
@@ -760,9 +813,13 @@ impl SparseIndex {
                     queries, keys, values, &selected, rows, scale,
                 )?);
                 order.extend_from_slice(rows);
-                unevaluated += 1;
-                if unevaluated == SPARSE_EVAL_TILES {
+                unevaluated += rows.len();
+                #[cfg(test)]
+                tests::held::add(rows.len());
+                if unevaluated + SPARSE_TILE > SPARSE_EVAL_QUERIES {
                     MlxExecPolicy::new().materialize_all(outputs.iter())?;
+                    #[cfg(test)]
+                    tests::held::evaluated();
                     unevaluated = 0;
                 }
             }
@@ -935,7 +992,7 @@ impl IndexState {
     }
 
     pub(super) fn capture_across(&mut self, end: i32) {
-        self.tail.capture_end = end;
+        self.tail.capture_across(end);
     }
 
     pub(super) fn clear_capture(&mut self) {

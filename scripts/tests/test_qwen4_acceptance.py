@@ -99,6 +99,14 @@ class PlanTests(unittest.TestCase):
                 with self.assertRaises(acceptance.RequestError):
                     plan({"scenario_file": "../mine.json"})
 
+    def test_a_profile_plays_no_conversation(self):
+        document, _ = plan({"model": "/tiers/q4", "profile": True})
+        self.assertIs(document["profile"], True)
+        self.assertNotIn("profile", plan({"profile": False})[0])
+        for request in ({"profile": 1}, {"profile": True, "conversations": ["chat"]}):
+            with self.subTest(request=request), self.assertRaises(acceptance.RequestError):
+                plan(request)
+
     def test_a_bad_request_is_refused_before_anything_is_downloaded(self):
         for request in ("not json", "[]", {"modle": "x"}, {"model": "Qwen/Qwen4-35B-A3B"},
                         {"model": "hub:a/b@main"}, {"model": "/a\nb"}, {"model": 3},
@@ -240,7 +248,8 @@ class MlxTests(unittest.TestCase):
                     mock.patch.object(acceptance, "snapshot_bytes", return_value=RUN), \
                     mock.patch.dict("os.environ", clear=True), mock.patch("sys.stdout"):
                 passed = acceptance.run_mlx(output, output, Path("binary"), 90)
-            return passed, commands[0], acceptance.read_json(output / "summary.json")
+            summary = output / "summary.json"
+            return passed, commands[0], acceptance.read_json(summary) if summary.is_file() else None
 
     def test_the_run_is_guarded_at_the_weights_plus_twenty_gib_or_the_requested_cap(self):
         passed, command, summary = self.run_mlx({})
@@ -253,9 +262,17 @@ class MlxTests(unittest.TestCase):
             with self.assertRaises(acceptance.RequestError):
                 plan({"memory_cap_gib": cap})
 
+    def test_a_profile_is_guarded_and_has_no_conversations_to_judge(self):
+        passed, command, summary = self.run_mlx({"profile": True})
+        self.assertTrue(passed)
+        self.assertEqual(command[6:8], ["binary", "profile"])
+        self.assertTrue(command[9].endswith("profile.json"))
+        self.assertIsNone(summary)
+
     def test_a_downloaded_reference_is_passed_to_the_binary(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder)
+            acceptance.write_json(output / "plan.json", {})
             self.assertEqual(len(acceptance.run_command(output, Path("binary"), output)), 5)
             (output / "reference").mkdir()
             command = acceptance.run_command(output, Path("binary"), output)

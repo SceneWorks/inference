@@ -35,19 +35,22 @@ use mlx_rs::ops::{
 };
 use mlx_rs::{Array, Dtype};
 
+use crate::decode::step_profile;
 use crate::error::{Error, Result};
 use crate::models::deepstack::{self, deepstack_fused_decoder_layers};
 use crate::primitives::attention::{sdpa_capped, AttnMask};
+use crate::primitives::decode_kernels;
 #[cfg(test)]
 use crate::primitives::gated_delta::compute_g;
 use crate::primitives::gated_delta::{
-    causal_depthwise_conv_traced, causal_depthwise_conv_traced_f32_accum, gated_delta_recurrence,
-    prepare_gdn_recurrence_inputs, rms_norm_gated, tree_conv_windows, tree_depthwise_conv_for_plan,
-    ConvTrace, DeltaNetCache, TreePlan,
+    causal_depthwise_conv_traced, causal_depthwise_conv_traced_f32_accum,
+    causal_depthwise_conv_traced_fused, gated_delta_recurrence, prepare_gdn_recurrence_inputs,
+    rms_norm_gated, tree_conv_windows, tree_depthwise_conv_for_plan, ConvTrace, DeltaNetCache,
+    TreePlan,
 };
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache};
 use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu, SwitchLinear};
-use crate::primitives::nn::{embed, rms_norm, silu};
+use crate::primitives::nn::{embed, rms_norm, sigmoid_fp32, silu};
 use crate::primitives::prism::PrismEmbedding;
 use crate::primitives::projection::{Projection, QuantSpec};
 use crate::primitives::quant::{QuantizedEmbedding, QuantizedLinear};
@@ -82,6 +85,11 @@ enum PrecisionProfile {
 }
 
 impl PrecisionProfile {
+    /// Whether the kernels of [`decode_kernels`] may run.
+    fn is_qwen4(self) -> bool {
+        matches!(self, Self::Qwen4 { .. })
+    }
+
     fn norm_weight(self, weight: Array, prism: bool) -> Result<Array> {
         if self != Self::Native {
             debug_assert!(!prism);
@@ -95,6 +103,11 @@ impl PrecisionProfile {
     }
 
     fn norm(self, x: &Array, weight: &Array, eps: f32) -> Result<Array> {
+        if self.is_qwen4() {
+            if let Some(out) = decode_kernels::rms_norm_f32(x, weight, eps)? {
+                return Ok(out);
+            }
+        }
         if self != Self::Native {
             // Both fused-kernel inputs are F32, so normalization AND multiplication precede
             // the single output narrowing, without relying on mixed-input promotion.
@@ -104,7 +117,21 @@ impl PrecisionProfile {
         }
     }
 
+    /// `x`, rounded to the dtype of `gate`, normalized and gated in it.
     fn gated_norm(self, x: &Array, weight: &Array, gate: &Array, eps: f32) -> Result<Array> {
+        let sigmoid_gate = matches!(
+            self,
+            Self::Qwen4 {
+                gate: OutputGate::Sigmoid
+            }
+        );
+        if self.is_qwen4() {
+            let fused = decode_kernels::rms_norm_gated_f32(x, weight, gate, eps, !sigmoid_gate)?;
+            if let Some(out) = fused {
+                return Ok(out);
+            }
+        }
+        let x = &x.as_dtype(gate.dtype())?;
         if self != Self::Native {
             // Frozen Qwen3_5RMSNormGated differs from its zero-centered RMSNorm:
             // narrow the normalized values BEFORE the direct weight multiplication,
@@ -115,11 +142,10 @@ impl PrecisionProfile {
                 .as_dtype(x.dtype())?;
             let weighted = multiply(weight, &normalized)?;
             let gate = gate.as_dtype(Dtype::Float32)?;
-            let gate = match self {
-                Self::Qwen4 {
-                    gate: OutputGate::Sigmoid,
-                } => sigmoid(&gate)?,
-                _ => silu(&gate)?,
+            let gate = if sigmoid_gate {
+                sigmoid(&gate)?
+            } else {
+                silu(&gate)?
             };
             Ok(multiply(&weighted.as_dtype(Dtype::Float32)?, &gate)?.as_dtype(x.dtype())?)
         } else {
@@ -127,8 +153,18 @@ impl PrecisionProfile {
         }
     }
 
+    /// `x` through `projection`.
+    fn project(self, projection: &Projection, x: &Array) -> Result<Array> {
+        match self {
+            Self::Qwen4 { .. } => projection.forward_with_dense(x, decode_kernels::linear),
+            _ => projection.forward(x),
+        }
+    }
+
     fn convolve(self, x: &Array, weight: &Array, state: &Array) -> Result<(Array, ConvTrace)> {
-        if self != Self::Native {
+        if self.is_qwen4() {
+            causal_depthwise_conv_traced_fused(x, weight, state)
+        } else if self != Self::Native {
             causal_depthwise_conv_traced_f32_accum(x, weight, state)
         } else {
             causal_depthwise_conv_traced(x, weight, state)
@@ -201,10 +237,18 @@ fn sigmoid_mul_compiled_impl(
     multiply(merged, &sigmoid(gate)?)
 }
 
+fn sigmoid_mul_fp32_compiled_impl(
+    (merged, gate): (&Array, &Array),
+) -> std::result::Result<Array, mlx_rs::error::Exception> {
+    let gate32 = gate.as_dtype(Dtype::Float32)?;
+    multiply(merged, &sigmoid(&gate32)?.as_dtype(gate.dtype())?)
+}
+
 struct Qwen35CompiledEpilogues {
     swiglu_native: Box<dyn mlx_rs::transforms::compile::RetainedBinary>,
     swiglu_frozen_hf: Box<dyn mlx_rs::transforms::compile::RetainedBinary>,
     sigmoid_mul: Box<dyn mlx_rs::transforms::compile::RetainedBinary>,
+    sigmoid_mul_fp32: Box<dyn mlx_rs::transforms::compile::RetainedBinary>,
 }
 
 impl Qwen35CompiledEpilogues {
@@ -214,6 +258,7 @@ impl Qwen35CompiledEpilogues {
             swiglu_native: compile_retained(swiglu_native_compiled_impl, true),
             swiglu_frozen_hf: compile_retained(swiglu_frozen_hf_compiled_impl, true),
             sigmoid_mul: compile_retained(sigmoid_mul_compiled_impl, true),
+            sigmoid_mul_fp32: compile_retained(sigmoid_mul_fp32_compiled_impl, true),
         }
     }
 }
@@ -959,17 +1004,17 @@ impl<const N: usize> HorizGroup<N> {
         }
     }
 
-    fn forward_split(&self, x: &Array) -> Result<[Array; N]> {
+    fn forward_split(&self, x: &Array, precision: PrecisionProfile) -> Result<[Array; N]> {
         match self {
             Self::Separate(parts) => {
                 let mut outs = Vec::with_capacity(N);
                 for p in parts {
-                    outs.push(p.forward(x)?);
+                    outs.push(precision.project(p, x)?);
                 }
                 Ok(outs.try_into().unwrap_or_else(|_| unreachable!()))
             }
             Self::Fused { proj, widths } => {
-                let total = proj.forward(x)?;
+                let total = precision.project(proj, x)?;
                 if N == 1 {
                     return Ok(vec![total].try_into().unwrap_or_else(|_| unreachable!()));
                 }
@@ -1139,12 +1184,12 @@ impl DeltaInProj {
         }
     }
 
-    fn forward_split(&self, x: &Array) -> Result<[Array; 4]> {
+    fn forward_split(&self, x: &Array, precision: PrecisionProfile) -> Result<[Array; 4]> {
         match self {
-            Self::FusedAll(g) => g.forward_split(x),
+            Self::FusedAll(g) => g.forward_split(x, precision),
             Self::Paired { qkvz, ab } => {
-                let [qkv, z] = qkvz.forward_split(x)?;
-                let [a, b] = ab.forward_split(x)?;
+                let [qkv, z] = qkvz.forward_split(x, precision)?;
+                let [a, b] = ab.forward_split(x, precision)?;
                 Ok([qkv, z, a, b])
             }
         }
@@ -1420,7 +1465,7 @@ impl GatedDeltaNet {
     fn project_conv_inputs(&self, x: &Array) -> Result<(Array, Dtype, Array, Array, Array)> {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
-        let [mixed, z_flat, a_in, b_in] = self.in_proj.forward_split(x)?;
+        let [mixed, z_flat, a_in, b_in] = self.in_proj.forward_split(x, self.precision)?;
         let dt = mixed.dtype();
         let z = z_flat.reshape(&[b, s, self.num_v_heads, self.head_v_dim])?;
         Ok((mixed, dt, z, a_in, b_in))
@@ -1455,16 +1500,18 @@ impl GatedDeltaNet {
         )
     }
 
-    fn finish_output(&self, y: &Array, z: &Array, dt: Dtype, b: i32, s: i32) -> Result<Array> {
-        let out = self.normalize_output(&y.as_dtype(dt)?, z)?;
-        self.out_proj
-            .forward(&out.reshape(&[b, s, self.value_dim])?)
+    fn finish_output(&self, y: &Array, z: &Array, b: i32, s: i32) -> Result<Array> {
+        let out = self.normalize_output(y, z)?;
+        self.precision
+            .project(&self.out_proj, &out.reshape(&[b, s, self.value_dim])?)
     }
 
     fn forward(&self, x: &Array, cache: &mut DeltaNetCache) -> Result<Array> {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
+        let part = step_profile::part("DeltaNet: projections");
         let (mixed, dt, z, a_in, b_in) = self.project_conv_inputs(x)?;
+        step_profile::end(part, &[&mixed, &z, &a_in, &b_in])?;
 
         // Short conv over the q‖k‖v channels (only these are convolved), seeded by the cache tail,
         // then a *contiguous* split into q [key_dim] ‖ k [key_dim] ‖ v [value_dim] and reshape to heads.
@@ -1474,6 +1521,7 @@ impl GatedDeltaNet {
         };
         // A tree verify forward (feature SW-F328) convolves each row over its own branch.
         let tree = cache.armed_tree();
+        let part = step_profile::part("DeltaNet: convolution");
         let (conv_out, conv) = match &tree {
             Some(plan) => {
                 let windows = tree_conv_windows(plan, self.conv_kernel);
@@ -1493,17 +1541,25 @@ impl GatedDeltaNet {
                 (out, Ok(trace))
             }
         };
+        step_profile::end(part, &[&conv_out])?;
+        let part = step_profile::part("DeltaNet: preparation");
         let (q32, k32, v32, g32, beta32) =
             self.prepare_recurrence_inputs(&conv_out, &a_in, &b_in, b, s)?;
+        step_profile::end(part, &[&q32, &k32, &v32, &g32, &beta32])?;
+        let part = step_profile::part("DeltaNet: recurrence");
         let y = match conv {
             Ok(trace) => cache.advance(trace, &q32, &k32, &v32, &g32, &beta32)?,
             Err((cat, windows)) => {
                 cache.advance_tree(cat, windows, &q32, &k32, &v32, &g32, &beta32)?
             }
         };
+        step_profile::end(part, &[&y])?;
 
         // Gated RMS-norm with z (back in the layer dtype), then the output projection.
-        self.finish_output(&y, &z, dt, b, s)
+        let part = step_profile::part("DeltaNet: output");
+        let out = self.finish_output(&y, &z, b, s)?;
+        step_profile::end(part, &[&out])?;
+        Ok(out)
     }
 
     /// Batched forward for continuous batching (`caches.len() == B`): linear projections and the
@@ -1585,7 +1641,7 @@ impl GatedDeltaNet {
         for (c, (tail, state)) in caches.iter_mut().zip(next_convs.into_iter().zip(next_ssms)) {
             c.update(tail, state, s);
         }
-        self.finish_output(&y, &z, dt, b, s)
+        self.finish_output(&y, &z, b, s)
     }
 }
 
@@ -1616,7 +1672,7 @@ impl Qwen35Attention {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
 
-        let [qg_flat, k_flat, v_flat] = self.qkv.forward_split(x)?;
+        let [qg_flat, k_flat, v_flat] = self.qkv.forward_split(x, self.precision)?;
         let qg = qg_flat.reshape(&[b, s, self.num_heads, 2 * self.head_dim])?;
         let qp = split_sections(&qg, &[self.head_dim], 3)?;
         let q = self.precision.norm(&qp[0], &self.q_norm, self.eps)?; // [B,S,H,hd]
@@ -1637,23 +1693,34 @@ impl Qwen35Attention {
     }
 
     fn finish_output(&self, out: &Array, gate: &Array, b: i32, s: i32) -> Result<Array> {
+        let part = step_profile::part("attention: output");
         let merged =
             out.transpose_axes(&[0, 2, 1, 3])?
                 .reshape(&[b, s, self.num_heads * self.head_dim])?;
         // Output gate: multiply by sigmoid(gate) before the output projection.
-        let gated = if use_compiled_epilogues() {
-            with_qwen35_compiled(|ops| ops.sigmoid_mul.call_mut((&merged, gate)))?
-        } else {
-            multiply(&merged, &sigmoid(gate)?)?
+        // Qwen4's is computed in f32 and rounded once, as Transformers does.
+        let fp32 = self.precision.is_qwen4();
+        let gated = match (use_compiled_epilogues(), fp32) {
+            (true, true) => {
+                with_qwen35_compiled(|ops| ops.sigmoid_mul_fp32.call_mut((&merged, gate)))?
+            }
+            (true, false) => with_qwen35_compiled(|ops| ops.sigmoid_mul.call_mut((&merged, gate)))?,
+            (false, true) => multiply(&merged, &sigmoid_fp32(gate)?)?,
+            (false, false) => multiply(&merged, &sigmoid(gate)?)?,
         };
-        self.o_proj.forward(&gated)
+        let out = self.precision.project(&self.o_proj, &gated)?;
+        step_profile::end(part, &[&out])?;
+        Ok(out)
     }
 
     fn forward(&self, x: &Array, cos: &Array, sin: &Array, cache: &mut AttnKv) -> Result<Array> {
+        let part = step_profile::part("attention: projections and cache");
         let (q, k, v, gate, b, s) = self.project_qkv_gate(x, cos, sin)?;
         let (k_all, v_all) = cache.update(&k, &v)?;
+        step_profile::end(part, &[&q, &k_all, &v_all, &gate])?;
         if let Some(index) = &self.index {
             let state = cache.index.as_mut().ok_or_else(no_index)?;
+            let part = step_profile::part("attention: index and selected tokens");
             let projected = index.project(x)?;
             let out = index.attend(
                 &projected,
@@ -1664,6 +1731,7 @@ impl Qwen35Attention {
                 self.scale,
                 state,
             )?;
+            step_profile::end(part, &[&out])?;
             return self.finish_output(&out, &gate, b, s);
         }
         // A tree verify forward (feature SW-F328) attends through its ancestor-only mask.
@@ -1671,7 +1739,9 @@ impl Qwen35Attention {
             .tree_mask
             .as_ref()
             .map_or(AttnMask::Causal, AttnMask::Additive);
+        let part = step_profile::part("attention: all tokens");
         let out = sdpa_capped(&q, &k_all, &v_all, self.scale, None, mask)?; // [B,H,S,hd]
+        step_profile::end(part, &[&out])?;
         self.finish_output(&out, &gate, b, s)
     }
 
@@ -1751,7 +1821,7 @@ struct Mlp {
 
 impl Mlp {
     fn forward(&self, x: &Array, precision: PrecisionProfile) -> Result<Array> {
-        let [gate, up] = self.gate_up.forward_split(x)?;
+        let [gate, up] = self.gate_up.forward_split(x, precision)?;
         let act = if use_compiled_epilogues() {
             with_qwen35_compiled(|ops| {
                 if precision == PrecisionProfile::Native {
@@ -1764,7 +1834,7 @@ impl Mlp {
             let g = precision.silu(&gate)?;
             multiply(&g, &up)?
         };
-        self.down.forward(&act)
+        precision.project(&self.down, &act)
     }
 }
 
@@ -2112,11 +2182,14 @@ impl DecoderLayer {
                 post_ln,
                 routed,
             } => {
-                let attention = |x: &Array| mix(&self.precision.norm(x, input_ln, self.eps)?);
-                let ffn = |x: &Array| {
-                    self.ffn
-                        .forward(&self.precision.norm(x, post_ln, self.eps)?, self.precision)
+                let normed = |x: &Array, weight: &Array| {
+                    let part = step_profile::part("layer norm");
+                    let out = self.precision.norm(x, weight, self.eps)?;
+                    step_profile::end(part, &[&out])?;
+                    Ok::<_, Error>(out)
                 };
+                let attention = |x: &Array| mix(&normed(x, input_ln)?);
+                let ffn = |x: &Array| self.ffn.forward(&normed(x, post_ln)?, self.precision);
                 if let Some(block) = routed {
                     return block.forward(x, attention, ffn);
                 }
@@ -3403,6 +3476,7 @@ impl Qwen35Model {
         let x = streams.enter_layer(visit, x, &mut [state], self.eps)?;
         let h = layer.forward(&x, cos, sin, &mut cache.layers[visit])?;
         if visit + 1 == self.layers.len() {
+            let _part = step_profile::part("hand the index keys to the GPU");
             // Nothing reads an index key before the context outgrows the budget. Started here, its
             // graph does not pile up over the tokens until then.
             MlxExecPolicy::new().async_eval(cache.stream_arrays())?;
@@ -3422,15 +3496,19 @@ impl Qwen35Model {
 
     /// The LM head's input for the last layer's output.
     fn output_norm(&self, h: &Array) -> Result<Array> {
-        match &self.norm {
-            OutputNorm::Rms(weight) => self.precision.norm(h, weight, self.eps),
-            OutputNorm::Streams(mixer) => Ok(mixer.read(h, self.eps)?.0),
-        }
+        let part = step_profile::part("output norm");
+        let out = match &self.norm {
+            OutputNorm::Rms(weight) => self.precision.norm(h, weight, self.eps)?,
+            OutputNorm::Streams(mixer) => mixer.read(h, self.eps)?.0,
+        };
+        step_profile::end(part, &[&out])?;
+        Ok(out)
     }
 
     /// Record `input_ids` for Qwen4's lookup. This waits for an id that is still being sampled,
     /// because the table is read on the CPU.
     fn push_tokens(&self, input_ids: &Array, cache: &mut Qwen35Cache) -> Result<()> {
+        step_profile::step(input_ids.shape()[1]);
         cache.check_plan(&self.cfg)?;
         if self.streams.is_none() {
             return Ok(());
@@ -4462,12 +4540,14 @@ impl Qwen35Model {
         let embeds = embeds.as_dtype(compute())?;
         let mut cache = self.new_cache();
         cache.push_tokens(input_ids)?;
-        for piece in qwen4::prefill_pieces(input_ids.len() as i32) {
-            let part = |a: &Array| qwen4::prefill_piece(a, &piece);
+        let len = input_ids.len() as i32;
+        for start in (0..len).step_by(qwen4::PREFILL_TOKENS as usize) {
+            let end = len.min(start + qwen4::PREFILL_TOKENS);
+            let part = |a: &Array| a.try_index((.., start..end, ..));
             let h =
                 self.hidden_from_embeds(&part(&embeds)?, &part(&cos)?, &part(&sin)?, &mut cache)?;
-            cache.materialize(None)?;
-            for row in 0..piece.end - piece.start {
+            cache.materialize(Some(&h))?;
+            for row in 0..end - start {
                 let logits = self.project(&h.try_index((.., row..row + 1, ..))?)?;
                 on_row(&crate::primitives::nn::to_f32_host(&logits)?);
             }
@@ -4958,6 +5038,10 @@ fn build_ffn(
             down: proj_q(lp("mlp.down_proj.weight"))?,
         }));
     };
+    let sparse = |moe: SparseMoe| match &cfg.qwen4 {
+        Some(_) => Ffn::Moe(moe.for_qwen4()),
+        None => Ffn::Moe(moe),
+    };
     let h = cfg.hidden_size;
     let mi = moe.moe_intermediate_size;
     let expert0 = lp("mlp.experts.0.gate_proj");
@@ -4996,7 +5080,7 @@ fn build_ffn(
         };
         let gate_up = bank(lp("mlp.experts.gate_up_proj"), [e, 2 * mi, h])?;
         let down = bank(lp("mlp.experts.down_proj"), [e, h, mi])?;
-        return Ok(Ffn::Moe(SparseMoe::with_gate_up(
+        return Ok(sparse(SparseMoe::with_gate_up(
             gate_projection(lp("mlp.gate.weight"))?,
             crate::primitives::moe::GateUp::Fused(gate_up),
             down,
@@ -5005,7 +5089,7 @@ fn build_ffn(
             routing(moe),
         )?));
     };
-    Ok(Ffn::Moe(SparseMoe::with_gate_up(
+    Ok(sparse(SparseMoe::with_gate_up(
         gate_projection(lp("mlp.gate.weight"))?,
         crate::primitives::moe::GateUp::Split { gate, up },
         down,
@@ -5478,6 +5562,7 @@ impl crate::models::VlmDecode for Qwen35Model {
 
 /// Token ids on the CPU, waiting for any that are still being sampled.
 fn host_ids(input_ids: &Array) -> Result<Vec<i32>> {
+    let _part = step_profile::part("wait for the table's tokens");
     let ids = crate::primitives::nn::contiguous(&input_ids.as_dtype(Dtype::Int32)?)?;
     MlxExecPolicy::new().materialize(&ids)?;
     Ok(ids.as_slice::<i32>().to_vec())

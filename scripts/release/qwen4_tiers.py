@@ -9,11 +9,13 @@ checkpoint without one is built and checked, never published.
     {"source": a key of SOURCES ("heretic"),
      "tiers": a list from q4, q8 and bf16 (all three),
      "publish": true to publish, instead of building, checking and reporting only,
+     "differences_run": the id of an earlier run of these profiles whose record `compare` takes,
      "mac_runner": the runner label an MLX job uses, "rw-llm" (the default) or "cv-validation"}
 
 ``compare`` compares the source's tensors with Qwen's release, byte for byte, and writes
 ``DIFFERENCES_FROM_OFFICIAL.json``. It fails if one is in the vision encoder, the lookup table or the
-MTP head. Shards the two repositories store with the same digest are not read.
+MTP head. Shards the two repositories store with the same digest are not read. The record depends on
+nothing but the two pinned revisions, so one of an earlier run serves as well.
 
 ``build`` makes one tier after the other in a scratch directory, checks it, publishes it as one commit
 to ``<repository>/<tier>/``, and deletes it. q4 and q8 come from the `prepare_snapshot` example. bf16 is
@@ -39,7 +41,8 @@ sys.path.insert(0, str(REPOSITORY))
 from scripts.ci import publish_hf_tiers, stage_pinned_hub_snapshots  # noqa: E402
 from scripts.ci.pinned_hub_source import pinned_manifest  # noqa: E402
 from scripts.release.qwen4_acceptance import (  # noqa: E402
-    OFFICIAL, SNAPSHOT_ENV, RequestError, prepare_tier, read_json, read_request, snapshot_of, write_json)
+    OFFICIAL, SNAPSHOT_ENV, RequestError, prepare_tier, read_json, read_request, run_id, snapshot_of, step_output,
+    write_json)
 from scripts.release.speculative_bench_campaign import hub_pin, safetensors_header  # noqa: E402
 
 SOURCES: dict[str, dict[str, Any]] = {
@@ -86,7 +89,7 @@ PROTECTED = {
 
 
 def plan(environ: dict[str, str]) -> dict[str, Any]:
-    request = read_request(environ, {"source", "tiers", "publish"})
+    request = read_request(environ, {"source", "tiers", "publish", "differences_run"})
     source, tiers = request.get("source", "heretic"), request.get("tiers", list(TIERS))
     publish = request.get("publish", False)
     if source not in SOURCES:
@@ -97,8 +100,11 @@ def plan(environ: dict[str, str]) -> dict[str, Any]:
         raise RequestError("publish must be true or false")
     if publish and not SOURCES[source]["targets"]:
         raise RequestError(f"no repository is approved for the tiers of {source!r}: they are not published")
+    if "differences_run" in request and source == "official":
+        raise RequestError("Qwen's release has no differences from itself")
+    earlier = {"differences_run": run_id(request, "differences_run")} if "differences_run" in request else {}
     snapshot, pin = hub_pin(SOURCES[source]["pin"], environ, "source")
-    return {"source": source, "tiers": [tier for tier in TIERS if tier in tiers], "publish": publish,
+    return {**earlier, "source": source, "tiers": [tier for tier in TIERS if tier in tiers], "publish": publish,
             "snapshot": snapshot,
             # The shape scripts/ci/stage_pinned_hub_snapshots.py stages.
             "asset_setup": "hub-snapshots", "hub_snapshots": {SNAPSHOT_ENV: pin}}
@@ -176,6 +182,13 @@ def compare(output: Path) -> bool:
     document = read_json(output / "plan.json")
     if document["source"] == "official":
         print("the source is Qwen's release itself")
+        return True
+    if "differences_run" in document:
+        # The workflow has put that run's artifact here.
+        earlier = output / "differences-run"
+        check_differences(earlier, document["hub_snapshots"][SNAPSHOT_ENV])
+        shutil.copyfile(earlier / DIFFERENCES, output / DIFFERENCES)
+        print(f"took {DIFFERENCES} of run {document['differences_run']}")
         return True
     environ = dict(os.environ)
     _, official = hub_pin(OFFICIAL, environ, "official")
@@ -257,10 +270,13 @@ def check_tier(tier: str, backend: str, files: dict[str, Path], snapshot: Path,
 
 
 def check_differences(output: Path, source: dict[str, str]) -> None:
-    """Refuse to publish without a record of `source`'s differences that has none in a protected part."""
+    """Refuse a record in `output` that is not of `source` and Qwen's release, or has a difference in a
+    protected part."""
     record = read_json(output / DIFFERENCES) if (output / DIFFERENCES).is_file() else {}
-    if record.get("source") != {key: source[key] for key in ("repository", "revision")}:
-        raise RequestError(f"{DIFFERENCES} is not of {source['repository']}@{source['revision']}")
+    pins = {"source": f"{source['repository']}@{source['revision']}", "official": OFFICIAL.removeprefix("hub:")}
+    for key, pin in pins.items():
+        if record.get(key) != dict(zip(("repository", "revision"), pin.split("@"))):
+            raise RequestError(f"{DIFFERENCES} is not of {pin}")
     if record.get("different_in") != dict.fromkeys(PROTECTED, 0):
         raise RequestError(f"{DIFFERENCES} has differences in a protected part: {record.get('different_in')}")
 
@@ -417,6 +433,7 @@ def main() -> int:
             document = plan(dict(os.environ))
             write_json(args.output / "plan.json", document)
             print(json.dumps(document, indent=2))
+            step_output("differences_run", document.get("differences_run", ""))
             if document["publish"]:
                 from huggingface_hub import HfApi
 

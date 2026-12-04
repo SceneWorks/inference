@@ -16,6 +16,7 @@
 pub mod activation;
 pub mod attention;
 pub mod coherence;
+pub(crate) mod decode_kernels;
 pub mod fused;
 pub mod gated_delta;
 pub mod kv_cache;

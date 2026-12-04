@@ -174,7 +174,8 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan(source="official")["hub_snapshots"]["QWEN4_SNAPSHOT"]["repository"],
                          "Qwen/Qwen4-35B-A3B")
         for request in ({"source": "official", "publish": True}, {"source": "other"}, {"tiers": []},
-                        {"tiers": ["q5"]}, {"publish": "yes"}, {"repository": "a/b"}):
+                        {"tiers": ["q5"]}, {"publish": "yes"}, {"repository": "a/b"}, {"differences_run": "1; x"},
+                        {"source": "official", "differences_run": 1}):
             with self.subTest(request=request), self.assertRaises(acceptance.RequestError):
                 plan(**request)
 
@@ -252,6 +253,8 @@ class BuildTests(unittest.TestCase):
         self.hub.repositories[SOURCE] = self.source
         self.shards = None
         self.differences = {"source": {"repository": SOURCE, "revision": tiers.SOURCES["heretic"]["pin"].split("@")[1]},
+                            "official": {"repository": "Qwen/Qwen4-35B-A3B",
+                                         "revision": "849378c8db0d4537b7c6731738147378729d8920"},
                             "different_in": dict.fromkeys(tiers.PROTECTED, 0)}
 
     def build(self, run="1", **request):
@@ -310,6 +313,26 @@ class BuildTests(unittest.TestCase):
         for row in report["tiers"]["bf16"]["files"]:
             self.assertEqual(hashlib.sha256(files[row["path"]]).hexdigest(), row["sha256"])
 
+    def test_the_record_of_an_earlier_run_serves_if_it_is_of_the_same_revisions(self):
+        good = self.differences
+        for record, message in ((good, None), (None, "is not of"),
+                                ({**good, "source": {**good["source"], "revision": "0" * 40}}, "is not of aimeri/"),
+                                ({**good, "official": {**good["official"], "revision": "0" * 40}}, "is not of Qwen/"),
+                                ({**good, "different_in": {**good["different_in"], "lookup table": 1}}, "protected")):
+            with self.subTest(record=record), tempfile.TemporaryDirectory() as folder, mock.patch("builtins.print"):
+                output = Path(folder)
+                acceptance.write_json(output / "plan.json", plan(differences_run=123, publish=True))
+                (output / "differences-run").mkdir()
+                if record is not None:
+                    acceptance.write_json(output / "differences-run" / tiers.DIFFERENCES, record)
+                if message:
+                    with self.assertRaisesRegex(acceptance.RequestError, message):
+                        tiers.compare(output)
+                    self.assertFalse((output / tiers.DIFFERENCES).exists())
+                else:
+                    self.assertTrue(tiers.compare(output))
+                    self.assertEqual(acceptance.read_json(output / tiers.DIFFERENCES), good)
+
     def test_a_rerun_commits_only_a_tier_that_is_not_right(self):
         self.build(publish=True)
         before = dict(self.hub.repositories[TARGET])
@@ -361,6 +384,7 @@ class BuildTests(unittest.TestCase):
         for run, record, message in (
             ("1", None, "is not of"), ("2", {}, "is not of"),
             ("3", {**good, "source": {**good["source"], "revision": "0" * 40}}, "is not of"),
+            ("6", {**good, "official": good["source"]}, "is not of Qwen/"),
             ("4", {**good, "different_in": {**good["different_in"], "MTP head": 1}}, "protected part"),
             ("5", {**good, "different_in": {}}, "protected part"),
         ):

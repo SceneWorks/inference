@@ -22,6 +22,7 @@ whose keys are all optional::
      "conversations": ["describe", "chat"],
      "scenario_file": "a scenario in this repository to play as well",
      "reference_run": the id of the workflow run that recorded the transformers reference,
+     "profile": true to time the parts of a decode step instead of playing conversations,
      "memory_cap_gib": the process footprint at which the MLX run is stopped,
      "mac_runner": the runner label an MLX job uses, "rw-llm" (the default) or "cv-validation"}
 
@@ -195,10 +196,22 @@ def read_request(environ: dict[str, str], allowed: set[str]) -> dict[str, Any]:
     return request
 
 
+def run_id(request: dict[str, Any], key: str) -> str:
+    if not re.fullmatch(r"[0-9]+", str(request[key])):
+        raise RequestError(f"{key} must be a workflow run id")
+    return str(request[key])
+
+
+def step_output(name: str, value: str) -> None:
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(f"{name}={value}\n")
+
+
 def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
     """The validated plan and scenario of ``$QWEN4_REQUEST``."""
     request = read_request(environ, {
-        "model", "prepare", "conversations", "scenario_file", "reference_run", "memory_cap_gib"})
+        "model", "prepare", "conversations", "scenario_file", "reference_run", "profile", "memory_cap_gib"})
     model = request.get("model", OFFICIAL)
     if not isinstance(model, str) or any(ord(c) < 32 for c in model):
         raise RequestError("model must be a one-line string")
@@ -227,12 +240,18 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
                 if not Path(image).is_file():
                     raise RequestError(f"image {image} does not exist")
 
+    profile = request.get("profile", False)
+    if type(profile) is not bool or profile and set(request) & {"conversations", "scenario_file", "reference_run"}:
+        raise RequestError("profile must be true or false, and a profile plays no conversation")
+
     cap = request.get("memory_cap_gib")
     if cap is not None and (type(cap) not in (int, float) or not 8 <= cap <= 110):
         raise RequestError("memory_cap_gib must be a number from 8 to 110")
 
     snapshot, source = pin or (model, None)
     document = {"model": model, "snapshot": snapshot}
+    if profile:
+        document["profile"] = True
     if cap is not None:
         document["memory_cap_gib"] = cap
     if "prepare" in request:
@@ -240,11 +259,9 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
             raise RequestError("prepare is q4 or q8, of a hub: pin of a whole repository")
         document["prepare"] = request["prepare"]
     if "reference_run" in request:
-        if not re.fullmatch(r"[0-9]+", str(request["reference_run"])):
-            raise RequestError("reference_run must be a workflow run id")
         if model != OFFICIAL or "prepare" in request or "describe" not in names:
             raise RequestError("the reference is of the official bf16 checkpoint's `describe` conversation")
-        document["reference_run"] = str(request["reference_run"])
+        document["reference_run"] = run_id(request, "reference_run")
     if source:
         # The shape scripts/ci/stage_pinned_hub_snapshots.py stages.
         document |= {"asset_setup": "hub-snapshots", "hub_snapshots": {SNAPSHOT_ENV: source}}
@@ -620,10 +637,14 @@ def run(output: Path, snapshot: Path, binary: Path, wait_minutes: float, run_min
     result = run_on_card("run", run_command(output, binary, snapshot), output,
                          estimate["device_required_bytes"] + DEVICE_MARGIN_BYTES,
                          wait_minutes, run_minutes, estimate=estimate, **snapshot_bytes(snapshot))
+    if read_json(output / "plan.json").get("profile"):
+        print((output / "run.stdout.log").read_text(encoding="utf-8", errors="replace"), flush=True)
     return finish(output, result["returncode"])
 
 
 def run_command(output: Path, binary: Path, snapshot: Path) -> list[str]:
+    if read_json(output / "plan.json").get("profile"):
+        return [str(binary), "profile", str(snapshot), str(output / "profile.json")]
     command = [str(binary), "run", str(snapshot), str(output / "scenario.json"), str(output / "record.json")]
     if (output / "reference").is_dir():
         (output / "trace").mkdir()
@@ -632,6 +653,8 @@ def run_command(output: Path, binary: Path, snapshot: Path) -> list[str]:
 
 
 def finish(output: Path, returncode: int) -> bool:
+    if read_json(output / "plan.json").get("profile"):
+        return returncode == 0
     if returncode != 0 and not (output / "record.json").is_file():
         return False
     return summarize(output) and returncode == 0
@@ -720,9 +743,7 @@ def main() -> int:
             write_json(args.output / "plan.json", document)
             write_json(args.output / "scenario.json", scenario)
             print(json.dumps(document, indent=2))
-            if os.environ.get("GITHUB_OUTPUT"):
-                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as handle:
-                    handle.write(f"reference_run={document.get('reference_run', '')}\n")
+            step_output("reference_run", document.get("reference_run", ""))
             return 0
         if args.command in ("run", "run-mlx"):
             binary = args.binary.resolve()

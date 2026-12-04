@@ -291,7 +291,7 @@ on:
       # the Mac an MLX job runs on (`mac_runner`). `scripts/release/qwen4_acceptance.py` and
       # `qwen4_tiers.py` document and validate it.
       qwen4_request:
-        description: "qwen4-* only: JSON, {} for the defaults. Fields in scripts/release/qwen4_acceptance.py; for qwen4-tiers-* {\"source\", \"tiers\", \"publish\", \"mac_runner\"} in qwen4_tiers.py"
+        description: "qwen4-* only: JSON, {} for the defaults. Fields in scripts/release/qwen4_acceptance.py; for qwen4-tiers-* {\"source\", \"tiers\", \"publish\", \"differences_run\", \"mac_runner\"} in qwen4_tiers.py"
         type: string
         required: false
         default: "{}"
@@ -5069,7 +5069,7 @@ jobs:
     needs: validate-selection
     if: github.event_name == 'workflow_dispatch' && (inputs.profile == 'qwen4-cuda' || inputs.profile == 'qwen4-mlx' || inputs.profile == 'qwen4-reference' || inputs.profile == 'qwen4-tiers-candle' || inputs.profile == 'qwen4-tiers-mlx')
     permissions:
-      actions: read # the reference artifact of an earlier run
+      actions: read # the reference or the differences record of an earlier run
       contents: read
     uses: ./.github/workflows/real-weights-qwen4.yml
     with:

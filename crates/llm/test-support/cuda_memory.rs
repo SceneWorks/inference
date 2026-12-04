@@ -6,9 +6,16 @@ use std::sync::{Arc, OnceLock};
 /// tensors hold. Both are device-wide, so they include whatever else holds the card. `None` off
 /// CUDA. Shared by the benchmark entry point and the `run_conversations` example.
 pub fn cuda_used_and_live_bytes() -> Option<(u64, u64)> {
-    let (free, total) = context()?.mem_get_info().ok()?;
-    let used = (total - free) as u64;
-    Some((used, used.saturating_sub(idle_pool_bytes()?)))
+    loop {
+        let idle = idle_pool_bytes()?;
+        let (free, total) = context()?.mem_get_info().ok()?;
+        // The pool may give gigabytes back to the driver while these are read, and a difference of
+        // two moments would then count them as live.
+        if idle_pool_bytes()?.abs_diff(idle) < 1 << 28 {
+            let used = (total - free) as u64;
+            return Some((used, used.saturating_sub(idle)));
+        }
+    }
 }
 
 /// The bytes this process's allocation pool holds without using them: freed tensors, above all the
@@ -34,6 +41,23 @@ fn idle_pool_bytes() -> Option<u64> {
     let reserved = read(sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT)?;
     let used = read(sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?;
     Some(reserved.saturating_sub(used))
+}
+
+/// The most the driver ever reserved for this process's captured graphs, which is beside the
+/// allocation pool.
+#[allow(dead_code)] // one of the files that include this module
+pub fn graph_high_water_bytes() -> Option<u64> {
+    let context = context()?;
+    let mut value = 0_u64;
+    // SAFETY: the device is the live context's, and the attribute is a u64.
+    let status = unsafe {
+        sys::cuDeviceGetGraphMemAttribute(
+            context.cu_device(),
+            sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_RESERVED_MEM_HIGH,
+            (&mut value as *mut u64).cast(),
+        )
+    };
+    (status == sys::CUresult::CUDA_SUCCESS).then_some(value)
 }
 
 fn context() -> Option<&'static Arc<CudaContext>> {
