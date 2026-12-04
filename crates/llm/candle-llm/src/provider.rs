@@ -262,25 +262,6 @@ fn priced_request_bytes_tapped(
     cuda_graphs: bool,
     tap_width: Option<u64>,
 ) -> Option<u64> {
-    // The shared estimate would charge Qwen4 K and V for every layer, the whole prompt at once, and
-    // copies of its experts for every token of it. No CUDA graph is ever captured for it.
-    if let (Decoder::Qwen35(decoder), Some(_)) = (model, model.qwen4()) {
-        let keep = match route {
-            DecodeRoute::Engine { drafts, .. } => drafts as usize + 1,
-            DecodeRoute::Reference => crate::models::qwen35::REFERENCE_MAX_CHECKPOINTS,
-        };
-        let positions = admitted_prompt
-            .checked_add(max_new_tokens as usize)?
-            .checked_add(route.drafts() as usize)?;
-        let head = route.proposer() == ProposerKind::Mtp;
-        let [kept, working] =
-            decoder.qwen4_request_bytes(admitted_prompt, positions, keep, head)?;
-        return kept.checked_add(working)?.checked_add(vision_workspace);
-    }
-    let geometry = match route {
-        DecodeRoute::Engine { drafts, .. } => model.step_memory_geometry(drafts as usize),
-        DecodeRoute::Reference => model.memory_geometry(),
-    };
     let graph_workspace = match route {
         DecodeRoute::Engine { proposer, drafts } => {
             let positions = u64::try_from(admitted_prompt)
@@ -298,6 +279,33 @@ fn priced_request_bytes_tapped(
                 .checked_add(model.device_step_bytes(drafts, positions)?)?
         }
         DecodeRoute::Reference => 0,
+    };
+    // The shared estimate would charge Qwen4 K and V for every layer, the whole prompt at once, and
+    // copies of its experts for every token of it.
+    if let (Decoder::Qwen35(decoder), Some(_)) = (model, model.qwen4()) {
+        let keep = match route {
+            DecodeRoute::Engine { drafts, .. } => drafts as usize + 1,
+            DecodeRoute::Reference => crate::models::qwen35::REFERENCE_MAX_CHECKPOINTS,
+        };
+        let positions = admitted_prompt
+            .checked_add(max_new_tokens as usize)?
+            .checked_add(route.drafts() as usize)?;
+        let head = route.proposer() == ProposerKind::Mtp;
+        let [kept, working] =
+            decoder.qwen4_request_bytes(admitted_prompt, positions, keep, head)?;
+        let fixed = match route {
+            DecodeRoute::Engine { .. } => decoder.qwen4_fixed_bytes(positions, keep),
+            DecodeRoute::Reference => 0,
+        };
+        return kept
+            .checked_add(working)?
+            .checked_add(fixed)?
+            .checked_add(graph_workspace)?
+            .checked_add(vision_workspace);
+    }
+    let geometry = match route {
+        DecodeRoute::Engine { drafts, .. } => model.step_memory_geometry(drafts as usize),
+        DecodeRoute::Reference => model.memory_geometry(),
     };
     core_llm::estimate_chunked_request_bytes_with_recurrent_copies(
         admitted_prompt,
@@ -591,8 +599,14 @@ impl Decoder {
                         // The shared estimator charges eight hidden-width FP32
                         // rows per token and uses this term for CUDA graph shapes
                         // too. The Loop carries two residual streams through both
-                        // branches (including the FP32 router normalization).
-                        c.hidden_size * if c.sensenova_loop.is_some() { 2 } else { 1 },
+                        // branches (including the FP32 router normalization), and
+                        // Qwen4 its own residual streams.
+                        c.hidden_size
+                            * match (&c.sensenova_loop, &c.qwen4) {
+                                (Some(_), _) => 2,
+                                (_, Some(qwen4)) => qwen4.residual_streams.count as i32,
+                                _ => 1,
+                            },
                         c.intermediate_size,
                         c.vocab_size,
                         m.recurrent_state_bytes(1 + retained_checkpoints) as u64,
@@ -1907,6 +1921,7 @@ impl LlamaProvider {
                     .ok()?
                     .checked_add(u64::try_from(m.recurrent_state_bytes(1)).ok()?)?
                     .checked_add(m.qwen4_state_bytes(b, 0))?
+                    .checked_add(m.qwen4_fixed_bytes(b, 0))?
                     .checked_add(head)
             }
             (Decoder::Qwen35(_), None) => Some(0),

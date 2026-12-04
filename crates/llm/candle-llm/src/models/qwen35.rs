@@ -1546,9 +1546,9 @@ enum KvSlot<'a> {
     GrowingTree(&'a mut AttnKv, &'a Tensor),
     /// A tree verify forward on the static slot, written at its host offset.
     StaticTree(&'a mut StaticKvCache, &'a Tensor),
-    /// A capture-safe bucketed tree verify forward on the static slot (`SW-F391`): writes rows at
-    /// device index `start` (`[1]` `U32`) and attends across full static buffers using the
-    /// staged additive mask `[1, 1, P, kv_cap]`.
+    /// A capture-safe forward on the static slot under a mask, of a bucketed tree verify (`SW-F391`)
+    /// or of a Qwen4 step: writes rows at device index `start` (`[1]` `U32`) and attends across full
+    /// static buffers using the additive mask `[1, 1, P, kv_cap]`.
     IndexedTree(&'a mut StaticKvCache, &'a Tensor, &'a Tensor),
     /// A pooled continuous-batching full-attention slot (`attn_idx` in `0..full_attention_layers`).
     Paged(&'a mut PagedKvCache, usize),
@@ -2048,16 +2048,17 @@ impl DecoderLayer {
         let Residual::Streams(streams) = &self.residual else {
             return Err(Self::mismatch());
         };
-        let qwen4::Step {
-            rows,
-            indexes,
-            ordinals,
-            keep,
-        } = step;
+        let step = std::cell::RefCell::new(step);
         streams.forward(
             x,
-            rows,
+            |lookup, x| lookup.forward(x, &mut step.borrow_mut()),
             |x| {
+                let qwen4::Step {
+                    indexes,
+                    ordinals,
+                    keep,
+                    ..
+                } = &mut **step.borrow_mut();
                 let selections = match &streams.index {
                     None => Vec::new(),
                     Some(index) => {
@@ -2069,7 +2070,49 @@ impl DecoderLayer {
                 mixer(x, &mut selections.into_iter().zip(ordinals).collect())
             },
             |x| self.ffn.forward(x),
-            *keep,
+        )
+    }
+
+    /// A Qwen4 layer of the step staged in `fixed` ([`qwen4::Fixed`]). `at` counts the lookup and
+    /// the attention layers passed so far.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_streams_at(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        cache: &mut Qwen35LayerCache,
+        positions: &DevicePositions,
+        fixed: &qwen4::Fixed,
+        visible: Option<&[Tensor; 2]>,
+        [lookups, attentions]: &mut [usize; 2],
+    ) -> Result<Tensor> {
+        let Residual::Streams(streams) = &self.residual else {
+            return Err(Self::mismatch());
+        };
+        streams.forward(
+            x,
+            |lookup, x| {
+                *lookups += 1;
+                fixed.lookup(lookup, *lookups - 1, x)
+            },
+            |x| match (&self.mixer, &streams.index, cache) {
+                (Mixer::Delta(d), _, Qwen35LayerCache::Delta(c)) => {
+                    d.forward_at(x, c, Some(positions))
+                }
+                (Mixer::Attn(a), Some(index), Qwen35LayerCache::StaticAttn(c)) => {
+                    *attentions += 1;
+                    let mask = fixed.select(index, *attentions - 1, x, cos, sin, visible)?;
+                    let start = positions.start()?;
+                    let slot = match &mask {
+                        Some(mask) => KvSlot::IndexedTree(c, &start, mask),
+                        None => KvSlot::Indexed(c, positions),
+                    };
+                    a.forward(x, cos, sin, slot, AttnFormulation::Gqa)
+                }
+                _ => Err(Self::mismatch()),
+            },
+            |x| self.ffn.forward(x),
         )
     }
 
@@ -2583,7 +2626,11 @@ impl Qwen35Cache {
                 .transpose()?,
             paged_kv: None,
             tree_workspace: None,
-            qwen4: self.qwen4.clone(),
+            qwen4: self
+                .qwen4
+                .as_ref()
+                .map(qwen4::State::try_clone)
+                .transpose()?,
         })
     }
 
@@ -2770,6 +2817,15 @@ impl Qwen35Cache {
         Ok(())
     }
 
+    /// Whether a forward of `steps` tokens at RoPE position `offset` runs the device-positions path.
+    fn steps_on_device(&self, steps: usize, offset: i32) -> bool {
+        steps <= MAX_DEVICE_STEP_TOKENS
+            && self.offset() > 0
+            && self.positions.is_some()
+            && offset == self.offset() + self.rope_delta()
+            && !crate::primitives::in_prefill()
+    }
+
     /// Change how many positions before the current one the cache can roll back to: every linear
     /// layer's ring is reallocated for `max + 1` positions, carrying over the restorable positions
     /// that still fit (`0` drops the rings: rollback to anything but the current position and
@@ -2797,6 +2853,9 @@ impl Qwen35Cache {
             if let Qwen35LayerCache::Delta(c) = l {
                 replacements.push((at, c.resized(spec_for(replacements.len()))?));
             }
+        }
+        if let Some(qwen4) = &mut self.qwen4 {
+            qwen4.retain(max)?;
         }
         for (at, c) in replacements {
             self.layers[at] = Qwen35LayerCache::Delta(Box::new(c));
@@ -2936,7 +2995,7 @@ impl Qwen35Cache {
 pub struct Qwen35PrefixState {
     owner: std::sync::Arc<[usize]>,
     layers: Vec<Qwen35PrefixLayer>,
-    qwen4: Option<Box<qwen4::State>>,
+    qwen4: Option<std::sync::Arc<qwen4::State>>,
     len: usize,
 }
 
@@ -3119,7 +3178,7 @@ impl Qwen35Cache {
             qwen4: self
                 .qwen4
                 .as_ref()
-                .map(|q| q.at(len).map(Box::new))
+                .map(|q| q.at(len).map(std::sync::Arc::new))
                 .transpose()?,
             len,
         })
@@ -3202,7 +3261,9 @@ impl Qwen35Cache {
                 }
             }
         }
-        self.qwen4 = state.qwen4.as_deref().cloned();
+        if let (Some(live), Some(stored)) = (&mut self.qwen4, &state.qwen4) {
+            live.restore(stored)?;
+        }
         Ok(())
     }
 }
@@ -3270,9 +3331,6 @@ impl DecodeCache for Qwen35Cache {
         if self.paged_kv.is_some() {
             return Err("paged_kv");
         }
-        if self.qwen4.is_some() {
-            return Err(qwen4::HOST_LOOKUP);
-        }
         for layer in &self.layers {
             match layer {
                 Qwen35LayerCache::Delta(c) if c.ring_spec().is_none() => {
@@ -3306,6 +3364,9 @@ impl DecodeCache for Qwen35Cache {
         }
         if let Some(Ok(positions)) = self.positions.as_ref().map(DevicePositions::addresses) {
             id = fold_graph_identity(id, [positions]);
+        }
+        if let Some(Ok(fixed)) = self.qwen4.as_ref().map(qwen4::State::addresses) {
+            id = fold_graph_identity(id, fixed.into_iter().map(|address| (address, 0)));
         }
         id
     }
@@ -3367,6 +3428,9 @@ impl DecodeCache for Qwen35Cache {
                     ));
                 }
             }
+        }
+        if let Some(qwen4) = &mut self.qwen4 {
+            qwen4.advance(n)?;
         }
         for l in &mut self.layers {
             match l {
@@ -5168,6 +5232,13 @@ impl Qwen35Model {
         })
     }
 
+    /// Bytes of the buffers a Qwen4 static cache of `tokens` positions steps in after the prompt,
+    /// when it can roll back `max_checkpoints` of them. `0` for the others.
+    pub(crate) fn qwen4_fixed_bytes(&self, tokens: usize, max_checkpoints: usize) -> u64 {
+        self.qwen4_size(tokens, max_checkpoints)
+            .map_or(0, |size| size.bytes())
+    }
+
     /// Bytes of one hidden row an MTP head continues ([`StepRequest::want_hidden`]): the residual
     /// streams of a Qwen4 decoder.
     pub(crate) fn mtp_row_bytes(&self) -> u64 {
@@ -5180,6 +5251,23 @@ impl Qwen35Model {
     pub(crate) fn mtp_index_bytes(&self, tokens: usize) -> u64 {
         self.cfg.qwen4.as_ref().map_or(0, |qwen4| {
             qwen4::index_bytes(qwen4, &self.cfg, self.dtype, tokens, 0)
+        })
+    }
+
+    /// The size of the buffers a Qwen4 static cache for `capacity` positions steps in, when static
+    /// caches stage device positions.
+    fn qwen4_size(&self, capacity: usize, max_checkpoints: usize) -> Option<qwen4::Size> {
+        let qwen4 = self.cfg.qwen4.as_ref()?;
+        self.device_positions_active().then(|| {
+            let attentions = self.full_attention_layers();
+            qwen4::Size::new(
+                qwen4,
+                &self.cfg,
+                self.dtype,
+                attentions,
+                capacity,
+                max_checkpoints,
+            )
         })
     }
 
@@ -5244,6 +5332,13 @@ impl Qwen35Model {
             .device_positions_active()
             .then(|| DevicePositions::new(&self.device))
             .transpose()?;
+        let qwen4 = match (
+            self.qwen4_state(),
+            self.qwen4_size(capacity, max_checkpoints),
+        ) {
+            (Some(state), Some(size)) => Some(state.with_fixed(size, &self.device)?),
+            (state, _) => state,
+        };
         Ok(Qwen35Cache {
             owner: self.visits.clone(),
             layers,
@@ -5253,7 +5348,7 @@ impl Qwen35Model {
             positions,
             paged_kv: None,
             tree_workspace: None,
-            qwen4: self.qwen4_state(),
+            qwen4,
         })
     }
 
@@ -5373,9 +5468,6 @@ impl Qwen35Model {
     /// [`candle_quant_kernels::DECODE_ATTN_MAX_HEAD_DIM`] and must compile on the device
     /// (`decode_attention_dtype`, `decode_attention_head_dim`, `decode_attention_unavailable`).
     pub fn device_positions_support(&self) -> std::result::Result<(), &'static str> {
-        if self.qwen4.is_some() {
-            return Err(qwen4::HOST_LOOKUP);
-        }
         if !candle_quant_kernels::decode_attention::served_dtype(self.dtype) {
             return Err("decode_attention_dtype");
         }
@@ -5484,12 +5576,7 @@ impl Qwen35Model {
         }
         let h = self.embed_tokens.forward(input_ids)?.to_dtype(self.dtype)?;
         let s = h.dim(1)?;
-        if s <= MAX_DEVICE_STEP_TOKENS
-            && cache.offset() > 0
-            && cache.positions.is_some()
-            && offset == cache.offset() + cache.rope_delta()
-            && !crate::primitives::in_prefill()
-        {
+        if cache.steps_on_device(s, offset) {
             cache.stage_positions()?;
             cache.begin_forward(s)?;
             let Qwen35Cache {
@@ -5551,6 +5638,7 @@ impl Qwen35Model {
             ..
         } = cache;
         let state = state.as_mut().ok_or_else(DecoderLayer::mismatch)?;
+        state.settle()?;
         let (mut mixed, mut streams) = (Vec::new(), Vec::new());
         let mut at = 0;
         for ids in ids.chunks(qwen4::PREFILL_CHUNK) {
@@ -5584,9 +5672,71 @@ impl Qwen35Model {
         Ok((Tensor::cat(&mixed, 1)?, streams))
     }
 
-    /// [`streams_hidden`](Self::streams_hidden) over token ids `[1, S]`. The lookup table is read
-    /// on the host: a caller that has the ids there stages them ([`Qwen35Cache::set_prompt_ids`]),
-    /// and a step that sampled on the device waits for its tokens here.
+    /// Prepare `cache` for a step of the tokens `ids` after its own ([`qwen4::Decoder::stage`]).
+    fn stage_streams(
+        &self,
+        qwen4: &qwen4::Decoder,
+        cache: &mut Qwen35Cache,
+        ids: &[u32],
+    ) -> Result<()> {
+        cache.stage_positions()?;
+        let state = cache.qwen4.as_mut().ok_or_else(DecoderLayer::mismatch)?;
+        qwen4.stage(state, ids, self.dtype, &self.device)
+    }
+
+    /// [`streams_hidden`](Self::streams_hidden) of a step [`stage_streams`](Self::stage_streams)
+    /// prepared: it reads nothing of the host and keeps no tensor it makes.
+    fn streams_hidden_staged(
+        &self,
+        qwen4: &qwen4::Decoder,
+        input_ids: &Tensor,
+        cache: &mut Qwen35Cache,
+        check: &mut dyn FnMut(&Tensor) -> Result<()>,
+        want_streams: bool,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let s = input_ids.dim(1)?;
+        cache.begin_forward(s)?;
+        let Qwen35Cache {
+            layers,
+            positions: Some(positions),
+            qwen4: Some(state),
+            ..
+        } = cache
+        else {
+            return Err(DecoderLayer::mismatch());
+        };
+        let fixed = state.staged(s).ok_or_else(|| state.not_staged(s))?;
+        let timed = part("embedding and RoPE tables", &self.device);
+        let (cos, sin) = self
+            .device_rope
+            .cos_sin(&positions.rope_positions(s)?, self.dtype)?;
+        let mut h = qwen4::widen(&self.embed_input_ids(input_ids)?, qwen4.streams)?;
+        drop(timed);
+        let visible = fixed.visible(s)?;
+        let mut at = [0, 0];
+        for (&physical, slot) in self.visits.iter().zip(layers.iter_mut()) {
+            check(&h)?;
+            h = self.layers[physical].forward_streams_at(
+                &h,
+                &cos,
+                &sin,
+                slot,
+                positions,
+                fixed,
+                visible.as_ref(),
+                &mut at,
+            )?;
+            check(&h)?;
+        }
+        let mixed = qwen4.mixer.mix(&h)?;
+        state.advance(s)?;
+        Ok((mixed, want_streams.then_some(h)))
+    }
+
+    /// The decoder pass over token ids `[1, S]`. The lookup table is read on the host: a caller that
+    /// has the ids there stages them ([`Qwen35Cache::set_prompt_ids`]), and a step that sampled on
+    /// the device waits for its tokens here, unless the step was prepared already
+    /// ([`StepModel::stage_step`]).
     fn streams_hidden_from_ids(
         &self,
         qwen4: &qwen4::Decoder,
@@ -5603,6 +5753,11 @@ impl Qwen35Model {
             ));
         }
         let staged = cache.qwen4.as_mut().and_then(|q| q.take_staged_ids(s));
+        let on_device = cache.steps_on_device(s, offset);
+        let prepared = cache.qwen4.as_ref().is_some_and(|q| q.staged(s).is_some());
+        if on_device && staged.is_none() && prepared {
+            return self.streams_hidden_staged(qwen4, input_ids, cache, check, want_streams);
+        }
         let ids = match staged {
             Some(ids) => ids,
             None => {
@@ -5610,6 +5765,10 @@ impl Qwen35Model {
                 host_ids(input_ids)?
             }
         };
+        if on_device {
+            self.stage_streams(qwen4, cache, &ids)?;
+            return self.streams_hidden_staged(qwen4, input_ids, cache, check, want_streams);
+        }
         let input = |at: usize, n: usize| {
             let (cos, sin) =
                 self.rope
@@ -7449,6 +7608,17 @@ impl StepModel for Qwen35Model {
 
     fn vocab_size(&self) -> usize {
         self.cfg.vocab_size as usize
+    }
+
+    fn stage_step(&self, cache: &mut Qwen35Cache, tokens: &StepTokens<'_>) -> Result<()> {
+        let Some(qwen4) = &self.qwen4 else {
+            return cache.stage_positions();
+        };
+        let ids = match tokens {
+            StepTokens::Host(ids) => ids.iter().map(|&id| id as u32).collect(),
+            StepTokens::Device(ids) => host_ids(ids)?,
+        };
+        self.stage_streams(qwen4, cache, &ids)
     }
 
     fn forward_step(

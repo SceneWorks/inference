@@ -92,10 +92,8 @@ use candle_core::Device;
 #[cfg(feature = "cuda")]
 use candle_core::Tensor;
 
-#[cfg(feature = "cuda")]
-use crate::decode::step::StepTokens;
 use crate::decode::step::{
-    LogitsScope, StepModel, StepOutput, StepRequest, TreeOutput, TreeVerify,
+    LogitsScope, StepModel, StepOutput, StepRequest, StepTokens, TreeOutput, TreeVerify,
 };
 use crate::error::Result;
 use crate::primitives::attention::AttnFormulation;
@@ -903,6 +901,10 @@ impl<M: StepModel> StepModel for GraphRunner<'_, M> {
         self.model.vocab_size()
     }
 
+    fn stage_step(&self, cache: &mut M::Cache, tokens: &StepTokens<'_>) -> Result<()> {
+        self.model.stage_step(cache, tokens)
+    }
+
     fn forward_step(&self, cache: &mut M::Cache, request: StepRequest<'_>) -> Result<StepOutput> {
         if super::step_profile::profiling() {
             note_eager(None);
@@ -1026,7 +1028,7 @@ pub fn census_step<M: StepModel + ?Sized>(
         return Ok(None);
     };
     let base = cache.len();
-    cache.stage_positions()?;
+    model.stage_step(cache, &request.tokens)?;
     // Recorded as the runner records: under the parameter-cache guard (a warmed step finds its
     // layout parameters cached; a miss fails the recording).
     let htod = dev.enable_cuda_graph_htod_cache();
@@ -1790,7 +1792,7 @@ pub(crate) mod cuda {
             Plan::WarmUp => {
                 // The step's host data goes up first, outside the guard (see `guarded_request`).
                 let ids = request.tokens.ids(&device)?;
-                cache.stage_positions()?;
+                model.stage_step(cache, &request.tokens)?;
                 let request = guarded_request(&request, &ids);
                 // Under the parameter-cache guard: every layout parameter this shape's step uploads
                 // lands in the cache the capture step then reuses (see the module docs).
@@ -1808,7 +1810,7 @@ pub(crate) mod cuda {
             Plan::Capture => {
                 // The step's host data goes up first, outside the guard (see `guarded_request`).
                 let ids = request.tokens.ids(&device)?;
-                cache.stage_positions()?;
+                model.stage_step(cache, &request.tokens)?;
                 let request = guarded_request(&request, &ids);
                 // The guard spans the eager reference and the recording: the recording must find
                 // every layout parameter cached (a miss fails the step, never records an upload).
@@ -1829,7 +1831,7 @@ pub(crate) mod cuda {
                         None => None,
                     };
                     stage_tokens(&ids, &request.tokens, &device)?;
-                    cache.stage_positions()?;
+                    model.stage_step(cache, &request.tokens)?;
                     Ok((ids, logits, hidden))
                 })();
                 let (ids, logits, hidden) = match staged {
@@ -1996,7 +1998,7 @@ pub(crate) mod cuda {
             return Err(REASON_LAUNCH_FAILED);
         };
         let staged = stage_tokens(&c.ids, &request.tokens, runner.model.device())
-            .and_then(|()| cache.stage_positions())
+            .and_then(|()| runner.model.stage_step(cache, &request.tokens))
             .and_then(|()| cache.replay_advance(key.tokens));
         if let Err(e) = staged {
             eprintln!("[cuda-graph] staging the replay failed: {e}");

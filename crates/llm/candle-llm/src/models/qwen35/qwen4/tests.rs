@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use super::*;
 use crate::decode::engine::tree_tests::{chi_square, dense};
 use crate::decode::engine::{DraftSampler, Drafts, Proposal, ProposeContext, Proposer};
-use crate::decode::step::generate_step;
+use crate::decode::step::{generate_step, StepTokens};
 use crate::decode::{
     generate_speculative, CancelFlag, GenerationConfig, MtpProposer, SpeculativePrompt, StepModel,
     StepRequest,
@@ -93,7 +93,7 @@ const TOLERANCE: f32 = 5e-4;
 fn tiny_logits_match_transformers_in_every_division_of_the_prompt() {
     let reference = reference();
     let (_guard, device) = proof_device();
-    let model = tiny(&device, DType::F32);
+    let mut model = tiny(&device, DType::F32);
     let divisions: &[(&str, &[usize])] = &[
         ("text", &[12]),
         ("text", &[5, 7]),
@@ -109,10 +109,17 @@ fn tiny_logits_match_transformers_in_every_division_of_the_prompt() {
     for &(case, sizes) in divisions {
         let tokens = ids_of(&reference, case);
         let expected = &reference[&format!("{case}.logits")];
-        for (kind, mut cache) in [
+        model.set_device_positions(false);
+        let mut caches = vec![
             ("growing", model.new_cache()),
             ("static", model.new_static_cache(tokens.len(), 0).unwrap()),
-        ] {
+        ];
+        // Forwards of up to 16 tokens after the first are steps at fixed addresses on these.
+        model.set_device_positions(true);
+        for (kind, keep) in [("fixed", 0), ("fixed, with a ring", 3)] {
+            caches.push((kind, model.new_static_cache(tokens.len(), keep).unwrap()));
+        }
+        for (kind, mut cache) in caches {
             let gap = gap(&run(&model, &mut cache, &tokens, sizes), expected);
             println!("{case} {kind} {sizes:?}: {gap:e}");
             assert!(gap < TOLERANCE, "{case}, {kind} cache, {sizes:?}: {gap}");
@@ -255,7 +262,8 @@ fn the_best_groups_are_selected_and_the_earliest_wins_a_tie() {
             }
         }
         let scores = Tensor::from_vec(scores, (rows, groups), &device).unwrap();
-        let selected = select_groups(&scores, k, &mut Ordinals::default()).unwrap();
+        let order = Ordinals::default().descending(groups, &device).unwrap();
+        let selected = select_groups(&scores, k, &order).unwrap();
         let selected: Vec<f32> = selected.flatten_all().unwrap().to_vec1().unwrap();
         assert!(selected == expected, "{k} of {groups} groups");
     }
@@ -353,23 +361,30 @@ fn a_load_frees_the_expert_tensors_it_copied() {
 fn a_rolled_back_or_copied_cache_continues_exactly() {
     let reference = reference();
     let (_guard, device) = proof_device();
-    let model = tiny(&device, DType::F32);
+    let mut model = tiny(&device, DType::F32);
+    model.set_device_positions(false);
+    let mut stepping = tiny(&device, DType::F32);
+    stepping.set_device_positions(true);
     let tokens = ids_of(&reference, "long");
     let expected = &reference["long.logits"];
-    let rest = |cache: &mut Qwen35Cache, at: usize| {
-        let logits = run(&model, cache, &tokens[at..], &vec![1; 64 - at]);
+    let rest = |model: &Qwen35Model, cache: &mut Qwen35Cache, at: usize| {
+        let logits = run(model, cache, &tokens[at..], &vec![1; 64 - at]);
         gap(&logits, &expected.narrow(0, at, 64 - at).unwrap())
     };
     let drafted = 6;
     let end_of_text = tokens[37];
-    for kind in ["growing", "static"] {
+    for (kind, model) in [
+        ("growing", &model),
+        ("static", &model),
+        ("fixed", &stepping),
+    ] {
         // Every place in a group, before and after the budget fills, and around the end of text.
         for at in (1..=18).chain(35..=42).chain([57]) {
             let mut cache = match kind {
                 "growing" => model.new_cache_with_checkpoints(drafted),
                 _ => model.new_static_cache(80, drafted).unwrap(),
             };
-            run(&model, &mut cache, &tokens[..at], &[at]);
+            run(model, &mut cache, &tokens[..at], &[at]);
             let mut copy = cache.try_clone().unwrap();
             for kept in [0, 1, 2, 3, drafted] {
                 // The draft's first `kept` tokens are the true ones, and an end of text follows
@@ -379,14 +394,19 @@ fn a_rolled_back_or_copied_cache_continues_exactly() {
                 let accepted = kept.min(64 - at);
                 draft[..accepted].copy_from_slice(&tokens[at..at + accepted]);
                 let mut trial = cache.try_clone().unwrap();
-                run(&model, &mut trial, &draft, &[drafted]);
+                run(model, &mut trial, &draft, &[drafted]);
                 trial.rollback_to((at + accepted) as i32).unwrap();
-                let gap = rest(&mut trial, at + accepted);
+                // A copy of steps at fixed addresses goes back as far as the steps themselves.
+                let mut trial = match kept {
+                    1 => trial.try_clone().unwrap(),
+                    _ => trial,
+                };
+                let gap = rest(model, &mut trial, at + accepted);
                 assert!(gap < TOLERANCE, "{kind}, {accepted} kept at {at}: {gap}");
             }
             // The clones above did not touch what they were made from.
-            run(&model, &mut copy, &[9, 9, 9, 9, 9], &[5]);
-            let gap = rest(&mut cache, at);
+            run(model, &mut copy, &[9, 9, 9, 9, 9], &[5]);
+            let gap = rest(model, &mut cache, at);
             assert!(gap < TOLERANCE, "{kind}, copied at {at}: {gap}");
         }
     }
@@ -398,7 +418,7 @@ fn a_rolled_back_or_copied_cache_continues_exactly() {
         Err(Error::RollbackUnavailable { .. })
     ));
     cache.reset();
-    assert!(rest(&mut cache, 0) < TOLERANCE);
+    assert!(rest(&model, &mut cache, 0) < TOLERANCE);
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_rolled_back_or_copied_cache_continues_exactly");
@@ -541,7 +561,10 @@ fn the_mtp_head_matches_transformers_however_its_rows_arrive() {
 fn a_restored_prefix_continues_as_the_whole_prompt_does() {
     let reference = reference();
     let (_guard, device) = proof_device();
-    let model = tiny(&device, DType::F32);
+    let mut model = tiny(&device, DType::F32);
+    model.set_device_positions(false);
+    let mut stepping = tiny(&device, DType::F32);
+    stepping.set_device_positions(true);
     let tokens = ids_of(&reference, "long");
     let expected = &reference["long.logits"];
     // A request is admitted for at least what the state of its tokens holds.
@@ -564,21 +587,44 @@ fn a_restored_prefix_continues_as_the_whole_prompt_does() {
         let captured = whole.prefix_snapshot_at(at).unwrap();
         for state in [&stopped.prefix_snapshot().unwrap(), &captured] {
             assert_eq!(state.len(), at);
-            for mut cache in [
-                model.new_cache_with_checkpoints(3),
-                model.new_static_cache(72, 3).unwrap(),
+            for (model, mut cache) in [
+                (&model, model.new_cache_with_checkpoints(3)),
+                (&model, model.new_static_cache(72, 3).unwrap()),
+                (&stepping, stepping.new_static_cache(72, 3).unwrap()),
             ] {
+                // A prefix belongs to the decoder that made it.
+                cache.owner = state.owner.clone();
                 cache.restore_prefix(state).unwrap();
+                cache.owner = model.visits.clone();
                 // A rejected draft right after the restore returns to the restored position.
-                run(&model, &mut cache, &[7, 7, 7], &[3]);
+                run(model, &mut cache, &[7, 7, 7], &[3]);
                 cache.rollback_to(at as i32).unwrap();
-                let logits = run(&model, &mut cache, &tokens[at..], &[64 - at]);
+                let logits = run(model, &mut cache, &tokens[at..], &[64 - at]);
                 let gap = gap(&logits, &expected.narrow(0, at, 64 - at).unwrap());
                 assert!(gap < TOLERANCE, "resumed at {at}: {gap}");
             }
         }
         assert_eq!(captured.bytes(), stopped.prefix_snapshot().unwrap().bytes());
         assert_priced(&stopped, at);
+    }
+
+    // The same of a state that steps at fixed addresses left, at every place a step may end and a
+    // rollback return to.
+    for at in (1..40).chain([61]) {
+        let mut steps = stepping.new_static_cache(72, 3).unwrap();
+        run(&stepping, &mut steps, &tokens[..at + 2], &[1, at, 1]);
+        for at in [at + 2, at + 1] {
+            steps.rollback_to(at as i32).unwrap();
+            let state = steps.prefix_snapshot().unwrap();
+            let mut cache = stepping.new_static_cache(72, 3).unwrap();
+            cache.restore_prefix(&state).unwrap();
+            let rest = 64 - at;
+            let logits = run(&stepping, &mut cache, &tokens[at..], &vec![1; rest]);
+            if rest > 0 {
+                let gap = gap(&logits, &expected.narrow(0, at, rest).unwrap());
+                assert!(gap < TOLERANCE, "resumed at {at}: {gap}");
+            }
+        }
     }
 
     let length = 2 * PREFILL_CHUNK + 133;
@@ -610,6 +656,62 @@ fn a_restored_prefix_continues_as_the_whole_prompt_does() {
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_restored_prefix_continues_as_the_whole_prompt_does");
+}
+
+/// What a graph replay relies on: the device data of a step is where the last one's was, whatever
+/// the cache went through, and a step whose device work is done already needs only its host side.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_step_replays_at_the_same_addresses() {
+    let reference = reference();
+    let (_guard, device) = proof_device();
+    let mut model = tiny(&device, DType::F32);
+    model.set_device_positions(true);
+    let tokens = ids_of(&reference, "long");
+    let expected = &reference["long.logits"];
+    for steps in [1, 4] {
+        let mut cache = model.new_cache_for(72, 3).unwrap();
+        let identity = DecodeCache::graph_identity(&cache);
+        run(&model, &mut cache, &tokens[..17], &[17]);
+        let mut at = 17;
+        while at + 2 * steps <= 64 {
+            let step: Vec<i32> = tokens[at..at + steps].iter().map(|&id| id as i32).collect();
+            run(&model, &mut cache, &tokens[at..at + steps], &[steps]);
+            let state = cache.qwen4.as_mut().unwrap();
+            state.rollback_to(at).unwrap();
+            assert!(state.advance(steps).is_err());
+            let ids = ids(&model, &tokens[at..at + steps]);
+            let staged = match at % 2 {
+                0 => StepTokens::Host(&step),
+                _ => StepTokens::Device(&ids),
+            };
+            model.stage_step(&mut cache, &staged).unwrap();
+            cache.qwen4.as_mut().unwrap().advance(steps).unwrap();
+            at += steps;
+            // The step after it, which is then taken back.
+            let logits = run(&model, &mut cache, &tokens[at..at + steps], &[steps]);
+            cache.rollback_to(at as i32).unwrap();
+            let gap = gap(&logits, &expected.narrow(0, at, steps).unwrap());
+            assert!(gap < TOLERANCE, "{steps} tokens at {at}: {gap}");
+            assert_eq!(DecodeCache::graph_identity(&cache), identity);
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_step_replays_at_the_same_addresses");
+}
+
+/// The buffers of those steps are priced exactly, below the attention budget and above it.
+#[test]
+fn the_fixed_buffers_hold_what_they_are_priced_at() {
+    let mut model = tiny(&Device::Cpu, DType::F32);
+    for (stepping, tokens, keep) in [(true, 8, 0), (true, 64, 1), (true, 900, 4), (false, 64, 1)] {
+        model.set_device_positions(stepping);
+        let cache = model.new_static_cache(tokens, keep).unwrap();
+        let held = cache.qwen4.as_ref().unwrap().bytes() as u64;
+        assert_eq!(held, model.qwen4_fixed_bytes(tokens, keep));
+        assert_eq!(held > 0, stepping);
+    }
 }
 
 /// The tiny checkpoint and its head, with the attention budget `budget` tokens instead of 12.
@@ -697,8 +799,9 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
         .map(|id| id as i32)
         .collect();
     let end_of_text = tokens[37];
-    for budget in [12, 2048] {
-        let (model, head) = with_head(&device, budget);
+    for (budget, stepping) in [(12, false), (2048, false), (12, true), (2048, true)] {
+        let (mut model, head) = with_head(&device, budget);
+        model.set_device_positions(stepping);
         let mut rejected_after = std::collections::BTreeSet::new();
         for length in [1, 9, 10, 11, 12, 36, 37, 38, 39, 40, 64] {
             let prompt = &tokens[..length];
