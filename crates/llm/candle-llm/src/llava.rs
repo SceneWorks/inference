@@ -22,6 +22,7 @@ use std::path::Path;
 use candle_core::{Device, Tensor};
 use serde_json::Value;
 
+use core_llm::qwen4::Qwen4Moe;
 use core_llm::{
     Channel, ChatTemplate, Content, Error as CoreError, FinishReason as CoreFinish,
     IncrementalDetok, JinjaChatTemplate, Llama3Template, LoadSpec, Message, Quantize,
@@ -808,7 +809,10 @@ fn can_load_with(source: &Path, read_config: impl FnOnce(&Path) -> Option<Value>
     // LLaVA = a SigLIP/CLIP vision tower + a `text_config` decoder. Decline Qwen3.6 (`qwen3_5`): its
     // VLM checkpoint also carries `text_config` + `vision_config`, but it is the hybrid Gated-DeltaNet
     // decoder + a Qwen-VL ViT — served by the `candle-llama` provider (as text), not as a SigLIP LLaVA.
-    if matches!(Architecture::from_config(&v), Ok(Architecture::Qwen35)) {
+    // Qwen4 is wrapped the same way, and stays declined when a setting in its config is unsupported.
+    if matches!(Architecture::from_config(&v), Ok(Architecture::Qwen35))
+        || !matches!(Qwen4Moe::from_config(&v), Ok(None))
+    {
         return false;
     }
     v.get("text_config").is_some() && v.get("vision_config").is_some()
@@ -1164,6 +1168,25 @@ mod tests {
         let d = descriptor();
         assert_eq!(d.id, PROVIDER_ID);
         assert!(d.capabilities.supports_vision);
+    }
+
+    /// A Qwen4 snapshot is wrapped like a LLaVA one. It is not one, not even with a setting that makes
+    /// its config unsupported.
+    #[test]
+    fn model_probe_declines_every_qwen4_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let claims = |config: Value| can_load_with(dir.path(), |_| Some(config));
+        let published: Value =
+            serde_json::from_str(include_str!("../../testdata/qwen4/config.json")).unwrap();
+        let mut unsupported = published.clone();
+        unsupported["vision_config"]["deepstack_visual_indexes"] = serde_json::json!([8]);
+        assert!(Architecture::from_config(&unsupported).is_err());
+        assert!(!claims(published));
+        assert!(!claims(unsupported));
+        assert!(claims(serde_json::json!({
+            "text_config": {"model_type": "llama"},
+            "vision_config": {"model_type": "siglip_vision_model"}
+        })));
     }
 
     #[test]

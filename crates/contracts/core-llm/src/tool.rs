@@ -67,22 +67,19 @@ impl ToolSpec {
         Value::Object(obj)
     }
 
-    /// The declared JSON-Schema type of each named parameter, for output coercion: `None` for one
-    /// whose schema does not say. Reads `parameters.properties`; a missing or non-object schema
-    /// yields an empty map (so every argument is then treated as a string).
-    fn param_types(&self) -> HashMap<String, Option<String>> {
+    /// The schema of each named parameter, for output coercion. A missing or non-object
+    /// `parameters.properties` yields an empty map (so every argument is then treated as a string).
+    fn param_schemas(&self) -> Map<String, Value> {
         self.parameters
             .get("properties")
             .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-            .map(|(name, schema)| (name.clone(), schema_type(schema)))
-            .collect()
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
-/// The JSON-Schema type of one parameter, following Qwen's own tool-call parser: the stated type,
-/// the first non-null alternative of a union, else what `properties`, `items` or `enum` imply.
+/// The JSON-Schema type of one parameter as Qwen4's parser infers it: the stated type, the first
+/// non-null alternative of a union, else what `properties`, `items` or `enum` imply.
 fn schema_type(schema: &Value) -> Option<String> {
     match &schema["type"] {
         Value::String(ty) => return Some(ty.to_lowercase()),
@@ -129,7 +126,8 @@ fn schema_type(schema: &Value) -> Option<String> {
     Some(ty.into())
 }
 
-/// `raw` as the JSON value of type `ty` (any type when `None`), or `None` when it is not one.
+/// `raw` as Qwen4's parser converts it: the JSON value of type `ty` (any type when `None`), or `None`
+/// when it is not one and stays text.
 fn typed_value(raw: &str, ty: Option<&str>) -> Option<Value> {
     if ty == Some("string") {
         return None;
@@ -209,8 +207,10 @@ const CLOSE: &str = "</tool_call>";
 /// outside a block is ordinary content.
 #[derive(Clone, Debug)]
 pub struct ToolCallSegmenter {
-    /// Declared parameter types per tool name, for output coercion.
-    schemas: HashMap<String, HashMap<String, Option<String>>>,
+    /// Declared parameter schemas per tool name, for output coercion.
+    schemas: HashMap<String, Map<String, Value>>,
+    /// Coerce by Qwen4's rules ([`qwen4`](Self::qwen4)).
+    qwen4: bool,
     /// Whether we are currently inside a `<tool_call>` block.
     in_call: bool,
     /// Decoded content received but not yet emitted — the tail that might still begin `<tool_call>`.
@@ -223,18 +223,31 @@ pub struct ToolCallSegmenter {
 
 impl ToolCallSegmenter {
     /// Build a segmenter that coerces arguments against `tools`' declared schemas. Pass `&[]` to keep
-    /// every argument as a raw string (no schema-typed coercion).
+    /// every argument as a raw string (no schema-typed coercion). An argument whose schema has no
+    /// plain `type` stays a string, as in the parser Qwen published with Qwen3-Coder, whose call
+    /// format Qwen3.5 and Qwen3.8 use.
     pub fn new(tools: &[ToolSpec]) -> Self {
         let schemas = tools
             .iter()
-            .map(|t| (t.name.clone(), t.param_types()))
+            .map(|t| (t.name.clone(), t.param_schemas()))
             .collect();
         Self {
             schemas,
+            qwen4: false,
             in_call: false,
             pending: String::new(),
             body: String::new(),
             calls: Vec::new(),
+        }
+    }
+
+    /// [`new`](Self::new) for a Qwen4 model, whose published parser infers a type the schema leaves
+    /// out, reads an argument without any type as JSON when it is JSON, and keeps the text of a value
+    /// that does not fit its type.
+    pub fn qwen4(tools: &[ToolSpec]) -> Self {
+        Self {
+            qwen4: true,
+            ..Self::new(tools)
         }
     }
 
@@ -372,14 +385,22 @@ impl ToolCallSegmenter {
     /// array / object → JSON-parsed; string / undeclared / unknown-tool → kept as-is). A value that does
     /// not parse as the declared type is left as the raw string rather than dropped.
     fn coerce(&self, mut call: ToolCall) -> ToolCall {
-        let Some(types) = self.schemas.get(&call.name) else {
+        let Some(schemas) = self.schemas.get(&call.name) else {
             return call;
         };
         for (k, v) in call.arguments.iter_mut() {
-            let (Value::String(raw), Some(ty)) = (&*v, types.get(k)) else {
+            let (Value::String(raw), Some(schema)) = (&*v, schemas.get(k)) else {
                 continue;
             };
-            if let Some(typed) = typed_value(raw, ty.as_deref()) {
+            let typed = if self.qwen4 {
+                typed_value(raw, schema_type(schema).as_deref())
+            } else {
+                match schema["type"].as_str() {
+                    None | Some("string") => None,
+                    Some(_) => serde_json::from_str(raw.trim()).ok(),
+                }
+            };
+            if let Some(typed) = typed {
                 *v = typed;
             }
         }
@@ -414,14 +435,23 @@ fn parse_xml_call(body: &str) -> Option<ToolCall> {
 
 /// Split a parameter's value from what follows its `</parameter>`. The format puts a value on lines
 /// of its own, and then everything between the two line breaks is the value: a code argument keeps
-/// its indentation, and may contain `</parameter>` inside a line. A value written inline ends at the
-/// first `</parameter>` and is trimmed.
+/// its indentation, and may contain `</parameter>` inside a line. A model may leave out the second
+/// line break, so a `</parameter>` that the call continues or ends after also closes the value. A
+/// value written inline ends at the first `</parameter>` and is trimmed.
 fn parse_xml_value(text: &str) -> Option<(&str, &str)> {
     const END: &str = "</parameter>";
-    const LINE_END: &str = "\n</parameter>";
-    let framed = text.strip_prefix("\r\n").or(text.strip_prefix('\n'));
-    if let Some((value, after)) = framed.and_then(|text| text.split_once(LINE_END)) {
-        return Some((value.strip_suffix('\r').unwrap_or(value), after));
+    if let Some(framed) = text.strip_prefix("\r\n").or(text.strip_prefix('\n')) {
+        for (at, _) in framed.match_indices(END) {
+            let (value, after) = (&framed[..at], &framed[at + END.len()..]);
+            if let Some(value) = value.strip_suffix('\n') {
+                return Some((value.strip_suffix('\r').unwrap_or(value), after));
+            }
+            let next = after.trim_start();
+            if next.is_empty() || next.starts_with("<parameter=") || next.starts_with("</function>")
+            {
+                return Some((value, after));
+            }
+        }
     }
     let (value, after) = text.split_once(END)?;
     Some((value.trim(), after))
@@ -541,8 +571,53 @@ mod tests {
         }
     }
 
+    /// A value on its own line whose closing tag is not: the next parameter is still its own.
     #[test]
-    fn an_argument_is_coerced_only_to_a_value_of_its_type() {
+    fn xml_value_without_its_closing_line_break_ends_at_its_tag() {
+        for (first, expected) in [("\nfoo", "foo"), ("\n", ""), ("\n  a\n  b", "  a\n  b")] {
+            for end in ["\n</function>\n", "</function>", ""] {
+                let call = format!(
+                    "<tool_call>\n<function=f>\n<parameter=a>{first}</parameter>\n\
+                     <parameter=b>\nbar\n</parameter>\n<parameter=c>{first}</parameter>{end}\
+                     </tool_call>"
+                );
+                let arguments = json!({"a": expected, "b": "bar", "c": expected});
+                let chars: Vec<String> = call.chars().map(String::from).collect();
+                let streamed: Vec<&str> = chars.iter().map(String::as_str).collect();
+                for deltas in [&[call.as_str()][..], &streamed] {
+                    let (content, calls) = run(&[], deltas);
+                    assert_eq!(content, "");
+                    assert_eq!(calls.len(), 1, "{call}");
+                    assert_eq!(Value::from(calls[0].arguments.clone()), arguments, "{call}");
+                }
+            }
+        }
+    }
+
+    /// Only Qwen4's parser infers a type. The earlier models keep the text of an argument whose
+    /// schema states none, and read any JSON, `null` included, for one that does.
+    #[test]
+    fn an_argument_without_a_stated_type_stays_text_before_qwen4() {
+        for (schema, raw, expected) in [
+            (json!({}), "12345", json!("12345")),
+            (json!({"enum": [1, 2]}), "1", json!("1")),
+            (json!({"anyOf": [{"type": "integer"}]}), "1", json!("1")),
+            (json!({"type": ["integer", "null"]}), "1", json!("1")),
+            (json!({"type": "integer"}), "1", json!(1)),
+            (json!({"type": "integer"}), "null", Value::Null),
+            (json!({"type": "integer"}), "x", json!("x")),
+        ] {
+            let parameters = json!({"type": "object", "properties": {"x": schema.clone()}});
+            let call = format!(
+                "<tool_call><function=f><parameter=x>\n{raw}\n</parameter></function></tool_call>"
+            );
+            let (_, calls) = run(&[ToolSpec::new("f", "", parameters)], &[&call]);
+            assert_eq!(calls[0].arguments["x"], expected, "{schema}");
+        }
+    }
+
+    #[test]
+    fn a_qwen4_argument_is_coerced_only_to_a_value_of_its_type() {
         for (schema, raw, expected) in [
             (json!({"type": "integer"}), "2.0", json!(2)),
             (json!({"type": "integer"}), "2.5", json!("2.5")),
@@ -568,8 +643,9 @@ mod tests {
             let call = format!(
                 "<tool_call><function=f><parameter=x>\n{raw}\n</parameter></function></tool_call>"
             );
-            let (_, calls) = run(&[tool], &[&call]);
-            assert_eq!(calls[0].arguments["x"], expected, "{schema}");
+            let mut seg = ToolCallSegmenter::qwen4(&[tool]);
+            assert!(seg.push(&call).is_empty());
+            assert_eq!(seg.calls()[0].arguments["x"], expected, "{schema}");
         }
     }
 
