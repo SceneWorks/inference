@@ -2310,6 +2310,18 @@ mod dflash_graphs {
         replayed: u64,
     }
 
+    impl std::fmt::Debug for DFlash2GraphState {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("DFlash2GraphState")
+                .field("append_shapes", &self.append_shapes.len())
+                .field("block_shapes", &self.block_shapes.len())
+                .field("refused", &self.refused)
+                .field("captured", &self.captured)
+                .field("replayed", &self.replayed)
+                .finish()
+        }
+    }
+
     impl DFlash2GraphState {
         fn clear_with(&mut self, reason: &'static str) {
             self.append_shapes.clear();
@@ -2610,28 +2622,33 @@ mod dflash_graphs {
                 let ring = ctx.ring.as_mut().expect("ring");
                 ring.stage_state(pre_appended, &body.device)?;
                 ring.stage_rope(pre_next, n, &body.device)?;
-                let launch_res = {
+                let launch_res: Option<std::result::Result<(), candle_core::Error>> = {
                     let mut gstate = ctx.graphs.borrow_mut();
-                    let Some(AppendEntry::Graph {
+                    if let Some(AppendEntry::Graph {
                         graph,
                         taps_stage,
                         replays,
                     }) = gstate.append_shapes.get_mut(&n)
-                    else {
-                        return body.append(layers, ctx, taps);
-                    };
-                    let taps_cast = taps.to_dtype(body.dtype)?.contiguous()?;
-                    taps_stage.slice_set(&taps_cast, 0, 0)?;
-                    let res = graph.launch();
-                    if res.is_ok() {
-                        *replays = replays.wrapping_add(1);
-                        gstate.replayed += 1;
+                    {
+                        let taps_cast = taps.to_dtype(body.dtype)?.contiguous()?;
+                        taps_stage.slice_set(&taps_cast, 0, 0)?;
+                        let res = graph.launch();
+                        if res.is_ok() {
+                            *replays = replays.wrapping_add(1);
+                            gstate.replayed += 1;
+                        }
+                        Some(res)
+                    } else {
+                        None
                     }
-                    res
                 };
-                if launch_res.is_err() {
-                    ctx.graphs.borrow_mut().clear_with(REASON_LAUNCH_FAILED);
-                    return body.append(layers, ctx, taps);
+                match launch_res {
+                    None => return body.append(layers, ctx, taps),
+                    Some(Err(_)) => {
+                        ctx.graphs.borrow_mut().clear_with(REASON_LAUNCH_FAILED);
+                        return body.append(layers, ctx, taps);
+                    }
+                    Some(Ok(())) => {}
                 }
                 let ring = ctx.ring.as_mut().expect("ring");
                 ring.appended = pre_appended + n;

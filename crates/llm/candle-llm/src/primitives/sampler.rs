@@ -1591,7 +1591,8 @@ mod cuda {
                 pres_bitset = Some(Tensor::from_vec(bitset, words_len, device)?);
             }
             if !ep_ids.is_empty() {
-                extra_pres_ids = Some(Tensor::from_vec(ep_ids, ep_ids.len(), device)?);
+                let n = ep_ids.len();
+                extra_pres_ids = Some(Tensor::from_vec(ep_ids, n, device)?);
                 extra_pres_offsets = Some(Tensor::from_vec(ep_offs, rows + 1, device)?);
             }
         }
@@ -1628,7 +1629,8 @@ mod cuda {
                 offs.push(all_ids.len() as u32);
             }
             if !all_ids.is_empty() {
-                rep_ids = Some(Tensor::from_vec(all_ids, all_ids.len(), device)?);
+                let n = all_ids.len();
+                rep_ids = Some(Tensor::from_vec(all_ids, n, device)?);
                 rep_offsets = Some(Tensor::from_vec(offs, rows + 1, device)?);
             }
         }
@@ -1777,7 +1779,8 @@ mod cuda {
         if valid.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(Tensor::from_vec(valid, valid.len(), device)?))
+            let n = valid.len();
+            Ok(Some(Tensor::from_vec(valid, n, device)?))
         }
     }
 
@@ -2137,7 +2140,8 @@ mod cuda {
         let cf_t = if children_flat.is_empty() {
             Tensor::from_vec(vec![0u32], 1, dev)?
         } else {
-            Tensor::from_vec(children_flat, children_flat.len(), dev)?
+            let n = children_flat.len();
+            Tensor::from_vec(children_flat, n, dev)?
         };
         let nt_t = Tensor::from_vec(node_tokens, rows, dev)?;
         let q_mode_t = Tensor::from_vec(q_mode, rows, dev)?;
