@@ -296,6 +296,15 @@ pub trait StepModel {
     /// Logit width.
     fn vocab_size(&self) -> usize;
 
+    /// Put everything a step of `tokens` at the cache's position reads of the host on the device,
+    /// where a recorded step finds it. The graph runner calls this before it records or replays one;
+    /// [`forward_step`](Self::forward_step) does it itself for a step that was not prepared. The
+    /// default is the cache's [`stage_positions`](DecodeCache::stage_positions).
+    fn stage_step(&self, cache: &mut Self::Cache, tokens: &StepTokens<'_>) -> Result<()> {
+        let _ = tokens;
+        cache.stage_positions()
+    }
+
     /// Run one step: feed `request.tokens` at positions `cache.len()..`, advance the cache by
     /// `tokens.len()`, and return the requested logits. An empty token slice is an error.
     ///

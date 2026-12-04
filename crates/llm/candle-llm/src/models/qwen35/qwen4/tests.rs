@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use super::*;
 use crate::decode::engine::tree_tests::{chi_square, dense};
 use crate::decode::engine::{DraftSampler, Drafts, Proposal, ProposeContext, Proposer};
-use crate::decode::step::generate_step;
+use crate::decode::step::{generate_step, StepTokens};
 use crate::decode::{
     generate_speculative, CancelFlag, GenerationConfig, MtpProposer, SpeculativePrompt, StepModel,
     StepRequest,
@@ -93,7 +93,7 @@ const TOLERANCE: f32 = 5e-4;
 fn tiny_logits_match_transformers_in_every_division_of_the_prompt() {
     let reference = reference();
     let (_guard, device) = proof_device();
-    let model = tiny(&device, DType::F32);
+    let mut model = tiny(&device, DType::F32);
     let divisions: &[(&str, &[usize])] = &[
         ("text", &[12]),
         ("text", &[5, 7]),
@@ -109,10 +109,17 @@ fn tiny_logits_match_transformers_in_every_division_of_the_prompt() {
     for &(case, sizes) in divisions {
         let tokens = ids_of(&reference, case);
         let expected = &reference[&format!("{case}.logits")];
-        for (kind, mut cache) in [
+        model.set_device_positions(false);
+        let mut caches = vec![
             ("growing", model.new_cache()),
             ("static", model.new_static_cache(tokens.len(), 0).unwrap()),
-        ] {
+        ];
+        // Forwards of up to 16 tokens after the first are steps at fixed addresses on these.
+        model.set_device_positions(true);
+        for (kind, keep) in [("fixed", 0), ("fixed, with a ring", 3)] {
+            caches.push((kind, model.new_static_cache(tokens.len(), keep).unwrap()));
+        }
+        for (kind, mut cache) in caches {
             let gap = gap(&run(&model, &mut cache, &tokens, sizes), expected);
             println!("{case} {kind} {sizes:?}: {gap:e}");
             assert!(gap < TOLERANCE, "{case}, {kind} cache, {sizes:?}: {gap}");
@@ -172,6 +179,242 @@ fn half_precision_logits_stay_near_the_reference() {
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::half_precision_logits_stay_near_the_reference");
+}
+
+/// Every gate that transformers applies in the compute dtype has the bf16 value nearest to the exact
+/// one, because PyTorch computes it in f32 and rounds once. Candle's own bf16 kernels do not.
+#[test]
+fn gates_are_computed_in_f32_and_rounded_once() {
+    use crate::primitives::moe::{activated, combine};
+    let (_guard, device) = proof_device();
+    // Every bf16 value from 1/64 up to 16, and its negative.
+    let inputs: Vec<half::bf16> = (0x3c80..0x4180u16)
+        .flat_map(|bits| [bits, bits | 0x8000])
+        .map(half::bf16::from_bits)
+        .collect();
+    let n = inputs.len();
+    let x = Tensor::from_slice(&inputs, (1, 1, n), &device).unwrap();
+    let scaled = (&x * 4.0).unwrap();
+    let filled = |value: f32, dims: &[usize]| {
+        let t = Tensor::full(value, dims, &device).unwrap();
+        t.to_dtype(DType::BF16).unwrap()
+    };
+    let one = filled(1.0, &[1, 1, n]);
+
+    let sigmoid_of = |x: f64| 1.0 / (1.0 + (-x).exp());
+    let silu_of = |x: f64| x * sigmoid_of(x);
+    let double_of = |x: f64| 2.0 * sigmoid_of(x);
+    // The largest distance from the exact value, in steps between bf16 values.
+    let error = |ours: &Tensor, exact: &dyn Fn(f64) -> f64| {
+        let ours = ours.to_dtype(DType::F32).unwrap().flatten_all().unwrap();
+        let ours: Vec<f32> = ours.to_vec1().unwrap();
+        assert_eq!(ours.len(), n);
+        let errors = ours.iter().zip(&inputs).map(|(&ours, x)| {
+            let exact = exact(x.to_f64());
+            (f64::from(ours) - exact).abs() / (exact.abs().log2().floor() - 7.0).exp2()
+        });
+        errors.fold(0.0, f64::max)
+    };
+    // Half a step, and what f32 itself is off by.
+    const ROUNDED_ONCE: f64 = 0.51;
+    for (name, ours, exact) in [
+        (
+            "silu",
+            crate::primitives::nn::silu(&x).unwrap(),
+            &silu_of as &dyn Fn(f64) -> f64,
+        ),
+        ("sigmoid", sigmoid(&x).unwrap(), &sigmoid_of),
+    ] {
+        let error = error(&ours, exact);
+        println!("Candle's own {name}: {error:.3} steps");
+        assert!(error > ROUNDED_ONCE, "{name}: {error}");
+    }
+
+    let check = |name: &str, ours: Tensor, exact: &dyn Fn(f64) -> f64| {
+        assert_eq!(ours.dtype(), DType::BF16, "{name}");
+        let error = error(&ours, exact);
+        println!("{name}: {error:.3} steps");
+        assert!(error < ROUNDED_ONCE, "{name}: {error}");
+    };
+    check("stream gate", stream_gate(&scaled, 4).unwrap(), &silu_of);
+    let gates = x.unsqueeze(2).unwrap().repeat((1, 1, 4, 1)).unwrap();
+    let mixed = stream_mix(&gates, &filled(1.0, &[1, 1, 4, n])).unwrap();
+    check("stream read gate", mixed, &sigmoid_of);
+    let written = stream_inject(
+        &filled(0.0, &[1, n / 4, 4]),
+        &filled(1.0, &[1, n / 4, 1]),
+        &scaled.reshape((1, n / 4, 4)).unwrap(),
+    );
+    check("stream write weight", written.unwrap(), &double_of);
+
+    // The decoder's layers, by what they were loaded with.
+    let mut model = tiny(&device, DType::BF16);
+    let (mut attentions, mut deltas, mut lookups) = (0, 0, 0);
+    for layer in &mut model.layers {
+        match &layer.mixer {
+            Mixer::Attn(attention) => {
+                attentions += 1;
+                let gate = gate_sigmoid(&x, attention.round_once).unwrap();
+                check("attention output gate", gate, &sigmoid_of);
+            }
+            Mixer::Delta(delta) => {
+                deltas += 1;
+                let (heads, dt) = (delta.num_v_heads, DType::BF16);
+                let s = n / heads;
+                let b_in = x.reshape((1, s, heads)).unwrap();
+                let conv = filled(1.0, &[1, s, delta.conv_dim]);
+                let a_in = filled(0.0, &[1, s, heads]);
+                let (_, _, _, _, beta) = delta
+                    .prepare_recurrence_inputs(&conv, &a_in, &b_in, 1, s, dt)
+                    .unwrap();
+                // In f32 for the recurrence, with bf16 values.
+                let rounded = beta.to_dtype(dt).unwrap();
+                let same = beta.eq(&rounded.to_dtype(beta.dtype()).unwrap()).unwrap();
+                assert_eq!(same.min_all().unwrap().to_scalar::<u8>().unwrap(), 1);
+                check("DeltaNet write strength", rounded, &sigmoid_of);
+            }
+        }
+        let Ffn::Moe(moe) = &layer.ffn else {
+            panic!("a Qwen4 layer has experts")
+        };
+        let expert = activated(&x, &one, moe.round_once).unwrap();
+        check("expert", expert, &silu_of);
+        let shared = combine(
+            &filled(0.0, &[n, 1]),
+            &filled(0.0, &[n, 1]),
+            &filled(1.0, &[n, 1]),
+            Some(&x.reshape((n, 1)).unwrap()),
+            moe.round_once,
+        );
+        check("shared expert gate", shared.unwrap(), &sigmoid_of);
+        let Residual::Streams(streams) = &mut layer.residual else {
+            panic!("a Qwen4 layer has streams")
+        };
+        if let Some(lookup) = &mut streams.lookup {
+            lookups += 1;
+            // Only the first tap, so that the convolution returns its input.
+            let reach = lookup.reach();
+            for (tap, weight) in lookup.conv.iter_mut().enumerate() {
+                let value = if tap == 0 { 1f32 } else { 0.0 };
+                *weight = Tensor::full(value, 1, &device).unwrap();
+            }
+            let window = x.reshape((1, n, 1)).unwrap().to_dtype(DType::F32).unwrap();
+            let window = window.pad_with_zeros(1, 0, reach).unwrap();
+            let out = lookup.convolve(&filled(0.0, &[1, n, 1]), &window).unwrap();
+            check("lookup convolution", out, &silu_of);
+        }
+    }
+    assert!(attentions > 0 && deltas > 0 && lookups > 0);
+}
+
+/// The parts of a step that are one launch on CUDA, with the bits of their op chains, at the
+/// published widths and the row counts of a step, of MTP verification and of a prompt.
+#[cfg(feature = "cuda")]
+#[test]
+fn fused_kernels_match_the_op_chains() {
+    use crate::primitives::fused::assert_fused_is_the_chain as check;
+    let device = crate::device::new_cuda_for_test().unwrap();
+    let (count, hidden, eps) = (4, 2048, 1e-6);
+    let mut seed = 0x2545_f491u32;
+    let mut sample = |dims: &[usize], scale: f32, dtype: DType| {
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % 20001) as f32 / 10000.0 - 1.0
+        };
+        let values: Vec<f32> = (0..dims.iter().product()).map(|_| next() * scale).collect();
+        let values = Tensor::from_vec(values, dims, &device).unwrap();
+        values.to_dtype(dtype).unwrap()
+    };
+    for (s, dtype) in [1, 4, 9]
+        .into_iter()
+        .flat_map(|s| [(s, DType::F32), (s, DType::BF16)])
+    {
+        let what = |part: &str| format!("{part}, {s} tokens, {dtype:?}");
+        let per_stream = [1, s, count, hidden];
+        // The checkpoint's norm weights stay f32.
+        let weight = sample(&[count, hidden], 1.5, DType::F32);
+        let x = sample(&per_stream, 3.0, dtype);
+        check(&what("stream norm"), || {
+            Ok(vec![rms_norm(&x, &weight, eps)?])
+        });
+        let low = sample(&[1, s, 512], 30.0, dtype);
+        check(&what("stream gate"), || Ok(vec![stream_gate(&low, count)?]));
+        let gate = sample(&per_stream, 12.0, dtype);
+        check(&what("stream mix"), || Ok(vec![stream_mix(&gate, &x)?]));
+        let streams = sample(&[1, s, count * hidden], 3.0, dtype);
+        let block = sample(&[1, s, hidden], 2.0, dtype);
+        let inject = sample(&[1, s, count], 30.0, dtype);
+        check(&what("stream write-back"), || {
+            Ok(vec![stream_inject(&streams, &block, &inject)?])
+        });
+
+        // The experts' width, for the eight routed ones.
+        let gate = sample(&[8 * s, 512], 12.0, dtype);
+        let up = sample(&[8 * s, 512], 4.0, dtype);
+        check(&what("expert SwiGLU"), || {
+            Ok(vec![crate::primitives::nn::swiglu_round_once(&gate, &up)?])
+        });
+
+        let heads = sample(&[1, s, 16, 128], 3.0, dtype);
+        let weight = sample(&[128], 1.5, DType::F32);
+        let angles = sample(&[1, s, 64], 6.0, DType::F32);
+        let cos = angles.cos().unwrap().to_dtype(dtype).unwrap();
+        let sin = angles.sin().unwrap().to_dtype(dtype).unwrap();
+        check(&what("norm and rotary embedding"), || {
+            Ok(vec![rms_norm_rope(
+                &heads, &weight, eps, &cos, &sin, false,
+            )?])
+        });
+
+        let y = sample(&[1, s, 32, 128], 3.0, DType::F32);
+        let z = sample(&[1, s, 32, 128], 12.0, dtype);
+        let weight = sample(&[128], 1.5, dtype);
+        for gate in [OutputGate::Sigmoid, OutputGate::Silu] {
+            check(&what("DeltaNet output"), || {
+                Ok(vec![f32_gated_norm(&y, &weight, &z, gate, eps)?])
+            });
+        }
+    }
+}
+
+/// Every kernel that replaces an op chain of a decode step leaves the model's bf16 output as it
+/// was: the kernels one by one at the published widths, then the tiny model with all of them on and
+/// off, in a prompt, steps of one token and steps of several.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn fused_kernels_do_not_change_the_model() {
+    use crate::primitives::fused::{fused_policy_guard, fused_tally};
+    use crate::primitives::gated_delta::with_unfused_prep;
+    let (_guard, device) = proof_device();
+    fused_kernels_match_the_op_chains();
+    crate::models::qwen35::tests::fused_gdn_prep_matches_the_op_chains_bit_for_bit();
+    crate::primitives::moe::cuda_tests::fused_routing_and_sum_match_the_op_chains();
+
+    let reference = reference();
+    let model = tiny(&device, DType::BF16);
+    let tokens = ids_of(&reference, "long");
+    for sizes in [vec![64], vec![1; 64], vec![13, 1, 2, 7, 14, 27]] {
+        let decode = |fused: bool| {
+            let _guard = fused_policy_guard(Some(fused));
+            let start = fused_tally();
+            let mut cache = model.new_static_cache(tokens.len(), 0).unwrap();
+            let logits = run(&model, &mut cache, &tokens, &sizes).squeeze(0).unwrap();
+            println!("{sizes:?}: {:?}", fused_tally().since(&start));
+            logits.to_device(&Device::Cpu).unwrap()
+        };
+        let (fused, chain) = (decode(true), with_unfused_prep(|| decode(false)));
+        let gap = gap(
+            &fused.unsqueeze(0).unwrap(),
+            &chain.to_dtype(DType::F32).unwrap(),
+        );
+        assert_eq!(gap, 0.0, "{sizes:?}");
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::fused_kernels_do_not_change_the_model");
 }
 
 /// The residual streams after every layer, so a difference names the layer it starts in.
@@ -255,7 +498,8 @@ fn the_best_groups_are_selected_and_the_earliest_wins_a_tie() {
             }
         }
         let scores = Tensor::from_vec(scores, (rows, groups), &device).unwrap();
-        let selected = select_groups(&scores, k, &mut Ordinals::default()).unwrap();
+        let order = Ordinals::default().descending(groups, &device).unwrap();
+        let selected = select_groups(&scores, k, &order).unwrap();
         let selected: Vec<f32> = selected.flatten_all().unwrap().to_vec1().unwrap();
         assert!(selected == expected, "{k} of {groups} groups");
     }
@@ -397,23 +641,30 @@ fn a_load_frees_the_expert_tensors_it_copied() {
 fn a_rolled_back_or_copied_cache_continues_exactly() {
     let reference = reference();
     let (_guard, device) = proof_device();
-    let model = tiny(&device, DType::F32);
+    let mut model = tiny(&device, DType::F32);
+    model.set_device_positions(false);
+    let mut stepping = tiny(&device, DType::F32);
+    stepping.set_device_positions(true);
     let tokens = ids_of(&reference, "long");
     let expected = &reference["long.logits"];
-    let rest = |cache: &mut Qwen35Cache, at: usize| {
-        let logits = run(&model, cache, &tokens[at..], &vec![1; 64 - at]);
+    let rest = |model: &Qwen35Model, cache: &mut Qwen35Cache, at: usize| {
+        let logits = run(model, cache, &tokens[at..], &vec![1; 64 - at]);
         gap(&logits, &expected.narrow(0, at, 64 - at).unwrap())
     };
     let drafted = 6;
     let end_of_text = tokens[37];
-    for kind in ["growing", "static"] {
+    for (kind, model) in [
+        ("growing", &model),
+        ("static", &model),
+        ("fixed", &stepping),
+    ] {
         // Every place in a group, before and after the budget fills, and around the end of text.
         for at in (1..=18).chain(35..=42).chain([57]) {
             let mut cache = match kind {
                 "growing" => model.new_cache_with_checkpoints(drafted),
                 _ => model.new_static_cache(80, drafted).unwrap(),
             };
-            run(&model, &mut cache, &tokens[..at], &[at]);
+            run(model, &mut cache, &tokens[..at], &[at]);
             let mut copy = cache.try_clone().unwrap();
             for kept in [0, 1, 2, 3, drafted] {
                 // The draft's first `kept` tokens are the true ones, and an end of text follows
@@ -423,14 +674,19 @@ fn a_rolled_back_or_copied_cache_continues_exactly() {
                 let accepted = kept.min(64 - at);
                 draft[..accepted].copy_from_slice(&tokens[at..at + accepted]);
                 let mut trial = cache.try_clone().unwrap();
-                run(&model, &mut trial, &draft, &[drafted]);
+                run(model, &mut trial, &draft, &[drafted]);
                 trial.rollback_to((at + accepted) as i32).unwrap();
-                let gap = rest(&mut trial, at + accepted);
+                // A copy of steps at fixed addresses goes back as far as the steps themselves.
+                let mut trial = match kept {
+                    1 => trial.try_clone().unwrap(),
+                    _ => trial,
+                };
+                let gap = rest(model, &mut trial, at + accepted);
                 assert!(gap < TOLERANCE, "{kind}, {accepted} kept at {at}: {gap}");
             }
             // The clones above did not touch what they were made from.
-            run(&model, &mut copy, &[9, 9, 9, 9, 9], &[5]);
-            let gap = rest(&mut cache, at);
+            run(model, &mut copy, &[9, 9, 9, 9, 9], &[5]);
+            let gap = rest(model, &mut cache, at);
             assert!(gap < TOLERANCE, "{kind}, copied at {at}: {gap}");
         }
     }
@@ -442,7 +698,7 @@ fn a_rolled_back_or_copied_cache_continues_exactly() {
         Err(Error::RollbackUnavailable { .. })
     ));
     cache.reset();
-    assert!(rest(&mut cache, 0) < TOLERANCE);
+    assert!(rest(&model, &mut cache, 0) < TOLERANCE);
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_rolled_back_or_copied_cache_continues_exactly");
@@ -585,7 +841,10 @@ fn the_mtp_head_matches_transformers_however_its_rows_arrive() {
 fn a_restored_prefix_continues_as_the_whole_prompt_does() {
     let reference = reference();
     let (_guard, device) = proof_device();
-    let model = tiny(&device, DType::F32);
+    let mut model = tiny(&device, DType::F32);
+    model.set_device_positions(false);
+    let mut stepping = tiny(&device, DType::F32);
+    stepping.set_device_positions(true);
     let tokens = ids_of(&reference, "long");
     let expected = &reference["long.logits"];
     // A request is admitted for at least what the state of its tokens holds.
@@ -608,21 +867,44 @@ fn a_restored_prefix_continues_as_the_whole_prompt_does() {
         let captured = whole.prefix_snapshot_at(at).unwrap();
         for state in [&stopped.prefix_snapshot().unwrap(), &captured] {
             assert_eq!(state.len(), at);
-            for mut cache in [
-                model.new_cache_with_checkpoints(3),
-                model.new_static_cache(72, 3).unwrap(),
+            for (model, mut cache) in [
+                (&model, model.new_cache_with_checkpoints(3)),
+                (&model, model.new_static_cache(72, 3).unwrap()),
+                (&stepping, stepping.new_static_cache(72, 3).unwrap()),
             ] {
+                // A prefix belongs to the decoder that made it.
+                cache.owner = state.owner.clone();
                 cache.restore_prefix(state).unwrap();
+                cache.owner = model.visits.clone();
                 // A rejected draft right after the restore returns to the restored position.
-                run(&model, &mut cache, &[7, 7, 7], &[3]);
+                run(model, &mut cache, &[7, 7, 7], &[3]);
                 cache.rollback_to(at as i32).unwrap();
-                let logits = run(&model, &mut cache, &tokens[at..], &[64 - at]);
+                let logits = run(model, &mut cache, &tokens[at..], &[64 - at]);
                 let gap = gap(&logits, &expected.narrow(0, at, 64 - at).unwrap());
                 assert!(gap < TOLERANCE, "resumed at {at}: {gap}");
             }
         }
         assert_eq!(captured.bytes(), stopped.prefix_snapshot().unwrap().bytes());
         assert_priced(&stopped, at);
+    }
+
+    // The same of a state that steps at fixed addresses left, at every place a step may end and a
+    // rollback return to.
+    for at in (1..40).chain([61]) {
+        let mut steps = stepping.new_static_cache(72, 3).unwrap();
+        run(&stepping, &mut steps, &tokens[..at + 2], &[1, at, 1]);
+        for at in [at + 2, at + 1] {
+            steps.rollback_to(at as i32).unwrap();
+            let state = steps.prefix_snapshot().unwrap();
+            let mut cache = stepping.new_static_cache(72, 3).unwrap();
+            cache.restore_prefix(&state).unwrap();
+            let rest = 64 - at;
+            let logits = run(&stepping, &mut cache, &tokens[at..], &vec![1; rest]);
+            if rest > 0 {
+                let gap = gap(&logits, &expected.narrow(0, at, rest).unwrap());
+                assert!(gap < TOLERANCE, "resumed at {at}: {gap}");
+            }
+        }
     }
 
     let length = 2 * PREFILL_CHUNK + 133;
@@ -656,15 +938,155 @@ fn a_restored_prefix_continues_as_the_whole_prompt_does() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_restored_prefix_continues_as_the_whole_prompt_does");
 }
 
+/// What a graph replay relies on: the device data of a step is where the last one's was, whatever
+/// the cache went through, and a step whose device work is done already needs only its host side.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_step_replays_at_the_same_addresses() {
+    let reference = reference();
+    let (_guard, device) = proof_device();
+    let mut model = tiny(&device, DType::F32);
+    model.set_device_positions(true);
+    let tokens = ids_of(&reference, "long");
+    let expected = &reference["long.logits"];
+    for steps in [1, 4] {
+        let mut cache = model.new_cache_for(72, 3).unwrap();
+        let identity = DecodeCache::graph_identity(&cache);
+        run(&model, &mut cache, &tokens[..17], &[17]);
+        let mut at = 17;
+        while at + 2 * steps <= 64 {
+            let step: Vec<i32> = tokens[at..at + steps].iter().map(|&id| id as i32).collect();
+            run(&model, &mut cache, &tokens[at..at + steps], &[steps]);
+            let state = cache.qwen4.as_mut().unwrap();
+            state.rollback_to(at).unwrap();
+            assert!(state.advance(steps).is_err());
+            let ids = ids(&model, &tokens[at..at + steps]);
+            let staged = match at % 2 {
+                0 => StepTokens::Host(&step),
+                _ => StepTokens::Device(&ids),
+            };
+            model.stage_step(&mut cache, &staged).unwrap();
+            cache.qwen4.as_mut().unwrap().advance(steps).unwrap();
+            at += steps;
+            // The step after it, which is then taken back.
+            let logits = run(&model, &mut cache, &tokens[at..at + steps], &[steps]);
+            cache.rollback_to(at as i32).unwrap();
+            let gap = gap(&logits, &expected.narrow(0, at, steps).unwrap());
+            assert!(gap < TOLERANCE, "{steps} tokens at {at}: {gap}");
+            assert_eq!(DecodeCache::graph_identity(&cache), identity);
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_step_replays_at_the_same_addresses");
+}
+
+/// A step that fails between two layers leaves the layers before them one step ahead, the first
+/// attention layer perhaps not among them. Going back to where the step began makes them level, and
+/// the step runs again as if it had not failed.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_step_that_failed_part_way_is_taken_back() {
+    let reference = reference();
+    let (_guard, device) = proof_device();
+    let mut model = tiny(&device, DType::F32);
+    model.set_device_positions(true);
+    let tokens = ids_of(&reference, "long");
+    let expected = &reference["long.logits"];
+    for steps in [1, 4] {
+        let mut cache = model.new_cache_for(72, 4).unwrap();
+        run(&model, &mut cache, &tokens[..17], &[17]);
+        let mut behind = 0;
+        for (failing, at) in (17..64 - steps).step_by(steps).enumerate() {
+            // Before every layer in turn.
+            let mut left = failing % 8;
+            let step = &tokens[at..at + steps];
+            let failed = model.hidden_checked(
+                &ids(&model, step),
+                &mut cache,
+                at as i32,
+                &mut |h| {
+                    if h.rank() < 3 {
+                        return Ok(());
+                    }
+                    left = left
+                        .checked_sub(1)
+                        .ok_or_else(|| Error::Msg("failed".into()))?;
+                    Ok(())
+                },
+                &mut |_, _| Ok(()),
+            );
+            assert!(failed.is_err());
+            let ahead = cache.layers.iter().any(
+                |l| matches!(l, Qwen35LayerCache::Delta(c) if c.offset() as usize == at + steps),
+            );
+            behind += usize::from(ahead && cache.offset() as usize == at);
+            cache.rollback_to(at as i32).unwrap();
+            let logits = run(&model, &mut cache, step, &[steps]);
+            let gap = gap(&logits, &expected.narrow(0, at, steps).unwrap());
+            assert!(gap < TOLERANCE, "{steps} tokens at {at}, {failing}: {gap}");
+        }
+        assert!(behind > 0, "no failure before the first attention layer");
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_step_that_failed_part_way_is_taken_back");
+}
+
+/// A graph replay repeats the device work of a step and nothing the host did beside it, and the token
+/// embedding of a GPU model is in system memory: a step takes its embeddings from what was staged,
+/// whatever the ids it is given say.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_prepared_step_does_not_look_its_tokens_up() {
+    let reference = reference();
+    let (_guard, device) = proof_device();
+    let mut model = tiny(&device, DType::F32);
+    model.set_device_positions(true);
+    let tokens = ids_of(&reference, "long");
+    let expected = &reference["long.logits"];
+    for steps in [1, 4] {
+        let mut cache = model.new_cache_for(72, 3).unwrap();
+        run(&model, &mut cache, &tokens[..16], &[16]);
+        for at in (16..64).step_by(steps) {
+            let step = &tokens[at..at + steps];
+            let others: Vec<u32> = step.iter().map(|&id| (id + 1) % 249).collect();
+            let staged: Vec<i32> = step.iter().map(|&id| id as i32).collect();
+            let staged = StepTokens::Host(&staged);
+            model.stage_step(&mut cache, &staged).unwrap();
+            let logits = run(&model, &mut cache, &others, &[steps]);
+            let gap = gap(&logits, &expected.narrow(0, at, steps).unwrap());
+            assert!(gap < TOLERANCE, "{steps} tokens at {at}: {gap}");
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_prepared_step_does_not_look_its_tokens_up");
+}
+
+/// The buffers of those steps are priced exactly, below the attention budget and above it.
+#[test]
+fn the_fixed_buffers_hold_what_they_are_priced_at() {
+    let mut model = tiny(&Device::Cpu, DType::F32);
+    for (stepping, tokens, keep) in [(true, 8, 0), (true, 64, 1), (true, 900, 4), (false, 64, 1)] {
+        model.set_device_positions(stepping);
+        let cache = model.new_static_cache(tokens, keep).unwrap();
+        let held = cache.qwen4.as_ref().unwrap().bytes() as u64;
+        assert_eq!(held, model.qwen4_fixed_bytes(tokens, keep));
+        assert_eq!(held > 0, stepping);
+    }
+}
+
 /// The tiny checkpoint and its head, with the attention budget `budget` tokens instead of 12.
-fn with_head(device: &Device, budget: usize) -> (Qwen35Model, Qwen35Mtp) {
+pub(crate) fn with_head(device: &Device, dtype: DType, budget: usize) -> (Qwen35Model, Qwen35Mtp) {
     let mut weights = Weights::from_dir(fixtures().join("tiny"), device).unwrap();
     let mut config = tiny_config();
     let sparse = &mut config.qwen4.as_mut().unwrap().sparse_attention;
     sparse.budget_tokens = budget;
     let prefix = "model.language_model";
-    let model = Qwen35Model::from_weights_dtype(&weights, prefix, config, None, DType::F32);
+    let model = Qwen35Model::from_weights_dtype(&weights, prefix, config, None, dtype);
     let model = model.unwrap();
+    assert!(model.embed_tokens.device(device).is_cpu());
     let head = Qwen35Mtp::from_weights_format_consuming(&mut weights, &model, None).unwrap();
     (model, head)
 }
@@ -741,8 +1163,9 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
         .map(|id| id as i32)
         .collect();
     let end_of_text = tokens[37];
-    for budget in [12, 2048] {
-        let (model, head) = with_head(&device, budget);
+    for (budget, stepping) in [(12, false), (2048, false), (12, true), (2048, true)] {
+        let (mut model, head) = with_head(&device, DType::F32, budget);
+        model.set_device_positions(stepping);
         let mut rejected_after = std::collections::BTreeSet::new();
         for length in [1, 9, 10, 11, 12, 36, 37, 38, 39, 40, 64] {
             let prompt = &tokens[..length];
@@ -752,7 +1175,8 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
                 generate_step(&model, prompt, &greedy, &cancel, &mut |_| {}, None).unwrap();
             // One token read per step, like any model's, beside what the experts' dispatch reads
             // (on a GPU that of the prompt alone): the lookup gets its ids from the host. Drafts
-            // made on the device are read once more.
+            // made on the device are read once more, and all but the last already for the head's
+            // embeddings, which are in system memory.
             let forwards = if device.is_cpu() { 24 } else { 1 };
             assert!(
                 record.host_syncs <= 24 + 8 * forwards,
@@ -771,8 +1195,8 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
             )
             .unwrap();
             let syncs = run.record.host_syncs_per_verify_step().unwrap();
-            let experts = if device.is_cpu() { 8.0 + 3.0 } else { 0.0 };
-            assert!(syncs <= 2.0 + experts, "{syncs}");
+            let others = if device.is_cpu() { 8.0 + 3.0 } else { 2.0 };
+            assert!(syncs <= 2.0 + others, "{syncs}");
             assert_eq!(run.output.tokens, plain.tokens, "{budget}, {length} tokens");
             let truth = [prompt, &plain.tokens].concat();
             let mut proposer = Corrected {
@@ -833,7 +1257,7 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn sampled_mtp_drafts_keep_the_target_distribution() {
     let (_guard, device) = proof_device();
-    let (model, head) = with_head(&device, 12);
+    let (model, head) = with_head(&device, DType::F32, 12);
     // Above the budget, with an end of text four tokens back.
     let prompt: Vec<i32> = ids_of(&reference(), "long")[..42]
         .iter()
@@ -908,7 +1332,7 @@ fn requests_join_and_leave_a_batch_unchanged() {
         ..SamplingParams::default()
     };
     for budget in [12, 2048] {
-        let (model, _) = with_head(&device, budget);
+        let (model, _) = with_head(&device, DType::F32, budget);
         let requests: Vec<BatchRequest> = [1, 9, 64, 38, 12, 39, 3, 50]
             .into_iter()
             .enumerate()
@@ -950,7 +1374,7 @@ fn requests_join_and_leave_a_batch_unchanged() {
 
     // The second sequence's caller staged its ids, the first one's did not. The second one's are
     // used up all the same, and its next token is read from what it is given.
-    let (model, _) = with_head(&device, 12);
+    let (model, _) = with_head(&device, DType::F32, 12);
     let alone = |next: u32| {
         let mut cache = model.new_cache();
         run(&model, &mut cache, &[5, 6, 7, next], &[3, 1])
@@ -1013,6 +1437,19 @@ fn a_published_request_is_priced_by_what_the_decoder_allocates() {
     // K and V of the 10 attention layers: 2 heads of 256 values in bf16.
     let kv = |positions: u64| positions * 10 * 2 * 2 * 256 * 2;
 
+    // However short the prompt, one linear layer's recurrence step runs. A counting allocator saw
+    // it hold 4.1 states of 2 MiB for three tokens and 4.4 for 16, beside the logits.
+    let logits = 2 * 2 * 4 * cfg.vocab_size as u64;
+    for (prompt, states) in [(3, 4.1), (16, 4.4)] {
+        let grouped = |rows: usize| (slots * (3 * inter + 2 * hidden) * 2 * rows) as u64;
+        let shape = [prompt, prompt + 8, 1];
+        let [_, working] =
+            qwen4::request_bytes(&cfg, qwen4, DType::BF16, shape, recurrent, false, grouped)
+                .unwrap();
+        let held = (states * (32 * 128 * 128 * 4) as f64) as u64;
+        assert!(working > held + logits, "{prompt}: {working}");
+    }
+
     let gib = |n: u64| n << 30;
     for (prompt, most) in [(2_048, gib(2)), (16_384, gib(3)), (100_000, gib(9))] {
         let priced = price(prompt, 256);
@@ -1020,6 +1457,13 @@ fn a_published_request_is_priced_by_what_the_decoder_allocates() {
         assert!(priced > kept && priced < most, "{prompt}: {priced}");
         // A token of the prompt is never charged the experts it would copy in a decode step.
         assert!(priced < copied * prompt as u64 / 50, "{prompt}: {priced}");
+    }
+    // The most the replies of acceptance run 47399643783 held over the loaded model, in GiB. Two of
+    // them continued a cached prefix.
+    for (prompt, held) in [(25_950, 1.77), (26_061, 0.86), (26_229, 1.46)] {
+        let priced = price(prompt, 8_192) as f64 / gib(1) as f64;
+        println!("{prompt}: priced {priced:.2} GiB, held {held}");
+        assert!(priced > held, "{prompt}: {priced}");
     }
     // Linear once a prompt fills whole pieces, up to the rounding of the tie-break buffers.
     let step =

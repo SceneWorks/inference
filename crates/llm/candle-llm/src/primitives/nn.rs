@@ -6,10 +6,11 @@
 //! [`rms_norm`] is hand-rolled and upcasts to f32 internally (matching `candle-transformers`'
 //! `RmsNorm` and `mlx_rs::fast::rms_norm`) so bf16 decoders stay numerically stable.
 
-use candle_core::{Device, Tensor};
+use candle_core::{DType, Device, Tensor};
 use candle_nn::{Linear, Module};
 
 use crate::error::{Error, Result};
+use crate::primitives::fused;
 
 /// `x @ weightᵀ (+ bias)`. `weight` is `[out, in]` (HF layout); `x` is `[..., in]`.
 pub fn linear(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
@@ -40,6 +41,19 @@ pub fn swiglu(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
     Ok(candle_layers::mlp::swiglu(gate, up)?)
 }
 
+/// [`swiglu`] with [`silu_round_once`], one launch on CUDA.
+pub fn swiglu_round_once(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if let Some(out) = fused::attempt(&[gate, up], || {
+        candle_quant_kernels::fused_decode::swiglu_round_once(gate, up)
+    }) {
+        return out;
+    }
+    #[cfg(not(feature = "cuda"))]
+    fused::note_not_attempted();
+    Ok(silu_round_once(gate)?.broadcast_mul(up)?)
+}
+
 /// The RMSNorm op chain (delegated to [`candle_layers::norm::rms_norm_reference`]).
 pub fn rms_norm_reference(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     Ok(candle_layers::norm::rms_norm_reference(x, weight, eps)?)
@@ -53,6 +67,17 @@ pub fn rms_norm_unscaled(x: &Tensor, eps: f64) -> Result<Tensor> {
 /// SiLU / swish activation (delegated to [`candle_layers::mlp::silu`]).
 pub fn silu(x: &Tensor) -> Result<Tensor> {
     Ok(candle_layers::mlp::silu(x)?)
+}
+
+/// [`silu`] computed in f32 and rounded to `x`'s dtype once, which is how PyTorch computes it of a
+/// bf16 or f16 tensor. Candle's own kernels for those round after every step of `x / (1 + exp(-x))`.
+pub fn silu_round_once(x: &Tensor) -> Result<Tensor> {
+    Ok(silu(&x.to_dtype(DType::F32)?)?.to_dtype(x.dtype())?)
+}
+
+/// The sigmoid, computed as in [`silu_round_once`].
+pub fn sigmoid_round_once(x: &Tensor) -> Result<Tensor> {
+    Ok(candle_nn::ops::sigmoid(&x.to_dtype(DType::F32)?)?.to_dtype(x.dtype())?)
 }
 
 /// GeLU, tanh approximation (delegated to [`candle_layers::mlp::gelu_tanh`]).

@@ -4444,6 +4444,39 @@ impl Qwen35Model {
         )
     }
 
+    /// The logits at every position of a fused multimodal prompt without DeepStack features, handed
+    /// to `on_row` in order. The prompt runs in the pieces Qwen4's prefill has.
+    pub(crate) fn each_logits_from_embeds(
+        &self,
+        input_ids: &[i32],
+        embeds: &Array,
+        positions: [&[i32]; 3],
+        on_row: &mut dyn FnMut(&[f32]),
+    ) -> Result<()> {
+        use mlx_rs::ops::indexing::TryIndexOp;
+        let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
+            positions,
+            self.cfg.mrope_section_resolved(),
+            compute(),
+        )?;
+        let embeds = embeds.as_dtype(compute())?;
+        let mut cache = self.new_cache();
+        cache.push_tokens(input_ids)?;
+        let len = input_ids.len() as i32;
+        for start in (0..len).step_by(qwen4::PREFILL_TOKENS as usize) {
+            let end = len.min(start + qwen4::PREFILL_TOKENS);
+            let part = |a: &Array| a.try_index((.., start..end, ..));
+            let h =
+                self.hidden_from_embeds(&part(&embeds)?, &part(&cos)?, &part(&sin)?, &mut cache)?;
+            cache.materialize(Some(&h))?;
+            for row in 0..end - start {
+                let logits = self.project(&h.try_index((.., row..row + 1, ..))?)?;
+                on_row(&crate::primitives::nn::to_f32_host(&logits)?);
+            }
+        }
+        Ok(())
+    }
+
     /// Build from a loaded checkpoint (dense). See [`Qwen35Model::from_weights_with`].
     pub fn from_weights(w: &Weights, prefix: &str, cfg: Qwen35Config) -> Result<Self> {
         Self::from_weights_with(w, prefix, cfg, None)

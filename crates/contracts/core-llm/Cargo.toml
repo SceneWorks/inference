@@ -44,7 +44,8 @@ half = "2"
 # NO tensor dependency and NO gen-ai dependency — this crate must build standalone on any platform.
 
 # In-process host-availability probes for request/load admission (sc-27306, sc-27311, sc-27317)
-# and volume identity for persisted seal digests (`seal.rs`):
+# and volume identity for persisted seal digests (`seal.rs`), and asking for the pages of several
+# Qwen4 lookup rows at once (`qwen4/table.rs`):
 # the Mach VM statistics query and statfs/getattrlist on macOS, statvfs on other Unix, and
 # GlobalMemoryStatusEx on Windows, instead of spawning `vm_stat` / `powershell.exe` by bare name.
 # Both are OS bindings, not tensor dependencies.
@@ -52,7 +53,7 @@ half = "2"
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [features]
 model-inference-proof = []

@@ -1914,16 +1914,15 @@ impl CausalLm {
         }
     }
 
-    /// The widest per-token working set of this model's Mixture-of-Experts dispatch in bytes
-    /// ([`SparseMoe::step_bytes_per_token`](crate::primitives::moe::SparseMoe::step_bytes_per_token)
-    /// over every MoE layer; sc-24440) — `0` for a dense model. Admission prices it per token row
-    /// on top of the dense step working set.
-    pub fn moe_step_bytes_per_token(&self) -> u64 {
+    /// The most bytes the routed experts of any layer allocate for a forward of up to `rows` token
+    /// rows ([`SparseMoe::forward_bytes`](crate::primitives::moe::SparseMoe::forward_bytes);
+    /// sc-24440) — `0` for a dense model.
+    pub(crate) fn moe_forward_bytes(&self, rows: usize) -> u64 {
         self.stack
             .layers()
             .iter()
             .filter_map(|l| match &l.ffn {
-                Ffn::Moe(m) => Some(m.step_bytes_per_token()),
+                Ffn::Moe(m) => Some(m.forward_bytes(rows)),
                 Ffn::Dense(_) => None,
             })
             .max()

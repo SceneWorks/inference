@@ -29,6 +29,7 @@ use core_llm::{
 use std::path::PathBuf;
 
 pub mod comparison;
+pub mod conversations;
 pub mod defaults;
 pub mod draft_model;
 pub mod kv_compression;
@@ -39,6 +40,7 @@ pub use kv_compression::{
     KvCaseDecoder, KvPolicyCase, KvPolicyDecision, KvReader,
 };
 pub mod starvector;
+pub use conversations::{run_conversations, run_reference_sequence, SequenceTrace};
 pub use defaults::check_speculative_default;
 pub use draft_model::{
     check_draft_model_qwen3vl_multimodal, check_draft_model_refused, check_draft_model_resident,

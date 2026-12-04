@@ -1,6 +1,7 @@
 //! Fused decode primitives (sc-24137, epic sc-24128): RMSNorm(+residual), SwiGLU and
 //! QK-norm+RoPE as single CUDA launches, nvrtc-compiled from [`FUSED_DECODE_SRC`] through the
-//! [`nvrtc`](crate::nvrtc) compile-once seam.
+//! [`nvrtc`](crate::nvrtc) compile-once seam. SW-F394 adds the chains between the matrix products of
+//! Qwen4's residual streams, of a DeltaNet with an f32 output gate, and of an MoE block.
 //!
 //! Each primitive is a drop-in for a candle op chain and is **bit-identical** to it on bf16 and
 //! f32 (see the contract at the top of `fused_decode.cu`): the op chain stays the reference and
@@ -20,11 +21,10 @@
 //! `fused_primitives::cuda::fused_on_and_off_are_bit_identical_and_both_visible`) are the guard;
 //! re-run them on any CUDA toolkit bump.
 //!
-//! The six entry points (three kernels × f32/bf16) are resolved once per device into a table, so a
+//! The entry points (every kernel × f32/bf16) are resolved once per device into a table, so a
 //! leaf launch does one map lookup — no symbol formatting and no `cuModuleGetFunction`.
 //!
-//! Only the launch functions (`rms_norm`, `rms_norm_residual`, `swiglu`, `rms_norm_rope`) are
-//! `cuda`-only.
+//! Only the launch functions are `cuda`-only.
 
 use std::fmt;
 
@@ -44,6 +44,12 @@ pub const FUSED_DECODE_SRC: KernelSource = KernelSource {
 /// Longest head (`head_dim`) the fused QK-norm+RoPE kernel serves: its per-row staging buffer is
 /// one 1024-float shared array.
 pub const FUSED_ROPE_MAX_HEAD_DIM: usize = 1024;
+
+/// Most residual streams the fused stream kernels serve.
+pub const FUSED_MAX_STREAMS: usize = 8;
+
+/// Most routed experts [`moe_route`](check_moe_route) serves: it sorts them in shared memory.
+pub const FUSED_MAX_EXPERTS: usize = 1024;
 
 /// Why a fused primitive refuses an input. The reference chain serves it instead; the label is
 /// what telemetry records.
@@ -164,8 +170,12 @@ pub struct RmsNormPlan {
     pub rows: usize,
     /// Length of the normalized (last) axis.
     pub n: usize,
+    /// Rows of the weight, which the normalized rows take in turn.
+    pub weight_rows: usize,
     /// Operand dtype.
     pub dtype: DType,
+    /// Whether the weight is `F32` for `BF16` operands.
+    pub wide_weight: bool,
 }
 
 /// The validated geometry of one QK-norm+RoPE launch over `x: [batch, seq, heads, head_dim]`.
@@ -185,6 +195,19 @@ pub struct RopePlan {
     pub cos_batched: bool,
     /// Operand dtype.
     pub dtype: DType,
+    /// Whether the weight is `F32` for `BF16` operands.
+    pub wide_weight: bool,
+}
+
+/// The validated geometry of one launch over residual streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamsPlan {
+    /// Tokens.
+    pub rows: usize,
+    /// Streams per token.
+    pub count: usize,
+    /// Width of one stream.
+    pub hidden: usize,
 }
 
 fn served_dtype(dtype: DType) -> Result<(), FusedRefusal> {
@@ -201,24 +224,54 @@ fn rows_fit(rows: usize) -> Result<(), FusedRefusal> {
     Ok(())
 }
 
+/// Elements of a tensor one launch can number with an `i32`.
+fn count_fits(n: usize) -> Result<usize, FusedRefusal> {
+    match i32::try_from(n) {
+        Ok(0) => Err(FusedRefusal::EmptyRow),
+        Ok(_) => Ok(n),
+        Err(_) => Err(FusedRefusal::TooManyRows),
+    }
+}
+
+fn same_dtype(x: &Tensor, others: &[&Tensor]) -> Result<(), FusedRefusal> {
+    served_dtype(x.dtype())?;
+    match others.iter().all(|t| t.dtype() == x.dtype()) {
+        true => Ok(()),
+        false => Err(FusedRefusal::DtypeMismatch),
+    }
+}
+
+/// Whether a norm's weight `w` is wider than its input; the two may differ in no other way.
+fn wide_weight(x: &Tensor, w: &Tensor) -> Result<bool, FusedRefusal> {
+    match (x.dtype(), w.dtype()) {
+        (x, w) if x == w => Ok(false),
+        (DType::BF16, DType::F32) => Ok(true),
+        _ => Err(FusedRefusal::DtypeMismatch),
+    }
+}
+
 /// Validate an RMSNorm (+ optional same-shape residual) over the last axis of `x` with `w:
-/// [last_dim]`, without touching a device.
+/// [last_dim]`, or `[m, last_dim]` with a row for each index of the axis of length `m` before it,
+/// without touching a device. `w` may be `F32` for a `BF16` `x`.
 pub fn check_rms_norm(
     x: &Tensor,
     residual: Option<&Tensor>,
     w: &Tensor,
 ) -> Result<RmsNormPlan, FusedRefusal> {
     served_dtype(x.dtype())?;
-    if w.dtype() != x.dtype() || residual.is_some_and(|r| r.dtype() != x.dtype()) {
+    let wide_weight = wide_weight(x, w)?;
+    if residual.is_some_and(|r| r.dtype() != x.dtype()) {
         return Err(FusedRefusal::DtypeMismatch);
     }
     let n = x.dims().last().copied().unwrap_or(0);
     if n == 0 {
         return Err(FusedRefusal::EmptyRow);
     }
-    if w.dims() != [n] {
-        return Err(FusedRefusal::Shape);
-    }
+    let weight_rows = match (w.dims(), x.dims()) {
+        ([m], _) if *m == n => 1,
+        ([rows, m], [.., each, _]) if *m == n && rows == each => *rows,
+        _ => return Err(FusedRefusal::Shape),
+    };
     if residual.is_some_and(|r| r.dims() != x.dims()) {
         return Err(FusedRefusal::Shape);
     }
@@ -227,7 +280,9 @@ pub fn check_rms_norm(
     Ok(RmsNormPlan {
         rows,
         n,
+        weight_rows,
         dtype: x.dtype(),
+        wide_weight,
     })
 }
 
@@ -251,7 +306,7 @@ pub fn check_swiglu(gate: &Tensor, up: &Tensor) -> Result<usize, FusedRefusal> {
 }
 
 /// Validate a per-head RMSNorm + RoPE over `x: [batch, seq, heads, head_dim]` with `w:
-/// [head_dim]` and `cos`/`sin: [1 | batch, seq, rotary_dim]`.
+/// [head_dim]` and `cos`/`sin: [1 | batch, seq, rotary_dim]`. `w` may be `F32` for a `BF16` `x`.
 pub fn check_rms_norm_rope(
     x: &Tensor,
     w: &Tensor,
@@ -259,9 +314,8 @@ pub fn check_rms_norm_rope(
     sin: &Tensor,
 ) -> Result<RopePlan, FusedRefusal> {
     served_dtype(x.dtype())?;
-    if [w, cos, sin].iter().any(|t| t.dtype() != x.dtype()) {
-        return Err(FusedRefusal::DtypeMismatch);
-    }
+    let wide_weight = wide_weight(x, w)?;
+    same_dtype(x, &[cos, sin])?;
     let &[batch, seq, heads, head_dim] = x.dims() else {
         return Err(FusedRefusal::Shape);
     };
@@ -292,7 +346,110 @@ pub fn check_rms_norm_rope(
         rotary_dim,
         cos_batched: cb != 1,
         dtype: x.dtype(),
+        wide_weight,
     })
+}
+
+/// Validate the mix of residual streams: `gate` and `normed` `[.., count, hidden]`.
+pub fn check_stream_mix(gate: &Tensor, normed: &Tensor) -> Result<StreamsPlan, FusedRefusal> {
+    same_dtype(normed, &[gate])?;
+    let &[.., count, hidden] = normed.dims() else {
+        return Err(FusedRefusal::Shape);
+    };
+    if gate.dims() != normed.dims() || count > FUSED_MAX_STREAMS {
+        return Err(FusedRefusal::Shape);
+    }
+    let rows = count_fits(normed.elem_count())? / (count * hidden);
+    Ok(StreamsPlan {
+        rows,
+        count,
+        hidden,
+    })
+}
+
+/// Validate a write-back to residual streams: `streams` `[.., count · hidden]`, `block`
+/// `[.., hidden]` and `inject` `[.., count]`.
+pub fn check_stream_inject(
+    streams: &Tensor,
+    block: &Tensor,
+    inject: &Tensor,
+) -> Result<StreamsPlan, FusedRefusal> {
+    same_dtype(streams, &[block, inject])?;
+    let (Some((&width, rows)), Some((&hidden, block)), Some((&count, inject))) = (
+        streams.dims().split_last(),
+        block.dims().split_last(),
+        inject.dims().split_last(),
+    ) else {
+        return Err(FusedRefusal::Shape);
+    };
+    if rows != block || rows != inject || width != count * hidden {
+        return Err(FusedRefusal::Shape);
+    }
+    let rows = count_fits(streams.elem_count())? / width;
+    Ok(StreamsPlan {
+        rows,
+        count,
+        hidden,
+    })
+}
+
+/// Validate a gated norm: `y` `[.., n]` `F32`, `gate` of `y`'s shape and `w` `[n]`. Returns
+/// `(rows, n)`.
+pub fn check_gated_norm(
+    y: &Tensor,
+    gate: &Tensor,
+    w: &Tensor,
+) -> Result<(usize, usize), FusedRefusal> {
+    same_dtype(gate, &[w])?;
+    if y.dtype() != DType::F32 {
+        return Err(FusedRefusal::DtypeMismatch);
+    }
+    let n = y.dims().last().copied().unwrap_or(0);
+    if n == 0 {
+        return Err(FusedRefusal::EmptyRow);
+    }
+    if gate.dims() != y.dims() || w.dims() != [n] {
+        return Err(FusedRefusal::Shape);
+    }
+    Ok((count_fits(y.elem_count())? / n, n))
+}
+
+/// Validate the routing of `logits` `[tokens, experts]` to `k` experts each.
+pub fn check_moe_route(logits: &Tensor, k: usize) -> Result<(usize, usize), FusedRefusal> {
+    same_dtype(logits, &[])?;
+    let &[rows, experts] = logits.dims() else {
+        return Err(FusedRefusal::Shape);
+    };
+    if k == 0 || k > experts || experts > FUSED_MAX_EXPERTS {
+        return Err(FusedRefusal::Shape);
+    }
+    count_fits(logits.elem_count())?;
+    Ok((rows, experts))
+}
+
+/// Validate the sum of an MoE block: `y` `[tokens · k, hidden]`, `weights` `[tokens, k]`, `shared`
+/// `[tokens, hidden]` and `gate` `[tokens, 1]`. Returns `(tokens, k, hidden)`.
+pub fn check_moe_combine(
+    y: &Tensor,
+    weights: &Tensor,
+    shared: &Tensor,
+    gate: Option<&Tensor>,
+) -> Result<(usize, usize, usize), FusedRefusal> {
+    same_dtype(y, &[weights, shared])?;
+    if gate.is_some_and(|g| g.dtype() != y.dtype()) {
+        return Err(FusedRefusal::DtypeMismatch);
+    }
+    let (&[tokens, k], &[_, hidden]) = (weights.dims(), y.dims()) else {
+        return Err(FusedRefusal::Shape);
+    };
+    if y.dims() != [tokens * k, hidden]
+        || shared.dims() != [tokens, hidden]
+        || gate.is_some_and(|g| g.dims() != [tokens, 1])
+    {
+        return Err(FusedRefusal::Shape);
+    }
+    count_fits(y.elem_count())?;
+    Ok((tokens, k, hidden))
 }
 
 /// candle's `fast_sum` block size for a row of `n` elements — the launch shape the fused RMSNorm
@@ -308,7 +465,9 @@ mod cuda_impl {
     use candle_core::cuda_backend::CudaDType;
     use candle_core::op::BackpropOp;
     use candle_core::{CudaDevice, CudaStorage, Device, Shape, Storage};
-    use cudarc::driver::{CudaFunction, CudaSlice, DeviceRepr, LaunchConfig, PushKernelArg};
+    use cudarc::driver::{
+        CudaFunction, CudaSlice, DevicePtr, DeviceRepr, LaunchConfig, PushKernelArg,
+    };
     use std::collections::HashMap;
     use std::sync::{OnceLock, RwLock};
 
@@ -325,46 +484,78 @@ mod cuda_impl {
         }
     }
 
-    /// The three fused entry points; indexes [`FusedFunctions`].
+    /// The fused entry points; indexes [`FusedFunctions`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum Kernel {
-        RmsNormResidual = 0,
-        Swiglu = 1,
-        RmsNormRope = 2,
+        RmsNormResidual,
+        /// With an `F32` weight whatever the operands are.
+        RmsNormResidualWide,
+        Swiglu,
+        RmsNormRope,
+        RmsNormRopeWide,
+        StreamGate,
+        StreamMix,
+        StreamInject,
+        GatedNorm,
+        MoeRoute,
+        MoeCombine,
+        SwigluRoundOnce,
     }
 
     impl Kernel {
-        const ALL: [Kernel; 3] = [Kernel::RmsNormResidual, Kernel::Swiglu, Kernel::RmsNormRope];
+        const ALL: [Kernel; 12] = [
+            Kernel::RmsNormResidual,
+            Kernel::RmsNormResidualWide,
+            Kernel::Swiglu,
+            Kernel::RmsNormRope,
+            Kernel::RmsNormRopeWide,
+            Kernel::StreamGate,
+            Kernel::StreamMix,
+            Kernel::StreamInject,
+            Kernel::GatedNorm,
+            Kernel::MoeRoute,
+            Kernel::MoeCombine,
+            Kernel::SwigluRoundOnce,
+        ];
 
-        pub(super) fn symbol(self, dtype: DType) -> &'static str {
-            match (self, dtype) {
-                (Kernel::RmsNormResidual, DType::F32) => "rms_norm_residual_f32",
-                (Kernel::RmsNormResidual, _) => "rms_norm_residual_bf16",
-                (Kernel::Swiglu, DType::F32) => "swiglu_f32",
-                (Kernel::Swiglu, _) => "swiglu_bf16",
-                (Kernel::RmsNormRope, DType::F32) => "rms_norm_rope_f32",
-                (Kernel::RmsNormRope, _) => "rms_norm_rope_bf16",
-            }
+        pub(super) fn symbol(self, dtype: DType) -> String {
+            let name = match self {
+                Kernel::RmsNormResidual | Kernel::RmsNormResidualWide => "rms_norm_residual",
+                Kernel::Swiglu => "swiglu",
+                Kernel::RmsNormRope | Kernel::RmsNormRopeWide => "rms_norm_rope",
+                Kernel::StreamGate => "stream_gate",
+                Kernel::StreamMix => "stream_mix",
+                Kernel::StreamInject => "stream_inject",
+                Kernel::GatedNorm => "gated_norm",
+                Kernel::MoeRoute => "moe_route",
+                Kernel::MoeCombine => "moe_combine",
+                Kernel::SwigluRoundOnce => "swiglu_round_once",
+            };
+            let wide = matches!(self, Kernel::RmsNormResidualWide | Kernel::RmsNormRopeWide);
+            let suffix = match dtype {
+                DType::F32 => "f32",
+                _ if wide => "bf16_w32",
+                _ => "bf16",
+            };
+            format!("{name}_{suffix}")
         }
     }
 
     /// Every fused entry point of one device's module, resolved once (`cuModuleGetFunction` and
     /// the symbol names stay off the per-leaf launch path).
     pub(super) struct FusedFunctions {
-        f32: [CudaFunction; 3],
-        bf16: [CudaFunction; 3],
+        f32: Vec<CudaFunction>,
+        bf16: Vec<CudaFunction>,
     }
 
     impl FusedFunctions {
         fn resolve(dev: &CudaDevice) -> Result<Self, KernelCompileError> {
             let module = FUSED_DECODE_SRC.compiled(dev)?;
-            let load = |dtype: DType| -> Result<[CudaFunction; 3], KernelCompileError> {
-                let [a, b, c] = Kernel::ALL;
-                Ok([
-                    module.function(a.symbol(dtype))?,
-                    module.function(b.symbol(dtype))?,
-                    module.function(c.symbol(dtype))?,
-                ])
+            let load = |dtype: DType| -> Result<Vec<CudaFunction>, KernelCompileError> {
+                Kernel::ALL
+                    .iter()
+                    .map(|kernel| module.function(&kernel.symbol(dtype)))
+                    .collect()
             };
             Ok(Self {
                 f32: load(DType::F32)?,
@@ -439,7 +630,253 @@ mod cuda_impl {
         }};
     }
 
-    fn rms_norm_launch<T: CudaDType + DeviceRepr>(
+    /// The address of a contiguous CUDA tensor's first element.
+    fn address(t: &Tensor, dev: &CudaDevice) -> Result<u64, FusedError> {
+        let (storage, layout) = t.storage_and_layout();
+        let Storage::Cuda(c) = &*storage else {
+            return Err(FusedRefusal::NotCuda.into());
+        };
+        let stream = dev.cuda_stream();
+        let base = match t.dtype() {
+            DType::F32 => c.as_cuda_slice::<f32>()?.device_ptr(&stream).0,
+            DType::BF16 => c.as_cuda_slice::<half::bf16>()?.device_ptr(&stream).0,
+            DType::U32 => c.as_cuda_slice::<u32>()?.device_ptr(&stream).0,
+            other => return Err(FusedRefusal::Dtype(other).into()),
+        };
+        Ok(base + (layout.start_offset() * t.dtype().size_in_bytes()) as u64)
+    }
+
+    /// An uninitialized tensor for a launch to write whole.
+    fn output(dev: &CudaDevice, dims: &[usize], dtype: DType) -> Result<Tensor, FusedError> {
+        let n = dims.iter().product();
+        let shape = Shape::from(dims);
+        // SAFETY: every caller's kernel writes every element before anything reads one.
+        Ok(match dtype {
+            DType::F32 => wrap(unsafe { dev.alloc::<f32>(n) }?, dev, shape),
+            DType::BF16 => wrap(unsafe { dev.alloc::<half::bf16>(n) }?, dev, shape),
+            DType::U32 => wrap(unsafe { dev.alloc::<u32>(n) }?, dev, shape),
+            other => return Err(FusedRefusal::Dtype(other).into()),
+        })
+    }
+
+    /// `v` as candle's kernels of `dtype` receive a scalar.
+    fn scalar(v: f64, dtype: DType) -> f32 {
+        match dtype {
+            DType::BF16 => half::bf16::from_f64(v).to_f32(),
+            _ => v as f32,
+        }
+    }
+
+    /// A launch with one thread per element.
+    fn per_element(n: usize) -> (usize, u32) {
+        (n.div_ceil(256), 256)
+    }
+
+    /// One launch of a kernel that takes input addresses (`None` is a null pointer), output
+    /// addresses, integers and floats, in that order, on `(blocks, threads per block)`.
+    #[allow(clippy::too_many_arguments)]
+    fn launch(
+        dev: &CudaDevice,
+        kernel: Kernel,
+        dtype: DType,
+        inputs: &[Option<&Tensor>],
+        outputs: &[&Tensor],
+        ints: &[usize],
+        floats: &[f32],
+        (blocks, threads): (usize, u32),
+    ) -> Result<(), FusedError> {
+        let func = function(dev, kernel, dtype)?;
+        // Held to the end of the launch: an input that is not contiguous is copied here.
+        let inputs = inputs
+            .iter()
+            .map(|t| t.map(Tensor::contiguous).transpose())
+            .collect::<candle_core::Result<Vec<_>>>()?;
+        let addresses = inputs
+            .iter()
+            .map(|t| t.as_ref().map_or(Ok(0), |t| address(t, dev)))
+            .chain(outputs.iter().map(|t| address(t, dev)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        let ints = ints.iter().map(|&i| i as i32).collect::<Vec<_>>();
+        let stream = dev.cuda_stream();
+        let mut b = stream.launch_builder(func);
+        for a in &addresses {
+            b.arg(a);
+        }
+        for i in &ints {
+            b.arg(i);
+        }
+        for f in floats {
+            b.arg(f);
+        }
+        let cfg = LaunchConfig {
+            grid_dim: (blocks as u32, 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: every caller passes the arguments its kernel declares, sized by its `check_*`.
+        unsafe { b.launch(cfg) }.map_err(drv)?;
+        Ok(())
+    }
+
+    /// `silu(x / count)`, the SiLU in `F32` and rounded once.
+    pub fn stream_gate(x: &Tensor, count: usize) -> Result<Tensor, FusedError> {
+        served_dtype(x.dtype())?;
+        let n = count_fits(x.elem_count())?;
+        let (dev, dtype) = (cuda_device(x)?, x.dtype());
+        let out = output(dev, x.dims(), dtype)?;
+        launch(
+            dev,
+            Kernel::StreamGate,
+            dtype,
+            &[Some(x)],
+            &[&out],
+            &[n],
+            &[scalar(1.0 / count as f64, dtype)],
+            per_element(n),
+        )?;
+        Ok(out)
+    }
+
+    /// The mean over the streams of `sigmoid(gate) · normed` (`[.., count, hidden]`), taken in
+    /// `F32`: `[.., hidden]`. The sigmoid is `F32` too, and rounded once.
+    pub fn stream_mix(gate: &Tensor, normed: &Tensor) -> Result<Tensor, FusedError> {
+        let plan = check_stream_mix(gate, normed)?;
+        let (dev, dtype) = (cuda_device(normed)?, normed.dtype());
+        let mut dims = normed.dims().to_vec();
+        dims.remove(dims.len() - 2);
+        let out = output(dev, &dims, dtype)?;
+        launch(
+            dev,
+            Kernel::StreamMix,
+            dtype,
+            &[Some(gate), Some(normed)],
+            &[&out],
+            &[plan.rows, plan.count, plan.hidden],
+            &[(1.0 / plan.count as f64) as f32],
+            per_element(plan.rows * plan.hidden),
+        )?;
+        Ok(out)
+    }
+
+    /// `streams + block · (sigmoid(inject / count) · 2)`, each stream with its own factor (shapes as
+    /// [`check_stream_inject`]). The sigmoid is in `F32` and rounded once.
+    pub fn stream_inject(
+        streams: &Tensor,
+        block: &Tensor,
+        inject: &Tensor,
+    ) -> Result<Tensor, FusedError> {
+        let plan = check_stream_inject(streams, block, inject)?;
+        let (dev, dtype) = (cuda_device(streams)?, streams.dtype());
+        let out = output(dev, streams.dims(), dtype)?;
+        launch(
+            dev,
+            Kernel::StreamInject,
+            dtype,
+            &[Some(streams), Some(block), Some(inject)],
+            &[&out],
+            &[plan.rows, plan.count, plan.hidden],
+            &[scalar(1.0 / plan.count as f64, dtype)],
+            per_element(plan.rows * plan.count * plan.hidden),
+        )?;
+        Ok(out)
+    }
+
+    /// `rms_norm(y, eps) · w · act(gate)` with `act` a SiLU or a sigmoid in `F32`, `y` `F32` and
+    /// everything else in `gate`'s dtype (`y` is rounded to it first, see `fused_decode.cu`).
+    pub fn gated_norm(
+        y: &Tensor,
+        gate: &Tensor,
+        w: &Tensor,
+        silu: bool,
+        eps: f64,
+    ) -> Result<Tensor, FusedError> {
+        let (rows, n) = check_gated_norm(y, gate, w)?;
+        let (dev, dtype) = (cuda_device(y)?, gate.dtype());
+        let out = output(dev, y.dims(), dtype)?;
+        launch(
+            dev,
+            Kernel::GatedNorm,
+            dtype,
+            &[Some(y), Some(gate), Some(w)],
+            &[&out],
+            &[n, usize::from(silu)],
+            &[(1.0 / n as f64) as f32, eps as f32],
+            (rows, reduce_block_dim(n)),
+        )?;
+        Ok(out)
+    }
+
+    /// The `k` most probable experts of each token of `logits` `[tokens, experts]`: their ids
+    /// `[tokens, k]` (`U32`) in ascending order, and their weights `[tokens, k]` in `logits`' dtype,
+    /// the probabilities over their sum if `normalize`, else times `scale`.
+    pub fn moe_route(
+        logits: &Tensor,
+        k: usize,
+        normalize: bool,
+        scale: f32,
+    ) -> Result<(Tensor, Tensor), FusedError> {
+        let (rows, experts) = check_moe_route(logits, k)?;
+        let (dev, dtype) = (cuda_device(logits)?, logits.dtype());
+        let ids = output(dev, &[rows, k], DType::U32)?;
+        let weights = output(dev, &[rows, k], dtype)?;
+        launch(
+            dev,
+            Kernel::MoeRoute,
+            dtype,
+            &[Some(logits)],
+            &[&ids, &weights],
+            &[experts, k, usize::from(normalize)],
+            &[scale],
+            (rows, experts.next_power_of_two().max(32) as u32),
+        )?;
+        Ok((ids, weights))
+    }
+
+    /// The sum of every token's routed outputs `y` by `weights`, plus its `shared` output, times
+    /// `sigmoid(gate)` if there is a gate (shapes as [`check_moe_combine`]). `round_once`: the
+    /// sigmoid is in `F32` and rounded once, not candle's of the dtype.
+    pub fn moe_combine(
+        y: &Tensor,
+        weights: &Tensor,
+        shared: &Tensor,
+        gate: Option<&Tensor>,
+        round_once: bool,
+    ) -> Result<Tensor, FusedError> {
+        let (tokens, k, hidden) = check_moe_combine(y, weights, shared, gate)?;
+        let (dev, dtype) = (cuda_device(y)?, y.dtype());
+        let out = output(dev, &[tokens, hidden], dtype)?;
+        launch(
+            dev,
+            Kernel::MoeCombine,
+            dtype,
+            &[Some(y), Some(weights), Some(shared), gate],
+            &[&out],
+            &[tokens, k, hidden, usize::from(round_once)],
+            &[],
+            per_element(tokens * hidden),
+        )?;
+        Ok(out)
+    }
+
+    /// [`swiglu`] with the SiLU in `F32` and rounded once, not candle's of the dtype.
+    pub fn swiglu_round_once(gate: &Tensor, up: &Tensor) -> Result<Tensor, FusedError> {
+        let n = count_fits(check_swiglu(gate, up)?)?;
+        let (dev, dtype) = (cuda_device(gate)?, gate.dtype());
+        let out = output(dev, gate.dims(), dtype)?;
+        launch(
+            dev,
+            Kernel::SwigluRoundOnce,
+            dtype,
+            &[Some(gate), Some(up)],
+            &[&out],
+            &[n],
+            &[],
+            per_element(n),
+        )?;
+        Ok(out)
+    }
+
+    fn rms_norm_launch<T: CudaDType + DeviceRepr, W: CudaDType + DeviceRepr>(
         dev: &CudaDevice,
         func: &CudaFunction,
         x: &Tensor,
@@ -464,53 +901,74 @@ mod cuda_impl {
         let eps = eps as f32;
         let stream = dev.cuda_stream();
         let null = 0u64;
-        with_slices!(T, [x, w], {
-            let mut b = stream.launch_builder(func);
-            b.arg(&x);
-            let residual_guard;
-            let residual_slice;
-            match residual {
-                Some(r) => {
-                    let (g, l) = r.storage_and_layout();
-                    residual_guard = g;
-                    residual_slice = match &*residual_guard {
-                        Storage::Cuda(c) => c.as_cuda_slice::<T>()?.slice(l.start_offset()..),
-                        _ => return Err(FusedRefusal::NotCuda.into()),
-                    };
-                    b.arg(&residual_slice);
+        let wrows = plan.weight_rows as i32;
+        with_slices!(
+            W,
+            [w],
+            with_slices!(T, [x], {
+                let mut b = stream.launch_builder(func);
+                b.arg(&x);
+                let residual_guard;
+                let residual_slice;
+                match residual {
+                    Some(r) => {
+                        let (g, l) = r.storage_and_layout();
+                        residual_guard = g;
+                        residual_slice = match &*residual_guard {
+                            Storage::Cuda(c) => c.as_cuda_slice::<T>()?.slice(l.start_offset()..),
+                            _ => return Err(FusedRefusal::NotCuda.into()),
+                        };
+                        b.arg(&residual_slice);
+                    }
+                    None => {
+                        b.arg(&null);
+                    }
                 }
-                None => {
-                    b.arg(&null);
+                b.arg(&w);
+                match h.as_mut() {
+                    Some(h) => {
+                        b.arg(h);
+                    }
+                    None => {
+                        b.arg(&null);
+                    }
                 }
-            }
-            b.arg(&w);
-            match h.as_mut() {
-                Some(h) => {
-                    b.arg(h);
-                }
-                None => {
-                    b.arg(&null);
-                }
-            }
-            b.arg(&mut y).arg(&n).arg(&scale).arg(&eps);
-            unsafe { b.launch(cfg) }.map_err(drv)?;
-        });
+                b.arg(&mut y).arg(&n).arg(&wrows).arg(&scale).arg(&eps);
+                unsafe { b.launch(cfg) }.map_err(drv)?;
+            })
+        );
         let shape = Shape::from(x.dims());
         Ok((h.map(|h| wrap(h, dev, shape.clone())), wrap(y, dev, shape)))
     }
 
+    fn rms_norm_dispatch(
+        x: &Tensor,
+        residual: Option<&Tensor>,
+        w: &Tensor,
+        eps: f64,
+    ) -> Result<(Option<Tensor>, Tensor), FusedError> {
+        use half::bf16;
+        let plan = check_rms_norm(x, residual, w)?;
+        let dev = cuda_device(x)?;
+        let kernel = match plan.wide_weight {
+            true => Kernel::RmsNormResidualWide,
+            false => Kernel::RmsNormResidual,
+        };
+        let func = function(dev, kernel, plan.dtype)?;
+        let x = x.contiguous()?;
+        let r = residual.map(Tensor::contiguous).transpose()?;
+        let r = r.as_ref();
+        let w = w.contiguous()?;
+        match (plan.dtype, plan.wide_weight) {
+            (DType::F32, _) => rms_norm_launch::<f32, f32>(dev, func, &x, r, &w, plan, eps),
+            (_, false) => rms_norm_launch::<bf16, bf16>(dev, func, &x, r, &w, plan, eps),
+            (_, true) => rms_norm_launch::<bf16, f32>(dev, func, &x, r, &w, plan, eps),
+        }
+    }
+
     /// `rms_norm(x, w, eps)`: `x / sqrt(mean(x², last) + eps) * w`, f32 math, `x`'s dtype out.
     pub fn rms_norm(x: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor, FusedError> {
-        let plan = check_rms_norm(x, None, w)?;
-        let dev = cuda_device(x)?;
-        let func = function(dev, Kernel::RmsNormResidual, plan.dtype)?;
-        let x = x.contiguous()?;
-        let w = w.contiguous()?;
-        let (_, y) = match plan.dtype {
-            DType::F32 => rms_norm_launch::<f32>(dev, func, &x, None, &w, plan, eps)?,
-            _ => rms_norm_launch::<half::bf16>(dev, func, &x, None, &w, plan, eps)?,
-        };
-        Ok(y)
+        Ok(rms_norm_dispatch(x, None, w, eps)?.1)
     }
 
     /// `h = x + residual` (rounded to the dtype) and `rms_norm(h, w, eps)`, one launch; returns
@@ -521,16 +979,7 @@ mod cuda_impl {
         w: &Tensor,
         eps: f64,
     ) -> Result<(Tensor, Tensor), FusedError> {
-        let plan = check_rms_norm(x, Some(residual), w)?;
-        let dev = cuda_device(x)?;
-        let func = function(dev, Kernel::RmsNormResidual, plan.dtype)?;
-        let x = x.contiguous()?;
-        let r = residual.contiguous()?;
-        let w = w.contiguous()?;
-        let (h, y) = match plan.dtype {
-            DType::F32 => rms_norm_launch::<f32>(dev, func, &x, Some(&r), &w, plan, eps)?,
-            _ => rms_norm_launch::<half::bf16>(dev, func, &x, Some(&r), &w, plan, eps)?,
-        };
+        let (h, y) = rms_norm_dispatch(x, Some(residual), w, eps)?;
         Ok((h.expect("residual launch returns h"), y))
     }
 
@@ -572,7 +1021,7 @@ mod cuda_impl {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn rope_launch<T: CudaDType + DeviceRepr>(
+    fn rope_launch<T: CudaDType + DeviceRepr, W: CudaDType + DeviceRepr>(
         dev: &CudaDevice,
         func: &CudaFunction,
         x: &Tensor,
@@ -599,23 +1048,27 @@ mod cuda_impl {
         let scale = (1.0f64 / plan.head_dim as f64) as f32;
         let eps = eps as f32;
         let stream = dev.cuda_stream();
-        with_slices!(T, [x, w, cos, sin], {
-            let mut b = stream.launch_builder(func);
-            b.arg(&x)
-                .arg(&w)
-                .arg(&cos)
-                .arg(&sin)
-                .arg(&mut y)
-                .arg(&hd)
-                .arg(&rd)
-                .arg(&heads)
-                .arg(&seq)
-                .arg(&cos_batched)
-                .arg(&interleaved)
-                .arg(&scale)
-                .arg(&eps);
-            unsafe { b.launch(cfg) }.map_err(drv)?;
-        });
+        with_slices!(
+            W,
+            [w],
+            with_slices!(T, [x, cos, sin], {
+                let mut b = stream.launch_builder(func);
+                b.arg(&x)
+                    .arg(&w)
+                    .arg(&cos)
+                    .arg(&sin)
+                    .arg(&mut y)
+                    .arg(&hd)
+                    .arg(&rd)
+                    .arg(&heads)
+                    .arg(&seq)
+                    .arg(&cos_batched)
+                    .arg(&interleaved)
+                    .arg(&scale)
+                    .arg(&eps);
+                unsafe { b.launch(cfg) }.map_err(drv)?;
+            })
+        );
         Ok(wrap(y, dev, Shape::from(x.dims())))
     }
 
@@ -632,20 +1085,29 @@ mod cuda_impl {
     ) -> Result<Tensor, FusedError> {
         let plan = check_rms_norm_rope(x, w, cos, sin)?;
         let dev = cuda_device(x)?;
-        let func = function(dev, Kernel::RmsNormRope, plan.dtype)?;
+        let kernel = match plan.wide_weight {
+            true => Kernel::RmsNormRopeWide,
+            false => Kernel::RmsNormRope,
+        };
+        let func = function(dev, kernel, plan.dtype)?;
         let x = x.contiguous()?;
         let w = w.contiguous()?;
         let cos = cos.contiguous()?;
         let sin = sin.contiguous()?;
-        match plan.dtype {
-            DType::F32 => rope_launch::<f32>(dev, func, &x, &w, &cos, &sin, plan, interleaved, eps),
-            _ => rope_launch::<half::bf16>(dev, func, &x, &w, &cos, &sin, plan, interleaved, eps),
-        }
+        let launch = match (plan.dtype, plan.wide_weight) {
+            (DType::F32, _) => rope_launch::<f32, f32>,
+            (_, false) => rope_launch::<half::bf16, half::bf16>,
+            (_, true) => rope_launch::<half::bf16, f32>,
+        };
+        launch(dev, func, &x, &w, &cos, &sin, plan, interleaved, eps)
     }
 }
 
 #[cfg(feature = "cuda")]
-pub use cuda_impl::{rms_norm, rms_norm_residual, rms_norm_rope, swiglu};
+pub use cuda_impl::{
+    gated_norm, moe_combine, moe_route, rms_norm, rms_norm_residual, rms_norm_rope, stream_gate,
+    stream_inject, stream_mix, swiglu, swiglu_round_once,
+};
 
 #[cfg(test)]
 mod tests {
@@ -675,7 +1137,9 @@ mod tests {
             RmsNormPlan {
                 rows: 7,
                 n: 5120,
-                dtype: DType::BF16
+                weight_rows: 1,
+                dtype: DType::BF16,
+                wide_weight: false,
             }
         );
         assert_eq!(
@@ -687,9 +1151,23 @@ mod tests {
             check_rms_norm(&t(&[1, 5120], DType::F16), None, &t(&[5120], DType::F16)),
             Err(FusedRefusal::Dtype(DType::F16))
         );
+        assert!(
+            check_rms_norm(&x, None, &t(&[5120], DType::F32))
+                .unwrap()
+                .wide_weight,
+            "an f32 weight is served as it is stored"
+        );
         assert_eq!(
-            check_rms_norm(&x, None, &t(&[5120], DType::F32)),
+            check_rms_norm(&t(&[7, 5120], DType::F32), None, &w),
             Err(FusedRefusal::DtypeMismatch)
+        );
+        // Qwen4: a weight row for each of the four streams.
+        let streams = t(&[1, 7, 4, 2048], DType::BF16);
+        let plan = check_rms_norm(&streams, None, &t(&[4, 2048], DType::F32)).unwrap();
+        assert_eq!((plan.rows, plan.weight_rows), (28, 4));
+        assert_eq!(
+            check_rms_norm(&streams, None, &t(&[7, 2048], DType::F32)),
+            Err(FusedRefusal::Shape)
         );
         assert_eq!(
             check_rms_norm(&x, None, &t(&[512], DType::BF16)),
@@ -740,8 +1218,14 @@ mod tests {
                 head_dim: 256,
                 rotary_dim: 64,
                 cos_batched: false,
-                dtype: DType::BF16
+                dtype: DType::BF16,
+                wide_weight: false,
             }
+        );
+        assert!(
+            check_rms_norm_rope(&x, &t(&[256], DType::F32), &cos, &cos)
+                .unwrap()
+                .wide_weight
         );
         let batched = t(&[2, 7, 64], DType::BF16);
         let x2 = t(&[2, 7, 24, 256], DType::BF16);
@@ -799,6 +1283,93 @@ mod tests {
                 &t(&[1, 1, 64], DType::F32)
             ),
             Err(FusedRefusal::HeadDimTooLarge)
+        );
+    }
+
+    #[test]
+    fn stream_and_gated_norm_checks_declare_their_constraints() {
+        let (bf16, f32) = (DType::BF16, DType::F32);
+        let normed = t(&[1, 3, 4, 2048], bf16);
+        let plan = StreamsPlan {
+            rows: 3,
+            count: 4,
+            hidden: 2048,
+        };
+        assert_eq!(check_stream_mix(&normed, &normed), Ok(plan));
+        assert_eq!(
+            check_stream_mix(&t(&[1, 3, 8192], bf16), &normed),
+            Err(FusedRefusal::Shape)
+        );
+        let many = t(&[1, FUSED_MAX_STREAMS + 1, 8], bf16);
+        assert_eq!(check_stream_mix(&many, &many), Err(FusedRefusal::Shape));
+        assert_eq!(
+            check_stream_mix(&t(&[1, 3, 4, 2048], f32), &normed),
+            Err(FusedRefusal::DtypeMismatch)
+        );
+
+        let streams = t(&[1, 3, 8192], bf16);
+        let block = t(&[1, 3, 2048], bf16);
+        assert_eq!(
+            check_stream_inject(&streams, &block, &t(&[1, 3, 4], bf16)),
+            Ok(plan)
+        );
+        for (block, inject) in [([1, 3, 2048], [1, 3, 3]), ([1, 2, 2048], [1, 3, 4])] {
+            assert_eq!(
+                check_stream_inject(&streams, &t(&block, bf16), &t(&inject, bf16)),
+                Err(FusedRefusal::Shape)
+            );
+        }
+
+        let (y, z, w) = (
+            t(&[1, 3, 32, 64], f32),
+            t(&[1, 3, 32, 64], bf16),
+            t(&[64], bf16),
+        );
+        assert_eq!(check_gated_norm(&y, &z, &w), Ok((96, 64)));
+        assert_eq!(
+            check_gated_norm(&z, &z, &w),
+            Err(FusedRefusal::DtypeMismatch),
+            "the recurrence's output is f32"
+        );
+        assert_eq!(
+            check_gated_norm(&y, &z, &t(&[32], bf16)),
+            Err(FusedRefusal::Shape)
+        );
+    }
+
+    #[test]
+    fn moe_checks_declare_their_constraints() {
+        let (bf16, f32) = (DType::BF16, DType::F32);
+        assert_eq!(check_moe_route(&t(&[3, 256], bf16), 8), Ok((3, 256)));
+        assert_eq!(
+            check_moe_route(&t(&[3, 4], bf16), 5),
+            Err(FusedRefusal::Shape)
+        );
+        assert_eq!(
+            check_moe_route(&t(&[1, FUSED_MAX_EXPERTS + 1], bf16), 8),
+            Err(FusedRefusal::Shape)
+        );
+        assert_eq!(
+            check_moe_route(&t(&[3, 256], DType::F16), 8),
+            Err(FusedRefusal::Dtype(DType::F16))
+        );
+
+        let y = t(&[24, 2048], bf16);
+        let (weights, shared) = (t(&[3, 8], bf16), t(&[3, 2048], bf16));
+        let gate = t(&[3, 1], bf16);
+        for gate in [None, Some(&gate)] {
+            assert_eq!(
+                check_moe_combine(&y, &weights, &shared, gate),
+                Ok((3, 8, 2048))
+            );
+        }
+        assert_eq!(
+            check_moe_combine(&y, &t(&[3, 7], bf16), &shared, None),
+            Err(FusedRefusal::Shape)
+        );
+        assert_eq!(
+            check_moe_combine(&y, &weights, &shared, Some(&t(&[3, 1], f32))),
+            Err(FusedRefusal::DtypeMismatch)
         );
     }
 }
@@ -1034,6 +1605,35 @@ mod cuda_tests {
         }
     }
 
+    /// A bf16 input with the f32 weight its checkpoint stores, and a weight row for each stream.
+    #[test]
+    fn rms_norm_matches_reference_with_wide_and_per_stream_weights() {
+        let Some(dev) = device() else { return };
+        for (dtype, stored) in [
+            (DType::BF16, DType::F32),
+            (DType::BF16, DType::BF16),
+            (DType::F32, DType::F32),
+        ] {
+            for (i, (dims, weight)) in [
+                (&[1usize, 9, 2048][..], &[2048usize][..]),
+                (&[1, 1, 4, 2048], &[4, 2048]),
+                (&[2, 9, 4, 2048], &[4, 2048]),
+                (&[1, 3, 3, 100], &[3, 100]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = tensor(dims, 511 + i as u64, 3.0, dtype, &dev);
+                let w = tensor(weight, 611 + i as u64, 1.5, stored, &dev);
+                compare(
+                    &format!("rms_norm {dtype:?} {dims:?}, {stored:?} weight {weight:?}"),
+                    &rms_norm(&x, &w, EPS).unwrap(),
+                    &ref_rms_norm(&x, &w, EPS),
+                );
+            }
+        }
+    }
+
     #[test]
     fn rms_norm_serves_a_strided_view_by_making_it_contiguous() {
         let Some(dev) = device() else { return };
@@ -1104,10 +1704,14 @@ mod cuda_tests {
     #[test]
     fn rms_norm_rope_matches_norm_then_rope_neox_and_interleaved() {
         let Some(dev) = device() else { return };
-        for dtype in [DType::F32, DType::BF16] {
+        for (dtype, stored) in [
+            (DType::F32, DType::F32),
+            (DType::BF16, DType::BF16),
+            (DType::BF16, DType::F32),
+        ] {
             for (i, &(b, s, h, hd, rd, batched)) in ROPE_SHAPES.iter().enumerate() {
                 let x = tensor(&[b, s, h, hd], 41 + i as u64, 3.0, dtype, &dev);
-                let w = tensor(&[hd], 51 + i as u64, 1.5, dtype, &dev);
+                let w = tensor(&[hd], 51 + i as u64, 1.5, stored, &dev);
                 let (cos, sin) = cos_sin(b, s, rd, batched, 61 + i as u64, dtype, &dev);
                 // qwen3_5 uses the NeoX half-split pairing (`apply_rope(.., false)`); the GPT-J
                 // interleaved variant is served too and checked on the same shapes.
@@ -1116,7 +1720,7 @@ mod cuda_tests {
                     let want = ref_apply_rope(&ref_rms_norm(&x, &w, EPS), &cos, &sin, interleaved);
                     compare(
                         &format!(
-                            "rms_norm_rope {dtype:?} b{b} s{s} h{h} hd{hd} rd{rd} \
+                            "rms_norm_rope {dtype:?}, {stored:?} weight b{b} s{s} h{h} hd{hd} rd{rd} \
                              interleaved={interleaved}"
                         ),
                         &got,
