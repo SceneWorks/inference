@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use candle_core::{DType, Device, Tensor};
 use core_llm::merged_frame_timestamps;
+use core_llm::qwen4::Qwen4Moe;
 use core_llm::DraftReport;
 use core_llm::{
     AudioRef, BoundaryCandidates, Channel, ChatTemplate, CheckpointTelemetry, Constraint,
@@ -45,7 +46,6 @@ use crate::error::to_core;
 use crate::gguf::GgufCheckpoint;
 use crate::image::{Qwen35ImageProcessor, Qwen35Preprocess};
 use crate::models::gemma4_mm;
-use crate::models::qwen35::refuse_qwen4;
 use crate::models::{
     BlockDraftIdentity, BlockDraftPrefixSnapshot, CausalLm, Gemma4Layout, Gemma4Mm, Gemma4MmConfig,
     Qwen35Cache, Qwen35Config, Qwen35Model, Qwen35Mtp, Qwen35VisionConfig, Qwen35VisionModel,
@@ -87,11 +87,11 @@ mod generate;
 #[cfg(any(feature = "test-kv-arm", feature = "model-inference-proof"))]
 mod sensenova_proof;
 mod snapshot_headers;
-pub(crate) use admission::read_safetensors_header;
 pub use admission::LoadMemoryEstimate;
 #[cfg(test)]
 pub(crate) use admission::MAX_SAFETENSORS_HEADER_BYTES;
 use admission::*;
+pub(crate) use admission::{loaded_file_bytes, read_safetensors_header};
 use chat_template::*;
 use constraint::*;
 use descriptor::*;
@@ -1956,7 +1956,8 @@ impl LlamaProvider {
             return Err(CoreError::Load("an external projector is only valid with a GGUF language checkpoint; safetensors vision must be embedded".into()));
         }
         if let Some(config) = read_json(source_path, "config.json") {
-            refuse_qwen4(&config).map_err(to_core)?;
+            // A Qwen4 variant this runtime does not run is refused before any weight is read.
+            Qwen4Moe::from_config(&config).map_err(CoreError::Unsupported)?;
         }
         // Pre-allocation LoRA contract gate (SW-7292 / SW-F382): validate base family, density,
         // PEFT configuration, layer mapping, and tensor digests before selecting devices or reading weights.
@@ -2620,6 +2621,8 @@ impl LlamaProvider {
             };
             let tier = crate::sensenova_loop::tier(v, projection.as_ref()).map_err(to_core)?;
             crate::sensenova_loop::indexed_sizes(source, tier).map_err(to_core)?
+        } else if config.as_ref().is_some_and(is_qwen4) {
+            qwen4_checkpoint_bytes(source)?
         } else {
             (
                 core_llm::checkpoint_payload_bytes(source)?,
