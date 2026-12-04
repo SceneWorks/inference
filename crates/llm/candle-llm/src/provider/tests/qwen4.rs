@@ -558,6 +558,75 @@ fn a_request_short_of_memory_frees_the_vision_encoder() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen4::a_request_short_of_memory_frees_the_vision_encoder");
 }
 
+/// A tier is far larger than what its load may hold in system memory, so the load reads the stored
+/// blocks of one layer at a time, whichever way the experts are stored.
+#[test]
+fn a_tiers_blocks_are_held_a_layer_at_a_time() {
+    for source in [false, true].map(snapshot_to_quantize) {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("tier");
+        crate::prepare::prepare(&tier(source.path(), &out, Quantize::Q4)).unwrap();
+        let most = &crate::primitives::weights::MOST_BLOCK_BYTES;
+        most.set(0);
+        let provider = load(&out);
+        assert!(provider.mtp.is_some());
+        let mut tensors = snapshot_tensor_headers(&out).unwrap();
+        tensors.retain(|name, _| !core_llm::qwen4::is_table_tensor(name));
+        let all = stored_block_bytes(&tensors).unwrap();
+        let priced = stored_block_window_bytes(&tensors).unwrap();
+        assert_eq!(2 * most.get() as u64, priced);
+        assert!(priced < all / 2, "{priced} of {all}");
+    }
+}
+
+/// The encoder is read when a request first needs it, so what it lacks is said when the model loads.
+#[test]
+fn an_incomplete_snapshot_is_refused_when_it_loads() {
+    let refusal = |dir: &std::path::Path| {
+        let refused = LlamaProvider::load(&spec_at(dir, None)).err();
+        refused.expect("loaded").to_string()
+    };
+    let mut names = Vec::new();
+    snapshot_with(|tensors| {
+        names.extend(
+            tensors
+                .keys()
+                .filter(|name| is_vision_tensor(name))
+                .cloned(),
+        );
+    });
+    let config = read_json(&testdata("tiny"), "config.json").unwrap();
+    let config = Qwen35VisionConfig::from_json(&config).unwrap();
+    let mut required = Qwen35VisionModel::required_keys("model.visual", &config);
+    names.sort();
+    required.sort();
+    assert_eq!(names, required);
+    for name in [
+        "model.visual.patch_embed.proj.weight",
+        "model.visual.blocks.1.attn.qkv.bias",
+        "model.visual.merger.linear_fc2.weight",
+    ] {
+        let dir = snapshot_with(|tensors| drop(tensors.remove(name).unwrap()));
+        let refused = refusal(dir.path());
+        assert!(
+            refused.contains("vision encoder") && refused.contains(name),
+            "{refused}"
+        );
+    }
+    let without = snapshot_with(|tensors| tensors.retain(|name, _| !is_vision_tensor(name)));
+    let provider = LlamaProvider::load(&spec_at(without.path(), None)).unwrap();
+    assert!(!provider.descriptor().capabilities.supports_vision);
+
+    let dir = snapshot();
+    let file = "model-00001-of-00003.safetensors";
+    std::fs::remove_file(dir.path().join(file)).unwrap();
+    let refused = refusal(dir.path());
+    assert!(
+        refused.contains("incomplete") && refused.contains(file),
+        "{refused}"
+    );
+}
+
 /// The tensors and the config [`prepare`](crate::prepare) writes for the checkpoint `config`
 /// describes, as shapes.
 fn tier_shapes(config: &Value, quantize: Quantize) -> (TensorShapes, Value) {
@@ -670,7 +739,10 @@ fn the_published_model_is_charged_what_it_holds() {
                 None => (embedding + 3.0 * 1.5, embedding + 3.0 * 1.7),
             };
             assert!((on_the_card + least..on_the_card + most).contains(&device));
-            assert!(price.host_required_bytes as f64 / GIB > embedding);
+            // In system memory: the embedding, one file, and the blocks of the embedding and the head
+            // or of a layer, twice.
+            let host = price.host_required_bytes as f64 / GIB;
+            assert!((5.0..7.5).contains(&host), "{host}");
         }
 
         // Refused from the headers: the weights are holes nobody reads.
@@ -1236,6 +1308,58 @@ fn a_batch_of_one_is_priced_as_its_request() {
         let difference = (batch - pool + kv).abs_diff(single);
         assert!(difference < index / 4, "{difference} of {single}, {index}");
     }
+}
+
+/// The encoder an image loads stays loaded beside the other requests of its batch, however much more
+/// memory than the image one of them needs for itself.
+#[test]
+fn a_batch_pays_for_the_vision_encoder_once() {
+    use super::super::generate::qwen35_batch_peak_bytes;
+    let dir = snapshot();
+    edit_config(dir.path(), |config| {
+        config["max_position_embeddings"] = json!(1 << 17);
+    });
+    let mut provider = load(dir.path());
+    provider.vision.as_mut().unwrap().processor.max_pixels = usize::MAX;
+    let Decoder::Qwen35(model) = &provider.model else {
+        panic!("not the hybrid decoder");
+    };
+    let encoder = &provider.vision.as_ref().unwrap().tower;
+    let cfg = encoder.config();
+    let side = (cfg.patch_size * cfg.spatial_merge_size) as u32;
+    // 1,500 tokens.
+    let (width, height) = (50 * side, 30 * side);
+    let pixels = vec![127; (3 * width * height) as usize];
+    let image = ImageRef::new(width, height, pixels).unwrap();
+    let requests = [
+        request(vec![Content::Image(image)]),
+        request(vec![Content::text("x".repeat(100_000))]),
+    ];
+    let price = |which: &[usize]| {
+        let (geometry, slots, failed) = provider
+            .prepare_qwen35_batch(model, &requests, which)
+            .unwrap();
+        assert!(failed.is_empty());
+        let slots: Vec<_> = slots.iter().map(|slot| slot.geom).collect();
+        (
+            qwen35_batch_peak_bytes(geometry, &slots, slots.len()).unwrap(),
+            slots,
+        )
+    };
+    let alone = price(&[1]).0;
+    let (first, slots) = price(&[0, 1]);
+    assert!((1_500..1_600).contains(&slots[0].admitted_prompt));
+    assert!(slots[1].admitted_prompt > 99_999);
+    assert!(slots[1].single_prefill_workspace > slots[0].single_prefill_workspace);
+    let two_images = price(&[0, 0]).0;
+
+    let bytes = encoder.load_bytes();
+    assert!(bytes > 0 && first > alone + bytes);
+    encoder.get().unwrap();
+    assert_eq!(encoder.load_bytes(), 0);
+    assert_eq!(price(&[1]).0, alone);
+    assert_eq!(price(&[0, 1]).0, first - bytes);
+    assert_eq!(price(&[0, 0]).0, two_images - bytes);
 }
 
 /// With room for the model and none for its head, the model loads without it and says so. With

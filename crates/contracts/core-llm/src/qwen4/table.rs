@@ -237,15 +237,16 @@ impl NgramTable {
         for index in 0..config.ngram.shards {
             let shard = shard_name(&name, index);
             let tensor = tensors.find(&shard)?;
+            let row_shape = tensor.shape.get(1..).unwrap_or_default();
             let blocks = |format: &RowBlocks| {
-                tensor.shape[1..]
+                row_shape
                     == [
                         row_width.div_ceil(BLOCK_VALUES) as u64,
                         format.block_bytes() as u64,
                     ]
             };
             let stored = match tensor.dtype.as_str() {
-                "BF16" if tensor.shape[1..] == [row_width as u64] => Rows::Bf16(tensor.map(2)?),
+                "BF16" if row_shape == [row_width as u64] => Rows::Bf16(tensor.map(2)?),
                 "U8" => match [RowBlocks::Q4, RowBlocks::Q8].into_iter().find(blocks) {
                     Some(format) => Rows::Blocks(format, tensor.map(1)?),
                     None => return Err(tensor.unexpected_rows(row_width)),
@@ -359,7 +360,7 @@ pub fn is_table_tensor(name: &str) -> bool {
 }
 
 /// The safetensors files of the snapshot `dir` that hold anything besides a lookup table, sorted.
-/// The table of `Qwen/Qwen4-35B-A3B` fills ten files of its own.
+/// The table of `Qwen/Qwen4-35B-A3B` fills ten files of its own. Refuses a snapshot that misses one.
 pub fn weight_shards(dir: &Path) -> Result<Vec<PathBuf>> {
     let Some(index) = Snapshot::open(dir)?.index else {
         return Ok(vec![dir.join(SINGLE_FILE)]);
@@ -371,7 +372,16 @@ pub fn weight_shards(dir: &Path) -> Result<Vec<PathBuf>> {
         .collect();
     files
         .into_iter()
-        .map(|file| beside_index(dir, file))
+        .map(|file| {
+            let path = beside_index(dir, file)?;
+            match path.is_file() {
+                true => Ok(path),
+                false => Err(Error::Load(format!(
+                    "the snapshot is incomplete: its index names {}, which is missing",
+                    path.display()
+                ))),
+            }
+        })
         .collect()
 }
 

@@ -7375,6 +7375,7 @@ fn qwen35_batch_admission_prices_hybrid_states_and_clamps_to_one() {
         block_size: 16,
         index_bytes_per_slot: 0,
         index_bytes_per_token: 0,
+        encoder_bytes: 0,
     };
     let slots: Vec<Qwen35BatchSlotGeom> = (0..8)
         .map(|i| Qwen35BatchSlotGeom {

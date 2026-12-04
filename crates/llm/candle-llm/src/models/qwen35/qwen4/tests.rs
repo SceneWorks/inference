@@ -593,7 +593,11 @@ fn the_embedding_gives_the_same_rows_from_system_memory() {
     let mut seen = Vec::new();
     for make in [&q8 as &dyn Fn(&Device) -> QwenEmbedding, &dense] {
         let [here, there] = [&device, &Device::Cpu].map(|at| {
+            let syncs = crate::primitives::host_sync::host_sync_count();
             let rows = make(at).forward(&ids).unwrap();
+            let read_back = at.is_cpu() && !device.is_cpu();
+            let syncs = crate::primitives::host_sync::host_sync_count() - syncs;
+            assert_eq!(syncs, u64::from(read_back));
             assert!(rows.device().same_device(&device));
             let rows = rows.to_dtype(DType::F32).unwrap().flatten_all().unwrap();
             rows.to_vec1::<f32>().unwrap()

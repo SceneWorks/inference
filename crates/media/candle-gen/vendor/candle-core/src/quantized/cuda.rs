@@ -8,8 +8,29 @@ use cudarc::driver::{CudaSlice, CudaView, PushKernelArg};
 
 #[derive(Clone, Debug)]
 struct PaddedCudaSlice {
-    inner: CudaSlice<u8>,
+    /// Shared by the tensors that are row ranges of one matrix (SceneWorks delta, see VENDORED.md).
+    inner: std::sync::Arc<CudaSlice<u8>>,
+    start: usize,
     len: usize,
+}
+
+impl PaddedCudaSlice {
+    fn new(inner: CudaSlice<u8>, len: usize) -> Self {
+        Self {
+            inner: std::sync::Arc::new(inner),
+            start: 0,
+            len,
+        }
+    }
+
+    /// The blocks and what follows them in the allocation.
+    fn padded(&self) -> CudaView<'_, u8> {
+        self.inner.slice(self.start..)
+    }
+
+    fn blocks(&self) -> CudaView<'_, u8> {
+        self.inner.slice(self.start..self.start + self.len)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -143,8 +164,9 @@ fn dequantize_f32(
     };
 
     if is_k {
+        let blocks = data.padded();
         let mut builder = func.builder();
-        builder.arg(&data.inner);
+        builder.arg(&blocks);
         builder.arg(&dst);
         unsafe { builder.launch(cfg) }.w()?;
     } else {
@@ -152,8 +174,9 @@ fn dequantize_f32(
             GgmlDType::Q5_0 | GgmlDType::Q5_1 => elem_count,
             _ => elem_count / 32,
         };
+        let blocks = data.padded();
         let mut builder = func.builder();
-        builder.arg(&data.inner);
+        builder.arg(&blocks);
         builder.arg(&dst);
         barg!(builder, nb32 as i32);
         unsafe { builder.launch(cfg) }.w()?;
@@ -203,8 +226,9 @@ fn dequantize_f16(
     };
 
     if is_k {
+        let blocks = data.padded();
         let mut builder = func.builder();
-        builder.arg(&data.inner);
+        builder.arg(&blocks);
         builder.arg(&dst);
         unsafe { builder.launch(cfg) }.w()?;
     } else {
@@ -212,8 +236,9 @@ fn dequantize_f16(
             GgmlDType::Q5_0 | GgmlDType::Q5_1 => elem_count,
             _ => elem_count / 32,
         };
+        let blocks = data.padded();
         let mut builder = func.builder();
-        builder.arg(&data.inner);
+        builder.arg(&blocks);
         builder.arg(&dst);
         barg!(builder, nb32 as i32);
         unsafe { builder.launch(cfg) }.w()?;
@@ -258,8 +283,9 @@ fn dequantize_mul_mat_vec(
         shared_mem_bytes: 0,
     };
 
+    let blocks = data.padded();
     let mut builder = func.builder();
-    builder.arg(&data.inner);
+    builder.arg(&blocks);
     builder.arg(y);
     builder.arg(&dst);
     barg!(builder, ncols as i32, nrows as i32);
@@ -322,8 +348,9 @@ fn mul_mat_vec_via_q8_1(
         shared_mem_bytes: 0,
     };
 
+    let blocks = data.padded();
     let mut builder = func.builder();
-    builder.arg(&data.inner);
+    builder.arg(&blocks);
     builder.arg(&y_q8_1);
     builder.arg(&dst);
     barg!(
@@ -391,8 +418,9 @@ fn mul_mat_via_q8_1(
         shared_mem_bytes: 0,
     };
 
+    let blocks = data.padded();
     let mut builder = func.builder();
-    builder.arg(/* vx */ &data.inner);
+    builder.arg(/* vx */ &blocks);
     builder.arg(/* vy */ &y_q8_1);
     builder.arg(/* dst */ &dst);
     barg!(
@@ -510,7 +538,7 @@ impl QCudaStorage {
             let input_storage = input.as_cuda_slice::<f32>()?;
             let ids_storage = ids.as_cuda_slice::<u32>()?;
             indexed_moe_forward_fused_q8_1_input(
-                &self.data.inner.slice(0..),
+                &self.data.padded(),
                 self_shape, //[num_experts, n, k]
                 self.dtype(),
                 input_storage,
@@ -533,10 +561,7 @@ impl QCudaStorage {
             ceil_div(el_count + MATRIX_ROW_PADDING, dtype.block_size()) * dtype.type_size();
         let inner = device.alloc_zeros::<u8>(padded_size_in_bytes)?;
         Ok(QCudaStorage {
-            data: PaddedCudaSlice {
-                inner,
-                len: size_in_bytes,
-            },
+            data: PaddedCudaSlice::new(inner, size_in_bytes),
             device: device.clone(),
             dtype,
         })
@@ -576,9 +601,7 @@ impl QCudaStorage {
         }
         // Run the dequantization on cpu.
 
-        let buffer = self
-            .device
-            .clone_dtoh(&self.data.inner.slice(..self.data.len))?;
+        let buffer = self.device.clone_dtoh(&self.data.blocks())?;
         let mut out = vec![0.0; elem_count];
         let block_len = elem_count / self.dtype.block_size();
         match self.dtype {
@@ -624,10 +647,7 @@ impl QCudaStorage {
         let mut inner = self.device.alloc_zeros::<u8>(padded_len)?;
         self.device
             .memcpy_htod(&*data, &mut inner.slice_mut(..data.len()))?;
-        self.data = PaddedCudaSlice {
-            inner,
-            len: data.len(),
-        };
+        self.data = PaddedCudaSlice::new(inner, data.len());
         Ok(())
     }
 
@@ -653,10 +673,7 @@ impl QCudaStorage {
         let mut inner = self.device.alloc_zeros::<u8>(padded_len)?;
         self.device
             .memcpy_htod(&*data, &mut inner.slice_mut(..data.len()))?;
-        self.data = PaddedCudaSlice {
-            inner,
-            len: data.len(),
-        };
+        self.data = PaddedCudaSlice::new(inner, data.len());
         Ok(())
     }
 
@@ -683,10 +700,7 @@ impl QCudaStorage {
         let mut inner = self.device.alloc_zeros::<u8>(padded_len)?;
         self.device
             .memcpy_htod(&*data, &mut inner.slice_mut(..data.len()))?;
-        self.data = PaddedCudaSlice {
-            inner,
-            len: data.len(),
-        };
+        self.data = PaddedCudaSlice::new(inner, data.len());
         Ok(())
     }
 
@@ -708,15 +722,31 @@ impl QCudaStorage {
         let mut inner = self.device.alloc_zeros::<u8>(padded_len)?;
         self.device
             .memcpy_htod(&*data, &mut inner.slice_mut(..data.len()))?;
-        self.data = PaddedCudaSlice {
-            inner,
-            len: data.len(),
-        };
+        self.data = PaddedCudaSlice::new(inner, data.len());
         Ok(())
     }
 
     pub fn storage_size_in_bytes(&self) -> usize {
         self.data.len
+    }
+
+    /// `len` bytes of blocks from byte `start`, in the same allocation (SceneWorks delta).
+    pub fn narrow(&self, start: usize, len: usize) -> Result<Self> {
+        if start.checked_add(len).is_none_or(|end| end > self.data.len) {
+            crate::bail!(
+                "{start}..+{len} is outside {} bytes of blocks",
+                self.data.len
+            )
+        }
+        Ok(Self {
+            data: PaddedCudaSlice {
+                inner: self.data.inner.clone(),
+                start: self.data.start + start,
+                len,
+            },
+            dtype: self.dtype,
+            device: self.device.clone(),
+        })
     }
 
     pub fn fwd(
@@ -755,14 +785,13 @@ impl QCudaStorage {
 
     pub fn data(&self) -> Result<Vec<u8>> {
         let mut out = vec![0u8; self.data.len];
-        self.device
-            .memcpy_dtoh(&self.data.inner.slice(..self.data.len), &mut out)?;
+        self.device.memcpy_dtoh(&self.data.blocks(), &mut out)?;
         Ok(out)
     }
 
     pub fn device_ptr(&self) -> Result<*const u8> {
         use cudarc::driver::DevicePtr;
-        Ok(self.data.inner.device_ptr(self.data.inner.stream()).0 as *const u8)
+        Ok(self.data.blocks().device_ptr(self.data.inner.stream()).0 as *const u8)
     }
 }
 
@@ -867,10 +896,7 @@ pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
     let mut inner = device.alloc_zeros::<u8>(padded_len)?;
     device.memcpy_htod(data, &mut inner.slice_mut(..data.len()))?;
     Ok(QStorage::Cuda(QCudaStorage {
-        data: PaddedCudaSlice {
-            inner,
-            len: data.len(),
-        },
+        data: PaddedCudaSlice::new(inner, data.len()),
         device: device.clone(),
         dtype,
     }))

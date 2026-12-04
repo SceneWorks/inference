@@ -321,7 +321,7 @@ impl<const N: usize> HorizGroup<N> {
             {
                 return Ok(None);
             }
-            let Some(t) = w.plain(part.key) else {
+            let Some(t) = w.plain(part.key)? else {
                 return Ok(None);
             };
             raw_tensors.push(t);
@@ -471,7 +471,7 @@ impl<const N: usize> HorizGroup<N> {
                 keyed_projection(w, part.key, dtype, fmt.as_ref(), modelopt, device)?
             } else {
                 match w
-                    .plain(part.key)
+                    .plain(part.key)?
                     .filter(|t| prism.is_none() && is_ggml_block_tensor(t))
                 {
                     Some(t) => {
@@ -3746,17 +3746,34 @@ fn build_ffn(
     };
     let mut experts = Vec::with_capacity(moe.num_experts as usize);
     if w.contains(&lp("mlp.experts.0.gate_proj.weight")) {
-        for e in 0..moe.num_experts as usize {
-            let part = |p: &str| {
-                let key = lp(&format!("mlp.experts.{e}.{p}_proj.weight"));
-                consume(key.clone());
-                proj_q(key)
-            };
-            experts.push(SwiGlu {
-                gate: part("gate")?,
-                up: part("up")?,
-                down: part("down")?,
-            });
+        let part = |p: &str| -> Result<Vec<Projection>> {
+            let keys: Vec<String> = (0..moe.num_experts)
+                .map(|e| lp(&format!("mlp.experts.{e}.{p}_proj.weight")))
+                .collect();
+            let blocks = keys
+                .iter()
+                .map(|key| Ok(w.plain(key)?.filter(|t| is_ggml_block_tensor(t))))
+                .collect::<Result<Option<Vec<_>>>>()?;
+            // Blocks of one shape are one matrix, as a fused stack is.
+            if let Some(blocks) = blocks.filter(|b| b.iter().all(|t| t.dims() == b[0].dims())) {
+                return Projection::load_stored_block_parts(
+                    &keys[0],
+                    &Tensor::cat(&blocks, 0)?,
+                    keys.len(),
+                    cfg.tensor_format(&keys[0], format).as_ref(),
+                    device,
+                );
+            }
+            keys.into_iter()
+                .map(|key| {
+                    consume(key.clone());
+                    proj_q(key)
+                })
+                .collect()
+        };
+        let (gate, up, down) = (part("gate")?, part("up")?, part("down")?);
+        for ((gate, up), down) in gate.into_iter().zip(up).zip(down) {
+            experts.push(SwiGlu { gate, up, down });
         }
     } else {
         let ne = moe.num_experts as usize;
@@ -3812,8 +3829,8 @@ fn build_ffn(
 }
 
 /// Slice each expert's contiguous [out,in] rows before materializing its matrix. A scalar FP8
-/// stack carries the same publisher scales for every expert. Stored GGML blocks retain their
-/// additional trailing block dimensions and the original per-expert reconstruction path.
+/// stack carries the same publisher scales for every expert. Stored GGML blocks stay one matrix,
+/// whose rows the experts are.
 fn stacked_expert_projections(
     w: &Weights,
     key: &str,
@@ -3853,22 +3870,21 @@ fn stacked_expert_projections(
     } else {
         w.require(key)?.clone()
     };
-    let stored = is_ggml_block_tensor(&raw);
-    let stack = if stored { raw } else { raw.to_dtype(dtype)? };
+    if is_ggml_block_tensor(&raw) {
+        let (blocks, bytes) = (raw.dim(2)?, raw.dim(3)?);
+        let matrix = raw.reshape((experts * full_rows, blocks, bytes))?;
+        return Projection::load_stored_block_parts(key, &matrix, experts * parts, format, device);
+    }
+    let stack = raw.to_dtype(dtype)?;
     for expert in 0..experts {
         let block = stack.narrow(0, expert, 1)?.squeeze(0)?;
         for part in 0..parts {
             let slice = block.narrow(0, part * rows, rows)?;
-            let projection = if stored {
-                Projection::load_stored_blocks(key, &slice, None, format, device)?
-            } else {
-                Projection::load_as(
-                    slice.contiguous()?,
-                    None,
-                    if encoded { None } else { format },
-                )?
-            };
-            projections.push(projection);
+            projections.push(Projection::load_as(
+                slice.contiguous()?,
+                None,
+                if encoded { None } else { format },
+            )?);
         }
     }
     Ok(projections)
@@ -4095,6 +4111,7 @@ impl Qwen35Mtp {
         for key in consumed.into_inner() {
             w.remove_tensor(&key);
         }
+        w.release_blocks();
         Ok(out)
     }
 
@@ -4434,8 +4451,9 @@ impl Qwen35Mtp {
     }
 
     /// [`step`](Self::step) over a `[1, 1]` id tensor already on the device — how the greedy
-    /// proposer feeds each draft's device argmax straight into the next draft step without a host
-    /// transfer (sc-24130), unless the token embedding is in system memory.
+    /// proposer feeds each draft's device argmax straight into the next draft step (sc-24130). That
+    /// needs no host transfer, unless the embedding is in system memory
+    /// ([`Qwen35Config::embedding_device`]): the step then waits for the id, one host sync.
     pub fn step_ids(
         &self,
         ids: &Tensor,
@@ -7281,9 +7299,9 @@ impl Qwen35Model {
             // A matrix the plain tiers keep dense (`in_proj_a` / `in_proj_b`, the LM head, the
             // embedding) is read as stored GGML blocks when a fully quantized tier (SW-7201) stores it
             // so, in its per-tensor format.
-            let stored = |key: &str| -> Option<&Tensor> {
-                w.plain(key)
-                    .filter(|t| prism.is_none() && is_ggml_block_tensor(t))
+            let stored = |key: &str| -> Result<Option<&Tensor>> {
+                Ok(w.plain(key)?
+                    .filter(|t| prism.is_none() && is_ggml_block_tensor(t)))
             };
             let load_stored = |key: &str, t: &Tensor| -> Result<Projection> {
                 let stem = key.strip_suffix(".weight").unwrap_or(key);
@@ -7294,7 +7312,7 @@ impl Qwen35Model {
             let embed_key = join("embed_tokens.weight");
             let embed_tokens = match prism.and_then(|registry| registry.get(&embed_key)) {
                 Some(weight) => QwenEmbedding::Prism(weight.clone()),
-                None => match stored(&embed_key) {
+                None => match stored(&embed_key)? {
                     Some(t) => {
                         // The table's stored blocks must be what the config says they are.
                         let stem = embed_key.strip_suffix(".weight").unwrap_or(&embed_key);
@@ -7375,7 +7393,7 @@ impl Qwen35Model {
                             // A tied stored table is the head's own blocks, as stored.
                             QwenEmbedding::Q8(_) => load_stored(
                                 &embed_key,
-                                stored(&embed_key).expect("a Q8 table is stored"),
+                                stored(&embed_key)?.expect("a Q8 table is stored"),
                             )?,
                             QwenEmbedding::Prism(_) => return Err(Error::Config(
                                 "Prism tied embeddings require an explicit lm_head packed tensor"
@@ -7384,7 +7402,7 @@ impl Qwen35Model {
                         }
                     } else if cfg.sensenova_loop.is_some() {
                         keyed_projection(w, &head_key, dtype, format, false, &device)?
-                    } else if let Some(t) = stored(&head_key) {
+                    } else if let Some(t) = stored(&head_key)? {
                         load_stored(&head_key, t)?
                     } else if let Some(head) =
                         w.checkpoint_projection(&head_key, dtype, &device, None)?
@@ -7402,6 +7420,9 @@ impl Qwen35Model {
             };
             (embed_tokens, norm, lm_head)
         };
+        if let WeightsAccess::Consuming(w) = &mut w_access {
+            w.release_blocks();
+        }
 
         let key_dim = (cfg.linear_key_head_dim * cfg.linear_num_key_heads) as usize;
         let value_dim = (cfg.linear_value_head_dim * cfg.linear_num_value_heads) as usize;
@@ -7584,6 +7605,7 @@ impl Qwen35Model {
                 for key in layer_consumed.into_inner() {
                     wm.remove_tensor(&key);
                 }
+                wm.release_blocks();
             }
         }
 
