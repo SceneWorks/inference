@@ -118,7 +118,7 @@ on:
         default: ""
         # `audio` still runs every audio family. The `audio-*` entries are the per-family split
         # (sc-16981) — dispatch one provider family without taking the Metal runner for the rest.
-        options: ["", synthetic-w4a8-mlx, synthetic-w4a8-cuda, synthetic-w4a8-both, moss-edit-cuda, moss-edit-metal, moss-cpu-fixture, moss-metal-fixture, llm-decoder-fixture, moss-cuda-unit, model-exhaustive-tests, model-inference-proofs, ios-selected-captures, ios-pricing-compile-only, ios-prequant, ios-simulator-sana, veda-s3-cuda, all, llm, llm-joycaption, starvector-terminal, qwen38-bonsai, media, chroma-auxiliary, chroma-memory-ladder, decode-quality-kolors, decode-quality-sdxl, decode-quality-chroma, qwen-image, qwen-image-pid, qwen-image-producers, memory-evidence-v1, sana-drift-ceiling, krea-realtime, krea-kv-cache, krea-alternate-decoder, krea-s18-sweep, minimax-h3, scail2, audio, audio-kokoro, audio-moss-sfx, audio-acestep, audio-voice, audio-chatterbox, audio-asr, audio-moss-tts, audio-moss-tts-realtime, same-l, same-chunked, sa3-small-music, sa3-small-sfx, sa3-medium, sa3-base-identity, sa3-small-base, qwen-image-2-1, qwen-image-2-1-turbo, qwen-image-2-1-train, decode-speedups-bench, decode-speedups-bench-mlx, qwen4-cuda, qwen4-mlx, qwen4-reference, qwen-image-2-1-lora-mlx, iris, iris-depth-train-mlx, iris-restore-mlx, iris-curricula-mlx, iris-curricula-cuda, iris-memory-mlx, iris-memory-cuda, veda-mlx, flux3-klein-mlx, flux3-klein-cuda, supra2, minimax-h3-image, minimax-h3-image-acceptance, minimax-h3-image-pe, minimax-h3-image-train, minimax-h3-image-train-cuda, minimax-h3-image-refmod, minimax-h3-image-refmod-mlx, minimax-h3-image-refmod-cuda, minimax-h3-image-refmod-cv-validation, minimax-h3-image-refmod-mlx-cv-validation, minimax-h3-image-publish, minimax-h3-image-publish-mlx, minimax-h3-image-publish-candle, minimax-h3-image-publish-candle-bf16, minimax-h3-image-publish-mlx-nax-macos, minimax-h3-image-publish-mlx-pe, minimax-h3-image-publish-mlx-nax-macos-pe, minimax-h3-refmod, minimax-h3-refmod-mlx, minimax-h3-refmod-cuda, minimax-h3-refmod-exchange, qwen38-full-tiers-describer-mlx-nax-macos, qwen38-full-tiers-describer-mlx-nax-macos-2, qwen38-full-tiers-describer-candle, qwen38-full-tiers-expander-mlx-nax-macos, qwen38-full-tiers-expander-mlx-nax-macos-2, qwen38-full-tiers-expander-candle, qwen38-full-tiers-describer-mlx-nax-macos-convert-only, qwen38-full-tiers-describer-mlx-nax-macos-2-convert-only, qwen38-full-tiers-describer-candle-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-2-convert-only, qwen38-full-tiers-expander-candle-convert-only]
+        options: ["", synthetic-w4a8-mlx, synthetic-w4a8-cuda, synthetic-w4a8-both, moss-edit-cuda, moss-edit-metal, moss-cpu-fixture, moss-metal-fixture, llm-decoder-fixture, moss-cuda-unit, model-exhaustive-tests, model-inference-proofs, ios-selected-captures, ios-pricing-compile-only, ios-prequant, ios-simulator-sana, veda-s3-cuda, all, llm, llm-joycaption, starvector-terminal, qwen38-bonsai, media, chroma-auxiliary, chroma-memory-ladder, decode-quality-kolors, decode-quality-sdxl, decode-quality-chroma, qwen-image, qwen-image-pid, qwen-image-producers, memory-evidence-v1, sana-drift-ceiling, krea-realtime, krea-kv-cache, krea-alternate-decoder, krea-s18-sweep, minimax-h3, scail2, audio, audio-kokoro, audio-moss-sfx, audio-acestep, audio-voice, audio-chatterbox, audio-asr, audio-moss-tts, audio-moss-tts-realtime, same-l, same-chunked, sa3-small-music, sa3-small-sfx, sa3-medium, sa3-base-identity, sa3-small-base, qwen-image-2-1, qwen-image-2-1-turbo, qwen-image-2-1-train, decode-speedups-bench, decode-speedups-bench-mlx, qwen4-cuda, qwen4-mlx, qwen4-reference, qwen4-tiers-candle, qwen4-tiers-mlx, qwen-image-2-1-lora-mlx, iris, iris-depth-train-mlx, iris-restore-mlx, iris-curricula-mlx, iris-curricula-cuda, iris-memory-mlx, iris-memory-cuda, veda-mlx, flux3-klein-mlx, flux3-klein-cuda, supra2, minimax-h3-image, minimax-h3-image-acceptance, minimax-h3-image-pe, minimax-h3-image-train, minimax-h3-image-train-cuda, minimax-h3-image-refmod, minimax-h3-image-refmod-mlx, minimax-h3-image-refmod-cuda, minimax-h3-image-refmod-cv-validation, minimax-h3-image-refmod-mlx-cv-validation, minimax-h3-image-publish, minimax-h3-image-publish-mlx, minimax-h3-image-publish-candle, minimax-h3-image-publish-candle-bf16, minimax-h3-image-publish-mlx-nax-macos, minimax-h3-image-publish-mlx-pe, minimax-h3-image-publish-mlx-nax-macos-pe, minimax-h3-refmod, minimax-h3-refmod-mlx, minimax-h3-refmod-cuda, minimax-h3-refmod-exchange, qwen38-full-tiers-describer-mlx-nax-macos, qwen38-full-tiers-describer-mlx-nax-macos-2, qwen38-full-tiers-describer-candle, qwen38-full-tiers-expander-mlx-nax-macos, qwen38-full-tiers-expander-mlx-nax-macos-2, qwen38-full-tiers-expander-candle, qwen38-full-tiers-describer-mlx-nax-macos-convert-only, qwen38-full-tiers-describer-mlx-nax-macos-2-convert-only, qwen38-full-tiers-describer-candle-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-2-convert-only, qwen38-full-tiers-expander-candle-convert-only]
       qwen38_bonsai_preflight_only:
         description: Qualify Qwen/Bonsai host capacity and CUDA operators without provisioning or loading models
         type: boolean
@@ -287,10 +287,11 @@ on:
         type: string
         required: false
         default: "1,2,3"
-      # SW-7385. Untrusted: reaches the job only as an environment variable;
-      # `scripts/release/qwen4_acceptance.py` documents and validates it.
+      # SW-7385, SW-7383. Untrusted: reaches the jobs as an environment variable and as the label of
+      # the Mac an MLX job runs on (`mac_runner`). `scripts/release/qwen4_acceptance.py` and
+      # `qwen4_tiers.py` document and validate it.
       qwen4_request:
-        description: "qwen4-* only: JSON {\"model\", \"conversations\", \"scenario_file\", \"reference_run\", \"memory_cap_gib\"}, all optional; {} is the official checkpoint. Fields in scripts/release/qwen4_acceptance.py"
+        description: "qwen4-* only: JSON, {} for the defaults. Fields in scripts/release/qwen4_acceptance.py; for qwen4-tiers-* {\"source\", \"tiers\", \"publish\", \"mac_runner\"} in qwen4_tiers.py"
         type: string
         required: false
         default: "{}"
@@ -308,7 +309,7 @@ permissions:
 concurrency:
   group: >-
     ${{ github.event_name == 'workflow_dispatch' &&
-        (inputs.profile == 'model-inference-proofs' || inputs.profile == 'ios-selected-captures' || inputs.profile == 'ios-prequant' || inputs.profile == 'ios-simulator-sana' || inputs.profile == 'synthetic-w4a8-mlx' || inputs.profile == 'synthetic-w4a8-cuda' || inputs.profile == 'synthetic-w4a8-both' || inputs.profile == 'moss-edit-cuda' || inputs.profile == 'moss-edit-metal' || inputs.profile == 'moss-cpu-fixture' || inputs.profile == 'moss-metal-fixture' || inputs.profile == 'llm-decoder-fixture' || inputs.profile == 'moss-cuda-unit' || inputs.profile == 'qwen4-cuda' || inputs.profile == 'qwen4-mlx' || inputs.profile == 'qwen4-reference') &&
+        (inputs.profile == 'model-inference-proofs' || inputs.profile == 'ios-selected-captures' || inputs.profile == 'ios-prequant' || inputs.profile == 'ios-simulator-sana' || inputs.profile == 'synthetic-w4a8-mlx' || inputs.profile == 'synthetic-w4a8-cuda' || inputs.profile == 'synthetic-w4a8-both' || inputs.profile == 'moss-edit-cuda' || inputs.profile == 'moss-edit-metal' || inputs.profile == 'moss-cpu-fixture' || inputs.profile == 'moss-metal-fixture' || inputs.profile == 'llm-decoder-fixture' || inputs.profile == 'moss-cuda-unit' || inputs.profile == 'qwen4-cuda' || inputs.profile == 'qwen4-mlx' || inputs.profile == 'qwen4-reference' || inputs.profile == 'qwen4-tiers-candle' || inputs.profile == 'qwen4-tiers-mlx') &&
         format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
         github.event_name == 'workflow_dispatch' &&
         inputs.profile == 'qwen-image-2-1-lora-mlx' &&
@@ -5058,10 +5059,11 @@ jobs:
       profile: ${{ inputs.profile }}
       decode_bench_matrix: ${{ inputs.decode_bench_matrix }}
 
-  # The Qwen4-35B-A3B acceptance runs (SW-7385) live in the reusable real-weights-qwen4.yml.
+  # The Qwen4-35B-A3B acceptance runs (SW-7385) and tiers (SW-7383) live in the reusable
+  # real-weights-qwen4.yml.
   qwen4:
     needs: validate-selection
-    if: github.event_name == 'workflow_dispatch' && (inputs.profile == 'qwen4-cuda' || inputs.profile == 'qwen4-mlx' || inputs.profile == 'qwen4-reference')
+    if: github.event_name == 'workflow_dispatch' && (inputs.profile == 'qwen4-cuda' || inputs.profile == 'qwen4-mlx' || inputs.profile == 'qwen4-reference' || inputs.profile == 'qwen4-tiers-candle' || inputs.profile == 'qwen4-tiers-mlx')
     permissions:
       actions: read # the reference artifact of an earlier run
       contents: read

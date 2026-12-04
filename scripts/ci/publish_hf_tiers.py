@@ -80,15 +80,17 @@ def matches(sibling, size: int, sha256: str, blob_sha1: str) -> bool:
     return getattr(sibling, "blob_id", None) == blob_sha1
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--map", action="append", required=True, metavar="LOCAL=PREFIX")
-    parser.add_argument("--message", required=True)
-    parser.add_argument("--report", required=True)
-    args = parser.parse_args()
+def publish(repo: str, local: dict[str, Path], prefixes: list[str], message: str, *,
+            digests: dict[str, tuple[int, str, str]] | None = None,
+            copy_from: tuple[str, str] | None = None) -> dict:
+    """Commit `local` (repository path -> file) to `repo` and return the report of what it holds.
 
-    from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi
+    A file that `repo` has already is not sent again, and what it holds under `prefixes` and `local`
+    does not name is deleted in the same commit. `digests` are the files' `file_digests`, if known. A
+    file that the model repository and revision `copy_from` stores on the Hub's large-file storage is
+    copied there by the Hub, and only uploaded if the Hub refuses that."""
+    from huggingface_hub import CommitOperationAdd, CommitOperationCopy, CommitOperationDelete, HfApi
+    from huggingface_hub.errors import FileDuplicationError, HfHubHTTPError
 
     api = HfApi()
     identity = api.whoami()
@@ -96,54 +98,61 @@ def main() -> int:
         raise SystemExit("an authenticated Hugging Face identity is required for publication")
     print(f"publishing as {identity['name']}")
 
-    prefixes: list[str] = []
-    local: dict[str, Path] = {}
-    for item in args.map:
-        root, sep, prefix = item.partition("=")
-        prefix = prefix.strip("/")
-        if not sep or not prefix:
-            raise SystemExit(f"--map {item!r} must be LOCAL=PREFIX")
-        prefixes.append(prefix)
-        local.update(local_files(Path(root), prefix))
-
-    digests = {}
-    for remote_path, path in local.items():
-        digests[remote_path] = file_digests(path)
-        size, sha, _ = digests[remote_path]
-        print(f"local {remote_path} {size} B sha256 {sha}")
+    if digests is None:
+        digests = {}
+        for remote_path, path in local.items():
+            digests[remote_path] = file_digests(path)
+            size, sha, _ = digests[remote_path]
+            print(f"local {remote_path} {size} B sha256 {sha}")
 
     # Public, matching the other SceneWorks re-hosts (SceneWorks/minimax-h3-mlx is public and
     # ungated). An existing repository keeps whatever visibility it already has.
-    api.create_repo(args.repo, repo_type="model", private=False, exist_ok=True)
+    api.create_repo(repo, repo_type="model", private=False, exist_ok=True)
 
     def under_prefixes(path: str) -> bool:
         return any(path.startswith(f"{prefix}/") for prefix in prefixes)
 
-    head = api.model_info(args.repo, files_metadata=True)
-    remote = {s.rfilename: s for s in head.siblings or [] if under_prefixes(s.rfilename)}
-    operations = [
+    head = api.model_info(repo, files_metadata=True)
+    remote = {s.rfilename: s for s in head.siblings or []}
+    deletions = [
         CommitOperationDelete(path_in_repo=path)
-        for path in sorted(remote.keys() - local.keys())
+        for path in sorted(remote.keys() - local.keys()) if under_prefixes(path)
     ]
-    operations.extend(
-        CommitOperationAdd(path_in_repo=path, path_or_fileobj=str(local[path]))
-        for path in sorted(local)
-        if not matches(remote.get(path), *digests[path])
-    )
-    if operations:
-        print(f"committing {len(operations)} operation(s) to {args.repo}")
-        info = api.create_commit(
-            repo_id=args.repo,
-            repo_type="model",
-            operations=operations,
-            commit_message=args.message,
-        )
-        revision = info.oid
+    absent = [path for path in sorted(local) if not matches(remote.get(path), *digests[path])]
+    copies = {}
+    if copy_from and absent:
+        source, source_revision = copy_from
+        stored = {lfs_sha256(s): s.rfilename for s in
+                  api.model_info(source, revision=source_revision, files_metadata=True).siblings or []}
+        copies = {
+            path: CommitOperationCopy(src_path_in_repo=stored[digests[path][1]], path_in_repo=path,
+                                      src_revision=source_revision, src_repo_id=source,
+                                      src_repo_type="model")
+            for path in absent if digests[path][1] in stored
+        }
+
+    def commit(copies: dict) -> str:
+        operations = [*deletions, *copies.values()]
+        operations.extend(CommitOperationAdd(path_in_repo=path, path_or_fileobj=str(local[path]))
+                          for path in absent if path not in copies)
+        return api.create_commit(repo_id=repo, repo_type="model", operations=operations,
+                                 commit_message=message).oid
+
+    if deletions or absent:
+        print(f"committing {len(deletions) + len(absent)} operation(s) to {repo}, "
+              f"{len(copies)} of them copies on the Hub")
+        try:
+            revision = commit(copies)
+        except (FileDuplicationError, HfHubHTTPError, ValueError) as error:
+            if not copies:
+                raise
+            print(f"::warning::the Hub did not copy the files ({error}); uploading them instead")
+            revision = commit({})
     else:
-        print(f"{args.repo} already holds every file; nothing to upload")
+        print(f"{repo} already holds every file; nothing to upload")
         revision = head.sha
 
-    published = api.model_info(args.repo, revision=revision, files_metadata=True)
+    published = api.model_info(repo, revision=revision, files_metadata=True)
     siblings = {s.rfilename: s for s in published.siblings or []}
     failures = []
     for path in sorted(local):
@@ -152,11 +161,11 @@ def main() -> int:
     extra = sorted(p for p in siblings if under_prefixes(p) and p not in local)
     if failures or extra:
         raise SystemExit(
-            f"{args.repo}@{revision} failed verification: mismatched {failures}, unexpected {extra}"
+            f"{repo}@{revision} failed verification: mismatched {failures}, unexpected {extra}"
         )
 
-    report = {
-        "repository": args.repo,
+    return {
+        "repository": repo,
         "revision": revision,
         "private": bool(getattr(published, "private", False)),
         "publishedBy": identity["name"],
@@ -174,6 +183,27 @@ def main() -> int:
             for path in sorted(local)
         ],
     }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--map", action="append", required=True, metavar="LOCAL=PREFIX")
+    parser.add_argument("--message", required=True)
+    parser.add_argument("--report", required=True)
+    args = parser.parse_args()
+
+    prefixes: list[str] = []
+    local: dict[str, Path] = {}
+    for item in args.map:
+        root, sep, prefix = item.partition("=")
+        prefix = prefix.strip("/")
+        if not sep or not prefix:
+            raise SystemExit(f"--map {item!r} must be LOCAL=PREFIX")
+        prefixes.append(prefix)
+        local.update(local_files(Path(root), prefix))
+
+    report = publish(args.repo, local, prefixes, args.message)
     Path(args.report).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({k: v for k, v in report.items() if k != "files"}, indent=2))
     return 0

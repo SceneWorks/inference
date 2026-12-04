@@ -4,6 +4,9 @@ name: Real-weight validation (Qwen4-35B-A3B)
 # job after its `validate-selection` barrier. Dispatch-only, on its own profile, never `all`: it
 # reads a 114 GB checkpoint and needs about 86 GiB of one card for the official bf16 weights.
 # `scripts/release/qwen4_acceptance.py` documents the request, the conversations and the checks.
+#
+# The `qwen4-tiers-*` profiles build the q4, q8 and bf16 tiers of a checkpoint and, when the request says
+# `"publish": true`, publish them (SW-7383). `scripts/release/qwen4_tiers.py` documents that request.
 
 on:
   workflow_call:
@@ -107,6 +110,10 @@ jobs:
         if: inputs.profile == 'qwen4-cuda'
         shell: cmd
         run: call scripts\ci\real-weights\candle-qwen4\build-and-run.cmd
+      - name: Remove a prepared tier a cancelled run left
+        if: always()
+        shell: cmd
+        run: if exist "%QWEN4_SCRATCH%" rmdir /s /q "%QWEN4_SCRATCH%"
       - name: Keep the Qwen4 acceptance record
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -126,7 +133,7 @@ jobs:
         shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 900 -- /bin/bash -e {0}
     name: Qwen4-35B-A3B acceptance (MLX)
     if: github.event_name == 'workflow_dispatch' && inputs.profile == 'qwen4-mlx'
-    runs-on: [self-hosted, macOS, ARM64, rw-llm]
+    runs-on: [self-hosted, macOS, ARM64, "${{ fromJSON(inputs.qwen4_request || '{}').mac_runner || 'rw-llm' }}"]
     timeout-minutes: 360
     permissions:
       actions: read # the reference artifact of an earlier run
@@ -157,6 +164,10 @@ jobs:
           github-token: ${{ github.token }}
       - name: Build, play the conversations and check the record
         run: source scripts/ci/real-weights/mlx-qwen4/build-and-run.sh
+      - name: Remove a prepared tier a cancelled run left
+        if: always()
+        shell: bash
+        run: rm -rf "${QWEN4_SCRATCH:-}"
       - name: Keep the Qwen4 acceptance record
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -165,3 +176,96 @@ jobs:
           path: ${{ runner.temp }}/qwen4-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
           retention-days: 30
+
+  # The tiers for candle-llm. Runs on the CPU, so it claims no card; it is here for the checkpoint in the
+  # runner's Hub cache. Uploads use the runner's own Hugging Face login.
+  candle-qwen4-tiers:
+    name: Qwen4-35B-A3B tiers (Candle)
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'qwen4-tiers-candle'
+    runs-on: [self-hosted, windows, cuda, real-weights]
+    timeout-minutes: 720
+    env:
+      QWEN4_REQUEST: ${{ inputs.qwen4_request }}
+      MODEL_PROOF_HUB_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
+      HF_HUB_DISABLE_XET: "1"
+      VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Install pinned uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.12.3"
+          enable-cache: false
+      - name: Install reviewed CPython 3.12
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
+      - name: Validate the request and initialize the evidence directory
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-qwen4-tiers\validate-the-request-and-initialize-the-evidence-directory.cmd
+      - name: Stage the source and compare it with Qwen's release
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-qwen4-tiers\stage-the-source-and-compare-it-with-the-official-release.cmd
+      - name: Select Git Bash
+        shell: cmd
+        run: |
+          if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
+          echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
+        with:
+          toolchain: 1.96.0
+      - name: Disable unstable sccache wrapper for the heavy Candle lane
+        shell: powershell
+        run: |
+          Add-Content -Path $env:GITHUB_ENV -Value 'RUSTC_WRAPPER='
+          Remove-Item Env:RUSTC_WRAPPER -ErrorAction SilentlyContinue
+      - name: Build, check and publish the tiers
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-qwen4-tiers\build-the-tiers.cmd
+      - name: Remove the scratch directory
+        if: always()
+        shell: cmd
+        run: if exist "%QWEN4_SCRATCH%" rmdir /s /q "%QWEN4_SCRATCH%"
+      - name: Keep the tiers' report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ inputs.profile }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qwen4-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 90
+
+  # The tiers for mlx-llm. Only the preparation uses the GPU: it runs under the Metal launcher and the
+  # footprint guard.
+  mlx-qwen4-tiers:
+    name: Qwen4-35B-A3B tiers (MLX)
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'qwen4-tiers-mlx'
+    runs-on: [self-hosted, macOS, ARM64, "${{ fromJSON(inputs.qwen4_request || '{}').mac_runner || 'rw-llm' }}"]
+    timeout-minutes: 720
+    env:
+      QWEN4_REQUEST: ${{ inputs.qwen4_request }}
+      MODEL_PROOF_HUB_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
+      HF_HUB_DISABLE_XET: "1"
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Resolve runner-local snapshot paths
+        run: python3.12 scripts/release/resolve_snapshot_paths.py MODEL_PROOF_HUB_ROOT
+      - name: Report runner disk headroom
+        continue-on-error: true
+        run: scripts/ci/report_runner_disk_headroom.sh MODEL_PROOF_HUB_ROOT
+      - name: Validate the request and initialize the evidence directory
+        run: source scripts/ci/real-weights/mlx-qwen4-tiers/validate-the-request-and-initialize-the-evidence-directory.sh
+      - name: Stage the source and compare it with Qwen's release
+        run: source scripts/ci/real-weights/mlx-qwen4-tiers/stage-the-source-and-compare-it-with-the-official-release.sh
+      - name: Build, check and publish the tiers
+        run: source scripts/ci/real-weights/mlx-qwen4-tiers/build-the-tiers.sh
+      - name: Remove the scratch directory
+        if: always()
+        run: rm -rf "${QWEN4_SCRATCH:-}"
+      - name: Keep the tiers' report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ inputs.profile }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qwen4-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 90

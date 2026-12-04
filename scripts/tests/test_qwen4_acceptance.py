@@ -76,6 +76,15 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(document, {"model": path, "snapshot": path})
             self.assertEqual(len(scenario["conversations"]), 1)
 
+    def test_a_tier_is_prepared_from_a_whole_repository_only(self):
+        pin = f"hub:a/b@{'0' * 40}"
+        self.assertEqual(plan({"model": pin, "prepare": "q4", "mac_runner": "x"})[0]["prepare"], "q4")
+        self.assertEqual(plan({"prepare": "q8"})[0]["model"], acceptance.OFFICIAL)
+        for request in ({"prepare": "bf16"}, {"prepare": "q4", "model": "/tiers"},
+                        {"prepare": "q4", "model": pin + "/q4"}, {"prepare": "q4", "reference_run": 1}):
+            with self.subTest(request=request), self.assertRaises(acceptance.RequestError):
+                plan(request)
+
     def test_a_scenario_file_is_played_after_the_chosen_conversations(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root).resolve()
@@ -211,7 +220,7 @@ class MlxTests(unittest.TestCase):
             with mock.patch.object(acceptance.subprocess, "run", guarded), \
                     mock.patch.object(acceptance, "snapshot_bytes", return_value=RUN), \
                     mock.patch.dict("os.environ", clear=True), mock.patch("sys.stdout"):
-                passed = acceptance.run_mlx(output, Path("binary"), 90)
+                passed = acceptance.run_mlx(output, output, Path("binary"), 90)
             return passed, commands[0], acceptance.read_json(output / "summary.json")
 
     def test_the_run_is_guarded_at_the_weights_plus_twenty_gib_or_the_requested_cap(self):
@@ -237,6 +246,49 @@ class MlxTests(unittest.TestCase):
     def test_a_process_that_held_the_table_fails(self):
         passed, _, _ = self.run_mlx({}, f"GUARD_SUMMARY exit=0 max_process_lifetime_max_bytes={SHARDS}")
         self.assertFalse(passed)
+
+
+    def test_a_small_table_is_not_judged_by_the_process_footprint(self):
+        """A q4 table is smaller than the buffers MLX keeps, so only what MLX holds can show it."""
+        record = good_record()
+        run = {"weight_bytes": WEIGHTS, "shard_bytes": WEIGHTS + 11 * GIB,
+               "guard": {"max_process_lifetime_max_bytes": WEIGHTS + 16 * GIB}}
+        self.assertTrue(acceptance.check(record, run)["passed"])
+        for conversation in record["conversations"]:
+            for entry in conversation["replies"]:
+                entry["sample"]["memory_before_bytes"] += 11 * GIB
+        failed = [c["check"] for c in acceptance.check(record, run)["checks"] if not c["passed"]]
+        self.assertEqual(failed, ["memory: after a request, the model holds its weights and not the n-gram table"])
+
+
+class PreparedTierTests(unittest.TestCase):
+    def test_the_tier_is_what_runs_and_is_deleted_whatever_happens(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output, scratch = Path(folder, "output"), Path(folder, "scratch")
+            output.mkdir()
+            (output / "config.json").write_text("{}", encoding="utf-8")
+            document = {"snapshot": str(output), "prepare": "q4"}
+            acceptance.write_json(output / "plan.json", document)
+            commands = []
+
+            def prepare(command, check):
+                commands.append(command)
+                Path(command[-2]).mkdir()
+            with mock.patch.object(acceptance.subprocess, "run", prepare), mock.patch("sys.stdout"), \
+                    mock.patch.object(acceptance.sys, "platform", "win32"), \
+                    mock.patch.object(acceptance, "headroom") as headroom:
+                with self.assertRaises(ZeroDivisionError):
+                    with acceptance.snapshot_to_run(output, Path("preparer"), scratch) as snapshot:
+                        self.assertTrue(snapshot.is_dir())
+                        self.assertEqual(commands, [["preparer", str(output), str(snapshot), "q4"]])
+                        raise ZeroDivisionError
+                self.assertFalse(snapshot.exists())
+                headroom.assert_called_once_with(scratch, 34)
+                del document["prepare"]
+                acceptance.write_json(output / "plan.json", document)
+                with acceptance.snapshot_to_run(output, Path("preparer"), scratch) as snapshot:
+                    self.assertEqual(snapshot, output)
+            self.assertEqual(len(commands), 1)
 
 
 class ReferenceTests(unittest.TestCase):
