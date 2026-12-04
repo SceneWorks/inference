@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use super::*;
+use crate::models::block_draft::tests::proof_device;
 
 fn fixtures() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/qwen4"))
@@ -12,18 +13,15 @@ fn tiny_config() -> Qwen35Config {
     Qwen35Config::from_json(&serde_json::from_str(&config).unwrap()).unwrap()
 }
 
-fn tiny_weights() -> Weights {
-    Weights::from_dir(fixtures().join("tiny"), &Device::Cpu).unwrap()
+/// The tiny checkpoint on `device`. The reference ran in f32, which a GPU would not choose.
+fn tiny(device: &Device, dtype: DType) -> Qwen35Model {
+    let weights = Weights::from_dir(fixtures().join("tiny"), device).unwrap();
+    model(&weights, dtype)
 }
 
-fn tiny(format: Option<&ProjectionFormat>) -> Qwen35Model {
-    Qwen35Model::from_weights_format(
-        &tiny_weights(),
-        "model.language_model",
-        tiny_config(),
-        format,
-    )
-    .unwrap()
+fn model(weights: &Weights, dtype: DType) -> Qwen35Model {
+    let prefix = "model.language_model";
+    Qwen35Model::from_weights_dtype(weights, prefix, tiny_config(), None, dtype).unwrap()
 }
 
 fn reference() -> HashMap<String, Tensor> {
@@ -39,22 +37,24 @@ fn ids_of(reference: &HashMap<String, Tensor>, case: &str) -> Vec<u32> {
         .unwrap()
 }
 
-fn ids(tokens: &[u32]) -> Tensor {
-    Tensor::from_slice(tokens, (1, tokens.len()), &Device::Cpu).unwrap()
+fn ids(model: &Qwen35Model, tokens: &[u32]) -> Tensor {
+    Tensor::from_slice(tokens, (1, tokens.len()), model.device()).unwrap()
 }
 
-/// The largest difference between `[1, S, n]` and the reference's unbatched `[S, n]`.
-fn gap(ours: &Tensor, theirs: &Tensor) -> f32 {
+/// How far `[1, S, n]` on any device is from the reference's unbatched `[S, n]`.
+fn differences(ours: &Tensor, theirs: &Tensor) -> Tensor {
     let ours = ours.squeeze(0).unwrap().to_dtype(DType::F32).unwrap();
     assert_eq!(ours.dims(), theirs.dims());
-    (ours - theirs)
+    (ours.to_device(&Device::Cpu).unwrap() - theirs)
         .unwrap()
         .abs()
         .unwrap()
-        .max_all()
-        .unwrap()
-        .to_scalar()
-        .unwrap()
+}
+
+/// The largest of them.
+fn gap(ours: &Tensor, theirs: &Tensor) -> f32 {
+    let largest = differences(ours, theirs).max_all().unwrap();
+    largest.to_scalar().unwrap()
 }
 
 /// Every position's logits when the tokens run in forwards of the given sizes.
@@ -64,7 +64,7 @@ fn run(model: &Qwen35Model, cache: &mut Qwen35Cache, tokens: &[u32], sizes: &[us
     for &size in sizes {
         let (now, later) = rest.split_at(size);
         let at = cache.offset();
-        logits.push(model.forward(&ids(now), cache, at).unwrap());
+        logits.push(model.forward(&ids(model, now), cache, at).unwrap());
         rest = later;
     }
     assert!(rest.is_empty());
@@ -83,7 +83,8 @@ const TOLERANCE: f32 = 5e-4;
 #[ignore = "model inference; explicit model-proof workflow"]
 fn tiny_logits_match_transformers_in_every_division_of_the_prompt() {
     let reference = reference();
-    let model = tiny(None);
+    let (_guard, device) = proof_device();
+    let model = tiny(&device, DType::F32);
     let divisions: &[(&str, &[usize])] = &[
         ("text", &[12]),
         ("text", &[5, 7]),
@@ -113,16 +114,50 @@ fn tiny_logits_match_transformers_in_every_division_of_the_prompt() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::tiny_logits_match_transformers_in_every_division_of_the_prompt");
 }
 
+/// The compute type of a GPU: transformers' own bf16 logits are 0.01 (`text`) and 0.024 (`long`)
+/// from its f32 ones on average, and a lookup that added nothing moves them by 0.35. The CPU has no
+/// bf16 matrix product, so there f16 stands in and every mix of types runs.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn half_precision_logits_stay_near_the_reference() {
+    let (_guard, device) = proof_device();
+    let dtype = match device {
+        Device::Cpu => DType::F16,
+        _ => DType::BF16,
+    };
+    let reference = reference();
+    let model = tiny(&device, dtype);
+    for (case, sizes) in [
+        ("text", vec![12]),
+        ("text", vec![1; 12]),
+        ("long", vec![64]),
+        ("long", vec![1; 64]),
+        ("long", vec![13, 1, 2, 7, 14, 27]),
+    ] {
+        let tokens = ids_of(&reference, case);
+        let mut cache = model.new_static_cache(tokens.len(), 0).unwrap();
+        let logits = run(&model, &mut cache, &tokens, &sizes);
+        let mean = differences(&logits, &reference[&format!("{case}.logits")]);
+        let mean: f32 = mean.mean_all().unwrap().to_scalar().unwrap();
+        println!("{case} {dtype:?} {sizes:?}: {mean:e} on average");
+        assert!(mean < 0.06, "{case}, {sizes:?}: {mean}");
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::half_precision_logits_stay_near_the_reference");
+}
+
 /// The residual streams after every layer, so a difference names the layer it starts in.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn tiny_streams_match_transformers_after_every_layer() {
     let reference = reference();
-    let model = tiny(None);
+    let (_guard, device) = proof_device();
+    let model = tiny(&device, DType::F32);
     let mut seen = Vec::new();
     let mixed = model
         .forward_hidden_checked(
-            &ids(&ids_of(&reference, "long")),
+            &ids(&model, &ids_of(&reference, "long")),
             &mut model.new_cache(),
             0,
             &mut |h| {
@@ -151,6 +186,7 @@ fn tiny_streams_match_transformers_after_every_layer() {
 /// budget, and more groups than one device sort takes.
 #[test]
 fn the_best_groups_are_selected_and_the_earliest_wins_a_tie() {
+    let (_guard, device) = proof_device();
     for (groups, k, values) in [
         (3, 3, 4),
         (4, 3, 2),
@@ -184,7 +220,7 @@ fn the_best_groups_are_selected_and_the_earliest_wins_a_tie() {
                 expected[group] = 1.0;
             }
         }
-        let scores = Tensor::from_vec(scores, (rows, groups), &Device::Cpu).unwrap();
+        let scores = Tensor::from_vec(scores, (rows, groups), &device).unwrap();
         let selected = select_groups(&scores, k, &mut Ordinals::default()).unwrap();
         let selected: Vec<f32> = selected.flatten_all().unwrap().to_vec1().unwrap();
         assert!(selected == expected, "{k} of {groups} groups");
@@ -192,7 +228,10 @@ fn the_best_groups_are_selected_and_the_earliest_wins_a_tie() {
 }
 
 /// The tiny checkpoint with its tensors changed by `edit`, in one file, as weights read from disk.
-fn rewritten(edit: impl FnOnce(&mut HashMap<String, Tensor>)) -> (tempfile::TempDir, Weights) {
+fn rewritten(
+    device: &Device,
+    edit: impl FnOnce(&mut HashMap<String, Tensor>),
+) -> (tempfile::TempDir, Weights) {
     let mut tensors = HashMap::new();
     for part in 1..=3 {
         let file = fixtures().join(format!("tiny/model-{part:05}-of-00003.safetensors"));
@@ -201,7 +240,7 @@ fn rewritten(edit: impl FnOnce(&mut HashMap<String, Tensor>)) -> (tempfile::Temp
     edit(&mut tensors);
     let dir = tempfile::tempdir().unwrap();
     candle_core::safetensors::save(&tensors, dir.path().join("model.safetensors")).unwrap();
-    let weights = Weights::from_dir(dir.path(), &Device::Cpu).unwrap();
+    let weights = Weights::from_dir(dir.path(), device).unwrap();
     (dir, weights)
 }
 
@@ -209,7 +248,8 @@ fn rewritten(edit: impl FnOnce(&mut HashMap<String, Tensor>)) -> (tempfile::Temp
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_checkpoint_with_one_tensor_per_expert_is_the_same_model() {
-    let (_dir, weights) = rewritten(|tensors| {
+    let (_guard, device) = proof_device();
+    let (_dir, weights) = rewritten(&device, |tensors| {
         let fused: Vec<String> = tensors
             .keys()
             .filter(|name| name.contains(".mlp.experts."))
@@ -235,7 +275,7 @@ fn a_checkpoint_with_one_tensor_per_expert_is_the_same_model() {
             }
         }
     });
-    let model = Qwen35Model::from_weights(&weights, "model.language_model", tiny_config()).unwrap();
+    let model = model(&weights, DType::F32);
     let reference = reference();
     let tokens = ids_of(&reference, "long");
     let logits = run(&model, &mut model.new_cache(), &tokens, &[64]);
@@ -253,7 +293,8 @@ fn a_checkpoint_with_one_tensor_per_expert_is_the_same_model() {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_rolled_back_or_copied_cache_continues_exactly() {
     let reference = reference();
-    let model = tiny(None);
+    let (_guard, device) = proof_device();
+    let model = tiny(&device, DType::F32);
     let tokens = ids_of(&reference, "long");
     let expected = &reference["long.logits"];
     let rest = |cache: &mut Qwen35Cache, at: usize| {
@@ -306,7 +347,8 @@ fn a_rolled_back_or_copied_cache_continues_exactly() {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_long_prompt_runs_in_pieces() {
-    let model = tiny(None);
+    let (_guard, device) = proof_device();
+    let model = tiny(&device, DType::F32);
     let length = PREFILL_CHUNK + 301;
     let tokens: Vec<u32> = (0..length as u32).map(|i| (i * i + 7 * i) % 249).collect();
     let pieces = run(
@@ -324,7 +366,7 @@ fn a_long_prompt_runs_in_pieces() {
     let whole = run(&model, &mut model.new_cache(), &tokens, &[length]);
     assert_eq!(last(whole), 0.0);
 
-    let embeds = model.embed_input_ids(&ids(&tokens)).unwrap();
+    let embeds = model.embed_input_ids(&ids(&model, &tokens)).unwrap();
     let positions: Vec<i32> = (0..length as i32).collect();
     let mut cache = model.new_cache();
     let mut from_embeds = |staged: &[u32]| {
