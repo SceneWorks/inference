@@ -583,7 +583,10 @@ impl SpeculativeTarget for Qwen35Model {
     }
 
     fn tree_unsupported(&self, _: &Qwen35Cache) -> Option<String> {
-        None
+        self.config()
+            .qwen4
+            .as_ref()
+            .map(|_| crate::models::qwen35::QWEN4_TREE_UNSUPPORTED.into())
     }
 
     fn tree_mask_dtype(&self) -> Dtype {
@@ -2642,7 +2645,10 @@ where
             step_host_syncs += 1;
             if num_drafts > 0 {
                 if let (Some(c), Some(checkpoint)) = (constraint.as_mut(), checkpoint) {
-                    c.rewind(checkpoint);
+                    // A decision over on-device masks has already put the constraint back.
+                    if c.checkpoint() != checkpoint {
+                        c.rewind(checkpoint);
+                    }
                 }
             }
             // Device-resident greedy drafts cannot inspect stop tokens on-device; drop anything
@@ -3774,7 +3780,7 @@ fn last_row(hidden: &Array) -> Result<Array> {
 pub(crate) mod tests;
 
 #[cfg(test)]
-mod tree_tests;
+pub(crate) mod tree_tests;
 
 #[cfg(test)]
 mod adaptive_tests;

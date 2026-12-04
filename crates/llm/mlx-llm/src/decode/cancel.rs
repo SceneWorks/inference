@@ -5,3 +5,33 @@
 //! loop with no bridging.
 
 pub use core_llm::CancelFlag;
+
+use std::cell::RefCell;
+
+use crate::error::{Error, Result};
+
+thread_local! {
+    static PREFILL_CANCEL: RefCell<Option<CancelFlag>> = const { RefCell::new(None) };
+}
+
+/// Until the returned guard drops, a prompt this thread prefills in pieces stops between two of
+/// them once `flag` is set ([`check_prefill`]).
+#[must_use]
+pub(crate) fn watch_prefill(flag: &CancelFlag) -> impl Drop {
+    struct Restore(Option<CancelFlag>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PREFILL_CANCEL.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    Restore(PREFILL_CANCEL.with(|c| c.borrow_mut().replace(flag.clone())))
+}
+
+/// [`Error::Canceled`] once the request this thread prefills for is cancelled.
+pub(crate) fn check_prefill() -> Result<()> {
+    let cancelled = PREFILL_CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.is_cancelled()));
+    if cancelled {
+        return Err(Error::Canceled);
+    }
+    Ok(())
+}

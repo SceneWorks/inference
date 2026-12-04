@@ -356,6 +356,7 @@ fn load_memory_requirements_remain_checked() {
         copy: 0,
         held: 0,
         host: HostRule::Gguf,
+        headroom_limit: None,
     };
     for cuda in [true, false] {
         assert!(
@@ -1816,6 +1817,7 @@ fn admission_prices_the_working_set_beside_the_resident_source() {
         copy,
         held: 0,
         host: HostRule::Gguf,
+        headroom_limit: None,
     };
     let working = map + map / 4 + cast + copy;
     assert_eq!(bound(true, gguf), (2 * payload, Some(working)));

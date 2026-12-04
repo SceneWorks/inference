@@ -92,9 +92,14 @@ pub(super) fn qwen4_native_mtp(dir: &Path, qwen4: &Qwen4Moe) -> CoreResult<core_
 }
 
 /// [`core_llm::checkpoint_payload_bytes`] and [`core_llm::checkpoint_staging_bytes`] of a Qwen4
-/// snapshot, without its lookup table, and without its MTP head unless `head`.
+/// snapshot, without its lookup table, without its MTP head unless `head`, and without its vision
+/// encoder, which is read when a request first needs it ([`VisionTower`]).
 pub(super) fn qwen4_checkpoint_bytes(dir: &Path, head: bool) -> CoreResult<(u64, u64)> {
-    let skip = |name: &str| core_llm::qwen4::is_table_tensor(name) || !head && is_mtp_tensor(name);
+    let skip = |name: &str| {
+        core_llm::qwen4::is_table_tensor(name)
+            || is_vision_tensor(name)
+            || !head && is_mtp_tensor(name)
+    };
     let mut bytes = (0u64, 0u64);
     for shard in snapshot_shards(dir)? {
         let read = file_bytes_without(&shard, skip)
@@ -124,6 +129,8 @@ pub(super) fn qwen4_checkpoint_bytes(dir: &Path, head: bool) -> CoreResult<(u64,
 /// peaking above the dense bound. The 25 percent headroom still covers the transient f32 copy of
 /// the largest tensor the quantizer reads, and the CUDA pool's fragmentation around it.
 ///
+/// A Qwen4 load that does not quantize needs less headroom ([`qwen4_headroom_bytes`]).
+///
 /// A llama-family GGUF ([`gguf_working_set`]) holds its dense f32 map as the source and, on a
 /// host device, prices the host domain by the same working set: there the f32 map *is* host
 /// memory.
@@ -135,9 +142,10 @@ pub(super) fn load_memory_requirements(
     working: LoadWorkingSet,
 ) -> Option<(u64, Option<u64>)> {
     let projector_bound = projector.checked_mul(4)?;
+    let headroom = working.source / 4;
     let working_bytes = working
         .source
-        .checked_add(working.source / 4)?
+        .checked_add(working.headroom_limit.map_or(headroom, |l| l.min(headroom)))?
         .checked_add(working.cast)?
         .checked_add(working.copy)?;
     let host = match (working.host, cuda) {
@@ -169,7 +177,7 @@ pub struct LoadMemoryEstimate {
     /// host device a llama-family GGUF's whole working set (the f32 map it dequantizes into plus
     /// its quantized copy).
     pub host_required_bytes: u64,
-    /// Device bytes a CUDA load needs (`None` on a host device): `source_bytes`, 25 percent
+    /// Device bytes a CUDA load needs (`None` on a host device): `source_bytes`, at most 25 percent
     /// headroom over it, `cast_copy_bytes`, `quantized_copy_bytes`, any external projector's
     /// bound and `graph_param_cache_bytes`.
     pub device_required_bytes: Option<u64>,
@@ -230,6 +238,8 @@ pub(super) struct LoadWorkingSet {
     pub(super) held: u64,
     /// How the host domain is priced.
     pub(super) host: HostRule,
+    /// The headroom over the source, where the load is known to need less than a quarter of it.
+    pub(super) headroom_limit: Option<u64>,
 }
 
 impl LoadWorkingSet {
@@ -247,6 +257,7 @@ impl LoadWorkingSet {
             } else {
                 HostRule::Dense
             },
+            headroom_limit: None,
         }
     }
 
@@ -277,6 +288,65 @@ pub(super) fn stored_block_bytes(tensors: &SnapshotTensors) -> Option<u64> {
                 .try_fold(1u64, |n, &d| n.checked_mul(d as u64))?;
             total.checked_add(bytes)
         })
+}
+
+/// The headroom a Qwen4 load needs beside its source when it does not quantize: three times its
+/// largest layer. A dense load copies a layer's experts into stacks and frees what it read when the
+/// layer is built, so it holds one layer twice at most. The other two are for what the CUDA
+/// allocator rounds up and keeps of the tensors a layer freed. The vision encoder, whose f32 cast
+/// is most of what other loads' headroom is for, is read later.
+pub(super) fn qwen4_headroom_bytes(tensors: &SnapshotTensors) -> Option<u64> {
+    let mut layers = std::collections::HashMap::<&str, u64>::new();
+    for (name, tensor) in tensors {
+        let Some((stack, rest)) = name.split_once("layers.") else {
+            continue;
+        };
+        let index = rest.split('.').next().unwrap_or_default();
+        let layer = &name[..stack.len() + "layers.".len() + index.len()];
+        // Qwen4 stores its dense tensors as BF16, and blocks are not read onto the device.
+        let bytes = match tensor.dtype.as_str() {
+            "U8" => 0,
+            _ => tensor
+                .shape
+                .iter()
+                .try_fold(2u64, |n, &d| n.checked_mul(d as u64))?,
+        };
+        let held = layers.entry(layer).or_default();
+        *held = held.checked_add(bytes)?;
+    }
+    layers.into_values().max().unwrap_or(0).checked_mul(3)
+}
+
+/// Bytes of the token embedding a CUDA load keeps in system memory
+/// ([`Qwen35Config::embedding_on_host`](crate::models::qwen35::Qwen35Config::embedding_on_host)):
+/// one code byte per weight and the row scales under a GGML `format`, the bf16 table otherwise.
+/// `None` on overflow.
+pub(super) fn host_embedding_bytes(
+    decoder: &PricedDecoder,
+    root: Option<&str>,
+    format: Option<CopyFormat>,
+    tensors: &SnapshotTensors,
+) -> Option<u64> {
+    let (PricedDecoder::Qwen35(cfg, _), Some(root)) = (decoder, root) else {
+        return Some(0);
+    };
+    let embedding = tensors.get(&format!("{root}.embed_tokens.weight"));
+    let Some(embedding) = embedding.filter(|_| cfg.embedding_on_host()) else {
+        return Some(0);
+    };
+    let stored =
+        crate::primitives::quant::ggml_block_storage(embedding.dtype == "U8", &embedding.shape);
+    let dims = stored
+        .map(|(_, rows, cols)| (rows, cols))
+        .or_else(|| embedding.dims2());
+    let Some((rows, cols)) = dims else {
+        return Some(0);
+    };
+    if stored.is_some() || matches!(format, Some(CopyFormat::Ggml(_))) {
+        crate::primitives::quant::Q8RowEmbedding::device_bytes(rows, cols)
+    } else {
+        (rows as u64).checked_mul(cols as u64)?.checked_mul(2)
+    }
 }
 
 /// The payload bytes of a ModelOpt NVFP4 snapshot's projection triples (SW-7099) — the packed
@@ -1084,7 +1154,9 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                             "linear_attn.in_proj_a.weight" | "linear_attn.in_proj_b.weight"
                         )
                 });
-                if *key == embed_key {
+                if *key == embed_key && cfg.embedding_on_host() {
+                    continue;
+                } else if *key == embed_key {
                     add(crate::primitives::quant::Q8RowEmbedding::device_bytes(
                         rows, cols,
                     )?)?;
@@ -1108,6 +1180,12 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                 if !cfg.tie_word_embeddings && !format.keeps_dense(rows, cols) {
                     consumed.insert("lm_head.weight");
                 }
+                let format = match format {
+                    CopyFormat::Ggml(_) if cfg.is_qwen4_vocabulary_matrix(&head) => {
+                        CopyFormat::Ggml(QuantSpec::q8())
+                    }
+                    other => other,
+                };
                 add(format.projection_bytes(rows, cols)?)?;
             }
         }
@@ -1353,6 +1431,7 @@ pub(super) fn gguf_working_set(
         copy,
         held: 0,
         host: HostRule::Gguf,
+        headroom_limit: None,
     })
 }
 

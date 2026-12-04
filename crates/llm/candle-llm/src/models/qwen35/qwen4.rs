@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use candle_core::D;
-use core_llm::qwen4::{NgramHasher, NgramTable, SparseAttention};
+use core_llm::qwen4::{NgramHasher, NgramTable, RowBlocks, SparseAttention};
 
 use super::*;
 use crate::decode::step_profile::part;
@@ -1305,7 +1305,14 @@ impl Decoder {
         cfg: &Qwen35Config,
         qwen4: &Qwen4Moe,
         dtype: DType,
+        format: Option<&ProjectionFormat>,
     ) -> Result<Self> {
+        // A tier quantized while it loads reads the table rows a prepared tier holds.
+        let rounding = match format {
+            Some(ProjectionFormat::Ggml(q)) if q.bits() == 4 => Some(RowBlocks::Q4),
+            Some(ProjectionFormat::Ggml(_)) => Some(RowBlocks::Q8),
+            _ => None,
+        };
         let dir: &Path = w.snapshot_dir().ok_or_else(|| {
             Error::Config(
                 "Qwen4: these weights were not loaded from a snapshot directory, so there is no \
@@ -1321,7 +1328,7 @@ impl Decoder {
                 .map(|table| {
                     let rows = NgramTable::open(dir, qwen4, table)
                         .map_err(|e| Error::Config(e.to_string()))?;
-                    Ok((NgramHasher::new(qwen4, table), rows))
+                    Ok((NgramHasher::new(qwen4, table), rows.rounded_to(rounding)))
                 })
                 .collect::<Result<_>>()?,
         })
