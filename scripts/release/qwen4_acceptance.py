@@ -21,6 +21,7 @@ whose keys are all optional::
      "conversations": ["describe", "chat"],
      "scenario_file": "a scenario in this repository to play as well",
      "reference_run": the id of the workflow run that recorded the transformers reference,
+     "profile": true to time the parts of a decode step instead of playing conversations (CUDA),
      "memory_cap_gib": the process footprint at which the MLX run is stopped}
 
 ``run`` (Windows/CUDA) picks a card with room for the load, plays the scenario with the
@@ -175,7 +176,7 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         raise RequestError(f"{REQUEST_ENV} is not JSON: {error}") from error
     if not isinstance(request, dict):
         raise RequestError(f"{REQUEST_ENV} must be a JSON object")
-    unknown = set(request) - {"model", "conversations", "scenario_file", "reference_run", "memory_cap_gib"}
+    unknown = set(request) - {"model", "conversations", "scenario_file", "reference_run", "profile", "memory_cap_gib"}
     if unknown:
         raise RequestError(f"{REQUEST_ENV} has unknown keys {sorted(unknown)}")
 
@@ -207,12 +208,18 @@ def plan(environ: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
                 if not Path(image).is_file():
                     raise RequestError(f"image {image} does not exist")
 
+    profile = request.get("profile", False)
+    if type(profile) is not bool or profile and set(request) & {"conversations", "scenario_file", "reference_run"}:
+        raise RequestError("profile must be true or false, and a profile plays no conversation")
+
     cap = request.get("memory_cap_gib")
     if cap is not None and (type(cap) not in (int, float) or not 8 <= cap <= 110):
         raise RequestError("memory_cap_gib must be a number from 8 to 110")
 
     snapshot, source = pin or (model, None)
     document = {"model": model, "snapshot": snapshot}
+    if profile:
+        document["profile"] = True
     if cap is not None:
         document["memory_cap_gib"] = cap
     if "reference_run" in request:
@@ -550,9 +557,15 @@ def run(output: Path, binary: Path, wait_minutes: float, run_minutes: float) -> 
     estimate = json.loads(subprocess.run(
         [str(binary), "estimate", str(snapshot)], check=True, stdout=subprocess.PIPE,
         encoding="utf-8", timeout=600).stdout)
-    result = run_on_card("run", run_command(output, binary, snapshot), output,
+    profile = read_json(output / "plan.json").get("profile", False)
+    command = ([str(binary), "profile", str(snapshot), str(output / "profile.json")] if profile
+               else run_command(output, binary, snapshot))
+    result = run_on_card("run", command, output,
                          estimate["device_required_bytes"] + DEVICE_MARGIN_BYTES,
                          wait_minutes, run_minutes, estimate=estimate, **snapshot_bytes(snapshot))
+    if profile:
+        print((output / "run.stdout.log").read_text(encoding="utf-8", errors="replace"), flush=True)
+        return result["returncode"] == 0
     return finish(output, result["returncode"])
 
 
@@ -573,6 +586,8 @@ def finish(output: Path, returncode: int) -> bool:
 def run_mlx(output: Path, binary: Path, run_minutes: float) -> bool:
     """Run on this Mac's GPU under the external footprint guard, which ends the process at the cap."""
     document, snapshot = read_json(output / "plan.json"), snapshot_of(output)
+    if document.get("profile"):
+        raise RequestError("only the CUDA run can profile")
     sizes = snapshot_bytes(snapshot)
     cap = document.get("memory_cap_gib") or -(-sizes["weight_bytes"] // GIB) + MLX_MARGIN_GIB
     print(f"the run is stopped at a process footprint of {cap} GiB", flush=True)

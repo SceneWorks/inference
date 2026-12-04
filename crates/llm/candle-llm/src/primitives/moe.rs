@@ -51,6 +51,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use candle_core::{DType, Device, Tensor};
 use candle_quant_kernels::{IndexedExperts, IndexedFormat, MoeGemvError, MoeRows};
 
+use crate::decode::step_profile::part;
 use crate::error::{Error, Result};
 use crate::primitives::host_sync::note_host_sync;
 use crate::primitives::nn::swiglu;
@@ -677,7 +678,10 @@ impl SparseMoe {
         let (b, s, h) = x.dims3()?;
         let t = b * s;
         let xf = x.reshape((t, h))?;
+        let timed = part("expert routing", x.device());
         let (ids, weights) = self.route(&xf)?;
+        drop(timed);
+        let timed = part("experts", x.device());
         let dispatch = if FORCE_GROUPED_DISPATCH.with(Cell::get) || !host_reads_stall(xf.device()) {
             Dispatch::Grouped
         } else {
@@ -705,6 +709,8 @@ impl SparseMoe {
             }
             _ => self.dispatch_grouped(&xf, &ids, &weights)?,
         };
+        drop(timed);
+        let _timed = part("shared expert", x.device());
 
         // Always-on shared expert: Qwen2 / Qwen3.6 gate it by sigmoid(x · shared_gateᵀ);
         // DeepSeek packs several shared experts into one MLP and adds them ungated.

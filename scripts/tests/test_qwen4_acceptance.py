@@ -88,6 +88,14 @@ class PlanTests(unittest.TestCase):
                 with self.assertRaises(acceptance.RequestError):
                     plan({"scenario_file": "../mine.json"})
 
+    def test_a_profile_plays_no_conversation(self):
+        document, _ = plan({"model": "/tiers/q4", "profile": True})
+        self.assertIs(document["profile"], True)
+        self.assertNotIn("profile", plan({"profile": False})[0])
+        for request in ({"profile": 1}, {"profile": True, "conversations": ["chat"]}):
+            with self.subTest(request=request), self.assertRaises(acceptance.RequestError):
+                plan(request)
+
     def test_a_bad_request_is_refused_before_anything_is_downloaded(self):
         for request in ("not json", "[]", {"modle": "x"}, {"model": "Qwen/Qwen4-35B-A3B"},
                         {"model": "hub:a/b@main"}, {"model": "/a\nb"}, {"model": 3},

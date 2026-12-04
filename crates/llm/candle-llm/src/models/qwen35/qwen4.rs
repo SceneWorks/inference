@@ -12,6 +12,7 @@ use candle_core::D;
 use core_llm::qwen4::{NgramHasher, NgramTable, SparseAttention};
 
 use super::*;
+use crate::decode::step_profile::part;
 use crate::primitives::attention::{EAGER_ATTN_QUERY_CHUNK_SIZE, MASK_NEG};
 use crate::primitives::nn::{rms_norm_reference, silu};
 
@@ -181,6 +182,7 @@ impl GatedResidual {
 
     /// The streams' mix `[B, S, hidden]`, and the normalized streams it was made from.
     fn mix_normed(&self, streams: &Tensor) -> Result<(Tensor, Tensor)> {
+        let _timed = part("residual mix", streams.device());
         let dtype = streams.dtype();
         let normed = rms_norm_reference(&split(streams, self.count)?, &self.norm, self.eps)?;
         let flat = normed.reshape(streams.shape())?;
@@ -209,8 +211,12 @@ impl GatedResidual {
             .inject
             .as_ref()
             .ok_or_else(|| Error::Msg("Qwen4: the final mix has no block to run".into()))?;
+        let timed = part("residual write-back", streams.device());
         let injection = (sigmoid(&(inject.forward(&normed)? / self.count as f64)?)? * 2.0)?;
-        let out = block(&mixed)?
+        drop(timed);
+        let out = block(&mixed)?;
+        let _timed = part("residual write-back", streams.device());
+        let out = out
             .unsqueeze(2)?
             .broadcast_mul(&injection.unsqueeze(D::Minus1)?)?;
         Ok((streams + out.reshape(streams.shape())?)?)
@@ -359,6 +365,7 @@ impl Lookup {
         tails: &mut [&mut Trail],
         keep: usize,
     ) -> Result<Tensor> {
+        let _timed = part("n-gram lookup layer", streams.device());
         let dtype = streams.dtype();
         let (b, s, width) = streams.dims3()?;
         let hidden = width / self.count;
@@ -472,6 +479,7 @@ impl GroupIndex {
         states: &mut [&mut IndexState],
         keep: usize,
     ) -> Result<Vec<Option<Selection>>> {
+        let _timed = part("attention group index", x.device());
         let (_, s, _) = x.dims3()?;
         let qk = self.qk.forward(x)?;
         let keys = qk.narrow(D::Minus1, self.heads * self.head_dim, self.head_dim)?;
@@ -604,6 +612,7 @@ impl Selection {
     /// The additive mask `[1, 1, n, tokens]` of queries `at..at + n`.
     fn mask(&self, at: usize, n: usize, ordinals: &mut Ordinals) -> Result<Tensor> {
         let device = self.queries.device();
+        let _timed = part("attention group selection", device);
         let position = |row: usize| self.first + at + row;
         let complete = |row: usize| (position(row) + 1) / self.group;
         let (shared, groups) = (complete(0), complete(n - 1));
@@ -1191,7 +1200,10 @@ impl Decoder {
                 .zip(ids)
                 .flat_map(|(state, ids)| hasher.rows(&mut hasher.history_after(&state.recent), ids))
                 .collect::<Vec<_>>();
+            let timed = part("n-gram table read from disk", device);
             let values = table.read(&wanted).map_err(|e| Error::Msg(e.to_string()))?;
+            drop(timed);
+            let _timed = part("n-gram rows upload", device);
             let width = values.len() / (ids.len() * s);
             rows.push(Tensor::from_vec(values, (ids.len(), s, width), device)?.to_dtype(dtype)?);
         }

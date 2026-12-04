@@ -33,6 +33,7 @@ use crate::decode::cancel::check_canceled;
 use crate::decode::step::{
     LogitsScope, StepModel, StepOutput, StepRequest, StepTokens, TreeOutput, TreeVerify,
 };
+use crate::decode::step_profile::part;
 use crate::device::compute_dtype;
 use crate::error::{Error, Result};
 use crate::models::deepstack::{self, deepstack_fused_decoder_layers};
@@ -1167,11 +1168,14 @@ impl GatedDeltaNet {
         tree: Option<&TreePlan>,
     ) -> Result<Tensor> {
         let (b, s, _) = x.dims3()?;
+        let timed = part("DeltaNet projections in", x.device());
         let (mixed, dt, z, a_in, b_in) = self.project_conv_inputs(x)?;
+        drop(timed);
 
         // Short conv over the q‖k‖v channels (only these are convolved), seeded by the cache tail,
         // then a *contiguous* split into q [key_dim] ‖ k [key_dim] ‖ v [value_dim] and reshape to heads.
         // A tree row convolves its own branch instead of the rows packed before it.
+        let timed = part("DeltaNet convolution", x.device());
         let conv_state = match cache.live_conv_state(positions)? {
             Some(cs) => cs,
             None => Tensor::zeros((b, self.conv_kernel - 1, self.conv_dim), dt, x.device())?,
@@ -1202,8 +1206,11 @@ impl GatedDeltaNet {
                 (out, Err((cat, windows)))
             }
         };
+        drop(timed);
+        let timed = part("DeltaNet preparation", x.device());
         let (q, k, v, g, beta) =
             self.prepare_recurrence_inputs(&conv_out, &a_in, &b_in, b, s, dt)?;
+        drop(timed);
 
         // The gated delta recurrence, accumulated in f32 (matching the reference kernel), run by
         // the cache so every token's post-step state (conv tail + SSM state) lands in its
@@ -1212,6 +1219,7 @@ impl GatedDeltaNet {
         // GQA (q/k from Hk key heads → Hv value heads) is handled inside the recurrence
         // primitive. A tree forward recurs along each row's branch and keeps the per-row states
         // aside (SW-F328).
+        let timed = part("DeltaNet recurrence", x.device());
         let y = match conv {
             Err((cat, windows)) => {
                 let plan = tree.expect("a tree conv implies a plan");
@@ -1222,7 +1230,9 @@ impl GatedDeltaNet {
             }
             Ok(trace) => cache.advance_at(&trace, &q, &k, &v, &g, &beta, positions)?,
         };
+        drop(timed);
 
+        let _timed = part("DeltaNet output", x.device());
         self.finish_output(&y, &z, b, s, dt)
     }
 
@@ -1553,6 +1563,7 @@ impl Qwen35Attention {
     ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
         let (b, s, _) = x.dims3()?;
         let (nh, nkv, hd) = (self.num_heads, self.num_kv_heads, self.head_dim);
+        let _timed = part("attention projections, QK norm, RoPE", x.device());
 
         // q_proj is doubled into [queries ‖ gate]; split along the head_dim axis.
         let [qg_flat, k_flat, v_flat] = self.qkv.forward_split(x)?;
@@ -1578,6 +1589,7 @@ impl Qwen35Attention {
     }
 
     fn finish_output(&self, out: &Tensor, gate: &Tensor, b: usize, s: usize) -> Result<Tensor> {
+        let _timed = part("attention output", out.device());
         let merged =
             out.transpose(1, 2)?
                 .contiguous()?
@@ -1597,6 +1609,7 @@ impl Qwen35Attention {
     ) -> Result<Tensor> {
         let (b, s, _) = x.dims3()?;
         let (q, gate, k, v) = self.project_qkv_gate(x, cos, sin)?;
+        let timed = part("KV write and attention", x.device());
 
         let decode = |q: &Tensor, k_all: &Tensor, v_all: &Tensor, start: &Tensor| {
             candle_layers::attention::AttentionOp::attend_decode_cuda(
@@ -1685,6 +1698,7 @@ impl Qwen35Attention {
                 )? // [b,H,s,hd]
             }
         };
+        drop(timed);
         self.finish_output(&out, &gate, b, s)
     }
 
@@ -1704,6 +1718,7 @@ impl Qwen35Attention {
         };
         let (b, s, _) = x.dims3()?;
         let (q, gate, k, v) = self.project_qkv_gate(x, cos, sin)?;
+        let timed = part("KV write and attention", x.device());
         let (k, v) = match cache {
             KvSlot::Growing(growing, _) => growing.update(&k, &v)?,
             KvSlot::Static(fixed, _) => fixed.update(0, &k, &v)?,
@@ -1711,6 +1726,7 @@ impl Qwen35Attention {
             _ => return Err(qwen4::unsupported("this attention cache")),
         };
         let out = selection.attend(&q, &k, &v, self.scale, ordinals)?;
+        drop(timed);
         self.finish_output(&out, &gate, b, s)
     }
 
@@ -1819,7 +1835,10 @@ enum Ffn {
 impl Ffn {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         match self {
-            Ffn::Dense(m) => m.forward(x),
+            Ffn::Dense(m) => {
+                let _timed = part("dense MLP", x.device());
+                m.forward(x)
+            }
             Ffn::Moe(m) => m.forward(x),
         }
     }
@@ -5538,7 +5557,9 @@ impl Qwen35Model {
             if at > 0 {
                 check_canceled()?;
             }
+            let timed = part("embedding and RoPE tables", &self.device);
             let (embeds, cos, sin) = input(at, ids.len())?;
+            drop(timed);
             let mut step = qwen4.step(vec![&mut *state], &[ids], keep, self.dtype, &self.device)?;
             let mut h = qwen4::widen(&embeds, qwen4.streams)?;
             let mut attn_idx = 0;
@@ -5584,7 +5605,10 @@ impl Qwen35Model {
         let staged = cache.qwen4.as_mut().and_then(|q| q.take_staged_ids(s));
         let ids = match staged {
             Some(ids) => ids,
-            None => host_ids(input_ids)?,
+            None => {
+                let _timed = part("read of the sampled id", &self.device);
+                host_ids(input_ids)?
+            }
         };
         let input = |at: usize, n: usize| {
             let (cos, sin) =
@@ -5726,6 +5750,7 @@ impl Qwen35Model {
 
     /// Shared `lm_head` projection over already normalized hidden states.
     fn project_normalized(&self, h: &Tensor) -> Result<Tensor> {
+        let _timed = part("LM head", &self.device);
         self.lm_head
             .as_ref()
             .ok_or_else(|| {
@@ -6492,6 +6517,7 @@ impl Qwen35Model {
             cache.capture_boundaries(&abs);
         }
         let _prefill = crate::primitives::prefill_scope(request.prefill);
+        let _timed = crate::decode::step_profile::step(request.len()?, &self.device);
         let run = (|| -> Result<(Tensor, Option<Tensor>)> {
             Ok(match (request.scope, request.want_hidden, taps) {
                 (scope, true, Some((layers, keep))) => {

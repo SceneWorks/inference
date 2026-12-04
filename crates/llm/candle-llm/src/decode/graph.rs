@@ -904,6 +904,10 @@ impl<M: StepModel> StepModel for GraphRunner<'_, M> {
     }
 
     fn forward_step(&self, cache: &mut M::Cache, request: StepRequest<'_>) -> Result<StepOutput> {
+        if super::step_profile::profiling() {
+            note_eager(None);
+            return self.model.forward_step(cache, request);
+        }
         let key = ShapeKey::of(&request)?;
         // A different cache than the graphs were captured against: never replay into it.
         {

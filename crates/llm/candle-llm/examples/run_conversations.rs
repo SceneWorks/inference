@@ -5,14 +5,20 @@
 //! ```text
 //! cargo run --release --features cuda --example run_conversations -- estimate <snapshot>
 //! cargo run --release --features cuda --example run_conversations -- run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>]
+//! cargo run --release --features cuda --example run_conversations -- profile <snapshot> <profile.json>
 //! ```
 //!
 //! `estimate` prints what a load would have to find free, read from the headers alone. With a
 //! reference directory, `run` also writes the files that compare the model with it
-//! ([`core_llm_testkit::run_reference_sequence`]).
+//! ([`core_llm_testkit::run_reference_sequence`]). `profile` plays no scenario: it times the parts of
+//! a decode step ([`candle_llm::decode::step_profile`]).
 
+use candle_llm::decode::step_profile::{self, StepTiming};
 use candle_llm::LlamaProvider;
-use core_llm::{LoadSpec, TextLlm};
+use core_llm::{
+    LoadSpec, Message, Role, Sampling, Speculative, SpeculativeProposer, TextLlm, TextLlmRequest,
+    ThinkingMode,
+};
 use core_llm_testkit::{run_reference_sequence, SequenceTrace};
 use serde_json::{json, Map};
 use std::path::Path;
@@ -97,7 +103,8 @@ fn main() -> Result<(), String> {
                 output.as_ref(),
             )
         }
-        _ => Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>]".into()),
+        ["profile", snapshot, output] => profile(&LoadSpec::dense(snapshot), output.as_ref()),
+        _ => Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | profile <snapshot> <profile.json>".into()),
     }
 }
 
@@ -157,4 +164,118 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
     }
     println!("wrote {}", record.display());
     Ok(provider)
+}
+
+/// Tokens generated per request of [`profile`].
+const PROFILED_TOKENS: u32 = 96;
+
+/// Time the parts of a decode step on one long prompt, plain and with the loaded model's drafts.
+/// Every variant runs the same request: once unprofiled as the model is served, then with each part
+/// timed as the host issues it, then with the device drained around each part.
+fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
+    let provider = LlamaProvider::load(spec).map_err(|e| format!("load: {e}"))?;
+    let lines: String = (1..=provider
+        .descriptor()
+        .capabilities
+        .max_context_tokens
+        .min(12_000)
+        / 80)
+        .map(|day| format!("Day {day}: the lamp burned {} hours.\n", day * 7 % 13))
+        .collect();
+    let mut request = TextLlmRequest {
+        sampling: Sampling::greedy(),
+        seed: Some(0),
+        thinking: ThinkingMode::Disabled,
+        ..TextLlmRequest::new(
+            vec![Message::text(
+                Role::User,
+                format!("{lines}\nContinue the log for the next twenty days in the same form."),
+            )],
+            PROFILED_TOKENS,
+        )
+    };
+    let mut passes = Vec::new();
+    let mtp = SpeculativeProposer::Mtp;
+    let loaded = provider.descriptor().capabilities.proposer(mtp).is_some();
+    let drafts = loaded.then_some(Speculative::proposer(mtp, 3));
+    for speculative in std::iter::once(Speculative::Off).chain(drafts) {
+        request.speculative = Some(speculative);
+        // The first request compiles kernels.
+        for (pass, timing) in [
+            ("warm-up", None),
+            ("as served", None),
+            ("issue", Some(StepTiming::Issue)),
+            ("device", Some(StepTiming::Device)),
+        ] {
+            if let Some(timing) = timing {
+                step_profile::start(timing);
+            }
+            let reply = provider.generate(&request, &mut |_| ());
+            let steps = step_profile::finish();
+            let reply = reply.map_err(|e| format!("{speculative:?} {pass}: {e}"))?;
+            let decode_seconds = reply.timings.map(|t| t.decode.as_secs_f64());
+            let per_step =
+                |time: std::time::Duration| time.as_secs_f64() * 1e3 / steps.steps.max(1) as f64;
+            let mut parts: Vec<_> = steps.parts.iter().collect();
+            parts.sort_by_key(|(_, (time, _))| std::cmp::Reverse(*time));
+            println!(
+                "{speculative:?}, {pass}: {} prompt tokens, {} generated, decode {decode_seconds:?} s",
+                reply.usage.prompt_tokens, reply.usage.generated_tokens
+            );
+            if timing.is_some() {
+                println!(
+                    "  {} steps, {:.2} ms each, {:.2} ms between two",
+                    steps.steps,
+                    per_step(steps.in_steps),
+                    per_step(steps.between_steps)
+                );
+                for (name, (time, runs)) in &parts {
+                    println!("  {:8.2} ms {runs:6} runs  {name}", per_step(*time));
+                }
+            }
+            passes.push(json!({
+                "speculative": format!("{speculative:?}"),
+                "pass": pass,
+                "prompt_tokens": reply.usage.prompt_tokens,
+                "generated_tokens": reply.usage.generated_tokens,
+                "decode_seconds": decode_seconds,
+                "decode": provider.last_decode_record().map(|r| format!("{r:?}")),
+                "steps": steps.steps,
+                "step_ms": per_step(steps.in_steps),
+                "between_steps_ms": per_step(steps.between_steps),
+                "parts": parts
+                    .iter()
+                    .map(|(name, (time, runs))| {
+                        json!({"part": name, "ms_per_step": per_step(*time), "runs": runs})
+                    })
+                    .collect::<Vec<_>>(),
+            }));
+        }
+    }
+    let document =
+        json!({"small_kernel_us": small_kernel().map_err(|e| e.to_string())?, "passes": passes});
+    let text = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
+    std::fs::write(output, text + "\n").map_err(|e| format!("write {}: {e}", output.display()))?;
+    println!("small kernel: {}", document["small_kernel_us"]);
+    Ok(())
+}
+
+/// What one operation on a single value costs: the host's time to issue it, and the time until the
+/// device has finished them all, per operation.
+fn small_kernel() -> candle_llm::Result<serde_json::Value> {
+    const RUNS: usize = 4_000;
+    let device = candle_llm::select_device()?;
+    let mut x = candle_core::Tensor::ones(1, candle_core::DType::F32, &device)?;
+    for _ in 0..16 {
+        x = x.affine(1.0, 1.0)?;
+    }
+    device.synchronize()?;
+    let started = Instant::now();
+    for _ in 0..RUNS {
+        x = x.affine(1.0, 1.0)?;
+    }
+    let issued = started.elapsed();
+    device.synchronize()?;
+    let us = |time: std::time::Duration| time.as_secs_f64() * 1e6 / RUNS as f64;
+    Ok(json!({"issue": us(issued), "finished": us(started.elapsed())}))
 }

@@ -6,9 +6,16 @@ use std::sync::{Arc, OnceLock};
 /// tensors hold. Both are device-wide, so they include whatever else holds the card. `None` off
 /// CUDA. Shared by the benchmark entry point and the `run_conversations` example.
 pub fn cuda_used_and_live_bytes() -> Option<(u64, u64)> {
-    let (free, total) = context()?.mem_get_info().ok()?;
-    let used = (total - free) as u64;
-    Some((used, used.saturating_sub(idle_pool_bytes()?)))
+    loop {
+        let idle = idle_pool_bytes()?;
+        let (free, total) = context()?.mem_get_info().ok()?;
+        // The pool may give gigabytes back to the driver while these are read, and a difference of
+        // two moments would then count them as live.
+        if idle_pool_bytes()?.abs_diff(idle) < 1 << 28 {
+            let used = (total - free) as u64;
+            return Some((used, used.saturating_sub(idle)));
+        }
+    }
 }
 
 /// The bytes this process's allocation pool holds without using them: freed tensors, above all the
