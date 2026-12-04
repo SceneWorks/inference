@@ -2710,7 +2710,7 @@ where
                         let cu_clock = clock.as_ref().map(|c| c.now());
                         catch_up(target, &mut *proposer, &mut probed, probe_position)?;
                         commit_extra_ns = commit_extra_ns.saturating_add(elapsed_ns(cu_clock));
-                        if matches!(kind, ProposerKind::Mtp | ProposerKind::DraftModel) {
+                        if matches!(kind, ProposerKind::DraftModel) {
                             step_host_syncs += 1;
                         }
                     }
