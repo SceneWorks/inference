@@ -356,19 +356,27 @@ fn metal_runs_every_precision_the_loader_offers() {
             ..QuantSpec::q8()
         })
     };
-    for (what, quant, closest) in [
+    // Every similarity is printed before the first one is judged.
+    let measured = [
         ("bf16", None, 0.999),
         ("q8", quantized(8), 0.99),
         ("q4", quantized(4), 0.85),
-    ] {
+    ]
+    .map(|(what, quant, closest)| {
         let model = Qwen35Model::build_lazy(&wide, PREFIX, wide_cfg.clone(), quant).unwrap();
         let logits = model
             .forward(&input_ids(&ids), &mut model.new_cache(), 0)
             .unwrap();
         let similarity = cosine(&host(&logits), &expected);
-        println!("{what}: {similarity} {:?}", logits.dtype());
+        println!(
+            "{what}: similarity {similarity}, limit {closest}, {:?}",
+            logits.dtype()
+        );
+        (what, similarity, closest, logits.dtype())
+    });
+    for (what, similarity, closest, dtype) in measured {
         assert!(similarity > closest, "{what}: {similarity}");
-        assert_eq!(logits.dtype(), Dtype::Bfloat16);
+        assert_eq!(dtype, Dtype::Bfloat16);
     }
     crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
