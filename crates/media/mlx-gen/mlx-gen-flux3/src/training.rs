@@ -5,12 +5,15 @@ pub mod checkpoint;
 pub mod optim;
 pub mod trainer;
 
+use std::collections::HashMap;
+
+use crate::dit::MlxFlux3Backend;
 use crate::{Flux3Dit, SampleTokens};
+use gen_backend::{ParameterSet, TrainableParam};
 use gen_core_flux3::training::{lora_targets, LoraTarget};
+use gen_model_flux3::{flow_matching_loss_and_grads, Flux3TrainModel};
 use mlx_gen::train::lora::LoraParams;
 use mlx_gen::{Error, Result};
-use mlx_rs::error::Exception;
-use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{Array, Dtype};
 
 pub struct TrainingGraph {
@@ -67,6 +70,28 @@ impl TrainingGraph {
         Ok(())
     }
 
+    /// Single non-differentiated forward pass under [`gen_backend::OpMode::Composable`] with
+    /// `params` injected, validating factors first (`M4` velocity parity check).
+    pub fn forward_training(
+        &mut self,
+        params: &LoraParams,
+        samples: &[SampleTokens<'_>],
+    ) -> Result<Array> {
+        self.validate_factors(params)?;
+        let updates: Vec<(&str, Array)> = params
+            .iter()
+            .map(|(k, v)| (k.as_ref(), v.clone()))
+            .collect();
+        let mut model = MlxTrainModel {
+            dit: &mut self.dit,
+            targets: &self.targets,
+            params,
+            scale: self.scale,
+        };
+        model.update_params(&updates)?;
+        model.dit.forward_training(samples)
+    }
+
     /// No materialize/eval/host round-trip inside the differentiation closure.
     pub fn loss_and_grads(
         &mut self,
@@ -74,40 +99,69 @@ impl TrainingGraph {
         samples: &[SampleTokens<'_>],
         target: &Array,
         weight: f32,
-    ) -> Result<(Array, LoraParams)> {
+    ) -> Result<(f32, LoraParams)> {
         self.validate_factors(params)?;
-        if !weight.is_finite() || weight < 0.0 {
-            return Err(Error::Unsupported(
-                "flux3 training: loss weight must be nonnegative and finite".into(),
-            ));
-        }
-        let targets = &self.targets;
-        let dit = &mut self.dit;
-        let scale = self.scale;
-        let loss_fn = move |p: LoraParams, _: i32| -> std::result::Result<Vec<Array>, Exception> {
-            for projection in targets {
-                let a = p[format!("{}.lora_A.weight", projection.native).as_str()].clone();
-                let b = p[format!("{}.lora_B.weight", projection.native).as_str()].clone();
-                dit.replace_training_lora(&projection.native, a, b, scale)
-                    .map_err(|e| Exception::custom(e.to_string()))?;
-            }
-            let prediction = dit
-                .forward(samples)
-                .map_err(|e| Exception::custom(e.to_string()))?
-                .as_dtype(Dtype::Float32)?;
-            if prediction.shape() != target.shape() {
-                return Err(Exception::custom(
-                    "flux3 training: packed velocity target shape mismatch",
-                ));
-            }
-            let difference = prediction.subtract(target.as_dtype(Dtype::Float32)?)?;
-            let loss = difference
-                .square()?
-                .mean(None)?
-                .multiply(Array::from_f32(weight))?;
-            Ok(vec![loss])
+        let backend = *self.dit.inner().backend();
+        let mut model = MlxTrainModel {
+            dit: &mut self.dit,
+            targets: &self.targets,
+            params,
+            scale: self.scale,
         };
-        let (values, grads) = keyed_value_and_grad(loss_fn)(params.clone(), 0)?;
-        Ok((values.into_iter().next().expect("one loss"), grads))
+        flow_matching_loss_and_grads(&backend, &mut model, samples, target, weight)
+    }
+}
+
+struct MlxTrainModel<'a> {
+    dit: &'a mut Flux3Dit,
+    targets: &'a [LoraTarget],
+    params: &'a LoraParams,
+    scale: f64,
+}
+
+impl ParameterSet<MlxFlux3Backend> for MlxTrainModel<'_> {
+    fn named_params(&self) -> Vec<TrainableParam<Array>> {
+        self.targets
+            .iter()
+            .flat_map(|projection| {
+                let a_key = format!("{}.lora_A.weight", projection.native);
+                let b_key = format!("{}.lora_B.weight", projection.native);
+                [
+                    TrainableParam {
+                        tensor: self.params[a_key.as_str()].clone(),
+                        name: a_key,
+                    },
+                    TrainableParam {
+                        tensor: self.params[b_key.as_str()].clone(),
+                        name: b_key,
+                    },
+                ]
+            })
+            .collect()
+    }
+
+    fn update_params(&mut self, updates: &[(&str, Array)]) -> Result<()> {
+        let by_name: HashMap<&str, &Array> = updates.iter().map(|(k, v)| (*k, v)).collect();
+        for projection in self.targets {
+            let a_key = format!("{}.lora_A.weight", projection.native);
+            let b_key = format!("{}.lora_B.weight", projection.native);
+            let a = (*by_name
+                .get(a_key.as_str())
+                .ok_or_else(|| Error::Unsupported(format!("flux3 training: missing {a_key}")))?)
+            .clone();
+            let b = (*by_name
+                .get(b_key.as_str())
+                .ok_or_else(|| Error::Unsupported(format!("flux3 training: missing {b_key}")))?)
+            .clone();
+            self.dit
+                .replace_training_lora(&projection.native, a, b, self.scale)?;
+        }
+        Ok(())
+    }
+}
+
+impl Flux3TrainModel<MlxFlux3Backend> for MlxTrainModel<'_> {
+    fn dit(&self) -> &gen_model_flux3::Flux3Dit<MlxFlux3Backend> {
+        self.dit.inner()
     }
 }

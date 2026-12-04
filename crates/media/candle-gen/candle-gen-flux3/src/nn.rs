@@ -885,25 +885,19 @@ impl Rope {
 /// `rmsnorm_rope(x, scale, freqs)`: per-head RMSNorm in f32 with an f32 gain, then the
 /// adjacent-pair complex rotation in f32, returned in `x`'s dtype. `x` is `[B, H, L, D]`;
 /// `rope` holds `[L, D/2]` tables.
+///
+/// Automatically routes through differentiable composable ops under
+/// [`gen_backend::OpMode::Composable`] or when `x` / `scale` are tracked on Candle's autograd
+/// tape (`any_composable`).
 pub fn rmsnorm_rope(x: &Tensor, scale: &Tensor, rope: &Rope) -> Result<Tensor> {
-    rmsnorm_rope_impl(x, scale, rope, false)
-}
-
-/// Differentiable RMSNorm + RoPE. Candle's pinned `rms_norm` calls `apply_op2_no_bwd`,
-/// so using it here would sever gradients to q/k adapters AND preceding blocks.
-/// The pinned `rms_norm_slow` is the primitive-op equivalent with a real backward graph.
-pub fn rmsnorm_rope_training(x: &Tensor, scale: &Tensor, rope: &Rope) -> Result<Tensor> {
-    rmsnorm_rope_impl(x, scale, rope, true)
-}
-
-fn rmsnorm_rope_impl(x: &Tensor, scale: &Tensor, rope: &Rope, training: bool) -> Result<Tensor> {
     x.dims4()?;
     let xf = to(x, DType::F32)?.contiguous()?;
-    let normed = if training && candle_gen::train::policy::legacy_e1() {
+    let composable = candle_gen::candle_layers::op_mode::any_composable(&[x, scale]);
+    let normed = if composable && candle_gen::train::policy::legacy_e1() {
         candle_gen::train::profile::cohort_reuse("flux3:comparison-legacy-rms");
         // The pre-epic training chain (da5c4c791e^), with its real backward.
         candle_gen::candle_nn::ops::rms_norm_slow(&xf, scale, RMS_EPS)?
-    } else if training {
+    } else if composable {
         if candle_gen::train::comparison::active_stage().is_some() {
             candle_gen::train::profile::cohort_reuse("flux3:comparison-shared-rms");
         }
@@ -936,6 +930,9 @@ const FLUX3_ROPE: RopeSpec = RopeSpec::interleaved(RopeLayout::Bhsd);
 /// composed bf16 path that rounded the logits to bf16 before the softmax (a 0.125 ulp at a
 /// 16-magnitude logit, 13 % on its probability) measures outside upstream's own bf16 distance on
 /// the real DiT (sc-26235, 7.2 % vs 2.5 % of peak at 64²).
+///
+/// Uses materialized differentiable attention under [`gen_backend::OpMode::Composable`] or when
+/// any operand is tracked on Candle's autograd tape (`any_composable`).
 pub fn packed_attention(
     q: &Tensor,
     k: &Tensor,
@@ -943,32 +940,10 @@ pub fn packed_attention(
     bounds: &[(usize, usize)],
     compute: DType,
 ) -> Result<Tensor> {
-    packed_attention_impl(q, k, v, bounds, compute, false)
-}
-
-/// Training-only differentiable softmax. The pinned `softmax_last_dim` explicitly
-/// uses `apply_op1_no_bwd`, so inference's callback cannot carry q/k gradients.
-pub fn packed_attention_training(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    bounds: &[(usize, usize)],
-    compute: DType,
-) -> Result<Tensor> {
-    packed_attention_impl(q, k, v, bounds, compute, true)
-}
-
-fn packed_attention_impl(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    bounds: &[(usize, usize)],
-    compute: DType,
-    training: bool,
-) -> Result<Tensor> {
     let (_, h, l, d) = q.dims4()?;
     let kernel = DType::F32;
     let prep = |a: &Tensor| -> Result<Tensor> { Ok(to(&to(a, compute)?, kernel)?.contiguous()?) };
+    let composable = candle_gen::candle_layers::op_mode::any_composable(&[q, k, v]);
     let (q, k, v) = (prep(q)?, prep(k)?, prep(v)?);
     let scale = 1.0 / (d as f64).sqrt();
     let one = |start: usize, end: usize| -> Result<Tensor> {
@@ -981,7 +956,7 @@ fn packed_attention_impl(
                 v.narrow(2, start, end - start)?.contiguous()?,
             )
         };
-        let o = if training {
+        let o = if composable {
             // Pinned to the materialized path (SW-6130; the fused kernel has no backward).
             candle_gen::fused_attention::with_materialized_attention(|| {
                 candle_gen::fused_attention::training_sdpa_budgeted_bhsd(

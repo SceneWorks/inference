@@ -596,6 +596,85 @@ macro_rules! delegate_layer_backend {
     };
 }
 
+/// Delegate [`AutodiffBackend`] for a local newtype wrapping an existing [`AutodiffBackend`].
+///
+/// Expands in the crate defining `$outer` (where `$outer`'s `Tensor` and `Error` match `$inner`),
+/// adapting `M: ParameterSet<$outer>` across to `<$inner as AutodiffBackend>::compute_loss_and_grads`.
+#[macro_export]
+macro_rules! delegate_autodiff_backend {
+    ($outer:ty => $inner:ty) => {
+        $crate::delegate_autodiff_backend!($outer => $inner, 0);
+    };
+    ($outer:ty => $inner:ty, $field:tt) => {
+        impl $crate::AutodiffBackend for $outer {
+            type GradStore = <$inner as $crate::AutodiffBackend>::GradStore;
+
+            #[inline]
+            fn compute_loss_and_grads<M: $crate::ParameterSet<Self>, F>(
+                &self,
+                model: &mut M,
+                mut loss_fn: F,
+            ) -> ::core::result::Result<(f32, Self::GradStore), Self::Error>
+            where
+                F: ::core::ops::FnMut(&Self, &M) -> ::core::result::Result<Self::Tensor, Self::Error>,
+            {
+                struct Adapted<'a, M>(&'a mut M);
+
+                impl<M> $crate::ParameterSet<$inner> for Adapted<'_, M>
+                where
+                    M: $crate::ParameterSet<$outer>,
+                {
+                    #[inline]
+                    fn named_params(
+                        &self,
+                    ) -> ::std::vec::Vec<
+                        $crate::TrainableParam<<$inner as $crate::TensorBackend>::Tensor>,
+                    > {
+                        self.0.named_params()
+                    }
+
+                    #[inline]
+                    fn update_params(
+                        &mut self,
+                        updates: &[(&str, <$inner as $crate::TensorBackend>::Tensor)],
+                    ) -> ::core::result::Result<(), <$inner as $crate::TensorBackend>::Error>
+                    {
+                        self.0.update_params(updates)
+                    }
+                }
+
+                let mut adapted = Adapted(model);
+                <$inner as $crate::AutodiffBackend>::compute_loss_and_grads(
+                    &self.$field,
+                    &mut adapted,
+                    |_inner, wrapped| loss_fn(self, wrapped.0),
+                )
+            }
+
+            #[inline]
+            fn grad_of(
+                &self,
+                grads: &Self::GradStore,
+                name: &str,
+                tensor: &Self::Tensor,
+            ) -> ::core::result::Result<::core::option::Option<Self::Tensor>, Self::Error> {
+                <$inner as $crate::AutodiffBackend>::grad_of(&self.$field, grads, name, tensor)
+            }
+
+            #[inline]
+            fn checkpointed<F>(
+                &self,
+                body: F,
+            ) -> ::core::result::Result<Self::Tensor, Self::Error>
+            where
+                F: ::core::ops::FnOnce() -> ::core::result::Result<Self::Tensor, Self::Error>,
+            {
+                <$inner as $crate::AutodiffBackend>::checkpointed(&self.$field, body)
+            }
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

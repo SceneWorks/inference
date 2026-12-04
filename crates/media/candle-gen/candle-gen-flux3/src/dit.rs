@@ -7,20 +7,18 @@ use std::path::Path;
 
 use candle_gen::backend::{from_candle_dtype, to_candle_dtype, CandleLayerBackend};
 use candle_gen::candle_core::{DType, Device, Tensor};
-use candle_gen::candle_layers::op_mode::any_composable;
 use candle_gen::candle_nn::VarBuilder;
 use candle_gen::{CandleError as Error, Result};
 use gen_backend::{OpMode, TensorBackend as _};
 use gen_core_flux3::{timestep_freqs, DitConfig, TIMESTEP_EMBED_DIM, TIMESTEP_MAX_PERIOD};
 use gen_model_flux3::{
     check_ref_time_pair as shared_check_ref_time_pair, BlockParts, Flux3Backend, Flux3DitParts,
-    MlpParts,
+    Flux3TrainBackend, MlpParts,
 };
 
 use crate::nn::{
-    expect_shape, layernorm_modulation, packed_attention, packed_attention_pag,
-    packed_attention_training, rmsnorm_rope, rmsnorm_rope_training, to, Linear, Loader,
-    PackedSource, PublisherSource, Rope,
+    expect_shape, layernorm_modulation, packed_attention, packed_attention_pag, rmsnorm_rope, to,
+    Linear, Loader, PackedSource, PublisherSource, Rope,
 };
 
 /// One sample of a packed forward: text/image/reference tokens, positional ids, and timesteps.
@@ -72,6 +70,19 @@ pub(crate) struct CandleFlux3State {
 pub(crate) struct CandleFlux3Backend(pub CandleLayerBackend);
 
 gen_backend::delegate_layer_backend!(CandleFlux3Backend => CandleLayerBackend);
+gen_backend::delegate_autodiff_backend!(CandleFlux3Backend => CandleLayerBackend);
+
+impl Flux3TrainBackend for CandleFlux3Backend {
+    #[inline]
+    fn sqr(&self, x: &Tensor) -> Result<Tensor> {
+        Ok(x.sqr()?)
+    }
+
+    #[inline]
+    fn mean_all(&self, x: &Tensor) -> Result<Tensor> {
+        Ok(x.mean_all()?)
+    }
+}
 
 impl Flux3Backend for CandleFlux3Backend {
     type Flux3Linear = Linear;
@@ -179,11 +190,7 @@ impl Flux3Backend for CandleFlux3Backend {
 
     #[inline]
     fn rmsnorm_rope(&self, x: &Tensor, scale: &Tensor, rope: &Rope) -> Result<Tensor> {
-        if any_composable(&[x, scale]) {
-            rmsnorm_rope_training(x, scale, rope)
-        } else {
-            rmsnorm_rope(x, scale, rope)
-        }
+        rmsnorm_rope(x, scale, rope)
     }
 
     fn packed_attention(
@@ -198,9 +205,6 @@ impl Flux3Backend for CandleFlux3Backend {
         let compute = to_candle_dtype(compute)?;
         match pag_image_placements {
             Some(placements) => packed_attention_pag(q, k, v, bounds, placements, compute),
-            None if any_composable(&[q, k, v]) => {
-                packed_attention_training(q, k, v, bounds, compute)
-            }
             None => packed_attention(q, k, v, bounds, compute),
         }
     }
@@ -538,6 +542,18 @@ impl Flux3Dit {
         self.0.is_flow_map()
     }
 
+    /// Every frozen dense base weight and QK-norm tensor (excludes trainable LoRA residuals).
+    pub fn frozen_tensors(&self) -> Vec<&Tensor> {
+        let mut out = Vec::new();
+        for lin in self.0.linears() {
+            if let Ok(w) = lin.weight() {
+                out.push(w);
+            }
+        }
+        out.extend(self.0.qk_norms());
+        out
+    }
+
     /// `timestep_embedding(t, 256, 10000)` for one scalar time, in compute dtype.
     pub fn timestep_embedding(&self, t: f32) -> Result<Tensor> {
         self.0.timestep_embedding(t)
@@ -559,15 +575,7 @@ impl Flux3Dit {
 
     /// Training-only autograd path under [`OpMode::Composable`] (`WGT-4`: single shared graph).
     pub fn forward_training(&self, samples: &[SampleTokens<'_>]) -> Result<Tensor> {
-        if self.is_flow_map() {
-            return Err(Error::Unsupported(
-                "flux3 training: requires the undistilled base DiT".into(),
-            ));
-        }
-        __model_proof_output!(self
-            .0
-            .backend()
-            .with_op_mode(OpMode::Composable, || self.0.forward_pag(samples, None)))
+        __model_proof_output!(self.0.forward_training(samples))
     }
 }
 

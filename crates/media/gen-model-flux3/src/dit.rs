@@ -9,7 +9,7 @@
 //! Single forward path across generation, PAG perturbation, and `OpMode::Composable` LoRA
 //! training (`WGT-4`).
 
-use gen_backend::{promote_dtype, DType};
+use gen_backend::{promote_dtype, DType, OpMode};
 use gen_core::error::Error as CoreError;
 use gen_core_flux3::{DitConfig, MODES};
 
@@ -668,6 +668,26 @@ impl<B: Flux3Backend> Flux3Dit<B> {
     /// compute dtype, in sample order.
     pub fn forward(&self, samples: &[SampleTokens<'_, B::Tensor>]) -> Result<B::Tensor, B::Error> {
         self.forward_pag(samples, None)
+    }
+
+    /// Training forward pass executed strictly under [`OpMode::Composable`] so backend autodiff
+    /// routes through differentiable primitive ops while reusing the single shared [`Flux3Dit`]
+    /// graph (`WGT-4`).
+    ///
+    /// Refuses distilled flow-map checkpoints ([`Self::is_flow_map`]); FLUX.3 LoRA training
+    /// requires the undistilled base DiT.
+    pub fn forward_training(
+        &self,
+        samples: &[SampleTokens<'_, B::Tensor>],
+    ) -> Result<B::Tensor, B::Error> {
+        if self.is_flow_map() {
+            return Err(CoreError::Unsupported(
+                "flux3 training: requires the undistilled base DiT".into(),
+            )
+            .into());
+        }
+        self.backend
+            .with_op_mode(OpMode::Composable, || self.forward_pag(samples, None))
     }
 
     /// Single-path forward supporting generation, PAG perturbation over `pag_layers`, and

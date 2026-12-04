@@ -1,13 +1,18 @@
 //! Shared [`gen_backend::TensorBackend`] and [`gen_backend::LayerBackend`] implementation for MLX
 //! (`MlxLayerBackend`, SGA DEC-1c / `SW-7023`).
 
+use std::rc::Rc;
+
 use gen_backend::{
-    ActivationKind, ConvLayout, DType, LayerBackend, NormDtype, OpMode, PatchOrder, RopeDtype,
-    RopeStyle, RotationAxes, TensorBackend,
+    ActivationKind, AutodiffBackend, ConvLayout, DType, LayerBackend, NormDtype, OpMode,
+    ParameterSet, PatchOrder, RopeDtype, RopeStyle, RotationAxes, TensorBackend,
 };
+use gen_core::exec_policy::ExecPolicy;
+use mlx_rs::error::Exception;
 use mlx_rs::ops::{
     add, broadcast_to, concatenate_axis, divide, matmul, multiply, split, subtract, zeros,
 };
+use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{Array, Dtype as MlxDtype};
 
 use crate::adapters::AdaptableLinear;
@@ -15,6 +20,7 @@ use crate::attention::{AttentionOp, AttnMask, AttnPolicy};
 use crate::exec_policy::MlxExecPolicy;
 use crate::patchify::{patchify_2d, unpatchify_2d};
 use crate::qkv::{merge_heads, split_heads, transpose_heads};
+use crate::train::lora::LoraParams;
 use crate::{Error, MlxLatentOps, Result};
 
 /// Stateless MLX Layer Kit II backend handle executing native Metal/CPU MLX operations.
@@ -451,6 +457,79 @@ impl LayerBackend for MlxLayerBackend {
             rot_dims.map(|r| r as i32),
             dtype,
         )
+    }
+}
+
+impl AutodiffBackend for MlxLayerBackend {
+    type GradStore = LoraParams;
+
+    fn compute_loss_and_grads<M: ParameterSet<Self>, F>(
+        &self,
+        model: &mut M,
+        mut loss_fn: F,
+    ) -> Result<(f32, Self::GradStore)>
+    where
+        F: FnMut(&Self, &M) -> Result<Array>,
+    {
+        let orig = model.named_params();
+        if orig.is_empty() {
+            return Err(Error::Unsupported(
+                "mlx autodiff: ParameterSet returned no trainable parameters".into(),
+            ));
+        }
+        let params_map: LoraParams = orig
+            .iter()
+            .map(|p| (Rc::<str>::from(p.name.as_str()), p.tensor.clone()))
+            .collect();
+        let res = self.with_op_mode(OpMode::Composable, || {
+            let mut grad_fn = keyed_value_and_grad(|p: LoraParams, _: i32| {
+                let updates: Vec<(&str, Array)> =
+                    p.iter().map(|(k, v)| (k.as_ref(), v.clone())).collect();
+                model
+                    .update_params(&updates)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let loss = loss_fn(self, model).map_err(|e| Exception::custom(e.to_string()))?;
+                Ok(vec![loss])
+            });
+            grad_fn(params_map, 0).map_err(Error::from)
+        });
+        let orig_refs: Vec<(&str, Array)> = orig
+            .iter()
+            .map(|p| (p.name.as_str(), p.tensor.clone()))
+            .collect();
+        let restore = model.update_params(&orig_refs);
+        let (values, grads) = res?;
+        restore?;
+        let loss = values
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Msg("mlx autodiff: loss_fn returned no loss scalar".into()))?;
+        let loss_f32 = if loss.dtype() == MlxDtype::Float32 {
+            loss
+        } else {
+            loss.as_dtype(MlxDtype::Float32)?
+        };
+        let policy = MlxExecPolicy::new();
+        policy.materialize_all(std::iter::once(&loss_f32).chain(grads.values()))?;
+        Ok((loss_f32.item::<f32>(), grads))
+    }
+
+    #[inline]
+    fn grad_of(
+        &self,
+        grads: &Self::GradStore,
+        name: &str,
+        _tensor: &Array,
+    ) -> Result<Option<Array>> {
+        Ok(grads.get(name).cloned())
+    }
+
+    #[inline]
+    fn checkpointed<F>(&self, body: F) -> Result<Array>
+    where
+        F: FnOnce() -> Result<Array>,
+    {
+        self.with_op_mode(OpMode::Composable, body)
     }
 }
 

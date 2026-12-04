@@ -130,6 +130,13 @@ fn all_six_projection_families_and_earlier_blocks_match_two_adamw_steps() {
         54,
         "independent Q/K/V A/B at every mode/shared block"
     );
+    let frozen_before: Vec<Vec<u32>> = graph
+        .dit
+        .frozen_tensors()
+        .into_iter()
+        .map(|t| host_f32(t).into_iter().map(f32::to_bits).collect())
+        .collect();
+    assert!(!frozen_before.is_empty());
     let mut optimizer = TrainOptimizer::from_config("adamw", graph.vars(), 0.0003, 0.0001).unwrap();
     // Near-zero gradients make Adam's epsilon-conditioned update sensitive to
     // backend reduction rounding. Keep the graph's gradients/loss/velocity against
@@ -162,15 +169,15 @@ fn all_six_projection_families_and_earlier_blocks_match_two_adamw_steps() {
             2e-7,
             1e-4,
         );
-        let loss = graph.loss(&samples, &target, 1.0).unwrap();
+        let (loss_scalar, grads) = graph.loss_and_grads(&samples, &target, 1.0).unwrap();
+        let loss_tensor = Tensor::from_vec(vec![loss_scalar], 1, &device).unwrap();
         numeric(
             "loss",
-            &loss.reshape(1).unwrap(),
+            &loss_tensor,
             golden.require(&format!("step{step}/loss")),
             2e-7,
             1e-5,
         );
-        let grads = loss.backward().unwrap();
         for factor in &graph.factors {
             for (suffix, var) in [
                 ("lora_A.weight", &factor.down),
@@ -214,6 +221,16 @@ fn all_six_projection_families_and_earlier_blocks_match_two_adamw_steps() {
             }
         }
     }
+    let frozen_after: Vec<Vec<u32>> = graph
+        .dit
+        .frozen_tensors()
+        .into_iter()
+        .map(|t| host_f32(t).into_iter().map(f32::to_bits).collect())
+        .collect();
+    assert_eq!(
+        frozen_after, frozen_before,
+        "frozen base DiT weights and QK norms must stay bit-identical across optimizer steps"
+    );
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED training_parity::all_six_projection_families_and_earlier_blocks_match_two_adamw_steps");
 }
