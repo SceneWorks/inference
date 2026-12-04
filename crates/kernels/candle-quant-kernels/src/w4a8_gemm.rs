@@ -37,11 +37,6 @@
 //! reference it replaces (the eager FHT is a chain of candle ops over F32 intermediates and costs
 //! several times the GEMM at DiT shapes).
 //!
-//! And the same GEMM over a **plain int8 weight** ([`INT8_GEMM_FUNCTION`], `int8_gemm`): ConvRot INT8
-//! stores its codes as the operand, so the tile loop reads them instead of decoding, and the
-//! epilogue writes the output dtype straight from the accumulators. Bit-identical to the cuBLASLt
-//! IGEMM followed by the epilogue, without the `[M, N]` int32 intermediate between them.
-//!
 //! The W4A8 **tier** floor ([`W4A8_COMPUTE_CAP_FLOOR`], [`w4a8_tier_refusal`]) lives here too, so a
 //! plan-time tier selector and the loader share one definition.
 

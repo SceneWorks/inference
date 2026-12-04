@@ -10,7 +10,7 @@ pub static CONVROT_PREP_PATH: crate::fused_path::FusedKernelPath =
     crate::fused_path::FusedKernelPath::new("convrot_prep", "CANDLE_FUSED_CONVROT_PREP");
 
 /// The path record of the one-launch int8 GEMM with its epilogue
-/// ([`crate::int8_gemm::int8_gemm`]); the reference is the cuBLASLt int32 IGEMM, then the epilogue.
+/// ([`crate::int8_gemm`]); the reference is the cuBLASLt int32 IGEMM, then the epilogue.
 pub static CONVROT_GEMM_PATH: crate::fused_path::FusedKernelPath =
     crate::fused_path::FusedKernelPath::new("convrot_gemm", "CANDLE_FUSED_CONVROT_GEMM");
 
