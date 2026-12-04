@@ -252,9 +252,22 @@ update leaves the previous cache entry intact; changing actual base weights or p
 still invalidates it. Candle and MLX MOSS implement this interface by sharing frozen
 weight handles and replacing only custom residual factors and their execution receipts.
 
+An acceleration mode or an imported transformer is a different load, but most of it is the same
+files. `try_reconfigure_sources` lets the cache owner move a warm generator to such a load
+instead of dropping it. Candle MOSS runs the checks of a cold construction, then keeps the text
+encoder and the decoder when both loads seal the same content. It keeps the transformer when the
+new mode runs the same sealed shards at the same dtype, as Off, `turbo4_bf16` and `turbo8_bf16`
+do: the published LoRA is never merged, so it is dropped before conditioning and the next one is
+attached to the same base tensors. `unmerged_bf16` replaces base tensors, so it never shares its
+transformer. Everything kept is reported by `retained_weight_bytes` and stays part of the one
+cache entry. Staged loads, unsealed loads and edit requests keep nothing, and MLX MOSS does not
+implement this.
+
 Resolution, seed, prompt and sampler changes remain request state, outside load identity.
 Candle MOSS retains prepared per-mode metadata with the warm generator; cancellation and
 source mutation checks remain active. Metadata preparation reads only bounded safetensors
 headers inside the existing approved file-seal bracket, rather than hashing every weight
 payload again. Initial file acquisition uses the shared proven-digest memo/store; actual
-new weight materialization retains its owned-byte authentication.
+new weight materialization retains its owned-byte authentication. Candle hashes each chunk of a
+shard while it reads the next one. Shards are still read one at a time, because a second shard in
+flight would have to be charged as a second owned shard.

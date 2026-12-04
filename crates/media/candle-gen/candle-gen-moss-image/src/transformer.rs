@@ -88,6 +88,12 @@ impl LowRank {
             scale: f64::from(alpha[0]) / rank as f64,
         })
     }
+    fn bytes(&self) -> u64 {
+        [&self.down, &self.up]
+            .iter()
+            .map(|t| (t.elem_count() * t.dtype().size_in_bytes()) as u64)
+            .sum()
+    }
 }
 #[derive(Clone)]
 struct Linear {
@@ -900,6 +906,7 @@ impl Transformer {
         let mut preview = self.clone();
         let g = self.g;
         let mut keys = BTreeSet::new();
+        preview.attach_low_rank(lora)?;
         preview.time1 = Linear::load(
             replacements,
             "time_embedding.0",
@@ -927,7 +934,13 @@ impl Transformer {
                 Some(replacements.require(&format!("{prefix}.bias"))?),
             );
         }
-        for (i, block) in preview.layers.iter_mut().enumerate() {
+        preview.freeze_residuals(true);
+        Ok(preview)
+    }
+    /// Attach a published unmerged LoRA over the existing base handles. The base tensors are never
+    /// modified, so [`Self::detach_low_rank`] restores the ordinary graph exactly.
+    pub(crate) fn attach_low_rank(&mut self, lora: &Weights) -> Result<()> {
+        for (i, block) in self.layers.iter_mut().enumerate() {
             // Packed ordinary forwards omit the DMD residual, so use the shared DMD forward.
             block.projection_pack = None;
             for (name, linear) in [
@@ -947,8 +960,23 @@ impl Transformer {
                 )?);
             }
         }
-        preview.freeze_residuals(true);
-        Ok(preview)
+        Ok(())
+    }
+    /// Drop the published LoRA and how its delta is rounded, leaving the loaded base.
+    pub(crate) fn detach_low_rank(&mut self) {
+        for block in &mut self.layers {
+            for linear in [
+                &mut block.q,
+                &mut block.k,
+                &mut block.v,
+                &mut block.o,
+                &mut block.up_gate,
+                &mut block.down,
+            ] {
+                linear.low_rank = None;
+                linear.low_rank_in_base_dtype = false;
+            }
+        }
     }
     pub(crate) fn training_preparation_bytes(&self, inputs: &[(&Tensor, usize, usize)]) -> u64 {
         if !candle_gen::train::policy::cache_enabled() {
@@ -1061,8 +1089,13 @@ impl Transformer {
                 .map(|b| {
                     [&b.q, &b.k, &b.v, &b.o, &b.up_gate, &b.down]
                         .iter()
-                        .flat_map(|l| &l.residuals)
-                        .map(crate::adapters::Residual::bytes)
+                        .map(|l| {
+                            l.low_rank.as_ref().map_or(0, LowRank::bytes)
+                                + l.residuals
+                                    .iter()
+                                    .map(crate::adapters::Residual::bytes)
+                                    .sum::<u64>()
+                        })
                         .sum::<u64>()
                 })
                 .sum::<u64>()
@@ -1132,12 +1165,6 @@ impl Transformer {
         };
         for key in &keys {
             result.resident_bytes += w.materialized_bytes(key)?;
-        }
-        if let Some(adapter) = adapter {
-            for key in adapter.keys().filter(|k| !k.ends_with(".alpha")) {
-                let t = adapter.require(key)?;
-                result.resident_bytes += (t.elem_count() * t.dtype().size_in_bytes()) as u64;
-            }
         }
         // Derived RoPE bands are checkpoint-compatible but are reconstructed in source FP32.
         keys.insert("rope.bands".into());

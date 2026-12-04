@@ -849,6 +849,7 @@ fn cached_renderer_invalidates_on_adapter_replacement_or_removal() {
         candle_gen::lock_recover(&generator.state).renderer = Some(pipeline::Renderer {
             mode: MossImageAcceleration::Off,
             transformer: model,
+            backbone: None,
             dataspace: None,
             adapter_reports: vec![],
             dmd_report: None,

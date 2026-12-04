@@ -14,6 +14,24 @@ impl Generator for ReceiptGenerator {
     fn retained_weight_bytes(&self) -> Option<u64> {
         self.inner.retained_weight_bytes()
     }
+    fn supports_source_reconfiguration(&self) -> bool {
+        self.inner.supports_source_reconfiguration()
+    }
+    fn try_reconfigure_sources(&mut self, spec: &crate::LoadSpec) -> Result<bool> {
+        if !self.supports_source_reconfiguration() {
+            return Ok(false);
+        }
+        let scope = self.scope.for_reconfigured_load(spec)?;
+        // Guard the new sources before the provider changes. Every later execution checks them
+        // again, so no check may fail between the provider's move and the scope's.
+        scope.with_prepared(|| Ok(()))?;
+        let _activity = spec.load_activity_context().install();
+        let moved = scope.with(|| self.inner.try_reconfigure_sources(spec))?;
+        if moved {
+            self.scope = scope;
+        }
+        Ok(moved)
+    }
     fn video_plan_resident_weight_bytes(&self, plan: &crate::VideoRenderPlan) -> Option<u64> {
         self.inner.video_plan_resident_weight_bytes(plan)
     }

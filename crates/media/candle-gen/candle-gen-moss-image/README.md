@@ -28,8 +28,9 @@ fresh committed-memory snapshot, writes that demand into the normal
 the same selected-mode estimate against that admitted context. The separate
 `estimated_peak_bytes` returns the absolute structural bound. Warm credit is
 limited to actual retained provider weights and the committed snapshot; foreign
-allocations receive no credit. A mode change releases the old renderer before
-conditioning. These provider-specific estimators are public concrete methods;
+allocations receive no credit. Before conditioning, a mode change releases the old
+renderer, except a transformer base the new mode runs unchanged; its LoRA is always
+released. These provider-specific estimators are public concrete methods;
 the generic `Generator` trait still owns admission and generation.
 
 Resident reuse and synchronized sequential phase release are implemented.
