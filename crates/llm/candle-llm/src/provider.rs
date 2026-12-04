@@ -25,7 +25,7 @@ use core_llm::{
     SpeculativePlan, SpeculativeProposer, StopMatcher, StreamEvent as CoreEvent, TextLlm,
     TextLlmCapabilities, TextLlmDescriptor, TextLlmOutput, TextLlmRequest, ThinkingSegmenter,
     Tokenizer, ToolCallSegmenter, Usage, VideoRef, PREFIX_DOCUMENT_UNALIGNED,
-    PREFIX_PROPOSER_INCOMPATIBLE,
+    PREFIX_MULTIMODAL_BYPASS, PREFIX_PROPOSER_INCOMPATIBLE,
 };
 use serde_json::Value;
 
@@ -45,8 +45,9 @@ use crate::gguf::GgufCheckpoint;
 use crate::image::{Qwen35ImageProcessor, Qwen35Preprocess};
 use crate::models::gemma4_mm;
 use crate::models::{
-    CausalLm, Gemma4Layout, Gemma4Mm, Gemma4MmConfig, Qwen35Cache, Qwen35Config, Qwen35Model,
-    Qwen35Mtp, Qwen35VisionConfig, Qwen35VisionModel, VlmDecode,
+    BlockDraftIdentity, BlockDraftPrefixSnapshot, CausalLm, Gemma4Layout, Gemma4Mm, Gemma4MmConfig,
+    Qwen35Cache, Qwen35Config, Qwen35Model, Qwen35Mtp, Qwen35VisionConfig, Qwen35VisionModel,
+    VlmDecode,
 };
 use crate::primitives::attention::EAGER_ATTN_QUERY_CHUNK_SIZE;
 use crate::primitives::nn::input_ids;
@@ -642,8 +643,53 @@ struct Qwen35Vision {
     /// placeholder the processor expands to `frame_seqlen` copies. Only reachable when the loaded
     /// config carried a `video_token_id` (which also flips `supports_video` on).
     video_token_id: i32,
+    /// Optional `<|vision_start|>` delimiter token id used to anchor pre-vision text prefixes.
+    vision_start_token_id: Option<i32>,
     spatial_merge_size: i32,
     device: Device,
+}
+
+fn resolve_vision_start_token_id(
+    cfg_value: Option<&serde_json::Value>,
+    tokenizer: &Tokenizer,
+) -> Option<i32> {
+    cfg_value
+        .and_then(|v| v.get("vision_start_token_id"))
+        .and_then(|x| x.as_i64())
+        .map(|x| x as i32)
+        .or_else(|| {
+            tokenizer
+                .encode("<|vision_start|>", false)
+                .ok()
+                .filter(|ids| ids.len() == 1)
+                .and_then(|ids| i32::try_from(ids[0]).ok())
+        })
+}
+
+type SlicedMultimodalSuffix<'a> = (Tensor, [&'a [i32]; 3], &'a [bool]);
+
+fn slice_multimodal_suffix(
+    m: &MultimodalPrefill,
+    cursor: usize,
+) -> crate::error::Result<SlicedMultimodalSuffix<'_>> {
+    let total = m.expanded_ids.len();
+    let (t, h, w, _) = &m.positions;
+    let embeds = if cursor == 0 {
+        m.embeds.clone()
+    } else {
+        m.embeds.narrow(1, cursor, total.saturating_sub(cursor))?
+    };
+    let pos = [&t[cursor..], &h[cursor..], &w[cursor..]];
+    let mask = &m.visual_pos_mask[cursor..];
+    Ok((embeds, pos, mask))
+}
+
+fn prefix_path_for(
+    prefix_on: bool,
+    multimodal_without_prefix: bool,
+    gemma4_mm: bool,
+) -> (&'static str, Option<&'static str>) {
+    core_llm::prefix_path_before_lookup(prefix_on, multimodal_without_prefix || gemma4_mm)
 }
 
 impl Qwen35Vision {
@@ -1796,14 +1842,29 @@ impl LlamaProvider {
         )
     }
 
-    /// Peak request-time snapshot bytes needed to capture `boundary`.
-    fn boundary_snapshot_bytes(&self, boundary: PlannedBoundary, mtp: bool) -> Option<u64> {
-        match &self.model {
+    /// Peak request-time snapshot bytes needed to capture `boundary`, including optional co-cached
+    /// block-draft KV.
+    fn boundary_snapshot_bytes_for(
+        &self,
+        boundary: PlannedBoundary,
+        mtp: bool,
+        block_draft: bool,
+    ) -> Option<u64> {
+        let base = match &self.model {
             Decoder::Qwen35(_) => {
-                self.prefix_snapshot_bytes(boundary.position, Some(boundary.position), mtp)
+                self.prefix_snapshot_bytes(boundary.position, Some(boundary.position), mtp)?
             }
-            Decoder::Causal(_) => self.prefix_snapshot_bytes(boundary.position, None, false),
-        }
+            Decoder::Causal(_) => self.prefix_snapshot_bytes(boundary.position, None, false)?,
+        };
+        let draft = if block_draft && matches!(&self.model, Decoder::Qwen35(_)) {
+            self.block_draft
+                .as_ref()
+                .and_then(|bd| bd.model.snapshot_bytes_for_len(boundary.position))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        base.checked_add(draft)
     }
 
     /// An upper bound on the bytes of the prefix-cache snapshot a text request on the engine
@@ -2948,6 +3009,10 @@ impl LlamaProvider {
                 .get("video_token_id")
                 .and_then(|x| x.as_i64())
                 .map(|x| x as i32);
+            let vision_start_token_id = cfg_value
+                .get("vision_start_token_id")
+                .and_then(|x| x.as_i64())
+                .map(|x| x as i32);
             descriptor.capabilities.supports_vision = true;
             descriptor.capabilities.supports_video = video_token_id.is_some();
             Some(Qwen35Vision {
@@ -2957,6 +3022,7 @@ impl LlamaProvider {
                 // Fall back to the canonical Qwen3-VL id when absent so the field is always valid;
                 // `supports_video` already gates whether the video path is reachable.
                 video_token_id: video_token_id.unwrap_or(151656),
+                vision_start_token_id,
                 spatial_merge_size: vcfg.spatial_merge_size,
                 device: device.clone(),
             })
@@ -2989,6 +3055,12 @@ impl LlamaProvider {
         };
 
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+        let mut vision = vision;
+        if let Some(ref mut vis) = vision {
+            if vis.vision_start_token_id.is_none() {
+                vis.vision_start_token_id = resolve_vision_start_token_id(None, &tokenizer);
+            }
+        }
         let stop_tokens = eos_token_ids(dir);
         let (
             template,
@@ -3157,6 +3229,7 @@ impl LlamaProvider {
                 };
                 let image_token_id = one_token("<|image_pad|>")?;
                 let video_token_id = one_token("<|video_pad|>")?;
+                let vision_start_token_id = resolve_vision_start_token_id(None, &tokenizer);
                 descriptor.capabilities.supports_vision = true;
                 descriptor.capabilities.supports_video = true;
                 Some(Qwen35Vision {
@@ -3164,6 +3237,7 @@ impl LlamaProvider {
                     processor: Qwen35ImageProcessor::default(),
                     image_token_id,
                     video_token_id,
+                    vision_start_token_id,
                     spatial_merge_size: loaded.config.spatial_merge_size,
                     device: device.clone(),
                 })

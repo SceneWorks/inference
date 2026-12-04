@@ -602,8 +602,346 @@ impl BlockDraftContext {
         first.iter().chain(second)
     }
 
+    /// Resident byte footprint of this live draft context (preallocated circular ring when active,
+    /// else compact per-layer KV tensors).
+    pub fn resident_bytes(&self) -> u64 {
+        use crate::primitives::decode_cache::tensor_bytes;
+        let bytes = if let Some(ring) = &self.ring {
+            ring.keys
+                .iter()
+                .chain(&ring.values)
+                .map(tensor_bytes)
+                .sum::<usize>()
+                .saturating_add(tensor_bytes(&ring.state))
+                .saturating_add(tensor_bytes(&ring.rope_pos))
+        } else {
+            self.keys
+                .iter()
+                .chain(&self.values)
+                .map(tensor_bytes)
+                .sum::<usize>()
+        };
+        bytes as u64
+    }
+
+    /// Append synthetic chronological KV rows directly into a ring context for unit tests without
+    /// running any learned layer forward.
+    #[cfg(test)]
+    pub(crate) fn seed_ring_rows_for_test(
+        &mut self,
+        layer_keys: &[Tensor],
+        layer_values: &[Tensor],
+    ) -> Result<()> {
+        let ring = self
+            .ring
+            .as_mut()
+            .ok_or_else(|| Error::Msg("seed_ring_rows_for_test requires StaticRing".into()))?;
+        let n = layer_keys.first().map_or(0, |k| k.dim(2).unwrap_or(0));
+        if n == 0 {
+            return Ok(());
+        }
+        ring.stage_state(ring.appended, ring.state.device())?;
+        for (i, (k, v)) in layer_keys.iter().zip(layer_values).enumerate() {
+            let k = k.contiguous()?;
+            let v = v.contiguous()?;
+            write_ring_rows_at(&ring.keys[i], &k, &ring.state, 2)?;
+            write_ring_rows_at(&ring.values[i], &v, &ring.state, 2)?;
+        }
+        ring.appended += n;
+        ring.staged_state.set(None);
+        ring.invalidate_snapshot();
+        self.next += n as i32;
+        Ok(())
+    }
+
     fn layer(&self, i: usize) -> Option<(&Tensor, &Tensor)> {
         self.keys.get(i).zip(self.values.get(i))
+    }
+}
+
+/// Fingerprint of a loaded block draft so a prefix-cache entry never restores draft KV across a
+/// distinct draft config, precision, dtype, or weight set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockDraftIdentity {
+    format_tag: u8,
+    hidden_size: usize,
+    num_hidden_layers: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    head_dim: usize,
+    intermediate_size: usize,
+    sliding_window: Option<usize>,
+    rope_theta_bits: u32,
+    rms_norm_eps_bits: u32,
+    target_layer_ids: Vec<usize>,
+    block_size: usize,
+    head_topk: usize,
+    vocab_size: usize,
+    mask_token_id: i64,
+    precision_tag: Option<u8>,
+    dtype_tag: &'static str,
+    head_tag: u64,
+    weight_digest: u64,
+}
+
+impl std::hash::Hash for BlockDraftIdentity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.format_tag.hash(state);
+        self.hidden_size.hash(state);
+        self.num_hidden_layers.hash(state);
+        self.num_attention_heads.hash(state);
+        self.num_key_value_heads.hash(state);
+        self.head_dim.hash(state);
+        self.intermediate_size.hash(state);
+        self.sliding_window.hash(state);
+        self.rope_theta_bits.hash(state);
+        self.rms_norm_eps_bits.hash(state);
+        self.target_layer_ids.hash(state);
+        self.block_size.hash(state);
+        self.head_topk.hash(state);
+        self.vocab_size.hash(state);
+        self.mask_token_id.hash(state);
+        self.precision_tag.hash(state);
+        self.dtype_tag.hash(state);
+        self.head_tag.hash(state);
+        self.weight_digest.hash(state);
+    }
+}
+
+impl BlockDraftIdentity {
+    /// Synthetic distinct identity for non-inference prefix-cache isolation unit tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(tag: u64) -> Self {
+        Self {
+            format_tag: 1,
+            hidden_size: 64,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 16,
+            intermediate_size: 128,
+            sliding_window: Some(2048),
+            rope_theta_bits: 10000.0f32.to_bits(),
+            rms_norm_eps_bits: 1e-6f32.to_bits(),
+            target_layer_ids: vec![0, 1],
+            block_size: 8,
+            head_topk: 4,
+            vocab_size: 50,
+            mask_token_id: 49,
+            precision_tag: Some(8),
+            dtype_tag: "f32",
+            head_tag: 0,
+            weight_digest: tag,
+        }
+    }
+}
+
+fn fnv1a_mix(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+}
+
+fn hash_head(head: &BlockDraftHead) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    match *head {
+        BlockDraftHead::DSpine {
+            code_size,
+            bridge_rank,
+            bridge_eps,
+        } => {
+            fnv1a_mix(&mut h, &[1]);
+            fnv1a_mix(&mut h, &(code_size as u64).to_le_bytes());
+            fnv1a_mix(&mut h, &(bridge_rank as u64).to_le_bytes());
+            fnv1a_mix(&mut h, &bridge_eps.to_bits().to_le_bytes());
+        }
+        BlockDraftHead::DFlash2 {
+            conv_kernel_size,
+            conv_group_size,
+            selector_rank,
+            causal,
+            input_embedding_scale,
+            output_multiplier,
+            final_logit_softcapping,
+        } => {
+            fnv1a_mix(&mut h, &[2, u8::from(causal)]);
+            fnv1a_mix(&mut h, &(conv_kernel_size as u64).to_le_bytes());
+            fnv1a_mix(&mut h, &(conv_group_size as u64).to_le_bytes());
+            fnv1a_mix(&mut h, &(selector_rank as u64).to_le_bytes());
+            fnv1a_mix(&mut h, &input_embedding_scale.to_bits().to_le_bytes());
+            fnv1a_mix(&mut h, &output_multiplier.to_bits().to_le_bytes());
+            fnv1a_mix(
+                &mut h,
+                &final_logit_softcapping
+                    .map_or(u32::MAX, f32::to_bits)
+                    .to_le_bytes(),
+            );
+        }
+    }
+    h
+}
+
+fn dtype_tag(dtype: DType) -> &'static str {
+    match dtype {
+        DType::F32 => "f32",
+        DType::BF16 => "bf16",
+        DType::F16 => "f16",
+        DType::F64 => "f64",
+        _ => "other",
+    }
+}
+
+fn mix_tensor_sample(digest: &mut u64, t: &Tensor) {
+    const MAX_SAMPLE_ELEMS: usize = 64;
+    let dims = t.dims();
+    fnv1a_mix(digest, &(dims.len() as u64).to_le_bytes());
+    for &d in dims {
+        fnv1a_mix(digest, &(d as u64).to_le_bytes());
+    }
+    let take = t.elem_count().min(MAX_SAMPLE_ELEMS);
+    if take > 0 {
+        if let Ok(flat) = t.flatten_all() {
+            if let Ok(vals) = flat
+                .narrow(0, 0, take)
+                .and_then(|s| s.to_device(&Device::Cpu))
+                .and_then(|s| s.to_dtype(DType::F32))
+                .and_then(|s| s.to_vec1::<f32>())
+            {
+                for v in vals {
+                    fnv1a_mix(digest, &v.to_bits().to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+fn compute_block_draft_identity(
+    body: &DraftBody,
+    layers: &[&DraftLayer],
+    extra: &[&Tensor],
+) -> BlockDraftIdentity {
+    let mut digest = 0xcbf2_9ce4_8422_2325u64;
+    let fc_tag: u8 = match &body.fc {
+        Projection::Dense(_) => 0,
+        Projection::Quantized(_) => 1,
+        Projection::Prism(_) => 2,
+        Projection::Nvfp4(_) => 3,
+        Projection::Adapted(_) => 4,
+        Projection::Checkpoint(_, _) => 5,
+    };
+    fnv1a_mix(&mut digest, &[fc_tag]);
+    fnv1a_mix(
+        &mut digest,
+        &body.fc.resident_bytes().unwrap_or(0).to_le_bytes(),
+    );
+    if let Projection::Dense(linear) = &body.fc {
+        mix_tensor_sample(&mut digest, linear.weight());
+    }
+    mix_tensor_sample(&mut digest, &body.hidden_norm);
+    mix_tensor_sample(&mut digest, &body.norm);
+    if let Some(first) = layers.first() {
+        mix_tensor_sample(&mut digest, &first.k_norm);
+        fnv1a_mix(
+            &mut digest,
+            &first.k_proj.resident_bytes().unwrap_or(0).to_le_bytes(),
+        );
+    }
+    for &t in extra {
+        mix_tensor_sample(&mut digest, t);
+    }
+
+    let cfg = &body.cfg;
+    BlockDraftIdentity {
+        format_tag: match cfg.format {
+            BlockDraftFormat::DSpine => 1,
+            BlockDraftFormat::DFlash2 => 2,
+        },
+        hidden_size: cfg.hidden_size,
+        num_hidden_layers: cfg.num_hidden_layers,
+        num_attention_heads: cfg.num_attention_heads,
+        num_key_value_heads: cfg.num_key_value_heads,
+        head_dim: cfg.head_dim,
+        intermediate_size: cfg.intermediate_size,
+        sliding_window: cfg.sliding_window,
+        rope_theta_bits: cfg.rope_theta.to_bits(),
+        rms_norm_eps_bits: cfg.rms_norm_eps.to_bits(),
+        target_layer_ids: cfg.target_layer_ids.clone(),
+        block_size: cfg.block_size,
+        head_topk: cfg.head_topk,
+        vocab_size: cfg.vocab_size,
+        mask_token_id: cfg.mask_token_id,
+        precision_tag: body.precision.map(|p| match p {
+            BlockDraftPrecision::Q8 => 8,
+            BlockDraftPrecision::Q4 => 4,
+        }),
+        dtype_tag: dtype_tag(body.dtype),
+        head_tag: hash_head(&cfg.head),
+        weight_digest: digest,
+    }
+}
+
+/// Compact prefix-cache snapshot of a [`BlockDraftContext`]: contiguous chronological per-layer
+/// roped keys and values `[1, kv_heads, rows, head_dim]` (never a full `StaticRing` allocation or
+/// CUDA graph handle) plus `next` position and [`BlockDraftIdentity`] fingerprint.
+#[derive(Clone, Debug)]
+pub struct BlockDraftPrefixSnapshot {
+    /// Draft identity that produced this snapshot (prevents cross-model / precision collisions).
+    pub identity: BlockDraftIdentity,
+    /// Per-layer chronological keys `[1, kv_heads, rows, head_dim]`.
+    pub keys: Vec<Tensor>,
+    /// Per-layer chronological values `[1, kv_heads, rows, head_dim]`.
+    pub values: Vec<Tensor>,
+    /// Next sequence position past the snapshotted context (`reused_len`).
+    pub next: i32,
+}
+
+impl BlockDraftPrefixSnapshot {
+    /// Exact byte footprint of the compact stored key/value tensors.
+    pub fn bytes(&self) -> u64 {
+        use crate::primitives::decode_cache::tensor_bytes;
+        self.keys
+            .iter()
+            .chain(&self.values)
+            .map(tensor_bytes)
+            .sum::<usize>() as u64
+    }
+
+    /// Context rows stored in this snapshot.
+    pub fn rows(&self) -> usize {
+        self.keys.first().map_or(0, |k| k.dim(2).unwrap_or(0))
+    }
+
+    /// Target sequence offset aligned with this snapshot (`next_position == reused_len`).
+    pub fn next_position(&self) -> i32 {
+        self.next
+    }
+
+    /// Synthetic snapshot for non-inference prefix-cache accounting & isolation unit tests.
+    #[cfg(test)]
+    pub(crate) fn dummy_for_test(
+        identity: BlockDraftIdentity,
+        layers: usize,
+        kv_heads: usize,
+        rows: usize,
+        head_dim: usize,
+        next: i32,
+    ) -> Self {
+        let mut keys = Vec::with_capacity(layers);
+        let mut values = Vec::with_capacity(layers);
+        if rows > 0 {
+            let shape = (1, kv_heads, rows, head_dim);
+            for _ in 0..layers {
+                keys.push(Tensor::zeros(shape, DType::F32, &Device::Cpu).expect("dummy draft k"));
+                values.push(Tensor::zeros(shape, DType::F32, &Device::Cpu).expect("dummy draft v"));
+            }
+        }
+        Self {
+            identity,
+            keys,
+            values,
+            next,
+        }
     }
 }
 
@@ -990,6 +1328,7 @@ pub struct DSpineDraft {
     code_size: usize,
     bridge_rank: usize,
     bridge_eps: f64,
+    identity: std::sync::OnceLock<BlockDraftIdentity>,
 }
 
 /// One DSpine block forward's outputs: the final-normalized draft rows, and the last write's
@@ -1104,6 +1443,7 @@ impl DSpineDraft {
             code_size,
             bridge_rank,
             bridge_eps: f64::from(bridge_eps),
+            identity: std::sync::OnceLock::new(),
         })
     }
 
@@ -1374,6 +1714,7 @@ pub struct DFlash2Draft {
     embedding_scale: f32,
     output_multiplier: f32,
     softcap: Option<f32>,
+    identity: std::sync::OnceLock<BlockDraftIdentity>,
 }
 
 impl DFlash2Draft {
@@ -1440,6 +1781,7 @@ impl DFlash2Draft {
             embedding_scale: input_embedding_scale,
             output_multiplier,
             softcap: final_logit_softcapping,
+            identity: std::sync::OnceLock::new(),
         })
     }
 
@@ -1645,6 +1987,161 @@ impl BlockDraft {
     /// The load precision (`None`: dense).
     pub fn precision(&self) -> Option<BlockDraftPrecision> {
         self.body().precision
+    }
+
+    /// Fingerprint for prefix-cache compatibility checks (config, precision, dtype, and weights).
+    pub fn identity(&self) -> &BlockDraftIdentity {
+        match self {
+            Self::DSpine(d) => d.identity.get_or_init(|| {
+                let layers: Vec<&DraftLayer> = d.layers.iter().collect();
+                compute_block_draft_identity(
+                    &d.body,
+                    &layers,
+                    &[&d.bridge.read_weight, &d.bridge.codebook],
+                )
+            }),
+            Self::DFlash2(d) => d.identity.get_or_init(|| {
+                let layers: Vec<&DraftLayer> = d.layers.iter().map(|l| &l.body).collect();
+                compute_block_draft_identity(&d.body, &layers, &[&d.predecessor, &d.successor])
+            }),
+        }
+    }
+
+    /// Exact snapshot byte footprint for a context covering `len` positions (clamped to window).
+    pub fn snapshot_bytes_for_len(&self, len: usize) -> Option<u64> {
+        let body = self.body();
+        let cfg = &body.cfg;
+        let rows = cfg.context_rows().map_or(len, |w| len.min(w));
+        let elem = body.dtype.size_in_bytes() as u64;
+        (rows as u64)
+            .checked_mul(2)?
+            .checked_mul(cfg.num_hidden_layers as u64)?
+            .checked_mul(cfg.num_key_value_heads as u64)?
+            .checked_mul(cfg.head_dim as u64)?
+            .checked_mul(elem)
+    }
+
+    /// Copy compact chronological active context rows into a [`BlockDraftPrefixSnapshot`] (never
+    /// retaining a full `StaticRing` allocation or CUDA graph handles).
+    pub fn snapshot_context(&self, ctx: &BlockDraftContext) -> Result<BlockDraftPrefixSnapshot> {
+        let rows = ctx.rows();
+        if rows == 0 {
+            return Ok(BlockDraftPrefixSnapshot {
+                identity: self.identity().clone(),
+                keys: Vec::new(),
+                values: Vec::new(),
+                next: ctx.next,
+            });
+        }
+        let (raw_keys, raw_values): (Vec<Tensor>, Vec<Tensor>) = if let Some(ring) = &ctx.ring {
+            let materialized = ring.materialize_ring_tensors();
+            let layers = ring.keys.len();
+            (
+                materialized[..layers].to_vec(),
+                materialized[layers..].to_vec(),
+            )
+        } else {
+            (ctx.keys.clone(), ctx.values.clone())
+        };
+        let mut keys = Vec::with_capacity(raw_keys.len());
+        let mut values = Vec::with_capacity(raw_values.len());
+        for (k, v) in raw_keys.iter().zip(&raw_values) {
+            keys.push(k.force_contiguous()?);
+            values.push(v.force_contiguous()?);
+        }
+        Ok(BlockDraftPrefixSnapshot {
+            identity: self.identity().clone(),
+            keys,
+            values,
+            next: ctx.next,
+        })
+    }
+
+    /// Restore a live [`BlockDraftContext`] from a matching [`BlockDraftPrefixSnapshot`]. On CUDA
+    /// DFlash2, materializes cached chronological KV rows cleanly into a fresh `StaticRing` with
+    /// default graph state.
+    pub fn restore_context(&self, snap: &BlockDraftPrefixSnapshot) -> Result<BlockDraftContext> {
+        if snap.identity != *self.identity() {
+            return Err(Error::Msg(
+                "block draft prefix snapshot identity mismatch".into(),
+            ));
+        }
+        if snap.keys.len() != snap.values.len() {
+            return Err(Error::Msg(
+                "block draft prefix snapshot has mismatched key/value layer counts".into(),
+            ));
+        }
+        let body = self.body();
+        let expected_layers = body.cfg.num_hidden_layers;
+        if !snap.keys.is_empty() && snap.keys.len() != expected_layers {
+            return Err(Error::Msg(format!(
+                "block draft prefix snapshot has {} layers, expected {expected_layers}",
+                snap.keys.len()
+            )));
+        }
+        let mut ctx = self.new_context(snap.next);
+        if let Some(ring) = ctx.ring.as_mut() {
+            let rows = snap.rows();
+            let copy_rows = rows.min(ring.cap);
+            if copy_rows > 0 {
+                let start = rows - copy_rows;
+                ring.stage_state(0, &body.device)?;
+                for i in 0..expected_layers {
+                    let k = snap.keys[i]
+                        .narrow(2, start, copy_rows)?
+                        .to_dtype(body.dtype)?
+                        .to_device(&body.device)?
+                        .contiguous()?;
+                    let v = snap.values[i]
+                        .narrow(2, start, copy_rows)?
+                        .to_dtype(body.dtype)?
+                        .to_device(&body.device)?
+                        .contiguous()?;
+                    write_ring_rows_at(&ring.keys[i], &k, &ring.state, 2)?;
+                    write_ring_rows_at(&ring.values[i], &v, &ring.state, 2)?;
+                }
+                ring.appended = copy_rows;
+                ring.staged_state.set(None);
+                ring.invalidate_snapshot();
+            }
+            return Ok(ctx);
+        }
+        if snap.keys.is_empty() {
+            return Ok(ctx);
+        }
+        let keep = body.cfg.context_rows();
+        let rows = snap.rows();
+        let (start, take) = match keep {
+            Some(k) if rows > k => (rows - k, k),
+            _ => (0, rows),
+        };
+        let mut keys = Vec::with_capacity(expected_layers);
+        let mut values = Vec::with_capacity(expected_layers);
+        for (k, v) in snap.keys.iter().zip(&snap.values) {
+            let k = if start > 0 || !k.device().same_device(&body.device) || k.dtype() != body.dtype
+            {
+                k.narrow(2, start, take)?
+                    .to_dtype(body.dtype)?
+                    .to_device(&body.device)?
+                    .force_contiguous()?
+            } else {
+                k.clone()
+            };
+            let v = if start > 0 || !v.device().same_device(&body.device) || v.dtype() != body.dtype
+            {
+                v.narrow(2, start, take)?
+                    .to_dtype(body.dtype)?
+                    .to_device(&body.device)?
+                    .force_contiguous()?
+            } else {
+                v.clone()
+            };
+            keys.push(k);
+            values.push(v);
+        }
+        ctx.keys = keys;
+        ctx.values = values;
+        Ok(ctx)
     }
 
     /// Whether every projection (`fc` and each layer's) holds GGML blocks.

@@ -748,22 +748,46 @@ impl LlamaProvider {
                 )?)
             })
             .ok_or_else(|| CoreError::InvalidRequest("request memory estimate overflow".into()))?;
-        // The cross-turn prefix cache (sc-24437 / SW-F356) serves the engine's text routes. It
-        // keys on token ids, which cannot tell two images (or clips) behind the same placeholder
-        // ids apart — a multimodal prompt neither reads nor feeds it — and the reference loop is
-        // the parity oracle, which always prefills cold; the report names either.
+        // The cross-turn prefix cache (sc-24437 / SW-F356 / SW-7357) serves text routes and the
+        // pure-text pre-vision prefix strictly before the first `<|vision_start|>` / visual token
+        // on Qwen-VL multimodal prompts. Image-at-index-0, Gemma 4 multimodal, and the Reference
+        // loop bypass it and say so.
+        let raw_pre_vision_len =
+            if multimodal && !gemma4_mm_request && route != DecodeRoute::Reference {
+                self.vision.as_ref().map_or(0, |v| {
+                    let split = core_llm::pre_vision_split_point(
+                        &prompt_ids,
+                        v.vision_start_token_id,
+                        v.image_token_id,
+                        v.video_token_id,
+                    );
+                    if split > 0 && split < prompt_ids.len() {
+                        split
+                    } else {
+                        0
+                    }
+                })
+            } else {
+                0
+            };
+        let mm_prefix_candidate = multimodal && !gemma4_mm_request && raw_pre_vision_len > 0;
         let checkpoint_policy = req.prefix_checkpoints_or(self.prefix_checkpoints_default);
         let mut checkpoint_fallbacks: Vec<String> = Vec::new();
         let prefix_on = self.prefix_cache().budget_bytes() > 0;
-        let prefix_route = !multimodal && !gemma4_mm_request && route != DecodeRoute::Reference;
-        let (mut prefix_path, mut prefix_reason) =
-            match core_llm::prefix_path_before_lookup(prefix_on, multimodal || gemma4_mm_request) {
-                ("miss", _) if !prefix_route => (
-                    "bypassed",
-                    Some("the reference decode loop is the parity oracle and always prefills cold"),
-                ),
-                shared => shared,
-            };
+        let prefix_route = (!multimodal || mm_prefix_candidate)
+            && !gemma4_mm_request
+            && route != DecodeRoute::Reference;
+        let (mut prefix_path, mut prefix_reason) = match prefix_path_for(
+            prefix_on,
+            multimodal && raw_pre_vision_len == 0,
+            gemma4_mm_request,
+        ) {
+            ("miss", _) if !prefix_route => (
+                "bypassed",
+                Some("the reference decode loop is the parity oracle and always prefills cold"),
+            ),
+            shared => shared,
+        };
         if let Some(reason) = prefix_reason {
             checkpoint_fallbacks.push(reason.to_string());
         }
@@ -774,10 +798,41 @@ impl LlamaProvider {
                 ..
             }
         );
+        let use_block_draft = matches!(
+            route,
+            DecodeRoute::Engine {
+                proposer: ProposerKind::BlockDraft,
+                ..
+            }
+        ) && self.block_draft.is_some();
         let prefix_store = prefix_on && prefix_route;
+        let lookup_prompt: &[i32] = if mm_prefix_candidate {
+            core_llm::pre_vision_lookup_key(&prompt_ids, raw_pre_vision_len).unwrap_or(&prompt_ids)
+        } else {
+            &prompt_ids
+        };
+        let prefix_key: &[i32] = if mm_prefix_candidate {
+            &prompt_ids[..raw_pre_vision_len]
+        } else {
+            &prompt_ids
+        };
+        let effective_prompt_len = if mm_prefix_candidate {
+            raw_pre_vision_len + 1
+        } else {
+            prompt_ids.len()
+        };
         let boundary_candidates = if prefix_store {
-            let (cands, doc_unaligned) =
+            let (mut cands, mut doc_unaligned) =
                 self.resolve_boundary_candidates(messages, req, &prompt_ids, checkpoint_policy);
+            if mm_prefix_candidate {
+                cands.document = cands.document.filter(|&p| p <= raw_pre_vision_len);
+                if checkpoint_policy.document.is_some() && cands.document.is_none() {
+                    doc_unaligned = true;
+                }
+                cands.shared_root = cands.shared_root.filter(|&p| p < raw_pre_vision_len);
+                cands.prev_message = cands.prev_message.filter(|&p| p <= raw_pre_vision_len);
+                cands.conversation_end = Some(raw_pre_vision_len);
+            }
             if doc_unaligned {
                 checkpoint_fallbacks.push(PREFIX_DOCUMENT_UNALIGNED.to_string());
             }
@@ -792,30 +847,50 @@ impl LlamaProvider {
             Decoder::Causal(_) => PrefixReuse::AnyPrefix,
             Decoder::Qwen35(_) => PrefixReuse::WholeEntry,
         };
-        let build_plan = |prefix: &PrefixCache, reused: usize| {
+        let build_plan = |prefix: &PrefixCache, reused: usize, include_draft: bool| {
             let plan = core_llm::plan_prefix_boundaries_with_exact(
-                prompt_ids.len(),
+                effective_prompt_len,
                 reused,
                 reuse_mode,
                 checkpoint_policy,
                 boundary_candidates,
                 NearTailConfig::default(),
                 |pos| {
-                    pos <= prompt_ids.len()
-                        && prefix.contains_exact_for_adapter(adapter_key, &prompt_ids[..pos])
+                    pos <= prefix_key.len()
+                        && prefix.contains_exact_for_adapter(adapter_key, &prefix_key[..pos])
                 },
             );
             let mut items = Vec::with_capacity(plan.captures.len() + 1);
             for &b in &plan.captures {
-                let bytes = self.boundary_snapshot_bytes(b, prefix_mtp).ok_or_else(|| {
-                    CoreError::InvalidRequest("prefix snapshot estimate overflow".into())
-                })?;
+                let bytes = self
+                    .boundary_snapshot_bytes_for(b, prefix_mtp, include_draft)
+                    .ok_or_else(|| {
+                        CoreError::InvalidRequest("prefix snapshot estimate overflow".into())
+                    })?;
                 items.push((b, bytes));
             }
-            if reuse_mode == PrefixReuse::AnyPrefix && !prompt_ids.is_empty() {
+            let conv_pos = if mm_prefix_candidate {
+                raw_pre_vision_len
+            } else {
+                prompt_ids.len()
+            };
+            if reuse_mode == PrefixReuse::AnyPrefix
+                && !items
+                    .iter()
+                    .any(|(b, _)| b.kind == PrefixKind::Conversation || b.position == conv_pos)
+                && if mm_prefix_candidate {
+                    raw_pre_vision_len > reused
+                } else {
+                    !prompt_ids.is_empty()
+                }
+            {
                 let conv_bytes = self
                     .prefix_snapshot_bytes(
-                        prompt_ids.len().saturating_add(req.max_new_tokens as usize),
+                        if mm_prefix_candidate {
+                            raw_pre_vision_len
+                        } else {
+                            prompt_ids.len().saturating_add(req.max_new_tokens as usize)
+                        },
                         None,
                         false,
                     )
@@ -824,7 +899,7 @@ impl LlamaProvider {
                     })?;
                 items.push((
                     PlannedBoundary {
-                        position: prompt_ids.len(),
+                        position: conv_pos,
                         kind: PrefixKind::Conversation,
                         protected: false,
                     },
@@ -836,10 +911,22 @@ impl LlamaProvider {
         let available = request_available_memory(self.model.device())?;
         let (boundary_plan, planned_with_costs, planned_admission) = if prefix_store {
             let mut prefix = self.prefix_cache();
-            let hit = prefix.peek_match_for_adapter(adapter_key, &prompt_ids, prefix_mtp);
+            let hit = prefix.peek_match_for_adapter(adapter_key, lookup_prompt, prefix_mtp);
             let match_idx = hit.map(|(idx, _)| idx);
             let peeked_reused = hit.map_or(0, |(_, len)| len);
-            let (mut plan, mut items) = build_plan(&prefix, peeked_reused)?;
+            let budget = prefix.budget_bytes();
+            let include_draft_initial = if use_block_draft {
+                let (_, probe_items) = build_plan(&prefix, peeked_reused, true)?;
+                !probe_items.iter().any(|&(b, full_bytes)| {
+                    full_bytes > budget
+                        && self
+                            .boundary_snapshot_bytes_for(b, prefix_mtp, false)
+                            .is_some_and(|target_only| target_only <= budget)
+                })
+            } else {
+                false
+            };
+            let (mut plan, mut items) = build_plan(&prefix, peeked_reused, include_draft_initial)?;
             // Held prefix-cache entries are reclaimable memory (E7): a request that would not fit
             // evicts them least-recently-used first while pinning the matched hit entry against
             // optional snapshot eviction.
@@ -848,17 +935,18 @@ impl LlamaProvider {
                 &items,
                 available,
                 PrefixPlannedContext {
-                    prompt: Some(&prompt_ids),
+                    prompt: Some(lookup_prompt),
                     adapter_key,
                     keep_match: match_idx,
                     promote_reused: plan.promote_reused,
                     conversation_reuse: Some(reuse_mode),
                 },
             );
-            let after_hit = prefix.peek_match_for_adapter(adapter_key, &prompt_ids, prefix_mtp);
+            let after_hit = prefix.peek_match_for_adapter(adapter_key, lookup_prompt, prefix_mtp);
             let reused_after = after_hit.map_or(0, |(_, len)| len);
-            let final_adm = if reused_after < peeked_reused {
-                let (new_plan, new_items) = build_plan(&prefix, reused_after)?;
+            let mut final_adm = if reused_after < peeked_reused {
+                let (new_plan, new_items) =
+                    build_plan(&prefix, reused_after, include_draft_initial)?;
                 plan = new_plan;
                 items = new_items;
                 if !adm.admission.snapshot {
@@ -877,7 +965,7 @@ impl LlamaProvider {
                         &items,
                         adm.admission.available,
                         PrefixPlannedContext {
-                            prompt: Some(&prompt_ids),
+                            prompt: Some(lookup_prompt),
                             adapter_key,
                             keep_match: after_hit.map(|(idx, _)| idx),
                             promote_reused: plan.promote_reused,
@@ -892,6 +980,33 @@ impl LlamaProvider {
             } else {
                 adm
             };
+            if include_draft_initial
+                && (!final_adm.admission.snapshot || final_adm.kept.len() < items.len())
+            {
+                let (to_plan, to_items) = build_plan(&prefix, reused_after, false)?;
+                let target_adm = prefix.admit_planned_for(
+                    required,
+                    &to_items,
+                    final_adm.admission.available,
+                    PrefixPlannedContext {
+                        prompt: Some(lookup_prompt),
+                        adapter_key,
+                        keep_match: after_hit.map(|(idx, _)| idx),
+                        promote_reused: to_plan.promote_reused,
+                        conversation_reuse: Some(reuse_mode),
+                    },
+                );
+                if target_adm.admission.snapshot && target_adm.kept.len() >= final_adm.kept.len() {
+                    plan = to_plan;
+                    items = to_items;
+                    final_adm = PlannedAdmission {
+                        evicted_entries: final_adm
+                            .evicted_entries
+                            .saturating_add(target_adm.evicted_entries),
+                        ..target_adm
+                    };
+                }
+            }
             (plan, items, final_adm)
         } else {
             (
@@ -1219,10 +1334,11 @@ impl LlamaProvider {
                     };
                 let run = match &mm {
                     Some(m) => {
-                        // Multimodal: the fused-embedding / M-RoPE prefill is the caller's, into
-                        // the engine's own step cache; an MTP predictor is warmed from the same
-                        // fused rows; the continuation positions are shifted by `mrope_delta`
-                        // inside the cache.
+                        // Multimodal (Qwen-VL): reuse or prefill+capture any pure-text prefix
+                        // strictly before the first `<|vision_start|>` / visual token (when
+                        // M-RoPE positions and `visual_pos_mask` confirm standard 1-D text on
+                        // `0..pre_vision_len`), then prefill the visual+suffix slice
+                        // `[cursor..expanded_ids.len()]`.
                         let capacity = m.expanded_ids.len().saturating_add(config.max_new_tokens);
                         let mut cache = target
                             .new_cache_for(
@@ -1231,25 +1347,113 @@ impl LlamaProvider {
                             )
                             .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
                         let (t, h, w, delta) = &m.positions;
-                        let positions = [t.as_slice(), h.as_slice(), w.as_slice()];
+                        let mrope_ok = mm_prefix_candidate
+                            && core_llm::valid_pre_vision_mrope_prefix(
+                                raw_pre_vision_len,
+                                &m.expanded_ids,
+                                t,
+                                h,
+                                w,
+                                &m.visual_pos_mask,
+                            );
+                        if multimodal && mm_prefix_candidate && !mrope_ok && prefix_route {
+                            prefix_path = "bypassed";
+                            prefix_reason = Some(PREFIX_MULTIMODAL_BYPASS);
+                            checkpoint_telemetry.push_fallback(PREFIX_MULTIMODAL_BYPASS);
+                        }
+                        let mm_prefix_route = prefix_route && mrope_ok;
+                        let mm_keep_prefix = keep_prefix && mrope_ok;
+                        let mm_prefix_key: &[i32] = if mrope_ok {
+                            &m.expanded_ids[..raw_pre_vision_len]
+                        } else {
+                            &[]
+                        };
+                        let mm_lookup_prompt: &[i32] = if mrope_ok {
+                            core_llm::pre_vision_lookup_key(&m.expanded_ids, raw_pre_vision_len)
+                                .unwrap_or(&m.expanded_ids)
+                        } else {
+                            &m.expanded_ids
+                        };
+                        let Qwen35PreVisionStage {
+                            cursor,
+                            hidden: stage1_hidden,
+                            mtp: stage1_mtp,
+                            block_draft: stage1_draft,
+                            boundaries: mm_boundaries,
+                        } = self
+                            .prepare_qwen35_pre_vision_stage(
+                                stepper,
+                                &mut cache,
+                                adapter_key,
+                                mm_prefix_key,
+                                mm_lookup_prompt,
+                                speculative || block.is_some(),
+                                speculative,
+                                block.map(|b| b.model.identity()),
+                                mm_prefix_route,
+                                mm_keep_prefix,
+                                &kept_boundaries,
+                                &req.cancel,
+                                &mut prefix_hit,
+                                &mut prefix_path,
+                                &mut checkpoint_telemetry,
+                            )
+                            .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
+                        let mut mm_captured_mtp: Vec<crate::decode::MtpBoundary> = Vec::new();
+                        if let Some(head) = mtp_proposer.take() {
+                            if let Some(h1) = stage1_hidden.as_ref() {
+                                let cap_lens: Vec<usize> =
+                                    mm_boundaries.iter().map(Boundary::len).collect();
+                                let mut head =
+                                    head.resume_from(stage1_mtp).capture_at_many(&cap_lens);
+                                let (end_mtp, cap_mtp) = head
+                                    .warm_text_and_capture_end(mm_prefix_key, h1)
+                                    .map_err(to_core)?;
+                                mm_captured_mtp = cap_mtp;
+                                mtp_proposer = Some(head.resume_from(Some(end_mtp)));
+                            } else {
+                                mtp_proposer = Some(head.resume_from(stage1_mtp));
+                            }
+                        }
+                        let mut mm_captured_draft: Vec<BlockDraftPrefixSnapshot> = Vec::new();
+                        if let Some(bp) = block_proposer.take() {
+                            let resumed_draft = stage1_draft.as_ref().and_then(|snap| {
+                                block.and_then(|bd| bd.model.restore_context(snap).ok())
+                            });
+                            if let Some(h1) = stage1_hidden.as_ref() {
+                                let cap_lens: Vec<usize> =
+                                    mm_boundaries.iter().map(Boundary::len).collect();
+                                let mut bp =
+                                    bp.resume_from(resumed_draft).capture_at_many(&cap_lens);
+                                let (end_ctx, cap_draft) = bp
+                                    .warm_prefix_and_capture_end(mm_prefix_key, h1)
+                                    .map_err(to_core)?;
+                                mm_captured_draft = cap_draft;
+                                block_proposer = Some(bp.resume_from(Some(end_ctx)));
+                            } else {
+                                block_proposer = Some(bp.resume_from(resumed_draft));
+                            }
+                        }
+                        let (sfx_e, sfx_p, sfx_m) =
+                            slice_multimodal_suffix(m, cursor).map_err(to_core)?;
                         let (logits, hidden) = match &tapped {
                             // The block draft's context reads the tapped rows of the fused
-                            // prompt, under the MTP prefill's M-RoPE positions and DeepStack
-                            // fusion; its own positions count the sequence (`rope_delta`).
+                            // suffix, under M-RoPE positions and DeepStack fusion; its own
+                            // positions count the sequence (`rope_delta`).
                             Some(tapped) => target.prefill_tapped_from_embeds_deepstack(
-                                &m.embeds,
-                                positions,
+                                &sfx_e,
+                                sfx_p,
                                 &mut cache,
-                                &m.visual_pos_mask,
+                                sfx_m,
                                 &m.deepstack,
                                 &tapped.layers,
                                 tapped.keep,
                             ),
                             None => target.prefill_from_embeds_deepstack_with_hidden(
-                                &m.embeds,
-                                positions,
+                                &sfx_e,
+                                sfx_p,
                                 &mut cache,
-                                &m.visual_pos_mask,
+                                sfx_m,
                                 &m.deepstack,
                             ),
                         }
@@ -1260,7 +1464,7 @@ impl LlamaProvider {
                         }
                         if let Some(proposer) = mtp_proposer.as_mut() {
                             proposer
-                                .warm_multimodal(&m.embeds, &hidden, positions)
+                                .warm_multimodal(&sfx_e, &hidden, sfx_p)
                                 .map_err(to_core)?;
                         }
                         sync_device(target.device()).map_err(|e| to_core(e.into()))?;
@@ -1308,13 +1512,26 @@ impl LlamaProvider {
                         sync_device(target.device()).map_err(|e| to_core(e.into()))?;
                         phase_prefill = prefill;
                         phase_decode_started = decode_started;
+                        self.finalize_pre_vision_store(
+                            adapter_key,
+                            mm_prefix_key,
+                            run.output.finish_reason,
+                            mm_prefix_route,
+                            mm_keep_prefix,
+                            mm_boundaries,
+                            &mm_captured_mtp,
+                            &mm_captured_draft,
+                            boundary_plan.promote_reused,
+                            &mut checkpoint_telemetry,
+                        );
                         run
                     }
                     None => {
                         // Text: prefill on top of the longest prefix the cross-turn cache
                         // restores (sc-24437) — its snapshot at the conversation boundary taken
-                        // on the way — then the engine warms the proposer (an MTP head resumes
-                        // from the head state stored at the restored boundary) and decodes.
+                        // on the way — then the engine warms the proposer (an MTP head or
+                        // block draft resumes from state stored at the restored boundary) and
+                        // decodes.
                         sync_device(target.device()).map_err(|e| to_core(e.into()))?;
                         let prefill_started = generation_started;
                         let capacity = prompt_ids.len().saturating_add(config.max_new_tokens);
@@ -1326,11 +1543,12 @@ impl LlamaProvider {
                             .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
                         let restore_outcome = if prefix_on && prefix_route {
                             self.prefix_cache()
-                                .restore_with_diagnostic_for_adapter(
+                                .restore_with_diagnostic_for_adapter_with_draft(
                                     adapter_key,
                                     &mut cache,
                                     &prompt_ids,
                                     speculative,
+                                    block.map(|b| b.model.identity()),
                                 )
                                 .map_err(to_core)?
                         } else {
@@ -1368,6 +1586,17 @@ impl LlamaProvider {
                         if let Some(head) = mtp_proposer.take() {
                             mtp_proposer = Some(
                                 head.resume_from(prefilled.mtp)
+                                    .capture_at_many(&capture_lens),
+                            );
+                        }
+                        if let (Some(bd), Some(proposer)) = (block, block_proposer.take()) {
+                            let resumed_ctx = prefilled
+                                .block_draft
+                                .as_ref()
+                                .and_then(|snap| bd.model.restore_context(snap).ok());
+                            block_proposer = Some(
+                                proposer
+                                    .resume_from(resumed_ctx)
                                     .capture_at_many(&capture_lens),
                             );
                         }
@@ -1422,11 +1651,14 @@ impl LlamaProvider {
                         let captured = mtp_proposer
                             .as_mut()
                             .map_or_else(Vec::new, MtpProposer::take_captured_all);
+                        let captured_draft = block_proposer
+                            .as_mut()
+                            .map_or_else(Vec::new, BlockDraftProposer::take_captured_all);
                         if keep_prefix {
                             if let Err(e) = self.prefix_cache().record_checkpoint_store(
                                 &mut checkpoint_telemetry,
                                 |prefix| {
-                                    prefix.store_checkpoints_for_adapter(
+                                    prefix.store_checkpoints_for_adapter_with_draft(
                                         adapter_key,
                                         &prompt_ids,
                                         &[],
@@ -1435,6 +1667,7 @@ impl LlamaProvider {
                                         &kept_boundaries,
                                         snapshots,
                                         &captured,
+                                        &captured_draft,
                                         boundary_plan.promote_reused,
                                     )
                                 },
@@ -1530,13 +1763,12 @@ impl LlamaProvider {
                 };
                 let run = match (&mm, &g4) {
                     (Some(m), _) => {
-                        // Qwen3-VL multimodal (sc-24446): the DeepStack / interleaved-M-RoPE
-                        // prefill fills the engine's own step cache (the reference prefill's
-                        // stack, `CausalLm::step_prefill_mrope_deepstack`), then the cache shifts
-                        // the continuation's text positions by `mrope_delta` — on the host and the
-                        // device-positions step alike — and the engine decodes with the plan's
-                        // proposer over the image-expanded history, as on the hybrid. Admission
-                        // above priced the expanded prompt from the visual geometry.
+                        // Qwen3-VL multimodal (sc-24446 / SW-7357): reuse or store the pure-text
+                        // pre-vision prefix strictly before the first `<|vision_start|>` / visual
+                        // token (verified M-RoPE sequential invariance and `!visual_pos_mask`),
+                        // run the DeepStack / interleaved-M-RoPE prefill over `[reused..]` into the
+                        // engine's step cache, shift continuation positions by `mrope_delta`, and
+                        // snapshot the pure-text boundaries post-decode (`AnyPrefix`).
                         let capacity = m.expanded_ids.len().saturating_add(config.max_new_tokens);
                         let mut cache = model
                             .new_cache_for(
@@ -1545,12 +1777,64 @@ impl LlamaProvider {
                             )
                             .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
                         let (t, h, w, delta) = &m.positions;
+                        let mrope_ok = mm_prefix_candidate
+                            && core_llm::valid_pre_vision_mrope_prefix(
+                                raw_pre_vision_len,
+                                &m.expanded_ids,
+                                t,
+                                h,
+                                w,
+                                &m.visual_pos_mask,
+                            );
+                        if multimodal && mm_prefix_candidate && !mrope_ok && prefix_route {
+                            prefix_path = "bypassed";
+                            prefix_reason = Some(PREFIX_MULTIMODAL_BYPASS);
+                            checkpoint_telemetry.push_fallback(PREFIX_MULTIMODAL_BYPASS);
+                        }
+                        let mm_prefix_route = prefix_route && mrope_ok;
+                        let mm_keep_prefix = keep_prefix && mrope_ok;
+                        let mm_prefix_key: &[i32] = if mrope_ok {
+                            &m.expanded_ids[..raw_pre_vision_len]
+                        } else {
+                            &[]
+                        };
+                        let mm_lookup_prompt: &[i32] = if mrope_ok {
+                            core_llm::pre_vision_lookup_key(&m.expanded_ids, raw_pre_vision_len)
+                                .unwrap_or(&m.expanded_ids)
+                        } else {
+                            &m.expanded_ids
+                        };
+                        if mm_prefix_route {
+                            let restore_outcome = self
+                                .prefix_cache()
+                                .restore_with_diagnostic_for_adapter(
+                                    adapter_key,
+                                    &mut cache,
+                                    mm_lookup_prompt,
+                                    false,
+                                )
+                                .map_err(to_core)?;
+                            checkpoint_telemetry.restore_time = restore_outcome.restore_time;
+                            if restore_outcome.proposer_skipped_longer {
+                                checkpoint_telemetry.push_fallback(PREFIX_PROPOSER_INCOMPATIBLE);
+                            }
+                            checkpoint_telemetry.matched_kind = restore_outcome
+                                .restored
+                                .as_ref()
+                                .map(|r| r.kind.label().to_string());
+                            prefix_hit = restore_outcome.restored.as_ref().map_or(0, |r| r.reused);
+                            if prefix_hit > 0 {
+                                prefix_path = "hit";
+                            }
+                        }
+                        let (sfx_e, sfx_p, sfx_m) =
+                            slice_multimodal_suffix(m, prefix_hit).map_err(to_core)?;
                         let logits = model
                             .step_prefill_mrope_deepstack(
-                                &m.embeds,
-                                [t.as_slice(), h.as_slice(), w.as_slice()],
+                                &sfx_e,
+                                sfx_p,
                                 &mut cache,
-                                &m.visual_pos_mask,
+                                sfx_m,
                                 &m.deepstack,
                             )
                             .map_err(to_core)?;
@@ -1584,6 +1868,68 @@ impl LlamaProvider {
                         sync_device(model.device()).map_err(|e| to_core(e.into()))?;
                         phase_prefill = prefill;
                         phase_decode_started = decode_started;
+                        if mm_keep_prefix && run.output.finish_reason != FinishReason::Cancelled {
+                            let cap_started = std::time::Instant::now();
+                            let cache_positions = crate::decode::PrefixSnapshot::positions(&cache);
+                            let mut boundaries = Vec::new();
+                            let mut store_err: Option<crate::Error> = None;
+                            for &pb in &kept_boundaries {
+                                if pb.position > 0
+                                    && pb.position <= raw_pre_vision_len
+                                    && pb.position <= cache_positions
+                                {
+                                    match crate::decode::PrefixSnapshot::snapshot(
+                                        &cache,
+                                        pb.position,
+                                    ) {
+                                        Ok(entry) => boundaries.push(Boundary::new(
+                                            pb.position,
+                                            entry,
+                                            pb.kind,
+                                            pb.protected,
+                                        )),
+                                        Err(e) => {
+                                            store_err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(e) = store_err {
+                                let reason = prefix_store_reason(&e);
+                                prefix_reason = Some(reason);
+                                checkpoint_telemetry.push_fallback(reason);
+                            } else {
+                                if !boundaries.is_empty() {
+                                    checkpoint_telemetry.capture_time = cap_started.elapsed();
+                                }
+                                self.finalize_pre_vision_store(
+                                    adapter_key,
+                                    mm_prefix_key,
+                                    run.output.finish_reason,
+                                    mm_prefix_route,
+                                    mm_keep_prefix,
+                                    boundaries,
+                                    &[],
+                                    &[],
+                                    boundary_plan.promote_reused,
+                                    &mut checkpoint_telemetry,
+                                );
+                            }
+                        } else {
+                            self.finalize_pre_vision_store(
+                                adapter_key,
+                                mm_prefix_key,
+                                run.output.finish_reason,
+                                mm_prefix_route,
+                                mm_keep_prefix,
+                                Vec::new(),
+                                &[],
+                                &[],
+                                boundary_plan.promote_reused,
+                                &mut checkpoint_telemetry,
+                            );
+                        }
                         run
                     }
                     (None, Some(m)) => {
@@ -2067,9 +2413,160 @@ impl LlamaProvider {
             self.load_record.target_quantization(),
         ))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_qwen35_pre_vision_stage<M>(
+        &self,
+        stepper: &M,
+        cache: &mut Qwen35Cache,
+        adapter_key: Option<&str>,
+        prefix_key: &[i32],
+        lookup_prompt: &[i32],
+        want_hidden: bool,
+        mtp: bool,
+        block_draft_id: Option<&BlockDraftIdentity>,
+        prefix_route: bool,
+        keep_prefix: bool,
+        kept_boundaries: &[PlannedBoundary],
+        cancel: &crate::decode::CancelFlag,
+        prefix_hit: &mut usize,
+        prefix_path: &mut &'static str,
+        checkpoint_telemetry: &mut CheckpointTelemetry,
+    ) -> crate::error::Result<Qwen35PreVisionStage>
+    where
+        M: StepModel<Cache = Qwen35Cache> + ?Sized,
+    {
+        let restore_outcome = if prefix_route {
+            self.prefix_cache()
+                .restore_with_diagnostic_for_adapter_with_draft(
+                    adapter_key,
+                    cache,
+                    lookup_prompt,
+                    mtp,
+                    block_draft_id,
+                )?
+        } else {
+            PrefixRestoreOutcome {
+                restored: None,
+                proposer_skipped_longer: false,
+                restore_time: Duration::ZERO,
+            }
+        };
+        checkpoint_telemetry.restore_time = restore_outcome.restore_time;
+        if restore_outcome.proposer_skipped_longer {
+            checkpoint_telemetry.push_fallback(PREFIX_PROPOSER_INCOMPATIBLE);
+        }
+        checkpoint_telemetry.matched_kind = restore_outcome
+            .restored
+            .as_ref()
+            .map(|r| r.kind.label().to_string());
+        let reused = restore_outcome.restored.as_ref().map_or(0, |r| r.reused);
+        *prefix_hit = reused;
+        if reused > 0 {
+            *prefix_path = "hit";
+        }
+        let pre_vision_len = prefix_key.len();
+        if keep_prefix && reused < pre_vision_len && !kept_boundaries.is_empty() {
+            let out = prefill_restored_with_plan(
+                stepper,
+                cache,
+                restore_outcome,
+                prefix_key,
+                kept_boundaries,
+                want_hidden,
+                cancel,
+            )?;
+            checkpoint_telemetry.capture_time = out.capture_time;
+            let mut boundaries = out.boundaries;
+            if let Some(end_b) = kept_boundaries
+                .iter()
+                .find(|b| b.position == pre_vision_len)
+            {
+                if let Ok(entry) = crate::decode::PrefixSnapshot::snapshot(cache, end_b.position) {
+                    boundaries.push(Boundary::new(
+                        end_b.position,
+                        entry,
+                        end_b.kind,
+                        end_b.protected,
+                    ));
+                }
+            }
+            Ok(Qwen35PreVisionStage {
+                cursor: pre_vision_len,
+                hidden: out.hidden,
+                mtp: out.mtp,
+                block_draft: out.block_draft,
+                boundaries,
+            })
+        } else {
+            let (mtp_b, draft_b) = match restore_outcome.restored {
+                Some(r) => (r.mtp, r.block_draft),
+                None => (None, None),
+            };
+            Ok(Qwen35PreVisionStage {
+                cursor: reused,
+                hidden: None,
+                mtp: mtp_b,
+                block_draft: draft_b,
+                boundaries: Vec::new(),
+            })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_pre_vision_store(
+        &self,
+        adapter_key: Option<&str>,
+        prefix_key: &[i32],
+        finish_reason: FinishReason,
+        prefix_route: bool,
+        keep_prefix: bool,
+        boundaries: Vec<Boundary>,
+        mtp_captured: &[crate::decode::MtpBoundary],
+        draft_captured: &[BlockDraftPrefixSnapshot],
+        promote_reused: Option<PlannedBoundary>,
+        checkpoint_telemetry: &mut CheckpointTelemetry,
+    ) {
+        if keep_prefix && (!boundaries.is_empty() || finish_reason == FinishReason::Cancelled) {
+            let store_out = self
+                .prefix_cache()
+                .store_boundary_snapshots_for_adapter_with_draft(
+                    adapter_key,
+                    prefix_key,
+                    finish_reason,
+                    boundaries,
+                    mtp_captured,
+                    draft_captured,
+                    promote_reused,
+                );
+            checkpoint_telemetry.record_store(store_out);
+        } else if let Some(pb) = promote_reused {
+            if prefix_route
+                && finish_reason != FinishReason::Cancelled
+                && pb.position <= prefix_key.len()
+            {
+                let _ = self
+                    .prefix_cache()
+                    .promote_protected_counting_evictions_for_adapter(
+                        adapter_key,
+                        &prefix_key[..pb.position],
+                        pb.kind,
+                        &mut checkpoint_telemetry.evicted_entries,
+                    );
+            }
+        }
+    }
 }
 
 const BATCH_BLOCK_SIZE: usize = 16;
+
+struct Qwen35PreVisionStage {
+    cursor: usize,
+    hidden: Option<Tensor>,
+    mtp: Option<crate::decode::MtpBoundary>,
+    block_draft: Option<BlockDraftPrefixSnapshot>,
+    boundaries: Vec<Boundary>,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct BatchExecutionMeta {

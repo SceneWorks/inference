@@ -32,11 +32,13 @@ use mlx_rs::{Array, Dtype};
 use core_llm::{build_lattice_tree, DraftLattice, DraftTree, ProposerKind};
 
 use crate::decode::engine::{
-    CheckpointRingRollback, DraftSampler, Drafts, LogitsScope, Proposal, ProposeContext, Proposer,
-    SpeculativeTarget, TargetOutput, TreeInputs,
+    seq_rows, CheckpointRingRollback, DraftSampler, Drafts, LogitsScope, Proposal, ProposeContext,
+    Proposer, SpeculativeTarget, TargetOutput, TreeInputs,
 };
 use crate::error::{Error, Result};
-use crate::models::{BlockDraft, BlockDraftContext, Qwen35Cache, Qwen35Model};
+use crate::models::{
+    BlockDraft, BlockDraftContext, BlockDraftPrefixSnapshot, Qwen35Cache, Qwen35Model,
+};
 use crate::primitives::input_ids;
 use crate::primitives::projection::Projection;
 
@@ -177,6 +179,9 @@ pub struct BlockDraftProposer<'d> {
     /// Optional quantized draft-only shadow `lm_head` for dense BF16 targets (SW-7353 AC2).
     shadow: Option<&'d Projection>,
     context: Option<BlockDraftContext>,
+    resume: Option<BlockDraftContext>,
+    capture_at: Vec<usize>,
+    captured: Vec<BlockDraftPrefixSnapshot>,
     /// The last proposal's per-row candidates (top-`K` ids of each draft row, ascending; DFlash2's
     /// selector candidates) — what a tree verifier takes in place of the single chain (SW-7196).
     candidates: Vec<Vec<i32>>,
@@ -194,10 +199,122 @@ impl<'d> BlockDraftProposer<'d> {
             draft,
             shadow: None,
             context: None,
+            resume: None,
+            capture_at: Vec::new(),
+            captured: Vec::new(),
             candidates: Vec::new(),
             table: Vec::new(),
             draft_forwards: 0,
         }
+    }
+
+    /// Seed the next [`warm`](Proposer::warm) from a cached prefix draft context whose
+    /// `next_position()` matches the start of the newly prefilled suffix.
+    pub fn resume_from(mut self, context: Option<BlockDraftContext>) -> Self {
+        self.resume = context;
+        self
+    }
+
+    /// Capture compact prefix-cache snapshots at each prompt position in `lens` strictly inside
+    /// the warmed span during the next [`warm`](Proposer::warm).
+    pub fn capture_at_many(mut self, lens: &[usize]) -> Self {
+        self.capture_at = lens.to_vec();
+        self
+    }
+
+    /// Take all snapshots captured during warm-up.
+    pub fn take_captured_all(&mut self) -> Vec<BlockDraftPrefixSnapshot> {
+        std::mem::take(&mut self.captured)
+    }
+
+    /// Warm a leading pure-text span `prompt` (with `hidden` covering the newly prefilled tail)
+    /// while capturing any inner `self.capture_at` boundaries plus the endpoint snapshot at
+    /// `prompt.len()` when complete, returning `(live_context_at_end, captured_snapshots)`.
+    pub(crate) fn warm_prefix_and_capture_end(
+        &mut self,
+        target: &TappedQwen35<'_>,
+        prompt: &[i32],
+        hidden: &Array,
+    ) -> Result<(BlockDraftContext, Vec<BlockDraftPrefixSnapshot>)> {
+        self.warm_inner(target, prompt, Some(hidden), true)?;
+        let ctx = self.context.take().ok_or_else(|| {
+            Error::Msg("BlockDraftProposer: missing context after prefix warm".into())
+        })?;
+        let captured = self.take_captured_all();
+        Ok((ctx, captured))
+    }
+
+    fn warm_inner(
+        &mut self,
+        _: &TappedQwen35<'_>,
+        prompt: &[i32],
+        prompt_hidden: Option<&Array>,
+        capture_end: bool,
+    ) -> Result<Option<Array>> {
+        let hidden = prompt_hidden.ok_or_else(|| {
+            Error::Msg("BlockDraftProposer: the target returned no tapped prompt rows".into())
+        })?;
+        let rows = hidden.shape()[1] as usize;
+        let hidden_start = prompt.len().checked_sub(rows).ok_or_else(|| {
+            Error::Msg(format!(
+                "BlockDraftProposer: {rows} tapped rows for a {}-token prompt",
+                prompt.len()
+            ))
+        })?;
+        let (mut context, complete_history) = match self.resume.take() {
+            Some(ctx) if ctx.next_position() as usize == hidden_start => (ctx, true),
+            _ => (
+                self.draft.new_context(hidden_start as i32),
+                hidden_start == 0,
+            ),
+        };
+        let keep = self.draft.config().context_rows();
+        let can_capture_at = |len: usize| {
+            complete_history || keep.is_some_and(|k| len.saturating_sub(k) >= hidden_start)
+        };
+        self.captured.clear();
+        let mut splits: Vec<usize> = std::mem::take(&mut self.capture_at)
+            .into_iter()
+            .filter(|&b| b > hidden_start && b < prompt.len())
+            .collect();
+        splits.sort_unstable();
+        splits.dedup();
+
+        let mut cursor = hidden_start;
+        for b_len in splits {
+            if b_len > cursor {
+                let slice = seq_rows(
+                    hidden,
+                    (cursor - hidden_start) as i32,
+                    (b_len - cursor) as i32,
+                )?;
+                self.draft.append_context(&mut context, &slice)?;
+                cursor = b_len;
+            }
+            if can_capture_at(b_len) {
+                self.captured.push(self.draft.snapshot_context(&context)?);
+            }
+        }
+        if prompt.len() > cursor {
+            let tail = if cursor == hidden_start {
+                hidden.clone()
+            } else {
+                seq_rows(
+                    hidden,
+                    (cursor - hidden_start) as i32,
+                    (prompt.len() - cursor) as i32,
+                )?
+            };
+            self.draft.append_context(&mut context, &tail)?;
+        }
+        if capture_end && can_capture_at(prompt.len()) {
+            self.captured.push(self.draft.snapshot_context(&context)?);
+        }
+        let sync = context.arrays().next().cloned();
+        self.context = Some(context);
+        self.candidates.clear();
+        self.table.clear();
+        Ok(sync)
     }
 
     /// Use a quantized draft-only shadow `lm_head` when scoring draft proposals on a dense BF16
@@ -322,29 +439,11 @@ impl Proposer<TappedQwen35<'_>> for BlockDraftProposer<'_> {
 
     fn warm(
         &mut self,
-        _: &TappedQwen35<'_>,
+        target: &TappedQwen35<'_>,
         prompt: &[i32],
         prompt_hidden: Option<&Array>,
     ) -> Result<Option<Array>> {
-        let hidden = prompt_hidden.ok_or_else(|| {
-            Error::Msg("BlockDraftProposer: the target returned no tapped prompt rows".into())
-        })?;
-        // The rows are the prompt's last ones: the window's tail of a long prompt, or the suffix
-        // past a prefix-cache hit.
-        let rows = hidden.shape()[1] as usize;
-        let start = prompt.len().checked_sub(rows).ok_or_else(|| {
-            Error::Msg(format!(
-                "BlockDraftProposer: {rows} tapped rows for a {}-token prompt",
-                prompt.len()
-            ))
-        })?;
-        let mut context = self.draft.new_context(start as i32);
-        self.draft.append_context(&mut context, hidden)?;
-        let sync = context.arrays().next().cloned();
-        self.context = Some(context);
-        self.candidates.clear();
-        self.table.clear();
-        Ok(sync)
+        self.warm_inner(target, prompt, prompt_hidden, false)
     }
 
     fn propose(

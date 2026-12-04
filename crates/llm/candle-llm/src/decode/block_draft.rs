@@ -41,7 +41,9 @@ use crate::decode::engine::{DraftSampler, Drafts, Proposal, ProposeContext, Prop
 use crate::decode::step::{StepModel, StepOutput, StepRequest, TreeOutput, TreeVerify};
 use crate::error::{Error, Result};
 use crate::models::block_draft::{DraftShadowHead, TargetHead};
-use crate::models::{BlockDraft, BlockDraftContext, Qwen35Cache, Qwen35Model};
+use crate::models::{
+    BlockDraft, BlockDraftContext, BlockDraftPrefixSnapshot, Qwen35Cache, Qwen35Model,
+};
 use crate::primitives::attention::AttnFormulation;
 use crate::primitives::input_ids;
 
@@ -135,6 +137,9 @@ pub struct BlockDraftProposer<'d> {
     target: &'d Qwen35Model,
     shadow: Option<&'d DraftShadowHead>,
     context: Option<BlockDraftContext>,
+    resume: Option<BlockDraftContext>,
+    capture_at: Vec<usize>,
+    captured: Vec<BlockDraftPrefixSnapshot>,
     /// The last proposal's per-row candidates (top-`K` ids of each scored draft row, ascending).
     candidates: Vec<Vec<i32>>,
     /// The last proposal's `[rows, K, K]` score table, row-major: row `i`'s candidates scored for
@@ -155,11 +160,112 @@ impl<'d> BlockDraftProposer<'d> {
             target,
             shadow: None,
             context: None,
+            resume: None,
+            capture_at: Vec::new(),
+            captured: Vec::new(),
             candidates: Vec::new(),
             table: Vec::new(),
             rope_delta: 0,
             draft_forwards: 0,
         }
+    }
+
+    /// Seed the next [`warm`](Proposer::warm) from a cached prefix draft context whose
+    /// `next_position()` matches the start of the newly prefilled suffix.
+    pub fn resume_from(mut self, context: Option<BlockDraftContext>) -> Self {
+        self.resume = context;
+        self
+    }
+
+    /// Capture compact prefix-cache snapshots at each prompt position in `lens` strictly inside
+    /// the warmed span during the next [`warm`](Proposer::warm).
+    pub fn capture_at_many(mut self, lens: &[usize]) -> Self {
+        self.capture_at = lens.to_vec();
+        self
+    }
+
+    /// Take all snapshots captured during warm-up.
+    pub fn take_captured_all(&mut self) -> Vec<BlockDraftPrefixSnapshot> {
+        std::mem::take(&mut self.captured)
+    }
+
+    /// Warm a leading pure-text span `prompt` (with `hidden` covering the newly prefilled tail)
+    /// while capturing any inner `self.capture_at` boundaries plus the endpoint snapshot at
+    /// `prompt.len()` when complete, returning `(live_context_at_end, captured_snapshots)`.
+    pub(crate) fn warm_prefix_and_capture_end(
+        &mut self,
+        prompt: &[i32],
+        prompt_hidden: &Tensor,
+    ) -> Result<(BlockDraftContext, Vec<BlockDraftPrefixSnapshot>)> {
+        self.warm_inner(prompt, Some(prompt_hidden), true)?;
+        let ctx = self.context.take().ok_or_else(|| {
+            Error::Msg("BlockDraftProposer: missing context after prefix warm".into())
+        })?;
+        let captured = self.take_captured_all();
+        Ok((ctx, captured))
+    }
+
+    fn warm_inner(
+        &mut self,
+        prompt: &[i32],
+        prompt_hidden: Option<&Tensor>,
+        capture_end: bool,
+    ) -> Result<()> {
+        let hidden = prompt_hidden.ok_or_else(|| {
+            Error::Msg("BlockDraftProposer: the target returned no tapped prompt rows".into())
+        })?;
+        let rows = hidden.dim(1)?;
+        let hidden_start = prompt.len().checked_sub(rows).ok_or_else(|| {
+            Error::Msg(format!(
+                "BlockDraftProposer: {rows} tapped rows for a {}-token prompt",
+                prompt.len()
+            ))
+        })?;
+        let (mut context, complete_history) = match self.resume.take() {
+            Some(ctx) if ctx.next_position() as usize == hidden_start => (ctx, true),
+            _ => (
+                self.draft.new_context(hidden_start as i32),
+                hidden_start == 0,
+            ),
+        };
+        let keep = self.draft.config().context_rows();
+        let can_capture_at = |len: usize| {
+            complete_history || keep.is_some_and(|k| len.saturating_sub(k) >= hidden_start)
+        };
+        self.captured.clear();
+        let mut splits: Vec<usize> = std::mem::take(&mut self.capture_at)
+            .into_iter()
+            .filter(|&b| b > hidden_start && b < prompt.len())
+            .collect();
+        splits.sort_unstable();
+        splits.dedup();
+
+        let mut cursor = hidden_start;
+        for b_len in splits {
+            if b_len > cursor {
+                let slice = hidden.narrow(1, cursor - hidden_start, b_len - cursor)?;
+                self.draft.append_context(&mut context, &slice)?;
+                cursor = b_len;
+            }
+            if can_capture_at(b_len) {
+                self.captured.push(self.draft.snapshot_context(&context)?);
+            }
+        }
+        if prompt.len() > cursor {
+            let tail = if cursor == hidden_start {
+                hidden.clone()
+            } else {
+                hidden.narrow(1, cursor - hidden_start, prompt.len() - cursor)?
+            };
+            self.draft.append_context(&mut context, &tail)?;
+        }
+        if capture_end && can_capture_at(prompt.len()) {
+            self.captured.push(self.draft.snapshot_context(&context)?);
+        }
+        self.context = Some(context);
+        self.candidates.clear();
+        self.table.clear();
+        Ok(())
     }
 
     /// Attach a draft-only quantized shadow `lm_head` used solely for draft proposal scoring; target
@@ -288,24 +394,7 @@ impl Proposer for BlockDraftProposer<'_> {
     }
 
     fn warm(&mut self, prompt: &[i32], prompt_hidden: Option<&Tensor>) -> Result<()> {
-        let hidden = prompt_hidden.ok_or_else(|| {
-            Error::Msg("BlockDraftProposer: the target returned no tapped prompt rows".into())
-        })?;
-        // The rows are the prompt's last ones: the window's tail of a long prompt, or the suffix
-        // past a prefix-cache hit.
-        let rows = hidden.dim(1)?;
-        let start = prompt.len().checked_sub(rows).ok_or_else(|| {
-            Error::Msg(format!(
-                "BlockDraftProposer: {rows} tapped rows for a {}-token prompt",
-                prompt.len()
-            ))
-        })?;
-        let mut context = self.draft.new_context(start as i32);
-        self.draft.append_context(&mut context, hidden)?;
-        self.context = Some(context);
-        self.candidates.clear();
-        self.table.clear();
-        Ok(())
+        self.warm_inner(prompt, prompt_hidden, false)
     }
 
     fn propose(

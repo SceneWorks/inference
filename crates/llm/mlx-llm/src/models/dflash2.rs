@@ -30,12 +30,14 @@ use mlx_rs::fast::MetalKernel;
 use mlx_rs::ops::indexing::{take_along_axis, TryIndexOp};
 use mlx_rs::ops::{add, argpartition_axis, concatenate_axis, matmul, multiply, sort_axis, tanh};
 use mlx_rs::{Array, Dtype, Stream};
+use std::sync::OnceLock;
 
 use core_llm::{BlockDraftConfig, BlockDraftHead, BlockDraftPrecision, BlockDraftRefusal};
 
 use crate::error::{Error, Result};
 use crate::models::block_draft::{
-    bf16, f32, rows_from, BlockDraftContext, ContextWriter, DraftLayer, GroupReader,
+    bf16, compute_block_draft_identity, f32, rows_from, BlockDraftContext, BlockDraftIdentity,
+    ContextWriter, DraftLayer, GroupReader,
 };
 use crate::primitives::attention::AttnMask;
 use crate::primitives::nn::rms_norm;
@@ -87,6 +89,7 @@ pub struct DFlash2Draft {
     embedding_scale: f32,
     output_multiplier: f32,
     softcap: Option<f32>,
+    identity: OnceLock<BlockDraftIdentity>,
 }
 
 /// Rows `0..n` of `[1, T, ..]` along axis 1.
@@ -440,6 +443,27 @@ impl DFlash2Draft {
             output_multiplier,
             softcap: final_logit_softcapping,
             cfg,
+            identity: OnceLock::new(),
+        })
+    }
+
+    /// Lightweight immutable identity fingerprint for prefix-cache isolation.
+    pub(crate) fn identity(&self) -> &BlockDraftIdentity {
+        self.identity.get_or_init(|| {
+            compute_block_draft_identity(
+                &self.cfg,
+                self.precision,
+                &self.fc,
+                &self.hidden_norm,
+                &self.norm,
+                self.layers.first().map(|l| &l.body.k_norm),
+                &[
+                    self.layers
+                        .first()
+                        .map_or(&self.predecessor, |l| &l.attention_conv.base_kernel),
+                    &self.predecessor,
+                ],
+            )
         })
     }
 
