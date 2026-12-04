@@ -1744,3 +1744,307 @@ fn phase_timings_record_verify_decide_commit_and_sampler_path_without_model_weig
     .unwrap();
     assert_eq!(phase_nanos(&untimed.record.report(false)), None);
 }
+
+/// SW-7354 AC3: pure-mock test verifying [`AdaptiveSpeculativeController`] adaptively scales tree
+/// row budgets (`16 -> 8`) on the Candle engine loop without learned model inference.
+#[test]
+fn adaptive_tree_sizing_updates_budget_on_candle_engine() {
+    use core_llm::DraftTree;
+
+    struct TreeMockCache(i32);
+
+    impl DecodeCache for TreeMockCache {
+        fn len(&self) -> i32 {
+            self.0
+        }
+
+        fn rollback_to(&mut self, n: i32) -> Result<()> {
+            self.0 = n;
+            Ok(())
+        }
+
+        fn reset(&mut self) {
+            self.0 = 0;
+        }
+
+        fn memory(&self) -> CacheMemory {
+            CacheMemory::default()
+        }
+
+        fn tree_unsupported(&self) -> Option<&'static str> {
+            None
+        }
+
+        fn commit_tree(&mut self, base: i32, path: &[usize]) -> Result<()> {
+            self.0 = base + path.len() as i32;
+            Ok(())
+        }
+
+        fn abort_tree(&mut self, base: i32) -> Result<()> {
+            self.0 = base;
+            Ok(())
+        }
+    }
+
+    struct TreeMockTarget {
+        vocab: usize,
+        prompt_len: usize,
+        sequence: Vec<i32>,
+        clock: Rc<FakeClock>,
+    }
+
+    impl TreeMockTarget {
+        fn logits_row(&self, cache_pos: usize) -> Vec<f32> {
+            let mut row = vec![-2.0f32; self.vocab];
+            let step_idx = cache_pos.saturating_sub(self.prompt_len.saturating_sub(1));
+            let tok = self
+                .sequence
+                .get(step_idx)
+                .copied()
+                .unwrap_or(((step_idx + 1) % self.vocab) as i32);
+            row[(tok as usize) % self.vocab] = 5.0;
+            row
+        }
+    }
+
+    impl StepModel for TreeMockTarget {
+        type Cache = TreeMockCache;
+
+        fn new_cache(&self) -> TreeMockCache {
+            TreeMockCache(0)
+        }
+
+        fn new_cache_for(&self, _capacity: usize, _overshoot: usize) -> Result<TreeMockCache> {
+            Ok(TreeMockCache(0))
+        }
+
+        fn device(&self) -> &Device {
+            static CPU: Device = Device::Cpu;
+            &CPU
+        }
+
+        fn vocab_size(&self) -> usize {
+            self.vocab
+        }
+
+        fn tree_unsupported(&self, _cache: &TreeMockCache) -> Option<&'static str> {
+            None
+        }
+
+        fn forward_step(
+            &self,
+            cache: &mut TreeMockCache,
+            request: StepRequest<'_>,
+        ) -> Result<crate::decode::StepOutput> {
+            let n = request.len()?;
+            let start = cache.0 as usize;
+            if start > 0 {
+                self.clock.advance(Duration::from_millis(10));
+            }
+            cache.0 += n as i32;
+            let mut rows = Vec::with_capacity(n * self.vocab);
+            for i in 0..n {
+                rows.extend_from_slice(&self.logits_row(start + i));
+            }
+            let all = Tensor::from_vec(rows, (1, n, self.vocab), &Device::Cpu)?;
+            let logits = match request.scope {
+                crate::decode::LogitsScope::All => all,
+                crate::decode::LogitsScope::Last => {
+                    all.narrow(1, n - 1, 1)?.reshape((1, self.vocab))?
+                }
+            };
+            let hidden = request
+                .want_hidden
+                .then(|| Tensor::zeros((1, n, 1), candle_core::DType::F32, &Device::Cpu))
+                .transpose()?;
+            Ok(crate::decode::StepOutput { logits, hidden })
+        }
+
+        fn forward_tree(
+            &self,
+            cache: &mut TreeMockCache,
+            tree: &crate::decode::TreeVerify<'_>,
+        ) -> Result<crate::decode::step::TreeOutput> {
+            let rows = tree.tree.rows();
+            let base = cache.0 as usize;
+            let cost_ms = if rows > 9 { 18 } else { 11 };
+            self.clock.advance(Duration::from_millis(cost_ms));
+            cache.0 += rows as i32;
+            let mut data = Vec::with_capacity(rows * self.vocab);
+            let depths = tree.tree.depths();
+            for depth in depths {
+                data.extend_from_slice(&self.logits_row(base + depth as usize));
+            }
+            let logits = Tensor::from_vec(data, (1, rows, self.vocab), &Device::Cpu)?;
+            let hidden = tree
+                .want_hidden
+                .then(|| Tensor::zeros((1, rows, 1), candle_core::DType::F32, &Device::Cpu))
+                .transpose()?;
+            Ok(crate::decode::step::TreeOutput {
+                step: crate::decode::StepOutput { logits, hidden },
+                mask_bytes: rows * 64,
+            })
+        }
+    }
+
+    struct TreeProposer {
+        vocab: usize,
+        prompt_len: usize,
+        sequence: Vec<i32>,
+        clock: Rc<FakeClock>,
+        max_rows_seen: Vec<usize>,
+    }
+
+    impl Proposer for TreeProposer {
+        fn kind(&self) -> ProposerKind {
+            ProposerKind::BlockDraft
+        }
+
+        fn wants_hidden(&self) -> bool {
+            true
+        }
+
+        fn warm(&mut self, _prompt: &[i32], _hidden: Option<&Tensor>) -> Result<()> {
+            Ok(())
+        }
+
+        fn propose(
+            &mut self,
+            ctx: &ProposeContext<'_>,
+            _sampler: &mut DraftSampler<'_, '_>,
+        ) -> Result<Proposal> {
+            self.max_rows_seen.push(ctx.max_rows);
+            self.clock.advance(Duration::from_micros(500));
+            let at = ctx.history.len().saturating_sub(self.prompt_len);
+            let tok = self
+                .sequence
+                .get(at)
+                .copied()
+                .unwrap_or(((at + 1) % self.vocab) as i32);
+            Ok(Proposal {
+                drafts: Some(Drafts::Host(vec![tok])),
+                dists: Vec::new(),
+            })
+        }
+
+        fn propose_tree(
+            &mut self,
+            ctx: &ProposeContext<'_>,
+            _sampler: &mut DraftSampler<'_, '_>,
+        ) -> Result<Option<DraftTree>> {
+            self.max_rows_seen.push(ctx.max_rows);
+            self.clock.advance(Duration::from_micros(500));
+            let at = ctx.history.len().saturating_sub(self.prompt_len);
+            let target_tok = |offset: usize| {
+                self.sequence
+                    .get(at + offset)
+                    .copied()
+                    .unwrap_or(((at + offset + 1) % self.vocab) as i32)
+            };
+            let mut tree = DraftTree::new();
+            let first = target_tok(0);
+            let root_child = tree
+                .push(0, first, None)
+                .map_err(|e| Error::Msg(e.to_string()))?;
+            let _ = tree
+                .push(root_child, (target_tok(1) + 1) % self.vocab as i32, None)
+                .map_err(|e| Error::Msg(e.to_string()))?;
+            while tree.len() < ctx.max_rows {
+                let tok = ((at + tree.len() + 2) % self.vocab) as i32;
+                let parent = if tree.len().is_multiple_of(2) {
+                    0
+                } else {
+                    root_child
+                };
+                let _ = tree
+                    .push(parent, tok, None)
+                    .map_err(|e| Error::Msg(e.to_string()))?;
+            }
+            Ok(Some(tree))
+        }
+
+        fn commit(&mut self, _: i32, _: &[i32], _: Option<&Tensor>, _: i32) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let vocab = 16usize;
+    let prompt = vec![1i32, 2, 3, 4];
+    let sequence: Vec<i32> = (0..160).map(|i| ((i + 5) % vocab) as i32).collect();
+    let clock = Rc::new(FakeClock::default());
+    let target = TreeMockTarget {
+        vocab,
+        prompt_len: prompt.len(),
+        sequence: sequence.clone(),
+        clock: clock.clone(),
+    };
+    let mut proposer = TreeProposer {
+        vocab,
+        prompt_len: prompt.len(),
+        sequence,
+        clock: clock.clone(),
+        max_rows_seen: Vec::new(),
+    };
+    let plan = AutoSpeculativePlan {
+        candidates: vec![
+            AutoCandidate {
+                proposer: ProposerKind::BlockDraft,
+                recommended_depth: 5,
+                max_depth: 5,
+            },
+            AutoCandidate::plain(),
+        ],
+        fallbacks: Vec::new(),
+    };
+    let config = GenerationConfig {
+        max_new_tokens: 120,
+        sampling: SamplingParams::default(),
+        seed: Some(0),
+        stop_tokens: Vec::new(),
+    };
+    let run = with_decode_clock(Some(clock), || {
+        generate_speculative_adaptive(
+            &target,
+            &mut proposer,
+            SpeculativePrompt::Tokens(&prompt),
+            &config,
+            5,
+            &CancelFlag::new(),
+            &mut |_| {},
+            None,
+            None,
+            None,
+            Speculative::Auto,
+            16,
+            AdaptiveEngineConfig {
+                adaptive_plan: Some(plan),
+                provisioned_max_depth: Some(5),
+                plain_reason: None,
+            },
+        )
+    })
+    .unwrap();
+    assert!(!proposer.max_rows_seen.is_empty());
+    assert!(
+        proposer.max_rows_seen.iter().all(|&r| r <= 16),
+        "all proposed trees must stay <= 16: {:?}",
+        proposer.max_rows_seen
+    );
+    assert!(
+        proposer.max_rows_seen.contains(&16) && proposer.max_rows_seen.contains(&8),
+        "expected adaptive tree budget 16 -> 8 transition, saw {:?}",
+        proposer.max_rows_seen
+    );
+    let adaptive = run
+        .record
+        .adaptive_speculative
+        .expect("adaptive speculative telemetry recorded");
+    assert!(
+        adaptive.events.iter().any(|e| matches!(
+            e.kind,
+            AdaptiveEventKind::TreeDecreased | AdaptiveEventKind::TreeDisabled
+        )),
+        "expected TreeDecreased/TreeDisabled adaptive event, got {:?}",
+        adaptive.events
+    );
+}

@@ -308,8 +308,8 @@ fn tree_advertisement(
 /// SW-F328, E6) on the engine with `drafts` drafts per verify step and a bound of `tree_rows`
 /// candidate rows: the static KV positions past the linear overshoot the tree writes
 /// ([`tree_extra_positions`](crate::decode::tree_extra_positions)) and their logit and hidden
-/// rows, the ancestor mask over the whole context, and — on the hybrid — every row's transient
-/// recurrent state (one full state per linear layer per row, held until the branch is kept).
+/// rows, the ancestor mask over the whole context, and — on the hybrid — compact rank-1 tree
+/// replay metadata (`cat`, `k`, `v`, `g`, `beta`) held until the branch is kept.
 /// Only a `proposer` that builds branching trees carries that workspace
 /// ([`core_llm::tree_workspace_rows`]); any other's one branch is capped at `drafts` candidates
 /// and verified on the linear path the linear route already prices. A block draft's eager tree
@@ -360,7 +360,7 @@ fn tree_request_bytes(
         .checked_mul(context.checked_add(rows)?)?
         .checked_mul(4)?;
     let states = match model {
-        Decoder::Qwen35(m) => u64::try_from(m.recurrent_state_bytes(rows as usize)).ok()?,
+        Decoder::Qwen35(m) => u64::try_from(m.tree_replay_bytes(rows as usize)).ok()?,
         Decoder::Causal(_) => 0,
     };
     extra

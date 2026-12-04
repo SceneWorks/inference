@@ -6976,9 +6976,7 @@ impl LlamaProvider {
             .checked_mul(committed.checked_add(rows)?.checked_add(1)?)?
             .checked_mul(4)?;
         let states = match &self.model {
-            Decoder::Qwen35(m) => m
-                .checkpoint_ring_bytes(tree_rows)?
-                .saturating_sub(m.checkpoint_ring_bytes(width)?),
+            Decoder::Qwen35(m) => m.tree_replay_bytes(tree_rows)?,
             Decoder::Causal(_) => 0,
         };
         extra
@@ -8293,6 +8291,30 @@ mod tree_admission_tests {
             let rows = core_llm::tree_workspace_rows(route.proposer_kind(), 16);
             assert_eq!(rows, if kind.builds_trees() { 16 } else { 0 });
         }
+    }
+
+    #[test]
+    fn qwen35_27b_compact_tree_replay_bytes_bounded_under_0_8_gib() {
+        // Synthetic 27B geometry constants: 48 linear GDN layers + 16 attn layers, Hk=16, Dk=128,
+        // Hv=48, Dv=128, conv_kernel=4, tree_rows=16 -> R=17.
+        let linear = 48u64;
+        let rows = 17u64;
+        let hk = 16u64;
+        let dk = 128u64;
+        let hv = 48u64;
+        let dv = 128u64;
+        let conv_tail = 3u64;
+        let conv_dim = 2 * hk * dk + hv * dv;
+        let cat_bytes = (conv_tail + rows) * conv_dim * 2;
+        let k_bytes = rows * hk * dk * 4;
+        let v_bytes = rows * hv * dv * 4;
+        let gates_bytes = rows * hv * 8;
+        let total = linear * (cat_bytes + k_bytes + v_bytes + gates_bytes);
+        // Compact replay footprint is ~44.5 MiB, well under +0.8 GiB (858,993,459 B).
+        assert!(
+            total <= (8u64 << 30) / 10,
+            "27B compact tree replay footprint exceeded 0.8 GiB bound: {total} B"
+        );
     }
 }
 

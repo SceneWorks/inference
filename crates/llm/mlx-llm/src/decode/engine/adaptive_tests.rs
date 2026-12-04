@@ -1615,3 +1615,290 @@ fn phase_timings_record_verify_decide_commit_and_pipelined_without_model_weights
     .unwrap();
     assert_eq!(phase_nanos(&untimed.report), None);
 }
+
+#[test]
+fn adaptive_tree_sizing_updates_budget_on_mlx_engine() {
+    use core_llm::DraftTree;
+
+    struct TreeMockCache(i32);
+
+    struct TreeMockRollback;
+    impl CacheRollback<TreeMockCache> for TreeMockRollback {
+        fn label(&self) -> &'static str {
+            "truncate"
+        }
+        fn begin(&mut self, _cache: &mut TreeMockCache) -> Result<()> {
+            Ok(())
+        }
+        fn recover(&mut self, cache: &mut TreeMockCache, keep: i32) -> Result<Rollback> {
+            cache.0 = keep;
+            Ok(Rollback::Direct)
+        }
+    }
+
+    struct TreeMockTarget {
+        vocab: usize,
+        prompt_len: usize,
+        sequence: Vec<i32>,
+        clock: Rc<FakeClock>,
+    }
+
+    impl TreeMockTarget {
+        fn logits_row(&self, cache_pos: usize) -> Vec<f32> {
+            let mut row = vec![-2.0f32; self.vocab];
+            let step_idx = cache_pos.saturating_sub(self.prompt_len.saturating_sub(1));
+            let tok = self
+                .sequence
+                .get(step_idx)
+                .copied()
+                .unwrap_or(((step_idx + 1) % self.vocab) as i32);
+            row[(tok as usize) % self.vocab] = 5.0;
+            row
+        }
+    }
+
+    impl SpeculativeTarget for TreeMockTarget {
+        type Cache = TreeMockCache;
+        type Rollback = TreeMockRollback;
+
+        fn new_cache(&self) -> TreeMockCache {
+            TreeMockCache(0)
+        }
+        fn cache_len(&self, cache: &TreeMockCache) -> i32 {
+            cache.0
+        }
+        fn rollback(&self, _width: usize) -> TreeMockRollback {
+            TreeMockRollback
+        }
+        fn forward(
+            &self,
+            cache: &mut TreeMockCache,
+            ids: &Array,
+            _rope_offset: i32,
+            scope: LogitsScope,
+            want_hidden: bool,
+        ) -> Result<TargetOutput> {
+            let n = ids.shape()[1] as usize;
+            let start = cache.0 as usize;
+            if start > 0 {
+                self.clock.advance(Duration::from_millis(10));
+            }
+            cache.0 += n as i32;
+            let mut rows = Vec::with_capacity(n * self.vocab);
+            for i in 0..n {
+                rows.extend_from_slice(&self.logits_row(start + i));
+            }
+            let logits = match scope {
+                LogitsScope::All => Array::from_slice(&rows, &[1, n as i32, self.vocab as i32]),
+                LogitsScope::Last => {
+                    Array::from_slice(&rows[(n - 1) * self.vocab..], &[1, self.vocab as i32])
+                }
+            };
+            let hidden = want_hidden.then(|| Array::zeros::<f32>(&[1, n as i32, 1]).unwrap());
+            Ok(TargetOutput { logits, hidden })
+        }
+        fn attention_label(&self) -> &'static str {
+            "mock"
+        }
+        fn tree_unsupported(&self, _cache: &TreeMockCache) -> Option<String> {
+            None
+        }
+        fn forward_tree(
+            &self,
+            cache: &mut TreeMockCache,
+            inputs: &TreeInputs,
+            want_hidden: bool,
+        ) -> Result<TargetOutput> {
+            let rows = inputs.ids.shape()[1] as usize;
+            let depths: Vec<usize> = inputs
+                .positions
+                .iter()
+                .map(|&p| (p - inputs.positions[0]).max(0) as usize)
+                .collect();
+            let start = cache.0 as usize;
+            // Passing gain (< 10ms/tok plain baseline) but high verify overhead at 16 rows
+            // so `maybe_adapt_tree_rows` downsizes cleanly from 16 to 8 without demoting to plain.
+            let cost_ms = if rows > 9 { 18 } else { 11 };
+            self.clock.advance(Duration::from_millis(cost_ms));
+            cache.0 += rows as i32;
+            let mut flat = Vec::with_capacity(rows * self.vocab);
+            for depth in depths {
+                flat.extend_from_slice(&self.logits_row(start + depth));
+            }
+            let logits = Array::from_slice(&flat, &[1, rows as i32, self.vocab as i32]);
+            let hidden = want_hidden.then(|| Array::zeros::<f32>(&[1, rows as i32, 1]).unwrap());
+            Ok(TargetOutput { logits, hidden })
+        }
+        fn commit_tree(&self, cache: &mut TreeMockCache, base: i32, path: &[usize]) -> Result<()> {
+            cache.0 = base + path.len() as i32;
+            Ok(())
+        }
+        fn abort_tree(&self, cache: &mut TreeMockCache, base: i32) -> Result<()> {
+            cache.0 = base;
+            Ok(())
+        }
+    }
+
+    struct TreeMockProposer {
+        vocab: usize,
+        prompt_len: usize,
+        sequence: Vec<i32>,
+        clock: Rc<FakeClock>,
+        max_rows_seen: Vec<usize>,
+    }
+
+    impl Proposer<TreeMockTarget> for TreeMockProposer {
+        fn kind(&self) -> ProposerKind {
+            ProposerKind::BlockDraft
+        }
+        fn wants_hidden(&self) -> bool {
+            true
+        }
+        fn warm(
+            &mut self,
+            _target: &TreeMockTarget,
+            _prompt: &[i32],
+            _prompt_hidden: Option<&Array>,
+        ) -> Result<Option<Array>> {
+            Ok(None)
+        }
+        fn propose(
+            &mut self,
+            _target: &TreeMockTarget,
+            ctx: &ProposeContext<'_>,
+            _sampler: &mut DraftSampler<'_, '_>,
+        ) -> Result<Proposal> {
+            self.max_rows_seen.push(ctx.max_rows);
+            self.clock.advance(Duration::from_micros(500));
+            let at = ctx.history.len().saturating_sub(self.prompt_len);
+            let tok = self
+                .sequence
+                .get(at)
+                .copied()
+                .unwrap_or(((at + 1) % self.vocab) as i32);
+            Ok(Proposal {
+                drafts: Drafts::Host(vec![tok]),
+                dists: Vec::new(),
+            })
+        }
+        fn propose_tree(
+            &mut self,
+            _target: &TreeMockTarget,
+            ctx: &ProposeContext<'_>,
+            _sampler: &mut DraftSampler<'_, '_>,
+        ) -> Result<DraftTree> {
+            self.max_rows_seen.push(ctx.max_rows);
+            self.clock.advance(Duration::from_micros(500));
+            let at = ctx.history.len().saturating_sub(self.prompt_len);
+            let target_tok = |offset: usize| {
+                self.sequence
+                    .get(at + offset)
+                    .copied()
+                    .unwrap_or(((at + offset + 1) % self.vocab) as i32)
+            };
+            let mut tree = DraftTree::new();
+            let first = target_tok(0);
+            let root_child = tree
+                .push(0, first, None)
+                .map_err(|e| Error::Msg(e.to_string()))?;
+            // Second draft on depth 2 is rejected (`+1`), plus sibling branches to fill `max_rows`
+            // so only 1 token is accepted across wide trees.
+            let _ = tree
+                .push(root_child, (target_tok(1) + 1) % self.vocab as i32, None)
+                .map_err(|e| Error::Msg(e.to_string()))?;
+            while tree.len() < ctx.max_rows {
+                let tok = ((at + tree.len() + 2) % self.vocab) as i32;
+                let parent = if tree.len().is_multiple_of(2) {
+                    0
+                } else {
+                    root_child
+                };
+                let _ = tree
+                    .push(parent, tok, None)
+                    .map_err(|e| Error::Msg(e.to_string()))?;
+            }
+            Ok(tree)
+        }
+        fn commit(
+            &mut self,
+            _target: &TreeMockTarget,
+            _cur: i32,
+            _accepted: &[i32],
+            _kept_hidden: Option<&Array>,
+            _position: i32,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let vocab = 16;
+    let prompt = vec![1, 2, 3, 4];
+    let seq: Vec<i32> = (0..160).map(|i| ((i + 5) % vocab) as i32).collect();
+    let clock = Rc::new(FakeClock::default());
+    let target = TreeMockTarget {
+        vocab,
+        prompt_len: prompt.len(),
+        sequence: seq.clone(),
+        clock: clock.clone(),
+    };
+    let mut proposer = TreeMockProposer {
+        vocab,
+        prompt_len: prompt.len(),
+        sequence: seq,
+        clock: clock.clone(),
+        max_rows_seen: Vec::new(),
+    };
+    let config = GenerationConfig {
+        max_new_tokens: 120,
+        sampling: SamplingParams::default(),
+        seed: Some(0),
+        stop_tokens: Vec::new(),
+    };
+    let run = with_decode_clock(Some(clock), || {
+        generate_speculative(
+            &target,
+            &mut proposer,
+            SpeculativePrompt::Tokens(&prompt),
+            &config,
+            5,
+            &CancelFlag::new(),
+            &mut |_| {},
+            EngineOptions {
+                speculative_mode: Speculative::Auto,
+                tree_rows: 16,
+                adaptive_plan: Some(AutoSpeculativePlan {
+                    candidates: vec![
+                        AutoCandidate {
+                            proposer: ProposerKind::BlockDraft,
+                            recommended_depth: 5,
+                            max_depth: 5,
+                        },
+                        AutoCandidate::plain(),
+                    ],
+                    fallbacks: Vec::new(),
+                }),
+                ..EngineOptions::default()
+            },
+        )
+    })
+    .unwrap();
+    let adaptive = run.report.adaptive_speculative.expect("adaptive report");
+    assert!(
+        proposer.max_rows_seen.iter().all(|&r| r <= 16),
+        "tree budget must never exceed provisioned 16: {:?}",
+        proposer.max_rows_seen
+    );
+    assert!(
+        proposer.max_rows_seen.contains(&16) && proposer.max_rows_seen.contains(&8),
+        "expected adaptive tree sizing to step down from 16 to 8: {:?}",
+        proposer.max_rows_seen
+    );
+    assert!(
+        adaptive.events.iter().any(|e| matches!(
+            e.kind,
+            AdaptiveEventKind::TreeDecreased | AdaptiveEventKind::TreeDisabled
+        )),
+        "expected TreeDecreased/TreeDisabled adaptive event: {:?}",
+        adaptive.events
+    );
+}

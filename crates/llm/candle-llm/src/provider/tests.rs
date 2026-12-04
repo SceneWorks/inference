@@ -7754,3 +7754,63 @@ fn qwen35_continuous_batch_matches_single_greedy_handles_constraints_stops_cance
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen35_continuous_batch_matches_single_greedy_handles_constraints_stops_cancel_and_clamps_to_b1");
 }
+
+/// SW-7354 AC2: Qwen3.8-27B tree verification (compact rank-1 GDN replay across 48 linear
+/// layers + static KV/mask/taps + bucketed `[8, 16]` CUDA graph workspace) keeps peak request
+/// tree memory delta within `<= 0.8 GiB` instead of `~2.4 GiB` per-row state replication.
+#[test]
+fn qwen35_27b_compact_tree_replay_bytes_bounded_under_0_8_gib() {
+    use crate::primitives::gated_delta::DeltaTreeWorkspace;
+    use candle_core::DType;
+
+    // Qwen3.8-27B geometry: 64 layers (48 GatedDeltaNet + 16 FullAttn), BF16 activations.
+    let geometry = core_llm::LlmMemoryGeometry {
+        query_heads: 24,
+        kv_heads: 4,
+        head_dim: 256,
+        layers: 16,
+        element_bytes: 2,
+        score_element_bytes: 2,
+        hidden_size: 5120,
+        intermediate_size: 17_408,
+        vocab_size: 248_320,
+        recurrent_bytes: 0,
+    };
+    let linear_layers = 48usize;
+    let prompt = 4096usize;
+    let max_new_tokens = 512u32;
+    let drafts = 4usize;
+    let tree_rows = 16usize;
+    let rows = tree_rows + 1;
+    let extra = crate::decode::tree_extra_positions(drafts, tree_rows) as u64;
+    let reach = prompt as u64 + u64::from(max_new_tokens) + extra;
+
+    let replay_bytes = (DeltaTreeWorkspace::compact_tree_replay_bytes(
+        3,
+        10_240,
+        DType::BF16,
+        16,
+        128,
+        48,
+        128,
+        rows,
+    ) * linear_layers) as u64;
+    let kv_mask_row_bytes = extra
+        * (geometry.layers * geometry.kv_heads * geometry.head_dim * geometry.element_bytes * 2
+            + (geometry.hidden_size + geometry.vocab_size) * 4)
+        + (rows as u64) * (reach + rows as u64) * 4;
+    let graph_buckets = crate::decode::graph_workspace_tree_admission_bytes(
+        &geometry,
+        prompt as u64 + u64::from(max_new_tokens) + drafts as u64,
+        geometry.hidden_size,
+        tree_rows,
+    )
+    .unwrap();
+    let total_tree_delta = replay_bytes + kv_mask_row_bytes + graph_buckets;
+    let budget = (0.8 * 1024.0 * 1024.0 * 1024.0) as u64;
+    assert!(
+        total_tree_delta <= budget,
+        "27B tree delta ({total_tree_delta} B = {:.3} GiB; replay={replay_bytes}, kv_mask={kv_mask_row_bytes}, graphs={graph_buckets}) exceeds 0.8 GiB budget",
+        total_tree_delta as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+}

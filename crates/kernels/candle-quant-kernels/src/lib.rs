@@ -86,6 +86,7 @@ pub mod fused_decode;
 pub mod fused_path;
 pub mod gated_delta;
 pub mod gdn_prep;
+pub mod gdn_tree_kernels;
 pub mod media_rope;
 pub mod moe_gemv;
 pub mod nvfp4;
@@ -145,6 +146,13 @@ pub use gdn_prep::{
     gdn_conv_silu, gdn_gates, gdn_prep_available, gdn_prep_unavailable_label, gdn_qkv,
     gdn_qkv_serves_key_dim, GDN_PREP_SRC,
 };
+pub use gdn_tree_kernels::{
+    check_tree_attn_mask, check_tree_conv_silu, check_tree_recurrence, gdn_tree_attn_mask,
+    gdn_tree_available, gdn_tree_conv_silu, gdn_tree_conv_silu_into, gdn_tree_max_rows_for_dk,
+    gdn_tree_recurrence, gdn_tree_rows_per_block, gdn_tree_serves_key_dim,
+    gdn_tree_unavailable_label, tree_conv_windows_from_parents, TreeConvPlan, TreeMaskPlan,
+    TreeRecurrencePlan, GDN_TREE_KERNELS_SRC, GDN_TREE_MAX_CONV_K, GDN_TREE_SHARED_LIMIT_BYTES,
+};
 pub use moe_gemv::{
     ggml_kernel, indexed_workspace_bytes, IndexedExperts, IndexedFormat, MoeGemvError,
     MoeGemvRefusal, MoeRows, MAX_TABLE_BYTES_PER_EXPERT, MOE_GEMV_SRC,
@@ -199,6 +207,7 @@ pub const NVRTC_SOURCES: &[KernelSource] = &[
     BLOCK_DRAFT_KERNELS_SRC,
     GATED_DELTA_SRC,
     GDN_PREP_SRC,
+    GDN_TREE_KERNELS_SRC,
     MOE_GEMV_SRC,
     yue2_stable_conv::YUE2_STABLE_CONV_SRC,
     veda_int8::SOURCE,

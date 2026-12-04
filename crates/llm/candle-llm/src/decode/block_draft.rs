@@ -120,6 +120,51 @@ impl StepModel for TappedQwen35<'_> {
             StepModel::forward_tree(self.model, cache, tree)
         }
     }
+
+    fn tree_graph_bucket(
+        &self,
+        cache: &Qwen35Cache,
+        tree: &TreeVerify<'_>,
+    ) -> Result<Option<usize>> {
+        StepModel::tree_graph_bucket(self.model, cache, tree)
+    }
+
+    fn prepare_tree_workspace(&self, cache: &mut Qwen35Cache, bucket: usize) -> Result<()> {
+        StepModel::prepare_tree_workspace(self.model, cache, bucket)
+    }
+
+    fn stage_tree_verify(
+        &self,
+        cache: &mut Qwen35Cache,
+        tree: &TreeVerify<'_>,
+        bucket: usize,
+    ) -> Result<()> {
+        StepModel::stage_tree_verify(self.model, cache, tree, bucket)
+    }
+
+    fn forward_tree_bucket(
+        &self,
+        cache: &mut Qwen35Cache,
+        bucket: usize,
+        want_hidden: bool,
+    ) -> Result<TreeOutput> {
+        if want_hidden {
+            self.model
+                .forward_tree_bucket_tapped(cache, bucket, &self.layers)
+        } else {
+            StepModel::forward_tree_bucket(self.model, cache, bucket, false)
+        }
+    }
+
+    fn attach_tree_replay(
+        &self,
+        cache: &mut Qwen35Cache,
+        tree: &TreeVerify<'_>,
+        bucket: usize,
+        is_graph_replay: bool,
+    ) -> Result<()> {
+        StepModel::attach_tree_replay(self.model, cache, tree, bucket, is_graph_replay)
+    }
 }
 
 /// A block draft as the engine's proposer over a [`TappedQwen35`] target, whichever its format:
