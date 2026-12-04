@@ -339,10 +339,10 @@ fn weight_files_leave_out_the_ones_holding_only_the_table() {
     assert!(weight_shards(dir.path()).is_err());
 }
 
-#[test]
-fn a_table_in_a_single_file_is_read() {
-    let config = tiny_config();
-    let hasher = NgramHasher::new(&config, 0);
+/// Write a snapshot in one file that holds nothing but the table of `config`, with
+/// `value(shard, at)` as the `at`-th value of a shard.
+fn write_single_file(dir: &Path, config: &Qwen4Moe, value: impl Fn(usize, usize) -> f32) {
+    let hasher = NgramHasher::new(config, 0);
     let (mut header, mut data) = (serde_json::Map::new(), Vec::new());
     let mut tensor = |name: String, dtype: &str, shape: &[u64], bytes: Vec<u8>| {
         let from = data.len();
@@ -356,21 +356,33 @@ fn a_table_in_a_single_file_is_read() {
         let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         tensor(name.into(), "I64", &[values.len() as u64], bytes);
     }
-    // Every value of a row is its shard's number, 1 to 4.
-    let rows = hasher.table_rows() / 4;
-    for shard in 0..4 {
-        let value = ((shard + 1) as f32).to_bits() >> 16;
-        let bytes = (value as u16).to_le_bytes().repeat(rows as usize * 8);
+    let shards = config.ngram.shards;
+    let (rows, width) = (
+        hasher.table_rows() / shards as u64,
+        config.ngram.row_width(),
+    );
+    for shard in 0..shards {
+        let bytes = (0..rows as usize * width)
+            .flat_map(|at| ((value(shard, at).to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
         let name = format!("ngram_embedding.shard_{shard}.weight");
-        tensor(name, "BF16", &[rows, 8], bytes);
+        tensor(name, "BF16", &[rows, width as u64], bytes);
     }
     let header = serde_json::to_vec(&header).unwrap();
     let mut file = (header.len() as u64).to_le_bytes().to_vec();
     file.extend(header);
     file.extend(data);
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("model.safetensors"), file).unwrap();
+    std::fs::write(dir.join("model.safetensors"), file).unwrap();
+}
 
+#[test]
+fn a_table_in_a_single_file_is_read() {
+    let config = tiny_config();
+    let dir = tempfile::tempdir().unwrap();
+    // Every value of a row is its shard's number, 1 to 4.
+    write_single_file(dir.path(), &config, |shard, _| (shard + 1) as f32);
+
+    let rows = NgramHasher::new(&config, 0).table_rows() / 4;
     let table = NgramTable::open(dir.path(), &config, 0).unwrap();
     let read = table.read(&[rows * 4 - 1, rows - 1, rows]).unwrap();
     assert_eq!(read, [[4.0; 8], [1.0; 8], [2.0; 8]].concat());
@@ -378,6 +390,71 @@ fn a_table_in_a_single_file_is_read() {
         weight_shards(dir.path()).unwrap(),
         [dir.path().join("model.safetensors")]
     );
+}
+
+/// Write `source`'s table as `format` into a directory of its own, with the index that a tier has.
+fn prepared_table(source: &Path, format: RowBlocks) -> (tempfile::TempDir, WrittenTable) {
+    let dir = tempfile::tempdir().unwrap();
+    let written = write_table(source, dir.path(), format).unwrap();
+    let index = json!({ "weight_map": written.weight_map });
+    std::fs::write(
+        dir.path().join("model.safetensors.index.json"),
+        index.to_string(),
+    )
+    .unwrap();
+    (dir, written)
+}
+
+/// A prepared table gives the rows that a table rounded while it is read gives, each value within
+/// half a step of the source's, whether or not a row fills its last block.
+#[test]
+fn a_prepared_table_reads_as_the_source_rounded_to_its_format() {
+    for width in [8, 40, 128] {
+        let mut config = tiny_config();
+        config.ngram.embed_dim = width * config.ngram.rows_per_token();
+        let source = tempfile::tempdir().unwrap();
+        // A block's values span both signs, and blocks differ in scale.
+        write_single_file(source.path(), &config, |shard, at| {
+            let wave = ((at * 37 + shard * 11) % 101) as f32 - 50.0;
+            wave * 0.01 * (1 + at / 32 % 7) as f32
+        });
+        let rows: Vec<u64> = (0..NgramHasher::new(&config, 0).table_rows()).collect();
+        let open = |dir: &Path| NgramTable::open(dir, &config, 0).unwrap();
+        let values = open(source.path()).read(&rows).unwrap();
+
+        for (format, steps, block) in [(RowBlocks::Q4, 8.0, 18), (RowBlocks::Q8, 127.0, 34)] {
+            let (dir, written) = prepared_table(source.path(), format);
+            let table = rows.len() * width.div_ceil(32) * block;
+            let constants: usize = NgramHasher::new(&config, 0)
+                .constants()
+                .iter()
+                .map(|(_, values)| values.len() * 8)
+                .sum();
+            assert_eq!(written.bytes, (table + constants) as u64);
+
+            let read = open(dir.path()).read(&rows).unwrap();
+            let rounded = open(source.path()).rounded_to(Some(format)).read(&rows);
+            assert_eq!(read, rounded.unwrap(), "{format:?} rows of {width}");
+            assert_ne!(read, values);
+            let blocks = |values: &[f32]| -> Vec<Vec<f32>> {
+                let rows = values.chunks(width);
+                rows.flat_map(|row| row.chunks(32).map(<[f32]>::to_vec))
+                    .collect()
+            };
+            for (read, values) in blocks(&read).iter().zip(&blocks(&values)) {
+                let peak = values.iter().fold(0f32, |peak, v| peak.max(v.abs()));
+                // Q4 codes reach from -8 to 7, so a value opposite the peak may miss a whole step.
+                let bound = peak / steps * if steps == 8.0 { 1.001 } else { 0.55 };
+                for (read, value) in read.iter().zip(values) {
+                    assert!((read - value).abs() <= bound, "{value} became {read}");
+                }
+            }
+            // A prepared table is not a source to prepare from.
+            let again = tempfile::tempdir().unwrap();
+            let error = write_table(dir.path(), again.path(), format).unwrap_err();
+            assert!(error.to_string().contains("published BF16"), "{error}");
+        }
+    }
 }
 
 // ---- the chat format ---------------------------------------------------------------------------
