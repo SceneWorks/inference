@@ -601,8 +601,13 @@ fn largest(values: &Tensor, k: usize) -> Result<Tensor> {
             return Ok(sorted.narrow(1, 0, k)?.contiguous()?);
         }
         let pieces = n.div_ceil(SORT_WIDTH);
-        let padding = Tensor::full(-1f32, (rows, pieces * SORT_WIDTH - n), values.device())?;
-        let (sorted, _) = Tensor::cat(&[&values, &padding], 1)?
+        // CUDA cannot fill an empty tensor, so whole pieces get no padding.
+        let padding = pieces * SORT_WIDTH - n;
+        if padding > 0 {
+            let padding = Tensor::full(-1f32, (rows, padding), values.device())?;
+            values = Tensor::cat(&[&values, &padding], 1)?;
+        }
+        let (sorted, _) = values
             .reshape((rows * pieces, SORT_WIDTH))?
             .sort_last_dim(false)?;
         values = sorted
