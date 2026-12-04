@@ -150,6 +150,20 @@ pub fn withdraws_auto_draft_model(
 pub const MTP_NOT_ADMITTED: &str = "speculative: drafting with the MTP head did not fit this \
      request's memory; resolved without it";
 
+/// The fallback a request names when prompt lookup did not fit its memory either, at any depth.
+pub const PROMPT_LOOKUP_NOT_ADMITTED: &str = "speculative: prompt lookup did not fit this \
+     request's memory; resolved without it";
+
+/// The fallback an `auto` request names when `proposer` fit its memory only at a shallower depth
+/// than the recommended one.
+pub fn auto_depth_not_admitted(proposer: ProposerKind, recommended: u32, admitted: u32) -> String {
+    format!(
+        "speculative: {} at depth {recommended} did not fit this request's memory; drafting at \
+         depth {admitted}",
+        proposer.label()
+    )
+}
+
 /// Whether a request's memory refusal `error` withdraws the MTP head its `route` priced.
 pub fn withdraws_mtp(route: ProposerKind, error: &crate::Error) -> bool {
     route == ProposerKind::Mtp && matches!(error, crate::Error::RequestResourceExhausted(_))
