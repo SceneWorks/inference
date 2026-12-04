@@ -59,7 +59,7 @@ use core_llm::{
     MAX_DRAFT_CATCHUP_TOKENS, MAX_MTP_CATCHUP_TOKENS, NGRAM_PEEK_WINDOW_TOKENS,
 };
 
-use crate::decode::cancel::CancelFlag;
+use crate::decode::cancel::{cancel_scope, CancelFlag};
 use crate::decode::record::{DecodePath, DecodeRecord, RequestSpan};
 use crate::decode::speculative::SpeculativeStats;
 use crate::decode::step::{LogitsScope, StepModel, StepRequest, StepTokens, TreeVerify};
@@ -907,6 +907,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
     if cancel.is_cancelled() {
         return Err(Error::Canceled); // typed pre-inference cancel
     }
+    let _cancel = cancel_scope(cancel);
     if sampler.is_some() && (drafts != 0 || proposer.kind() != ProposerKind::None) {
         return Err(Error::Msg(
             "a caller sampler serves the token-at-a-time loop only".into(),

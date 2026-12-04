@@ -3,7 +3,7 @@
 //! an index that picks the tokens each attention query reads ([`GroupIndex`]), with the per-request
 //! state the last two keep ([`State`]).
 //!
-//! The streams travel between layers as one `[1, S, count · hidden]` tensor. Norms, reductions and
+//! The streams travel between layers as one `[B, S, count · hidden]` tensor. Norms, reductions and
 //! index scores run in f32 whatever the compute dtype is, as the reference's do.
 
 use std::path::Path;
@@ -24,9 +24,10 @@ pub(crate) const PREFILL_CHUNK: usize = 4096;
 pub(crate) const HOST_LOOKUP: &str = "qwen4_lookup_table_read_on_host";
 
 /// An upper bound of the device bytes a request allocates when its prompt is `prompt` tokens and it
-/// reaches `positions` positions, drafts included, `keep` of which a step may take back. `recurrent`
-/// is what its linear layers hold, and `experts` the most the routed experts allocate for a forward
-/// of that many rows. `None` on overflow.
+/// reaches `positions` positions, drafts included, `keep` of which a step may take back: what it
+/// keeps between steps, and the most it works with at a time. `recurrent` is what its linear layers
+/// hold, `head` whether the MTP head drafts, and `experts` the most the routed experts allocate for
+/// a forward of that many rows. `None` on overflow.
 ///
 /// A prompt is in the decoder one [`PREFILL_CHUNK`] at a time, and one tile of
 /// [`EAGER_ATTN_QUERY_CHUNK_SIZE`] queries of one attention layer holds scores at a time, so no
@@ -37,8 +38,9 @@ pub(crate) fn request_bytes(
     dtype: DType,
     [prompt, positions, keep]: [usize; 3],
     recurrent: u64,
+    head: bool,
     experts: impl Fn(usize) -> u64,
-) -> Option<u64> {
+) -> Option<[u64; 2]> {
     let dim = |n: i32| n.max(0) as u64;
     let (element, wide) = (dtype.size_in_bytes() as u64, 4);
     let (hidden, heads) = (dim(cfg.hidden_size), dim(cfg.num_heads));
@@ -47,13 +49,16 @@ pub(crate) fn request_bytes(
     let context = positions as u64;
     let groups = context / index.group_size as u64;
 
-    // Kept between steps. One more layer's K and V, because a layer either copies them out of the
-    // preallocated cache to multiply by them, or holds the old ones while its cache grows.
+    // Kept between steps. The head has an attention layer of its own with its index, and while the
+    // drafts are verified both as it was before them and as they left it.
     let layer_kv = context
         .checked_mul(dim(cfg.num_kv_heads).checked_mul(dim(cfg.head_dim))?)?
         .checked_mul(2 * element)?;
+    let heads_kept = if head { 2 } else { 0 };
+    let head_index = index_bytes(qwen4, cfg, dtype, positions, 0).checked_mul(heads_kept)?;
     let kept = layer_kv
-        .checked_mul(attention_layers as u64 + 1)?
+        .checked_mul(attention_layers as u64 + heads_kept)?
+        .checked_add(head_index)?
         .checked_add(recurrent)?
         .checked_add(state_bytes(
             qwen4,
@@ -85,14 +90,25 @@ pub(crate) fn request_bytes(
         .checked_add(experts(rows))?;
 
     // The whole prompt: a multimodal one's embeddings before and after the vision rows are put in,
-    // and the final rows of every piece, then joined. And the logits a step returns.
+    // and the final rows of every piece, then joined. The head is warmed from the streams of every
+    // row, which are joined as well, or copied behind the row a reused prefix ended with. And the
+    // logits a step returns.
+    let streams = if head {
+        2 * qwen4.residual_streams.count as u64
+    } else {
+        0
+    };
     let whole = (prompt as u64)
-        .checked_mul(4 * hidden * element)?
+        .checked_mul((4 + streams) * hidden * element)?
         .checked_add((keep as u64 + 1).checked_mul(2 * wide * dim(cfg.vocab_size))?)?;
 
-    kept.checked_add(tile)?
+    // One more layer's K and V, because a layer either copies them out of the cache to multiply by
+    // them, or holds the old ones while its cache grows.
+    let working = layer_kv
+        .checked_add(tile)?
         .checked_add(piece)?
-        .checked_add(whole)
+        .checked_add(whole)?;
+    Some([kept, working])
 }
 
 pub(super) fn unsupported(what: &str) -> Error {
@@ -163,7 +179,7 @@ impl GatedResidual {
         }
     }
 
-    /// The streams' mix `[1, S, hidden]`, and the normalized streams it was made from.
+    /// The streams' mix `[B, S, hidden]`, and the normalized streams it was made from.
     fn mix_normed(&self, streams: &Tensor) -> Result<(Tensor, Tensor)> {
         let dtype = streams.dtype();
         let normed = rms_norm_reference(&split(streams, self.count)?, &self.norm, self.eps)?;

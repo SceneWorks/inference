@@ -272,16 +272,10 @@ fn priced_request_bytes_tapped(
         let positions = admitted_prompt
             .checked_add(max_new_tokens as usize)?
             .checked_add(route.drafts() as usize)?;
-        let head = match route.proposer() {
-            ProposerKind::Mtp => {
-                decoder.qwen4_head_request_bytes(admitted_prompt, positions, route.drafts())?
-            }
-            _ => 0,
-        };
-        return decoder
-            .qwen4_request_bytes(admitted_prompt, positions, keep)?
-            .checked_add(head)?
-            .checked_add(vision_workspace);
+        let head = route.proposer() == ProposerKind::Mtp;
+        let [kept, working] =
+            decoder.qwen4_request_bytes(admitted_prompt, positions, keep, head)?;
+        return kept.checked_add(working)?.checked_add(vision_workspace);
     }
     let geometry = match route {
         DecodeRoute::Engine { drafts, .. } => model.step_memory_geometry(drafts as usize),

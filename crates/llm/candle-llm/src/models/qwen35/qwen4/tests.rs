@@ -501,58 +501,6 @@ fn a_long_prompt_runs_in_pieces() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_long_prompt_runs_in_pieces");
 }
 
-/// The published config's request price at 2k, 16k and 100k prompt tokens, from the config alone:
-/// more than what a request keeps, linear in the context, and far below the memory a card has left
-/// beside the weights.
-#[test]
-fn a_published_request_is_priced_by_what_the_decoder_allocates() {
-    let config = std::fs::read_to_string(fixtures().join("config.json")).unwrap();
-    let cfg = Qwen35Config::from_json(&serde_json::from_str(&config).unwrap()).unwrap();
-    let qwen4 = cfg.qwen4.as_ref().unwrap();
-    let moe = cfg.moe.as_ref().unwrap();
-    let (slots, inter, hidden) = (
-        moe.experts_per_tok,
-        moe.moe_intermediate_size as usize,
-        cfg.hidden_size as usize,
-    );
-    // The dense bank on a GPU, where the rows of a decode step may copy their experts.
-    let copied =
-        crate::primitives::moe::gathered_bytes_per_token(slots, inter, hidden, DType::BF16);
-    assert!(copied > 50_000_000);
-    let experts = |rows: usize| {
-        let grouped = slots * (3 * inter + 2 * hidden) * 2 * rows;
-        (grouped as u64).max(copied * rows.min(8) as u64)
-    };
-    // 30 linear layers, each with the newest state and the one before it: the last 3 rows of the
-    // convolution's 8192 channels in bf16, and 32 heads of 128 x 128 in f32.
-    let recurrent = 30 * 2 * (3 * 8192 * 2 + 32 * 128 * 128 * 4);
-    let price = |prompt: usize, new: usize| {
-        let shape = [prompt, prompt + new, 1];
-        qwen4::request_bytes(&cfg, qwen4, DType::BF16, shape, recurrent, experts).unwrap()
-    };
-    // K and V of the 10 attention layers: 2 heads of 256 values in bf16.
-    let kv = |positions: u64| positions * 10 * 2 * 2 * 256 * 2;
-
-    let gib = |n: u64| n << 30;
-    for (prompt, most) in [(2_048, gib(2)), (16_384, gib(3)), (100_000, gib(9))] {
-        let priced = price(prompt, 256);
-        let kept = kv(prompt as u64 + 256) + recurrent;
-        assert!(priced > kept && priced < most, "{prompt}: {priced}");
-        // A token of the prompt is never charged the experts it would copy in a decode step.
-        assert!(priced < copied * prompt as u64 / 50, "{prompt}: {priced}");
-    }
-    // Linear once a prompt fills whole pieces, up to the rounding of the tie-break buffers.
-    let step =
-        |from: usize, to: usize| (price(to, 256) - price(from, 256)) as f64 / (to - from) as f64;
-    let (near, far) = (step(16_384, 100_000), step(100_000, 1_000_000));
-    assert!(
-        (far / near - 1.0).abs() < 0.01,
-        "{near} and {far} per token"
-    );
-    // A longer reply is paid for too.
-    assert!(price(100_000, 8_192) - price(100_000, 256) >= kv(8_192 - 256));
-}
-
 /// The head gets the streams before the final mix and the next token, and has its own index and
 /// cache, whose first row is the token at position 1.
 #[test]
@@ -950,6 +898,11 @@ fn requests_join_and_leave_a_batch_unchanged() {
         .into_iter()
         .map(|id| id as i32)
         .collect();
+    let sampled = SamplingParams {
+        temperature: 0.9,
+        top_p: 0.95,
+        ..SamplingParams::default()
+    };
     for budget in [12, 2048] {
         let (model, _) = with_head(&device, budget);
         let requests: Vec<BatchRequest> = [1, 9, 64, 38, 12, 39, 3, 50]
@@ -957,8 +910,12 @@ fn requests_join_and_leave_a_batch_unchanged() {
             .enumerate()
             .map(|(i, length)| BatchRequest {
                 prompt_ids: tokens[..length].to_vec(),
-                sampling: SamplingParams::default(),
-                seed: Some(0),
+                sampling: if i % 3 == 0 {
+                    sampled
+                } else {
+                    SamplingParams::default()
+                },
+                seed: Some(i as u64),
                 max_new_tokens: 2 + 5 * (i % 4),
                 stop_tokens: Vec::new(),
             })
@@ -973,10 +930,11 @@ fn requests_join_and_leave_a_batch_unchanged() {
             let replies =
                 generate_continuous_qwen35(&model, &requests, &batch, &cancel, &mut |_, _| {});
             for (request, together) in requests.iter().zip(replies.unwrap()) {
-                let greedy = config(request.max_new_tokens, SamplingParams::default(), 0);
+                let (sampling, seed) = (request.sampling, request.seed.unwrap());
+                let same = config(request.max_new_tokens, sampling, seed);
                 let prompt = &request.prompt_ids;
                 let (alone, _) =
-                    generate_step(&model, prompt, &greedy, &cancel, &mut |_| {}, None).unwrap();
+                    generate_step(&model, prompt, &same, &cancel, &mut |_| {}, None).unwrap();
                 let length = prompt.len();
                 assert_eq!(
                     together.tokens, alone.tokens,
@@ -986,6 +944,96 @@ fn requests_join_and_leave_a_batch_unchanged() {
         }
     }
 
+    // The second sequence's caller staged its ids, the first one's did not. The second one's are
+    // used up all the same, and its next token is read from what it is given.
+    let (model, _) = with_head(&device, 12);
+    let alone = |next: u32| {
+        let mut cache = model.new_cache();
+        run(&model, &mut cache, &[5, 6, 7, next], &[3, 1])
+            .narrow(1, 3, 1)
+            .unwrap()
+    };
+    let pool = crate::primitives::BlockPool::new(4);
+    let mut caches = [0, 1].map(|_| model.new_paged_cache(pool.clone()));
+    for cache in &mut caches {
+        run(&model, cache, &[5, 6], &[2]);
+    }
+    caches[1].set_prompt_ids(&[7]);
+    let [first, second] = &mut caches;
+    let both = Tensor::new(&[[7u32], [7]], &device).unwrap();
+    model
+        .decode_logits_per_seq(&both, &mut [first, second], &[2, 2])
+        .unwrap();
+    let next = run(&model, &mut caches[1], &[9], &[1]);
+    let expected = alone(9)
+        .squeeze(0)
+        .unwrap()
+        .to_device(&Device::Cpu)
+        .unwrap();
+    assert!(gap(&next, &expected) < TOLERANCE);
+
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::requests_join_and_leave_a_batch_unchanged");
+}
+
+/// The published config's request price at 2k, 16k and 100k prompt tokens, from the config alone:
+/// more than what a request keeps, linear in the context, and far below the memory a card has left
+/// beside the weights.
+#[test]
+fn a_published_request_is_priced_by_what_the_decoder_allocates() {
+    let config = std::fs::read_to_string(fixtures().join("config.json")).unwrap();
+    let cfg = Qwen35Config::from_json(&serde_json::from_str(&config).unwrap()).unwrap();
+    let qwen4 = cfg.qwen4.as_ref().unwrap();
+    let moe = cfg.moe.as_ref().unwrap();
+    let (slots, inter, hidden) = (
+        moe.experts_per_tok,
+        moe.moe_intermediate_size as usize,
+        cfg.hidden_size as usize,
+    );
+    // The dense bank on a GPU, where the rows of a decode step may copy their experts.
+    let copied =
+        crate::primitives::moe::gathered_bytes_per_token(slots, inter, hidden, DType::BF16);
+    assert!(copied > 50_000_000);
+    let experts = |rows: usize| {
+        let grouped = slots * (3 * inter + 2 * hidden) * 2 * rows;
+        (grouped as u64).max(copied * rows.min(8) as u64)
+    };
+    // 30 linear layers, each with the newest state and the one before it: the last 3 rows of the
+    // convolution's 8192 channels in bf16, and 32 heads of 128 x 128 in f32.
+    let recurrent = 30 * 2 * (3 * 8192 * 2 + 32 * 128 * 128 * 4);
+    let parts = |prompt: usize, new: usize, head: bool| {
+        let shape = [prompt, prompt + new, 1];
+        qwen4::request_bytes(&cfg, qwen4, DType::BF16, shape, recurrent, head, experts).unwrap()
+    };
+    let price = |prompt: usize, new: usize| parts(prompt, new, false).into_iter().sum::<u64>();
+    // K and V of the 10 attention layers: 2 heads of 256 values in bf16.
+    let kv = |positions: u64| positions * 10 * 2 * 2 * 256 * 2;
+
+    let gib = |n: u64| n << 30;
+    for (prompt, most) in [(2_048, gib(2)), (16_384, gib(3)), (100_000, gib(9))] {
+        let priced = price(prompt, 256);
+        let kept = kv(prompt as u64 + 256) + recurrent;
+        assert!(priced > kept && priced < most, "{prompt}: {priced}");
+        // A token of the prompt is never charged the experts it would copy in a decode step.
+        assert!(priced < copied * prompt as u64 / 50, "{prompt}: {priced}");
+    }
+    // Linear once a prompt fills whole pieces, up to the rounding of the tie-break buffers.
+    let step =
+        |from: usize, to: usize| (price(to, 256) - price(from, 256)) as f64 / (to - from) as f64;
+    let (near, far) = (step(16_384, 100_000), step(100_000, 1_000_000));
+    assert!(
+        (far / near - 1.0).abs() < 0.01,
+        "{near} and {far} per token"
+    );
+    // A longer reply is paid for too.
+    assert!(price(100_000, 8_192) - price(100_000, 256) >= kv(8_192 - 256));
+
+    // An MTP route adds the head's own K and V and index twice, which the decoder's do not include,
+    // and twice the four streams of every prompt row.
+    let ([kept, working], [with_head, warming]) =
+        (parts(100_000, 256, false), parts(100_000, 256, true));
+    let positions = 100_256;
+    let index = qwen4::index_bytes(qwen4, &cfg, DType::BF16, positions, 0);
+    assert_eq!(with_head - kept, 2 * (kv(positions as u64) / 10 + index));
+    assert_eq!(warming - working, 2 * 100_000 * 4 * 2048 * 2);
 }

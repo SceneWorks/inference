@@ -1175,6 +1175,69 @@ fn a_head_that_will_not_run_is_neither_loaded_nor_priced() {
     assert!(weights.keys().count() > 100 && !weights.keys().any(is_mtp_tensor));
 }
 
+/// A request that drafts with the head pays for it: for the K and V and the index of its layer, as
+/// they were before the drafts and as these left them, and for the residual streams of the prompt,
+/// in the decoder's pieces and joined.
+#[test]
+fn an_mtp_route_pays_for_its_head() {
+    let dir = snapshot();
+    let provider = load(dir.path());
+    let Decoder::Qwen35(model) = &provider.model else {
+        panic!("not the hybrid decoder");
+    };
+    for (prompt, new) in [(40, 16), (100_000, 8_192)] {
+        let price = |proposer| {
+            let route = DecodeRoute::Engine {
+                proposer,
+                drafts: 3,
+            };
+            provider.request_bytes(route, prompt, new, 0).unwrap()
+        };
+        let positions = prompt + new as usize + 3;
+        let layers = model.full_attention_layers() as u64;
+        let kv = model.static_kv_bytes(positions) as u64 / layers;
+        let head = 2 * (kv + model.mtp_index_bytes(positions));
+        let streams = 2 * prompt as u64 * model.mtp_row_bytes();
+        assert_eq!(
+            price(ProposerKind::Mtp) - price(ProposerKind::PromptLookup),
+            head + streams
+        );
+    }
+}
+
+/// A batch pays for each thing once: for one request it is the request's own price, but for the
+/// blocks its pool rounds the K and V up to.
+#[test]
+fn a_batch_of_one_is_priced_as_its_request() {
+    use super::super::generate::{
+        qwen35_batch_peak_bytes, qwen35_batch_pool_bytes, Qwen35BatchSlotGeom,
+    };
+    let dir = snapshot();
+    let provider = load(dir.path());
+    let Decoder::Qwen35(model) = &provider.model else {
+        panic!("not the hybrid decoder");
+    };
+    let geometry = provider.qwen35_batch_geometry(model).unwrap();
+    for (prompt, new) in [(3_000, 100), (100_000, 8_192)] {
+        let request = DecodeRoute::Reference;
+        let single = provider.request_bytes(request, prompt, new, 77).unwrap();
+        let workspace = provider.qwen35_prefill_workspace(model, geometry, prompt, new, 77);
+        let slot = Qwen35BatchSlotGeom {
+            admitted_prompt: prompt,
+            max_new_tokens: new,
+            single_prefill_workspace: workspace.unwrap(),
+        };
+        let batch = qwen35_batch_peak_bytes(geometry, &[slot], 1).unwrap();
+        let pool = qwen35_batch_pool_bytes(geometry, &[slot], 1).unwrap();
+        let positions = prompt + new as usize;
+        let kv = model.static_kv_bytes(positions) as u64;
+        let index = model.qwen4_state_bytes(positions, 0);
+        // The batch counts the index by the token, so it misses its rounding.
+        let difference = (batch - pool + kv).abs_diff(single);
+        assert!(difference < index / 4, "{difference} of {single}, {index}");
+    }
+}
+
 /// With room for the model and none for its head, the model loads without it and says so. With
 /// less, the load is refused as it is without a head.
 #[test]
@@ -1205,8 +1268,11 @@ fn a_head_that_does_not_fit_is_left_out() {
     assert!(load_in(without / 2).is_err());
 }
 
-/// A request whose memory has no room for drafting with the head runs without it and names that, as
-/// does one to a model without a head.
+/// A request drafts with the most its memory has room for, and names what it went without: the head
+/// at a shallower depth before prompt lookup, and that before plain decoding. An explicit `mtp`
+/// that does not fit runs plain. A model without a head names that. The memory is chosen from the
+/// prices, which depend on the device: the head at one draft can cost less than prompt lookup at
+/// its recommended depth.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_request_without_room_for_the_head_runs_without_it() {
@@ -1226,40 +1292,89 @@ fn a_request_without_room_for_the_head_runs_without_it() {
         let route = DecodeRoute::Engine { proposer, drafts };
         provider.request_bytes(route, prompt, 24, 0).unwrap()
     };
-    let lookup = price(ProposerKind::PromptLookup, PROMPT_LOOKUP_MAX_DEPTH);
-    let mtp = price(ProposerKind::Mtp, 1);
-    // The head is warmed from the four streams of every prompt token.
-    assert!(mtp > lookup + prompt as u64 * 4 * 32 * 2, "{mtp}, {lookup}");
-    let plain = run(&provider, &ask(Speculative::Off)).1;
-    for speculative in [
-        Speculative::Auto,
-        Speculative::proposer(SpeculativeProposer::Mtp, 3),
-    ] {
-        provider.clear_prefix_cache();
-        let (out, ids) = {
-            let _memory = super::prefix_cache::MemoryOverride::set(lookup);
-            run(&provider, &ask(speculative))
-        };
-        let report = out.decode.unwrap();
-        assert_ne!(report.proposer, ProposerKind::Mtp);
-        assert_eq!(
-            report.fallbacks,
-            [core_llm::MTP_NOT_ADMITTED],
-            "{speculative:?}"
+    for drafts in 1..=PROMPT_LOOKUP_MAX_DEPTH {
+        // The head is warmed from the four streams of every prompt token.
+        let (mtp, lookup) = (
+            price(ProposerKind::Mtp, drafts),
+            price(ProposerKind::PromptLookup, drafts),
         );
-        assert_eq!(ids, plain);
-        provider.clear_prefix_cache();
-        let (out, ids) = run(&provider, &ask(speculative));
-        assert_eq!(out.decode.unwrap().proposer, ProposerKind::Mtp);
-        assert_eq!(ids, plain);
+        assert!(
+            mtp > lookup + prompt as u64 * 4 * 32 * 2,
+            "{drafts}: {mtp}, {lookup}"
+        );
     }
+    let capabilities = &provider.descriptor().capabilities;
+    let mtp_depth = capabilities.mtp.unwrap().recommended_draft_tokens;
+    let halves = |depth: u32| std::iter::successors(Some(depth), |&d| (d > 1).then_some(d / 2));
+    let choices: Vec<(ProposerKind, u32)> = halves(mtp_depth)
+        .map(|depth| (ProposerKind::Mtp, depth))
+        .chain(
+            halves(core_llm::PROMPT_LOOKUP_RECOMMENDED_DEPTH)
+                .map(|depth| (ProposerKind::PromptLookup, depth)),
+        )
+        .chain([(ProposerKind::None, 0)])
+        .collect();
+    let plain = run(&provider, &ask(Speculative::Off)).1;
+    let run_in = |memory, speculative| {
+        provider.clear_prefix_cache();
+        let _memory = super::prefix_cache::MemoryOverride::set(memory);
+        let (out, ids) = run(&provider, &ask(speculative));
+        assert_eq!(ids, plain, "{memory}, {speculative:?}");
+        out.decode.unwrap()
+    };
+    let mut taken = Vec::new();
+    for &(proposer, depth) in &choices {
+        let memory = price(proposer, depth);
+        let (proposer, depth) = *choices
+            .iter()
+            .find(|&&(proposer, depth)| price(proposer, depth) <= memory)
+            .unwrap();
+        let report = run_in(memory, Speculative::Auto);
+        let adaptive = report.adaptive_speculative.unwrap();
+        assert_eq!(
+            (adaptive.initial_proposer, adaptive.initial_depth),
+            (proposer, depth),
+            "{memory}: {:?}",
+            report.fallbacks
+        );
+        let mut expected = Vec::new();
+        if proposer != ProposerKind::Mtp {
+            expected.push(core_llm::MTP_NOT_ADMITTED.to_string());
+        }
+        if proposer == ProposerKind::None {
+            expected.push(core_llm::PROMPT_LOOKUP_NOT_ADMITTED.to_string());
+        }
+        let recommended = match proposer {
+            ProposerKind::Mtp => mtp_depth,
+            ProposerKind::PromptLookup => core_llm::PROMPT_LOOKUP_RECOMMENDED_DEPTH,
+            _ => 0,
+        };
+        if depth < recommended {
+            expected.push(core_llm::auto_depth_not_admitted(
+                proposer,
+                recommended,
+                depth,
+            ));
+        }
+        assert_eq!(report.fallbacks, expected, "{memory}");
+        taken.push((proposer, depth));
+    }
+    assert!(taken.contains(&(ProposerKind::Mtp, 1)) && taken.contains(&(ProposerKind::None, 0)));
+
+    let mtp = Speculative::proposer(SpeculativeProposer::Mtp, 3);
+    let memory = price(ProposerKind::Mtp, 3);
+    let report = run_in(memory, mtp);
+    assert_eq!(report.proposer, ProposerKind::Mtp);
+    assert!(report.fallbacks.is_empty(), "{:?}", report.fallbacks);
+    let report = run_in(memory - 1, mtp);
+    assert_eq!(report.proposer, ProposerKind::None);
+    assert_eq!(report.fallbacks, [core_llm::MTP_NOT_ADMITTED]);
 
     // A model that has no head says so too, and `auto` drafts from the prompt.
     let absent = snapshot_with(|tensors| tensors.retain(|name, _| !is_mtp_tensor(name)));
     let provider = load_exact(absent.path());
     let (out, _) = run(&provider, &ask(Speculative::Auto));
     assert_eq!(out.decode.unwrap().proposer, ProposerKind::PromptLookup);
-    let mtp = Speculative::proposer(SpeculativeProposer::Mtp, 3);
     let report = run(&provider, &ask(mtp)).0.decode.unwrap();
     assert_eq!(report.proposer, ProposerKind::None);
     assert!(
@@ -1348,7 +1463,7 @@ fn a_second_turn_continues_from_the_first() {
 }
 
 /// Up to eight requests run together, each as it would alone: text and images of different lengths,
-/// JSON and reasoning, some leaving early and others taking their place.
+/// JSON and reasoning, sampled and greedy, some leaving early and others taking their place.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn batched_and_constrained_requests_decode() {
@@ -1364,8 +1479,22 @@ fn batched_and_constrained_requests_decode() {
                 ..request(vec![Content::text("xyzw ".repeat(length))])
             });
         }
+        let sampled: Vec<TextLlmRequest> = requests[..7]
+            .iter()
+            .enumerate()
+            .map(|(n, request)| TextLlmRequest {
+                sampling: Sampling {
+                    temperature: 0.9,
+                    top_p: 0.95,
+                    ..Sampling::default()
+                },
+                seed: Some(n as u64),
+                ..request.clone()
+            })
+            .collect();
+        requests.extend(sampled);
         // This one does not fit the context, and the others do not notice.
-        let refused = requests.len() - 2;
+        let refused = 10;
         requests[refused].messages = vec![Message::user("a ".repeat(1500))];
 
         for together in [requests.clone(), requests[..2].to_vec()] {
@@ -1399,6 +1528,74 @@ fn batched_and_constrained_requests_decode() {
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen4::batched_and_constrained_requests_decode");
+}
+
+/// A prompt is stopped between two of its pieces: a request canceled during the first runs neither
+/// of the other two, and says that it was canceled.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_long_prompt_stops_when_its_request_is_canceled() {
+    use crate::primitives::host_sync_count;
+    let dir = snapshot();
+    edit_config(dir.path(), |config| {
+        config["max_position_embeddings"] = json!(1 << 15);
+    });
+    let provider = load_exact(dir.path());
+    let words = Content::text("xyzw ".repeat(1700));
+    let mut image = reference("image").0.messages[0].content.clone();
+    image.push(words.clone());
+    let work = |canceled: bool, request: &TextLlmRequest, batch: bool| {
+        provider.clear_prefix_cache();
+        let cancel = core_llm::CancelFlag::new();
+        let (signal, before) = (cancel.clone(), host_sync_count());
+        // The prompt begins, and the request is canceled before its first piece has run.
+        let progress = core_llm::GenerationProgressObserver::new(move |phase| {
+            if canceled && phase == Some(core_llm::GenerationPhase::Prefilling) {
+                signal.cancel();
+            }
+        });
+        let request = TextLlmRequest {
+            cancel,
+            progress: Some(progress),
+            max_new_tokens: 1,
+            ..request.clone()
+        };
+        let reply = if batch {
+            let other = TextLlmRequest {
+                max_new_tokens: 1,
+                ..self::request(vec![Content::text("Hello.")])
+            };
+            let mut replies = provider.generate_batch(&[request, other], &mut |_, _| {});
+            assert!(replies.pop().unwrap().is_ok());
+            replies.pop().unwrap()
+        } else {
+            provider.generate(&request, &mut |_| {})
+        };
+        match reply {
+            Err(CoreError::Canceled) => assert!(canceled),
+            reply => assert!(!canceled && reply.unwrap().usage.prompt_tokens > 8192),
+        }
+        host_sync_count() - before
+    };
+    for content in [vec![words], image] {
+        for (speculative, batch) in [
+            (Speculative::Off, false),
+            (Speculative::proposer(SpeculativeProposer::Mtp, 3), false),
+            (Speculative::Off, true),
+        ] {
+            let request = TextLlmRequest {
+                speculative: Some(speculative),
+                ..request(content.clone())
+            };
+            let (whole, stopped) = (work(false, &request, batch), work(true, &request, batch));
+            println!("{whole} host reads, {stopped} when canceled");
+            // The dispatch of the experts reads once per piece in each of the eight layers.
+            assert!(whole >= stopped + 2 * 8, "{stopped} of {whole}");
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen4::a_long_prompt_stops_when_its_request_is_canceled");
 }
 
 /// `quantize` packs what it packs of a Qwen3.5 mixture of experts, the experts and the output head
