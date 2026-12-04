@@ -1,0 +1,86 @@
+name: Real-weight validation (Qwen4-35B-A3B)
+
+# The real-weight acceptance run of Qwen4-35B-A3B (SW-7385), called by `real-weights.yml`'s `qwen4`
+# job after its `validate-selection` barrier. Dispatch-only, on its own profile, never `all`: it
+# reads a 114 GB checkpoint and needs about 86 GiB of one card for the official bf16 weights.
+# `scripts/release/qwen4_acceptance.py` documents the request, the conversations and the checks.
+
+on:
+  workflow_call:
+    inputs:
+      profile:
+        description: The caller's dispatched real-weight profile
+        type: string
+        required: true
+      qwen4_request:
+        description: The caller's dispatched Qwen4 acceptance request (JSON)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target
+
+jobs:
+  # The run takes whichever card has the room, under the host-global per-card lock, and waits up to
+  # an hour for one. The first run downloads 114 GB into the runner's Hub cache; every run checks
+  # each file's SHA-256. `timeout-minutes` is a runaway guard.
+  candle-qwen4:
+    name: Qwen4-35B-A3B acceptance (Candle/CUDA)
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'qwen4-cuda'
+    runs-on: [self-hosted, windows, cuda, real-weights]
+    timeout-minutes: 360
+    env:
+      QWEN4_REQUEST: ${{ inputs.qwen4_request }}
+      MODEL_PROOF_HUB_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      # The bottom rung of the arch ladder, not the hardware; see the note on `same-l-cuda`.
+      CUDA_COMPUTE_CAP: "80"
+      CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
+      VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Install pinned uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.12.3"
+          enable-cache: false
+      - name: Install reviewed CPython 3.12
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
+      - name: Validate the request and initialize the evidence directory
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-qwen4\validate-the-request-and-initialize-the-evidence-directory.cmd
+      - name: Stage the pinned Hub snapshot
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-qwen4\stage-the-pinned-hub-snapshot.cmd
+      # `dtolnay/rust-toolchain` runs its steps with `shell: bash`; on this runner a bare `bash` is
+      # WSL's, which has no distribution (sc-24446).
+      - name: Select Git Bash
+        shell: cmd
+        run: |
+          if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
+          echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
+        with:
+          toolchain: 1.96.0
+      # The runner service exports RUSTC_WRAPPER=sccache, whose daemon resets mid-build on heavy
+      # Candle/CUDA graphs; see `candle-qwen-image-2-1`. Clear it for this job only.
+      - name: Disable unstable sccache wrapper for the heavy Candle lane
+        shell: powershell
+        run: |
+          Add-Content -Path $env:GITHUB_ENV -Value 'RUSTC_WRAPPER='
+          Remove-Item Env:RUSTC_WRAPPER -ErrorAction SilentlyContinue
+      - name: Build, play the conversations and check the record
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-qwen4\build-and-run.cmd
+      - name: Keep the Qwen4 acceptance record
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qwen4-cuda-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qwen4-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 30

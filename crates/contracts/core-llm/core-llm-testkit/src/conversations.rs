@@ -1,0 +1,344 @@
+//! Run scripted conversations against a loaded provider and record every reply (SW-7385).
+//!
+//! A benchmark row is one request; a chat is several, where each request carries the model's own
+//! earlier replies: its thinking, its tool calls and the tool's results. This module plays such a
+//! script through the contract and writes what came back. It judges nothing — the caller's script
+//! reads the record.
+//!
+//! The scenario is `{"conversations": [...]}`. A conversation has:
+//!
+//! | key | meaning |
+//! |-----|---------|
+//! | `id` | its name in the record |
+//! | `turns` | user turns in order: `{"text", "images": [path, …]}` (`images` optional, placed before the text) |
+//! | `max_new_tokens` | the budget of each reply |
+//! | `system` | optional system prompt |
+//! | `thinking` | optional [`BenchThinking`] spelling (default `default`) |
+//! | `sampling` | optional [`parse_bench_sampling`](crate::parse_bench_sampling) spec (default `"greedy"`); the seed is 0 |
+//! | `tools` | optional `[{"name", "description", "parameters"}]` |
+//! | `tool_results` | tool name → the result text returned for every call to it |
+//! | `schema` | optional JSON Schema every reply is constrained to |
+//!
+//! When a reply calls tools, their results are appended and the model replies again, at most
+//! [`MAX_TOOL_ROUNDS`] times per user turn.
+
+use crate::speculative::{bench_sample, load_report_json, observe_with, Observed};
+use crate::{parse_bench_sampling, BenchMemory, BenchThinking};
+use core_llm::{
+    Constraint, Content, ImageRef, JsonSchema, Message, Role, TextLlm, TextLlmRequest, ToolSpec,
+};
+use serde_json::{json, Map, Value};
+use std::path::Path;
+
+/// How many times one user turn may call tools before the conversation is recorded as an error.
+pub const MAX_TOOL_ROUNDS: usize = 4;
+
+/// Play every conversation of the scenario file `scenario` and write the record to `output`:
+/// `header`'s keys, `load` (the load report), `memory` (the reader) and `conversations` — per
+/// conversation its `id`, `replies` and `error` (`null` when it finished). The file is rewritten
+/// after each conversation, and one that fails does not stop the next, so a long run that dies
+/// keeps what it had.
+pub fn run_conversations(
+    provider: &dyn TextLlm,
+    scenario: &Path,
+    output: &Path,
+    mut header: Map<String, Value>,
+    memory: Option<&BenchMemory<'_>>,
+) -> Result<Value, String> {
+    let text = std::fs::read_to_string(scenario)
+        .map_err(|e| format!("read {}: {e}", scenario.display()))?;
+    let spec: Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", scenario.display()))?;
+    let conversations = spec["conversations"]
+        .as_array()
+        .ok_or("the scenario has no `conversations` array")?;
+    header.insert(
+        "load".into(),
+        provider
+            .load_report()
+            .as_ref()
+            .map_or(Value::Null, load_report_json),
+    );
+    header.insert(
+        "memory".into(),
+        memory.map_or(Value::Null, BenchMemory::to_json),
+    );
+    let mut done = Vec::new();
+    loop {
+        header.insert("conversations".into(), json!(done));
+        let record = Value::Object(header.clone());
+        let text = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
+        std::fs::write(output, text + "\n")
+            .map_err(|e| format!("write {}: {e}", output.display()))?;
+        let Some(conversation) = conversations.get(done.len()) else {
+            return Ok(record);
+        };
+        let mut replies = Vec::new();
+        let error = run_conversation(provider, conversation, memory, &mut replies).err();
+        done.push(json!({"id": conversation["id"], "replies": replies, "error": error}));
+    }
+}
+
+fn run_conversation(
+    provider: &dyn TextLlm,
+    spec: &Value,
+    memory: Option<&BenchMemory<'_>>,
+    replies: &mut Vec<Value>,
+) -> Result<(), String> {
+    let mut request = request(spec)?;
+    let turns = spec["turns"]
+        .as_array()
+        .ok_or("a conversation needs a `turns` array")?;
+    for (turn, user) in turns.iter().enumerate() {
+        request.messages.push(user_message(user)?);
+        for round in 0.. {
+            let reply = observe_with(provider, &request, memory)
+                .map_err(|e| format!("turn {turn} round {round}: {e}"))?;
+            replies.push(reply_json(turn, round, &reply));
+            let calls = reply.tool_calls.clone();
+            let mut message = Message::assistant(reply.text).with_tool_calls(reply.tool_calls);
+            message.thinking = reply.thinking;
+            request.messages.push(message);
+            if calls.is_empty() {
+                break;
+            }
+            if round == MAX_TOOL_ROUNDS {
+                return Err(format!(
+                    "turn {turn} still calls tools after {round} rounds"
+                ));
+            }
+            for call in calls {
+                let result = spec["tool_results"][call.name.as_str()]
+                    .as_str()
+                    .ok_or_else(|| format!("turn {turn} called unknown tool `{}`", call.name))?;
+                request.messages.push(Message::text(Role::Tool, result));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The conversation's request before its first user turn.
+fn request(spec: &Value) -> Result<TextLlmRequest, String> {
+    let max_new_tokens = spec["max_new_tokens"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or("a conversation needs `max_new_tokens`")?;
+    let mut request = TextLlmRequest::new(Vec::new(), max_new_tokens);
+    request.seed = Some(0);
+    if let Some(sampling) = spec.get("sampling") {
+        request.sampling = parse_bench_sampling(&sampling.to_string())?;
+    } else {
+        request.sampling = core_llm::Sampling::greedy();
+    }
+    BenchThinking::parse(spec["thinking"].as_str().unwrap_or("default"))?.apply(&mut request);
+    if let Some(schema) = spec.get("schema") {
+        let schema = JsonSchema::compile(schema).map_err(|e| format!("schema: {e}"))?;
+        request.constraint = Some(Constraint::JsonSchema(schema));
+    }
+    for tool in spec["tools"].as_array().into_iter().flatten() {
+        request.tools.push(ToolSpec::new(
+            tool["name"].as_str().ok_or("a tool needs a `name`")?,
+            tool["description"].as_str().unwrap_or_default(),
+            tool["parameters"].clone(),
+        ));
+    }
+    if let Some(system) = spec["system"].as_str() {
+        request.messages.push(Message::system(system));
+    }
+    Ok(request)
+}
+
+fn user_message(turn: &Value) -> Result<Message, String> {
+    let mut content = Vec::new();
+    for path in turn["images"].as_array().into_iter().flatten() {
+        let path = path.as_str().ok_or("an image must be a path")?;
+        let image = image::open(path)
+            .map_err(|e| format!("image {path}: {e}"))?
+            .to_rgb8();
+        let (width, height) = image.dimensions();
+        content.push(Content::Image(ImageRef::new(
+            width,
+            height,
+            image.into_raw(),
+        )?));
+    }
+    content.push(Content::text(
+        turn["text"].as_str().ok_or("a turn needs `text`")?,
+    ));
+    Ok(Message {
+        content,
+        ..Message::user("")
+    })
+}
+
+/// One reply's record. `token_ids` are the streamed tokens: the reply's text and thinking without
+/// the markers, the tool-call markup or the stop token.
+fn reply_json(turn: usize, round: usize, reply: &Observed) -> Value {
+    let (sample, timing_source) = bench_sample(reply);
+    json!({
+        "turn": turn,
+        "round": round,
+        "prompt_tokens": reply.prompt_tokens,
+        "finish_reason": reply.finish.map(|f| format!("{f:?}").to_lowercase()),
+        "text": reply.text,
+        "thinking": reply.thinking,
+        "tool_calls": reply.tool_calls.iter()
+            .map(|c| json!({"name": c.name, "arguments": c.arguments}))
+            .collect::<Vec<_>>(),
+        "token_ids": reply.tokens.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        "sample": sample.to_json(),
+        "timing_source": timing_source,
+        "decode": reply.report.as_ref().map(|r| json!({
+            "path": r.path,
+            "proposer": r.proposer.label(),
+            "attention": r.attention,
+            "kv_cache": r.kv_cache,
+            "prefill_forwards": r.prefill_forwards,
+            "target_forwards": r.target_forwards,
+            "proposed_tokens": r.proposed_tokens,
+            "accepted_tokens": r.accepted_tokens,
+            "fallbacks": r.fallbacks,
+        })),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_llm::{
+        FinishReason, StreamEvent, TextLlmDescriptor, TextLlmOutput, ThinkingMode, ToolCall, Usage,
+    };
+    use std::cell::RefCell;
+
+    /// Calls `lookup` on the first request, then answers with the last message's text.
+    struct Scripted {
+        descriptor: TextLlmDescriptor,
+        seen: RefCell<Vec<TextLlmRequest>>,
+    }
+
+    impl TextLlm for Scripted {
+        fn descriptor(&self) -> &TextLlmDescriptor {
+            &self.descriptor
+        }
+
+        fn validate(&self, _: &TextLlmRequest) -> core_llm::Result<()> {
+            Ok(())
+        }
+
+        fn generate(
+            &self,
+            request: &TextLlmRequest,
+            on_event: &mut dyn FnMut(StreamEvent),
+        ) -> core_llm::Result<TextLlmOutput> {
+            self.seen.borrow_mut().push(request.clone());
+            let text = request.messages.last().unwrap().text_content();
+            on_event(StreamEvent::Token {
+                id: 7,
+                text: text.clone(),
+                index: 0,
+                channel: core_llm::Channel::Content,
+            });
+            let first = self.seen.borrow().len() == 1;
+            let mut arguments = Map::new();
+            arguments.insert("part".into(), json!("KX-4417"));
+            Ok(TextLlmOutput {
+                text,
+                thinking: Some("hm".into()),
+                tool_calls: if first {
+                    vec![ToolCall::new("lookup", arguments)]
+                } else {
+                    Vec::new()
+                },
+                usage: Usage {
+                    prompt_tokens: 3,
+                    generated_tokens: 1,
+                },
+                finish_reason: Some(FinishReason::Stop),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn a_tool_call_is_answered_and_carried_into_the_next_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let picture = dir.path().join("two.png");
+        image::RgbImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6])
+            .unwrap()
+            .save(&picture)
+            .unwrap();
+        let scenario = dir.path().join("scenario.json");
+        let spec = json!({"conversations": [
+            {
+                "id": "chat",
+                "system": "Be brief.",
+                "thinking": "on",
+                "sampling": {"temperature": 1.0, "top_k": 20},
+                "max_new_tokens": 9,
+                "tools": [{"name": "lookup", "description": "d", "parameters": {"type": "object"}}],
+                "tool_results": {"lookup": "83.15"},
+                "turns": [{"text": "price?", "images": [picture]}, {"text": "thanks"}],
+            },
+            {"id": "broken", "max_new_tokens": 9, "turns": [{"text": "x", "images": ["absent.png"]}]},
+            {"id": "plain", "max_new_tokens": 1, "thinking": "off", "turns": [{"text": "hi"}]},
+        ]});
+        std::fs::write(&scenario, spec.to_string()).unwrap();
+        let provider = Scripted {
+            descriptor: TextLlmDescriptor {
+                id: "scripted".into(),
+                family: "stub".into(),
+                backend: "test".into(),
+                capabilities: Default::default(),
+            },
+            seen: RefCell::new(Vec::new()),
+        };
+        let output = dir.path().join("record.json");
+        let mut header = Map::new();
+        header.insert("backend".into(), json!("test"));
+        let record = run_conversations(&provider, &scenario, &output, header, None).unwrap();
+
+        let on_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(&output).unwrap()).unwrap();
+        assert_eq!(
+            on_disk["conversations"][2]["replies"][0]["text"],
+            record["conversations"][2]["replies"][0]["text"]
+        );
+        assert_eq!(record["backend"], "test");
+        let chat = &record["conversations"][0];
+        assert_eq!(chat["error"], Value::Null);
+        let at = |i: usize| (&chat["replies"][i]["turn"], &chat["replies"][i]["round"]);
+        assert_eq!(chat["replies"].as_array().unwrap().len(), 3);
+        assert_eq!(at(1), (&json!(0), &json!(1)));
+        assert_eq!(at(2), (&json!(1), &json!(0)));
+        assert_eq!(
+            chat["replies"][0]["tool_calls"],
+            json!([{"name": "lookup", "arguments": {"part": "KX-4417"}}])
+        );
+        assert_eq!(chat["replies"][0]["finish_reason"], "stop");
+        assert_eq!(chat["replies"][1]["text"], "83.15");
+        assert_eq!(chat["replies"][1]["token_ids"], json!([7]));
+        // A failed conversation is named and the next one still runs.
+        let broken = record["conversations"][1]["error"].as_str().unwrap();
+        assert!(broken.contains("absent.png"), "{broken}");
+        assert_eq!(record["conversations"][2]["replies"][0]["text"], "hi");
+
+        let seen = provider.seen.borrow();
+        assert_eq!(seen[0].thinking, ThinkingMode::Enabled);
+        assert_eq!((seen[0].sampling.top_k, seen[0].seed), (20, Some(0)));
+        assert_eq!(
+            seen[0].messages[1].content[0],
+            Content::Image(ImageRef::new(2, 1, vec![1, 2, 3, 4, 5, 6]).unwrap())
+        );
+        let roles: Vec<_> = seen[2].messages.iter().map(|m| m.role).collect();
+        use Role::{Assistant, System, Tool, User};
+        assert_eq!(
+            roles,
+            [System, User, Assistant, Tool, Assistant, User],
+            "the last request carries the whole exchange"
+        );
+        assert_eq!(seen[2].messages[2].thinking.as_deref(), Some("hm"));
+        assert_eq!(seen[2].messages[2].tool_calls.len(), 1);
+        assert_eq!(seen[3].thinking, ThinkingMode::Disabled);
+    }
+}

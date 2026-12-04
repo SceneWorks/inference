@@ -355,7 +355,7 @@ def qwen21_primary_concurrency_errors(workflow: dict) -> list[str]:
                 proof_dispatch = event == "workflow_dispatch" and profile in {"model-inference-proofs", "ios-selected-captures", "ios-prequant", "ios-simulator-sana",
                     "synthetic-w4a8-mlx", "synthetic-w4a8-cuda", "synthetic-w4a8-both",
                     "moss-edit-cuda", "moss-edit-metal", "moss-cpu-fixture",
-                    "moss-metal-fixture", "llm-decoder-fixture", "moss-cuda-unit"}
+                    "moss-metal-fixture", "llm-decoder-fixture", "moss-cuda-unit", "qwen4-cuda"}
                 expected = "inference-real-weights-qwen21-primary-mac" if primary else "inference-real-weights-physical-host"
                 # SW-7202: the full-tier conversions serialize per backend, outside the shared group.
                 if event == "workflow_dispatch" and profile in QWEN38_FULL_TIERS_PROFILES:
