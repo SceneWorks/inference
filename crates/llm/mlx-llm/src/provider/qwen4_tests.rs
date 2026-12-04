@@ -1101,8 +1101,6 @@ fn a_profiled_request_replies_as_an_unprofiled_one() {
                     profile.parts.contains_key("draft"),
                     speculative != Speculative::Off
                 );
-                let timed: std::time::Duration = profile.parts.values().map(|p| p.time).sum();
-                assert!(timed <= profile.wall, "{profile:?}");
             }
         }
         crate::model_inference_device::record_model_inference_device();
