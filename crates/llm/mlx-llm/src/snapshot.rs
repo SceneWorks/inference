@@ -869,6 +869,12 @@ ArtifactInput,
             source.display()
         )));
     }
+    // `Weights` leaves the lookup table in its files, so a copy written from it would lack the table.
+    if !matches!(core_llm::qwen4::Qwen4Moe::from_config(&config), Ok(None)) {
+        return Err(Error::Unsupported(
+            "Qwen4 tiers are not prepared yet; load the original snapshot with `quantize`".into(),
+        ));
+    }
     if drop_native_mtp {
         fn no_mtp_layers(map: &mut serde_json::Map<String, Value>) {
             if map.contains_key("mtp_num_hidden_layers") {

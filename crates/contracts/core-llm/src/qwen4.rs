@@ -21,7 +21,7 @@ mod table;
 
 pub use chat::{load_tokenizer, Qwen4ChatTemplate};
 pub use ngram::{NgramHasher, NgramHistory};
-pub use table::NgramTable;
+pub use table::{is_table_tensor, weight_shards, NgramTable};
 
 /// The seed the reference derives the hash multipliers from when a config names none. Published
 /// configs do not.

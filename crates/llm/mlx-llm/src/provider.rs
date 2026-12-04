@@ -32,6 +32,7 @@ use core_llm::{
 };
 
 use core_llm::merged_frame_timestamps;
+use core_llm::qwen4::{Qwen4ChatTemplate, Qwen4Moe};
 use core_llm::DraftReport;
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
@@ -52,7 +53,6 @@ use crate::decode::{
 use crate::error::to_core;
 use crate::image::{Qwen35ImageProcessor, Qwen35Preprocess};
 use crate::models::gemma4_mm;
-use crate::models::qwen35::refuse_qwen4;
 use crate::models::{
     BlockDraftPrefixSnapshot, CausalLm, Gemma4Layout, Gemma4Mm, Gemma4MmConfig, Qwen35Cache,
     Qwen35Config, Qwen35Model, Qwen35VisionConfig, Qwen35VisionModel, VlmDecode,
@@ -490,6 +490,14 @@ impl Decode for Decoder {
 }
 
 impl Decoder {
+    /// The Qwen4 settings of a Qwen4 decoder.
+    fn qwen4(&self) -> Option<&Qwen4Moe> {
+        match self {
+            Decoder::Qwen35(m) => m.config().qwen4.as_ref(),
+            Decoder::Causal(_) => None,
+        }
+    }
+
     fn memory_geometry(&self) -> LlmMemoryGeometry {
         let (query_heads, kv_heads, head_dim, layers, hidden, intermediate, vocab, recurrent) =
             match self {
@@ -1890,9 +1898,6 @@ impl LlamaProvider {
         // SW-7099: a ModelOpt NVFP4 snapshot is refused by name before admission too — MLX loads
         // the tier converted from it, never its packed U8 codes as dense weights.
         modelopt_refusal(spec.source_path())?;
-        if let Some(config) = read_json(spec.source_path(), "config.json") {
-            refuse_qwen4(&config).map_err(to_core)?;
-        }
         // sc-24135: NVFP4 is refused by name before admission, so a memory refusal cannot mask it.
         let quant = spec.quantize.map(quant_spec).transpose()?;
         let validated_adapter = if spec.adapter.is_some() {
@@ -2014,6 +2019,10 @@ impl LlamaProvider {
             Some(core_llm::draft_refusal(
                 "SenseNova Loop has no qualified draft route",
             ))
+        } else if self.model.qwen4().is_some() {
+            Some(core_llm::draft_refusal(
+                "a Qwen4 target does not run drafts yet",
+            ))
         } else {
             core_llm::draft_tokenizer_refusal(&self.tokenizer, source_path)
         };
@@ -2066,6 +2075,12 @@ impl LlamaProvider {
                 )
                 .to_string());
             };
+            if target.config().qwen4.is_some() {
+                return Err(core_llm::BlockDraftRefusal::TargetFamily(
+                    "block drafts are not supported on a Qwen4 target yet".into(),
+                )
+                .to_string());
+            }
             // DSpine's refinement scores candidates against the LM head's dense rows; DFlash2's
             // selector reads only the head's logits, which a Prism head computes as any other.
             if target.is_prism() && format == core_llm::BlockDraftFormat::DSpine {
@@ -2297,7 +2312,12 @@ impl LlamaProvider {
             descriptor.capabilities.supports_video = video_token_id.is_some();
             Some(Qwen35Vision {
                 tower,
-                processor: Qwen35ImageProcessor::default(),
+                processor: Qwen35ImageProcessor {
+                    patch_size: vcfg.patch_size as usize,
+                    temporal_patch_size: vcfg.temporal_patch_size as usize,
+                    merge_size: vcfg.spatial_merge_size as usize,
+                    ..Default::default()
+                },
                 vision_start_token_id: cfg_value
                     .get("vision_start_token_id")
                     .and_then(|x| x.as_i64())
@@ -2331,13 +2351,18 @@ impl LlamaProvider {
             None
         };
 
-        let tokenizer = crate::__model_input_reader!(
-            Tokenizer::from_file(dir.join("tokenizer.json")),
-            "crates/llm/mlx-llm/src/provider.rs::load_admitted::Tokenizer::from_file@87862",
-            Tokenizer,
-            dir.join("tokenizer.json"),
-            |__model_input_path| Tokenizer::from_file(__model_input_path)
-        )?;
+        let qwen4 = Qwen4Moe::from_config(&cfg_value).map_err(CoreError::Unsupported)?;
+        let tokenizer = if qwen4.is_some() {
+            core_llm::qwen4::load_tokenizer(dir)?
+        } else {
+            crate::__model_input_reader!(
+                Tokenizer::from_file(dir.join("tokenizer.json")),
+                "crates/llm/mlx-llm/src/provider.rs::load_admitted::Tokenizer::from_file@87862",
+                Tokenizer,
+                dir.join("tokenizer.json"),
+                |__model_input_path| Tokenizer::from_file(__model_input_path)
+            )?
+        };
         if let Some(vis) = vision.as_mut() {
             if vis.vision_start_token_id.is_none() {
                 vis.vision_start_token_id = resolve_vision_start_token_id(None, &tokenizer);
@@ -2351,7 +2376,18 @@ impl LlamaProvider {
             supports_preserve_thinking,
             supports_tools,
             tool_call_format,
-        ) = load_chat_template(dir);
+        ) = match &qwen4 {
+            // Its snapshot carries no Jinja template.
+            Some(q) => (
+                Box::new(Qwen4ChatTemplate::new(q.temporal_patch_size)) as Box<dyn ChatTemplate>,
+                true,
+                true,
+                true,
+                true,
+                Some(ToolCallFormat::Tagged),
+            ),
+            None => load_chat_template(dir),
+        };
         descriptor.capabilities.supports_thinking = supports_thinking;
         descriptor.capabilities.supports_reasoning_effort = supports_reasoning_effort;
         if supports_reasoning_effort {
@@ -2360,7 +2396,11 @@ impl LlamaProvider {
             } else {
                 vec![
                     ReasoningEffort::XHigh,
-                    ReasoningEffort::Medium,
+                    if qwen4.is_some() {
+                        ReasoningEffort::High
+                    } else {
+                        ReasoningEffort::Medium
+                    },
                     ReasoningEffort::Low,
                 ]
             };
@@ -2991,6 +3031,8 @@ struct JsonMask<'a> {
     initial_reasoning: bool,
     reasoning: bool,
     reasoning_tail: String,
+    /// The token that ends the reasoning, for a model whose text may also spell `</think>`.
+    reasoning_end: Option<i32>,
     allow: Vec<bool>,
     allow_packed: Vec<u32>,
 }
@@ -3021,9 +3063,17 @@ impl<'a> JsonMask<'a> {
             initial_reasoning: reasoning,
             reasoning,
             reasoning_tail: String::new(),
+            reasoning_end: None,
             allow: vec![false; table.pieces.len()],
             allow_packed: vec![0u32; table.pieces.len().div_ceil(32)],
         }
+    }
+
+    /// End the reasoning at `token` only, when there is one, and not at text that spells
+    /// `</think>`.
+    fn ending_reasoning_at(mut self, token: Option<i32>) -> Self {
+        self.reasoning_end = token;
+        self
     }
 
     fn accept_reasoning_piece(&mut self, piece: &str) {
@@ -3047,6 +3097,12 @@ impl<'a> JsonMask<'a> {
     }
 
     fn fill_reasoning_allow(&mut self) {
+        if self.reasoning_end.is_some() {
+            for (id, slot) in self.allow.iter_mut().enumerate() {
+                *slot = !self.stop_ids.contains(&(id as u32));
+            }
+            return;
+        }
         for (id, slot) in self.allow.iter_mut().enumerate() {
             if self.stop_ids.contains(&(id as u32)) {
                 *slot = false;
@@ -3115,7 +3171,9 @@ impl ConstraintMask for JsonMask<'_> {
     }
 
     fn accept(&mut self, token: i32) {
-        if self.reasoning {
+        if self.reasoning && self.reasoning_end.is_some() {
+            self.reasoning = self.reasoning_end != Some(token);
+        } else if self.reasoning {
             let piece = self
                 .table
                 .pieces
@@ -3315,9 +3373,9 @@ fn tokenizer_special_tokens(dir: &Path) -> (String, String) {
 /// Run a piece of answer-channel text through the tool-call segmenter when active, returning the
 /// plain-content runs to stream (tool-call blocks lifted out + parsed). With no segmenter the text
 /// passes straight through, so the non-tools path is byte-identical to before.
-fn tool_pieces(seg: &mut Option<ToolCallSegmenter>, text: &str) -> Vec<String> {
+fn tool_pieces(seg: &mut Option<ToolCallSegmenter>, text: &str, structural: bool) -> Vec<String> {
     match seg {
-        Some(ts) => ts.push(text),
+        Some(ts) => ts.push_token(text, structural),
         None => vec![text.to_string()],
     }
 }
@@ -3427,9 +3485,10 @@ impl<'a> TextPipeline<'a> {
             return;
         };
         let delta = delta.to_string();
+        let structural = self.tokenizer.is_structural(id);
         match self.segmenter.as_mut() {
             Some(seg) => {
-                for span in seg.push(&delta) {
+                for span in seg.push_token(&delta, structural) {
                     match span.channel {
                         Channel::Thinking => {
                             self.thinking_buf.push_str(&span.text);
@@ -3445,7 +3504,7 @@ impl<'a> TextPipeline<'a> {
                         Channel::Content => {
                             // Answer text → tool segmenter (lifts out tool-call blocks) → stop
                             // matcher → emit.
-                            for piece in tool_pieces(&mut self.tool_seg, &span.text) {
+                            for piece in tool_pieces(&mut self.tool_seg, &span.text, structural) {
                                 emit_content(
                                     &piece,
                                     id,
@@ -3462,7 +3521,7 @@ impl<'a> TextPipeline<'a> {
                 }
             }
             None => {
-                for piece in tool_pieces(&mut self.tool_seg, &delta) {
+                for piece in tool_pieces(&mut self.tool_seg, &delta, structural) {
                     emit_content(
                         &piece,
                         id,
@@ -3503,7 +3562,7 @@ impl<'a> TextPipeline<'a> {
                         self.emit_index += 1;
                     }
                     Channel::Content => {
-                        for piece in tool_pieces(&mut self.tool_seg, &span.text) {
+                        for piece in tool_pieces(&mut self.tool_seg, &span.text, true) {
                             let id = self.last_id;
                             emit_content(
                                 &piece,
@@ -4424,26 +4483,13 @@ impl LlamaProvider {
             .collect();
         let should_stop_closures: Vec<_> = halts.iter().map(|h| move || h.get()).collect();
 
-        let table = prepared
-            .iter()
-            .any(|p| reqs[p.orig_index].constraint.is_some())
-            .then(|| {
-                self.constraint_table
-                    .get_or_init(|| self.tokenizer.constraint_decode_table())
-            });
-
         let mut json_masks: Vec<Option<JsonMask<'_>>> = prepared
             .iter()
             .map(|p| {
                 let req = &reqs[p.orig_index];
                 req.constraint.as_ref().map(|c| {
                     let starts_in_reasoning = thinking_active && prompt_opens_thinking(&p.prompt);
-                    JsonMask::for_constraint(
-                        c,
-                        table.expect("initialized when any slot constrains"),
-                        self.stop_tokens.iter().map(|&t| t as u32),
-                        starts_in_reasoning,
-                    )
+                    self.json_mask(c, starts_in_reasoning)
                 })
             })
             .collect();
@@ -4458,8 +4504,7 @@ impl LlamaProvider {
                         let _ = seg.push("<think>");
                     }
                 }
-                let tool_seg = matches!(self.tool_call_format, Some(ToolCallFormat::Tagged))
-                    .then(|| ToolCallSegmenter::new(&req.tools));
+                let tool_seg = self.tool_segmenter(req);
                 let stop_matcher = StopMatcher::new(req.stop.iter().cloned());
                 TextPipeline::new(&self.tokenizer, segmenter, tool_seg, stop_matcher)
             })
@@ -4692,6 +4737,50 @@ impl LlamaProvider {
         self.generate_inner(req, on_event, Some(observer), packed, None)
     }
 
+    /// The decoded text of every token, for a constrained answer. Qwen4 marks structure with control
+    /// tokens only, so none of them belongs inside an answer.
+    fn constraint_table(&self) -> &ConstraintDecodeTable {
+        self.constraint_table.get_or_init(|| {
+            let mut table = self.tokenizer.constraint_decode_table();
+            if self.model.qwen4().is_some() {
+                for (id, piece) in table.pieces.iter_mut().enumerate() {
+                    if self.tokenizer.is_structural(id as u32) {
+                        piece.clear();
+                        table.special.insert(id as u32);
+                    }
+                }
+            }
+            table
+        })
+    }
+
+    /// The mask that holds a reply to `constraint`, from the end of its reasoning on when the prompt
+    /// left a reasoning block open.
+    fn json_mask(&self, constraint: &Constraint, reasoning: bool) -> JsonMask<'_> {
+        let end = self
+            .model
+            .qwen4()
+            .and_then(|_| self.tokenizer.encode("</think>", false).ok())
+            .and_then(|ids| ids.first().map(|&id| id as i32));
+        JsonMask::for_constraint(
+            constraint,
+            self.constraint_table(),
+            self.stop_tokens.iter().map(|&id| id as u32),
+            reasoning,
+        )
+        .ending_reasoning_at(end)
+    }
+
+    /// Lifts tagged tool calls out of a reply to `req`.
+    fn tool_segmenter(&self, req: &TextLlmRequest) -> Option<ToolCallSegmenter> {
+        matches!(self.tool_call_format, Some(ToolCallFormat::Tagged)).then(|| {
+            match self.model.qwen4() {
+                Some(_) => ToolCallSegmenter::qwen4(&req.tools),
+                None => ToolCallSegmenter::new(&req.tools),
+            }
+        })
+    }
+
     /// Render `messages` with `req`'s template options and tokenize. The template already includes
     /// BOS, so encode without auto special tokens. `enable_thinking` (sc-7585) flows into the
     /// template kwarg so a no-think (Disabled) request injects the model's empty `<think></think>`
@@ -4701,7 +4790,7 @@ impl LlamaProvider {
         req: &TextLlmRequest,
         messages: &[Message],
     ) -> CoreResult<(String, Vec<i32>)> {
-        let prompt = self.template.render_with(
+        let segments = self.template.render_segments(
             messages,
             &RenderOptions {
                 add_generation_prompt: true,
@@ -4717,10 +4806,11 @@ impl LlamaProvider {
         )?;
         let prompt_ids: Vec<i32> = self
             .tokenizer
-            .encode(&prompt, false)?
+            .encode_segments(&segments)?
             .into_iter()
             .map(|id| id as i32)
             .collect();
+        let prompt = segments.into_iter().map(|segment| segment.text).collect();
         Ok((prompt, prompt_ids))
     }
 
@@ -5144,7 +5234,8 @@ impl LlamaProvider {
         // per-frame Text–Timestamp-Alignment placeholder string
         // (`<{t} seconds><|vision_start|><|video_pad|><|vision_end|>` ×frames), so the (vision-free)
         // chat template renders the framing verbatim. The visuals are encoded + spliced after
-        // tokenizing, in document order. Text-only requests are unchanged.
+        // tokenizing, in document order. Text-only requests are unchanged. Qwen4's own template
+        // renders image and video blocks itself, because it encodes message text apart.
         let temporal_patch = self
             .vision
             .as_ref()
@@ -5177,6 +5268,11 @@ impl LlamaProvider {
         let messages: &[Message] = if gemma4_mm_request {
             substituted = substitute_gemma4_placeholders(&req.messages)?;
             &substituted
+        } else if self.model.qwen4().is_some() {
+            for video in &videos {
+                video.validate().map_err(CoreError::InvalidRequest)?;
+            }
+            &req.messages
         } else if multimodal {
             substituted = substitute_vision_placeholders(&req.messages, temporal_patch)?;
             &substituted
@@ -5357,7 +5453,8 @@ impl LlamaProvider {
         // The cross-turn prefix cache (sc-24437 / SW-F356 / SW-7357) keys on pure-text token ids:
         // Gemma 4 multimodal prompts bypass it, and Qwen-VL multimodal prompts participate only up
         // to `raw_pre_vision_len` strictly before the first vision token (zero pre-vision bypasses).
-        let raw_pre_vision_len = if multimodal && !gemma4_mm_request {
+        let qwen4 = self.model.qwen4().is_some();
+        let raw_pre_vision_len = if multimodal && !gemma4_mm_request && !qwen4 {
             self.vision.as_ref().map_or(0, |v| {
                 let split = core_llm::pre_vision_split_point(
                     &prompt_ids,
@@ -5382,6 +5479,10 @@ impl LlamaProvider {
             multimodal && raw_pre_vision_len == 0,
             gemma4_mm_request,
         );
+        if qwen4 && prefix_path != "off" {
+            prefix_path = "bypassed";
+            prefix_reason = Some(crate::models::qwen35::QWEN4_PREFIX_REFUSAL);
+        }
         if let Some(reason) = prefix_reason {
             checkpoint_fallbacks.push(reason.to_string());
         }
@@ -5875,20 +5976,10 @@ impl LlamaProvider {
         // Structured-output constraint (story 7166): build a JSON mask over the cached decode table.
         let constraint_starts_in_reasoning =
             self.descriptor.capabilities.supports_thinking && prompt_opens_thinking(&prompt);
-        let mut json_mask = match &req.constraint {
-            Some(constraint) => {
-                let table = self
-                    .constraint_table
-                    .get_or_init(|| self.tokenizer.constraint_decode_table());
-                Some(JsonMask::for_constraint(
-                    constraint,
-                    table,
-                    self.stop_tokens.iter().map(|&i| i as u32),
-                    constraint_starts_in_reasoning,
-                ))
-            }
-            None => None,
-        };
+        let mut json_mask = req
+            .constraint
+            .as_ref()
+            .map(|constraint| self.json_mask(constraint, constraint_starts_in_reasoning));
 
         // Request `stop` strings (story 7349): a backend-neutral matcher over the decoded text.
         // Matching is in the detokenization seam below (not the token-id loop) because a stop string
@@ -5923,8 +6014,7 @@ impl LlamaProvider {
         // text) and parses them into structured calls (sc-7636). `None` otherwise, so a no-tools
         // request flows straight through `tool_pieces` unchanged.
         let tools_active = self.tool_call_format.is_some() && !req.tools.is_empty();
-        let tool_seg = matches!(self.tool_call_format, Some(ToolCallFormat::Tagged))
-            .then(|| ToolCallSegmenter::new(&req.tools));
+        let tool_seg = self.tool_segmenter(req);
 
         // Whether the stream has delivered a token yet. The segmenter, the tool segmenter and the
         // stop matcher can hold the first engine tokens back (a thinking model's opening marker
@@ -6106,6 +6196,7 @@ impl LlamaProvider {
                                 } else {
                                     let logits = model
                                         .prefill_with_deepstack(
+                                            &m.expanded_ids[cursor..],
                                             &suffix_embeds,
                                             suffix_pos,
                                             &mut cache,
@@ -6205,6 +6296,7 @@ impl LlamaProvider {
                                 slice_multimodal_suffix(m, reused).map_err(to_core)?;
                             let logits = model
                                 .prefill_with_deepstack(
+                                    &m.expanded_ids[reused..],
                                     &suffix_embeds,
                                     suffix_pos,
                                     &mut cache,
@@ -8012,6 +8104,12 @@ fn descriptor_for_qwen35(cfg: &Qwen35Config) -> TextLlmDescriptor {
         d.capabilities.speculative.clear();
         return d;
     }
+    if cfg.qwen4.is_some() {
+        // Proposers and the prefix cache do not run on its streams and lookup state yet.
+        d.capabilities.speculative.clear();
+        d.capabilities.prefix_checkpoints = None;
+        return d;
+    }
     let max_depth = speculative_max_depth([qwen35_attention_geometry(cfg)]);
     d.capabilities.speculative = vec![prompt_lookup_capabilities(max_depth)];
     d.capabilities.tree_verify = tree_verify_capabilities(true);
@@ -8776,7 +8874,7 @@ fn can_load_value(v: &serde_json::Value) -> bool {
         return false;
     }
     Architecture::from_config(v).is_ok()
-        && refuse_qwen4(v).is_ok()
+        && Qwen4Moe::from_config(v).is_ok()
         && crate::sensenova_snapshot::tier(v).is_ok()
 }
 
@@ -8877,6 +8975,8 @@ fn gemma4_multimodal(v: &serde_json::Value, block: &str, token_key: &str) -> boo
     v.get(token_key).and_then(|x| x.as_i64()).is_some()
 }
 
+#[cfg(test)]
+mod qwen4_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
