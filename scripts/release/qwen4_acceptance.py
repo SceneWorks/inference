@@ -21,7 +21,7 @@ whose keys are all optional::
      "conversations": ["describe", "chat"],
      "scenario_file": "a scenario in this repository to play as well",
      "reference_run": the id of the workflow run that recorded the transformers reference,
-     "profile": true to time the parts of a decode step instead of playing conversations (CUDA),
+     "profile": true to time the parts of a decode step instead of playing conversations,
      "memory_cap_gib": the process footprint at which the MLX run is stopped}
 
 ``run`` (Windows/CUDA) picks a card with room for the load, plays the scenario with the
