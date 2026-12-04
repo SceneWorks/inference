@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::ops::{
-    add, concatenate_axis, mean_axis, multiply, rsqrt, sigmoid, split_sections, sum_axis,
+    add, concatenate_axis, mean_axis, multiply, rsqrt, sigmoid, split, split_sections, sum_axis,
 };
 use mlx_rs::{Array, Dtype};
 
@@ -35,7 +35,8 @@ use crate::models::deepstack::{self, deepstack_fused_decoder_layers};
 use crate::primitives::attention::{sdpa_capped, AttnMask};
 use crate::primitives::gated_delta::{
     causal_depthwise_conv_traced, causal_depthwise_conv_traced_f32_accum, compute_g,
-    rms_norm_gated, tree_conv_windows, tree_depthwise_conv, ConvTrace, DeltaNetCache, TreePlan,
+    gated_delta_recurrence, rms_norm_gated, tree_conv_windows, tree_depthwise_conv, ConvTrace,
+    DeltaNetCache, TreePlan,
 };
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache};
 use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu, SwitchLinear};
@@ -639,10 +640,9 @@ impl GatedDeltaNet {
         self.out_proj.push_arrays(out);
     }
 
-    fn forward(&self, x: &Array, cache: &mut DeltaNetCache) -> Result<Array> {
+    fn project_conv_inputs(&self, x: &Array) -> Result<(Array, Dtype, Array, Array, Array)> {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
-
         // Four independent in-projections (dtype follows the projection weights).
         let mixed = self.in_proj_qkv.forward(x)?; // [B,S,conv_dim] = q‖k‖v channels
         let dt = mixed.dtype();
@@ -652,6 +652,55 @@ impl GatedDeltaNet {
             .reshape(&[b, s, self.num_v_heads, self.head_v_dim])?; // output gate
         let a_in = self.in_proj_a.forward(x)?; // [B,S,Hv]  decay input
         let b_in = self.in_proj_b.forward(x)?; // [B,S,Hv]  delta-strength input
+        Ok((mixed, dt, z, a_in, b_in))
+    }
+
+    fn prepare_recurrence_inputs(
+        &self,
+        conv_out: &Array,
+        a_in: &Array,
+        b_in: &Array,
+        b: i32,
+        s: i32,
+    ) -> Result<(Array, Array, Array, Array, Array)> {
+        let cp = split_sections(conv_out, &[self.key_dim, 2 * self.key_dim], 2)?;
+        let qc = cp[0].reshape(&[b, s, self.num_k_heads, self.head_k_dim])?;
+        let kc = cp[1].reshape(&[b, s, self.num_k_heads, self.head_k_dim])?;
+        let vc = cp[2].reshape(&[b, s, self.num_v_heads, self.head_v_dim])?;
+
+        // L2-normalize q/k (eps 1e-6), then scale q by 1/√head_k_dim — `use_qk_l2norm_in_kernel`.
+        let inv = (self.head_k_dim as f32).powf(-0.5);
+        let (qc, kc) = if self.precision == PrecisionProfile::SenseNovaFrozenHf {
+            // Transformers 5.18 casts BOTH inputs before the sum of squares.
+            (qc.as_dtype(Dtype::Float32)?, kc.as_dtype(Dtype::Float32)?)
+        } else {
+            (qc, kc)
+        };
+        let qn = self.precision.scaled_query(&l2norm(&qc, 1e-6)?, inv)?;
+        let kn = l2norm(&kc, 1e-6)?;
+
+        let beta = sigmoid(b_in)?;
+        let g = self.precision.decay(a_in, &self.a_log, &self.dt_bias)?;
+        let f32 = Dtype::Float32;
+        Ok((
+            qn.as_dtype(f32)?,
+            kn.as_dtype(f32)?,
+            vc.as_dtype(f32)?,
+            g.as_dtype(f32)?,
+            beta.as_dtype(f32)?,
+        ))
+    }
+
+    fn finish_output(&self, y: &Array, z: &Array, dt: Dtype, b: i32, s: i32) -> Result<Array> {
+        let out = self.normalize_output(&y.as_dtype(dt)?, z)?;
+        self.out_proj
+            .forward(&out.reshape(&[b, s, self.value_dim])?)
+    }
+
+    fn forward(&self, x: &Array, cache: &mut DeltaNetCache) -> Result<Array> {
+        let sh = x.shape();
+        let (b, s) = (sh[0], sh[1]);
+        let (mixed, dt, z, a_in, b_in) = self.project_conv_inputs(x)?;
 
         // Short conv over the q‖k‖v channels (only these are convolved), seeded by the cache tail,
         // then a *contiguous* split into q [key_dim] ‖ k [key_dim] ‖ v [value_dim] and reshape to heads.
@@ -679,31 +728,8 @@ impl GatedDeltaNet {
                 (out, Ok(trace))
             }
         };
-        let cp = split_sections(&conv_out, &[self.key_dim, 2 * self.key_dim], 2)?;
-        let qc = cp[0].reshape(&[b, s, self.num_k_heads, self.head_k_dim])?;
-        let kc = cp[1].reshape(&[b, s, self.num_k_heads, self.head_k_dim])?;
-        let vc = cp[2].reshape(&[b, s, self.num_v_heads, self.head_v_dim])?;
-
-        // L2-normalize q/k (eps 1e-6), then scale q by 1/√head_k_dim — `use_qk_l2norm_in_kernel`.
-        let inv = (self.head_k_dim as f32).powf(-0.5);
-        let (qc, kc) = if self.precision == PrecisionProfile::SenseNovaFrozenHf {
-            // Transformers 5.18 casts BOTH inputs before the sum of squares.
-            (qc.as_dtype(Dtype::Float32)?, kc.as_dtype(Dtype::Float32)?)
-        } else {
-            (qc, kc)
-        };
-        let qn = self.precision.scaled_query(&l2norm(&qc, 1e-6)?, inv)?;
-        let kn = l2norm(&kc, 1e-6)?;
-
-        // The gated delta recurrence, accumulated in f32 (matching the reference kernel). GQA
-        // (q/k from Hk key heads → Hv value heads) is handled inside the recurrence primitive.
-        // The cache advances itself: an armed (speculative verify) forward also keeps every
-        // token's state for the checkpoint ring (sc-24435).
-        let beta = sigmoid(&b_in)?;
-        let g = self.precision.decay(&a_in, &self.a_log, &self.dt_bias)?;
-        let f32 = Dtype::Float32;
-        let (q32, k32, v32) = (qn.as_dtype(f32)?, kn.as_dtype(f32)?, vc.as_dtype(f32)?);
-        let (g32, beta32) = (g.as_dtype(f32)?, beta.as_dtype(f32)?);
+        let (q32, k32, v32, g32, beta32) =
+            self.prepare_recurrence_inputs(&conv_out, &a_in, &b_in, b, s)?;
         let y = match conv {
             Ok(trace) => cache.advance(trace, &q32, &k32, &v32, &g32, &beta32)?,
             Err((cat, windows)) => {
@@ -712,9 +738,89 @@ impl GatedDeltaNet {
         };
 
         // Gated RMS-norm with z (back in the layer dtype), then the output projection.
-        let out = self.normalize_output(&y.as_dtype(dt)?, &z)?;
-        self.out_proj
-            .forward(&out.reshape(&[b, s, self.value_dim])?)
+        self.finish_output(&y, &z, dt, b, s)
+    }
+
+    /// Batched forward for continuous batching (`caches.len() == B`): linear projections and the
+    /// conv/delta recurrence run batched across all slots, updating each slot's independent
+    /// [`DeltaNetCache`] with its `[1, ...]` tail and state.
+    fn forward_per_seq(&self, x: &Array, caches: &mut [&mut DeltaNetCache]) -> Result<Array> {
+        let sh = x.shape();
+        let (b, s) = (sh[0], sh[1]);
+        if caches.len() != b as usize {
+            return Err(Error::Msg(format!(
+                "GatedDeltaNet::forward_per_seq: {} caches for batch {b}",
+                caches.len()
+            )));
+        }
+        let (mixed, dt, z, a_in, b_in) = self.project_conv_inputs(x)?;
+
+        let mut zero_conv: Option<Array> = None;
+        let mut zero_ssm: Option<Array> = None;
+        let mut conv_parts = Vec::with_capacity(caches.len());
+        let mut ssm_parts = Vec::with_capacity(caches.len());
+        for c in caches.iter() {
+            let cs = match &c.conv_state {
+                Some(cs) => cs.clone(),
+                None => match &zero_conv {
+                    Some(z) => z.clone(),
+                    None => {
+                        let z = zeros3(1, self.conv_kernel - 1, self.conv_dim, dt)?;
+                        zero_conv = Some(z.clone());
+                        z
+                    }
+                },
+            };
+            let ss = match &c.ssm_state {
+                Some(ss) => ss.clone(),
+                None => match &zero_ssm {
+                    Some(z) => z.clone(),
+                    None => {
+                        let z = Array::zeros::<f32>(&[
+                            1,
+                            self.num_v_heads,
+                            self.head_v_dim,
+                            self.head_k_dim,
+                        ])?;
+                        zero_ssm = Some(z.clone());
+                        z
+                    }
+                },
+            };
+            conv_parts.push(cs);
+            ssm_parts.push(ss);
+        }
+        let conv_state = if conv_parts.len() == 1 {
+            conv_parts.pop().expect("len 1")
+        } else {
+            let refs: Vec<&Array> = conv_parts.iter().collect();
+            concatenate_axis(&refs, 0)?
+        };
+        let ssm_state = if ssm_parts.len() == 1 {
+            ssm_parts.pop().expect("len 1")
+        } else {
+            let refs: Vec<&Array> = ssm_parts.iter().collect();
+            concatenate_axis(&refs, 0)?
+        };
+
+        let (conv_out, trace) = self
+            .precision
+            .convolve(&mixed, &self.conv_weight, &conv_state)?;
+        let (q32, k32, v32, g32, beta32) =
+            self.prepare_recurrence_inputs(&conv_out, &a_in, &b_in, b, s)?;
+        let (y, next_ssm) =
+            gated_delta_recurrence(&q32, &k32, &v32, &g32, &beta32, Some(&ssm_state))?;
+        let next_conv = trace.tail_after(s - 1)?;
+
+        let (next_convs, next_ssms) = if b == 1 {
+            (vec![next_conv], vec![next_ssm])
+        } else {
+            (split(&next_conv, b, 0)?, split(&next_ssm, b, 0)?)
+        };
+        for (c, (tail, state)) in caches.iter_mut().zip(next_convs.into_iter().zip(next_ssms)) {
+            c.update(tail, state, s);
+        }
+        self.finish_output(&y, &z, dt, b, s)
     }
 }
 
@@ -743,7 +849,12 @@ impl Qwen35Attention {
         out.extend([self.q_norm.clone(), self.k_norm.clone()]);
     }
 
-    fn forward(&self, x: &Array, cos: &Array, sin: &Array, cache: &mut AttnKv) -> Result<Array> {
+    fn project_qkv_gate(
+        &self,
+        x: &Array,
+        cos: &Array,
+        sin: &Array,
+    ) -> Result<(Array, Array, Array, Array, i32, i32)> {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
 
@@ -772,7 +883,20 @@ impl Qwen35Attention {
         let q = apply_rope(&q, cos, sin, false)?.transpose_axes(&[0, 2, 1, 3])?;
         let k = apply_rope(&k, cos, sin, false)?.transpose_axes(&[0, 2, 1, 3])?;
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
+        Ok((q, k, v, gate, b, s))
+    }
 
+    fn finish_output(&self, out: &Array, gate: &Array, b: i32, s: i32) -> Result<Array> {
+        let merged =
+            out.transpose_axes(&[0, 2, 1, 3])?
+                .reshape(&[b, s, self.num_heads * self.head_dim])?;
+        // Output gate: multiply by sigmoid(gate) before the output projection.
+        let gated = multiply(&merged, &sigmoid(gate)?)?;
+        self.o_proj.forward(&gated)
+    }
+
+    fn forward(&self, x: &Array, cos: &Array, sin: &Array, cache: &mut AttnKv) -> Result<Array> {
+        let (q, k, v, gate, b, s) = self.project_qkv_gate(x, cos, sin)?;
         let (k_all, v_all) = cache.update(&k, &v)?;
         // A tree verify forward (feature SW-F328) attends through its ancestor-only mask.
         let mask = cache
@@ -780,12 +904,49 @@ impl Qwen35Attention {
             .as_ref()
             .map_or(AttnMask::Causal, AttnMask::Additive);
         let out = sdpa_capped(&q, &k_all, &v_all, self.scale, None, mask)?; // [B,H,S,hd]
-        let merged =
-            out.transpose_axes(&[0, 2, 1, 3])?
-                .reshape(&[b, s, self.num_heads * self.head_dim])?;
-        // Output gate: multiply by sigmoid(gate) before the output projection.
-        let gated = multiply(&merged, &sigmoid(&gate)?)?;
-        self.o_proj.forward(&gated)
+        self.finish_output(&out, &gate, b, s)
+    }
+
+    /// Batched projections and output gate, with per-sequence KV cache updates and attention over
+    /// each slot's independent [`AttnKv`].
+    fn forward_per_seq(
+        &self,
+        x: &Array,
+        cos: &Array,
+        sin: &Array,
+        caches: &mut [&mut AttnKv],
+    ) -> Result<Array> {
+        let (q, k, v, gate, b, s) = self.project_qkv_gate(x, cos, sin)?;
+        if caches.len() != b as usize {
+            return Err(Error::Msg(format!(
+                "Qwen35Attention::forward_per_seq: {} caches for batch {b}",
+                caches.len()
+            )));
+        }
+        let (qs, ks, vs) = if b == 1 {
+            (vec![q], vec![k], vec![v])
+        } else {
+            (split(&q, b, 0)?, split(&k, b, 0)?, split(&v, b, 0)?)
+        };
+        let mut outs = Vec::with_capacity(caches.len());
+        for (cache, ((qi, ki), vi)) in caches.iter_mut().zip(qs.into_iter().zip(ks).zip(vs)) {
+            let (k_all, v_all) = cache.update(&ki, &vi)?;
+            outs.push(sdpa_capped(
+                &qi,
+                &k_all,
+                &v_all,
+                self.scale,
+                None,
+                AttnMask::Causal,
+            )?);
+        }
+        let out = if outs.len() == 1 {
+            outs.into_iter().next().expect("len 1")
+        } else {
+            let refs: Vec<&Array> = outs.iter().collect();
+            concatenate_axis(&refs, 0)?
+        };
+        self.finish_output(&out, &gate, b, s)
     }
 }
 
@@ -1035,6 +1196,54 @@ impl DecoderLayer {
         }
         let h = add(x, attention(x)?)?;
         Ok(add(&h, ffn(&h)?)?)
+    }
+
+    fn forward_per_seq(
+        &self,
+        x: &Array,
+        cos: &Array,
+        sin: &Array,
+        caches: &mut [&mut Qwen35Cache],
+        layer_idx: usize,
+    ) -> Result<Array> {
+        if self.routed.is_some() {
+            return Err(Error::Unsupported(
+                "continuous batching does not support SenseNova routed layers".into(),
+            ));
+        }
+        let normed = self.precision.norm(x, &self.input_ln, self.eps)?;
+        let r = match &self.mixer {
+            Mixer::Delta(d) => {
+                let mut slots: Vec<&mut DeltaNetCache> = Vec::with_capacity(caches.len());
+                for c in caches.iter_mut() {
+                    match &mut c.layers[layer_idx] {
+                        Qwen35LayerCache::Delta(slot) => slots.push(slot),
+                        Qwen35LayerCache::Attn(_) => {
+                            return Err(Error::Msg("qwen3_5: cache/mixer type mismatch".into()));
+                        }
+                    }
+                }
+                d.forward_per_seq(&normed, &mut slots)?
+            }
+            Mixer::Attn(a) => {
+                let mut slots: Vec<&mut AttnKv> = Vec::with_capacity(caches.len());
+                for c in caches.iter_mut() {
+                    match &mut c.layers[layer_idx] {
+                        Qwen35LayerCache::Attn(slot) => slots.push(slot),
+                        Qwen35LayerCache::Delta(_) => {
+                            return Err(Error::Msg("qwen3_5: cache/mixer type mismatch".into()));
+                        }
+                    }
+                }
+                a.forward_per_seq(&normed, cos, sin, &mut slots)?
+            }
+        };
+        let h = add(x, r)?;
+        let post = self.ffn.forward(
+            &self.precision.norm(&h, &self.post_ln, self.eps)?,
+            self.precision,
+        )?;
+        Ok(add(&h, &post)?)
     }
 }
 
@@ -1550,6 +1759,19 @@ impl Qwen35Cache {
                 Qwen35LayerCache::Attn(_) => 0,
             })
             .sum()
+    }
+
+    /// Collect every live DeltaNet array (`conv_state`, `ssm_state`) so callers evaluating a batched
+    /// step can materialize lazy slice tails alongside the output logits.
+    pub(crate) fn push_live_delta_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+        for layer in &self.layers {
+            if let Qwen35LayerCache::Delta(c) = layer {
+                if let Some((conv, ssm)) = c.live_state() {
+                    out.push(conv);
+                    out.push(ssm);
+                }
+            }
+        }
     }
 
     /// The attention layers' K and V block-buffer addresses, in layer order — equal across steps
@@ -2455,6 +2677,102 @@ impl Qwen35Model {
         offset: i32,
     ) -> Result<Array> {
         let h = self.hidden(input_ids, cache, offset)?;
+        self.project_last(&h)
+    }
+
+    /// Full-attention layers in the active visit schedule (`16` on Qwen3.6-27B).
+    pub fn full_attention_layers(&self) -> usize {
+        (0..self.cfg.visit_count())
+            .filter(|&i| !self.cfg.is_linear(self.cfg.physical(i)))
+            .count()
+    }
+
+    /// Linear Gated DeltaNet layers in the active visit schedule (`48` on Qwen3.6-27B).
+    pub fn linear_layers(&self) -> usize {
+        self.cfg.visit_count() - self.full_attention_layers()
+    }
+
+    /// Whether this hybrid model supports concurrent continuous batching (`B >= 1`).
+    pub fn is_continuous_capable(&self) -> bool {
+        self.lm_head.is_some() && self.cfg.sensenova_loop.is_none()
+    }
+
+    /// Bytes of persistent recurrent DeltaNet state (SSM `f32` state + conv tail) per linear
+    /// layer multiplied by active linear layers and `states` per layer (no checkpoint ring -> `1`).
+    pub fn recurrent_state_bytes(&self, states: usize) -> Option<u64> {
+        let c = &self.cfg;
+        let linear = u64::try_from(self.linear_layers()).ok()?;
+        let states = u64::try_from(states.max(1)).ok()?;
+        let hv = u64::try_from(c.linear_num_value_heads).ok()?;
+        let dv = u64::try_from(c.linear_value_head_dim).ok()?;
+        let dk = u64::try_from(c.linear_key_head_dim).ok()?;
+        let hk = u64::try_from(c.linear_num_key_heads).ok()?;
+        let conv_tail = u64::try_from(c.linear_conv_kernel_dim.max(1) - 1).ok()?;
+        let conv_dim = hk
+            .checked_mul(dk)?
+            .checked_mul(2)?
+            .checked_add(hv.checked_mul(dv)?)?;
+        let conv_elem = crate::primitives::nn::dtype_bytes(self.compute_dtype());
+        let ssm_bytes = hv.checked_mul(dv)?.checked_mul(dk)?.checked_mul(4)?;
+        let conv_bytes = conv_tail.checked_mul(conv_dim)?.checked_mul(conv_elem)?;
+        linear
+            .checked_mul(states)?
+            .checked_mul(ssm_bytes.checked_add(conv_bytes)?)
+    }
+
+    /// Batched forward over `[B, S]` token ids with independent per-sequence [`Qwen35Cache`]s and
+    /// explicit RoPE positions `[B * S]` (in row-major `[batch, seq]` order), returning `[B, vocab]`.
+    pub fn decode_logits_per_seq(
+        &self,
+        input_ids: &Array,
+        caches: &mut [&mut Qwen35Cache],
+        positions: &[i32],
+    ) -> Result<Array> {
+        if !self.is_continuous_capable() {
+            return Err(Error::Unsupported(
+                "decode_logits_per_seq is unavailable for headless or SenseNova Loop Qwen3.5 models"
+                    .into(),
+            ));
+        }
+        let sh = input_ids.shape();
+        if sh.len() != 2 || sh[0] <= 0 || sh[1] <= 0 {
+            return Err(Error::Msg(format!(
+                "decode_logits_per_seq: expected non-empty [b, s], got {sh:?}"
+            )));
+        }
+        let (b, s) = (sh[0], sh[1]);
+        if caches.len() != b as usize {
+            return Err(Error::Msg(format!(
+                "decode_logits_per_seq: {} caches for a batch of {b}",
+                caches.len()
+            )));
+        }
+        if positions.len() != (b * s) as usize {
+            return Err(Error::Msg(format!(
+                "decode_logits_per_seq: {} positions for a {b}x{s} step",
+                positions.len()
+            )));
+        }
+        for c in caches.iter_mut() {
+            c.check_plan(&self.cfg)?;
+            if c.tree_bytes() > 0 {
+                return Err(Error::Unsupported(
+                    "decode_logits_per_seq does not run on caches with an active tree verify"
+                        .into(),
+                ));
+            }
+            c.close_checkpoints();
+        }
+        let dtype = compute();
+        let mut h = self.embed_tokens.forward(input_ids)?.as_dtype(dtype)?;
+        let (cos, sin) = self.rope.cos_sin_at(positions, dtype)?;
+        let rd = self.rope.dim();
+        let cos = cos.reshape(&[b, s, rd])?;
+        let sin = sin.reshape(&[b, s, rd])?;
+        for i in 0..self.cfg.visit_count() {
+            let physical = self.cfg.physical(i);
+            h = self.layers[physical].forward_per_seq(&h, &cos, &sin, caches, i)?;
+        }
         self.project_last(&h)
     }
 

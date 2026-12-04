@@ -5910,16 +5910,16 @@ mod prefix_cache {
     use super::{synthetic_tokenizer_json, tiny_causal_from, tiny_llama_parts, write_snapshot};
     use core_llm::Speculative;
 
-    fn tokenizer(vocab: usize) -> Tokenizer {
+    pub(super) fn tokenizer(vocab: usize) -> Tokenizer {
         Tokenizer::from_json(&synthetic_tokenizer_json(vocab)).unwrap()
     }
 
-    fn causal_provider() -> LlamaProvider {
+    pub(super) fn causal_provider() -> LlamaProvider {
         let (cfg, weights) = tiny_llama_parts();
         LlamaProvider::from_parts(tiny_causal_from(cfg, weights), tokenizer(40), vec![])
     }
 
-    fn qwen35_provider(with_mtp: bool) -> LlamaProvider {
+    pub(super) fn qwen35_provider(with_mtp: bool) -> LlamaProvider {
         let (model, mtp) = if with_mtp {
             let (_, model, head) = crate::models::qwen35::tests::text_model_with_mtp();
             (model, Some(head))
@@ -6132,10 +6132,10 @@ mod prefix_cache {
 
     /// Sets the operational memory override for one scope (tests run on one thread,
     /// `.cargo/config.toml`, so no other test observes it).
-    struct MemoryOverride;
+    pub(super) struct MemoryOverride;
 
     impl MemoryOverride {
-        fn set(bytes: u64) -> Self {
+        pub(super) fn set(bytes: u64) -> Self {
             std::env::set_var(core_llm::AVAILABLE_MEMORY_OVERRIDE, bytes.to_string());
             Self
         }
@@ -7188,4 +7188,499 @@ fn sensenova_companion_headers_exclude_neighboring_target_shards() {
         super::companion_head_bytes(dir.path(), Some(&Device::Cpu)).unwrap(),
         payload + 8 * 4
     );
+}
+
+#[test]
+fn qwen35_batch_admission_prices_hybrid_states_and_clamps_to_one() {
+    use super::generate::{
+        qwen35_batch_peak_bytes, select_qwen35_batch_concurrency, Qwen35BatchGeometry,
+        Qwen35BatchSlotGeom,
+    };
+
+    let geom = Qwen35BatchGeometry {
+        recurrent_bytes_per_slot: 48 * (48 * 128 * 128 * 4 + 3 * 10_240 * 2),
+        gdn_scratch_per_slot: 48 * 128 * 128 * 4,
+        full_attn_layers: 16,
+        kv_heads: 4,
+        head_dim: 256,
+        kv_element_bytes: 2,
+        hidden_size: 5120,
+        intermediate_size: 17_408,
+        vocab_size: 248_320,
+        block_size: 16,
+    };
+    let slots: Vec<Qwen35BatchSlotGeom> = (0..8)
+        .map(|i| Qwen35BatchSlotGeom {
+            admitted_prompt: 256 + i * 192,
+            max_new_tokens: 256 + (i as u32 % 3) * 64,
+            single_prefill_workspace: 64 << 20,
+        })
+        .collect();
+
+    let peaks: Vec<u64> = (1..=8)
+        .map(|k| qwen35_batch_peak_bytes(geom, &slots, k).expect("peak fits u64"))
+        .collect();
+    for pair in peaks.windows(2) {
+        assert!(
+            pair[1] >= pair[0] + geom.recurrent_bytes_per_slot,
+            "each extra hybrid slot must add at least recurrent_bytes_per_slot: {peaks:?}"
+        );
+    }
+    assert!(
+        peaks[7] > peaks[0] + 7 * geom.recurrent_bytes_per_slot,
+        "batch peak must include paged full-attention KV pool growth across slots: {peaks:?}"
+    );
+    let zero_ws_slots: Vec<Qwen35BatchSlotGeom> = slots
+        .iter()
+        .map(|s| Qwen35BatchSlotGeom {
+            single_prefill_workspace: 0,
+            ..*s
+        })
+        .collect();
+    let zero_ws_peaks: Vec<u64> = (1..=8)
+        .map(|k| qwen35_batch_peak_bytes(geom, &zero_ws_slots, k).expect("peak fits u64"))
+        .collect();
+    for pair in zero_ws_peaks.windows(2) {
+        assert!(
+            pair[1] > pair[0] + geom.recurrent_bytes_per_slot,
+            "with zero prefill floor, step KV gather/scratch grows strictly per slot: {zero_ws_peaks:?}"
+        );
+    }
+
+    assert_eq!(select_qwen35_batch_concurrency(geom, &slots, peaks[7]), 8);
+    assert_eq!(select_qwen35_batch_concurrency(geom, &slots, peaks[3]), 4);
+    assert_eq!(
+        select_qwen35_batch_concurrency(geom, &slots, peaks[3] - 1),
+        3
+    );
+    assert_eq!(
+        select_qwen35_batch_concurrency(geom, &slots, peaks[1] - 1),
+        1,
+        "tight budget below 2 slots must clamp cleanly to B=1"
+    );
+    assert_eq!(select_qwen35_batch_concurrency(geom, &slots, 0), 1);
+}
+
+#[test]
+fn qwen35_batchable_supports_text_json_stop_and_auto_while_preserving_causal_limits() {
+    use core_llm::{Content, ImageRef, Message, Role, Sampling, Speculative, TextLlmRequest};
+
+    let hybrid = prefix_cache::qwen35_provider(false);
+    let causal = prefix_cache::causal_provider();
+    match &hybrid.model {
+        Decoder::Qwen35(m) => assert!(m.is_continuous_capable()),
+        _ => panic!("expected hybrid decoder"),
+    }
+    match &causal.model {
+        Decoder::Causal(m) => assert!(m.is_continuous_capable()),
+        _ => panic!("expected causal decoder"),
+    }
+
+    let base = TextLlmRequest {
+        messages: vec![Message::text(Role::User, "t1")],
+        sampling: Sampling::greedy(),
+        max_new_tokens: 4,
+        speculative: Some(Speculative::Off),
+        ..Default::default()
+    };
+
+    assert!(hybrid.batchable(&base));
+    assert!(hybrid.batchable(&TextLlmRequest {
+        constraint: Some(core_llm::Constraint::Json),
+        ..base.clone()
+    }));
+    assert!(hybrid.batchable(&TextLlmRequest {
+        stop: vec!["END".into()],
+        ..base.clone()
+    }));
+    assert!(hybrid.batchable(&TextLlmRequest {
+        speculative: Some(Speculative::Auto),
+        ..base.clone()
+    }));
+    assert!(!hybrid.batchable(&TextLlmRequest {
+        speculative: Some(Speculative::proposer(core_llm::SpeculativeProposer::Mtp, 3,)),
+        ..base.clone()
+    }));
+    // Text-only `qwen35_provider` (vision=None) rejects image requests; VL provider accepts them.
+    assert!(!hybrid.batchable(&TextLlmRequest {
+        messages: vec![Message {
+            role: Role::User,
+            content: vec![Content::Image(ImageRef::new(1, 1, vec![0, 0, 0]).unwrap())],
+            thinking: None,
+            tool_calls: Vec::new(),
+        }],
+        ..base.clone()
+    }));
+    assert!(!hybrid.batchable(&TextLlmRequest {
+        messages: vec![Message {
+            role: Role::User,
+            content: vec![Content::Audio(core_llm::AudioRef {
+                samples: vec![0.0; 16],
+                sample_rate: 16_000,
+            })],
+            thinking: None,
+            tool_calls: Vec::new(),
+        }],
+        ..base.clone()
+    }));
+
+    assert!(causal.batchable(&base));
+    assert!(!causal.batchable(&TextLlmRequest {
+        stop: vec!["END".into()],
+        ..base.clone()
+    }));
+    assert!(!causal.batchable(&TextLlmRequest {
+        constraint: Some(core_llm::Constraint::Json),
+        ..base.clone()
+    }));
+    assert!(!causal.batchable(&TextLlmRequest {
+        speculative: Some(Speculative::Auto),
+        ..base.clone()
+    }));
+
+    // Pre-cancelled hybrid batch returns Canceled for every slot without running inference.
+    let c0 = base.clone();
+    c0.cancel.cancel();
+    let c1 = base;
+    c1.cancel.cancel();
+    let outcomes =
+        core_llm::TextLlm::generate_batch_with_execution_report(&hybrid, &[c0, c1], &mut |_, _| {});
+    assert_eq!(outcomes.len(), 2);
+    for out in outcomes {
+        assert!(matches!(out, Err(CoreError::Canceled)));
+    }
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn qwen35_continuous_batch_matches_single_greedy_handles_constraints_stops_cancel_and_clamps_to_b1()
+{
+    use crate::decode::continuous::{generate_continuous_qwen35, BatchExactness};
+    use crate::decode::{BatchRequest, CancelFlag, ContinuousConfig};
+    use crate::primitives::input_ids;
+    use crate::primitives::sampler::SamplingParams;
+    use core_llm::{
+        Constraint, Content, FinishReason as CoreFinish, JsonState, Message, Role, Sampling,
+        Speculative, StreamEvent, TextLlm, TextLlmRequest, Tokenizer,
+    };
+
+    // 1. Model-level continuous batching across Exact and Throughput with max_batch=2 over
+    // 4 staggered prompts (testing slot admission, eviction, and refill): greedy tokens match B=1.
+    let (_cfg, model) = crate::models::qwen35::tests::text_model();
+    let raw_prompts = [
+        vec![1i32, 7, 3],
+        vec![5, 9, 11, 2, 4],
+        vec![13, 6],
+        vec![8, 10, 12, 14],
+    ];
+    let decode_single = |prompt: &[i32], steps: usize| -> Vec<i32> {
+        let mut cache = model.new_cache();
+        let mut rng = crate::primitives::sampler::SplitMix64::new(7);
+        let params = SamplingParams::default();
+        let mut history = prompt.to_vec();
+        let mut logits = model
+            .decode_logits(&input_ids(prompt, model.device()).unwrap(), &mut cache, 0)
+            .unwrap();
+        let mut out = Vec::with_capacity(steps);
+        for _ in 0..steps {
+            let tok =
+                crate::primitives::sampler::sample(&logits, &history, &params, &mut rng, None)
+                    .unwrap();
+            out.push(tok);
+            history.push(tok);
+            if out.len() == steps {
+                break;
+            }
+            let offset = cache.offset();
+            logits = model
+                .decode_logits(
+                    &input_ids(&[tok], model.device()).unwrap(),
+                    &mut cache,
+                    offset,
+                )
+                .unwrap();
+        }
+        out
+    };
+    let single_tokens: Vec<Vec<i32>> = raw_prompts.iter().map(|p| decode_single(p, 5)).collect();
+    let batch_reqs: Vec<BatchRequest> = raw_prompts
+        .iter()
+        .map(|p| BatchRequest {
+            prompt_ids: p.clone(),
+            sampling: SamplingParams::default(),
+            seed: Some(7),
+            max_new_tokens: 5,
+            stop_tokens: Vec::new(),
+        })
+        .collect();
+    for exactness in [BatchExactness::Exact, BatchExactness::Throughput] {
+        let out = generate_continuous_qwen35(
+            &model,
+            &batch_reqs,
+            &ContinuousConfig {
+                max_batch: 2,
+                block_size: 4,
+                exactness,
+            },
+            &CancelFlag::new(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(out.len(), batch_reqs.len());
+        for (i, got) in out.iter().enumerate() {
+            assert_eq!(
+                got.tokens, single_tokens[i],
+                "{exactness:?} slot {i} diverged from single-request decode"
+            );
+        }
+    }
+
+    // 2. Provider-level multimodal + JSON + stop + Auto continuous batching.
+    let (_vl_dir, mut provider) = synthetic_qwen35_vl_provider();
+    let vocab = 50usize;
+    let specials = vl_special_ids(vocab);
+    let json_pieces = [
+        (20usize, "{"),
+        (21, "}"),
+        (22, "\"k\":"),
+        (23, "1"),
+        (24, ","),
+        (25, "true"),
+    ];
+    let piece = |i: usize| {
+        if i == specials.0 {
+            "<|vision_start|>".to_string()
+        } else if i == specials.1 {
+            "<|image_pad|>".to_string()
+        } else if i == specials.2 {
+            "<|vision_end|>".to_string()
+        } else if let Some((_, s)) = json_pieces.iter().find(|&&(id, _)| id == i) {
+            (*s).to_string()
+        } else {
+            format!("t{i}")
+        }
+    };
+    let entries: Vec<String> = (0..vocab)
+        .map(|i| format!("{}: {i}", serde_json::to_string(&piece(i)).unwrap()))
+        .collect();
+    let added = [
+        (specials.0, "<|vision_start|>"),
+        (specials.1, "<|image_pad|>"),
+        (specials.2, "<|vision_end|>"),
+    ]
+    .iter()
+    .map(|(id, content)| {
+        format!(
+            r#"{{"id": {id}, "content": "{content}", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}}"#
+        )
+    })
+    .collect::<Vec<_>>();
+    provider.tokenizer = Tokenizer::from_json(&format!(
+        r#"{{"version": "1.0", "added_tokens": [{}], "normalizer": null,
+            "pre_tokenizer": {{ "type": "Whitespace" }}, "post_processor": null, "decoder": {{ "type": "Fuse" }},
+            "model": {{ "type": "WordLevel", "vocab": {{ {} }}, "unk_token": "t0" }} }}"#,
+        added.join(", "),
+        entries.join(", ")
+    ))
+    .unwrap();
+    provider.constraint_table = std::cell::OnceCell::new();
+
+    let text_req = |prompt: &str| TextLlmRequest {
+        messages: vec![Message::text(Role::User, prompt)],
+        sampling: Sampling::greedy(),
+        max_new_tokens: 6,
+        seed: Some(7),
+        speculative: Some(Speculative::Off),
+        ..Default::default()
+    };
+    let image_req = TextLlmRequest {
+        messages: vec![Message {
+            role: Role::User,
+            content: vec![
+                Content::Image(gradient_image()),
+                Content::text("t3 t7 t11 t2"),
+            ],
+            thinking: None,
+            tool_calls: Vec::new(),
+        }],
+        sampling: Sampling::greedy(),
+        max_new_tokens: 6,
+        seed: Some(7),
+        speculative: Some(Speculative::Off),
+        ..Default::default()
+    };
+    let single_text0 = {
+        let mut ids = Vec::new();
+        let out = provider
+            .generate(&text_req("t3 t7 t11"), &mut |ev| {
+                if let StreamEvent::Token { id, .. } = ev {
+                    ids.push(id);
+                }
+            })
+            .unwrap();
+        (ids, out)
+    };
+    let stop_tok_id = single_text0.0[2];
+    let stop_piece = provider.tokenizer.decode(&[stop_tok_id], true).unwrap();
+    let single_text1 = {
+        let mut ids = Vec::new();
+        let out = provider
+            .generate(&text_req("t5 t9 t1 t10 t12"), &mut |ev| {
+                if let StreamEvent::Token { id, .. } = ev {
+                    ids.push(id);
+                }
+            })
+            .unwrap();
+        (ids, out)
+    };
+    let single_image = {
+        let mut ids = Vec::new();
+        let out = provider
+            .generate(&image_req, &mut |ev| {
+                if let StreamEvent::Token { id, .. } = ev {
+                    ids.push(id);
+                }
+            })
+            .unwrap();
+        (ids, out)
+    };
+
+    let mixed_reqs = vec![
+        text_req("t3 t7 t11"),
+        image_req.clone(),
+        TextLlmRequest {
+            stop: vec![stop_piece],
+            ..text_req("t3 t7 t11")
+        },
+        TextLlmRequest {
+            constraint: Some(Constraint::Json),
+            ..text_req("t5 t9 t1")
+        },
+        TextLlmRequest {
+            speculative: Some(Speculative::Auto),
+            ..text_req("t5 t9 t1 t10 t12")
+        },
+    ];
+    let mut batch_stream_ids = vec![Vec::new(); mixed_reqs.len()];
+    let batched = provider.generate_batch(&mixed_reqs, &mut |slot, ev| {
+        if let StreamEvent::Token { id, .. } = ev {
+            batch_stream_ids[slot].push(id);
+        }
+    });
+    assert_eq!(batched.len(), mixed_reqs.len());
+
+    let b0 = batched[0].as_ref().expect("slot 0 text");
+    assert_eq!(batch_stream_ids[0], single_text0.0);
+    assert_eq!(b0.text, single_text0.1.text);
+    assert_eq!(b0.decode.as_ref().unwrap().path, "continuous");
+
+    let b1 = batched[1].as_ref().expect("slot 1 image");
+    assert_eq!(batch_stream_ids[1], single_image.0);
+    assert_eq!(b1.text, single_image.1.text);
+    assert_eq!(b1.usage.prompt_tokens, single_image.1.usage.prompt_tokens);
+    assert_eq!(b1.decode.as_ref().unwrap().path, "continuous");
+
+    let b2 = batched[2].as_ref().expect("slot 2 stop");
+    assert_eq!(b2.finish_reason, Some(CoreFinish::Stop));
+    assert!(
+        b2.usage.generated_tokens < 6,
+        "stop sequence must halt slot early: {}",
+        b2.usage.generated_tokens
+    );
+
+    let b3 = batched[3].as_ref().expect("slot 3 json");
+    assert!(
+        JsonState::start().advance(b3.text.trim()).is_some(),
+        "constrained batch slot must stay valid JSON prefix: {:?}",
+        b3.text
+    );
+
+    let b4 = batched[4].as_ref().expect("slot 4 auto");
+    assert_eq!(batch_stream_ids[4], single_text1.0);
+    assert_eq!(b4.decode.as_ref().unwrap().path, "continuous");
+    assert!(b4.decode.as_ref().unwrap().adaptive_speculative.is_some());
+
+    // 3. Tight memory admission clamps B cleanly down to B=1 without OOM or job refusal.
+    let clamp_new_tokens = 72u32;
+    let clamp_pair = vec![
+        TextLlmRequest {
+            max_new_tokens: clamp_new_tokens,
+            ..text_req("t3 t7 t11")
+        },
+        TextLlmRequest {
+            max_new_tokens: clamp_new_tokens,
+            ..text_req("t5 t9 t1 t10 t12")
+        },
+    ];
+    let expected_long0 = provider.generate(&clamp_pair[0], &mut |_| {}).unwrap().text;
+    let expected_long1 = provider.generate(&clamp_pair[1], &mut |_| {}).unwrap().text;
+    provider.clear_prefix_cache();
+    let longest_prompt = clamp_pair
+        .iter()
+        .map(|r| provider.render_request(r, &r.messages).unwrap().1.len())
+        .max()
+        .unwrap();
+    let single_req_bytes = [
+        super::DecodeRoute::Reference,
+        super::DecodeRoute::Engine {
+            proposer: ProposerKind::None,
+            drafts: 0,
+        },
+    ]
+    .into_iter()
+    .map(|route| {
+        provider
+            .request_bytes(route, longest_prompt, clamp_new_tokens, 0)
+            .unwrap()
+    })
+    .max()
+    .unwrap();
+    let Decoder::Qwen35(q_model) = &provider.model else {
+        unreachable!()
+    };
+    let batch_geom = provider.qwen35_batch_geometry(q_model).unwrap();
+    let ref_single = provider
+        .request_bytes(
+            super::DecodeRoute::Reference,
+            longest_prompt,
+            clamp_new_tokens,
+            0,
+        )
+        .unwrap();
+    let base_slot = super::generate::Qwen35BatchSlotGeom {
+        admitted_prompt: longest_prompt,
+        max_new_tokens: clamp_new_tokens,
+        single_prefill_workspace: 0,
+    };
+    let single_pool =
+        super::generate::qwen35_batch_pool_bytes(batch_geom, &[base_slot], 1).unwrap();
+    let single_prefill_workspace = ref_single
+        .saturating_sub(batch_geom.recurrent_bytes_per_slot)
+        .saturating_sub(single_pool);
+    let batch_slot_geom = super::generate::Qwen35BatchSlotGeom {
+        single_prefill_workspace,
+        ..base_slot
+    };
+    let peak_b2 = super::generate::qwen35_batch_peak_bytes(
+        batch_geom,
+        &[batch_slot_geom, batch_slot_geom],
+        2,
+    )
+    .unwrap();
+    assert!(
+        peak_b2 > single_req_bytes,
+        "expected B=2 pooled batch peak ({peak_b2}) > B=1 single request ({single_req_bytes})"
+    );
+    let _tight = prefix_cache::MemoryOverride::set(single_req_bytes);
+    let clamped = provider.generate_batch(&clamp_pair, &mut |_, _| {});
+    assert_eq!(clamped.len(), 2);
+    let c0 = clamped[0].as_ref().expect("clamped B=1 slot 0 succeeds");
+    let c1 = clamped[1].as_ref().expect("clamped B=1 slot 1 succeeds");
+    assert_ne!(c0.decode.as_ref().unwrap().path, "continuous");
+    assert_ne!(c1.decode.as_ref().unwrap().path, "continuous");
+    assert_eq!(c0.text, expected_long0);
+    assert_eq!(c1.text, expected_long1);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen35_continuous_batch_matches_single_greedy_handles_constraints_stops_cancel_and_clamps_to_b1");
 }

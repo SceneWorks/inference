@@ -50,6 +50,180 @@ pub(super) fn emit_content(
     }
 }
 
+/// Shared incremental detokenization, reasoning/tool segmentation, and stop-string matcher used by
+/// both single-request (`LlamaProvider::generate`) and batched (`LlamaProvider::generate_batch`)
+/// generation paths.
+struct TextPipeline<'a> {
+    tokenizer: &'a Tokenizer,
+    segmenter: Option<ThinkingSegmenter>,
+    tool_seg: Option<ToolCallSegmenter>,
+    stop_matcher: StopMatcher,
+    stop_active: bool,
+    acc: Vec<u32>,
+    detok: IncrementalDetok,
+    thinking_buf: String,
+    streamed: String,
+    emit_index: usize,
+    last_id: u32,
+}
+
+impl<'a> TextPipeline<'a> {
+    fn new(
+        tokenizer: &'a Tokenizer,
+        segmenter: Option<ThinkingSegmenter>,
+        tool_seg: Option<ToolCallSegmenter>,
+        stop_matcher: StopMatcher,
+    ) -> Self {
+        let stop_active = !stop_matcher.is_empty();
+        Self {
+            tokenizer,
+            segmenter,
+            tool_seg,
+            stop_matcher,
+            stop_active,
+            acc: Vec::new(),
+            detok: IncrementalDetok::new(),
+            thinking_buf: String::new(),
+            streamed: String::new(),
+            emit_index: 0,
+            last_id: 0,
+        }
+    }
+
+    fn push(
+        &mut self,
+        id: u32,
+        step: usize,
+        halt: &std::cell::Cell<bool>,
+        on_event: &mut dyn FnMut(CoreEvent),
+    ) {
+        self.acc.push(id);
+        let Ok(text) = self.tokenizer.decode(&self.acc, true) else {
+            return;
+        };
+        let Some(delta) = self.detok.push(&text) else {
+            return;
+        };
+        let delta = delta.to_string();
+        match self.segmenter.as_mut() {
+            Some(seg) => {
+                for span in seg.push(&delta) {
+                    match span.channel {
+                        Channel::Thinking => {
+                            self.thinking_buf.push_str(&span.text);
+                            self.last_id = id;
+                            on_event(CoreEvent::Token {
+                                id,
+                                text: span.text,
+                                index: self.emit_index,
+                                channel: Channel::Thinking,
+                            });
+                            self.emit_index += 1;
+                        }
+                        Channel::Content => {
+                            for piece in tool_pieces(&mut self.tool_seg, &span.text) {
+                                emit_content(
+                                    &piece,
+                                    id,
+                                    (&mut self.stop_matcher, halt),
+                                    &mut self.streamed,
+                                    &mut self.emit_index,
+                                    &mut self.last_id,
+                                    on_event,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            None if self.tool_seg.is_some() || self.stop_active => {
+                for piece in tool_pieces(&mut self.tool_seg, &delta) {
+                    emit_content(
+                        &piece,
+                        id,
+                        (&mut self.stop_matcher, halt),
+                        &mut self.streamed,
+                        &mut self.emit_index,
+                        &mut self.last_id,
+                        on_event,
+                    );
+                }
+            }
+            None => {
+                on_event(CoreEvent::Token {
+                    id,
+                    text: delta,
+                    index: step,
+                    channel: Channel::Content,
+                });
+            }
+        }
+    }
+
+    fn finish(
+        mut self,
+        halt: &std::cell::Cell<bool>,
+        emit_stop_tail: bool,
+        on_event: &mut dyn FnMut(CoreEvent),
+    ) -> (String, String, Option<ToolCallSegmenter>) {
+        if let Some(seg) = self.segmenter.as_mut() {
+            for span in seg.flush() {
+                match span.channel {
+                    Channel::Thinking => {
+                        self.thinking_buf.push_str(&span.text);
+                        on_event(CoreEvent::Token {
+                            id: self.last_id,
+                            text: span.text,
+                            index: self.emit_index,
+                            channel: Channel::Thinking,
+                        });
+                        self.emit_index += 1;
+                    }
+                    Channel::Content => {
+                        for piece in tool_pieces(&mut self.tool_seg, &span.text) {
+                            emit_content(
+                                &piece,
+                                self.last_id,
+                                (&mut self.stop_matcher, halt),
+                                &mut self.streamed,
+                                &mut self.emit_index,
+                                &mut self.last_id,
+                                on_event,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ts) = self.tool_seg.as_mut() {
+            for piece in ts.flush() {
+                emit_content(
+                    &piece,
+                    self.last_id,
+                    (&mut self.stop_matcher, halt),
+                    &mut self.streamed,
+                    &mut self.emit_index,
+                    &mut self.last_id,
+                    on_event,
+                );
+            }
+        }
+        if emit_stop_tail && !halt.get() {
+            let tail = self.stop_matcher.flush();
+            if !tail.is_empty() {
+                self.streamed.push_str(&tail);
+                on_event(CoreEvent::Token {
+                    id: self.last_id,
+                    text: tail,
+                    index: self.emit_index,
+                    channel: Channel::Content,
+                });
+            }
+        }
+        (self.streamed, self.thinking_buf, self.tool_seg)
+    }
+}
+
 impl LlamaProvider {
     pub(super) fn render_request(
         &self,
@@ -156,6 +330,95 @@ impl TextLlm for LlamaProvider {
         on_event: &mut dyn FnMut(CoreEvent),
     ) -> CoreResult<TextLlmOutput> {
         self.generate_resolving(req, on_event, AutoResolveFlags::default())
+    }
+
+    /// Continuous batching across eligible [`CausalLm`] and hybrid [`Qwen35Model`] requests:
+    /// - On [`CausalLm`] (`is_continuous_capable()`), plain non-speculative text requests batch
+    ///   through [`crate::decode::generate_continuous`].
+    /// - On [`Qwen35Model`] (`is_continuous_capable()`), text and multimodal image/video requests
+    ///   (with JSON constraints, stop strings, tools, thinking, and `Speculative::Off | Auto`)
+    ///   batch through [`crate::decode::continuous::generate_continuous_qwen35_slots`] up to the
+    ///   exact hybrid memory admission ceiling (clamping cleanly down to `B = 1` under tight
+    ///   memory without OOM or job refusal).
+    ///
+    /// Non-batchable requests, explicit proposer requests, and requests clamped to `B = 1` fall
+    /// back cleanly to [`TextLlm::generate`].
+    fn generate_batch(
+        &self,
+        reqs: &[TextLlmRequest],
+        on_event: &mut dyn FnMut(usize, CoreEvent),
+    ) -> Vec<CoreResult<TextLlmOutput>> {
+        let mut results: Vec<Option<CoreResult<TextLlmOutput>>> =
+            (0..reqs.len()).map(|_| None).collect();
+        let batchable = (0..reqs.len())
+            .filter(|&i| self.batchable(&reqs[i]))
+            .collect::<Vec<_>>();
+        if batchable.len() >= 2 {
+            for (i, result) in self.generate_batch_with_meta(reqs, &batchable, on_event) {
+                results[i] = Some(result.map(|(out, _)| out));
+            }
+        }
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(i, result)| {
+                result.unwrap_or_else(|| self.generate(&reqs[i], &mut |event| on_event(i, event)))
+            })
+            .collect()
+    }
+
+    fn generate_batch_with_execution_report(
+        &self,
+        reqs: &[TextLlmRequest],
+        on_event: &mut dyn FnMut(usize, CoreEvent),
+    ) -> Vec<CoreResult<core_llm::CompletedTextLlm>> {
+        let mut results: Vec<Option<CoreResult<core_llm::CompletedTextLlm>>> =
+            (0..reqs.len()).map(|_| None).collect();
+        let batchable = (0..reqs.len())
+            .filter(|&i| self.batchable(&reqs[i]))
+            .collect::<Vec<_>>();
+        if batchable.len() >= 2 {
+            let batch_outcomes = core_llm::token_execution::without_observations(|| {
+                self.generate_batch_with_meta(reqs, &batchable, on_event)
+            });
+            for (i, res) in batch_outcomes {
+                let completed = res.and_then(|(output, meta)| {
+                    if reqs[i].cancel.is_cancelled()
+                        || output.finish_reason == Some(CoreFinish::Cancelled)
+                    {
+                        return Err(CoreError::Canceled);
+                    }
+                    let scope = core_llm::token_execution::TokenExecutionScope::new();
+                    if let Some(policy) = self
+                        .load_record
+                        .numeric_policy(format!("{:?}", self.model.device()))
+                    {
+                        scope.observe_numeric_policy(policy);
+                    }
+                    if let Some(adapter) = &self.adapter_identity {
+                        scope.observe_adapter_digest(&adapter.adapter_digest);
+                    }
+                    core_llm::token_execution::observe_token_seed(
+                        reqs[i].sampling,
+                        meta.resolved_seed,
+                        reqs[i].max_new_tokens as usize,
+                        &self.stop_tokens,
+                    );
+                    core_llm::token_execution::observe_token_prompt_boundary(meta.prompt_len);
+                    scope.finish_text(output, self.descriptor())
+                });
+                results[i] = Some(completed);
+            }
+        }
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(i, result)| {
+                result.unwrap_or_else(|| {
+                    self.generate_with_execution_report(&reqs[i], &mut |event| on_event(i, event))
+                })
+            })
+            .collect()
     }
 }
 
@@ -831,7 +1094,7 @@ impl LlamaProvider {
             None => None,
         };
 
-        let mut stop_matcher = StopMatcher::new(req.stop.iter().cloned());
+        let stop_matcher = StopMatcher::new(req.stop.iter().cloned());
         let stop_active = !stop_matcher.is_empty();
         let halt = std::cell::Cell::new(false);
 
@@ -856,16 +1119,7 @@ impl LlamaProvider {
         // text) and parses them into structured calls (story 7636). `None` otherwise, so a no-tools
         // request flows straight through `tool_pieces` unchanged.
         let tools_active = self.descriptor.capabilities.supports_tools && !req.tools.is_empty();
-        let mut tool_seg = tools_active.then(|| ToolCallSegmenter::new(&req.tools));
-        // Reasoning text (Thinking channel) and the answer (Content channel), accumulated as the
-        // segmenter releases each span; the answer becomes the result text when thinking is active.
-        let mut thinking_buf = String::new();
-        let mut streamed = String::new();
-        // Contract token index over *emitted* events, not the raw decode step — stripped
-        // `<think>`/`</think>` marker tokens produce no event, so this stays gap-free (and equals the
-        // step in the common one-delta-per-token, non-thinking case).
-        let mut emit_index = 0usize;
-        let mut last_id = 0u32; // id of the last emitted token, for the flushed-tail events
+        let tool_seg = tools_active.then(|| ToolCallSegmenter::new(&req.tools));
 
         // Drive the internal loop; translate token-id events to contract text-delta events via
         // incremental detokenization (re-decode the running sequence, emit the new suffix). The
@@ -873,6 +1127,7 @@ impl LlamaProvider {
         // split across BPE tokens streams intact (and never panics a mid-char slice) — sc-12452.
         // The segmenter (when active) splits each delta into reasoning vs answer.
         let tokenizer = &self.tokenizer;
+        let mut pipeline = TextPipeline::new(tokenizer, segmenter, tool_seg, stop_matcher);
         let mut mtp_stats = None;
         let mut engine_record: Option<DecodeRecord> = None;
         // The block draft a `block_draft` run proposed with (SW-F360 E8), named in the report.
@@ -880,79 +1135,9 @@ impl LlamaProvider {
         let phase_prefill;
         let phase_decode_started;
         let out = {
-            let mut acc: Vec<u32> = Vec::new();
-            let mut detok = IncrementalDetok::new();
             let mut sink = |ev: StreamEvent| {
                 if let StreamEvent::Token { id, step } = ev {
-                    let id = id as u32;
-                    acc.push(id);
-                    if let Ok(text) = tokenizer.decode(&acc, true) {
-                        if let Some(delta) = detok.push(&text) {
-                            let delta = delta.to_string();
-                            match segmenter.as_mut() {
-                                Some(seg) => {
-                                    for span in seg.push(&delta) {
-                                        match span.channel {
-                                            // Reasoning streams straight out (markers already stripped).
-                                            Channel::Thinking => {
-                                                thinking_buf.push_str(&span.text);
-                                                last_id = id;
-                                                on_event(CoreEvent::Token {
-                                                    id,
-                                                    text: span.text,
-                                                    index: emit_index,
-                                                    channel: Channel::Thinking,
-                                                });
-                                                emit_index += 1;
-                                            }
-                                            // Answer text → tool segmenter (lifts out tool-call
-                                            // blocks) → emit.
-                                            Channel::Content => {
-                                                for piece in tool_pieces(&mut tool_seg, &span.text)
-                                                {
-                                                    emit_content(
-                                                        &piece,
-                                                        id,
-                                                        (&mut stop_matcher, &halt),
-                                                        &mut streamed,
-                                                        &mut emit_index,
-                                                        &mut last_id,
-                                                        &mut *on_event,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                None if tool_seg.is_some() || stop_active => {
-                                    // No reasoning split, but tools are active: route the whole delta
-                                    // through the tool segmenter (the answer is the only channel).
-                                    for piece in tool_pieces(&mut tool_seg, &delta) {
-                                        emit_content(
-                                            &piece,
-                                            id,
-                                            (&mut stop_matcher, &halt),
-                                            &mut streamed,
-                                            &mut emit_index,
-                                            &mut last_id,
-                                            &mut *on_event,
-                                        );
-                                    }
-                                }
-                                None => {
-                                    // Neither reasoning nor tools: the original single-channel path,
-                                    // byte-identical to before either feature existed (raw `step`
-                                    // index, no streamed accumulation).
-                                    on_event(CoreEvent::Token {
-                                        id,
-                                        text: delta,
-                                        index: step,
-                                        channel: Channel::Content,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                    pipeline.push(id as u32, step, &halt, on_event);
                 }
             };
             let should_stop = || halt.get();
@@ -1799,65 +1984,8 @@ impl LlamaProvider {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(decode_record.clone());
 
-        // End-of-generation tails, in pipeline order. First the reasoning segmenter's held-back
-        // partial marker (it turned out not to begin a marker) as current-channel text — reasoning
-        // straight out, answer through the tool segmenter; then the tool segmenter's own tail (a held
-        // partial `<tool_call>` / an unterminated block surfaced as content).
-        if let Some(seg) = segmenter.as_mut() {
-            for span in seg.flush() {
-                match span.channel {
-                    Channel::Thinking => {
-                        thinking_buf.push_str(&span.text);
-                        on_event(CoreEvent::Token {
-                            id: last_id,
-                            text: span.text,
-                            index: emit_index,
-                            channel: Channel::Thinking,
-                        });
-                        emit_index += 1;
-                    }
-                    Channel::Content => {
-                        for piece in tool_pieces(&mut tool_seg, &span.text) {
-                            emit_content(
-                                &piece,
-                                last_id,
-                                (&mut stop_matcher, &halt),
-                                &mut streamed,
-                                &mut emit_index,
-                                &mut last_id,
-                                &mut *on_event,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(ts) = tool_seg.as_mut() {
-            for piece in ts.flush() {
-                emit_content(
-                    &piece,
-                    last_id,
-                    (&mut stop_matcher, &halt),
-                    &mut streamed,
-                    &mut emit_index,
-                    &mut last_id,
-                    &mut *on_event,
-                );
-            }
-        }
-
-        if stop_active && !halt.get() {
-            let tail = stop_matcher.flush();
-            if !tail.is_empty() {
-                streamed.push_str(&tail);
-                on_event(CoreEvent::Token {
-                    id: last_id,
-                    text: tail,
-                    index: emit_index,
-                    channel: Channel::Content,
-                });
-            }
-        }
+        // End-of-generation tails, in pipeline order.
+        let (streamed, thinking_buf, tool_seg) = pipeline.finish(&halt, stop_active, on_event);
 
         // Result text: the streamed answer when thinking or tools are active (either means the
         // streamed channel is the authoritative answer, with reasoning / tool-call markup removed);
@@ -1935,5 +2063,975 @@ impl LlamaProvider {
             draft.model.config().format,
             self.load_record.target_quantization(),
         ))
+    }
+}
+
+const BATCH_BLOCK_SIZE: usize = 16;
+
+#[derive(Clone, Copy, Debug)]
+struct BatchExecutionMeta {
+    resolved_seed: u64,
+    prompt_len: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Qwen35BatchGeometry {
+    pub recurrent_bytes_per_slot: u64,
+    pub gdn_scratch_per_slot: u64,
+    pub full_attn_layers: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+    pub kv_element_bytes: u64,
+    pub hidden_size: u64,
+    pub intermediate_size: u64,
+    pub vocab_size: u64,
+    pub block_size: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Qwen35BatchSlotGeom {
+    pub admitted_prompt: usize,
+    pub max_new_tokens: u32,
+    pub single_prefill_workspace: u64,
+}
+
+fn qwen35_slot_total_tokens(slot: Qwen35BatchSlotGeom) -> Option<u64> {
+    u64::try_from(slot.admitted_prompt)
+        .ok()?
+        .checked_add(u64::from(slot.max_new_tokens))
+}
+
+fn qwen35_block_bytes(geom: Qwen35BatchGeometry) -> Option<u64> {
+    geom.block_size
+        .max(1)
+        .checked_mul(geom.full_attn_layers)?
+        .checked_mul(2)?
+        .checked_mul(geom.kv_heads)?
+        .checked_mul(geom.head_dim)?
+        .checked_mul(geom.kv_element_bytes)
+}
+
+pub(crate) fn qwen35_batch_pool_bytes(
+    geom: Qwen35BatchGeometry,
+    slots: &[Qwen35BatchSlotGeom],
+    k: usize,
+) -> Option<u64> {
+    if k == 0 || k > slots.len() {
+        return None;
+    }
+    let bs = geom.block_size.max(1);
+    let mut blocks = slots
+        .iter()
+        .map(|&s| qwen35_slot_total_tokens(s).map(|t| t.div_ceil(bs)))
+        .collect::<Option<Vec<_>>>()?;
+    blocks.sort_unstable_by(|a, b| b.cmp(a));
+    let live_blocks = blocks
+        .into_iter()
+        .take(k)
+        .try_fold(0u64, |acc, n| acc.checked_add(n))?;
+    if live_blocks == 0 || geom.full_attn_layers == 0 {
+        return Some(0);
+    }
+    let min_blocks = crate::primitives::paged_kv_cache::MIN_POOL_BLOCKS as u64;
+    let cap_blocks = live_blocks.max(min_blocks).checked_next_power_of_two()?;
+    let base = cap_blocks.checked_mul(qwen35_block_bytes(geom)?)?;
+    // BlockPool::ensure_capacity allocates a fresh 2x buffer before dropping the 1x buffer.
+    if cap_blocks > min_blocks {
+        base.checked_add(base / 2)
+    } else {
+        Some(base)
+    }
+}
+
+pub(crate) fn qwen35_batch_step_workspace_bytes(
+    geom: Qwen35BatchGeometry,
+    k: usize,
+    top_k_tokens: u64,
+) -> Option<u64> {
+    let k_u64 = u64::try_from(k.max(1)).ok()?;
+    let per_token_act = geom
+        .intermediate_size
+        .checked_mul(3)?
+        .checked_add(geom.hidden_size.checked_mul(8)?)?
+        .checked_add(geom.kv_heads.checked_mul(geom.head_dim)?.checked_mul(2)?)?
+        .checked_mul(geom.kv_element_bytes)?;
+    let logits = k_u64.checked_mul(geom.vocab_size)?.checked_mul(4)?;
+    let gdn_scratch = k_u64.checked_mul(geom.gdn_scratch_per_slot)?;
+    let gathered_kv = top_k_tokens
+        .checked_mul(2)?
+        .checked_mul(geom.kv_heads)?
+        .checked_mul(geom.head_dim)?
+        .checked_mul(geom.kv_element_bytes)?;
+    k_u64
+        .checked_mul(per_token_act)?
+        .checked_add(logits)?
+        .checked_add(gdn_scratch)?
+        .checked_add(gathered_kv)
+}
+
+pub(crate) fn qwen35_batch_peak_bytes(
+    geom: Qwen35BatchGeometry,
+    slots: &[Qwen35BatchSlotGeom],
+    k: usize,
+) -> Option<u64> {
+    if k == 0 || k > slots.len() {
+        return None;
+    }
+    let k_u64 = u64::try_from(k).ok()?;
+    let recurrent = geom.recurrent_bytes_per_slot.checked_mul(k_u64)?;
+    let pool = qwen35_batch_pool_bytes(geom, slots, k)?;
+    let mut totals = slots
+        .iter()
+        .map(|&s| qwen35_slot_total_tokens(s))
+        .collect::<Option<Vec<_>>>()?;
+    totals.sort_unstable_by(|a, b| b.cmp(a));
+    let top_k_tokens = totals
+        .into_iter()
+        .take(k)
+        .try_fold(0u64, |acc, t| acc.checked_add(t))?;
+    let max_prefill_ws = slots
+        .iter()
+        .map(|s| s.single_prefill_workspace)
+        .max()
+        .unwrap_or(0);
+    let step_ws = qwen35_batch_step_workspace_bytes(geom, k, top_k_tokens)?;
+    recurrent
+        .checked_add(pool)?
+        .checked_add(max_prefill_ws.max(step_ws))
+}
+
+/// Choose the highest concurrency `k` in `2..=slots.len()` whose peak memory fits `available`,
+/// clamping cleanly down to `1` when only single-request execution fits (zero refusal/OOM).
+pub(crate) fn select_qwen35_batch_concurrency(
+    geom: Qwen35BatchGeometry,
+    slots: &[Qwen35BatchSlotGeom],
+    available: u64,
+) -> usize {
+    for k in (2..=slots.len()).rev() {
+        if let Some(peak) = qwen35_batch_peak_bytes(geom, slots, k) {
+            if peak <= available {
+                return k;
+            }
+        }
+    }
+    1
+}
+
+fn clone_core_error(error: &CoreError) -> CoreError {
+    match error {
+        CoreError::Backend(e) => CoreError::Msg(format!("backend error: {e}")),
+        CoreError::Load(s) => CoreError::Load(s.clone()),
+        CoreError::InvalidRequest(s) => CoreError::InvalidRequest(s.clone()),
+        CoreError::RequestResourceExhausted(r) => CoreError::RequestResourceExhausted(*r),
+        CoreError::Unsupported(s) => CoreError::Unsupported(s.clone()),
+        CoreError::Canceled => CoreError::Canceled,
+        CoreError::Io(e) => CoreError::Io(std::io::Error::new(e.kind(), e.to_string())),
+        CoreError::Msg(s) => CoreError::Msg(s.clone()),
+    }
+}
+
+struct PreparedQwen35Slot {
+    orig_index: usize,
+    prompt: String,
+    prompt_ids: Vec<i32>,
+    admitted_prompt: usize,
+    multimodal: bool,
+    single_prefill_workspace: u64,
+}
+
+struct ContinuousReportSpec {
+    constrained: bool,
+    prompt_len: usize,
+    generated_tokens: usize,
+    target_forwards: u64,
+    prefill_forwards: u64,
+    multimodal: bool,
+    fused_path: core_llm::PathReport,
+    nvfp4_path: core_llm::PathReport,
+}
+
+impl LlamaProvider {
+    /// Whether `req` is eligible for continuous batched execution on the active decoder.
+    pub(super) fn batchable(&self, req: &TextLlmRequest) -> bool {
+        if !collect_audio(&req.messages).is_empty() || self.gemma4.is_some() {
+            return false;
+        }
+        match &self.model {
+            Decoder::Causal(model) => {
+                model.is_continuous_capable()
+                    && collect_images(&req.messages).is_empty()
+                    && collect_videos(&req.messages).is_empty()
+                    && req.constraint.is_none()
+                    && req.tools.is_empty()
+                    && req.stop.is_empty()
+                    // The batched decode has no proposer: a request that resolves to speculation
+                    // runs on its own through the engine, never a silent plain decode.
+                    && req.speculative_or(self.speculative_default) == core_llm::Speculative::Off
+            }
+            Decoder::Qwen35(model) => {
+                model.is_continuous_capable()
+                    && (self.vision.is_some()
+                        || (collect_images(&req.messages).is_empty()
+                            && collect_videos(&req.messages).is_empty()))
+                    && !matches!(
+                        req.speculative_or(self.speculative_default),
+                        core_llm::Speculative::Proposer { .. }
+                    )
+            }
+        }
+    }
+
+    fn continuous_decode_report(
+        &self,
+        req: &TextLlmRequest,
+        spec: ContinuousReportSpec,
+    ) -> core_llm::DecodeReport {
+        let requested_speculative = req.speculative_or(self.speculative_default);
+        let sampler_path = if spec.generated_tokens == 0 {
+            "none".to_string()
+        } else {
+            let params = SamplingParams::from(&req.sampling).for_prompt(spec.prompt_len);
+            let vocab = self.model.memory_geometry().vocab_size as usize;
+            crate::primitives::sampler::sampler_path(
+                self.model.device(),
+                vocab,
+                &params,
+                spec.constrained,
+            )
+            .to_string()
+        };
+        let prefix_on = self.prefix_cache().budget_bytes() > 0;
+        let (prefix_path, prefix_reason) =
+            core_llm::prefix_path_before_lookup(prefix_on, spec.multimodal);
+        let mut fallbacks = Vec::new();
+        let adaptive_speculative = if requested_speculative == core_llm::Speculative::Auto {
+            let reason =
+                "batched continuous decode executes without per-step speculative proposers";
+            fallbacks.push(reason.to_string());
+            Some(core_llm::AdaptiveSpeculativeReport::auto_stayed_plain(
+                reason,
+                vec![ProposerKind::None],
+            ))
+        } else {
+            Some(core_llm::AdaptiveSpeculativeReport::explicit(
+                ProposerKind::None,
+                0,
+                None,
+                None,
+            ))
+        };
+        core_llm::DecodeReport {
+            path: "continuous".into(),
+            proposer: ProposerKind::None,
+            draft_tokens: None,
+            draft: None,
+            sampler: sampler_path,
+            kv_cache: "paged".into(),
+            attention: "gqa".into(),
+            cuda_graphs: core_llm::CudaGraphsReport {
+                enabled: false,
+                path: "none".into(),
+                ..core_llm::CudaGraphsReport::default()
+            },
+            graph_path: "none".into(),
+            nvfp4_projections: spec.nvfp4_path,
+            fused_primitives: spec.fused_path,
+            target_forwards: spec.target_forwards,
+            prefill_forwards: spec.prefill_forwards,
+            proposed_tokens: 0,
+            accepted_tokens: 0,
+            verify_steps: 0,
+            replay_forwards: 0,
+            discarded_forwards: 0,
+            speculative_demoted_at: None,
+            speculative_monitor: None,
+            prefix_hit_tokens: 0,
+            prefix_cache: core_llm::PathReport {
+                path: prefix_path.to_string(),
+                reason: prefix_reason.map(str::to_string),
+            },
+            prefix_checkpoints: None,
+            adaptive_speculative,
+            fallbacks,
+            tree_verify: None,
+            draft_time: None,
+            phase_timings: None,
+        }
+    }
+
+    fn generate_batch_with_meta(
+        &self,
+        reqs: &[TextLlmRequest],
+        indices: &[usize],
+        on_event: &mut dyn FnMut(usize, CoreEvent),
+    ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
+        match &self.model {
+            Decoder::Causal(model) => self.generate_causal_batch(model, reqs, indices, on_event),
+            Decoder::Qwen35(model) => self.generate_qwen35_batch(model, reqs, indices, on_event),
+        }
+    }
+
+    fn generate_causal_batch(
+        &self,
+        model: &CausalLm,
+        reqs: &[TextLlmRequest],
+        indices: &[usize],
+        on_event: &mut dyn FnMut(usize, CoreEvent),
+    ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
+        let mut results = Vec::new();
+        let mut admitted: Vec<(usize, String, Vec<i32>)> = Vec::new();
+        let available = match request_available_memory(self.model.device()) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                for &i in indices {
+                    results.push((i, Err(CoreError::InvalidRequest(error.to_string()))));
+                }
+                return results;
+            }
+        };
+        let mut required_total = 0u64;
+        for &i in indices {
+            let req = &reqs[i];
+            let prepared = (|| -> CoreResult<Option<(String, Vec<i32>)>> {
+                self.validate(req)?;
+                if req.cancel.is_cancelled() {
+                    return Err(CoreError::Canceled);
+                }
+                let _progress = req.install_progress();
+                let (prompt, prompt_ids) = self.render_request(req, &req.messages)?;
+                let max_context = self.descriptor.capabilities.max_context_tokens;
+                validate_context_window(max_context, prompt_ids.len(), req.max_new_tokens)?;
+                let required = self
+                    .request_bytes(
+                        DecodeRoute::Reference,
+                        prompt_ids.len(),
+                        req.max_new_tokens,
+                        0,
+                    )
+                    .ok_or_else(|| {
+                        CoreError::InvalidRequest("request memory estimate overflow".into())
+                    })?;
+                let total = required_total.saturating_add(required);
+                if core_llm::admit_request_memory_with_geometry(
+                    prompt_ids.len(),
+                    req.max_new_tokens,
+                    max_context,
+                    total,
+                    available,
+                )
+                .is_err()
+                {
+                    return Ok(None);
+                }
+                required_total = total;
+                Ok(Some((prompt, prompt_ids)))
+            })();
+            match prepared {
+                Ok(Some((prompt, prompt_ids))) => admitted.push((i, prompt, prompt_ids)),
+                Ok(None) => {}
+                Err(error) => results.push((i, Err(error))),
+            }
+        }
+        if admitted.len() < 2 {
+            return results;
+        }
+        let max_batch = admitted.len();
+        let thinking_active = self.descriptor.capabilities.supports_thinking;
+        let halts: Vec<std::cell::Cell<bool>> = (0..admitted.len())
+            .map(|_| std::cell::Cell::new(false))
+            .collect();
+        let mut pipelines: Vec<TextPipeline<'_>> = admitted
+            .iter()
+            .map(|(_, prompt, _)| {
+                let mut segmenter = thinking_active.then(ThinkingSegmenter::default);
+                if let Some(seg) = segmenter.as_mut() {
+                    if prompt_opens_thinking(prompt) {
+                        let _ = seg.push("<think>");
+                    }
+                }
+                TextPipeline::new(
+                    &self.tokenizer,
+                    segmenter,
+                    None,
+                    StopMatcher::new(Vec::new()),
+                )
+            })
+            .collect();
+        let resolved_seeds: Vec<u64> = admitted
+            .iter()
+            .map(|(i, _, _)| {
+                reqs[*i]
+                    .seed
+                    .unwrap_or_else(crate::decode::stream::default_seed)
+            })
+            .collect();
+        let batch: Vec<crate::decode::BatchRequest> = admitted
+            .iter()
+            .zip(&resolved_seeds)
+            .map(|((i, _, prompt_ids), &seed)| {
+                let req = &reqs[*i];
+                crate::decode::BatchRequest {
+                    prompt_ids: prompt_ids.clone(),
+                    sampling: SamplingParams::from(&req.sampling),
+                    seed: Some(seed),
+                    max_new_tokens: req.max_new_tokens as usize,
+                    stop_tokens: self.stop_tokens.clone(),
+                }
+            })
+            .collect();
+        let cancels: Vec<crate::decode::CancelFlag> = admitted
+            .iter()
+            .map(|(i, _, _)| reqs[*i].cancel.clone())
+            .collect();
+        let config = crate::decode::ContinuousConfig {
+            max_batch,
+            block_size: BATCH_BLOCK_SIZE,
+            exactness: crate::decode::BatchExactness::Throughput,
+        };
+        let request_span = RequestSpan::begin();
+        let _progress = core_llm::install_generation_batch_progress(
+            admitted.iter().map(|(i, _, _)| reqs[*i].progress.clone()),
+        );
+        let outputs = crate::decode::continuous::generate_continuous_with_cancels(
+            model,
+            &batch,
+            &cancels,
+            &config,
+            &crate::decode::CancelFlag::new(),
+            &mut |b, event| {
+                if let StreamEvent::Token { id, step } = event {
+                    let index = admitted[b].0;
+                    pipelines[b].push(id as u32, step, &halts[b], &mut |e| on_event(index, e));
+                }
+            },
+        );
+        let outputs = match outputs {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                let message = error.to_string();
+                let mut error = Some(to_core(error));
+                for (i, _, _) in &admitted {
+                    let err = error
+                        .take()
+                        .unwrap_or_else(|| CoreError::Msg(message.clone()));
+                    results.push((*i, Err(err)));
+                }
+                return results;
+            }
+        };
+        let _ = sync_device(self.model.device());
+        let fused_path = request_span.fused_primitives().path_report();
+        let nvfp4 = request_span.nvfp4_projections();
+        let nvfp4_path = core_llm::PathReport {
+            path: nvfp4.label().to_string(),
+            reason: nvfp4.cublaslt_reason.map(str::to_string),
+        };
+        for ((((index, _, prompt_ids), (pipeline, halt)), out), &seed) in admitted
+            .iter()
+            .zip(pipelines.into_iter().zip(&halts))
+            .zip(outputs)
+            .zip(&resolved_seeds)
+        {
+            let req = &reqs[*index];
+            let (streamed, thinking_buf, _) =
+                pipeline.finish(halt, false, &mut |e| on_event(*index, e));
+            let text_res = if thinking_active {
+                Ok(streamed)
+            } else {
+                let ids: Vec<u32> = out.tokens.iter().map(|&t| t as u32).collect();
+                self.tokenizer.decode(&ids, true)
+            };
+            let text = match text_res {
+                Ok(text) => text,
+                Err(error) => {
+                    results.push((*index, Err(error)));
+                    continue;
+                }
+            };
+            let finish = if halt.get() {
+                CoreFinish::Stop
+            } else {
+                map_finish(out.finish_reason)
+            };
+            let usage = Usage {
+                prompt_tokens: prompt_ids.len() as u32,
+                generated_tokens: out.tokens.len() as u32,
+            };
+            let kv_report = self.kv_cache_plan(
+                req.kv_compression,
+                u64::try_from(prompt_ids.len()).unwrap_or(u64::MAX),
+                req.max_new_tokens,
+                max_batch as u64,
+                false,
+            );
+            let decode_report = self.continuous_decode_report(
+                req,
+                ContinuousReportSpec {
+                    constrained: false,
+                    prompt_len: prompt_ids.len(),
+                    generated_tokens: out.tokens.len(),
+                    target_forwards: 0,
+                    prefill_forwards: 0,
+                    multimodal: false,
+                    fused_path: fused_path.clone(),
+                    nvfp4_path: nvfp4_path.clone(),
+                },
+            );
+            on_event(
+                *index,
+                CoreEvent::Done {
+                    finish_reason: finish,
+                    usage,
+                },
+            );
+            results.push((
+                *index,
+                Ok((
+                    TextLlmOutput {
+                        text,
+                        thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
+                        tool_calls: Vec::new(),
+                        usage,
+                        mtp: None,
+                        timings: None,
+                        decode: Some(decode_report),
+                        kv_cache: Some(kv_report),
+                        finish_reason: Some(finish),
+                    },
+                    BatchExecutionMeta {
+                        resolved_seed: seed,
+                        prompt_len: prompt_ids.len(),
+                    },
+                )),
+            ));
+        }
+        results
+    }
+
+    pub(super) fn qwen35_batch_geometry(&self, model: &Qwen35Model) -> Option<Qwen35BatchGeometry> {
+        let cfg = model.config();
+        let geom = self.model.memory_geometry();
+        let gdn_scratch_per_slot = u64::try_from(cfg.linear_num_value_heads.max(0))
+            .ok()?
+            .checked_mul(u64::try_from(cfg.linear_key_head_dim.max(0)).ok()?)?
+            .checked_mul(u64::try_from(cfg.linear_value_head_dim.max(0)).ok()?)?
+            .checked_mul(4)?;
+        Some(Qwen35BatchGeometry {
+            recurrent_bytes_per_slot: u64::try_from(model.recurrent_state_bytes(1)).ok()?,
+            gdn_scratch_per_slot,
+            full_attn_layers: u64::try_from(model.full_attention_layers()).ok()?,
+            kv_heads: u64::try_from(cfg.num_kv_heads.max(0)).ok()?,
+            head_dim: u64::try_from(cfg.head_dim.max(0)).ok()?,
+            kv_element_bytes: model.compute_dtype().size_in_bytes() as u64,
+            hidden_size: geom.hidden_size,
+            intermediate_size: geom.intermediate_size,
+            vocab_size: geom.vocab_size,
+            block_size: BATCH_BLOCK_SIZE as u64,
+        })
+    }
+
+    fn generate_qwen35_batch(
+        &self,
+        model: &Qwen35Model,
+        reqs: &[TextLlmRequest],
+        indices: &[usize],
+        on_event: &mut dyn FnMut(usize, CoreEvent),
+    ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
+        let mut results = Vec::new();
+        let mut prepared = Vec::new();
+        let Some(batch_geom) = self.qwen35_batch_geometry(model) else {
+            return results;
+        };
+        let max_context = self.descriptor.capabilities.max_context_tokens;
+        let temporal_patch = self
+            .vision
+            .as_ref()
+            .map(|v| v.processor.temporal_patch_size)
+            .unwrap_or(2);
+
+        for &i in indices {
+            let req = &reqs[i];
+            let res = (|| -> CoreResult<PreparedQwen35Slot> {
+                self.validate(req)?;
+                if req.cancel.is_cancelled() {
+                    return Err(CoreError::Canceled);
+                }
+                let _progress = req.install_progress();
+                let (images, videos): (Vec<&ImageRef>, Vec<&VideoRef>) = match &self.vision {
+                    Some(_) => (collect_images(&req.messages), collect_videos(&req.messages)),
+                    None => (Vec::new(), Vec::new()),
+                };
+                let multimodal = !images.is_empty() || !videos.is_empty();
+                let substituted = if multimodal {
+                    Some(substitute_vision_placeholders(
+                        &req.messages,
+                        temporal_patch,
+                    )?)
+                } else {
+                    None
+                };
+                let msgs: &[Message] = substituted.as_deref().unwrap_or(&req.messages);
+                let (prompt, prompt_ids) = self.render_request(req, msgs)?;
+                let (visual_tokens, vision_ws) = match &self.vision {
+                    Some(vision) if multimodal => vision.estimate_workspace(&images, &videos)?,
+                    _ => (0, 0),
+                };
+                let vision_workspace = vision_ws
+                    .checked_add(request_media_workspace_bytes(&req.messages)?)
+                    .ok_or_else(|| CoreError::InvalidRequest("media workspace overflow".into()))?;
+                let replaced = self
+                    .vision
+                    .as_ref()
+                    .filter(|_| multimodal)
+                    .map_or(0, |vision| {
+                        prompt_ids
+                            .iter()
+                            .filter(|&&id| {
+                                id == vision.image_token_id || id == vision.video_token_id
+                            })
+                            .count()
+                    });
+                let admitted_prompt = prompt_ids
+                    .len()
+                    .checked_sub(replaced)
+                    .and_then(|n| n.checked_add(visual_tokens))
+                    .ok_or_else(|| {
+                        CoreError::InvalidRequest("expanded prompt geometry overflow".into())
+                    })?;
+                validate_context_window(max_context, admitted_prompt, req.max_new_tokens)?;
+                let single_total = self
+                    .request_bytes(
+                        DecodeRoute::Reference,
+                        admitted_prompt,
+                        req.max_new_tokens,
+                        vision_workspace,
+                    )
+                    .ok_or_else(|| {
+                        CoreError::InvalidRequest("request memory estimate overflow".into())
+                    })?;
+                let single_pool = qwen35_batch_pool_bytes(
+                    batch_geom,
+                    &[Qwen35BatchSlotGeom {
+                        admitted_prompt,
+                        max_new_tokens: req.max_new_tokens,
+                        single_prefill_workspace: 0,
+                    }],
+                    1,
+                )
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("request memory estimate overflow".into())
+                })?;
+                let single_prefill_workspace = single_total
+                    .saturating_sub(batch_geom.recurrent_bytes_per_slot)
+                    .saturating_sub(single_pool);
+                Ok(PreparedQwen35Slot {
+                    orig_index: i,
+                    prompt,
+                    prompt_ids,
+                    admitted_prompt,
+                    multimodal,
+                    single_prefill_workspace,
+                })
+            })();
+            match res {
+                Ok(slot) => prepared.push(slot),
+                Err(error) => results.push((i, Err(error))),
+            }
+        }
+        if prepared.len() < 2 {
+            return results;
+        }
+        let available = match request_available_memory(self.model.device()) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                for p in &prepared {
+                    results.push((p.orig_index, Err(clone_core_error(&error))));
+                }
+                return results;
+            }
+        };
+        let slot_geoms: Vec<Qwen35BatchSlotGeom> = prepared
+            .iter()
+            .map(|p| Qwen35BatchSlotGeom {
+                admitted_prompt: p.admitted_prompt,
+                max_new_tokens: reqs[p.orig_index].max_new_tokens,
+                single_prefill_workspace: p.single_prefill_workspace,
+            })
+            .collect();
+        let potential_available = {
+            let prefix = self.prefix_cache();
+            available.saturating_add(prefix.resident_bytes())
+        };
+        let mut max_batch =
+            select_qwen35_batch_concurrency(batch_geom, &slot_geoms, potential_available);
+        if max_batch >= 2 {
+            if let Some(peak) = qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch) {
+                let reclaimed_avail = self.prefix_cache().reclaim_for(peak, available);
+                max_batch =
+                    select_qwen35_batch_concurrency(batch_geom, &slot_geoms, reclaimed_avail);
+            }
+        }
+        // Tight memory: clamp cleanly down to B=1 and let `TextLlm::generate` run each slot individually.
+        if max_batch < 2 {
+            return results;
+        }
+
+        let request_span = RequestSpan::begin();
+        let thinking_active = self.descriptor.capabilities.supports_thinking;
+        let halts: Vec<std::cell::Cell<bool>> = (0..prepared.len())
+            .map(|_| std::cell::Cell::new(false))
+            .collect();
+        let should_stop_closures: Vec<_> = halts.iter().map(|h| move || h.get()).collect();
+
+        let table = prepared
+            .iter()
+            .any(|p| reqs[p.orig_index].constraint.is_some())
+            .then(|| {
+                self.constraint_table
+                    .get_or_init(|| self.tokenizer.constraint_decode_table())
+            });
+
+        let mut json_masks: Vec<Option<JsonMask<'_>>> = prepared
+            .iter()
+            .map(|p| {
+                let req = &reqs[p.orig_index];
+                req.constraint.as_ref().map(|c| {
+                    let starts_in_reasoning = thinking_active && prompt_opens_thinking(&p.prompt);
+                    JsonMask::for_constraint(
+                        c,
+                        table.expect("initialized when any slot constrains"),
+                        self.stop_tokens.iter().map(|&t| t as u32),
+                        starts_in_reasoning,
+                    )
+                })
+            })
+            .collect();
+
+        let mut pipelines: Vec<TextPipeline<'_>> = prepared
+            .iter()
+            .map(|p| {
+                let req = &reqs[p.orig_index];
+                let mut segmenter = thinking_active.then(ThinkingSegmenter::default);
+                if let Some(seg) = segmenter.as_mut() {
+                    if prompt_opens_thinking(&p.prompt) {
+                        let _ = seg.push("<think>");
+                    }
+                }
+                let tools_active =
+                    self.descriptor.capabilities.supports_tools && !req.tools.is_empty();
+                let tool_seg = tools_active.then(|| ToolCallSegmenter::new(&req.tools));
+                let stop_matcher = StopMatcher::new(req.stop.iter().cloned());
+                TextPipeline::new(&self.tokenizer, segmenter, tool_seg, stop_matcher)
+            })
+            .collect();
+
+        let slots: Vec<crate::decode::continuous::HybridContinuousSlot<'_>> = prepared
+            .iter()
+            .zip(json_masks.iter_mut())
+            .enumerate()
+            .map(|(slot_idx, (p, mask_opt))| {
+                let req = &reqs[p.orig_index];
+                let stop_active = !req.stop.is_empty();
+                let prompt_ids = p.prompt_ids.clone();
+                let multimodal = p.multimodal;
+                let max_new_tokens = req.max_new_tokens;
+                let orig_messages = &req.messages;
+                let prefill: crate::decode::continuous::HybridPrefillFn<'_> = if multimodal {
+                    Box::new(move |m, pool| {
+                        let mm = self
+                            .prepare_multimodal(&prompt_ids, orig_messages)
+                            .map_err(crate::decode::continuous::HybridPrefillError::Core)?;
+                        validate_context_window(max_context, mm.expanded_ids.len(), max_new_tokens)
+                            .map_err(crate::decode::continuous::HybridPrefillError::Core)?;
+                        let mut cache = m.new_paged_cache(pool.clone());
+                        let (t, h, w, delta) = &mm.positions;
+                        let pos = [t.as_slice(), h.as_slice(), w.as_slice()];
+                        let logits = m
+                            .decode_logits_from_embeds_deepstack(
+                                &mm.embeds,
+                                pos,
+                                &mut cache,
+                                &mm.visual_pos_mask,
+                                &mm.deepstack,
+                            )
+                            .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                        Ok(crate::decode::continuous::PrefilledHybridSlot {
+                            cache,
+                            logits,
+                            history: mm.expanded_ids,
+                            position_delta: *delta,
+                        })
+                    })
+                } else {
+                    Box::new(move |m, pool| {
+                        let mut cache = m.new_paged_cache(pool.clone());
+                        let ids = input_ids(&prompt_ids, m.device())
+                            .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                        let logits = m
+                            .decode_logits(&ids, &mut cache, 0)
+                            .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                        Ok(crate::decode::continuous::PrefilledHybridSlot {
+                            cache,
+                            logits,
+                            history: prompt_ids,
+                            position_delta: 0,
+                        })
+                    })
+                };
+                crate::decode::continuous::HybridContinuousSlot {
+                    request: crate::decode::BatchRequest {
+                        prompt_ids: p.prompt_ids.clone(),
+                        sampling: SamplingParams::from(&req.sampling),
+                        seed: req.seed,
+                        max_new_tokens: req.max_new_tokens as usize,
+                        stop_tokens: self.stop_tokens.clone(),
+                    },
+                    prompt_len: p.admitted_prompt,
+                    cancel: req.cancel.clone(),
+                    constraint: mask_opt
+                        .as_mut()
+                        .map(|m| m as &mut dyn crate::decode::ConstraintMask),
+                    should_stop: stop_active
+                        .then_some(&should_stop_closures[slot_idx] as &dyn Fn() -> bool),
+                    prefill,
+                }
+            })
+            .collect();
+
+        let config = crate::decode::ContinuousConfig {
+            max_batch,
+            block_size: BATCH_BLOCK_SIZE,
+            exactness: crate::decode::BatchExactness::Throughput,
+        };
+        let _progress = core_llm::install_generation_batch_progress(
+            prepared.iter().map(|p| reqs[p.orig_index].progress.clone()),
+        );
+        let outputs = crate::decode::continuous::generate_continuous_qwen35_slots(
+            model,
+            slots,
+            &config,
+            &crate::decode::CancelFlag::new(),
+            &mut |b, event| {
+                if let StreamEvent::Token { id, step } = event {
+                    let orig = prepared[b].orig_index;
+                    pipelines[b].push(id as u32, step, &halts[b], &mut |e| on_event(orig, e));
+                }
+            },
+        );
+        let outputs = match outputs {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                let core = to_core(error);
+                for p in &prepared {
+                    results.push((p.orig_index, Err(clone_core_error(&core))));
+                }
+                return results;
+            }
+        };
+        let _ = sync_device(self.model.device());
+        let fused_path = request_span.fused_primitives().path_report();
+        let nvfp4 = request_span.nvfp4_projections();
+        let nvfp4_path = core_llm::PathReport {
+            path: nvfp4.label().to_string(),
+            reason: nvfp4.cublaslt_reason.map(str::to_string),
+        };
+
+        for ((p, (pipeline, halt)), slot_res) in prepared
+            .iter()
+            .zip(pipelines.into_iter().zip(&halts))
+            .zip(outputs)
+        {
+            let out = match slot_res {
+                Ok(out) => out,
+                Err(crate::decode::continuous::HybridPrefillError::Core(error)) => {
+                    results.push((p.orig_index, Err(error)));
+                    continue;
+                }
+                Err(crate::decode::continuous::HybridPrefillError::Backend(error)) => {
+                    results.push((p.orig_index, Err(to_core(error))));
+                    continue;
+                }
+            };
+            let req = &reqs[p.orig_index];
+            let stop_active = !req.stop.is_empty();
+            let tools_active = self.descriptor.capabilities.supports_tools && !req.tools.is_empty();
+            let (streamed, thinking_buf, tool_seg) =
+                pipeline.finish(halt, stop_active, &mut |e| on_event(p.orig_index, e));
+            let text_res = if stop_active || thinking_active || tools_active {
+                Ok(streamed)
+            } else {
+                let ids: Vec<u32> = out.output.tokens.iter().map(|&t| t as u32).collect();
+                self.tokenizer.decode(&ids, true)
+            };
+            let text = match text_res {
+                Ok(text) => text,
+                Err(error) => {
+                    results.push((p.orig_index, Err(error)));
+                    continue;
+                }
+            };
+            let tool_calls = tool_seg.map(|mut ts| ts.take_calls()).unwrap_or_default();
+            let finish = if halt.get() {
+                CoreFinish::Stop
+            } else {
+                map_finish(out.output.finish_reason)
+            };
+            let usage = Usage {
+                prompt_tokens: out.prompt_len as u32,
+                generated_tokens: out.output.tokens.len() as u32,
+            };
+            let kv_report = self.kv_cache_plan(
+                req.kv_compression,
+                out.prompt_len as u64,
+                req.max_new_tokens,
+                max_batch as u64,
+                p.multimodal,
+            );
+            let mut decode_report = self.continuous_decode_report(
+                req,
+                ContinuousReportSpec {
+                    constrained: req.constraint.is_some(),
+                    prompt_len: out.prompt_len,
+                    generated_tokens: out.output.tokens.len(),
+                    target_forwards: out.target_forwards,
+                    prefill_forwards: out.prefill_forwards,
+                    multimodal: p.multimodal,
+                    fused_path: fused_path.clone(),
+                    nvfp4_path: nvfp4_path.clone(),
+                },
+            );
+            decode_report.verify_steps = out.decode_steps;
+            let resolved_seed = out
+                .resolved_seed
+                .unwrap_or_else(|| req.seed.unwrap_or_else(crate::decode::stream::default_seed));
+            on_event(
+                p.orig_index,
+                CoreEvent::Done {
+                    finish_reason: finish,
+                    usage,
+                },
+            );
+            results.push((
+                p.orig_index,
+                Ok((
+                    TextLlmOutput {
+                        text,
+                        thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
+                        tool_calls,
+                        usage,
+                        mtp: None,
+                        timings: None,
+                        decode: Some(decode_report),
+                        kv_cache: Some(kv_report),
+                        finish_reason: Some(finish),
+                    },
+                    BatchExecutionMeta {
+                        resolved_seed,
+                        prompt_len: out.prompt_len,
+                    },
+                )),
+            ));
+        }
+        results
     }
 }
