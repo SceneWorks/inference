@@ -1155,15 +1155,17 @@ pub fn parse_bench_sampling(spec: &str) -> Result<Sampling, String> {
 
 /// The observable result of one generation: the streamed token events, the output text, the
 /// generated-token count, the finish reason and the decode report.
-struct Observed {
-    tokens: Vec<(u32, String)>,
-    text: String,
+pub(crate) struct Observed {
+    pub(crate) tokens: Vec<(u32, String)>,
+    pub(crate) text: String,
+    pub(crate) thinking: Option<String>,
+    pub(crate) tool_calls: Vec<core_llm::ToolCall>,
     generated: u32,
-    finish: Option<FinishReason>,
-    report: Option<DecodeReport>,
+    pub(crate) finish: Option<FinishReason>,
+    pub(crate) report: Option<DecodeReport>,
     ttft: Option<Duration>,
     wall: Duration,
-    prompt_tokens: u32,
+    pub(crate) prompt_tokens: u32,
     timings: Option<core_llm::GenerationTimings>,
     memory: MemoryReading,
 }
@@ -1181,7 +1183,7 @@ struct MemoryReading {
 /// entry point. The readings include the resident weights (and, on a device, whatever else holds
 /// it), so a row's peak minus its `memory_before_bytes` is what the request itself added.
 pub struct BenchMemory<'a> {
-    /// What the readings are, recorded verbatim (`mlx_allocator`, `cuda_device_used`).
+    /// What the readings are, recorded verbatim (`mlx_allocator`, `cuda_device_used_without_idle_pool`).
     pub source: &'static str,
     /// The bytes in use now, or `None` when the device cannot say.
     pub used: &'a dyn Fn() -> Option<u64>,
@@ -1197,7 +1199,7 @@ pub type BenchHighWater<'a> = (&'a dyn Fn(), &'a dyn Fn() -> Option<u64>);
 
 impl BenchMemory<'_> {
     /// The document's `memory` object: the reader's source and how its peak is taken.
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         json!({
             "source": self.source,
             "peak": if self.peak.is_some() { "backend_high_water" } else { "max_at_tokens" },
@@ -1209,7 +1211,7 @@ fn observe(provider: &dyn TextLlm, req: &TextLlmRequest) -> Result<Observed, Str
     observe_with(provider, req, None)
 }
 
-fn observe_with(
+pub(crate) fn observe_with(
     provider: &dyn TextLlm,
     req: &TextLlmRequest,
     memory: Option<&BenchMemory<'_>>,
@@ -1250,6 +1252,8 @@ fn observe_with(
     Ok(Observed {
         tokens,
         text: out.text,
+        thinking: out.thinking,
+        tool_calls: out.tool_calls,
         generated: out.usage.generated_tokens,
         finish: out.finish_reason,
         report: out.decode,
@@ -1781,7 +1785,7 @@ impl BenchStats {
 /// | `timing_source` | `backend` or `wall` |
 /// | `target_forwards`, `prefill_forwards`, `verify_steps`, `replay_forwards`, `discarded_forwards` | [`DecodeReport`] forward counts |
 /// | `proposed_tokens`, `accepted_tokens`, `mean_accepted_length` | draft accounting ([`DecodeReport::mean_accepted_length`]) |
-/// | `speculative_demoted_at` | tokens generated when `auto` demoted the proposer ([`DecodeReport::speculative_demoted_at`]); `null` when it was not |
+/// | `speculative_demoted_at` | tokens generated when `auto` stopped drafting for the rest of the request ([`DecodeReport::speculative_demoted_at`]); `null` when the request ended drafting |
 /// | `speculative_monitor` | the last window `auto`'s monitor judged ([`DecodeReport::speculative_monitor`]): `{"window", "basis", "demoted", "verifies", "accepted", "mean_accepted_length", "timed_steps", "plain_step_ms", "verify_step_ms", "verify_cost_ratio", "gain"}` (`plain_step_ms` … `gain` `null` when not measured); `null` when no window was judged |
 /// | `prefix_cache` | `{"path", "reason"}` — [`DecodeReport::prefix_cache`] |
 /// | `prefix_hit_tokens` | prompt tokens restored from the prefix cache |
@@ -2017,6 +2021,16 @@ pub struct BenchDocument {
     pub memory: Value,
 }
 
+/// The `load` object of a benchmark document ([`BenchDocument::to_json`]).
+pub(crate) fn load_report_json(report: &LoadReport) -> Value {
+    json!({
+        "prefix_cache_bytes": report.prefix_cache_bytes,
+        "draft": report.draft.as_ref().map(|d| json!({"source": d.source, "refusal": d.refusal})),
+        "cuda_graphs": report.cuda_graphs,
+        "fallbacks": report.fallbacks,
+    })
+}
+
 impl BenchDocument {
     /// The baseline-format JSON document ([`BENCH_SCHEMA`]): `schema`, `model`, `backend`,
     /// `max_new_tokens`, `sampling` ([`sampling_json`]), `thinking` ([`BenchThinking::to_json`]),
@@ -2025,14 +2039,7 @@ impl BenchDocument {
     /// prefix-cache budget and what became of a named draft / MTP head — or `null`), `provenance`
     /// ([`BenchProvenance::to_json`]), and `rows` ([`BenchRow`]'s schema).
     pub fn to_json(&self) -> Value {
-        let load = self.load.as_ref().map(|r| {
-            json!({
-                "prefix_cache_bytes": r.prefix_cache_bytes,
-                "draft": r.draft.as_ref().map(|d| json!({"source": d.source, "refusal": d.refusal})),
-                "cuda_graphs": r.cuda_graphs,
-                "fallbacks": r.fallbacks,
-            })
-        });
+        let load = self.load.as_ref().map(load_report_json);
         json!({
             "schema": BENCH_SCHEMA,
             "model": self.config.model,
@@ -2067,7 +2074,7 @@ impl BenchDocument {
 }
 
 /// One measured generation as a [`BenchSample`], with its timing source.
-fn bench_sample(run: &Observed) -> (BenchSample, &'static str) {
+pub(crate) fn bench_sample(run: &Observed) -> (BenchSample, &'static str) {
     let (prefill, decode, timing_source) = match run.timings {
         Some(t) => (t.prefill, t.decode, "backend"),
         None => {

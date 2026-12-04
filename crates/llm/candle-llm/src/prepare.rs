@@ -68,7 +68,7 @@
 //! (32-weight blocks). A projection aligned to neither is a clear error, not a silent dense
 //! fallback, matching quantize-on-load.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use candle_core::quantized::QTensor;
@@ -325,7 +325,7 @@ fn prepare_hf(spec: &PrepareSpec, quantize_remaining: bool) -> Result<PrepareRep
     let mut stored = 0;
     let mut num_tensors = 0;
     let mut total_bytes = 0;
-    let mut weight_map = Map::new();
+    let mut weight_map = BTreeMap::new(); // sorted, so a tier is the same bytes every time
     for shard in &shards {
         let name = shard
             .file_name()

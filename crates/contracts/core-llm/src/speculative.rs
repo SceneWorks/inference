@@ -496,6 +496,9 @@ pub const MTP_RECOMMENDED_DEPTH: u32 = 3;
 /// weighs when it demotes `auto`. Recorded per backend in [`crate::defaults`].
 pub const PROMPT_LOOKUP_RECOMMENDED_DEPTH: u32 = 4;
 
+/// The longest trailing n-gram prompt lookup matches ([`ngram_propose`]).
+pub const PROMPT_LOOKUP_MAX_NGRAM: usize = 3;
+
 /// The prompt-lookup advertisement every text decoder carries (both backends' decoders run the
 /// proposer through their step engine, so it needs nothing from the checkpoint), at the
 /// provider's per-model verify bound `max_depth`, recommending the backend's defaults-table depth
@@ -1003,6 +1006,13 @@ pub const CLEAR_LOSS_MAX_TIMED_STEPS: usize = 4 * ACCEPTANCE_PROBE_VERIFIES as u
 /// one-sided 95 % normal quantile.
 pub const CLEAR_LOSS_CONFIDENCE_Z: f64 = 1.645;
 
+/// Standard errors (of the earlier steps' tokens per step, from their sample variance) by which a
+/// losing window must fall short of the steps before it to be judged without them (SW-7386). Wide,
+/// because a request has tens of windows and accepted drafts come in runs: at the one-sided 95 %
+/// quantile a proposer that gains 25 % on lumpy acceptance was given up in half of 600-token
+/// requests. A head that stops accepting after steady steps is past it in its first such window.
+const CHANGED_WINDOW_Z: f64 = 4.0;
+
 /// A timed speculative step whose wall time **per verified token** (`1 + drafts`) is longer than
 /// this many times the stretch's median per-token step time (a window, or the clear-loss
 /// stretch) is a **stall** — a host hiccup, not the proposer's cost — and is left out of that
@@ -1470,10 +1480,30 @@ impl Stretch {
     /// The clear-loss check's optimism: the steps' mean tokens per step plus
     /// [`CLEAR_LOSS_CONFIDENCE_Z`] standard errors (their sample variance), over the mean.
     fn optimistic_tokens_factor(&self) -> f64 {
-        let n = f64::from(self.steps);
-        let mean = self.tokens as f64 / n;
-        let variance = ((self.tokens_sq as f64 / n - mean * mean) * n / (n - 1.0)).max(0.0);
-        (mean + CLEAR_LOSS_CONFIDENCE_Z * (variance / n).sqrt()) / mean
+        self.tokens_factor(CLEAR_LOSS_CONFIDENCE_Z)
+    }
+
+    /// The mean tokens per step plus `z` standard errors, over the mean.
+    fn tokens_factor(&self, z: f64) -> f64 {
+        let (mean, n) = (self.mean_tokens(), f64::from(self.steps));
+        (mean + z * (self.tokens_variance() / n).sqrt()) / mean
+    }
+
+    fn mean_tokens(&self) -> f64 {
+        self.tokens as f64 / f64::from(self.steps)
+    }
+
+    fn tokens_variance(&self) -> f64 {
+        let (mean, n) = (self.mean_tokens(), f64::from(self.steps));
+        ((self.tokens_sq as f64 / n - mean * mean) * n / (n - 1.0)).max(0.0)
+    }
+
+    /// Whether these steps commit fewer tokens each than `earlier` ones did, by more than the
+    /// spread of those explains ([`CHANGED_WINDOW_Z`]).
+    fn commits_fewer_than(&self, earlier: &Self) -> bool {
+        let (n, before) = (f64::from(self.steps), f64::from(earlier.steps));
+        let error = (earlier.tokens_variance() * (1.0 / n + 1.0 / before)).sqrt();
+        self.mean_tokens() < earlier.mean_tokens() - CHANGED_WINDOW_Z * error
     }
 }
 
@@ -1501,21 +1531,24 @@ pub fn ngram_propose(tokens: &[i32], max_ngram: usize, max_proposal: usize) -> V
     if len < 2 || max_ngram == 0 || max_proposal == 0 {
         return Vec::new();
     }
+    let (last, before) = (tokens[len - 1], &tokens[..len - 1]);
     let max_n = max_ngram.min(len - 1);
-    for n in (1..=max_n).rev() {
-        let suffix = &tokens[len - n..];
-        // Search earlier start positions, most-recent first; the match must end before the suffix.
-        for start in (0..=len - n - 1).rev() {
-            if &tokens[start..start + n] == suffix {
-                let from = start + n;
-                let to = (from + max_proposal).min(len);
-                if from < to {
-                    return tokens[from..to].to_vec();
-                }
+    // The most recent end of a match, per the longest match it ends: one backward pass, which a
+    // paused request makes per plain token (SW-7386).
+    let (mut best, mut from) = (0, len);
+    for (end, _) in before.iter().enumerate().rev().filter(|(_, &t)| t == last) {
+        let n = 1
+            + (1..max_n.min(end + 1))
+                .take_while(|&i| tokens[end - i] == tokens[len - 1 - i])
+                .count();
+        if n > best {
+            (best, from) = (n, end + 1);
+            if best == max_n {
+                break;
             }
         }
     }
-    Vec::new()
+    tokens[from..(from + max_proposal).min(len)].to_vec()
 }
 
 /// How many leading draft tokens a **greedy** target accepts: the length of the prefix of `drafts`

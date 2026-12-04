@@ -68,6 +68,41 @@ fn ngram_returns_empty_without_a_match() {
     assert_eq!(ngram_propose(&[], 3, 4), Vec::<i32>::new());
 }
 
+/// The one backward pass finds what one search per n-gram length did: the longest n-gram first, its
+/// most recent occurrence (SW-7386).
+#[test]
+fn ngram_proposal_is_the_most_recent_longest_match() {
+    let searched = |tokens: &[i32], max_ngram: usize, max_proposal: usize| {
+        let len = tokens.len();
+        (1..=max_ngram.min(len.saturating_sub(1)))
+            .rev()
+            .find_map(|n| {
+                (n..len)
+                    .rev()
+                    .find(|&from| tokens[from - n..from] == tokens[len - n..])
+            })
+            .map_or(Vec::new(), |from| {
+                tokens[from..(from + max_proposal).min(len)].to_vec()
+            })
+    };
+    let mut x = 1u32;
+    for case in 0..3000 {
+        let tokens: Vec<i32> = (0..case % 24)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 16) as i32 % 3
+            })
+            .collect();
+        for max_ngram in 1..=4 {
+            assert_eq!(
+                ngram_propose(&tokens, max_ngram, 4),
+                searched(&tokens, max_ngram, 4),
+                "{tokens:?} {max_ngram}"
+            );
+        }
+    }
+}
+
 // --- mode resolution and the greedy commit (sc-24130) ---
 
 /// sc-24433 AC2: `auto` resolves to MTP where a head exists, else prompt lookup, else off

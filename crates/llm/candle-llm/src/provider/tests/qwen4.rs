@@ -379,19 +379,38 @@ fn a_prepared_tier_answers_as_a_tier_quantized_at_load() {
             let prepared = load(&out);
             let mut at_load = LlamaProvider::load(&spec_at(source.path(), Some(quantize))).unwrap();
             at_load.vision.as_mut().unwrap().processor.min_pixels = 64;
-            let [drafted, same] = [&prepared, &at_load].map(|provider| {
-                let (out, ids) = run(
-                    provider,
-                    &TextLlmRequest {
-                        speculative: Some(Speculative::proposer(SpeculativeProposer::Mtp, 3)),
-                        ..request(vec![Content::text("Hello there.")])
-                    },
-                );
-                let report = out.decode.unwrap();
-                assert_eq!(report.proposer, ProposerKind::Mtp);
-                (ids, report.proposed_tokens, report.accepted_tokens)
-            });
-            assert!(drafted.1 > 0 && drafted == same);
+            for (proposer, speculative) in [
+                (ProposerKind::None, Speculative::Off),
+                (
+                    ProposerKind::Mtp,
+                    Speculative::proposer(SpeculativeProposer::Mtp, 3),
+                ),
+            ] {
+                let [replied, same] = [&prepared, &at_load].map(|provider| {
+                    let (out, ids) = run(
+                        provider,
+                        &TextLlmRequest {
+                            speculative: Some(speculative),
+                            ..request(vec![Content::text("Hello there.")])
+                        },
+                    );
+                    let report = out.decode.unwrap();
+                    assert_eq!(report.proposer, proposer);
+                    // On a GPU a tier's steps replay, as the dense model's do.
+                    if provider.model.device().is_cuda() {
+                        let graphs = &report.cuda_graphs;
+                        assert!(
+                            graphs.enabled && graphs.fallback_reason.is_none(),
+                            "{graphs:?}"
+                        );
+                        assert!(graphs.captured > 0 && graphs.replayed > 0, "{graphs:?}");
+                    }
+                    (ids, report.proposed_tokens, report.accepted_tokens)
+                });
+                assert_eq!(replied, same);
+                assert_eq!(replied.1 > 0, proposer == ProposerKind::Mtp);
+                println!("{quantize:?}, {proposer:?}: {replied:?}");
+            }
             let [prepared, at_load] = [prepared, at_load].map(|p| logits_of(&p, "image"));
             let rounding = largest_gap(&prepared, &bf16);
             println!("{quantize:?}: {rounding} from bf16");
@@ -429,7 +448,9 @@ fn a_prepared_tier_stores_every_part_at_its_own_width() {
         assert_eq!(report.num_tensors, before.len());
         assert!(after.keys().eq(before.keys()));
         let index = read_json(&out, "model.safetensors.index.json").unwrap();
-        assert_eq!(index["weight_map"].as_object().unwrap().len(), after.len());
+        let indexed = index["weight_map"].as_object().unwrap();
+        assert_eq!(indexed.len(), after.len());
+        assert!(indexed.keys().is_sorted());
 
         // The bytes of one block, for a tensor stored in blocks.
         let width = |name: &str| {

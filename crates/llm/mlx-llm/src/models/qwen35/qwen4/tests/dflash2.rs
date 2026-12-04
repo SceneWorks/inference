@@ -185,10 +185,28 @@ fn metal_runs_the_block_of_a_dflash2_draft() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::dflash2::metal_runs_the_block_of_a_dflash2_draft");
 }
 
+/// How many of `proposed` the draft does not propose when it is fed nothing but the tokens of `truth`
+/// before them. A few, because in BF16 the last bit of a fed row can swap two close candidates.
+fn different_after(
+    truth: &[i32],
+    model: &Qwen35Model,
+    draft: &BlockDraft,
+    proposed: &[(usize, Vec<i32>)],
+) -> usize {
+    let differs = |(at, proposed): &&(usize, Vec<i32>)| {
+        let mut context = draft.new_context(0);
+        let rows = taps(model, draft, &truth[..at - 1], None);
+        draft.append_context(&mut context, &rows).unwrap();
+        let n = proposed.len();
+        let (candidates, scores) = propose(model, draft, &context, truth[at - 1], n);
+        best_path(&candidates, &scores, n) != *proposed
+    };
+    proposed.iter().filter(differs).count()
+}
+
 /// As with the MTP head: whatever number of drafts is accepted, wherever that happens, the reply
 /// stays the plain one, and what the draft proposes next is what one proposes that was fed nothing but
-/// the accepted tokens. A few proposals may differ, because in BF16 the last bit of a fed row can swap two
-/// close candidates.
+/// the accepted tokens.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft() {
@@ -217,6 +235,7 @@ fn rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft() {
                         proposer: BlockDraftProposer::new(&draft),
                         truth: &truth,
                         wrong: end_of_text,
+                        right_from: usize::MAX,
                         proposed: Vec::new(),
                     };
                     let run = speculate(&target, &mut proposer, prompt, &greedy, 7);
@@ -226,16 +245,9 @@ fn rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft() {
 
                     for (step, (at, proposed)) in proposer.proposed.iter().enumerate() {
                         rejected_after.insert((at + step % (proposed.len() + 1)) % 4);
-                        let mut context = draft.new_context(0);
-                        let rows = taps(&model, &draft, &truth[..at - 1], None);
-                        draft.append_context(&mut context, &rows).unwrap();
-                        let (candidates, scores) =
-                            propose(&model, &draft, &context, truth[at - 1], proposed.len());
-                        proposals += 1;
-                        different += usize::from(
-                            best_path(&candidates, &scores, proposed.len()) != *proposed,
-                        );
                     }
+                    proposals += proposer.proposed.len();
+                    different += different_after(&truth, &model, &draft, &proposer.proposed);
                 }
                 assert_eq!(rejected_after.len(), 4, "{rejected_after:?}");
             }
@@ -245,6 +257,65 @@ fn rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft() {
         crate::model_inference_device::record_model_inference_device();
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::dflash2::rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft");
+    });
+}
+
+/// As with the MTP head: the plain steps of a pause, pipelined or not, return the draft's rows, and the
+/// draft gets them before it proposes again.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_pause_loses_none_of_the_rows_its_draft_needs() {
+    on_cpu(|| {
+        with_compute_dtype(Dtype::Float32, || {
+            let ids = Reference::open().ids("long.input_ids");
+            let prompt = &ids[..38];
+            let greedy = config(160, SamplingParams::default(), 0);
+            let draft = draft(&testdata().join("tiny_dflash2"));
+            for budget in [12, 2048] {
+                let model = tiny_with_budget(budget);
+                let plain = generate(&model, prompt, &greedy, &CancelFlag::new(), &mut |_| {});
+                let plain = plain.unwrap().tokens;
+                let truth = [prompt, &plain].concat();
+                for pipelining in [Pipelining::Auto, Pipelining::Off] {
+                    let what = format!("budget {budget}, {pipelining:?}");
+                    let mut proposer = TimedHead(Corrected {
+                        proposer: BlockDraftProposer::new(&draft),
+                        truth: &truth,
+                        wrong: ids[37],
+                        right_from: prompt.len() + 60,
+                        proposed: Vec::new(),
+                    });
+                    // A step over drafts costs 3.5 plain ones: the first ones lose, and the right
+                    // ones gain.
+                    let run = timed_run_as(
+                        core_llm::Speculative::Auto,
+                        &TappedQwen35::for_draft(&model, &draft),
+                        &mut proposer,
+                        prompt,
+                        &greedy,
+                        3,
+                        3.5,
+                        pipelining,
+                    );
+                    assert_eq!(run.output.tokens, plain, "{what}");
+                    assert_eq!(run.report.speculative_demoted_at, None, "{what}");
+                    let pipelined = run.stats.pipelined;
+                    assert_eq!(pipelined > 40, pipelining == Pipelining::Auto, "{what}");
+                    let proposed = &proposer.0.proposed;
+                    let at: Vec<usize> = proposed.iter().map(|(at, _)| *at).collect();
+                    assert!(
+                        at.windows(2).any(|w| w[1] > w[0] + 40),
+                        "{what}: no pause in {at:?}"
+                    );
+                    let different = different_after(&truth, &model, &draft, proposed);
+                    println!("{what}: {different} of {} proposals differ", at.len());
+                    assert!(different * 10 < at.len(), "{what}");
+                }
+            }
+        });
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::dflash2::a_pause_loses_none_of_the_rows_its_draft_needs");
     });
 }
 

@@ -38,7 +38,7 @@ use candle_core::Tensor;
 use core_llm::{build_lattice_tree, DraftLattice, DraftTree, ProposerKind};
 
 use crate::decode::engine::{DraftSampler, Drafts, Proposal, ProposeContext, Proposer};
-use crate::decode::step::{StepModel, StepOutput, StepRequest, TreeOutput, TreeVerify};
+use crate::decode::step::{StepModel, StepOutput, StepRequest, StepTokens, TreeOutput, TreeVerify};
 use crate::error::{Error, Result};
 use crate::models::block_draft::{DraftShadowHead, TargetHead};
 use crate::models::{
@@ -98,6 +98,10 @@ impl StepModel for TappedQwen35<'_> {
 
     fn vocab_size(&self) -> usize {
         StepModel::vocab_size(self.model)
+    }
+
+    fn stage_step(&self, cache: &mut Qwen35Cache, tokens: &StepTokens<'_>) -> Result<()> {
+        StepModel::stage_step(self.model, cache, tokens)
     }
 
     fn forward_step(

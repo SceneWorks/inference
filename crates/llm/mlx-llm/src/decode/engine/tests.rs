@@ -3286,7 +3286,7 @@ fn a_demotion_on_the_runs_last_step_is_reported() {
 
 /// A deterministic decode clock (sc-24446): time moves only when [`Timed`] runs a forward.
 #[derive(Default)]
-struct StepClock(std::cell::Cell<std::time::Duration>);
+pub(crate) struct StepClock(std::cell::Cell<std::time::Duration>);
 
 impl core_llm::DecodeClock for StepClock {
     fn now(&self) -> std::time::Duration {
@@ -3296,7 +3296,7 @@ impl core_llm::DecodeClock for StepClock {
 
 /// A target whose every forward advances `clock`: a single-token forward by `plain`, a wider
 /// one by `ratio × plain` — a verify cost `r = ratio`.
-struct Timed<'a, T> {
+pub(crate) struct Timed<'a, T> {
     inner: &'a T,
     clock: std::rc::Rc<StepClock>,
     plain: std::time::Duration,
@@ -3355,6 +3355,27 @@ where
     T: SpeculativeTarget,
     P: for<'t> Proposer<Timed<'t, T>> + ?Sized,
 {
+    timed_run_as(
+        AUTO, target, proposer, &PROMPT, config, drafts, ratio, pipelining,
+    )
+}
+
+/// [`timed_run`] from `prompt`, requesting `mode`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn timed_run_as<T, P>(
+    mode: core_llm::Speculative,
+    target: &T,
+    proposer: &mut P,
+    prompt: &[i32],
+    config: &GenerationConfig,
+    drafts: usize,
+    ratio: f64,
+    pipelining: Pipelining,
+) -> SpeculativeRun
+where
+    T: SpeculativeTarget,
+    P: for<'t> Proposer<Timed<'t, T>> + ?Sized,
+{
     let clock = std::rc::Rc::new(StepClock::default());
     let timed = Timed {
         inner: target,
@@ -3363,7 +3384,7 @@ where
         ratio,
     };
     core_llm::with_decode_clock(Some(clock), || {
-        run_streamed(&timed, proposer, &PROMPT, config, drafts, AUTO, pipelining)
+        run_streamed(&timed, proposer, prompt, config, drafts, mode, pipelining)
     })
 }
 
@@ -3389,6 +3410,10 @@ const WINDOW: usize = core_llm::ACCEPTANCE_PROBE_VERIFIES as usize;
 /// The token count at which a never-accepting proposer is demoted: the first token plus one
 /// committed token per probe-window verify step.
 const DEMOTED_AT: u64 = 1 + WINDOW as u64;
+
+/// Plain tokens too few for a paused lookup to return (SW-7386): it compares eight steps of its own
+/// with the text first.
+const UNWATCHED: usize = 7;
 
 /// sc-24446: under `auto`, prompt lookup below its break-even on the pipelinable MLX path is
 /// demoted at the end of its first window — never proposed to or committed to again — and the
@@ -3502,12 +3527,11 @@ fn lookup_is_demoted_only_where_the_plain_loop_is_pipelined() {
     println!("MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::lookup_is_demoted_only_where_the_plain_loop_is_pipelined");
 }
 
-/// A demoted run stops asking the target for hidden rows: the prefill and the first window's
-/// verify steps do (the proposer wants them), no forward after the demotion does — pipelined
-/// or not.
+/// A paused run goes on asking the target for the hidden rows a later try needs (SW-7386) —
+/// pipelined or not — and the pipelined steps still enqueue one step ahead of every read-back.
 #[ignore = "model inference; explicit model-proof workflow"]
 #[test]
-fn a_demoted_run_asks_for_no_hidden_rows() {
+fn a_paused_run_keeps_the_hidden_rows() {
     let model = qwen35(false);
     let config = greedy(40);
     let expected = plain(&model, &PROMPT, &config, None).tokens;
@@ -3519,19 +3543,18 @@ fn a_demoted_run_asks_for_no_hidden_rows() {
         assert_eq!(run.output.tokens, expected, "{pipelining:?}");
         assert_eq!(run.report.speculative_demoted_at, Some(DEMOTED_AT));
         let hidden = target.hidden.into_inner();
-        let window = 1 + WINDOW;
-        assert!(
-            hidden[..window].iter().all(|&h| h),
-            "{pipelining:?}: {hidden:?}"
-        );
-        assert!(
-            hidden[window..].iter().all(|&h| !h),
-            "{pipelining:?}: {hidden:?}"
-        );
+        assert!(hidden.iter().all(|&h| h), "{pipelining:?}: {hidden:?}");
         assert_eq!(hidden.len() as u64, run.report.target_forwards);
+        let pipelined = match pipelining {
+            Pipelining::Auto => 40 - DEMOTED_AT as usize - 1,
+            Pipelining::Off => 0,
+        };
+        assert_eq!(run.stats.pipelined, pipelined, "{pipelining:?}");
     }
     crate::model_inference_device::record_model_inference_device();
-    println!("MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::a_demoted_run_asks_for_no_hidden_rows");
+    println!(
+        "MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::a_paused_run_keeps_the_hidden_rows"
+    );
 }
 
 /// The edges of the handoff: a budget one token past the demotion point (the handoff step
@@ -3671,19 +3694,19 @@ fn auto_keeps_a_proposer_that_pays_for_itself() {
 #[test]
 fn a_late_loser_is_demoted_at_its_first_failing_window() {
     let model = causal();
-    let config = greedy(120);
+    // The first window commits 5 tokens per step (4 accepted + the bonus), the failing one 1.
+    let demoted_at = 1 + 5 * WINDOW + WINDOW;
+    let config = greedy(demoted_at + UNWATCHED);
     let expected = plain(&model, &PROMPT, &config, None).tokens;
     let script = Script::RightFor(WINDOW);
     let mut late = Scripted::new(&expected, script, ProposerKind::PromptLookup, 24);
     let run = monitored(&model, &mut late, &config, 4, AUTO, Pipelining::Auto);
     assert_eq!(run.output.tokens, expected, "demotion changed the output");
-    // The first window commits 5 tokens per step (4 accepted + the bonus), the failing one 1.
-    let demoted_at = 1 + 5 * WINDOW + WINDOW;
     assert_eq!(run.report.speculative_demoted_at, Some(demoted_at as u64));
     assert_eq!((late.proposals, late.commits), (2 * WINDOW, 2 * WINDOW));
     assert_eq!(run.report.accepted_tokens, 4 * WINDOW as u64);
     // After the handoff step, every remaining token but the last is a pipelined look-ahead.
-    assert_eq!(run.stats.pipelined, 120 - demoted_at - 1);
+    assert_eq!(run.stats.pipelined, UNWATCHED - 1);
     assert_accounting("late loser", &run, &config);
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::a_late_loser_is_demoted_at_its_first_failing_window");
@@ -3707,12 +3730,15 @@ fn a_timed_auto_weighs_the_requests_own_verify_cost() {
     let bonsai = Script::Pattern(|n| if n % 4 == 1 { 3 } else { 0 });
     let mut dear = Scripted::new(&expected, bonsai, ProposerKind::Mtp, 50);
     dear.wants_hidden = true;
-    let run = timed_run(&model, &mut dear, &config, 3, 2.0, Pipelining::Off);
+    let demoted_at = 1 + PROBE + WINDOW + 12;
+    // The run ends before the next try (SW-7386).
+    let short = greedy(demoted_at + 40);
+    let run = timed_run(&model, &mut dear, &short, 3, 2.0, Pipelining::Off);
     assert_eq!(
-        run.output.tokens, expected,
+        run.output.tokens,
+        expected[..demoted_at + 40],
         "the probe and the demotion are output-neutral"
     );
-    let demoted_at = 1 + PROBE + WINDOW + 12;
     assert_eq!(run.report.speculative_demoted_at, Some(demoted_at as u64));
     assert_eq!((dear.proposals, dear.commits), (WINDOW, PROBE + WINDOW));
     let d = run.report.speculative_monitor.expect("a judged window");
@@ -3746,7 +3772,7 @@ fn a_timed_auto_weighs_the_requests_own_verify_cost() {
     // Unpipelined lookup, never demoted by a static threshold, is demoted by its cost (gain
     // 1 / 1.15 = 0.87: at its window's end).
     let causal = causal();
-    let config = greedy(40);
+    let config = greedy(1 + PROBE + WINDOW + UNWATCHED);
     let expected = plain(&causal, &PROMPT, &config, None).tokens;
     let mut wrong = Scripted::new(&expected, Script::Wrong, ProposerKind::PromptLookup, 24);
     let run = timed_run(&causal, &mut wrong, &config, 4, 1.15, Pipelining::Off);
@@ -3759,10 +3785,7 @@ fn a_timed_auto_weighs_the_requests_own_verify_cost() {
         run.report.speculative_monitor.unwrap().basis,
         core_llm::DemotionBasis::Measured
     );
-    assert_eq!(
-        wrong.caught_up,
-        vec![(expected[..PROBE].to_vec(), None, PROMPT.len() as i32)]
-    );
+    assert!(wrong.caught_up.is_empty(), "lookup reads the history");
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::a_timed_auto_weighs_the_requests_own_verify_cost");
 }
@@ -3781,7 +3804,7 @@ fn a_timed_clear_loser_is_demoted_within_its_first_window_and_a_winner_never() {
     let first =
         core_llm::SHAPE_WARMUP_STEPS as usize + core_llm::CLEAR_LOSS_MIN_TIMED_STEPS as usize;
     let model = causal();
-    let config = greedy(64);
+    let config = greedy(1 + PROBE + first + UNWATCHED);
     let expected = plain(&model, &PROMPT, &config, None).tokens;
     for pipelining in [Pipelining::Auto, Pipelining::Off] {
         let mut wrong = Scripted::new(&expected, Script::Wrong, ProposerKind::PromptLookup, 24);
@@ -3813,8 +3836,10 @@ fn a_timed_clear_loser_is_demoted_within_its_first_window_and_a_winner_never() {
         50,
     );
     head.wants_hidden = true;
-    let run = timed_run(&hybrid, &mut head, &config, 3, 2.6, Pipelining::Off);
-    assert_eq!(run.output.tokens, expected);
+    // Too short for another try after the pause (SW-7386).
+    let short = greedy(1 + PROBE + WINDOW + 52);
+    let run = timed_run(&hybrid, &mut head, &short, 3, 2.6, Pipelining::Off);
+    assert_eq!(run.output.tokens, expected[..short.max_new_tokens]);
     let at = run.report.speculative_demoted_at.expect("demoted") as usize;
     assert!(
         at <= 1 + PROBE + WINDOW + 12,
@@ -3843,21 +3868,20 @@ fn a_timed_clear_loser_is_demoted_within_its_first_window_and_a_winner_never() {
 }
 
 /// On MLX's pipelined path a measured loss demotes and hands the rest to the pipelined loop
-/// (a lookup accepting one draft per step at r = 2.4 — above the static 0.4), while the static
+/// (a lookup accepting one draft per step at r = 2.4 — above the static 0.4 — once a depth of one
+/// draft, which would accept as many, has measured as dear on this clock), while the static
 /// threshold still demotes where the measured gain does not (accepting nothing at r = 1.0) —
 /// the plain loop's tokens either way.
 #[ignore = "model inference; explicit model-proof workflow"]
 #[test]
 fn a_timed_pipelined_run_demotes_on_a_measured_loss_or_its_static_threshold() {
     let model = causal();
-    let config = greedy(48);
-    let expected = plain(&model, &PROMPT, &config, None).tokens;
     for (script, ratio, basis, demoted_at) in [
         (
             Script::Pattern(|_| 1),
             2.4,
             core_llm::DemotionBasis::Measured,
-            1 + PROBE + 2 * WINDOW,
+            1 + PROBE + 2 * (WINDOW + core_llm::ADAPTIVE_PROBE_STEPS as usize),
         ),
         (
             Script::Wrong,
@@ -3866,6 +3890,8 @@ fn a_timed_pipelined_run_demotes_on_a_measured_loss_or_its_static_threshold() {
             1 + PROBE + WINDOW,
         ),
     ] {
+        let config = greedy(demoted_at + UNWATCHED);
+        let expected = plain(&model, &PROMPT, &config, None).tokens;
         let mut lookup = Scripted::new(&expected, script, ProposerKind::PromptLookup, 24);
         let run = timed_run(&model, &mut lookup, &config, 4, ratio, Pipelining::Auto);
         assert_eq!(run.output.tokens, expected, "{ratio}");
@@ -3878,7 +3904,7 @@ fn a_timed_pipelined_run_demotes_on_a_measured_loss_or_its_static_threshold() {
         assert_eq!((d.basis, d.demoted), (basis, true), "{ratio}");
         assert_eq!(
             run.stats.pipelined,
-            48 - demoted_at - 1,
+            UNWATCHED - 1,
             "{ratio}: the rest is pipelined"
         );
     }
@@ -3886,57 +3912,263 @@ fn a_timed_pipelined_run_demotes_on_a_measured_loss_or_its_static_threshold() {
     println!("MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::a_timed_pipelined_run_demotes_on_a_measured_loss_or_its_static_threshold");
 }
 
-/// A clock that moves a fixed tick at every reading, whatever the target: a step costs what its
-/// phases read, and a step that drafts reads more than a plain one.
-#[derive(Default)]
-struct TickClock(std::cell::Cell<std::time::Duration>);
+/// A proposer that logs what it drafts at each position, and proposes the plain continuation
+/// `expected` instead once `right_from` tokens are generated.
+struct Logged<P> {
+    inner: P,
+    expected: Vec<i32>,
+    right_from: usize,
+    drafted: std::collections::BTreeMap<usize, Vec<i32>>,
+}
 
-impl core_llm::DecodeClock for TickClock {
-    fn now(&self) -> std::time::Duration {
-        let now = self.0.get() + std::time::Duration::from_millis(5);
-        self.0.set(now);
-        now
+impl<T: SpeculativeTarget, P: Proposer<T>> Proposer<Timed<'_, T>> for Logged<P> {
+    fn kind(&self) -> ProposerKind {
+        self.inner.kind()
+    }
+    fn wants_hidden(&self) -> bool {
+        self.inner.wants_hidden()
+    }
+    fn warm(
+        &mut self,
+        target: &Timed<'_, T>,
+        prompt: &[i32],
+        hidden: Option<&Array>,
+    ) -> Result<Option<Array>> {
+        self.inner.warm(target.inner, prompt, hidden)
+    }
+    fn propose(
+        &mut self,
+        target: &Timed<'_, T>,
+        ctx: &ProposeContext<'_>,
+        sampler: &mut DraftSampler<'_, '_>,
+    ) -> Result<Proposal> {
+        let proposal = self.inner.propose(target.inner, ctx, sampler)?;
+        let drafts = match &proposal.drafts {
+            Drafts::Host(drafts) => drafts.clone(),
+            Drafts::Device(ids) => read_i32_array(ids)?,
+        };
+        let at = ctx.history.len() - PROMPT.len();
+        self.drafted.insert(at, drafts);
+        if at < self.right_from {
+            return Ok(proposal);
+        }
+        let right = self.expected[at..].iter().copied().take(ctx.max_drafts);
+        Ok(Proposal {
+            drafts: Drafts::Host(right.collect()),
+            ..Proposal::default()
+        })
+    }
+    fn commit(
+        &mut self,
+        target: &Timed<'_, T>,
+        cur: i32,
+        accepted: &[i32],
+        hidden: Option<&Array>,
+        position: i32,
+    ) -> Result<()> {
+        self.inner
+            .commit(target.inner, cur, accepted, hidden, position)
+    }
+    fn catch_up(
+        &mut self,
+        target: &Timed<'_, T>,
+        tokens: &[i32],
+        rows: Option<&Array>,
+        position: i32,
+    ) -> Result<()> {
+        self.inner.catch_up(target.inner, tokens, rows, position)
     }
 }
 
-/// The real MTP head through a timed run (the head is bound to its own model, so a [`TickClock`]
-/// times it): the plain probe, the head caught up on the probed tokens, its proposals — the plain
-/// loop's tokens throughout, and (the random head never pays) a measured demotion at the end of its
-/// first window.
+/// SW-7386: `proposer` losing, paused and tried again under `auto` drafts at every position what it
+/// drafts there when it proposes at each step — its state missed nothing — and the output is the
+/// plain loop's, whether the plain stretches are pipelined or not. With `right_from` the drafts are
+/// right from there on: the run then ends drafting.
+fn assert_state_survives_a_pause<T: SpeculativeTarget, P: Proposer<T>>(
+    case: &str,
+    target: &T,
+    proposer: impl Fn() -> P,
+    right_from: Option<usize>,
+) {
+    let config = greedy(112);
+    // At 3.5 a step costs more than its tokens could ever gain.
+    let ratio = if right_from.is_some() { 1.5 } else { 3.5 };
+    let off = core_llm::Speculative::Off;
+    let plain = timed_run_as(
+        off,
+        target,
+        &mut NoProposer,
+        &PROMPT,
+        &config,
+        0,
+        ratio,
+        Pipelining::Off,
+    );
+    let expected = plain.output.tokens;
+    let logged = |right_from| Logged {
+        inner: proposer(),
+        expected: expected.clone(),
+        right_from,
+        drafted: Default::default(),
+    };
+    let mut always = logged(usize::MAX);
+    let explicit = core_llm::Speculative::proposer(core_llm::SpeculativeProposer::Mtp, 2);
+    let fixed = timed_run_as(
+        explicit,
+        target,
+        &mut always,
+        &PROMPT,
+        &config,
+        2,
+        ratio,
+        Pipelining::Off,
+    );
+    assert_eq!(fixed.output.tokens, expected, "{case}");
+    for pipelining in [Pipelining::Auto, Pipelining::Off] {
+        let case = format!("{case}, {pipelining:?}");
+        let mut paused = logged(right_from.unwrap_or(usize::MAX));
+        let auto = timed_run(target, &mut paused, &config, 2, ratio, pipelining);
+        assert_eq!(auto.output.tokens, expected, "{case}");
+        assert_eq!(
+            auto.report.speculative_demoted_at.is_none(),
+            right_from.is_some(),
+            "{case}"
+        );
+        let positions: Vec<usize> = paused.drafted.keys().copied().collect();
+        let pause = positions
+            .windows(2)
+            .find(|w| w[1] > w[0] + 40)
+            .unwrap_or_else(|| panic!("{case}: no pause in {positions:?}"))[1];
+        match pipelining {
+            Pipelining::Auto => assert!(auto.stats.pipelined >= 40, "{case}: {:?}", auto.stats),
+            Pipelining::Off => assert_eq!(auto.stats.pipelined, 0, "{case}"),
+        }
+        let compared: Vec<bool> = paused
+            .drafted
+            .range(pause..107)
+            .filter_map(|(at, drafts)| Some(always.drafted.get(at)? == drafts))
+            .collect();
+        // Rows handed over together round differently from rows fed one by one, which can flip a
+        // draft between two tokens the random head scores almost alike.
+        let same = compared.iter().filter(|&&same| same).count();
+        assert!(
+            compared.len() >= 2 && 4 * same >= 3 * compared.len(),
+            "{case}: {compared:?} at {positions:?}"
+        );
+    }
+    let mut drafts = always.drafted.range(50..107).map(|(_, drafts)| drafts);
+    let first = drafts.next();
+    assert!(
+        drafts.any(|drafts| Some(drafts) != first),
+        "{case}: fixture premise: the drafts depend on the state"
+    );
+}
+
+/// SW-7386: the real proposers come out of a pause with the state they would have had.
+#[ignore = "model inference; explicit model-proof workflow"]
+#[test]
+fn real_proposers_keep_their_state_across_a_pause() {
+    use crate::decode::block_draft::{BlockDraftProposer, TappedQwen35};
+    use crate::models::{block_draft::BlockDraft, dspine};
+
+    let hybrid = qwen35(true);
+    assert_state_survives_a_pause("mtp", &hybrid, MtpProposer::new, Some(60));
+
+    let (target, draft) = (qwen35(false), tiny_llama(50));
+    let draft_model = || DraftModelProposer::new(&draft, 2);
+    assert_state_survives_a_pause("draft model", &target, draft_model, None);
+
+    let model = dspine::tests::tiny_random_target();
+    // Both formats write their context with the same code.
+    let draft = BlockDraft::DSpine(dspine::tests::tiny_draft(None));
+    let target = TappedQwen35::for_draft(&model, &draft);
+    let block = || BlockDraftProposer::new(&draft);
+    assert_state_survives_a_pause("block draft", &target, block, Some(60));
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::real_proposers_keep_their_state_across_a_pause");
+}
+
+/// A proposer that drafts for its own target, on that target [`Timed`].
+pub(crate) struct TimedHead<P>(pub(crate) P);
+
+impl<T: SpeculativeTarget, P: Proposer<T>> Proposer<Timed<'_, T>> for TimedHead<P> {
+    fn kind(&self) -> ProposerKind {
+        self.0.kind()
+    }
+    fn wants_hidden(&self) -> bool {
+        self.0.wants_hidden()
+    }
+    fn warm(
+        &mut self,
+        target: &Timed<'_, T>,
+        prompt: &[i32],
+        hidden: Option<&Array>,
+    ) -> Result<Option<Array>> {
+        self.0.warm(target.inner, prompt, hidden)
+    }
+    fn propose(
+        &mut self,
+        target: &Timed<'_, T>,
+        ctx: &ProposeContext<'_>,
+        sampler: &mut DraftSampler<'_, '_>,
+    ) -> Result<Proposal> {
+        self.0.propose(target.inner, ctx, sampler)
+    }
+    fn commit(
+        &mut self,
+        target: &Timed<'_, T>,
+        anchor: i32,
+        accepted: &[i32],
+        hidden: Option<&Array>,
+        position: i32,
+    ) -> Result<()> {
+        self.0
+            .commit(target.inner, anchor, accepted, hidden, position)
+    }
+    fn catch_up(
+        &mut self,
+        target: &Timed<'_, T>,
+        tokens: &[i32],
+        preceding_hidden: Option<&Array>,
+        position: i32,
+    ) -> Result<()> {
+        self.0
+            .catch_up(target.inner, tokens, preceding_hidden, position)
+    }
+}
+
+/// The real MTP head through a timed run where every step costs the same (`r = 1`): the plain
+/// probe, the head caught up on the probed tokens, its proposals — the plain loop's tokens
+/// throughout. Accepting nothing at `r = 1` breaks even (measured gain 1.0), so on the unpipelined
+/// path the measured gain keeps the head where the static 0.725 would have demoted it.
 #[ignore = "model inference; explicit model-proof workflow"]
 #[test]
 fn a_timed_mtp_head_catches_up_after_the_probe() {
     let model = qwen35(true);
     let config = greedy(48);
     let expected = plain(&model, &PROMPT, &config, None).tokens;
-    let clock = std::rc::Rc::new(TickClock::default());
-    let run = core_llm::with_decode_clock(Some(clock), || {
-        run_streamed(
-            &model,
-            &mut MtpProposer::new(),
-            &PROMPT,
-            &config,
-            2,
-            AUTO,
-            Pipelining::Off,
-        )
-    });
+    let mut head = TimedHead(MtpProposer::new());
+    let run = timed_run(&model, &mut head, &config, 2, 1.0, Pipelining::Off);
     assert_eq!(run.output.tokens, expected);
     assert_eq!(
         run.report.accepted_tokens, 0,
         "fixture premise: the random head never pays"
     );
-    assert_eq!(
-        run.report.speculative_demoted_at,
-        Some((1 + PROBE + WINDOW) as u64)
-    );
+    assert_eq!(run.report.speculative_demoted_at, None);
     let d = run.report.speculative_monitor.unwrap();
     assert_eq!(
         (d.basis, d.demoted),
-        (core_llm::DemotionBasis::Measured, true)
+        (core_llm::DemotionBasis::Measured, false)
     );
-    // Every step between the probe and the demotion proposed its two drafts.
-    assert_eq!(run.report.proposed_tokens, 2 * WINDOW as u64);
+    assert!(d.mean_accepted_length() < 0.725);
+    // Every step after the probe proposed its two drafts (but the budget-clamped last two).
+    let speculative = run.report.verify_steps - PROBE as u64;
+    assert_eq!(
+        run.report.proposed_tokens,
+        2 * (speculative - 2) + 1,
+        "{:?}",
+        run.report
+    );
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::a_timed_mtp_head_catches_up_after_the_probe");
 }
@@ -4262,65 +4494,70 @@ fn draft_sampler_sparse_candidates_match_dense_host_without_vocab_transfers() {
         .is_none());
 }
 
+/// A JSON constraint the engine can rewind.
+pub(super) struct RewindableJson<'a> {
+    inner: core_llm::JsonConstraint<'a>,
+    accepted: Vec<i32>,
+    packed: Vec<u32>,
+}
+impl<'a> RewindableJson<'a> {
+    pub(super) fn new(
+        constraint: &core_llm::Constraint,
+        table: &'a core_llm::ConstraintDecodeTable,
+        stop: u32,
+    ) -> Self {
+        Self {
+            inner: core_llm::JsonConstraint::for_constraint(constraint, table, [stop]),
+            accepted: Vec::new(),
+            packed: vec![0u32; table.pieces.len().div_ceil(32)],
+        }
+    }
+}
+impl ConstraintMask for RewindableJson<'_> {
+    fn allowed(&mut self) -> &[bool] {
+        self.inner.allowed()
+    }
+    fn allowed_packed_cached(&mut self, vocab: usize) -> (Cow<'_, [u32]>, Option<u64>, bool) {
+        let (p, id, any) = self.inner.allowed_packed_with_id();
+        let need = vocab.div_ceil(32);
+        if p.len() == need {
+            return (Cow::Borrowed(p), Some(id), any);
+        }
+        self.packed.clear();
+        self.packed.extend_from_slice(&p[..p.len().min(need)]);
+        self.packed.resize(need, 0);
+        let any = core_llm::mask_has_any_allowed(&self.packed, vocab);
+        (Cow::Borrowed(&self.packed), Some(id), any)
+    }
+    fn accept(&mut self, token: i32) {
+        self.inner.accept(token as u32);
+        self.accepted.push(token);
+    }
+}
+impl RewindableConstraintMask for RewindableJson<'_> {
+    fn checkpoint(&self) -> usize {
+        self.accepted.len()
+    }
+    fn rewind(&mut self, checkpoint: usize) {
+        if checkpoint == self.accepted.len() {
+            return;
+        }
+        self.accepted.truncate(checkpoint);
+        self.inner.restart();
+        for &t in &self.accepted {
+            self.inner.accept(t as u32);
+        }
+    }
+    fn forced_tokens(&mut self, max_len: usize) -> Vec<i32> {
+        self.inner.forced_tokens(max_len)
+    }
+}
+
 #[test]
 fn forced_tokens_jump_forward_preserves_exact_distribution_and_cuts_forwards() {
-    use core_llm::{Constraint, ConstraintDecodeTable, JsonConstraint, JsonSchema};
+    use core_llm::{Constraint, ConstraintDecodeTable, JsonSchema};
     use std::cell::Cell;
     use std::collections::HashSet;
-
-    struct RewindableJson<'a> {
-        inner: JsonConstraint<'a>,
-        accepted: Vec<i32>,
-        packed: Vec<u32>,
-    }
-    impl<'a> RewindableJson<'a> {
-        fn new(constraint: &Constraint, table: &'a ConstraintDecodeTable, stop: u32) -> Self {
-            Self {
-                inner: JsonConstraint::for_constraint(constraint, table, [stop]),
-                accepted: Vec::new(),
-                packed: vec![0u32; table.pieces.len().div_ceil(32)],
-            }
-        }
-    }
-    impl ConstraintMask for RewindableJson<'_> {
-        fn allowed(&mut self) -> &[bool] {
-            self.inner.allowed()
-        }
-        fn allowed_packed_cached(&mut self, vocab: usize) -> (Cow<'_, [u32]>, Option<u64>, bool) {
-            let (p, id, any) = self.inner.allowed_packed_with_id();
-            let need = vocab.div_ceil(32);
-            if p.len() == need {
-                return (Cow::Borrowed(p), Some(id), any);
-            }
-            self.packed.clear();
-            self.packed.extend_from_slice(&p[..p.len().min(need)]);
-            self.packed.resize(need, 0);
-            let any = core_llm::mask_has_any_allowed(&self.packed, vocab);
-            (Cow::Borrowed(&self.packed), Some(id), any)
-        }
-        fn accept(&mut self, token: i32) {
-            self.inner.accept(token as u32);
-            self.accepted.push(token);
-        }
-    }
-    impl RewindableConstraintMask for RewindableJson<'_> {
-        fn checkpoint(&self) -> usize {
-            self.accepted.len()
-        }
-        fn rewind(&mut self, checkpoint: usize) {
-            if checkpoint == self.accepted.len() {
-                return;
-            }
-            self.accepted.truncate(checkpoint);
-            self.inner.restart();
-            for &t in &self.accepted {
-                self.inner.accept(t as u32);
-            }
-        }
-        fn forced_tokens(&mut self, max_len: usize) -> Vec<i32> {
-            self.inner.forced_tokens(max_len)
-        }
-    }
 
     #[derive(Clone, Default)]
     struct MockCache {

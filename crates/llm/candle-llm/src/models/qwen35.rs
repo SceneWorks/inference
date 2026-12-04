@@ -33,6 +33,7 @@ use crate::decode::cancel::check_canceled;
 use crate::decode::step::{
     LogitsScope, StepModel, StepOutput, StepRequest, StepTokens, TreeOutput, TreeVerify,
 };
+use crate::decode::step_profile::part;
 use crate::device::compute_dtype;
 use crate::error::{Error, Result};
 use crate::models::deepstack::{self, deepstack_fused_decoder_layers};
@@ -41,6 +42,7 @@ use crate::primitives::attention::{
 };
 use crate::primitives::decode_cache::{tensor_bytes, CacheMemory, DecodeCache};
 use crate::primitives::device_positions::{DevicePositions, DeviceRope, MAX_DEVICE_STEP_TOKENS};
+use crate::primitives::fused;
 use crate::primitives::gated_delta::{
     causal_depthwise_conv_traced, compute_g, gated_delta_step_batched, rms_norm_gated,
     tree_conv_windows, tree_depthwise_conv_for_plan, tree_verify_serves_layer, DeltaNetCache,
@@ -50,7 +52,7 @@ mod mhc;
 pub(crate) mod qwen4;
 use crate::primitives::kv_cache::{storage_address, KvCacheKind, StaticKvCache};
 use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu};
-use crate::primitives::nn::{embed, rms_norm, rms_norm_residual, swiglu};
+use crate::primitives::nn::{embed, rms_norm, rms_norm_residual, sigmoid_round_once, swiglu};
 use crate::primitives::paged_kv_cache::ThroughputGather;
 use crate::primitives::projection::{Projection, ProjectionFormat, QuantSpec, WeightCensus};
 use crate::primitives::quant::is_ggml_block_tensor;
@@ -829,26 +831,37 @@ enum QwenEmbedding {
 }
 
 impl QwenEmbedding {
-    /// The rows of `ids` on the device of `ids`, wherever the table is
-    /// ([`Qwen35Config::embedding_device`]).
+    /// The rows of `ids` on the device of `ids`. Where the table is in system memory
+    /// ([`Qwen35Config::embedding_device`]) and `ids` is not, this waits for the device: a caller that
+    /// knows the ids on the host takes [`rows`](Self::rows).
     fn forward(&self, ids: &Tensor) -> Result<Tensor> {
-        let device = ids.device();
-        // Ids on the device of a table in system memory are read back first.
-        let beside = |table: &Device| {
-            if table.is_cpu() && !device.is_cpu() {
-                crate::primitives::host_sync::note_host_sync();
-            }
-            ids.to_device(table)
-        };
+        if !self.device(ids.device()).same_device(ids.device()) {
+            crate::primitives::host_sync::note_host_sync();
+        }
+        self.rows(ids, ids.device())
+    }
+
+    /// The rows of `ids`, which are on the host or where the table is, on `device`.
+    fn rows(&self, ids: &Tensor, device: &Device) -> Result<Tensor> {
         let rows = || -> Result<Tensor> {
+            let ids = ids.to_device(self.device(device))?;
             let rows = match self {
-                Self::Dense(weight) => embed(weight, &beside(weight.device())?)?,
-                Self::Q8(table) => table.forward(&beside(table.device())?)?,
-                Self::Prism(weight) => weight.embedding(ids)?,
+                Self::Dense(weight) => embed(weight, &ids)?,
+                Self::Q8(table) => table.forward(&ids)?,
+                Self::Prism(weight) => weight.embedding(&ids)?,
             };
             Ok(rows.to_device(device)?)
         };
         __model_proof_output!(rows())
+    }
+
+    /// The device of the table of a decoder on `device`.
+    fn device<'a>(&'a self, device: &'a Device) -> &'a Device {
+        match self {
+            Self::Dense(weight) => weight.device(),
+            Self::Q8(table) => table.device(),
+            Self::Prism(_) => device,
+        }
     }
 }
 
@@ -942,6 +955,14 @@ impl Qwen35Config {
             (_, Some(qwen4)) => Some(qwen4.output_gate),
             _ => None,
         }
+    }
+
+    /// Whether the gates that the decoder's reference applies in the compute dtype are computed in
+    /// f32 and rounded once ([`sigmoid_round_once`]), and not by Candle's kernels of the dtype,
+    /// which round after every step. PyTorch does the former for every model; the others here keep
+    /// the output they have.
+    fn round_once(&self) -> bool {
+        self.qwen4.is_some()
     }
 
     /// Parse from a `config.json` value, descending into `text_config` for the VLM wrapper.
@@ -1136,6 +1157,46 @@ fn l2norm(x: &Tensor, eps: f64) -> Result<Tensor> {
     Ok(x.broadcast_mul(&inv)?)
 }
 
+/// [`rms_norm_gated`] for a reference that applies the gate `z` in F32: one launch on CUDA,
+/// bit-identical to [`f32_gated_norm_reference`].
+fn f32_gated_norm(
+    y: &Tensor,
+    weight: &Tensor,
+    z: &Tensor,
+    gate: OutputGate,
+    eps: f64,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if let Some(out) = fused::attempt(&[y, weight, z], || {
+        let silu = matches!(gate, OutputGate::Silu);
+        candle_quant_kernels::fused_decode::gated_norm(y, z, weight, silu, eps)
+    }) {
+        return out;
+    }
+    #[cfg(not(feature = "cuda"))]
+    fused::note_not_attempted();
+    f32_gated_norm_reference(y, weight, z, gate, eps)
+}
+
+fn f32_gated_norm_reference(
+    y: &Tensor,
+    weight: &Tensor,
+    z: &Tensor,
+    gate: OutputGate,
+    eps: f64,
+) -> Result<Tensor> {
+    let dtype = z.dtype();
+    let y = y.to_dtype(dtype)?.to_dtype(DType::F32)?;
+    let normed = crate::primitives::nn::rms_norm_unscaled(&y, eps)?.to_dtype(dtype)?;
+    let weighted = normed.broadcast_mul(weight)?.to_dtype(DType::F32)?;
+    let z = z.to_dtype(DType::F32)?;
+    let gate = match gate {
+        OutputGate::Silu => crate::primitives::nn::silu(&z)?,
+        OutputGate::Sigmoid => sigmoid(&z)?,
+    };
+    Ok(weighted.broadcast_mul(&gate)?.to_dtype(dtype)?)
+}
+
 /// The Gated DeltaNet linear-attention layer (`Qwen3_5GatedDeltaNet`).
 ///
 /// The Qwen3.6 checkpoint splits the input projection **four ways** — `in_proj_qkv` (fused q‖k‖v, the
@@ -1146,6 +1207,8 @@ struct GatedDeltaNet {
     /// Set for a decoder whose reference keeps Q/K normalization, decay and output gate math in
     /// F32 (SenseNova-Loop, Qwen4): the output gate's activation.
     f32_gate: Option<OutputGate>,
+    /// [`Qwen35Config::round_once`], for the delta strength.
+    round_once: bool,
     in_proj: DeltaInProj, // [qkv, z, a, b] horizontally fused when compatible
     conv_weight: Tensor,  // [conv_dim, K]
     a_log: Tensor,        // [Hv]
@@ -1213,11 +1276,14 @@ impl GatedDeltaNet {
         tree: Option<&TreePlan>,
     ) -> Result<Tensor> {
         let (b, s, _) = x.dims3()?;
+        let timed = part("DeltaNet projections in", x.device());
         let (mixed, dt, z, a_in, b_in) = self.project_conv_inputs(x)?;
+        drop(timed);
 
         // Short conv over the q‖k‖v channels (only these are convolved), seeded by the cache tail,
         // then a *contiguous* split into q [key_dim] ‖ k [key_dim] ‖ v [value_dim] and reshape to heads.
         // A tree row convolves its own branch instead of the rows packed before it.
+        let timed = part("DeltaNet convolution", x.device());
         let conv_state = match cache.live_conv_state(positions)? {
             Some(cs) => cs,
             None => Tensor::zeros((b, self.conv_kernel - 1, self.conv_dim), dt, x.device())?,
@@ -1248,8 +1314,11 @@ impl GatedDeltaNet {
                 (out, Err((cat, windows)))
             }
         };
+        drop(timed);
+        let timed = part("DeltaNet preparation", x.device());
         let (q, k, v, g, beta) =
             self.prepare_recurrence_inputs(&conv_out, &a_in, &b_in, b, s, dt)?;
+        drop(timed);
 
         // The gated delta recurrence, accumulated in f32 (matching the reference kernel), run by
         // the cache so every token's post-step state (conv tail + SSM state) lands in its
@@ -1258,6 +1327,7 @@ impl GatedDeltaNet {
         // GQA (q/k from Hk key heads → Hv value heads) is handled inside the recurrence
         // primitive. A tree forward recurs along each row's branch and keeps the per-row states
         // aside (SW-F328).
+        let timed = part("DeltaNet recurrence", x.device());
         let y = match conv {
             Err((cat, windows)) => {
                 let plan = tree.expect("a tree conv implies a plan");
@@ -1268,7 +1338,9 @@ impl GatedDeltaNet {
             }
             Ok(trace) => cache.advance_at(&trace, &q, &k, &v, &g, &beta, positions)?,
         };
+        drop(timed);
 
+        let _timed = part("DeltaNet output", x.device());
         self.finish_output(&y, &z, b, s, dt)
     }
 
@@ -1458,7 +1530,7 @@ impl GatedDeltaNet {
                 };
                 let qn = l2norm(&qc.to_dtype(prep_dtype)?, 1e-6)?.affine(inv, 0.0)?;
                 let kn = l2norm(&kc.to_dtype(prep_dtype)?, 1e-6)?;
-                let beta = sigmoid(b_in)?;
+                let beta = gate_sigmoid(b_in, self.round_once)?;
                 let g = compute_g(&a_in.to_dtype(prep_dtype)?, &self.a_log, &self.dt_bias)?;
                 let f = DType::F32;
                 Ok((
@@ -1480,20 +1552,9 @@ impl GatedDeltaNet {
         s: usize,
         dt: DType,
     ) -> Result<Tensor> {
-        // Gated RMS-norm with z (back in the layer dtype), then the output projection. The fused
-        // preparation never serves an F32-gate layer, so only the chains above reach its norm.
+        // Gated RMS-norm with z (back in the layer dtype), then the output projection.
         let out = if let Some(gate) = self.f32_gate {
-            let y = y.to_dtype(dt)?.to_dtype(DType::F32)?;
-            let normed = crate::primitives::nn::rms_norm_unscaled(&y, self.eps)?.to_dtype(dt)?;
-            let weighted = normed
-                .broadcast_mul(&self.norm_weight)?
-                .to_dtype(DType::F32)?;
-            let z = z.to_dtype(DType::F32)?;
-            let gate = match gate {
-                OutputGate::Silu => crate::primitives::nn::silu(&z)?,
-                OutputGate::Sigmoid => sigmoid(&z)?,
-            };
-            weighted.broadcast_mul(&gate)?.to_dtype(dt)?
+            f32_gated_norm(y, &self.norm_weight, z, gate, self.eps)?
         } else {
             rms_norm_gated(&y.to_dtype(dt)?, &self.norm_weight, z, self.eps)?
         };
@@ -1515,26 +1576,23 @@ impl GatedDeltaNet {
         q_scale: f64,
     ) -> Result<Option<(Tensor, Tensor, Tensor, Tensor, Tensor)>> {
         use crate::primitives::gated_delta::{note_gdn, plan_fused_prep, GdnRefusal};
-        let plan = if self.f32_gate.is_some() {
-            Err(GdnRefusal::Variant)
-        } else {
-            plan_fused_prep(conv_out).and_then(|()| {
-                if !candle_quant_kernels::gdn_qkv_serves_key_dim(self.head_k_dim) {
-                    Err(GdnRefusal::KeyDim)
-                } else if ![a_in, b_in, &self.a_log, &self.dt_bias]
-                    .iter()
-                    .all(|t| t.dtype() == DType::BF16)
-                {
-                    Err(GdnRefusal::Dtype)
-                } else {
-                    Ok(())
-                }
-            })
-        };
+        let plan = plan_fused_prep(conv_out).and_then(|()| {
+            if !candle_quant_kernels::gdn_qkv_serves_key_dim(self.head_k_dim) {
+                Err(GdnRefusal::KeyDim)
+            } else if ![a_in, b_in, &self.a_log, &self.dt_bias]
+                .iter()
+                .all(|t| t.dtype() == DType::BF16)
+            {
+                Err(GdnRefusal::Dtype)
+            } else {
+                Ok(())
+            }
+        });
         note_gdn(plan);
         if plan.is_err() {
             return Ok(None);
         }
+        let wide = self.f32_gate.is_some();
         let (q, k, v) = candle_quant_kernels::gdn_qkv(
             conv_out,
             self.num_k_heads,
@@ -1543,9 +1601,26 @@ impl GatedDeltaNet {
             self.head_v_dim,
             1e-6,
             q_scale,
+            wide,
         )?;
-        let (g, beta) = candle_quant_kernels::gdn_gates(a_in, b_in, &self.a_log, &self.dt_bias)?;
+        let (g, beta) = candle_quant_kernels::gdn_gates(
+            a_in,
+            b_in,
+            &self.a_log,
+            &self.dt_bias,
+            wide,
+            self.round_once,
+        )?;
         Ok(Some((q, k, v, g, beta)))
+    }
+}
+
+/// The sigmoid of `x`, as [`Qwen35Config::round_once`] says.
+fn gate_sigmoid(x: &Tensor, round_once: bool) -> Result<Tensor> {
+    if round_once {
+        sigmoid_round_once(x)
+    } else {
+        Ok(sigmoid(x)?)
     }
 }
 
@@ -1561,6 +1636,8 @@ struct Qwen35Attention {
     groups: usize,
     scale: f32,
     eps: f64,
+    /// [`Qwen35Config::round_once`], for the output gate.
+    round_once: bool,
 }
 
 /// The KV slot a full-attention layer writes this step into: the growing reference slot, or the
@@ -1582,9 +1659,9 @@ enum KvSlot<'a> {
     GrowingTree(&'a mut AttnKv, &'a Tensor),
     /// A tree verify forward on the static slot, written at its host offset.
     StaticTree(&'a mut StaticKvCache, &'a Tensor),
-    /// A capture-safe bucketed tree verify forward on the static slot (`SW-F391`): writes rows at
-    /// device index `start` (`[1]` `U32`) and attends across full static buffers using the
-    /// staged additive mask `[1, 1, P, kv_cap]`.
+    /// A capture-safe forward on the static slot under a mask, of a bucketed tree verify (`SW-F391`)
+    /// or of a Qwen4 step: writes rows at device index `start` (`[1]` `U32`) and attends across full
+    /// static buffers using the additive mask `[1, 1, P, kv_cap]`.
     IndexedTree(&'a mut StaticKvCache, &'a Tensor, &'a Tensor),
     /// A pooled continuous-batching full-attention slot (`attn_idx` in `0..full_attention_layers`).
     Paged(&'a mut PagedKvCache, usize),
@@ -1599,6 +1676,7 @@ impl Qwen35Attention {
     ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
         let (b, s, _) = x.dims3()?;
         let (nh, nkv, hd) = (self.num_heads, self.num_kv_heads, self.head_dim);
+        let _timed = part("attention projections, QK norm, RoPE", x.device());
 
         // q_proj is doubled into [queries ‖ gate]; split along the head_dim axis.
         let [qg_flat, k_flat, v_flat] = self.qkv.forward_split(x)?;
@@ -1624,12 +1702,13 @@ impl Qwen35Attention {
     }
 
     fn finish_output(&self, out: &Tensor, gate: &Tensor, b: usize, s: usize) -> Result<Tensor> {
+        let _timed = part("attention output", out.device());
         let merged =
             out.transpose(1, 2)?
                 .contiguous()?
                 .reshape((b, s, self.num_heads * self.head_dim))?;
         // Output gate: multiply by sigmoid(gate) before the output projection.
-        let gated = merged.broadcast_mul(&sigmoid(gate)?)?;
+        let gated = merged.broadcast_mul(&gate_sigmoid(gate, self.round_once)?)?;
         self.o_proj.forward(&gated)
     }
 
@@ -1643,6 +1722,7 @@ impl Qwen35Attention {
     ) -> Result<Tensor> {
         let (b, s, _) = x.dims3()?;
         let (q, gate, k, v) = self.project_qkv_gate(x, cos, sin)?;
+        let timed = part("KV write and attention", x.device());
 
         let decode = |q: &Tensor, k_all: &Tensor, v_all: &Tensor, start: &Tensor| {
             candle_layers::attention::AttentionOp::attend_decode_cuda(
@@ -1731,6 +1811,7 @@ impl Qwen35Attention {
                 )? // [b,H,s,hd]
             }
         };
+        drop(timed);
         self.finish_output(&out, &gate, b, s)
     }
 
@@ -1750,6 +1831,7 @@ impl Qwen35Attention {
         };
         let (b, s, _) = x.dims3()?;
         let (q, gate, k, v) = self.project_qkv_gate(x, cos, sin)?;
+        let timed = part("KV write and attention", x.device());
         let (k, v) = match cache {
             KvSlot::Growing(growing, _) => growing.update(&k, &v)?,
             KvSlot::Static(fixed, _) => fixed.update(0, &k, &v)?,
@@ -1757,6 +1839,7 @@ impl Qwen35Attention {
             _ => return Err(qwen4::unsupported("this attention cache")),
         };
         let out = selection.attend(&q, &k, &v, self.scale, ordinals)?;
+        drop(timed);
         self.finish_output(&out, &gate, b, s)
     }
 
@@ -1865,7 +1948,10 @@ enum Ffn {
 impl Ffn {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         match self {
-            Ffn::Dense(m) => m.forward(x),
+            Ffn::Dense(m) => {
+                let _timed = part("dense MLP", x.device());
+                m.forward(x)
+            }
             Ffn::Moe(m) => m.forward(x),
         }
     }
@@ -2075,16 +2161,17 @@ impl DecoderLayer {
         let Residual::Streams(streams) = &self.residual else {
             return Err(Self::mismatch());
         };
-        let qwen4::Step {
-            rows,
-            indexes,
-            ordinals,
-            keep,
-        } = step;
+        let step = std::cell::RefCell::new(step);
         streams.forward(
             x,
-            rows,
+            |lookup, x| lookup.forward(x, &mut step.borrow_mut()),
             |x| {
+                let qwen4::Step {
+                    indexes,
+                    ordinals,
+                    keep,
+                    ..
+                } = &mut **step.borrow_mut();
                 let selections = match &streams.index {
                     None => Vec::new(),
                     Some(index) => {
@@ -2096,7 +2183,53 @@ impl DecoderLayer {
                 mixer(x, &mut selections.into_iter().zip(ordinals).collect())
             },
             |x| self.ffn.forward(x),
-            *keep,
+        )
+    }
+
+    /// A Qwen4 layer of the step staged in `fixed` ([`qwen4::Fixed`]). `at` counts the lookup and
+    /// the attention layers passed so far. `tap` gets what the layer's DeltaNet or attention reads.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_streams_at(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        cache: &mut Qwen35LayerCache,
+        positions: &DevicePositions,
+        fixed: &qwen4::Fixed,
+        visible: Option<&[Tensor; 2]>,
+        [lookups, attentions]: &mut [usize; 2],
+        tap: &mut dyn FnMut(&Tensor) -> Result<()>,
+    ) -> Result<Tensor> {
+        let Residual::Streams(streams) = &self.residual else {
+            return Err(Self::mismatch());
+        };
+        streams.forward(
+            x,
+            |lookup, x| {
+                *lookups += 1;
+                fixed.lookup(lookup, *lookups - 1, x)
+            },
+            |x| {
+                tap(x)?;
+                match (&self.mixer, &streams.index, cache) {
+                    (Mixer::Delta(d), _, Qwen35LayerCache::Delta(c)) => {
+                        d.forward_at(x, c, Some(positions))
+                    }
+                    (Mixer::Attn(a), Some(index), Qwen35LayerCache::StaticAttn(c)) => {
+                        *attentions += 1;
+                        let mask = fixed.select(index, *attentions - 1, x, cos, sin, visible)?;
+                        let start = positions.start()?;
+                        let slot = match &mask {
+                            Some(mask) => KvSlot::IndexedTree(c, &start, mask),
+                            None => KvSlot::Indexed(c, positions),
+                        };
+                        a.forward(x, cos, sin, slot, AttnFormulation::Gqa)
+                    }
+                    _ => Err(Self::mismatch()),
+                }
+            },
+            |x| self.ffn.forward(x),
         )
     }
 
@@ -2614,7 +2747,11 @@ impl Qwen35Cache {
                 .transpose()?,
             paged_kv: None,
             tree_workspace: None,
-            qwen4: self.qwen4.clone(),
+            qwen4: self
+                .qwen4
+                .as_ref()
+                .map(qwen4::State::try_clone)
+                .transpose()?,
         })
     }
 
@@ -2801,6 +2938,15 @@ impl Qwen35Cache {
         Ok(())
     }
 
+    /// Whether a forward of `steps` tokens at RoPE position `offset` runs the device-positions path.
+    fn steps_on_device(&self, steps: usize, offset: i32) -> bool {
+        steps <= MAX_DEVICE_STEP_TOKENS
+            && self.offset() > 0
+            && self.positions.is_some()
+            && offset == self.offset() + self.rope_delta()
+            && !crate::primitives::in_prefill()
+    }
+
     /// Change how many positions before the current one the cache can roll back to: every linear
     /// layer's ring is reallocated for `max + 1` positions, carrying over the restorable positions
     /// that still fit (`0` drops the rings: rollback to anything but the current position and
@@ -2828,6 +2974,9 @@ impl Qwen35Cache {
             if let Qwen35LayerCache::Delta(c) = l {
                 replacements.push((at, c.resized(spec_for(replacements.len()))?));
             }
+        }
+        if let Some(qwen4) = &mut self.qwen4 {
+            qwen4.retain(max)?;
         }
         for (at, c) in replacements {
             self.layers[at] = Qwen35LayerCache::Delta(Box::new(c));
@@ -2871,8 +3020,9 @@ impl Qwen35Cache {
     /// Roll the cache back so the next step continues from position `n` (see
     /// [`DecodeCache::rollback_to`]): the full-attention KV is narrowed to `n` (a static cache
     /// just moves its offset — its buffers and their addresses are untouched) and every linear
-    /// layer's ring selects its slot for `n` (no copy). `n == offset()` is a no-op and `n == 0` is
-    /// a [`reset`](Self::reset); any other `n` the rings no longer hold is
+    /// layer's ring selects its slot for `n` (no copy). `n == offset()` is a no-op once every linear
+    /// layer is at `n` too, and `n == 0` is a [`reset`](Self::reset); any other `n` the rings no
+    /// longer hold is
     /// [`Error::RollbackUnavailable`] (typed, so a speculative engine can fall back without matching
     /// message text) and leaves the cache untouched. `n` outside `0..=offset()` is [`Error::Msg`].
     pub fn rollback_to(&mut self, n: i32) -> Result<()> {
@@ -2882,7 +3032,11 @@ impl Qwen35Cache {
                 "Qwen35Cache: cannot roll back to {n} with {cur} positions cached"
             )));
         }
-        if n == cur {
+        // A forward that failed part-way advanced the layers before the one that failed, and
+        // `offset` is the first attention layer's.
+        let level =
+            |l: &Qwen35LayerCache| !matches!(l, Qwen35LayerCache::Delta(c) if c.offset() != n);
+        if n == cur && self.layers.iter().all(level) {
             return Ok(());
         }
         if n == 0 {
@@ -2967,7 +3121,7 @@ impl Qwen35Cache {
 pub struct Qwen35PrefixState {
     owner: std::sync::Arc<[usize]>,
     layers: Vec<Qwen35PrefixLayer>,
-    qwen4: Option<Box<qwen4::State>>,
+    qwen4: Option<std::sync::Arc<qwen4::State>>,
     len: usize,
 }
 
@@ -3150,7 +3304,7 @@ impl Qwen35Cache {
             qwen4: self
                 .qwen4
                 .as_ref()
-                .map(|q| q.at(len).map(Box::new))
+                .map(|q| q.at(len).map(std::sync::Arc::new))
                 .transpose()?,
             len,
         })
@@ -3233,7 +3387,9 @@ impl Qwen35Cache {
                 }
             }
         }
-        self.qwen4 = state.qwen4.as_deref().cloned();
+        if let (Some(live), Some(stored)) = (&mut self.qwen4, &state.qwen4) {
+            live.restore(stored)?;
+        }
         Ok(())
     }
 }
@@ -3301,9 +3457,6 @@ impl DecodeCache for Qwen35Cache {
         if self.paged_kv.is_some() {
             return Err("paged_kv");
         }
-        if self.qwen4.is_some() {
-            return Err(qwen4::HOST_LOOKUP);
-        }
         for layer in &self.layers {
             match layer {
                 Qwen35LayerCache::Delta(c) if c.ring_spec().is_none() => {
@@ -3337,6 +3490,9 @@ impl DecodeCache for Qwen35Cache {
         }
         if let Some(Ok(positions)) = self.positions.as_ref().map(DevicePositions::addresses) {
             id = fold_graph_identity(id, [positions]);
+        }
+        if let Some(Ok(fixed)) = self.qwen4.as_ref().map(qwen4::State::addresses) {
+            id = fold_graph_identity(id, fixed.into_iter().map(|address| (address, 0)));
         }
         id
     }
@@ -3398,6 +3554,9 @@ impl DecodeCache for Qwen35Cache {
                     ));
                 }
             }
+        }
+        if let Some(qwen4) = &mut self.qwen4 {
+            qwen4.advance(n)?;
         }
         for l in &mut self.layers {
             match l {
@@ -3662,7 +3821,7 @@ fn build_ffn(
             });
         }
     }
-    Ok(Ffn::Moe(SparseMoe::from_projections(
+    let moe = SparseMoe::from_projections(
         w.linear(&lp("mlp.gate.weight"), dtype, None)?,
         dtype,
         experts,
@@ -3677,7 +3836,9 @@ fn build_ffn(
             norm_topk_prob: true,
             routed_scaling_factor: 1.0,
         },
-    )?))
+    )?
+    .with_round_once(cfg.round_once());
+    Ok(Ffn::Moe(moe))
 }
 
 /// Slice each expert's contiguous [out,in] rows before materializing its matrix. A scalar FP8
@@ -4104,6 +4265,7 @@ impl Qwen35Mtp {
                 groups,
                 scale: (cfg.head_dim as f32).powf(-0.5),
                 eps,
+                round_once: cfg.round_once(),
             }),
             // The predictor layer carries the body's FFN choice: the dense MLP (27B) or the
             // sparse-MoE block (35B-A3B), in either expert layout (vLLM `qwen3_5_mtp.py`).
@@ -4297,8 +4459,8 @@ impl Qwen35Mtp {
         position: i32,
         cache: &mut Qwen35MtpCache,
     ) -> Result<(Tensor, Tensor)> {
-        let ids = Tensor::from_vec(vec![input_id as i64], (1, 1), &self.device)?;
-        self.step_ids(&ids, previous_hidden, step_idx, position, cache)
+        let embeddings = self.embed(&[input_id])?;
+        self.step_from_embeddings(&embeddings, previous_hidden, step_idx, position, cache)
     }
 
     /// [`step`](Self::step) over a `[1, 1]` id tensor already on the device — how the greedy
@@ -4313,11 +4475,17 @@ impl Qwen35Mtp {
         position: i32,
         cache: &mut Qwen35MtpCache,
     ) -> Result<(Tensor, Tensor)> {
-        if self.layers.is_empty() {
-            return Err(Error::Msg("qwen3_5 MTP has no predictor layers".into()));
-        }
         let embeddings = self.embed_tokens.forward(ids)?.to_dtype(self.dtype)?;
         self.step_from_embeddings(&embeddings, previous_hidden, step_idx, position, cache)
+    }
+
+    /// The embeddings `[1, S, hidden]` of `ids`.
+    fn embed(&self, ids: &[i32]) -> Result<Tensor> {
+        let ids = crate::primitives::input_ids(ids, &Device::Cpu)?;
+        Ok(self
+            .embed_tokens
+            .rows(&ids, &self.device)?
+            .to_dtype(self.dtype)?)
     }
 
     /// Embedding-input twin of [`Self::step`], used when the shifted MTP input row is a fused visual
@@ -4330,6 +4498,9 @@ impl Qwen35Mtp {
         position: i32,
         cache: &mut Qwen35MtpCache,
     ) -> Result<(Tensor, Tensor)> {
+        if self.layers.is_empty() {
+            return Err(Error::Msg("qwen3_5 MTP has no predictor layers".into()));
+        }
         let (logits, hidden) = self.forward_sequence_from_embeddings(
             embeddings,
             previous_hidden,
@@ -4361,9 +4532,7 @@ impl Qwen35Mtp {
                 "qwen3_5 MTP sequence input must not be empty".into(),
             ));
         }
-        let ids: Vec<i64> = input_ids.iter().map(|&id| id as i64).collect();
-        let ids = Tensor::from_vec(ids, (1, input_ids.len()), &self.device)?;
-        let embeddings = self.embed_tokens.forward(&ids)?.to_dtype(self.dtype)?;
+        let embeddings = self.embed(input_ids)?;
         self.forward_sequence_from_embeddings(&embeddings, previous_hidden, 0, position, cache)
     }
 
@@ -4381,9 +4550,7 @@ impl Qwen35Mtp {
                 "qwen3_5 MTP sequence input must not be empty".into(),
             ));
         }
-        let ids: Vec<i64> = input_ids.iter().map(|&id| id as i64).collect();
-        let ids = Tensor::from_vec(ids, (1, input_ids.len()), &self.device)?;
-        let embeddings = self.embed_tokens.forward(&ids)?.to_dtype(self.dtype)?;
+        let embeddings = self.embed(input_ids)?;
         let (cos, sin) =
             self.rope
                 .cos_sin(input_ids.len() as i32, position, self.dtype, &self.device)?;
@@ -5218,6 +5385,13 @@ impl Qwen35Model {
         })
     }
 
+    /// Bytes of the buffers a Qwen4 static cache of `tokens` positions steps in after the prompt,
+    /// when it can roll back `max_checkpoints` of them. `0` for the others.
+    pub(crate) fn qwen4_fixed_bytes(&self, tokens: usize, max_checkpoints: usize) -> u64 {
+        self.qwen4_size(tokens, max_checkpoints)
+            .map_or(0, |size| size.bytes())
+    }
+
     /// Bytes of one hidden row an MTP head continues ([`StepRequest::want_hidden`]): the residual
     /// streams of a Qwen4 decoder.
     pub(crate) fn mtp_row_bytes(&self) -> u64 {
@@ -5230,6 +5404,23 @@ impl Qwen35Model {
     pub(crate) fn mtp_index_bytes(&self, tokens: usize) -> u64 {
         self.cfg.qwen4.as_ref().map_or(0, |qwen4| {
             qwen4::index_bytes(qwen4, &self.cfg, self.dtype, tokens, 0)
+        })
+    }
+
+    /// The size of the buffers a Qwen4 static cache for `capacity` positions steps in, when static
+    /// caches stage device positions.
+    fn qwen4_size(&self, capacity: usize, max_checkpoints: usize) -> Option<qwen4::Size> {
+        let qwen4 = self.cfg.qwen4.as_ref()?;
+        self.device_positions_active().then(|| {
+            let attentions = self.full_attention_layers();
+            qwen4::Size::new(
+                qwen4,
+                &self.cfg,
+                self.dtype,
+                attentions,
+                capacity,
+                max_checkpoints,
+            )
         })
     }
 
@@ -5294,6 +5485,13 @@ impl Qwen35Model {
             .device_positions_active()
             .then(|| DevicePositions::new(&self.device))
             .transpose()?;
+        let qwen4 = match (
+            self.qwen4_state(),
+            self.qwen4_size(capacity, max_checkpoints),
+        ) {
+            (Some(state), Some(size)) => Some(state.with_fixed(size, &self.device)?),
+            (state, _) => state,
+        };
         Ok(Qwen35Cache {
             owner: self.visits.clone(),
             layers,
@@ -5303,19 +5501,18 @@ impl Qwen35Model {
             positions,
             paged_kv: None,
             tree_workspace: None,
-            qwen4: self.qwen4_state(),
+            qwen4,
         })
     }
 
-    /// The widest per-token working set of this model's Mixture-of-Experts dispatch in bytes
-    /// ([`SparseMoe::step_bytes_per_token`](crate::primitives::moe::SparseMoe::step_bytes_per_token)
-    /// over every MoE layer; sc-24440) — `0` for a dense model. Admission prices it per token row
-    /// on top of the dense step working set.
-    pub fn moe_step_bytes_per_token(&self) -> u64 {
+    /// The most bytes the routed experts of any layer allocate for a forward of up to `rows` token
+    /// rows ([`SparseMoe::forward_bytes`](crate::primitives::moe::SparseMoe::forward_bytes);
+    /// sc-24440) — `0` for a dense model.
+    pub(crate) fn moe_forward_bytes(&self, rows: usize) -> u64 {
         self.layers
             .iter()
             .filter_map(|l| match &l.ffn {
-                Ffn::Moe(m) => Some(m.step_bytes_per_token()),
+                Ffn::Moe(m) => Some(m.forward_bytes(rows)),
                 Ffn::Dense(_) => None,
             })
             .max()
@@ -5332,13 +5529,6 @@ impl Qwen35Model {
         keep: usize,
         head: bool,
     ) -> Option<[u64; 2]> {
-        let experts = |rows| {
-            let bytes = self.layers.iter().filter_map(|l| match &l.ffn {
-                Ffn::Moe(m) => Some(m.forward_bytes(rows)),
-                Ffn::Dense(_) => None,
-            });
-            bytes.max().unwrap_or(0)
-        };
         qwen4::request_bytes(
             &self.cfg,
             self.cfg.qwen4.as_ref()?,
@@ -5346,7 +5536,7 @@ impl Qwen35Model {
             [prompt, positions, keep],
             u64::try_from(self.recurrent_state_bytes(1 + keep)).ok()?,
             head,
-            experts,
+            |rows| self.moe_forward_bytes(rows),
         )
     }
 
@@ -5423,9 +5613,6 @@ impl Qwen35Model {
     /// [`candle_quant_kernels::DECODE_ATTN_MAX_HEAD_DIM`] and must compile on the device
     /// (`decode_attention_dtype`, `decode_attention_head_dim`, `decode_attention_unavailable`).
     pub fn device_positions_support(&self) -> std::result::Result<(), &'static str> {
-        if self.qwen4.is_some() {
-            return Err(qwen4::HOST_LOOKUP);
-        }
         if !candle_quant_kernels::decode_attention::served_dtype(self.dtype) {
             return Err("decode_attention_dtype");
         }
@@ -5534,12 +5721,7 @@ impl Qwen35Model {
         }
         let h = self.embed_tokens.forward(input_ids)?.to_dtype(self.dtype)?;
         let s = h.dim(1)?;
-        if s <= MAX_DEVICE_STEP_TOKENS
-            && cache.offset() > 0
-            && cache.positions.is_some()
-            && offset == cache.offset() + cache.rope_delta()
-            && !crate::primitives::in_prefill()
-        {
+        if cache.steps_on_device(s, offset) {
             cache.stage_positions()?;
             cache.begin_forward(s)?;
             let Qwen35Cache {
@@ -5600,13 +5782,16 @@ impl Qwen35Model {
             ..
         } = cache;
         let state = state.as_mut().ok_or_else(DecoderLayer::mismatch)?;
+        state.settle()?;
         let (mut mixed, mut rows) = (Vec::new(), Vec::new());
         let (total, mut at) = (ids.len(), 0);
         for ids in ids.chunks(qwen4::PREFILL_CHUNK) {
             if at > 0 {
                 check_canceled()?;
             }
+            let timed = part("embedding and RoPE tables", &self.device);
             let (embeds, cos, sin) = input(at, ids.len())?;
+            drop(timed);
             let mut step = qwen4.step(vec![&mut *state], &[ids], keep, self.dtype, &self.device)?;
             let mut h = qwen4::widen(&embeds, qwen4.streams)?;
             let mut taps = match kept {
@@ -5624,11 +5809,7 @@ impl Qwen35Model {
                     paged = paged_kv.as_mut().map(|kv| (kv, attn_idx));
                     attn_idx += 1;
                 }
-                // A block draft's rows of a layer are what the next one reads of its streams.
-                let mut tap = |x: &Tensor| match (&mut taps, i.checked_sub(1)) {
-                    (Some(taps), Some(layer)) => taps.take(layer, x),
-                    _ => Ok(()),
-                };
+                let mut tap = |x: &Tensor| take_input(&mut taps, i, x);
                 check(&h)?;
                 h = self.layers[physical]
                     .forward_streams_one(&h, &cos, &sin, slot, paged, &mut step, &mut tap)?;
@@ -5648,9 +5829,85 @@ impl Qwen35Model {
         Ok((Tensor::cat(&mixed, 1)?, rows))
     }
 
-    /// [`streams_hidden`](Self::streams_hidden) over token ids `[1, S]`. The lookup table is read
-    /// on the host: a caller that has the ids there stages them ([`Qwen35Cache::set_prompt_ids`]),
-    /// and a step that sampled on the device waits for its tokens here.
+    /// Prepare `cache` for a step of the tokens `ids` after its own ([`qwen4::Decoder::stage`]).
+    fn stage_streams(
+        &self,
+        qwen4: &qwen4::Decoder,
+        cache: &mut Qwen35Cache,
+        ids: &[u32],
+    ) -> Result<()> {
+        cache.stage_positions()?;
+        let state = cache.qwen4.as_mut().ok_or_else(DecoderLayer::mismatch)?;
+        let embed = |ids: &[u32]| {
+            let _timed = part("token embeddings", &self.device);
+            self.embed_host_ids(ids, 1)
+        };
+        qwen4.stage(state, ids, embed, self.dtype, &self.device)
+    }
+
+    /// [`streams_hidden`](Self::streams_hidden) of a step [`stage_streams`](Self::stage_streams)
+    /// prepared: it reads nothing of the host and keeps no tensor it makes.
+    fn streams_hidden_staged(
+        &self,
+        qwen4: &qwen4::Decoder,
+        input_ids: &Tensor,
+        cache: &mut Qwen35Cache,
+        check: &mut dyn FnMut(&Tensor) -> Result<()>,
+        kept: KeptRows<'_>,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let s = input_ids.dim(1)?;
+        cache.begin_forward(s)?;
+        let Qwen35Cache {
+            layers,
+            positions: Some(positions),
+            qwen4: Some(state),
+            ..
+        } = cache
+        else {
+            return Err(DecoderLayer::mismatch());
+        };
+        let fixed = state.staged(s).ok_or_else(|| state.not_staged(s))?;
+        let timed = part("RoPE tables", &self.device);
+        let (cos, sin) = self
+            .device_rope
+            .cos_sin(&positions.rope_positions(s)?, self.dtype)?;
+        let mut h = qwen4::widen(&fixed.embeds(s)?, qwen4.streams)?;
+        drop(timed);
+        let visible = fixed.visible(s)?;
+        let mut at = [0, 0];
+        let mut taps = match kept {
+            KeptRows::Taps(layers, keep) => Some(Taps::new(layers, keep)),
+            _ => None,
+        };
+        for (i, (&physical, slot)) in self.visits.iter().zip(layers.iter_mut()).enumerate() {
+            let mut tap = |x: &Tensor| take_input(&mut taps, i, x);
+            check(&h)?;
+            h = self.layers[physical].forward_streams_at(
+                &h,
+                &cos,
+                &sin,
+                slot,
+                positions,
+                fixed,
+                visible.as_ref(),
+                &mut at,
+                &mut tap,
+            )?;
+            check(&h)?;
+        }
+        let mixed = qwen4.mixer.mix(&h)?;
+        state.advance(s)?;
+        let rows = match (kept, taps) {
+            (KeptRows::Streams, _) => Some(h),
+            (_, taps) => taps.map(|t| t.finish(self.layers.len())).transpose()?,
+        };
+        Ok((mixed, rows))
+    }
+
+    /// The decoder pass over token ids `[1, S]`. The lookup table is read on the host: a caller that
+    /// has the ids there stages them ([`Qwen35Cache::set_prompt_ids`]), and a step that sampled on
+    /// the device waits for its tokens here, unless the step was prepared already
+    /// ([`StepModel::stage_step`]).
     fn streams_hidden_from_ids(
         &self,
         qwen4: &qwen4::Decoder,
@@ -5667,16 +5924,27 @@ impl Qwen35Model {
             ));
         }
         let staged = cache.qwen4.as_mut().and_then(|q| q.take_staged_ids(s));
+        let on_device = cache.steps_on_device(s, offset);
+        let prepared = cache.qwen4.as_ref().is_some_and(|q| q.staged(s).is_some());
+        if on_device && staged.is_none() && prepared {
+            return self.streams_hidden_staged(qwen4, input_ids, cache, check, kept);
+        }
         let ids = match staged {
             Some(ids) => ids,
-            None => host_ids(input_ids)?,
+            None => {
+                let _timed = part("read of the sampled id", &self.device);
+                host_ids(input_ids)?
+            }
         };
+        if on_device {
+            self.stage_streams(qwen4, cache, &ids)?;
+            return self.streams_hidden_staged(qwen4, input_ids, cache, check, kept);
+        }
         let input = |at: usize, n: usize| {
             let (cos, sin) =
                 self.rope
                     .cos_sin(n as i32, offset + at as i32, self.dtype, &self.device)?;
-            let embeds = self.embed_input_ids(&input_ids.narrow(1, at, n)?)?;
-            Ok((embeds, cos, sin))
+            Ok((self.embed_host_ids(&ids[at..at + n], 1)?, cos, sin))
         };
         self.streams_hidden(qwen4, &ids, cache, check, &input, kept)
     }
@@ -5811,6 +6079,7 @@ impl Qwen35Model {
 
     /// Shared `lm_head` projection over already normalized hidden states.
     fn project_normalized(&self, h: &Tensor) -> Result<Tensor> {
+        let _timed = part("LM head", &self.device);
         self.lm_head
             .as_ref()
             .ok_or_else(|| {
@@ -6029,7 +6298,6 @@ impl Qwen35Model {
         let rd = self.rope.dim();
         let cos = cos.reshape((b, s, rd))?;
         let sin = sin.reshape((b, s, rd))?;
-        let mut h = self.embed_tokens.forward(input_ids)?.to_dtype(self.dtype)?;
         let keep = caches.iter().map(|c| c.max_checkpoints).max().unwrap_or(0);
         let (mut slots, mut paged, mut states) = (Vec::new(), Vec::new(), Vec::new());
         for cache in caches.iter_mut() {
@@ -6037,9 +6305,8 @@ impl Qwen35Model {
             paged.extend(&mut cache.paged_kv);
             states.extend(&mut cache.qwen4);
         }
-        let mut step = match &self.qwen4 {
+        let (mut h, mut step) = match &self.qwen4 {
             Some(qwen4) => {
-                h = qwen4::widen(&h, qwen4.streams)?;
                 // Every slot gives its ids up, also when another has none: kept ones would be taken
                 // for those of its next forward.
                 let staged = states.iter_mut().map(|state| state.take_staged_ids(s));
@@ -6048,10 +6315,12 @@ impl Qwen35Model {
                     Some(ids) => ids.concat(),
                     None => host_ids(input_ids)?,
                 };
+                let h = qwen4::widen(&self.embed_host_ids(&ids, b)?, qwen4.streams)?;
                 let ids = ids.chunks(s).collect::<Vec<_>>();
-                Some(qwen4.step(states, &ids, keep, self.dtype, &self.device)?)
+                let step = qwen4.step(states, &ids, keep, self.dtype, &self.device)?;
+                (h, Some(step))
             }
-            None => None,
+            None => (self.embed_input_ids(input_ids)?, None),
         };
         let mut attn_idx = 0usize;
         for (i, &physical) in self.visits.iter().enumerate() {
@@ -6597,6 +6866,7 @@ impl Qwen35Model {
             cache.capture_boundaries(&abs);
         }
         let _prefill = crate::primitives::prefill_scope(request.prefill);
+        let _timed = crate::decode::step_profile::step(request.len()?, &self.device);
         let run = (|| -> Result<(Tensor, Option<Tensor>)> {
             Ok(match (request.scope, request.want_hidden, taps) {
                 (scope, true, Some((layers, keep))) => {
@@ -6634,6 +6904,14 @@ impl Qwen35Model {
     /// ([`Self::splice_image_features`]).
     pub fn embed_input_ids(&self, input_ids: &Tensor) -> Result<Tensor> {
         Ok(self.embed_tokens.forward(input_ids)?.to_dtype(self.dtype)?)
+    }
+
+    /// [`embed_input_ids`](Self::embed_input_ids) of `batch` equally long rows of ids that are on the
+    /// host.
+    fn embed_host_ids(&self, ids: &[u32], batch: usize) -> Result<Tensor> {
+        let ids = Tensor::from_slice(ids, (batch, ids.len() / batch), &Device::Cpu)?;
+        let rows = self.embed_tokens.rows(&ids, &self.device)?;
+        Ok(rows.to_dtype(self.dtype)?)
     }
 
     /// Replace the `image_token_id` rows of `embeds` `[1, S, hidden]` with `image_features`
@@ -7289,6 +7567,7 @@ impl Qwen35Model {
                     )?;
                     Mixer::Delta(GatedDeltaNet {
                         f32_gate: cfg.f32_output_gate(),
+                        round_once: cfg.round_once(),
                         in_proj,
                         conv_weight,
                         a_log: dense_weight(w, &lp("linear_attn.A_log"), gate_dtype)?,
@@ -7340,6 +7619,7 @@ impl Qwen35Model {
                         groups,
                         scale: (cfg.head_dim as f32).powf(-0.5),
                         eps,
+                        round_once: cfg.round_once(),
                     })
                 };
                 let ffn = build_ffn(horiz_ctx, &join(&format!("layers.{i}.")), &proj_q, true)?;
@@ -7559,6 +7839,17 @@ impl StepModel for Qwen35Model {
         self.cfg.vocab_size as usize
     }
 
+    fn stage_step(&self, cache: &mut Qwen35Cache, tokens: &StepTokens<'_>) -> Result<()> {
+        let Some(qwen4) = &self.qwen4 else {
+            return cache.stage_positions();
+        };
+        let ids = match tokens {
+            StepTokens::Host(ids) => ids.iter().map(|&id| id as u32).collect(),
+            StepTokens::Device(ids) => host_ids(ids)?,
+        };
+        self.stage_streams(qwen4, cache, &ids)
+    }
+
     fn forward_step(
         &self,
         cache: &mut Qwen35Cache,
@@ -7698,6 +7989,14 @@ impl<'a> Taps<'a> {
     }
 }
 
+/// A block draft's rows of a Qwen4 layer are what the next layer `i` reads of its streams, `x`.
+fn take_input(taps: &mut Option<Taps<'_>>, i: usize, x: &Tensor) -> Result<()> {
+    match (taps, i.checked_sub(1)) {
+        (Some(taps), Some(layer)) => taps.take(layer, x),
+        _ => Ok(()),
+    }
+}
+
 impl crate::decode::Decode for Qwen35Model {
     fn make_cache(&self) -> Box<dyn KvCache> {
         Box::new(self.new_cache())
@@ -7812,8 +8111,10 @@ pub(crate) mod tests {
     /// step lengths, with zeros and large magnitudes in the inputs.
     #[cfg(feature = "cuda")]
     #[test]
-    fn fused_gdn_prep_matches_the_op_chains_bit_for_bit() {
-        use crate::primitives::gated_delta::{causal_depthwise_conv_traced, with_unfused_prep};
+    pub(crate) fn fused_gdn_prep_matches_the_op_chains_bit_for_bit() {
+        use crate::primitives::gated_delta::{
+            causal_depthwise_conv_traced, sensenova_depthwise_conv, with_unfused_prep,
+        };
         let Ok(device) = crate::device::new_cuda_for_test() else {
             eprintln!("skipped: no CUDA device");
             return;
@@ -7862,29 +8163,47 @@ pub(crate) mod tests {
                 .map(f32::to_bits)
                 .collect()
         };
-        let (b, hk, hv, dv, kk) = (1usize, 2usize, 6usize, 32usize, 4usize);
-        for dk in [64usize, 128] {
+        let (b, hk, hv, dv) = (1usize, 2usize, 6usize, 32usize);
+        // `wide`: the decoders that keep this math in f32, Qwen4 among them with its ten taps.
+        for (dk, kk, wide) in [
+            (64usize, 4usize, false),
+            (128, 4, false),
+            (64, 4, true),
+            (128, 10, true),
+        ] {
+            let causal = if wide {
+                sensenova_depthwise_conv
+            } else {
+                causal_depthwise_conv_traced
+            };
+            let chain = |t: &Tensor| match wide {
+                true => t.to_dtype(DType::F32).unwrap(),
+                false => t.clone(),
+            };
             let c = 2 * hk * dk + hv * dv;
             let q_scale = (dk as f64).powf(-0.5);
             for s in [1usize, 4, 9] {
                 let x = bf(sample(b * s * c, 2.0), &[b, s, c]);
                 let state = bf(sample(b * (kk - 1) * c, 2.0), &[b, kk - 1, c]);
                 let w = bf(sample(c * kk, 0.6), &[c, kk]);
-                let (fused_out, fused_trace) =
-                    causal_depthwise_conv_traced(&x, &w, &state).unwrap();
-                let (ref_out, ref_trace) =
-                    with_unfused_prep(|| causal_depthwise_conv_traced(&x, &w, &state)).unwrap();
-                assert_eq!(bits16(&fused_out), bits16(&ref_out), "conv dk {dk} s {s}");
+                let (fused_out, fused_trace) = causal(&x, &w, &state).unwrap();
+                let (ref_out, ref_trace) = with_unfused_prep(|| causal(&x, &w, &state)).unwrap();
+                assert_eq!(
+                    bits16(&fused_out),
+                    bits16(&ref_out),
+                    "conv dk {dk} s {s} wide {wide}"
+                );
                 for ti in 0..s {
                     assert_eq!(
                         bits16(&fused_trace.tail_after(ti).unwrap()),
                         bits16(&ref_trace.tail_after(ti).unwrap()),
-                        "conv tail {ti} dk {dk} s {s}"
+                        "conv tail {ti} dk {dk} s {s} wide {wide}"
                     );
                 }
 
                 let (q, k, v) =
-                    candle_quant_kernels::gdn_qkv(&ref_out, hk, dk, hv, dv, 1e-6, q_scale).unwrap();
+                    candle_quant_kernels::gdn_qkv(&ref_out, hk, dk, hv, dv, 1e-6, q_scale, wide)
+                        .unwrap();
                 let split = |at: usize, len: usize, heads: usize, d: usize| {
                     ref_out
                         .narrow(2, at, len)
@@ -7894,35 +8213,47 @@ pub(crate) mod tests {
                         .reshape((b, s, heads, d))
                         .unwrap()
                 };
-                let rq = l2norm(&split(0, hk * dk, hk, dk), 1e-6)
+                let rq = l2norm(&chain(&split(0, hk * dk, hk, dk)), 1e-6)
                     .unwrap()
                     .affine(q_scale, 0.0)
                     .unwrap()
                     .to_dtype(DType::F32)
                     .unwrap();
-                let rk = l2norm(&split(hk * dk, hk * dk, hk, dk), 1e-6)
+                let rk = l2norm(&chain(&split(hk * dk, hk * dk, hk, dk)), 1e-6)
                     .unwrap()
                     .to_dtype(DType::F32)
                     .unwrap();
                 let rv = split(2 * hk * dk, hv * dv, hv, dv)
                     .to_dtype(DType::F32)
                     .unwrap();
-                assert_eq!(bits32(&q), bits32(&rq), "q dk {dk} s {s}");
-                assert_eq!(bits32(&k), bits32(&rk), "k dk {dk} s {s}");
-                assert_eq!(bits32(&v), bits32(&rv), "v dk {dk} s {s}");
+                assert_eq!(bits32(&q), bits32(&rq), "q dk {dk} s {s} wide {wide}");
+                assert_eq!(bits32(&k), bits32(&rk), "k dk {dk} s {s} wide {wide}");
+                assert_eq!(bits32(&v), bits32(&rv), "v dk {dk} s {s} wide {wide}");
 
                 let a = bf(sample(b * s * hv, 6.0), &[b, s, hv]);
                 let bb = bf(sample(b * s * hv, 6.0), &[b, s, hv]);
                 let a_log = bf(sample(hv, 1.5), &[hv]);
                 let dt_bias = bf(sample(hv, 2.0), &[hv]);
-                let (g, beta) = candle_quant_kernels::gdn_gates(&a, &bb, &a_log, &dt_bias).unwrap();
-                let rg = compute_g(&a, &a_log, &dt_bias)
+                let rg = compute_g(&chain(&a), &a_log, &dt_bias)
                     .unwrap()
                     .to_dtype(DType::F32)
                     .unwrap();
-                let rbeta = sigmoid(&bb).unwrap().to_dtype(DType::F32).unwrap();
-                assert_eq!(bits32(&g), bits32(&rg), "g dk {dk} s {s}");
-                assert_eq!(bits32(&beta), bits32(&rbeta), "beta dk {dk} s {s}");
+                for round_once in [false, true] {
+                    let (g, beta) = candle_quant_kernels::gdn_gates(
+                        &a, &bb, &a_log, &dt_bias, wide, round_once,
+                    )
+                    .unwrap();
+                    let rbeta = gate_sigmoid(&bb, round_once)
+                        .unwrap()
+                        .to_dtype(DType::F32)
+                        .unwrap();
+                    assert_eq!(bits32(&g), bits32(&rg), "g dk {dk} s {s} wide {wide}");
+                    assert_eq!(
+                        bits32(&beta),
+                        bits32(&rbeta),
+                        "beta dk {dk} s {s} wide {wide} rounded once {round_once}"
+                    );
+                }
             }
         }
     }
@@ -8655,6 +8986,7 @@ pub(crate) mod tests {
         let proj = |k: &str, dims: &[usize]| Projection::load(mk(k, dims), None).unwrap();
         let layer = GatedDeltaNet {
             f32_gate: None,
+            round_once: false,
             in_proj: DeltaInProj::Paired {
                 qkvz: HorizGroup::from_separate([
                     proj("in_proj_qkv", &[conv_dim, h]),

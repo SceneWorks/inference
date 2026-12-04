@@ -13,11 +13,19 @@
 //!   proposal, verification, rollback, and synchronization costs (`total_ns / committed_tokens`),
 //!   skipping per-shape warm-up steps ([`SHAPE_WARMUP_STEPS`]) and filtering host stalls
 //!   ([`STALL_STEP_FACTOR`](super::STALL_STEP_FACTOR)), while keeping MLX's pipelined-plain guard ([`PlainDecode::MlxPipelined`]).
+//! * **Depth from the steps it ran**: a step's first drafts do not depend on how many follow, so the
+//!   steps run at a depth also say what each shallower one would have accepted; with that depth's
+//!   measured cost they say which is faster (SW-7386). A shallower depth is measured before it
+//!   replaces one that gains, and that one is tried again before drafting stops.
 //! * **Bounded adaptation without oscillation**: resizes proposal depth within advertised and
 //!   provisioned bounds (`1..=max_depth`), switches proposers via bounded probing
 //!   ([`ADAPTIVE_PROBE_STEPS`]) with improvement hysteresis ([`ADAPTIVE_SWITCH_IMPROVEMENT_MARGIN`]),
 //!   enforces cooldown ([`ADAPTIVE_COOLDOWN_VERIFIES`]), caps total depth changes and switches per
 //!   request, remembers ruled-out arms, and caps regressed depth growth so oscillation cannot occur.
+//! * **Pausing, not giving up**: a proposer that loses to plain decoding pauses drafting (SW-7386).
+//!   While the request decodes plain, prompt lookup is judged on what it would have proposed, and a
+//!   proposer that runs a model is tried for a few steps at a time, the more rarely the more it
+//!   loses; either drafts again once it gains.
 //! * **Authoritative explicit controls**: explicit `off` and `{proposer, depth}` never resize,
 //!   probe, switch, or demote, while still producing a structured [`AdaptiveSpeculativeReport`].
 
@@ -25,7 +33,8 @@ use super::{
     demotion_threshold, ngram_propose, DemotionBasis, MonitorDecision, PlainDecode, ProposerKind,
     Stretch, TimedStep, ACCEPTANCE_PROBE_VERIFIES, AUTO_BLOCK_DRAFT_NOT_ADMITTED, CLEAR_LOSS_GAIN,
     CLEAR_LOSS_MAX_TIMED_STEPS, CLEAR_LOSS_MIN_TIMED_STEPS, MEASURED_GAIN_MARGIN,
-    MIN_TIMED_WINDOW_STEPS, PLAIN_PROBE_MAX_STEPS, PLAIN_PROBE_STEPS, SHAPE_WARMUP_STEPS,
+    MIN_TIMED_WINDOW_STEPS, PLAIN_PROBE_MAX_STEPS, PLAIN_PROBE_STEPS, PROMPT_LOOKUP_DEMOTE_BELOW,
+    PROMPT_LOOKUP_MAX_NGRAM, SHAPE_WARMUP_STEPS,
 };
 
 /// Fallback named when `auto`'s compatible draft model did not fit this request's memory and
@@ -58,11 +67,45 @@ pub const ADAPTIVE_GROW_ACCEPTANCE_RATIO: f64 = 0.75;
 /// `prompt_lookup`, this prevents growing depth when matches only partially fill the current depth.
 pub const ADAPTIVE_GROW_FILL_RATIO: f64 = 0.80;
 
-/// Acceptance ratio (`accepted / proposed`) below which depth shrinks (when `accepted > 0`).
+/// Acceptance ratio (`accepted / proposed`) below which a depth that gains is compared with
+/// shallower ones (when `accepted > 0`).
 pub const ADAPTIVE_SHRINK_ACCEPTANCE_RATIO: f64 = 0.35;
 
+/// The most steps at the active depth that judge it: eight windows' worth, the newest. More would
+/// hold on to a proposer that stopped gaining for longer; fewer give up more of those whose
+/// acceptance is lumpy.
+const DEPTH_STEPS: usize = 8 * ACCEPTANCE_PROBE_VERIFIES as usize;
+
+/// Plain-step times kept, the newest.
+const PLAIN_STEPS: usize = ACCEPTANCE_PROBE_VERIFIES as usize;
+
+/// What a paused proposer must gain over plain decoding to draft again.
+const RESUME_GAIN: f64 = 1.05;
+
+/// Plain tokens before the first try of a paused proposer that runs a model.
+const FIRST_ATTEMPT_WAIT_TOKENS: u32 = 48;
+
+/// Verify steps of one such try, and those after which it ends where nothing was accepted.
+const ATTEMPT_STEPS: usize = 8;
+const ATTEMPT_DRY_STEPS: usize = 2;
+
+/// The share of a pause's plain decoding its tries may cost: a try that lost `n` plain steps is
+/// followed by `n` over this many plain tokens, within the bounds, before the next one.
+const ATTEMPT_LOSS_SHARE: f64 = 0.03;
+const ATTEMPT_WAIT_TOKENS: (f64, f64) = (32.0, 512.0);
+
+/// The imagined steps whose gain together decides that prompt lookup drafts again: the fewer at
+/// first, twice as many after each time it resumed and lost, up to the most.
+const LOOKUP_WATCH_STEPS: usize = 8;
+const LOOKUP_WATCH_MAX_STEPS: usize = 64;
+
+/// How many standard errors below their mean those steps must still gain: one lucky match in a few
+/// steps is not a text lookup can continue.
+const LOOKUP_RESUME_Z: f64 = 1.3;
+
 /// Relative reduction in `ns / committed_token` an alternate proposer probe must achieve over
-/// the incumbent to commit a mid-request switch (8% hysteresis margin).
+/// the incumbent to commit a mid-request switch, and a shallower depth over a depth that gains to
+/// replace it (8% hysteresis margin).
 pub const ADAPTIVE_SWITCH_IMPROVEMENT_MARGIN: f64 = 0.08;
 
 /// Relative increase in `tokens / verify` required on an untimed run for an alternate proposer
@@ -93,12 +136,12 @@ pub const ADAPTIVE_LOOKUP_DRY_STEPS: u32 = 4;
 /// stays O(1) bounded even on long prompts.
 pub const NGRAM_PEEK_WINDOW_TOKENS: usize = 2048;
 
-/// Maximum tokens buffered while an inactive `mtp` proposer waits for a switch-back before the
-/// engine retires it to keep catch-up memory bounded.
+/// Most tokens of hidden rows an engine keeps for an `mtp` or block-draft proposer that is not
+/// drafting: it catches the proposer up on them then, which bounds their memory.
 pub const MAX_MTP_CATCHUP_TOKENS: usize = 128;
 
-/// Maximum tokens committed while an inactive `draft_model` proposer shadows decode before the
-/// engine retires it to bound inactive draft forward work.
+/// Most tokens a `draft_model` that is not drafting falls behind by: the engine catches it up on
+/// them then, which bounds the width of that forward.
 pub const MAX_DRAFT_CATCHUP_TOKENS: usize = 256;
 
 /// Path-normalized tree acceptance ratio (`accepted / (tree_steps * depth)`) below which a
@@ -510,11 +553,14 @@ pub enum AdaptiveEventKind {
     Selected,
     /// `auto` stayed on plain decoding (reason names why).
     StayedPlain,
-    /// Bounded probe of an alternate proposer started.
+    /// Bounded probe of an alternate proposer started, or a short try of the paused one (from
+    /// `none`).
     ProbeStarted,
     /// Alternate proposer probe beat incumbent (or incumbent failed); switched active proposer.
+    /// From `none`: the paused proposer gains again, and drafting resumed.
     ProposerSwitched,
-    /// Alternate proposer probe did not beat incumbent; reverted and ruled out alternate.
+    /// Alternate proposer probe did not beat incumbent; reverted and ruled out alternate. To
+    /// `none`: a try of the paused proposer did not gain, and the pause goes on.
     ProbeReverted,
     /// Proposal depth increased within advertised limits.
     DepthIncreased,
@@ -526,7 +572,8 @@ pub enum AdaptiveEventKind {
     TreeDecreased,
     /// Tree verification disabled mid-request back to linear verification (SW-7354).
     TreeDisabled,
-    /// Demoted / fell back to plain decoding.
+    /// The proposer lost to plain decoding: drafting is paused, until a
+    /// [`ProposerSwitched`](Self::ProposerSwitched) from `none` if one follows.
     FallbackToPlain,
 }
 
@@ -588,11 +635,12 @@ pub struct AdaptiveSpeculativeReport {
     pub final_depth: u32,
     /// Number of mid-request depth changes.
     pub depth_changes: u32,
-    /// Number of mid-request proposer switches (including fallback to plain).
+    /// Number of mid-request proposer switches (including every pause and every return from one).
     pub proposer_switches: u32,
     /// Ordered decision trail for every selection, probe, resize, switch, and fallback.
     pub events: Vec<AdaptiveSpeculativeEvent>,
-    /// Reason why the request ran plain or fell back to plain, if applicable.
+    /// Why the request ran plain, or why it ended in a pause of its proposer. `None` where it
+    /// ended drafting.
     pub plain_reason: Option<String>,
     /// Aggregate cost summary across measured steps, if timed.
     pub cost: Option<AdaptiveCostSummary>,
@@ -748,8 +796,12 @@ pub struct AdaptiveStepPlan {
     pub tree_rows: u32,
     /// `true` while collecting initial plain-step baseline timings.
     pub probing_plain: bool,
-    /// `true` once permanently demoted to plain decode.
+    /// `true` where the request decodes plain from start to end.
     pub demoted_to_plain: bool,
+    /// `true` while drafting is paused: a plain step, after which the engine calls
+    /// [`observe_plain`](AdaptiveSpeculativeController::observe_plain). The proposer's state is
+    /// still needed ([`may_run`](AdaptiveSpeculativeController::may_run)).
+    pub paused: bool,
 }
 
 /// Action returned by [`AdaptiveSpeculativeController::observe_step`].
@@ -767,7 +819,8 @@ pub enum AdaptiveAction {
         to: ProposerKind,
         depth: u32,
     },
-    /// Permanently demote to plain decoding (triggers MLX pipelined handoff when applicable).
+    /// Pause drafting: the next steps decode plain (on MLX through the pipelined loop where it
+    /// applies) until [`AdaptiveStepPlan::paused`] ends.
     DemoteToPlain,
 }
 
@@ -787,6 +840,48 @@ struct ProbeState {
     switch_overhead_ns: u64,
 }
 
+/// A shallower depth whose step cost is being measured (SW-7386).
+#[derive(Clone, Debug)]
+struct DepthTrial {
+    /// The depth it would replace, and what that depth's steps did.
+    from: u32,
+    from_steps: Vec<TimedStep>,
+    /// Whether `from` had passed a window.
+    from_gained: bool,
+    /// The window `from` lost, or `None` where it still gains and the trial only looks for more.
+    loss: Option<MonitorDecision>,
+    steps: u32,
+}
+
+/// Drafting stopped because it lost (SW-7386): the request decodes plain, and drafts again where
+/// the text has become predictable. Prompt lookup shows that without drafting — what it would have
+/// proposed is compared with the tokens that arrive. A proposer that runs a model has to try.
+#[derive(Clone, Debug)]
+struct Pause {
+    /// Generated tokens when it began.
+    at: u64,
+    /// The model's proposer to try again, where the request has one.
+    retry: Option<ProposerKind>,
+    /// Plain tokens before the next try.
+    wait: u32,
+    attempt: Option<Attempt>,
+    /// Tries since the pause began that did not gain.
+    failed: u32,
+    /// What lookup would propose, and the history length it stands at.
+    guess: Option<(usize, Vec<i32>)>,
+    /// What the newest steps lookup did not make would have committed.
+    guessed: Vec<TimedStep>,
+}
+
+/// A short try of a paused proposer, one step at a time.
+#[derive(Clone, Debug, Default)]
+struct Attempt {
+    steps: Vec<TimedStep>,
+    accepted: u64,
+    /// What the steps cost, the proposer's catch-up included.
+    ns: u64,
+}
+
 /// Backend-neutral adaptive speculative controller shared by MLX and Candle (SW-7237).
 #[derive(Clone, Debug)]
 pub struct AdaptiveSpeculativeController {
@@ -798,7 +893,8 @@ pub struct AdaptiveSpeculativeController {
     /// Subset of `candidates` that the engine can actually execute mid-request (e.g. primary +
     /// optional `PromptLookup` + `None`).
     switchable: Vec<ProposerKind>,
-    /// Proposers that lost a probe, were retired, or failed a window and must not be re-entered.
+    /// Proposers that lost a probe or failed a window, which no probe or switch enters again. The
+    /// one a pause ends with still drafts.
     ruled_out: Vec<ProposerKind>,
     /// Per-proposer dynamic max depth cap (reduced if growing past a depth regressed cost).
     depth_caps: Vec<(ProposerKind, u32)>,
@@ -844,6 +940,26 @@ pub struct AdaptiveSpeculativeController {
     incumbent_tokens_per_verify: f64,
     incumbent_accept_ratio: Option<f64>,
     prev_depth_baseline: Option<(ProposerKind, u32, f64)>,
+
+    /// What the newest steps at the active depth committed and cost ([`DEPTH_STEPS`] at most; on a timed run only steps whose shape is warm).
+    depth_steps: Vec<TimedStep>,
+    /// The newest warm timings of a step, by proposer, tree budget and drafts on its path.
+    step_ns: Vec<(ProposerKind, u32, u32, Vec<u64>)>,
+    depth_trial: Option<DepthTrial>,
+    /// Whether the active depth has passed a window.
+    depth_gained: bool,
+    /// The depth that gained and that the active one replaced: tried again before drafting stops.
+    reduced_from: Option<u32>,
+    /// Losing windows in a row that were clear losses, each on its own.
+    clear_streak: u32,
+    /// Drafting stopped because it lost, until the text looks predictable again.
+    pause: Option<Pause>,
+    /// Depth changes and proposer switches when drafting last resumed: the caps count from there.
+    resumed_with: (u32, u32),
+    /// Imagined steps that decide whether lookup drafts again ([`LOOKUP_WATCH_STEPS`] at first).
+    lookup_watch: usize,
+    /// What lookup committed and cost, in plain steps, since it resumed.
+    resumed_lookup: Option<(u64, f64)>,
 
     active_probe: Option<ProbeState>,
     lookup_match_streak: u32,
@@ -956,6 +1072,16 @@ impl AdaptiveSpeculativeController {
                 incumbent_tokens_per_verify: 1.0,
                 incumbent_accept_ratio: None,
                 prev_depth_baseline: None,
+                depth_steps: Vec::new(),
+                step_ns: Vec::new(),
+                depth_trial: None,
+                depth_gained: false,
+                reduced_from: None,
+                clear_streak: 0,
+                pause: None,
+                resumed_with: (0, 0),
+                lookup_watch: LOOKUP_WATCH_STEPS,
+                resumed_lookup: None,
                 active_probe: None,
                 lookup_match_streak: 0,
                 last_lookup_peek_len: 0,
@@ -1047,6 +1173,16 @@ impl AdaptiveSpeculativeController {
                 incumbent_tokens_per_verify: 1.0,
                 incumbent_accept_ratio: None,
                 prev_depth_baseline: None,
+                depth_steps: Vec::new(),
+                step_ns: Vec::new(),
+                depth_trial: None,
+                depth_gained: false,
+                reduced_from: None,
+                clear_streak: 0,
+                pause: None,
+                resumed_with: (0, 0),
+                lookup_watch: LOOKUP_WATCH_STEPS,
+                resumed_lookup: None,
                 active_probe: None,
                 lookup_match_streak: 0,
                 last_lookup_peek_len: 0,
@@ -1126,6 +1262,16 @@ impl AdaptiveSpeculativeController {
             incumbent_tokens_per_verify: 1.0,
             incumbent_accept_ratio: None,
             prev_depth_baseline: None,
+            depth_steps: Vec::new(),
+            step_ns: Vec::new(),
+            depth_trial: None,
+            depth_gained: false,
+            reduced_from: None,
+            clear_streak: 0,
+            pause: None,
+            resumed_with: (0, 0),
+            lookup_watch: LOOKUP_WATCH_STEPS,
+            resumed_lookup: None,
             active_probe: None,
             lookup_match_streak: 0,
             last_lookup_peek_len: 0,
@@ -1226,19 +1372,16 @@ impl AdaptiveSpeculativeController {
 
     /// Whether the controller can still switch to `kind` later in this request.
     pub fn can_switch_to(&self, kind: ProposerKind) -> bool {
+        self.may_run(kind) && self.pause.is_none() && !self.ruled_out.contains(&kind)
+    }
+
+    /// Whether the request may still draft with `kind`, now or after a pause: the engine keeps
+    /// such a proposer's state current while another one runs, or none.
+    pub fn may_run(&self, kind: ProposerKind) -> bool {
         self.adaptive
             && !self.demoted
             && kind != ProposerKind::None
             && self.switchable.contains(&kind)
-            && !self.ruled_out.contains(&kind)
-    }
-
-    /// Mark a proposer unavailable (e.g. its catch-up buffer exceeded its memory bound while
-    /// inactive) so the controller will never attempt to switch back to it.
-    pub fn retire_proposer(&mut self, kind: ProposerKind) {
-        if kind != ProposerKind::None && !self.ruled_out.contains(&kind) {
-            self.ruled_out.push(kind);
-        }
     }
 
     /// Plan for the next decode step.
@@ -1250,6 +1393,7 @@ impl AdaptiveSpeculativeController {
                 tree_rows: 0,
                 probing_plain: false,
                 demoted_to_plain: self.demoted,
+                paused: self.pause.is_some(),
             };
         }
         if self.probing_plain() {
@@ -1259,6 +1403,7 @@ impl AdaptiveSpeculativeController {
                 tree_rows: 0,
                 probing_plain: true,
                 demoted_to_plain: false,
+                paused: false,
             };
         }
         let tree_rows = if self.active_proposer.builds_trees() {
@@ -1272,6 +1417,7 @@ impl AdaptiveSpeculativeController {
             tree_rows,
             probing_plain: false,
             demoted_to_plain: false,
+            paused: false,
         }
     }
 
@@ -1281,9 +1427,20 @@ impl AdaptiveSpeculativeController {
         self.last_monitor
     }
 
-    /// Whether the controller has permanently demoted to plain decode.
+    /// Whether the request decodes plain from start to end.
     pub fn is_demoted(&self) -> bool {
         self.demoted
+    }
+
+    /// Whether the request decodes plain now: from its start, or since drafting was paused.
+    fn is_plain(&self) -> bool {
+        self.demoted || self.pause.is_some()
+    }
+
+    /// The generated tokens at which drafting was paused, where it did not resume since
+    /// ([`DecodeReport::speculative_demoted_at`](crate::DecodeReport::speculative_demoted_at)).
+    pub fn paused_at(&self) -> Option<u64> {
+        self.pause.as_ref().map(|pause| pause.at)
     }
 
     /// Build the final [`AdaptiveSpeculativeReport`] for [`DecodeReport`](crate::DecodeReport).
@@ -1293,12 +1450,16 @@ impl AdaptiveSpeculativeController {
             candidates: self.candidates.iter().map(|c| c.proposer).collect(),
             initial_proposer: self.initial_proposer,
             initial_depth: self.initial_depth,
-            final_proposer: if self.demoted {
+            final_proposer: if self.is_plain() {
                 ProposerKind::None
             } else {
                 self.active_proposer
             },
-            final_depth: if self.demoted { 0 } else { self.active_depth },
+            final_depth: if self.is_plain() {
+                0
+            } else {
+                self.active_depth
+            },
             depth_changes: self.depth_changes,
             proposer_switches: self.proposer_switches,
             events: self.events.clone(),
@@ -1339,10 +1500,13 @@ impl AdaptiveSpeculativeController {
         let elapsed_ns =
             (self.timed && step_work_ns > 0 && seen >= SHAPE_WARMUP_STEPS).then_some(step_work_ns);
         if input.drafts == 0 {
-            self.plain_ns.extend(elapsed_ns);
+            self.note_plain_ns(elapsed_ns);
         }
         if probing_plain {
             self.probe_steps += 1;
+            return AdaptiveAction::Continue;
+        }
+        if self.pause.as_ref().is_some_and(|p| p.attempt.is_none()) {
             return AdaptiveAction::Continue;
         }
 
@@ -1368,6 +1532,24 @@ impl AdaptiveSpeculativeController {
             width: width as u64,
             ns,
         });
+
+        if let Some(ts) = timed_step {
+            self.note_step_ns(input.drafts, ts.ns);
+        }
+
+        if self.pause.is_some() {
+            return self.observe_attempt(input);
+        }
+
+        if self.active_proposer == ProposerKind::PromptLookup {
+            let cost = self
+                .step_cost(input.drafts as u32)
+                .map_or(1.0, |(cost, _)| cost);
+            if let Some((tokens, spent)) = self.resumed_lookup.as_mut() {
+                *tokens += input.committed.max(1) as u64;
+                *spent += cost;
+            }
+        }
 
         // 1. If a bounded alternate-proposer probe is in flight, drive it to completion.
         if self.active_probe.is_some() {
@@ -1410,6 +1592,24 @@ impl AdaptiveSpeculativeController {
                 self.clear_timed.push(ts);
             }
         }
+        let depth_step = if self.timed {
+            timed_step
+        } else {
+            Some(TimedStep {
+                tokens: input.committed.max(1) as u64,
+                width: width as u64,
+                ns: 0,
+            })
+        };
+        if let Some(step) = depth_step {
+            if self.depth_steps.len() == DEPTH_STEPS {
+                self.depth_steps.remove(0);
+            }
+            self.depth_steps.push(step);
+        }
+        if let Some(trial) = self.depth_trial.take() {
+            return self.step_depth_trial(trial, input.generated_tokens);
+        }
 
         // 3. Check clear-loss fast demotion / fallback before waiting for full window.
         if let Some(clear_decision) = self.clear_loss() {
@@ -1417,7 +1617,7 @@ impl AdaptiveSpeculativeController {
         }
 
         // 4. Mid-request bounded probe trigger (only when cooldown expired and switch budget allows).
-        if self.cooldown_remaining == 0 && self.proposer_switches < ADAPTIVE_MAX_SWITCHES {
+        if self.cooldown_remaining == 0 && self.switches_left() > 0 {
             if let Some(action) = self.maybe_start_probe(input.generated_tokens) {
                 return action;
             }
@@ -1476,6 +1676,7 @@ impl AdaptiveSpeculativeController {
         }
 
         self.last_monitor = Some(decision);
+        self.depth_gained |= decision.gain().is_none_or(|gain| gain >= 1.0);
 
         // Passing window: adapt tree verification width (`[16, 8, 0]`) before depth resizing so
         // branching verification overhead is shed dynamically when efficiency drops or promoted when
@@ -1496,7 +1697,7 @@ impl AdaptiveSpeculativeController {
         }
 
         // Check whether proposal depth should adapt (grow, shrink, or revert regressed growth).
-        if self.cooldown_remaining == 0 && self.depth_changes < ADAPTIVE_MAX_DEPTH_CHANGES {
+        if self.cooldown_remaining == 0 && self.depth_changes_left() > 0 {
             if let Some(action) = self.maybe_adapt_depth(
                 decision,
                 window_proposed,
@@ -1530,6 +1731,15 @@ impl AdaptiveSpeculativeController {
         }
     }
 
+    /// Keep a warm plain step's time among the newest [`PLAIN_STEPS`].
+    fn note_plain_ns(&mut self, ns: Option<u64>) {
+        let Some(ns) = ns else { return };
+        if self.plain_ns.len() == PLAIN_STEPS {
+            self.plain_ns.remove(0);
+        }
+        self.plain_ns.push(ns);
+    }
+
     fn plain_step_ns(&self) -> Option<u64> {
         (self.plain_ns.len() >= PLAIN_PROBE_STEPS as usize).then(|| {
             let mut sorted = self.plain_ns.clone();
@@ -1558,6 +1768,268 @@ impl AdaptiveSpeculativeController {
             .find(|c| c.proposer == proposer)
             .map_or(1, |c| c.recommended_depth)
             .clamp(1, cap)
+    }
+
+    /// The tree budget a step of the active proposer runs with (`0` = linear).
+    fn step_tree_rows(&self) -> u32 {
+        if self.active_proposer.builds_trees() {
+            self.active_tree_rows
+        } else {
+            0
+        }
+    }
+
+    fn note_step_ns(&mut self, drafts: usize, ns: u64) {
+        let key = (
+            self.active_proposer,
+            self.step_tree_rows(),
+            (drafts as u32).min(self.active_depth),
+        );
+        let at = match self
+            .step_ns
+            .iter()
+            .position(|(p, rows, d, _)| (*p, *rows, *d) == key)
+        {
+            Some(at) => at,
+            None => {
+                self.step_ns.push((key.0, key.1, key.2, Vec::new()));
+                self.step_ns.len() - 1
+            }
+        };
+        let timings = &mut self.step_ns[at].3;
+        if timings.len() == MIN_TIMED_WINDOW_STEPS as usize {
+            timings.remove(0);
+        }
+        timings.push(ns);
+    }
+
+    /// The measured cost of a step with `drafts` drafts, in plain steps: the median of its newest
+    /// warm timings, once there are [`PLAIN_PROBE_STEPS`].
+    fn measured_step_cost(&self, drafts: u32) -> Option<f64> {
+        self.measured_cost_of(self.active_proposer, self.step_tree_rows(), drafts)
+    }
+
+    fn measured_cost_of(&self, proposer: ProposerKind, rows: u32, drafts: u32) -> Option<f64> {
+        let plain = self.plain_step_ns().filter(|&ns| ns > 0)? as f64;
+        let timings = &self
+            .step_ns
+            .iter()
+            .find(|(p, r, d, _)| (*p, *r, *d) == (proposer, rows, drafts))?
+            .3;
+        (timings.len() >= PLAIN_PROBE_STEPS as usize).then(|| {
+            let mut sorted = timings.clone();
+            sorted.sort_unstable();
+            sorted[sorted.len() / 2] as f64 / plain
+        })
+    }
+
+    /// What a step with `drafts` drafts costs, in plain steps, and whether that is measured. A
+    /// timed request reads a draft count it has not measured off the line between the nearest ones
+    /// it has, plain decoding among them. An untimed one has only the recorded break-even
+    /// ([`demotion_threshold`]): a step that breaks even at `t` accepted drafts costs `1 + t`.
+    fn step_cost(&self, drafts: u32) -> Option<(f64, bool)> {
+        if drafts == 0 {
+            return Some((1.0, true));
+        }
+        if !self.timed {
+            return demotion_threshold(self.active_proposer, drafts, self.plain)
+                .map(|t| (1.0 + t, true));
+        }
+        if let Some(cost) = self.measured_step_cost(drafts) {
+            return Some((cost, true));
+        }
+        let measured = |d: u32| Some((d, self.measured_step_cost(d)?));
+        let (below, low) = (1..drafts).rev().find_map(measured).unwrap_or((0, 1.0));
+        let (above, high) = (drafts + 1..=self.active_depth.max(drafts)).find_map(measured)?;
+        let along = f64::from(drafts - below) / f64::from(above - below);
+        Some((low + (high - low) * along, false))
+    }
+
+    /// How much faster than plain decoding `steps` would have been at `depth`, no deeper than they
+    /// ran at, and whether every cost in that is measured. A proposer's first drafts do not depend
+    /// on how many follow, so a step accepted at `depth` what it accepted of its first `depth`
+    /// drafts: only its cost is in question, and one set of steps compares every depth.
+    fn speed_at(&self, steps: &[TimedStep], depth: u32) -> Option<(f64, bool)> {
+        let costs: Vec<_> = (0..=depth).map(|drafts| self.step_cost(drafts)).collect();
+        let (mut tokens, mut cost, mut measured) = (0, 0.0, true);
+        for step in steps {
+            let drafts = (step.width - 1).min(u64::from(depth));
+            let (step_cost, known) = costs[drafts as usize]?;
+            tokens += step.tokens.min(1 + u64::from(depth));
+            cost += step_cost;
+            measured &= known;
+        }
+        (cost > 0.0).then(|| (tokens as f64 / cost, measured))
+    }
+
+    /// Whether `steps` at `depth` would beat the plain decoding this request falls back to:
+    /// MLX's pipelined loop is faster than the plain steps this request timed, so there the
+    /// recorded break-even must hold too.
+    fn beats_plain(&self, steps: &[TimedStep], depth: u32, speed: f64) -> bool {
+        let accepted: u64 = steps
+            .iter()
+            .map(|s| s.tokens.min(1 + u64::from(depth)) - 1)
+            .sum();
+        speed > 1.0
+            && (self.plain != PlainDecode::MlxPipelined
+                || demotion_threshold(self.active_proposer, depth, self.plain)
+                    .is_none_or(|t| accepted as f64 >= t * steps.len() as f64))
+    }
+
+    /// Depth changes this request may still make beyond the one back to a depth that gained.
+    fn depth_changes_left(&self) -> u32 {
+        let spent =
+            self.depth_changes - self.resumed_with.0 + u32::from(self.reduced_from.is_some());
+        ADAPTIVE_MAX_DEPTH_CHANGES.saturating_sub(spent)
+    }
+
+    /// Proposer switches this request may still make since drafting last resumed.
+    fn switches_left(&self) -> u32 {
+        ADAPTIVE_MAX_SWITCHES.saturating_sub(self.proposer_switches - self.resumed_with.1)
+    }
+
+    /// Forget what the active depth's steps showed: the depth, the tree or the proposer changed.
+    fn reset_depth_steps(&mut self) {
+        self.depth_steps.clear();
+        self.depth_gained = false;
+        self.clear_streak = 0;
+    }
+
+    /// Run at `to` from the next step on, and record why.
+    fn move_depth(&mut self, to: u32, reason: String, generated_tokens: u64) -> AdaptiveAction {
+        let from = self.active_depth;
+        self.active_depth = to;
+        self.depth_changes += 1;
+        self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
+        self.prev_depth_baseline = None;
+        self.incumbent_accept_ratio = None;
+        self.reset_window();
+        self.reset_clear_loss();
+        self.reset_depth_steps();
+        self.events.push(AdaptiveSpeculativeEvent {
+            token_offset: generated_tokens,
+            verify_step: self.total_verifies,
+            kind: if to > from {
+                AdaptiveEventKind::DepthIncreased
+            } else {
+                AdaptiveEventKind::DepthDecreased
+            },
+            from_proposer: self.active_proposer,
+            from_depth: from,
+            to_proposer: self.active_proposer,
+            to_depth: to,
+            reason,
+        });
+        AdaptiveAction::ResizeDepth { from, to }
+    }
+
+    /// Move to a shallower depth where the active depth's own steps say it is faster: than a depth
+    /// that still gains by [`ADAPTIVE_SWITCH_IMPROVEMENT_MARGIN`], or, after a `loss`, than that
+    /// depth and plain decoding both. A depth whose cost is not measured yet is tried first
+    /// ([`DepthTrial`]).
+    fn try_shallower(
+        &mut self,
+        loss: Option<MonitorDecision>,
+        generated_tokens: u64,
+    ) -> Option<AdaptiveAction> {
+        let from = self.active_depth;
+        if self.cooldown_remaining > 0 || self.depth_steps.len() < MIN_TIMED_WINDOW_STEPS as usize {
+            return None;
+        }
+        let (here, _) = self.speed_at(&self.depth_steps, from)?;
+        let (to, speed, measured) = (1..from)
+            .filter_map(|d| {
+                let (speed, measured) = self.speed_at(&self.depth_steps, d)?;
+                Some((d, speed, measured))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))?;
+        // A move and the way back from it both count.
+        if self.depth_changes_left() < 2
+            || !self.shallower_wins(&self.depth_steps, here, to, speed, loss.is_some())
+        {
+            return None;
+        }
+        let trial = DepthTrial {
+            from,
+            from_steps: self.depth_steps.clone(),
+            from_gained: self.depth_gained,
+            loss,
+            steps: 0,
+        };
+        let reason = format!(
+            "depth {from} ran at {here:.2}x plain and {} at {speed:.2}x by the same steps ({}); \
+             shrunk depth {from} -> {to}",
+            to,
+            if measured { "measured" } else { "trying it" },
+        );
+        let action = self.move_depth(to, reason, generated_tokens);
+        if measured {
+            self.keep_shallower(&trial);
+        } else {
+            self.depth_trial = Some(trial);
+        }
+        Some(action)
+    }
+
+    fn shallower_wins(
+        &self,
+        steps: &[TimedStep],
+        here: f64,
+        to: u32,
+        speed: f64,
+        losing: bool,
+    ) -> bool {
+        if losing {
+            speed > here && self.beats_plain(steps, to, speed)
+        } else {
+            speed * (1.0 - ADAPTIVE_SWITCH_IMPROVEMENT_MARGIN) > here
+        }
+    }
+
+    /// The active depth replaces `trial.from`: for good where that never gained.
+    fn keep_shallower(&mut self, trial: &DepthTrial) {
+        if trial.from_gained {
+            self.reduced_from = Some(trial.from);
+        } else {
+            self.cap_depth_for(self.active_proposer, self.active_depth);
+        }
+    }
+
+    /// Judge a shallower depth once its cost is measured, or after a window that could not.
+    fn step_depth_trial(&mut self, mut trial: DepthTrial, generated_tokens: u64) -> AdaptiveAction {
+        let depth = self.active_depth;
+        trial.steps += 1;
+        let tried = self.speed_at(&trial.from_steps, depth);
+        let measured = tried.is_some_and(|(_, measured)| measured);
+        if !measured && trial.steps < ACCEPTANCE_PROBE_VERIFIES {
+            self.depth_trial = Some(trial);
+            return AdaptiveAction::Continue;
+        }
+        let here = self.speed_at(&trial.from_steps, trial.from);
+        if let (Some((speed, true)), Some((here, _))) = (tried, here) {
+            if self.shallower_wins(&trial.from_steps, here, depth, speed, trial.loss.is_some()) {
+                self.keep_shallower(&trial);
+                return AdaptiveAction::Continue;
+            }
+        }
+        if let Some(loss) = trial.loss {
+            self.active_depth = trial.from;
+            return self.handle_losing_decision(loss, generated_tokens, false);
+        }
+        let reason = match (tried, here) {
+            (Some((speed, true)), Some((here, _))) => format!(
+                "depth {depth} measured {speed:.2}x plain against {here:.2}x at depth {}; went back",
+                trial.from
+            ),
+            _ => format!(
+                "depth {depth} ran too few full-width steps to measure; went back to depth {}",
+                trial.from
+            ),
+        };
+        let action = self.move_depth(trial.from, reason, generated_tokens);
+        self.depth_steps = trial.from_steps;
+        self.depth_gained = trial.from_gained;
+        action
     }
 
     fn reset_window(&mut self) {
@@ -1630,6 +2102,22 @@ impl AdaptiveSpeculativeController {
         Some(decision)
     }
 
+    /// Whether steps that gain `gain` over plain decoding (measured, where there are enough) and
+    /// accept `accepted` drafts each lose to it, and on what that rests.
+    fn verdict(&self, gain: Option<f64>, accepted: f64) -> (bool, DemotionBasis) {
+        let measured_loss = gain.map(|gain| gain < 1.0 - MEASURED_GAIN_MARGIN);
+        let static_loss = demotion_threshold(self.active_proposer, self.active_depth, self.plain)
+            .is_some_and(|t| accepted < t);
+        match (self.plain, measured_loss) {
+            (PlainDecode::MlxPipelined, Some(true)) => (true, DemotionBasis::Measured),
+            (PlainDecode::MlxPipelined, measured) if static_loss || measured.is_none() => {
+                (static_loss, DemotionBasis::Static)
+            }
+            (_, Some(loss)) => (loss, DemotionBasis::Measured),
+            (_, None) => (static_loss, DemotionBasis::Static),
+        }
+    }
+
     fn evaluate_window(&mut self) -> MonitorDecision {
         self.windows += 1;
         let plain_step_ns = self.plain_step_ns();
@@ -1657,21 +2145,36 @@ impl AdaptiveSpeculativeController {
             basis: DemotionBasis::Static,
             demoted: false,
         };
-        let measured_loss = decision
+        let gain = decision
             .gain()
-            .filter(|_| stretch.steps >= MIN_TIMED_WINDOW_STEPS)
-            .map(|gain| gain < 1.0 - MEASURED_GAIN_MARGIN);
-        let threshold = demotion_threshold(self.active_proposer, self.active_depth, self.plain);
-        let static_loss = threshold
-            .is_some_and(|t| (self.window_accepted as f64) < t * f64::from(self.window_verifies));
-        (decision.demoted, decision.basis) = match (self.plain, measured_loss) {
-            (PlainDecode::MlxPipelined, Some(true)) => (true, DemotionBasis::Measured),
-            (PlainDecode::MlxPipelined, measured) if static_loss || measured.is_none() => {
-                (static_loss, DemotionBasis::Static)
-            }
-            (_, Some(loss)) => (loss, DemotionBasis::Measured),
-            (_, None) => (static_loss, DemotionBasis::Static),
+            .filter(|_| stretch.steps >= MIN_TIMED_WINDOW_STEPS);
+        (decision.demoted, decision.basis) = self.verdict(gain, decision.mean_accepted_length());
+        // Acceptance is lumpy: a window of a proposer that gains can lose. One that the steps
+        // before it make unremarkable is judged together with them; one that they do not is a
+        // change, and judged alone, and so is the second clear loss in a row.
+        let newest = if self.timed {
+            self.window_timed.len()
+        } else {
+            self.window_verifies as usize
         };
+        let before = self.depth_steps.len().saturating_sub(newest);
+        if !decision.demoted {
+            self.clear_streak = 0;
+        }
+        if decision.demoted && before > 1 {
+            let (earlier, newest) = self.depth_steps.split_at(before);
+            let changed = Stretch::of(newest).commits_fewer_than(&Stretch::of(earlier));
+            let all = Stretch::of(&self.depth_steps);
+            let all_gain = plain_step_ns
+                .filter(|_| all.ns > 0)
+                .map(|plain| (plain * all.tokens) as f64 / all.ns as f64);
+            let clear =
+                gain.is_some_and(|g| g * stretch.optimistic_tokens_factor() < CLEAR_LOSS_GAIN);
+            self.clear_streak = if clear { self.clear_streak + 1 } else { 0 };
+            decision.demoted = changed
+                || self.clear_streak >= 2
+                || self.verdict(all_gain, all.mean_tokens() - 1.0).0;
+        }
         decision
     }
 
@@ -1781,6 +2284,8 @@ impl AdaptiveSpeculativeController {
             }
             self.incumbent_tokens_per_verify = probe_tok_per_verify;
             self.prev_depth_baseline = None;
+            self.reset_depth_steps();
+            self.reduced_from = None;
             self.prev_tree_baseline = None;
             self.events.push(AdaptiveSpeculativeEvent {
                 token_offset: input.generated_tokens,
@@ -1796,29 +2301,6 @@ impl AdaptiveSpeculativeController {
         } else {
             if !self.ruled_out.contains(&probe.probe_proposer) {
                 self.ruled_out.push(probe.probe_proposer);
-            }
-            if self.ruled_out.contains(&probe.incumbent_proposer) {
-                self.demoted = true;
-                self.active_proposer = ProposerKind::None;
-                self.active_depth = 0;
-                self.active_tree_rows = 0;
-                self.proposer_switches += 1;
-                let demote_reason = format!(
-                    "{reason}; incumbent `{}` retired while probe was active; falling back to plain decode",
-                    probe.incumbent_proposer.label()
-                );
-                self.plain_reason = Some(demote_reason.clone());
-                self.events.push(AdaptiveSpeculativeEvent {
-                    token_offset: input.generated_tokens,
-                    verify_step: self.total_verifies,
-                    kind: AdaptiveEventKind::FallbackToPlain,
-                    from_proposer: probe.probe_proposer,
-                    from_depth: probe.probe_depth,
-                    to_proposer: ProposerKind::None,
-                    to_depth: 0,
-                    reason: demote_reason,
-                });
-                return AdaptiveAction::DemoteToPlain;
             }
             self.active_proposer = probe.incumbent_proposer;
             self.active_depth = probe.incumbent_depth;
@@ -2026,6 +2508,7 @@ impl AdaptiveSpeculativeController {
             let to = if from > 8 { 8.min(self.tree_cap) } else { 0 };
             if to < from {
                 self.active_tree_rows = to;
+                self.reset_depth_steps();
                 self.tree_cap = self.tree_cap.min(to);
                 self.tree_resizes += 1;
                 self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
@@ -2076,57 +2559,18 @@ impl AdaptiveSpeculativeController {
             }
         }
 
-        // When drafts are partially accepted (window_accepted > 0), loss is marginal (not severe),
-        // and we have room to shrink depth, shrink depth first before giving up on the proposer.
-        if window_accepted > 0
-            && !severe_loss
-            && self.active_depth > 1
-            && self.depth_changes < ADAPTIVE_MAX_DEPTH_CHANGES
-            && self.cooldown_remaining == 0
-        {
-            let from = self.active_depth;
-            let mal = window_accepted as f64 / f64::from(window_verifies.max(1));
-            let to = ((from / 2).max(1)).min((mal.ceil() as u32).max(1));
-            let to = to.clamp(1, from - 1);
-            self.active_depth = to;
-            self.cap_depth_for(self.active_proposer, to);
-            self.depth_changes += 1;
-            self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
-            self.prev_depth_baseline = None;
-            self.incumbent_accept_ratio = None;
-            self.reset_clear_loss();
-            // Record the window as non-demoting so `speculative_demoted_at` and
-            // `speculative_monitor.demoted` remain consistent.
-            self.last_monitor = Some(MonitorDecision {
-                demoted: false,
-                ..decision
-            });
-            let reason = match decision.gain() {
-                Some(g) => format!(
-                    "window {} measured gain {:.2}x < {:.2}x with mal {:.2}; shrunk depth {} -> {}",
-                    decision.window,
-                    g,
-                    1.0 - MEASURED_GAIN_MARGIN,
-                    mal,
-                    from,
-                    to
-                ),
-                None => format!(
-                    "window {} mal {:.2} below break-even; shrunk depth {} -> {}",
-                    decision.window, mal, from, to
-                ),
-            };
-            self.events.push(AdaptiveSpeculativeEvent {
-                token_offset: generated_tokens,
-                verify_step: self.total_verifies,
-                kind: AdaptiveEventKind::DepthDecreased,
-                from_proposer: self.active_proposer,
-                from_depth: from,
-                to_proposer: self.active_proposer,
-                to_depth: to,
-                reason,
-            });
-            return AdaptiveAction::ResizeDepth { from, to };
+        // When the loss is marginal, a shallower depth may still gain: try it before giving up on
+        // the proposer.
+        if !severe_loss {
+            if let Some(action) = self.try_shallower(Some(decision), generated_tokens) {
+                // Record the window as non-demoting so `speculative_demoted_at` and
+                // `speculative_monitor.demoted` remain consistent.
+                self.last_monitor = Some(MonitorDecision {
+                    demoted: false,
+                    ..decision
+                });
+                return action;
+            }
         }
 
         self.handle_losing_decision(decision, generated_tokens, false)
@@ -2140,13 +2584,24 @@ impl AdaptiveSpeculativeController {
     ) -> AdaptiveAction {
         let losing_proposer = self.active_proposer;
         let losing_depth = self.active_depth;
+        if let Some(gained) = self.reduced_from.take() {
+            self.last_monitor = Some(MonitorDecision {
+                demoted: false,
+                ..decision
+            });
+            let reason = format!(
+                "depth {losing_depth} lost ({}); went back to depth {gained}, which gained",
+                describe_loss(&decision, clear_loss)
+            );
+            return self.move_depth(gained, reason, generated_tokens);
+        }
         if !self.ruled_out.contains(&losing_proposer) {
             self.ruled_out.push(losing_proposer);
         }
 
-        // Before demoting permanently to plain, see if an eligible non-ruled-out alternate proposer
+        // Before pausing, see if an eligible non-ruled-out alternate proposer
         // makes sense (for `PromptLookup`, only when a repeated-context match is actually present).
-        if self.proposer_switches < ADAPTIVE_MAX_SWITCHES {
+        if self.switches_left() > 0 {
             let alternate = self.switchable.iter().copied().find(|&k| {
                 if k == ProposerKind::None || k == losing_proposer || self.ruled_out.contains(&k) {
                     return false;
@@ -2165,6 +2620,7 @@ impl AdaptiveSpeculativeController {
                 self.proposer_switches += 1;
                 self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
                 self.prev_depth_baseline = None;
+                self.reset_depth_steps();
                 self.prev_tree_baseline = None;
                 self.incumbent_ns_per_token = None;
                 self.incumbent_accept_ratio = None;
@@ -2201,31 +2657,283 @@ impl AdaptiveSpeculativeController {
             }
         }
 
-        // Permanent fallback to plain decode.
-        self.last_monitor = Some(decision);
-        self.demoted = true;
-        self.active_proposer = ProposerKind::None;
-        self.active_depth = 0;
-        self.active_tree_rows = 0;
-        self.proposer_switches += 1;
         let reason = format!(
-            "demoted `{}` (depth {}) to plain decode: {}",
+            "paused `{}` (depth {losing_depth}), decoding plain: {}",
             losing_proposer.label(),
-            losing_depth,
             describe_loss(&decision, clear_loss)
         );
+        self.pause_drafting(decision, reason, generated_tokens)
+    }
+
+    /// Stop drafting after `decision`, and decode plain until it pays again ([`Pause`]).
+    fn pause_drafting(
+        &mut self,
+        decision: MonitorDecision,
+        reason: String,
+        generated_tokens: u64,
+    ) -> AdaptiveAction {
+        let (from_proposer, from_depth) = (self.active_proposer, self.active_depth);
+        // Lookup was right too rarely to have been worth resuming: ask for more of it next time.
+        if let Some((tokens, cost)) = self.resumed_lookup.take() {
+            self.lookup_watch = if (tokens as f64) < cost {
+                (self.lookup_watch * 2).min(LOOKUP_WATCH_MAX_STEPS)
+            } else {
+                LOOKUP_WATCH_STEPS
+            };
+        }
+        self.last_monitor = Some(decision);
+        self.pause = Some(Pause {
+            at: generated_tokens,
+            retry: self
+                .switchable
+                .iter()
+                .copied()
+                .find(|&k| is_gpu_proposer(k)),
+            wait: FIRST_ATTEMPT_WAIT_TOKENS,
+            attempt: None,
+            failed: 0,
+            guess: None,
+            guessed: Vec::new(),
+        });
+        self.ruled_out.clear();
+        self.reduced_from = None;
+        self.become_active(ProposerKind::None, 0);
+        self.proposer_switches += 1;
         self.plain_reason = Some(reason.clone());
         self.events.push(AdaptiveSpeculativeEvent {
             token_offset: generated_tokens,
             verify_step: self.total_verifies,
             kind: AdaptiveEventKind::FallbackToPlain,
-            from_proposer: losing_proposer,
-            from_depth: losing_depth,
+            from_proposer,
+            from_depth,
             to_proposer: ProposerKind::None,
             to_depth: 0,
             reason,
         });
         AdaptiveAction::DemoteToPlain
+    }
+
+    fn become_active(&mut self, proposer: ProposerKind, depth: u32) {
+        self.active_proposer = proposer;
+        self.active_depth = depth;
+        self.active_tree_rows = self.effective_tree_rows_for(proposer);
+    }
+
+    /// A plain token of a pause ([`AdaptiveStepPlan::paused`]) is the last one of `history`, the
+    /// prompt and everything generated: whether to draft again from the next step on.
+    pub fn observe_plain(&mut self, history: &[i32], generated_tokens: u64) -> AdaptiveAction {
+        if self.can_resume_lookup() {
+            let depth = self.candidate_recommended_depth(ProposerKind::PromptLookup) as usize;
+            let pause = self.pause.as_mut().expect("paused");
+            let step = pause.guess.take_if(|(at, drafts)| {
+                let seen = history.len() - *at;
+                seen > drafts.len() || history.last() != drafts.get(seen - 1)
+            });
+            if pause.guess.is_none() {
+                let drafts = ngram_propose(history, PROMPT_LOOKUP_MAX_NGRAM, depth);
+                pause.guess = Some((history.len(), drafts));
+            }
+            if let Some((at, drafts)) = step {
+                let action = self.observe_guess(history.len() - at, drafts.len(), generated_tokens);
+                if action != AdaptiveAction::Continue {
+                    return action;
+                }
+            }
+        }
+        self.observe_wait(generated_tokens)
+    }
+
+    fn can_resume_lookup(&self) -> bool {
+        self.pause.as_ref().is_some_and(|p| p.attempt.is_none())
+            && self.may_run(ProposerKind::PromptLookup)
+    }
+
+    /// Prompt lookup would have committed `tokens` in one step of `drafts` drafts.
+    fn observe_guess(
+        &mut self,
+        tokens: usize,
+        drafts: usize,
+        generated_tokens: u64,
+    ) -> AdaptiveAction {
+        let proposer = ProposerKind::PromptLookup;
+        let depth = self.candidate_recommended_depth(proposer);
+        let pause = self.pause.as_mut().expect("paused");
+        if pause.guessed.len() == self.lookup_watch {
+            pause.guessed.remove(0);
+        }
+        pause.guessed.push(TimedStep {
+            tokens: tokens as u64,
+            width: 1 + drafts as u64,
+            ns: 0,
+        });
+        if pause.guessed.len() < self.lookup_watch {
+            return AdaptiveAction::Continue;
+        }
+        let guessed = pause.guessed.clone();
+        self.become_active(proposer, depth);
+        let speed = match self.speed_at(&guessed, depth) {
+            Some((speed, _)) => speed,
+            // Lookup has not run in this request: the recorded break-even.
+            None => {
+                let cost = |s: &TimedStep| {
+                    1.0 + demotion_threshold(proposer, s.width as u32 - 1, self.plain)
+                        .unwrap_or(PROMPT_LOOKUP_DEMOTE_BELOW * f64::from(u8::from(s.width > 1)))
+                };
+                guessed.iter().map(|s| s.tokens as f64).sum::<f64>()
+                    / guessed.iter().map(cost).sum::<f64>()
+            }
+        };
+        let sure = speed * Stretch::of(&guessed).tokens_factor(-LOOKUP_RESUME_Z);
+        if sure < RESUME_GAIN || !self.beats_plain(&guessed, depth, speed) {
+            self.become_active(ProposerKind::None, 0);
+            return AdaptiveAction::Continue;
+        }
+        let why = format!(
+            "`{}` would have run at {speed:.2}x plain over its last {} steps",
+            proposer.label(),
+            guessed.len()
+        );
+        self.resume_drafting(why, generated_tokens)
+    }
+
+    /// One more plain token of a pause: try its proposer again once enough have passed.
+    fn observe_wait(&mut self, generated_tokens: u64) -> AdaptiveAction {
+        let Some(pause) = self.pause.as_mut().filter(|p| p.attempt.is_none()) else {
+            return AdaptiveAction::Continue;
+        };
+        let Some(proposer) = pause.retry else {
+            return AdaptiveAction::Continue;
+        };
+        pause.wait = pause.wait.saturating_sub(1);
+        if pause.wait > 0 {
+            return AdaptiveAction::Continue;
+        }
+        pause.attempt = Some(Attempt::default());
+        let depth = self.candidate_recommended_depth(proposer);
+        self.become_active(proposer, depth);
+        self.events.push(AdaptiveSpeculativeEvent {
+            token_offset: generated_tokens,
+            verify_step: self.total_verifies,
+            kind: AdaptiveEventKind::ProbeStarted,
+            from_proposer: ProposerKind::None,
+            from_depth: 0,
+            to_proposer: proposer,
+            to_depth: depth,
+            reason: format!("trying paused `{}` again", proposer.label()),
+        });
+        AdaptiveAction::SwitchProposer {
+            from: ProposerKind::None,
+            to: proposer,
+            depth,
+        }
+    }
+
+    /// One step of a paused proposer's try: it drafts again where the steps beat plain decoding,
+    /// and waits for longer the more they lost where they do not.
+    fn observe_attempt(&mut self, input: AdaptiveStepInput) -> AdaptiveAction {
+        let (proposer, depth) = (self.active_proposer, self.active_depth);
+        let plain = self.plain_step_ns().filter(|&ns| ns > 0);
+        let pause = self.pause.as_mut().expect("paused");
+        let attempt = pause.attempt.as_mut().expect("trying");
+        attempt.accepted += input.accepted as u64;
+        attempt.ns = attempt.ns.saturating_add(input.cost.effective_total_ns());
+        attempt.steps.push(TimedStep {
+            tokens: input.committed.max(1) as u64,
+            width: 1 + input.drafts as u64,
+            ns: 0,
+        });
+        let steps = attempt.steps.len();
+        if steps < ATTEMPT_DRY_STEPS || (attempt.accepted > 0 && steps < ATTEMPT_STEPS) {
+            return AdaptiveAction::Continue;
+        }
+        let attempt = pause.attempt.take().expect("trying");
+        let speed = self.speed_at(&attempt.steps, depth).map(|(speed, _)| speed);
+        let seen = format!(
+            "{} accepted in {steps} steps, {} plain",
+            attempt.accepted,
+            speed.map_or("unmeasured against".into(), |s| format!("{s:.2}x")),
+        );
+        if speed.is_some_and(|s| s >= RESUME_GAIN && self.beats_plain(&attempt.steps, depth, s)) {
+            return self.resume_drafting(
+                format!("tried `{}` again: {seen}", proposer.label()),
+                input.generated_tokens,
+            );
+        }
+        let tokens: u64 = attempt.steps.iter().map(|s| s.tokens).sum();
+        let cost = match plain {
+            Some(plain) if self.timed => attempt.ns as f64 / plain as f64,
+            _ => tokens as f64 / speed.unwrap_or(1.0),
+        };
+        self.become_active(ProposerKind::None, 0);
+        let pause = self.pause.as_mut().expect("paused");
+        pause.wait = attempt_wait(cost - tokens as f64);
+        pause.failed += 1;
+        pause.guess = None;
+        let (failed, wait) = (pause.failed, pause.wait);
+        // The try's own start, and the outcome of the one before it in this pause: a long reply
+        // has many, and one entry that counts them says as much.
+        self.events.pop();
+        if failed > 1 {
+            self.events.pop();
+        }
+        self.events.push(AdaptiveSpeculativeEvent {
+            token_offset: input.generated_tokens,
+            verify_step: self.total_verifies,
+            kind: AdaptiveEventKind::ProbeReverted,
+            from_proposer: proposer,
+            from_depth: depth,
+            to_proposer: ProposerKind::None,
+            to_depth: 0,
+            reason: format!(
+                "paused `{}` did not gain in {failed} tries; the last: {seen}; the next after \
+                 {wait} plain tokens",
+                proposer.label()
+            ),
+        });
+        AdaptiveAction::SwitchProposer {
+            from: proposer,
+            to: ProposerKind::None,
+            depth: 0,
+        }
+    }
+
+    /// End the pause: the active proposer drafts from the next step on.
+    fn resume_drafting(&mut self, why: String, generated_tokens: u64) -> AdaptiveAction {
+        let (to_proposer, to_depth) = (self.active_proposer, self.active_depth);
+        self.pause = None;
+        self.resumed_lookup = (to_proposer == ProposerKind::PromptLookup).then_some((0, 0.0));
+        self.plain_reason = None;
+        if let Some(monitor) = self.last_monitor.as_mut() {
+            monitor.demoted = false;
+        }
+        self.proposer_switches += 1;
+        self.resumed_with = (self.depth_changes, self.proposer_switches);
+        self.cooldown_remaining = 0;
+        self.prev_depth_baseline = None;
+        self.prev_tree_baseline = None;
+        self.incumbent_ns_per_token = None;
+        self.incumbent_accept_ratio = None;
+        self.lookup_match_streak = 0;
+        self.last_lookup_peek_len = 0;
+        self.lookup_dry_streak = 0;
+        self.reset_window();
+        self.reset_clear_loss();
+        self.reset_depth_steps();
+        self.events.push(AdaptiveSpeculativeEvent {
+            token_offset: generated_tokens,
+            verify_step: self.total_verifies,
+            kind: AdaptiveEventKind::ProposerSwitched,
+            from_proposer: ProposerKind::None,
+            from_depth: 0,
+            to_proposer,
+            to_depth,
+            reason: format!("{why}; drafting resumed"),
+        });
+        AdaptiveAction::SwitchProposer {
+            from: ProposerKind::None,
+            to: to_proposer,
+            depth: to_depth,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2256,6 +2964,7 @@ impl AdaptiveSpeculativeController {
             if prev_tw < from {
                 if curr_ns > prev_ns * (1.0 + MEASURED_GAIN_MARGIN) {
                     self.active_tree_rows = prev_tw;
+                    self.reset_depth_steps();
                     self.tree_cap = self.tree_cap.min(prev_tw);
                     self.tree_resizes += 1;
                     self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
@@ -2310,6 +3019,7 @@ impl AdaptiveSpeculativeController {
             let to = 8.min(self.tree_cap);
             if to < from {
                 self.active_tree_rows = to;
+                self.reset_depth_steps();
                 self.tree_resizes += 1;
                 self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
                 self.prev_tree_baseline = None;
@@ -2341,6 +3051,7 @@ impl AdaptiveSpeculativeController {
                 || (verify_share >= 0.75 && mal <= 1.1))
         {
             self.active_tree_rows = 0;
+            self.reset_depth_steps();
             self.tree_cap = 0;
             self.tree_resizes += 1;
             self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
@@ -2382,6 +3093,7 @@ impl AdaptiveSpeculativeController {
                 self.prev_tree_baseline = Some((from, curr_ns));
             }
             self.active_tree_rows = target;
+            self.reset_depth_steps();
             self.tree_resizes += 1;
             self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
             self.incumbent_accept_ratio = None;
@@ -2439,6 +3151,7 @@ impl AdaptiveSpeculativeController {
                     self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
                     self.prev_depth_baseline = None;
                     self.incumbent_accept_ratio = None;
+                    self.reset_depth_steps();
                     let reason = format!(
                         "depth {depth} cost {:.2} ms/tok > prior depth {prev_d} cost {:.2} ms/tok; \
                          reverted and capped max_depth={prev_d}",
@@ -2514,6 +3227,7 @@ impl AdaptiveSpeculativeController {
                     self.prev_depth_baseline = Some((proposer, depth, curr_ns));
                 }
                 self.active_depth = next_depth;
+                self.reset_depth_steps();
                 self.depth_changes += 1;
                 self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
                 self.incumbent_accept_ratio = None;
@@ -2547,44 +3261,20 @@ impl AdaptiveSpeculativeController {
             }
         }
 
-        // 3. Shrink depth when wasting most drafts (`acceptance_ratio < 0.35`, `depth > 1`).
-        if depth > 1 && window_accepted > 0 && acceptance_ratio < ADAPTIVE_SHRINK_ACCEPTANCE_RATIO {
-            let next_depth = (mal.ceil() as u32).clamp(1, depth - 1);
-            if next_depth < depth {
-                self.active_depth = next_depth;
-                self.depth_changes += 1;
-                self.cooldown_remaining = ADAPTIVE_COOLDOWN_VERIFIES;
-                self.prev_depth_baseline = None;
-                self.incumbent_accept_ratio = None;
-                let reason = format!(
-                    "window {} acceptance {:.0}% (mal {:.2}/{}) < {:.0}%; shrunk depth {} -> {}",
-                    decision.window,
-                    acceptance_ratio * 100.0,
-                    mal,
-                    depth,
-                    ADAPTIVE_SHRINK_ACCEPTANCE_RATIO * 100.0,
-                    depth,
-                    next_depth
-                );
-                self.events.push(AdaptiveSpeculativeEvent {
-                    token_offset: generated_tokens,
-                    verify_step: self.total_verifies,
-                    kind: AdaptiveEventKind::DepthDecreased,
-                    from_proposer: proposer,
-                    from_depth: depth,
-                    to_proposer: proposer,
-                    to_depth: next_depth,
-                    reason,
-                });
-                return Some(AdaptiveAction::ResizeDepth {
-                    from: depth,
-                    to: next_depth,
-                });
-            }
+        // 3. Shrink depth when most drafts are wasted and the steps it ran say a shallower one is
+        //    faster.
+        if window_accepted > 0 && acceptance_ratio < ADAPTIVE_SHRINK_ACCEPTANCE_RATIO {
+            return self.try_shallower(None, generated_tokens);
         }
 
         None
     }
+}
+
+/// Plain tokens before the next try, after one that lost `lost` plain steps.
+fn attempt_wait(lost: f64) -> u32 {
+    let (least, most) = ATTEMPT_WAIT_TOKENS;
+    (lost / ATTEMPT_LOSS_SHARE).clamp(least, most) as u32
 }
 
 fn is_gpu_proposer(kind: ProposerKind) -> bool {
@@ -2615,6 +3305,9 @@ fn describe_loss(decision: &MonitorDecision, clear_loss: bool) -> String {
         ),
     }
 }
+
+#[cfg(test)]
+mod simulation_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3229,7 +3922,7 @@ mod tests {
             }
         }
         assert!(demoted, "MlxPipelined must demote on static loss");
-        assert!(ctrl.is_demoted());
+        assert!(ctrl.paused_at().is_some());
         assert_eq!(
             ctrl.last_monitor_decision().map(|d| (d.demoted, d.basis)),
             Some((true, DemotionBasis::Static))
@@ -3309,7 +4002,7 @@ mod tests {
             }
         }
         assert_eq!(shrunk, Some((4, 1)));
-        assert!(!ctrl.is_demoted());
+        assert!(ctrl.paused_at().is_none());
         assert_eq!(ctrl.last_monitor_decision().map(|d| d.demoted), Some(false));
 
         // Auto with no eligible proposers stays plain with StayedPlain event + plain_reason.
@@ -3334,114 +4027,415 @@ mod tests {
         assert_eq!(report.events[0].kind, AdaptiveEventKind::StayedPlain);
     }
 
-    #[test]
-    fn failed_probe_demotes_to_plain_when_incumbent_retired_during_probe() {
-        let plan = AutoSpeculativePlan {
-            candidates: vec![
-                AutoCandidate {
-                    proposer: ProposerKind::Mtp,
-                    recommended_depth: 2,
-                    max_depth: 4,
-                },
-                AutoCandidate {
-                    proposer: ProposerKind::PromptLookup,
-                    recommended_depth: 4,
-                    max_depth: 6,
-                },
-                AutoCandidate::plain(),
-            ],
-            fallbacks: Vec::new(),
-        };
-        let mut ctrl = AdaptiveSpeculativeController::for_request(
-            Speculative::Auto,
-            plan,
-            vec![
-                ProposerKind::Mtp,
-                ProposerKind::PromptLookup,
-                ProposerKind::None,
-            ],
-            PlainDecode::Candle,
-            true,
-            6,
-            ProposerKind::Mtp,
-            2,
-            None,
-        );
-        let mut tokens = 1u64;
-        run_plain_probe(&mut ctrl, 10_000_000, &mut tokens);
+    /// One MTP request of plain steps at 10 ms, drafting at most three, and its step at each depth.
+    struct Depths {
+        ctrl: AdaptiveSpeculativeController,
+        tokens: u64,
+        steps: usize,
+    }
 
-        // Establish a lagging MTP baseline (1/2 = 50% < 55%) and trigger a bounded probe to
-        // PromptLookup.
-        let mut started_probe = false;
-        for _ in 0..8 {
-            tokens += 2;
-            let action = ctrl.observe_step(AdaptiveStepInput {
-                accepted: 1,
-                drafts: 2,
-                committed: 2,
-                generated_tokens: tokens,
-                cost: step_cost(1_000_000, 10_000_000, 100_000, 200_000, 1),
-                lookup_peek_len: 4,
-            });
-            if matches!(
-                action,
+    impl Depths {
+        fn new() -> Self {
+            Self::on(PlainDecode::Candle)
+        }
+
+        fn on(plain: PlainDecode) -> Self {
+            Self::with(plain, &[ProposerKind::Mtp])
+        }
+
+        /// `proposers` at three drafts, the first one active.
+        fn with(plain: PlainDecode, proposers: &[ProposerKind]) -> Self {
+            let candidate = |&proposer| AutoCandidate {
+                proposer,
+                recommended_depth: 3,
+                max_depth: 3,
+            };
+            let mut ctrl = AdaptiveSpeculativeController::for_request(
+                Speculative::Auto,
+                AutoSpeculativePlan {
+                    candidates: proposers
+                        .iter()
+                        .map(candidate)
+                        .chain([AutoCandidate::plain()])
+                        .collect(),
+                    fallbacks: Vec::new(),
+                },
+                [proposers, &[ProposerKind::None]].concat(),
+                plain,
+                true,
+                3,
+                proposers[0],
+                3,
+                None,
+            );
+            let mut tokens = 1;
+            run_plain_probe(&mut ctrl, 10_000_000, &mut tokens);
+            Self {
+                ctrl,
+                tokens,
+                steps: 0,
+            }
+        }
+
+        /// A step that would accept the next of `accepts` of three drafts, and costs `ms` by depth.
+        fn step(&mut self, accepts: &[u32], ms: [u64; 4]) -> AdaptiveAction {
+            let depth = self.ctrl.next_step().depth;
+            let accepted = accepts[self.steps % accepts.len()].min(depth) as usize;
+            self.steps += 1;
+            self.tokens += accepted as u64 + 1;
+            self.ctrl.observe_step(AdaptiveStepInput {
+                accepted,
+                drafts: depth as usize,
+                committed: accepted + 1,
+                generated_tokens: self.tokens,
+                cost: StepCost::from_total(ms[depth as usize] * 1_000_000),
+                lookup_peek_len: 0,
+            })
+        }
+
+        /// One plain token of a pause, or one step of a try.
+        fn advance(&mut self, accepts: u32, ms: [u64; 4]) -> AdaptiveAction {
+            let paused = self.ctrl.next_step().paused;
+            let action = self.step(&[accepts], ms);
+            match paused {
+                true => self.ctrl.observe_wait(self.tokens),
+                false => action,
+            }
+        }
+
+        /// Such steps until the controller changes something, or 200 of them.
+        fn until_change(&mut self, accepts: &[u32], ms: [u64; 4]) -> (u32, AdaptiveAction) {
+            for n in 1..200 {
+                let action = self.step(accepts, ms);
+                if action != AdaptiveAction::Continue {
+                    return (n, action);
+                }
+            }
+            (200, self.step(accepts, ms))
+        }
+    }
+
+    fn resize(from: u32, to: u32) -> AdaptiveAction {
+        AdaptiveAction::ResizeDepth { from, to }
+    }
+
+    /// A depth that gains 1.17x at a third of its drafts is kept where the shallower one it tries
+    /// costs as much, or too little less to be sure of, and not tried again (SW-7386).
+    #[test]
+    fn a_shallower_depth_that_measures_no_faster_is_left_again() {
+        for costs in [[10, 17, 17, 17], [10, 16, 16, 17]] {
+            let mut run = Depths::new();
+            assert_eq!(run.until_change(&[0, 2], costs).1, resize(3, 2));
+            assert_eq!(
+                run.until_change(&[0, 2], costs),
+                (ADAPTIVE_PROBE_STEPS, resize(2, 3))
+            );
+            assert_eq!(
+                run.until_change(&[0, 2], costs),
+                (200, AdaptiveAction::Continue)
+            );
+            assert_eq!(run.ctrl.report().depth_changes, 2);
+        }
+    }
+
+    /// MLX's pipelined loop is faster than the plain steps a request times: a shallower depth that
+    /// beats those, and not the recorded break-even, is not tried there.
+    #[test]
+    fn a_shallower_depth_must_beat_the_pipelined_loop_too() {
+        let (one_in_six, costs) = ([0, 0, 0, 0, 0, 1], [10, 11, 12, 13]);
+        for (plain, action) in [
+            (PlainDecode::MlxUnpipelined, resize(3, 1)),
+            (PlainDecode::MlxPipelined, AdaptiveAction::DemoteToPlain),
+        ] {
+            let mut run = Depths::on(plain);
+            assert_eq!(run.until_change(&one_in_six, costs).1, action, "{plain:?}");
+        }
+    }
+
+    /// A paused head is tried again after a while: one that is right never again costs a few steps
+    /// and one entry in the report, however often, and one that is right again drafts on.
+    #[test]
+    fn a_paused_head_is_tried_again_until_it_gains() {
+        let mut run = Depths::new();
+        let costs = [10, 13, 15, 17];
+        assert_eq!(
+            run.until_change(&[0], costs).1,
+            AdaptiveAction::DemoteToPlain
+        );
+        let paused_at = run.ctrl.paused_at();
+        assert_eq!(paused_at, Some(run.tokens));
+        let (mut waits, mut tries) = (Vec::new(), 0);
+        while tries < 4 {
+            let mut wait = 0;
+            while run.advance(0, costs) == AdaptiveAction::Continue {
+                wait += 1;
+                assert!(wait < 1000, "no try");
+            }
+            waits.push(wait + 1);
+            assert!(!run.ctrl.next_step().paused);
+            assert_eq!(run.ctrl.paused_at(), paused_at, "a try does not end it");
+            assert_eq!(run.advance(0, costs), AdaptiveAction::Continue);
+            assert!(matches!(
+                run.advance(0, costs),
                 AdaptiveAction::SwitchProposer {
-                    from: ProposerKind::Mtp,
-                    to: ProposerKind::PromptLookup,
+                    to: ProposerKind::None,
                     ..
                 }
-            ) {
-                started_probe = true;
-                break;
-            }
+            ));
+            tries += 1;
         }
-        assert!(started_probe, "expected bounded probe to PromptLookup");
-        assert_eq!(ctrl.next_step().proposer, ProposerKind::PromptLookup);
-
-        // Retire the incumbent MTP while the PromptLookup probe is in flight.
-        ctrl.retire_proposer(ProposerKind::Mtp);
-
-        // Run the probe with poor performance so the probe fails; it must demote cleanly to plain
-        // rather than reverting to the retired MTP proposer.
-        let mut final_action = AdaptiveAction::Continue;
-        for _ in 0..ADAPTIVE_PROBE_STEPS {
-            tokens += 1;
-            let action = ctrl.observe_step(AdaptiveStepInput {
-                accepted: 0,
-                drafts: 4,
-                committed: 1,
-                generated_tokens: tokens,
-                cost: step_cost(100_000, 14_000_000, 200_000, 200_000, 1),
-                lookup_peek_len: 0,
-            });
-            if action != AdaptiveAction::Continue {
-                final_action = action;
-                break;
-            }
-        }
-        assert_eq!(final_action, AdaptiveAction::DemoteToPlain);
-        assert!(ctrl.is_demoted());
-        assert_eq!(ctrl.next_step().proposer, ProposerKind::None);
-        assert_eq!(ctrl.next_step().depth, 0);
-        let report = ctrl.report();
+        // Two steps of 17 ms for two tokens of 10: 1.4 plain steps, 3 % of which is 46 tokens.
+        assert_eq!(waits, [FIRST_ATTEMPT_WAIT_TOKENS, 46, 46, 46]);
+        let report = run.ctrl.report();
         assert_eq!(report.final_proposer, ProposerKind::None);
-        assert_eq!(report.final_depth, 0);
-        assert!(report.plain_reason.is_some());
-        assert!(
-            report
-                .events
-                .iter()
-                .any(|e| e.kind == AdaptiveEventKind::FallbackToPlain),
-            "expected FallbackToPlain event: {:?}",
-            report.events
+        assert!(report.plain_reason.unwrap().starts_with("paused `mtp`"));
+        let kinds: Vec<_> = report.events.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds[kinds.len() - 2..],
+            [
+                AdaptiveEventKind::FallbackToPlain,
+                AdaptiveEventKind::ProbeReverted
+            ]
         );
+        assert!(report.events.last().unwrap().reason.contains("4 tries"));
+
+        for _ in 0..46 + ATTEMPT_STEPS {
+            assert_eq!(run.ctrl.paused_at(), paused_at);
+            run.advance(3, costs);
+        }
+        let report = run.ctrl.report();
+        assert_eq!(report.final_proposer, ProposerKind::Mtp);
+        assert_eq!((report.final_depth, report.plain_reason), (3, None));
+        let resumed = report.events.last().unwrap();
+        assert_eq!(resumed.kind, AdaptiveEventKind::ProposerSwitched);
+        assert_eq!(resumed.from_proposer, ProposerKind::None);
+        assert!(resumed.reason.ends_with("drafting resumed"));
+        assert!(!run.ctrl.last_monitor_decision().unwrap().demoted);
+        assert_eq!(
+            run.until_change(&[3], costs),
+            (200, AdaptiveAction::Continue)
+        );
+    }
+
+    /// Paused prompt lookup drafts again where what it would have proposed comes true, without
+    /// drafting to find out, and not before.
+    #[test]
+    fn paused_lookup_drafts_again_where_the_text_repeats() {
+        for timed in [true, false] {
+            let mut ctrl = AdaptiveSpeculativeController::for_request(
+                Speculative::Auto,
+                AutoSpeculativePlan {
+                    candidates: vec![
+                        AutoCandidate {
+                            proposer: ProposerKind::PromptLookup,
+                            recommended_depth: 4,
+                            max_depth: 4,
+                        },
+                        AutoCandidate::plain(),
+                    ],
+                    fallbacks: Vec::new(),
+                },
+                vec![ProposerKind::PromptLookup, ProposerKind::None],
+                PlainDecode::Candle,
+                timed,
+                4,
+                ProposerKind::PromptLookup,
+                4,
+                None,
+            );
+            let mut history = vec![0, 1];
+            let mut tokens = 1;
+            while ctrl.paused_at().is_none() {
+                let depth = ctrl.next_step().depth;
+                tokens += 1;
+                ctrl.observe_step(AdaptiveStepInput {
+                    committed: 1,
+                    drafts: depth as usize,
+                    generated_tokens: tokens,
+                    cost: StepCost::from_total(10_000_000 + 1_000_000 * u64::from(depth)),
+                    ..Default::default()
+                });
+            }
+            // Text without a repeat, then the same eight tokens over and over.
+            let new = 100..300;
+            let repeated = (0..).map(|i| 1000 + i % 8);
+            for (at, token) in new.clone().chain(repeated).enumerate() {
+                tokens += 1;
+                history.push(token);
+                match ctrl.observe_plain(&history, tokens) {
+                    AdaptiveAction::Continue => assert!(at < new.len() + 60, "{:?}", ctrl.report()),
+                    action => {
+                        let to = ProposerKind::PromptLookup;
+                        assert_eq!(
+                            action,
+                            AdaptiveAction::SwitchProposer {
+                                from: ProposerKind::None,
+                                to,
+                                depth: 4
+                            }
+                        );
+                        // The eight tokens once, then two whole steps of five.
+                        assert!(at >= new.len() + 8 + 2 * 5, "{at}");
+                        break;
+                    }
+                }
+            }
+            let plan = ctrl.next_step();
+            assert_eq!(
+                (plan.proposer, plan.paused),
+                (ProposerKind::PromptLookup, false)
+            );
+            assert_eq!(ctrl.paused_at(), None);
+        }
+    }
+
+    /// A request with a head and prompt lookup, whose head lost: lookup is judged on the plain
+    /// tokens alone, and once it drafts again the request may change as much as at its start.
+    #[test]
+    fn a_pause_ends_with_every_choice_open_again() {
+        let (mtp, lookup) = (ProposerKind::Mtp, ProposerKind::PromptLookup);
+        let costs = [10, 13, 14, 17];
+        let mut run = Depths::with(PlainDecode::Candle, &[mtp, lookup]);
+        assert_eq!(run.until_change(&[0, 2], costs).1, resize(3, 2));
+        while run.until_change(&[0], costs).1 != AdaptiveAction::DemoteToPlain {}
+        assert!(run.ctrl.depth_changes_left() < ADAPTIVE_MAX_DEPTH_CHANGES);
+
+        // New text until a try has failed and a plain token followed it, then eight tokens over and
+        // over until lookup drafts.
+        let (mut history, mut new) = (vec![0], 100..);
+        let mut advance = |run: &mut Depths, token| {
+            let paused = run.ctrl.next_step().paused;
+            let action = run.step(&[0], costs);
+            history.push(token);
+            match paused {
+                true => run.ctrl.observe_plain(&history, run.tokens),
+                false => action,
+            }
+        };
+        for _ in 0..FIRST_ATTEMPT_WAIT_TOKENS as usize + ATTEMPT_DRY_STEPS + 1 {
+            advance(&mut run, new.next().unwrap());
+        }
+        let pause = run.ctrl.pause.as_ref().unwrap();
+        assert_eq!(pause.failed, 1);
         assert!(
-            !report
-                .events
-                .iter()
-                .any(|e| e.kind == AdaptiveEventKind::ProbeReverted),
-            "must not emit ProbeReverted to retired incumbent: {:?}",
-            report.events
+            pause.guessed.iter().all(|s| s.tokens <= s.width),
+            "the try's tokens are no step of lookup's: {:?}",
+            pause.guessed
+        );
+        for i in 0.. {
+            assert!(i < 40, "{:?}", run.ctrl.report());
+            if advance(&mut run, i % 8) != AdaptiveAction::Continue {
+                break;
+            }
+        }
+        assert_eq!(run.ctrl.next_step().proposer, lookup);
+        assert!(run.ctrl.can_switch_to(mtp), "{:?}", run.ctrl.ruled_out);
+        assert_eq!(
+            (run.ctrl.depth_changes_left(), run.ctrl.switches_left()),
+            (ADAPTIVE_MAX_DEPTH_CHANGES, ADAPTIVE_MAX_SWITCHES)
+        );
+    }
+
+    /// Where the plain loop is pipelined, what a paused proposer measures is not enough: it has to
+    /// reach the break-even recorded against that loop too.
+    #[test]
+    fn a_paused_proposer_must_beat_the_pipelined_loop_too() {
+        for (plain, resumes) in [
+            (PlainDecode::MlxUnpipelined, true),
+            (PlainDecode::MlxPipelined, false),
+        ] {
+            // One draft in three is right: 2 tokens for the time of 1.3.
+            let costs = [10, 11, 12, 13];
+            let mut run = Depths::on(plain);
+            while run.until_change(&[0], costs).1 != AdaptiveAction::DemoteToPlain {}
+            for _ in 0..FIRST_ATTEMPT_WAIT_TOKENS as usize + ATTEMPT_STEPS {
+                run.advance(1, costs);
+            }
+            assert_eq!(run.ctrl.paused_at().is_none(), resumes, "mtp, {plain:?}");
+
+            // One imagined step of three accepts a draft, a third of a draft per step.
+            let costs = [10, 10, 10, 11];
+            let mut run = Depths::with(plain, &[ProposerKind::PromptLookup]);
+            while run.until_change(&[0], costs).1 != AdaptiveAction::DemoteToPlain {}
+            let mut history: Vec<i32> = (0..50).flat_map(|i| [1000 + i, 2000 + i, -1]).collect();
+            for i in 0..50 {
+                for token in [1000 + i, 2000 + i, 3000 + i, 4000 + i] {
+                    if run.ctrl.paused_at().is_some() {
+                        run.step(&[0], costs);
+                        history.push(token);
+                        run.ctrl.observe_plain(&history, run.tokens);
+                    }
+                }
+            }
+            assert_eq!(run.ctrl.paused_at().is_none(), resumes, "lookup, {plain:?}");
+        }
+    }
+
+    /// Drafting does not stop at a depth it was reduced to: the depth that gained is tried again
+    /// first, and only once it loses too the request runs plain.
+    #[test]
+    fn the_depth_that_gained_is_tried_again_before_drafting_stops() {
+        let mut run = Depths::new();
+        let costs = [10, 13, 14, 17];
+        assert_eq!(run.until_change(&[0, 2], costs).1, resize(3, 2));
+        assert_eq!(
+            run.until_change(&[0, 2], costs),
+            (200, AdaptiveAction::Continue)
+        );
+        assert_eq!(run.until_change(&[0], costs).1, resize(2, 3));
+        assert!(run.ctrl.paused_at().is_none());
+        assert_eq!(
+            run.until_change(&[0], costs).1,
+            AdaptiveAction::DemoteToPlain
+        );
+    }
+
+    /// A window that loses no more than lumpy acceptance explains is weighed together with the
+    /// ones before it; a head that stops accepting is not.
+    #[test]
+    fn one_unlucky_window_does_not_stop_a_proposer_that_gains() {
+        let costs = [10, 13, 15, 17];
+        let mut run = Depths::new();
+        let lumpy = [3, 0, 3, 0, 0, 3, 0, 0];
+        assert_eq!(
+            run.until_change(&lumpy, costs),
+            (200, AdaptiveAction::Continue)
+        );
+        while run.ctrl.window_verifies > 0 {
+            run.step(&lumpy, costs);
+        }
+        for _ in 0..ACCEPTANCE_PROBE_VERIFIES {
+            assert_eq!(run.step(&[0], costs), AdaptiveAction::Continue);
+        }
+        let window = run.ctrl.last_monitor_decision().unwrap();
+        assert!(window.gain().unwrap() < CLEAR_LOSS_GAIN && !window.demoted);
+        assert_eq!(
+            run.until_change(&lumpy, costs),
+            (200, AdaptiveAction::Continue)
+        );
+        while run.ctrl.window_verifies > 0 {
+            run.step(&lumpy, costs);
+        }
+        // Two clear losses with a small one between them are not two in a row.
+        let small = [3, 0, 0, 0, 0, 3, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0];
+        for window in [&[0][..], &small, &[0]] {
+            for _ in 0..ACCEPTANCE_PROBE_VERIFIES {
+                assert_eq!(run.step(window, costs), AdaptiveAction::Continue);
+            }
+            assert!(run.ctrl.last_monitor_decision().unwrap().gain().unwrap() < 1.0);
+        }
+
+        let mut run = Depths::new();
+        assert_eq!(
+            run.until_change(&[3, 2], costs),
+            (200, AdaptiveAction::Continue)
+        );
+        while run.ctrl.window_verifies > 0 {
+            run.step(&[3, 2], costs);
+        }
+        assert_eq!(
+            run.until_change(&[0], costs),
+            (ACCEPTANCE_PROBE_VERIFIES, AdaptiveAction::DemoteToPlain)
         );
     }
 

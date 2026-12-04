@@ -355,11 +355,15 @@ def qwen21_primary_concurrency_errors(workflow: dict) -> list[str]:
                 proof_dispatch = event == "workflow_dispatch" and profile in {"model-inference-proofs", "ios-selected-captures", "ios-prequant", "ios-simulator-sana",
                     "synthetic-w4a8-mlx", "synthetic-w4a8-cuda", "synthetic-w4a8-both",
                     "moss-edit-cuda", "moss-edit-metal", "moss-cpu-fixture",
-                    "moss-metal-fixture", "llm-decoder-fixture", "moss-cuda-unit"}
+                    "moss-metal-fixture", "llm-decoder-fixture", "moss-cuda-unit", "qwen4-cuda",
+                    "qwen4-mlx", "qwen4-reference"}
                 expected = "inference-real-weights-qwen21-primary-mac" if primary else "inference-real-weights-physical-host"
                 # SW-7202: the full-tier conversions serialize per backend, outside the shared group.
                 if event == "workflow_dispatch" and profile in QWEN38_FULL_TIERS_PROFILES:
                     expected = "inference-qwen38-full-tiers-" + ("candle" if "-candle" in profile else "mlx")
+                # SW-7383: one run per backend, because a backend's tiers go to one repository.
+                if event == "workflow_dispatch" and profile in ("qwen4-tiers-mlx", "qwen4-tiers-candle"):
+                    expected = f"inference-{profile}"
                 # Separate runs, revisions and phases on the primary must all share one group.
                 variants = (("1", "a" * 40, "probe"), ("2", "b" * 40, "edit"),
                             ("3", "c" * 40, "imports"), ("4", "d" * 40, "full"),
@@ -923,7 +927,8 @@ def real_weight_pip_policy_errors(workflow: str) -> list[str]:
         # SW-7301 removes the retired Mage materialization lane.
         # 54 since SW-6062 added the dispatch-only `mlx-minimax-h3-refmod` job.
         # 55 since SW-7366 added the dispatch-only `mlx-minimax-h3-image-refmod` job.
-        MACOS_HUB_LOCK: 55,
+        # 56 since SW-7383 added the dispatch-only `mlx-qwen4-tiers` job.
+        MACOS_HUB_LOCK: 56,
         # 21 since SW-7089 added the dispatch-only `candle-minimax-h3-image` job;
         # 22 since SW-7099 added the dispatch-only `candle-minimax-h3-image-pe` job;
         # 20 since sc-24214 added the dispatch-only `candle-supra2` job;
@@ -948,7 +953,8 @@ def real_weight_pip_policy_errors(workflow: str) -> list[str]:
         # 32 since `candle-decode-speedups-bench` moved to its own workflow, whose pinned-Hub stager
         # downloads without a separate lock install.
         # 34 since SW-7366 added the dispatch-only `candle-minimax-h3-image-refmod` job.
-        WINDOWS_HUB_LOCK: 34,
+        # 35 since SW-7383 added the dispatch-only `candle-qwen4-tiers` job.
+        WINDOWS_HUB_LOCK: 35,
         # +1 since SW-6062 added the dispatch-only `candle-minimax-h3-refmod` job.
         LINUX_REFMOD_EXCHANGE_LOCK: 1,
         # `candle-scail2-shared` is the only lane on the py314 Windows lock.
@@ -1716,8 +1722,9 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         # 54 / 33 after SW-6062 added the dispatch-only RefMod pair; its CPU exchange job installs
         # the hosted-Linux exchange lock once.
         # 55 / 34 after SW-7366 added the dispatch-only H3-Image RefMod probe pair.
-        self.assertEqual(workflow.count(MACOS_HUB_LOCK), 55)
-        self.assertEqual(workflow.count(WINDOWS_HUB_LOCK), 34)
+        # 56 / 35 after SW-7383 added the dispatch-only Qwen4 tier pair.
+        self.assertEqual(workflow.count(MACOS_HUB_LOCK), 56)
+        self.assertEqual(workflow.count(WINDOWS_HUB_LOCK), 35)
         self.assertEqual(workflow.count(LINUX_REFMOD_EXCHANGE_LOCK), 1)
         self.assertEqual(workflow.count(WINDOWS_SCAIL_HUB_LOCK), 1)
         self.assertEqual(workflow.count(MACOS_H3_IMAGE_REFERENCE_LOCK), 1)
@@ -5225,8 +5232,6 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             ("DECODE_BENCH_MATRIX", "${{ inputs.decode_bench_matrix }}"),
             ("DECODE_BENCH_SNAPSHOT_QWEN38", "${{ vars.CANDLE_BONSAI_QWEN38_SNAPSHOT }}"),
             ("DECODE_BENCH_SNAPSHOT_BONSAI_MLX", "${{ vars.CANDLE_BONSAI_MLX_SNAPSHOT }}"),
-            # SW-7200: the campaign card is bound by UUID at run time, never by a fixed index.
-            ("DECODE_BENCH_CUDA_UUID", "GPU-e4b79931-7be6-f216-460a-f5405cfafffe"),
             ("CUDA_DEVICE_ORDER", "PCI_BUS_ID"),
             ("CUDA_PATH", "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"),
         ):
@@ -5236,12 +5241,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             if name not in env:
                 errors.append(f"snapshot alias variable {name} is not mapped")
         if "CUDA_VISIBLE_DEVICES" in env:
-            errors.append("the job pins CUDA_VISIBLE_DEVICES instead of selecting the card by UUID")
-        select = next((s for s in job["steps"] if s.get("name") == "Select the campaign card by UUID"), {})
-        if ("decode_bench_select_cuda_card.py" not in select.get("run", "")
-                or "%DECODE_BENCH_CUDA_UUID%" not in select.get("run", "")
-                or select.get("continue-on-error")):
-            errors.append("the campaign card is not selected by UUID, fail closed")
+            errors.append("the job pins a card instead of claiming one with room")
         # The untrusted matrix reaches the job through `env:` only, never a step body or `with:`.
         steps = job["steps"]
         if "inputs.decode_bench_matrix" in json.dumps(steps):
@@ -5289,6 +5289,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             '--epic-sha "%GITHUB_SHA%"',
             "--pre-epic-root ..\\inference-pre-epic",
             '--pre-epic-target-dir "%DECODE_BENCH_PRE_EPIC_TARGET%"',
+            "--claim-card-minutes ",
             '--output "%DECODE_BENCH_OUT%"',
         ):
             if fragment not in run:
@@ -5308,7 +5309,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         return errors
 
     def test_decode_speedups_bench_is_dispatch_only_and_runs_both_checkouts_per_row(self) -> None:
-        """sc-24446: the epic sc-24432 campaign lane — dispatch-only, on the second card, the
+        """sc-24446: the epic sc-24432 campaign lane — dispatch-only, on a card with room, the
         untrusted matrix only through `env:`, the dispatched ref and the pre-epic revision checked
         out side by side with the driver copied in, and every document kept."""
         workflow = yaml.safe_load(real_weights_inline_text())
@@ -5345,7 +5346,6 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         for mutate in (
             lambda job: job.update({"if": "inputs.profile == 'all' || inputs.profile == 'decode-speedups-bench'"}),
             lambda job: job["env"].update({"CUDA_VISIBLE_DEVICES": "1"}),
-            lambda job: job["env"].update({"DECODE_BENCH_CUDA_UUID": "GPU-00000000-0000-0000-0000-000000000000"}),
             lambda job: job["env"].pop("CUDA_DEVICE_ORDER"),
             lambda job: job.update({"timeout-minutes": 240}),
             lambda job: job["steps"][1]["with"].update({"ref": "main"}),
@@ -5445,11 +5445,6 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             "Build both checkouts and run every matrix row (epic and baseline alternating)"
         ):
             errors.append("the CUDA lane does not stage the Hub pins before it runs")
-        card = "Select the campaign card by UUID"
-        if card not in names or names.index(card) > names.index(
-            "Build both checkouts and run every matrix row (epic and baseline alternating)"
-        ):
-            errors.append("the CUDA lane does not select its card before it builds")
         return errors
 
     def test_mlx_decode_speedups_bench_is_dispatch_only_on_the_loaned_mac_and_bounded(self) -> None:

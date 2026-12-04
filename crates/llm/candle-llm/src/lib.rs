@@ -90,7 +90,7 @@ pub use models::{
     CausalLm, DeepStackFeatures, Qwen25VisionConfig, Qwen25VisionModel, Qwen35VisionConfig,
     Qwen35VisionModel, Qwen35VisionOutput, Qwen35VisionWeights, TapOutput, TapPositions,
 };
-pub use provider::{LlamaProvider, LoadMemoryEstimate, LoadRecord};
+pub use provider::{LlamaProvider, LoadMemoryEstimate, LoadRecord, SequenceInputs};
 
 /// Add only providers admitted to shipped Candle runtime catalogs.
 pub fn register_text_providers(

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Select the decode-speedups campaign's CUDA card by UUID (SW-7200), fail closed.
+"""Select a lane's CUDA card by UUID (SW-7200), fail closed.
 
     decode_bench_select_cuda_card.py <expected GPU UUID> <evidence dir>
 

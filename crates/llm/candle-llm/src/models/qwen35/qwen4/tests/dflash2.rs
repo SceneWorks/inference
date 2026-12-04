@@ -115,6 +115,41 @@ fn a_dflash2_draft_matches_sglang() {
 /// For scores of about 10 in size.
 const DRAFT_TOLERANCE: f32 = 2e-3;
 
+/// What the draft proposed at each of `proposed` is what it proposes when it is fed nothing but the
+/// tokens of `truth` before it.
+fn assert_draft_saw_only(
+    truth: &[i32],
+    model: &Qwen35Model,
+    draft: &BlockDraft,
+    proposed: &[(usize, Vec<i32>)],
+    what: &str,
+) {
+    for (at, proposed) in proposed {
+        let anchor = truth[at - 1];
+        let mut context = draft.new_context(0);
+        let rows = taps(model, draft, &truth[..at - 1], None);
+        draft.append_context(&mut context, &rows).unwrap();
+        let mut block = vec![anchor];
+        block.resize(proposed.len() + 1, draft.config().mask_token_id as i32);
+        let embeds = model
+            .embed_input_ids(&input_ids(&block, model.device()).unwrap())
+            .unwrap();
+        let (candidates, scores) = draft
+            .propose(&context, &embeds, proposed.len(), anchor, model)
+            .unwrap();
+        let k = candidates[0].len();
+        let mut from = 0;
+        for (row, token) in proposed.iter().enumerate() {
+            let what = format!("{what}: draft {row} at {at}");
+            let scores = &scores[(row * k + from) * k..][..k];
+            let best = scores.iter().copied().fold(f32::MIN, f32::max);
+            let found = candidates[row].iter().position(|id| id == token);
+            from = found.expect(&what);
+            assert!(scores[from] > best - 2.0 * DRAFT_TOLERANCE, "{what}");
+        }
+    }
+}
+
 /// As with the MTP head: whatever number of drafts is accepted, wherever that happens, the reply
 /// stays the plain one, and what the draft proposes next is what one proposes that was fed nothing but
 /// the accepted tokens.
@@ -128,8 +163,9 @@ fn rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft() {
         .collect();
     let end_of_text = tokens[37];
     let draft = draft(&device, DType::F32);
-    for budget in [12, 2048] {
-        let (model, _) = with_head(&device, budget);
+    for (budget, stepping) in [(12, false), (2048, false), (12, true), (2048, true)] {
+        let (mut model, _) = with_head(&device, DType::F32, budget);
+        model.set_device_positions(stepping);
         let target = TappedQwen35::for_draft(&model, &draft);
         let mut rejected_after = std::collections::BTreeSet::new();
         for length in [1, 9, 10, 11, 12, 36, 37, 38, 39, 40, 64] {
@@ -155,6 +191,7 @@ fn rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft() {
                 proposer: BlockDraftProposer::new(&draft, &model),
                 truth: &truth,
                 wrong: end_of_text,
+                right_from: usize::MAX,
                 proposed: Vec::new(),
             };
             let run = generate_speculative(
@@ -172,37 +209,72 @@ fn rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft() {
             assert!(run.record.accepted_tokens > 0);
             for (step, (at, proposed)) in proposer.proposed.iter().enumerate() {
                 rejected_after.insert((at + step % (proposed.len() + 1)) % 4);
-                let anchor = truth[at - 1];
-                let mut context = draft.new_context(0);
-                let rows = taps(&model, &draft, &truth[..at - 1], None);
-                draft.append_context(&mut context, &rows).unwrap();
-                let mut block = vec![anchor];
-                block.resize(proposed.len() + 1, draft.config().mask_token_id as i32);
-                let embeds = model
-                    .embed_input_ids(&input_ids(&block, &device).unwrap())
-                    .unwrap();
-                let (candidates, scores) = draft
-                    .propose(&context, &embeds, proposed.len(), anchor, &model)
-                    .unwrap();
-                let k = candidates[0].len();
-                let mut from = 0;
-                for (row, token) in proposed.iter().enumerate() {
-                    let what = format!("{budget}, {length}: draft {row} at {at}");
-                    let scores = &scores[(row * k + from) * k..][..k];
-                    let best = scores.iter().copied().fold(f32::MIN, f32::max);
-                    from = candidates[row]
-                        .iter()
-                        .position(|id| id == token)
-                        .expect(&what);
-                    assert!(scores[from] > best - 2.0 * DRAFT_TOLERANCE, "{what}");
-                }
             }
+            let what = format!("{budget}, {length} tokens");
+            assert_draft_saw_only(&truth, &model, &draft, &proposer.proposed, &what);
         }
         assert_eq!(rejected_after.len(), 4, "{rejected_after:?}");
     }
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::dflash2::rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft");
+}
+
+/// As with the MTP head: the plain steps of a pause return the draft's rows, and the draft gets them
+/// before it proposes again.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_pause_loses_none_of_the_rows_its_draft_needs() {
+    let (_guard, device) = proof_device();
+    let tokens: Vec<i32> = ids_of(&reference(), "long")
+        .into_iter()
+        .map(|id| id as i32)
+        .collect();
+    let prompt = &tokens[..38];
+    let greedy = config(160, SamplingParams::default(), 0);
+    let draft = draft(&device, DType::F32);
+    for (budget, stepping) in [(12, false), (2048, false), (12, true), (2048, true)] {
+        let what = format!("{budget} tokens attended, {stepping}");
+        let (mut model, _) = with_head(&device, DType::F32, budget);
+        model.set_device_positions(stepping);
+        let cancel = CancelFlag::new();
+        let (plain, _) =
+            generate_step(&model, prompt, &greedy, &cancel, &mut |_| {}, None).unwrap();
+        let truth = [prompt, &plain.tokens].concat();
+        let mut proposer = Corrected {
+            proposer: BlockDraftProposer::new(&draft, &model),
+            truth: &truth,
+            wrong: tokens[37],
+            right_from: prompt.len() + 60,
+            proposed: Vec::new(),
+        };
+        // A step over drafts costs 3.5 plain ones: the first ones lose, and the right ones gain.
+        let target = TappedQwen35::for_draft(&model, &draft);
+        let runner = GraphRunner::new(&target);
+        let run = timed_run_from(&runner, &mut proposer, prompt, &greedy, 3, 3.5);
+        assert_eq!(run.output.tokens, plain.tokens, "{what}");
+        assert_eq!(run.record.speculative_demoted_at, None, "{what}");
+        let at: Vec<usize> = proposer.proposed.iter().map(|(at, _)| *at).collect();
+        assert!(
+            at.windows(2).any(|w| w[1] > w[0] + 40),
+            "{what}: no pause in {at:?}"
+        );
+        assert_draft_saw_only(&truth, &model, &draft, &proposer.proposed, &what);
+        if device.is_cuda() && stepping {
+            // One graph per number of tokens, which returns the draft's rows too.
+            let graphs = run.record.cuda_graphs;
+            println!("{what}: {}", graphs.describe());
+            assert_eq!(graphs.fallback_reason, None, "{what}");
+            assert!(
+                (1..=4).contains(&graphs.captured) && graphs.replayed > 48,
+                "{what}: {}",
+                graphs.describe()
+            );
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::dflash2::a_pause_loses_none_of_the_rows_its_draft_needs");
 }
 
 /// The tiny model with one direction added to every embedding, which the head rows of a few tokens
