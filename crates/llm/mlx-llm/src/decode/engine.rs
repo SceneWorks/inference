@@ -2325,7 +2325,10 @@ where
             wants_hidden && !demoted && (probing || use_primary || controller.can_switch_to(kind));
         let base = target.cache_len(cache);
         let position = base + position_delta;
-        let forced_mtp_defer = forced_jump && kind == ProposerKind::Mtp && !demoted;
+        let forced_mtp_defer = forced_jump
+            && kind == ProposerKind::Mtp
+            && !demoted
+            && (use_primary || controller.can_switch_to(ProposerKind::Mtp));
         let record_catchup = !demoted
             && (probing
                 || forced_mtp_defer
@@ -3532,7 +3535,14 @@ fn decide_with_drafts(
         {
             draft_ids.truncate(stop + 1);
         }
-        let (committed, accepted) = greedy_commit(&target_argmax[..=draft_ids.len()], &draft_ids);
+        let (mut committed, accepted) =
+            greedy_commit(&target_argmax[..=draft_ids.len()], &draft_ids);
+        if let Some(stop) = committed
+            .iter()
+            .position(|t| config.stop_tokens.contains(t))
+        {
+            committed.truncate(stop + 1);
+        }
         return Ok((
             draft_ids,
             Decision {
@@ -3587,7 +3597,13 @@ fn decide(
     let greedy = config.sampling.temperature <= 0.0;
     if config.sampling.is_plain_greedy() && constraint.is_none() {
         let target_argmax = sampler.argmax_rows(logits)?;
-        let (committed, accepted) = greedy_commit(&target_argmax, drafts);
+        let (mut committed, accepted) = greedy_commit(&target_argmax, drafts);
+        if let Some(stop) = committed
+            .iter()
+            .position(|t| config.stop_tokens.contains(t))
+        {
+            committed.truncate(stop + 1);
+        }
         return Ok(Decision {
             committed,
             accepted,
@@ -3616,7 +3632,13 @@ fn decide(
             let extra_refs: Vec<&[i32]> = extra_storage.iter().map(Vec::as_slice).collect();
             let targets =
                 sampler.argmax_masked_rows(logits, history, &extra_refs, &borrowed_masks)?;
-            let (committed, accepted) = greedy_commit(&targets, drafts);
+            let (mut committed, accepted) = greedy_commit(&targets, drafts);
+            if let Some(stop) = committed
+                .iter()
+                .position(|t| config.stop_tokens.contains(t))
+            {
+                committed.truncate(stop + 1);
+            }
             return Ok(Decision {
                 committed,
                 accepted,

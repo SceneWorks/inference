@@ -1602,7 +1602,7 @@ mod cuda {
             cache_id: Some(777),
             any_allowed: true,
         };
-        let extra_histories: Vec<&[i32]> = vec![&[], &[1], &[3]];
+        let extra_histories: Vec<Vec<i32>> = vec![vec![], vec![1], vec![3]];
         let masks = vec![Some(m_all.clone()), Some(m_all.clone()), Some(m_all)];
 
         let n = 15_000u64;
@@ -1612,13 +1612,13 @@ mod cuda {
             let drawn = core_llm::speculative::sample_weighted(&q, rng.next_f32(), 1);
             let sib = if drawn == 1 { 3 } else { 1 };
             let mut tree = DraftTree::new();
-            tree.push(0, drawn, Some(q.clone()));
-            tree.push(0, sib, None);
+            tree.push(0, drawn, Some(q.clone())).unwrap();
+            tree.push(0, sib, None).unwrap();
             let walk = verify_tree_device(
                 &logits,
                 &tree,
-                &history,
                 &extra_histories,
+                &history,
                 &params,
                 &[],
                 &mut rng,

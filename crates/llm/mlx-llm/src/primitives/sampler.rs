@@ -1656,7 +1656,11 @@ pub fn verify_linear_device(
     if params.temperature <= 0.0 {
         let targets =
             argmax_masked_rows_device(&reshaped, base_history, &extra_refs, params, masks)?;
-        return Ok(greedy_commit(&targets, draft_ids));
+        let (mut committed, accepted) = greedy_commit(&targets, draft_ids);
+        if let Some(stop) = committed.iter().position(|t| stop_tokens.contains(t)) {
+            committed.truncate(stop + 1);
+        }
+        return Ok((committed, accepted));
     }
 
     let mut uniforms = Vec::with_capacity(2 * k + 1);
@@ -1768,11 +1772,13 @@ pub fn verify_linear_device(
         if (tid == 0u) {
             int d = drafts[i];
             int qk = q_kinds[i];
-            float p_d = p_probs[i * vocab + uint(d)];
-            float q_d = q_lookup_at(
-                qk, q_dense_rows[i], d, q_sparse_offs[i], q_sparse_offs[i + 1],
-                vocab, uint(d), q_dense, q_sparse_ids, q_sparse_w
-            );
+            float p_d = (d >= 0 && uint(d) < vocab) ? p_probs[i * vocab + uint(d)] : 0.0f;
+            float q_d = (d >= 0 && uint(d) < vocab)
+                ? q_lookup_at(
+                    qk, q_dense_rows[i], d, q_sparse_offs[i], q_sparse_offs[i + 1],
+                    vocab, uint(d), q_dense, q_sparse_ids, q_sparse_w
+                )
+                : 0.0f;
             float accept_prob = (q_d > 0.0f) ? min(1.0f, p_d / q_d) : 1.0f;
             float u_acc = uniforms[2u * i];
             if (u_acc < accept_prob) {
@@ -2183,10 +2189,14 @@ pub fn verify_tree_device(
             int qk_raw = q_kinds[child];
             int qs = q_sparse_offs[child];
             int qe = q_sparse_offs[child + 1];
-            float p_t = scratch[tok];
-            float q_t = (qk_raw == 0) ? 1.0f : q_lookup_at(
-                qk_raw, -1, tok, qs, qe, vocab, uint(tok), q_dense, q_sparse_ids, q_sparse_w
-            );
+            float p_t = (tok >= 0 && uint(tok) < vocab) ? scratch[tok] : 0.0f;
+            float q_t = (qk_raw == 0)
+                ? 1.0f
+                : ((tok >= 0 && uint(tok) < vocab)
+                    ? q_lookup_at(
+                        qk_raw, -1, tok, qs, qe, vocab, uint(tok), q_dense, q_sparse_ids, q_sparse_w
+                    )
+                    : 0.0f);
             int qk_eff = qk_raw;
             if (q_t <= 0.0f) {
                 qk_eff = 0;

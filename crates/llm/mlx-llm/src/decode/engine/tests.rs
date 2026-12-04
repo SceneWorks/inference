@@ -196,7 +196,11 @@ fn device_greedy_drafts_combine_readback_and_stop_counting_at_stop_token() {
     assert_eq!(xfer.elements, 4 + 3);
     assert_eq!(ids, vec![1, 2], "device drafts stop at first stop token");
     assert_eq!(decision.accepted, 2);
-    assert_eq!(decision.committed, vec![1, 2, 3]);
+    assert_eq!(
+        decision.committed,
+        vec![1, 2],
+        "no bonus token is committed past a stop token"
+    );
 
     // Compare against Drafts::Host on a mismatch case (`target=[1, 0, ...]`, `drafts=[1, 2, 3]`).
     let logits_mismatch = Array::from_slice(

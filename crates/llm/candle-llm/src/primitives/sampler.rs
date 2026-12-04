@@ -1075,6 +1075,11 @@ pub fn sample_sparse_candidates(
         }
         return best.map(|(u, _)| (u as i32, None));
     }
+    if degenerate_temperature(params.temperature) || entries.iter().any(|x| x.1.is_nan()) {
+        let _ = rng.next_f32();
+        let top = sparse_argmax(&entries);
+        return Some((top, Some(vec![(top, 1.0)])));
+    }
     let weights = sparse_nucleus_weights(&entries, params);
     let total: f32 = weights.iter().map(|x| x.1).sum();
     if total <= 0.0 || !total.is_finite() {
@@ -1422,7 +1427,7 @@ mod cuda {
     const MASK_CACHE_CAP: usize = 64;
 
     struct MaskGpuCache {
-        entries: std::collections::VecDeque<((usize, u64, usize), Tensor)>,
+        entries: std::collections::VecDeque<((u64, usize), Tensor)>,
     }
 
     impl Default for MaskGpuCache {
@@ -1443,17 +1448,19 @@ mod cuda {
         vocab: usize,
         device: &Device,
     ) -> Result<Tensor> {
-        let dev = device.as_cuda_device()?;
-        let ordinal = dev.cuda_stream().context().ordinal();
         let need_words = vocab.div_ceil(32);
         if let Some(cache_id) = mask.cache_id {
             if let Some(hit) = MASK_GPU_CACHE.with(|c| {
                 let mut cache = c.borrow_mut();
-                cache
-                    .entries
-                    .iter()
-                    .find(|(k, t)| *k == (ordinal, cache_id, vocab) && t.elem_count() >= need_words)
-                    .map(|(_, t)| t.clone())
+                let pos = cache.entries.iter().position(|(k, t)| {
+                    *k == (cache_id, vocab)
+                        && t.device().same_device(device)
+                        && t.elem_count() >= need_words
+                })?;
+                let (k, t) = cache.entries.remove(pos)?;
+                let out = t.clone();
+                cache.entries.push_back((k, t));
+                Some(out)
             }) {
                 return Ok(hit);
             }
@@ -1465,7 +1472,7 @@ mod cuda {
                 }
                 cache
                     .entries
-                    .push_back(((ordinal, cache_id, vocab), uploaded.clone()));
+                    .push_back(((cache_id, vocab), uploaded.clone()));
             });
             return Ok(uploaded);
         }

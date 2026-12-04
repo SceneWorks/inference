@@ -1255,7 +1255,10 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
         let step_want_hidden = wants_hidden && !demoted;
         let base = cache.len();
         let position = base + position_delta;
-        let forced_mtp_defer = forced_jump && kind == ProposerKind::Mtp && !demoted;
+        let forced_mtp_defer = forced_jump
+            && kind == ProposerKind::Mtp
+            && !demoted
+            && (use_primary || controller.can_switch_to(ProposerKind::Mtp));
         let record_catchup = !demoted
             && (probing
                 || forced_mtp_defer
@@ -1970,7 +1973,14 @@ fn decide(
         {
             draft_ids.truncate(stop + 1);
         }
-        let (committed, accepted) = greedy_commit(&target_argmax[..=draft_ids.len()], &draft_ids);
+        let (mut committed, accepted) =
+            greedy_commit(&target_argmax[..=draft_ids.len()], &draft_ids);
+        if let Some(stop) = committed
+            .iter()
+            .position(|t| config.stop_tokens.contains(t))
+        {
+            committed.truncate(stop + 1);
+        }
         // Every committed token is a device argmax (the sampler telemetry's device path).
         for _ in &committed {
             note_sampler_path(SamplerPath::Device);
