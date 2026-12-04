@@ -1322,11 +1322,11 @@ fn speculative_requests_emit_the_off_tokens_and_off_is_the_plain_loop() {
     println!("MODEL_INFERENCE_BODY_COMPLETED provider::tests::speculative_requests_emit_the_off_tokens_and_off_is_the_plain_loop");
 }
 
-/// sc-24446 (E5), SW-7237: `auto` reaches the engine with its adaptive controller and an explicit
+/// sc-24446 (E5): `auto` reaches the engine with its acceptance monitor and an explicit
 /// proposer does not. The synthetic hybrid's random MTP head never drafts a token the target
-/// accepts and its reply repeats itself, so `auto` (MTP at the recommended depth) turns to prompt
-/// lookup and the report says so, while the same proposer asked for explicitly runs to the end;
-/// both stream exactly `off`'s tokens.
+/// accepts, so `auto` (MTP at the recommended depth) is demoted after its first window and
+/// the report says where, while the same proposer asked for explicitly runs to the end; both
+/// stream exactly `off`'s tokens.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn auto_is_demoted_and_an_explicit_proposer_is_not() {
@@ -1351,15 +1351,23 @@ fn auto_is_demoted_and_an_explicit_proposer_is_not() {
         (auto.proposer, asked.proposer),
         (ProposerKind::Mtp, ProposerKind::Mtp)
     );
-    assert_eq!(asked.accepted_tokens, 0, "the fixture head never pays");
+    assert_eq!(
+        (auto.accepted_tokens, asked.accepted_tokens),
+        (0, 0),
+        "the fixture head never pays"
+    );
+    assert_eq!(
+        auto.speculative_demoted_at,
+        Some(1 + u64::from(core_llm::ACCEPTANCE_PROBE_VERIFIES)),
+        "{auto:?}"
+    );
     assert_eq!(asked.speculative_demoted_at, None, "{asked:?}");
-    let ended = |report: &core_llm::DecodeReport| {
-        let adaptive = report.adaptive_speculative.as_ref().unwrap();
-        (adaptive.adaptive, adaptive.final_proposer)
-    };
-    assert_eq!(ended(&auto), (true, ProposerKind::PromptLookup), "{auto:?}");
-    assert_eq!(ended(&asked), (false, ProposerKind::Mtp), "{asked:?}");
-    assert!(auto.accepted_tokens > 0 && auto.verify_steps < asked.verify_steps);
+    assert!(
+        auto.proposed_tokens < asked.proposed_tokens,
+        "auto stopped proposing: {} vs {}",
+        auto.proposed_tokens,
+        asked.proposed_tokens
+    );
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED provider::tests::auto_is_demoted_and_an_explicit_proposer_is_not");
 }
