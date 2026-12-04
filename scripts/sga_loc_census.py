@@ -10,7 +10,8 @@ import subprocess
 # Keep area boundaries stable so additions and deletions are visible between runs.
 AREAS = {
     "inference": ("crates/media/mlx-gen", "crates/media/candle-gen",
-                  "crates/media/gen-model-supra2", "crates/llm",
+                  "crates/media/gen-model-flux3", "crates/media/gen-model-supra2",
+                  "crates/llm",
                   "crates/audio", "crates/kernels", "crates/contracts", "crates/bundles",
                   "ios-host", "scripts", "tests"),
     "SceneWorks": ("crates/sceneworks-worker", "crates/sceneworks-core",

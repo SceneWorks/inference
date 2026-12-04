@@ -1,0 +1,25 @@
+[package]
+name = "sceneworks-gen-model-flux3"
+version = "0.1.0"
+edition = "2021"
+description = "Backend-generic FLUX 3 [klein] DiT and Euler flow-map/CFG sampling graph shared across MLX and Candle (SGA Pilot B)."
+license = "Apache-2.0"
+repository = "https://github.com/SceneWorks/inference"
+keywords = ["diffusion", "inference", "flux3", "model"]
+categories = ["science"]
+
+[lib]
+name = "gen_model_flux3"
+
+[features]
+default = []
+# Manual source-bound model input receipts; no ordinary runtime behavior changes.
+model-inference-proof = [
+    "sceneworks-gen-core/model-inference-proof",
+    "sceneworks-gen-backend/model-inference-proof",
+]
+
+[dependencies]
+sceneworks-gen-core = { workspace = true }
+sceneworks-gen-core-flux3 = { workspace = true }
+sceneworks-gen-backend = { workspace = true }

@@ -20,7 +20,7 @@ use crate::{CandleError as Error, CandleLatentOps, Result};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CandleLayerBackend;
 
-fn to_candle_dtype(dtype: DType) -> Result<CandleDType> {
+pub fn to_candle_dtype(dtype: DType) -> Result<CandleDType> {
     Ok(match dtype {
         DType::F32 => CandleDType::F32,
         DType::F16 => CandleDType::F16,
@@ -36,7 +36,7 @@ fn to_candle_dtype(dtype: DType) -> Result<CandleDType> {
     })
 }
 
-fn from_candle_dtype(dtype: CandleDType) -> Result<DType> {
+pub fn from_candle_dtype(dtype: CandleDType) -> Result<DType> {
     Ok(match dtype {
         CandleDType::F32 => DType::F32,
         CandleDType::F16 => DType::F16,

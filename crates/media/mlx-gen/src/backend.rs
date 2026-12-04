@@ -28,7 +28,7 @@ fn shape_i32(shape: &[usize]) -> Result<Vec<i32>> {
         .collect()
 }
 
-fn to_mlx_dtype(dtype: DType) -> MlxDtype {
+pub fn to_mlx_dtype(dtype: DType) -> MlxDtype {
     match dtype {
         DType::F32 => MlxDtype::Float32,
         DType::F16 => MlxDtype::Float16,
@@ -40,7 +40,7 @@ fn to_mlx_dtype(dtype: DType) -> MlxDtype {
     }
 }
 
-fn from_mlx_dtype(dtype: MlxDtype) -> Result<DType> {
+pub fn from_mlx_dtype(dtype: MlxDtype) -> Result<DType> {
     Ok(match dtype {
         MlxDtype::Float32 => DType::F32,
         MlxDtype::Float16 => DType::F16,

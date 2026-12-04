@@ -252,7 +252,9 @@ def select_lanes(paths: Iterable[str], force_all: bool = False) -> dict[str, boo
             lanes.update(windows_cuda=True, real_weights=True, release=True)
             continue
 
-        if _under(path, "crates/media/gen-model-supra2"):
+        if _under(path, "crates/media/gen-model-flux3") or _under(
+            path, "crates/media/gen-model-supra2"
+        ):
             lanes.update(
                 contracts=True,
                 candle_cpu=True,

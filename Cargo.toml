@@ -51,6 +51,7 @@ members = [
     "crates/llm/mlx-llm",
     "crates/llm/mlx-llm/server",
     "crates/media/gen-cv",
+    "crates/media/gen-model-flux3",
     "crates/media/gen-model-supra2",
     "crates/media/mlx-gen",
     "crates/media/mlx-gen/mlx-gen-*",
@@ -72,6 +73,7 @@ exclude = [
 [workspace.dependencies]
 candle-checkpoint = { path = "crates/layers/candle-checkpoint" }
 sceneworks-gen-cv = { path = "crates/media/gen-cv" }
+sceneworks-gen-model-flux3 = { path = "crates/media/gen-model-flux3" }
 sceneworks-gen-model-supra2 = { path = "crates/media/gen-model-supra2" }
 sceneworks-load-progress = { path = "crates/contracts/load-progress" }
 core-llm = { path = "crates/contracts/core-llm" }
