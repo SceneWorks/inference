@@ -86,6 +86,7 @@ mod descriptor;
 mod generate;
 #[cfg(any(feature = "test-kv-arm", feature = "model-inference-proof"))]
 mod sensenova_proof;
+mod sequence_logits;
 mod snapshot_headers;
 mod vision_tower;
 pub use admission::LoadMemoryEstimate;
@@ -103,6 +104,7 @@ pub use descriptor::{
 };
 #[cfg(test)]
 use generate::*;
+pub use sequence_logits::SequenceInputs;
 #[cfg(test)]
 pub(crate) use snapshot_headers::write_test_snapshot_tensors;
 use snapshot_headers::*;
