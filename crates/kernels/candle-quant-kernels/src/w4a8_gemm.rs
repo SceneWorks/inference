@@ -73,12 +73,15 @@ pub const W4A8_GEMM_OPERAND_ALIGN: u64 = 16;
 pub const W4A8_GEMM_FUNCTION: &str = "w4a8_int4_gemm";
 /// The fused activation prep entry point (ConvRot FHT + row-wise int8 quantizer).
 pub const W4A8_QUANTIZE_FUNCTION: &str = "w4a8_quantize_fht256";
+/// Shared-memory bytes ahead of the activation prep's 64-byte-per-thread row buffer (one `F32` per
+/// warp of the widest block).
+pub const W4A8_QUANTIZE_SHARED_HEADER: u32 = 128;
 /// The rotation block the fused activation prep implements (the frozen W4A8 dialect's).
 pub const W4A8_QUANTIZE_GROUP: usize = 256;
 
 /// The fused W4A8 GEMM source, compiled once per device through the [`crate::nvrtc`] seam.
 pub const W4A8_GEMM_SRC: KernelSource = KernelSource {
-    name: "w4a8_int4_int8mma_gemm_v1",
+    name: "w4a8_int4_int8mma_gemm_v2",
     src: include_str!("w4a8_gemm.cu"),
     cc_floor: W4A8_GEMM_COMPUTE_CAP_FLOOR,
 };
@@ -191,6 +194,22 @@ impl W4A8GemmError {
             Self::Compile(e) => e.label(),
             Self::Candle(_) => "candle",
         }
+    }
+}
+
+impl W4A8GemmError {
+    /// This error as a declined media fused-path attempt, or the failure itself.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn declined<T>(self) -> candle_core::Result<crate::fused_path::Attempt<T>> {
+        use crate::fused_path::{Attempt, PathReason};
+        Ok(Attempt::Reference(match self {
+            Self::Candle(e) => return Err(e),
+            Self::Compile(e) => e.into(),
+            Self::Refused(W4A8GemmRefusal::Dtype(d)) => PathReason::Dtype(d),
+            Self::Refused(W4A8GemmRefusal::TooLarge) => PathReason::IndexOverflow,
+            Self::Refused(W4A8GemmRefusal::Misaligned { .. }) => PathReason::Layout,
+            Self::Refused(_) => PathReason::Shape,
+        }))
     }
 }
 
@@ -324,6 +343,12 @@ pub fn check_w4a8_quantize(
     Ok(code)
 }
 
+/// Threads per block of the activation prep for rows of `k` values: one per 16 values in whole
+/// warps, at most what 48 KiB of shared memory buffers (a wider row is rotated in several chunks).
+pub fn w4a8_quantize_threads(k: usize) -> u32 {
+    (k / 16).clamp(1, 736).next_multiple_of(32) as u32
+}
+
 /// A W4A8 tier refusal: the device cannot execute W4A8 at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct W4A8TierRefusal {
@@ -368,7 +393,11 @@ pub struct W4A8GemmOperands<'a> {
 }
 
 #[cfg(feature = "cuda")]
-pub use cuda_impl::{w4a8_gemm, w4a8_gemm_aligned, w4a8_quantize_activation};
+pub use cuda_impl::{
+    convrot_quantize_activation, w4a8_gemm, w4a8_gemm_aligned, w4a8_quantize_activation,
+};
+#[cfg(feature = "cuda")]
+pub(crate) use cuda_impl::{device_cap, operand_shape};
 
 #[cfg(feature = "cuda")]
 mod cuda_impl {
@@ -409,7 +438,7 @@ mod cuda_impl {
         Ok(*w.entry(ordinal).or_insert_with(|| Box::leak(Box::new(f))))
     }
 
-    fn device_cap(dev: &CudaDevice) -> Result<(i32, i32), W4A8GemmError> {
+    pub(crate) fn device_cap(dev: &CudaDevice) -> Result<(i32, i32), W4A8GemmError> {
         crate::nvrtc::device_compute_cap(dev).map_err(|message| {
             W4A8GemmError::Compile(KernelCompileError::Device {
                 name: W4A8_GEMM_SRC.name,
@@ -429,6 +458,16 @@ mod cuda_impl {
     /// `CublasLt::quantize_kitchen_int8`. `x` is `[m, k]` F32/BF16/F16 on CUDA (copied to
     /// contiguous if it is not); returns `U8 [m, k]` codes and `F32 [m, 1]` row scales.
     pub fn w4a8_quantize_activation(x: &Tensor) -> Result<(Tensor, Tensor), W4A8GemmError> {
+        convrot_quantize_activation(x, false)
+    }
+
+    /// [`w4a8_quantize_activation`] with the codec's rotated-row rounding spelled out:
+    /// `source_rounded_rows` rounds the rotated values to `x`'s dtype before the row absmax (the
+    /// ConvRot INT8 codec, [`crate::convrot_int8`]); `false` takes it from the F32 butterfly (W4A8).
+    pub fn convrot_quantize_activation(
+        x: &Tensor,
+        source_rounded_rows: bool,
+    ) -> Result<(Tensor, Tensor), W4A8GemmError> {
         let Device::Cuda(dev) = x.device() else {
             return Err(W4A8GemmRefusal::Operands.into());
         };
@@ -439,10 +478,12 @@ mod cuda_impl {
         let mut q = unsafe { dev.alloc::<u8>(m * k) }?;
         let mut scales = unsafe { dev.alloc::<f32>(m) }?;
         let ki = k as i32;
+        let round_rows = i32::from(source_rounded_rows);
+        let threads = w4a8_quantize_threads(k);
         let cfg = LaunchConfig {
             grid_dim: (m as u32, 1, 1),
-            block_dim: (256, 1, 1),
-            shared_mem_bytes: 0,
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: W4A8_QUANTIZE_SHARED_HEADER + threads * 64,
         };
         let stream = dev.cuda_stream();
         let (g, l) = x.storage_and_layout();
@@ -451,6 +492,7 @@ mod cuda_impl {
                 let xv = view::<$ty>(&g, l)?;
                 let mut b = stream.launch_builder(&f.quantize);
                 b.arg(&xv).arg(&mut q).arg(&mut scales).arg(&ki).arg(&code);
+                b.arg(&round_rows);
                 unsafe { b.launch(cfg) }.map_err(drv)?;
             }};
         }
@@ -526,7 +568,11 @@ mod cuda_impl {
         Ok(fresh)
     }
 
-    fn operand_shape(t: &Tensor, dtype: DType, elems: usize) -> Result<(), W4A8GemmRefusal> {
+    pub(crate) fn operand_shape(
+        t: &Tensor,
+        dtype: DType,
+        elems: usize,
+    ) -> Result<(), W4A8GemmRefusal> {
         if t.dtype() != dtype || t.elem_count() != elems || !t.is_contiguous() {
             return Err(W4A8GemmRefusal::Operands);
         }
@@ -799,6 +845,20 @@ mod tests {
         );
     }
 
+    /// The prep's block fits the default 48 KiB of shared memory for every row width, in whole
+    /// warps, and covers a row in one chunk up to the widest transformer feed-forward.
+    #[test]
+    fn activation_prep_block_fits_shared_memory() {
+        for k in (256..=65_536).step_by(256) {
+            let t = w4a8_quantize_threads(k);
+            assert_eq!(t % 32, 0);
+            assert!(W4A8_QUANTIZE_SHARED_HEADER + t * 64 <= 48 * 1024, "{k}");
+            assert!(t / 32 * 4 <= W4A8_QUANTIZE_SHARED_HEADER);
+            assert!(k > 8_192 || t as usize * 16 >= k, "{k}");
+        }
+        assert_eq!(w4a8_quantize_threads(3_072), 192);
+    }
+
     #[test]
     fn tier_floor_is_sm80() {
         assert_eq!(
@@ -822,9 +882,7 @@ mod tests {
             "void __launch_bounds__(W4A8_THREADS) {W4A8_GEMM_FUNCTION}("
         )));
         assert!(src.contains("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32"));
-        assert!(src.contains(&format!(
-            "void __launch_bounds__(256) {W4A8_QUANTIZE_FUNCTION}("
-        )));
+        assert!(src.contains(&format!("void {W4A8_QUANTIZE_FUNCTION}(")));
         // The tile constants the host plans with are the kernel's.
         assert!(src.contains(&format!("#define W4A8_BM {W4A8_GEMM_TILE_M}")));
         assert!(src.contains(&format!("#define W4A8_BN {W4A8_GEMM_TILE_N}")));

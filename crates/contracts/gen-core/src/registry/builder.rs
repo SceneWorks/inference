@@ -246,7 +246,10 @@ pub(super) fn validate_checkpoint_adapters(
         }
 
         if let Some(reuse) = adapter.loader_reuse {
-            if !is_registry_ident(reuse.provider_id)
+            let mut providers = std::collections::BTreeSet::new();
+            if reuse
+                .provider_ids()
+                .any(|id| !is_registry_ident(id) || !providers.insert(id))
                 || !component_roles.contains(reuse.component_role)
                 || !base_roles.contains(reuse.base_component_role)
                 || reuse.component_role == reuse.base_component_role
@@ -454,6 +457,25 @@ pub(super) fn validate_checkpoint_adapters(
                     "checkpoint-adapter '{}' family '{}' does not match generator '{}' family '{}'",
                     adapter.adapter_id, adapter.family, binding.provider_id, descriptor.family
                 )));
+            }
+            for alternate in adapter
+                .loader_reuse
+                .iter()
+                .flat_map(|reuse| reuse.alternate_provider_ids)
+            {
+                // Same family and backend as the bound provider, or the component is not its.
+                if !generators.iter().any(|generator| {
+                    let candidate = (generator.descriptor)();
+                    candidate.id == *alternate
+                        && candidate.family == descriptor.family
+                        && candidate.backend == descriptor.backend
+                }) {
+                    return Err(Error::Msg(format!(
+                        "checkpoint-adapter '{}' names alternate provider '{alternate}', which is \
+                         not a registered {} generator of family '{}'",
+                        adapter.adapter_id, descriptor.backend, descriptor.family
+                    )));
+                }
             }
             imported_models.push(ImportedModelRegistration {
                 family: adapter.compatibility_projection.family,

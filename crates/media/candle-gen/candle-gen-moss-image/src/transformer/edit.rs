@@ -83,25 +83,19 @@ pub(crate) fn edit_body_attention(
     let attn_text = attention(&q_text, &k_all, &v_all)?;
     Ok(Tensor::cat(&[&attn_text, &v_video], 2)?)
 }
-fn promoted_dtype(a: DType, b: DType) -> DType {
-    if a == DType::F32 || b == DType::F32 {
-        DType::F32
-    } else {
-        a
-    }
-}
 impl Block {
     fn edit_qkv(&self, x: &Tensor, rope: &Tensor, m: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
         let part = |i| m.i((.., i, ..))?.unsqueeze(1);
-        let dtype = promoted_dtype(self.n1.out_dtype(x.dtype()), m.dtype());
+        let dtype = promoted(self.n1.out_dtype(x.dtype()), m.dtype());
         let y = self
             .n1
             .norm_modulate(x, &part(1)?, &part(0)?, dtype, self.q.dtype())?;
         let (b, s, d) = y.dims3()?;
         let shape = (b, s, self.heads, d / self.heads);
-        let q = self.qn.forward(&self.q.forward(&y)?.reshape(shape)?)?;
-        let k = self.kn.forward(&self.k.forward(&y)?.reshape(shape)?)?;
-        let v = self.v.forward(&y)?.reshape(shape)?.transpose(1, 2)?;
+        let [q, k, v] = Linear::forward_shared([&self.q, &self.k, &self.v], &y)?;
+        let q = self.qn.forward(&q.reshape(shape)?)?;
+        let k = self.kn.forward(&k.reshape(shape)?)?;
+        let v = v.reshape(shape)?.transpose(1, 2)?;
         Ok((
             rotate(&q, rope)?.to_dtype(v.dtype())?.transpose(1, 2)?,
             rotate(&k, rope)?.to_dtype(v.dtype())?.transpose(1, 2)?,
@@ -112,15 +106,8 @@ impl Block {
         let part = |i| m.i((.., i, ..))?.unsqueeze(1);
         let a = a.transpose(1, 2)?.reshape(x.shape())?;
         let projected = self.o.forward(&a)?;
-        let dtype = promoted_dtype(projected.dtype(), m.dtype());
-        let attn_residual = projected
-            .to_dtype(dtype)?
-            .broadcast_mul(&part(2)?.to_dtype(dtype)?)?;
-        let x_dtype = promoted_dtype(x.dtype(), attn_residual.dtype());
-        let x = x
-            .to_dtype(x_dtype)?
-            .add(&attn_residual.to_dtype(x_dtype)?)?;
-        let dtype = promoted_dtype(self.n2.out_dtype(x.dtype()), m.dtype());
+        let x = gated_residual(x, &projected, &part(2)?)?;
+        let dtype = promoted(self.n2.out_dtype(x.dtype()), m.dtype());
         let y = self
             .n2
             .norm_modulate(&x, &part(4)?, &part(3)?, dtype, self.q.dtype())?;
@@ -129,13 +116,7 @@ impl Block {
         let y = self
             .down
             .forward(&edit_situ(&hg.narrow(2, 0, f)?, &hg.narrow(2, f, f)?)?)?;
-        let dtype = promoted_dtype(y.dtype(), m.dtype());
-        let ffn_residual = y
-            .to_dtype(dtype)?
-            .broadcast_mul(&part(5)?.to_dtype(dtype)?)?;
-        let out_dtype = promoted_dtype(x.dtype(), ffn_residual.dtype());
-        Ok(x.to_dtype(out_dtype)?
-            .add(&ffn_residual.to_dtype(out_dtype)?)?)
+        gated_residual(&x, &y, &part(5)?)
     }
     fn edit_reference(
         &self,
@@ -389,14 +370,7 @@ impl Transformer {
                 .to_dtype(self.video.dtype())?
                 .contiguous()?,
         )?;
-        let original = rope(
-            h,
-            w,
-            text_len,
-            self.g.dim / self.g.heads,
-            video.dtype(),
-            self.device(),
-        )?;
+        let original = self.rope_table(h, w, text_len, video.dtype())?;
         let text_rope = original.narrow(1, h * w, text_len)?;
         let mut text = self.project_context(context)?;
         for block in &self.text_blocks {
@@ -440,7 +414,7 @@ impl Transformer {
         let body = body
             .narrow(1, text_len, h * w)?
             .to_dtype(self.norm.0.dtype())?;
-        let head_dtype = promoted_dtype(self.norm.out_dtype(body.dtype()), head.dtype());
+        let head_dtype = promoted(self.norm.out_dtype(body.dtype()), head.dtype());
         let output = self.norm.norm_modulate(
             &body,
             &head.i((.., 1, ..))?.unsqueeze(1)?,

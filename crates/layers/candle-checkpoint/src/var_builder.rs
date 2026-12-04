@@ -410,6 +410,27 @@ impl NativeLinearWeight for SourceLinear {
             NativeOp::Fp8(op) => op.forward_with_bias(x, bias),
         }
     }
+    fn prepare_input(&self, x: &Tensor) -> Result<Option<candle_nn::linear::PreparedInput>> {
+        match &self.op {
+            NativeOp::ConvRot(op) => Ok(Some(Arc::new(op.prepare(x)?))),
+            _ => Ok(None),
+        }
+    }
+    fn forward_prepared(
+        &self,
+        prepared: &candle_nn::linear::PreparedInput,
+        bias: Option<&Tensor>,
+    ) -> Result<Option<Tensor>> {
+        match (
+            &self.op,
+            prepared.downcast_ref::<candle_quant_kernels::convrot_int8::ConvRotInput>(),
+        ) {
+            (NativeOp::ConvRot(op), Some(input)) if op.accepts(input) => {
+                op.forward_prepared(input, bias).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
     fn checkpoint_bias_dtype(&self) -> Option<DType> {
         self.source.reader().projection_bias_dtype(&self.key)
     }

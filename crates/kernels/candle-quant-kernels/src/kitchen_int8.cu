@@ -47,3 +47,32 @@ extern "C" __global__ void kitchen_int8_quantize(
         q[offset+j]=(unsigned char)(signed char)rounded;
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The INT8 epilogue in one launch: `((float)acc * sx[row]) * sw[col] [+ bias[col]]`, each step one
+// rounded binary32 operation, then ONE rounding to the output dtype. One block per row.
+// ---------------------------------------------------------------------------------------------
+__device__ __forceinline__ void kci_store(void* p, int dt, unsigned long long i, float v) {
+    // `v` is already a `dt` value for the 16-bit dtypes (the caller `source_round`s it).
+    if (dt == 1) {
+        ((unsigned short*)p)[i] = (unsigned short)(__float_as_uint(v) >> 16);
+    } else if (dt == 2) {
+        unsigned short h;
+        asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(v));
+        ((unsigned short*)p)[i] = h;
+    } else {
+        ((float*)p)[i] = v;
+    }
+}
+
+extern "C" __global__ void kitchen_int8_epilogue(
+    const int* acc, const float* sx, const float* sw, const float* bias, void* out, int n,
+    int dtype) {
+    const unsigned long long offset = (unsigned long long)blockIdx.x * n;
+    const float s = sx[blockIdx.x];
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        float v = __fmul_rn(__fmul_rn((float)acc[offset + j], s), sw[j]);
+        if (bias) v = __fadd_rn(v, bias[j]);
+        kci_store(out, dtype, offset + j, source_round(v, dtype));
+    }
+}

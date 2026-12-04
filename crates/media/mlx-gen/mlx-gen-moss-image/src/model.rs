@@ -234,7 +234,6 @@ pub(crate) fn route_for(variant: MossImageVariant) -> gen_core::RouteRecord {
                 requires_identity_overlay: false,
                 plan: Some(crate::weight_plan::moss_image_weight_plan(
                     variant.provider_id(),
-                    is_base,
                 )),
                 ..Default::default()
             },

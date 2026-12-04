@@ -157,6 +157,15 @@ impl MemPool {
         self.attr(sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD)
     }
 
+    /// Set [`release_threshold`](Self::release_threshold). Returns whether the write landed.
+    /// Prefer [`retain`], which restores it.
+    pub fn set_release_threshold(&self, bytes: u64) -> bool {
+        self.set_attr(
+            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+            bytes,
+        )
+    }
+
     /// Reset both high-water marks to zero. Returns whether both writes landed.
     ///
     /// Quiesce first — see trap 2 in the module docs.
@@ -183,6 +192,79 @@ impl MemPool {
     /// so on a stock candle setup this is a **no-op**.
     pub fn trim(&self) -> bool {
         unsafe { sys::cuMemPoolTrimTo(self.0, 0) == sys::CUresult::CUDA_SUCCESS }
+    }
+}
+
+/// Overlapping [`retain`] scopes per device: how many are open, and the threshold the first found.
+static RETAINING: std::sync::Mutex<std::collections::BTreeMap<usize, (usize, u64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A scope in which the device's pool keeps freed memory across synchronizations ([`retain`]).
+#[must_use = "the pool returns to releasing on every synchronize when this drops"]
+pub struct PoolRetention {
+    device: candle_core::CudaDevice,
+    pool: MemPool,
+    ordinal: usize,
+}
+
+/// Keep the memory `device`'s current pool frees until the returned scope drops, instead of
+/// handing it back to the driver at every synchronize.
+///
+/// At the driver's default release threshold of 0 a step that synchronizes after every transformer
+/// block (for cancellation) unmaps and remaps that block's whole working set each time. On Windows
+/// (WDDM) that mapping runs on the host at roughly the size of the block's outputs, so it costs more
+/// than the block's own arithmetic, and more again when the CPU is busy.
+///
+/// A step's blocks reuse one another's buffers, so the pool settles at the step's own peak.
+/// Dropping the last open scope restores the threshold it found, synchronizes and trims, so whatever
+/// runs next (a decoder, an admission check, another process) sees the memory come back.
+///
+/// `None` (nothing changes) off CUDA or when the driver refuses the attribute.
+pub fn retain(device: &candle_core::Device) -> Option<PoolRetention> {
+    let candle_core::Device::Cuda(device) = device else {
+        return None;
+    };
+    let context = device.cuda_stream().context().clone();
+    context.bind_to_thread().ok()?;
+    let ordinal = context.ordinal();
+    let pool = MemPool::device_current(i32::try_from(ordinal).ok()?)?;
+    let mut open = RETAINING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((scopes, _)) = open.get_mut(&ordinal) {
+        *scopes += 1;
+    } else {
+        let found = pool.release_threshold()?;
+        if !pool.set_release_threshold(u64::MAX) {
+            return None;
+        }
+        open.insert(ordinal, (1, found));
+    }
+    Some(PoolRetention {
+        device: device.clone(),
+        pool,
+        ordinal,
+    })
+}
+
+impl Drop for PoolRetention {
+    fn drop(&mut self) {
+        let mut open = RETAINING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((scopes, found)) = open.get_mut(&self.ordinal) else {
+            return;
+        };
+        *scopes -= 1;
+        if *scopes > 0 {
+            return;
+        }
+        let found = *found;
+        open.remove(&self.ordinal);
+        let stream = self.device.cuda_stream();
+        let _ = stream.context().bind_to_thread();
+        self.pool.set_release_threshold(found);
+        // The frees are stream-ordered: they land at the synchronize, then the pages can go back.
+        let _ = stream.synchronize();
+        if found == 0 {
+            self.pool.trim();
+        }
     }
 }
 
@@ -230,4 +312,37 @@ pub fn reset_cuda_mempool_high_water(ordinal: i32) -> bool {
 /// driver error. See [`reset_cuda_mempool_high_water`] for why this narrower pair still exists.
 pub fn cuda_mempool_used_high_bytes(ordinal: i32) -> Option<u64> {
     MemPool::device_default(ordinal)?.used_high()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::{DType, Device, Tensor};
+
+    /// Nested scopes keep freed blocks across a synchronize; the last one to drop restores the
+    /// threshold and hands the memory back.
+    #[test]
+    #[ignore = "CUDA compute: run by the validation workflow, not CI"]
+    fn retention_gpu_keeps_freed_memory_until_the_last_scope_drops() {
+        const BYTES: usize = 256 << 20;
+        let device = Device::new_cuda(0).unwrap();
+        let pool = MemPool::device_current(0).unwrap();
+        let cycle = || {
+            drop(Tensor::zeros(BYTES, DType::U8, &device).unwrap());
+            device.synchronize().unwrap();
+            pool.reserved().unwrap()
+        };
+        let found = pool.release_threshold().unwrap();
+        let before = cycle();
+        let outer = retain(&device).expect("CUDA device");
+        let inner = retain(&device).expect("CUDA device");
+        assert!(cycle() >= before + BYTES as u64);
+        drop(outer);
+        assert_eq!(pool.release_threshold(), Some(u64::MAX));
+        assert!(cycle() >= before + BYTES as u64);
+        drop(inner);
+        assert_eq!(pool.release_threshold(), Some(found));
+        assert!(pool.reserved().unwrap() <= before);
+        assert!(retain(&Device::Cpu).is_none());
+    }
 }

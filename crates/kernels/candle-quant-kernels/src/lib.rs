@@ -77,6 +77,7 @@ pub mod convrot;
 pub mod convrot_int8;
 pub mod cublaslt;
 pub mod decode_attention;
+pub mod dit_elementwise;
 #[cfg(feature = "cuda")]
 pub mod eight_bit_linear;
 pub mod flux3_quant;
@@ -87,6 +88,7 @@ pub mod fused_path;
 pub mod gated_delta;
 pub mod gdn_prep;
 pub mod gdn_tree_kernels;
+pub mod int8_gemm;
 pub mod media_rope;
 pub mod moe_gemv;
 pub mod nvfp4;
@@ -199,10 +201,12 @@ pub const NVRTC_SOURCES: &[KernelSource] = &[
     ACT_QUANT_SRC,
     adaln::ADALN_SRC,
     adaln_chain::ADALN_CHAIN_SRC,
+    dit_elementwise::DIT_ELEMENTWISE_SRC,
     cublaslt::SCALAR_FP8_SOURCE,
     cublaslt::W4A8_DEQUANT_SOURCE,
     cublaslt::KITCHEN_INT8_SOURCE,
     w4a8_gemm::W4A8_GEMM_SRC,
+    int8_gemm::INT8_GEMM_SRC,
     flux3_quant::FLUX3_QUANT_SRC,
     DECODE_ATTENTION_SRC,
     BLOCK_DRAFT_KERNELS_SRC,

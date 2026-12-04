@@ -4112,8 +4112,23 @@ fn per_component_bytes_from_root_subdirs_handles_flat_files() {
 
 #[test]
 fn reused_import_loader_requires_declared_component_and_uses_ordinary_registration() {
+    fn alternate_descriptor() -> ModelDescriptor {
+        ModelDescriptor {
+            id: "dummy_test_alternate",
+            ..dummy_descriptor()
+        }
+    }
+    fn load_alternate(_spec: &LoadSpec) -> Result<Box<dyn Generator>> {
+        Ok(Box::new(DummyGen {
+            desc: alternate_descriptor(),
+        }))
+    }
+    crate::register_generators! {
+        const ALTERNATE = alternate_descriptor => load_alternate
+    }
     const REUSE: CheckpointLoaderReuseRegistration = CheckpointLoaderReuseRegistration {
         provider_id: "dummy_test_model",
+        alternate_provider_ids: &["dummy_test_alternate"],
         component_role: "transformer",
         base_component_role: "base-snapshot",
         supported_source_codecs: &[crate::DENSE_BF16_CODEC.codec_id],
@@ -4140,9 +4155,16 @@ fn reused_import_loader_requires_declared_component_and_uses_ordinary_registrati
     };
     let registry = ProviderRegistryBuilder::new()
         .register_generator(DUMMY_GENERATOR_REGISTRATION)
+        .register_generator(ALTERNATE)
         .register_checkpoint_adapter(adapter)
         .build()
         .unwrap();
+    // An alternate that this platform does not register is refused at build.
+    assert!(ProviderRegistryBuilder::new()
+        .register_generator(DUMMY_GENERATOR_REGISTRATION)
+        .register_checkpoint_adapter(adapter)
+        .build()
+        .is_err());
     let missing = LoadSpec::new(WeightsSource::Dir("snapshot".into()));
     let load = |spec: &LoadSpec| {
         registry.load_imported(
@@ -4169,7 +4191,21 @@ fn reused_import_loader_requires_declared_component_and_uses_ordinary_registrati
         load(&replacement).unwrap().descriptor().id,
         "dummy_test_model"
     );
+    let named = |id| {
+        registry.load_imported_as(
+            "test",
+            ImportedModelSource::TransformerFile,
+            ImportedModelOperation::Generate,
+            Some(id),
+            &replacement,
+        )
+    };
+    for id in ["dummy_test_model", "dummy_test_alternate"] {
+        assert_eq!(named(id).unwrap().descriptor().id, id);
+    }
+    assert!(named("dummy_unrelated").is_err());
     let unknown = replacement
+        .clone()
         .with_checkpoint_component("vae", WeightsSource::File("ignored.safetensors".into()));
     assert!(load(&unknown).is_err());
     let mut invalid = adapter;
@@ -4179,6 +4215,7 @@ fn reused_import_loader_requires_declared_component_and_uses_ordinary_registrati
     });
     assert!(ProviderRegistryBuilder::new()
         .register_generator(DUMMY_GENERATOR_REGISTRATION)
+        .register_generator(ALTERNATE)
         .register_checkpoint_adapter(invalid)
         .build()
         .is_err());

@@ -360,9 +360,11 @@ impl Sources {
     ) -> gen_core::Result<Self> {
         check()?;
         let imported = spec.checkpoint_component("transformer");
-        if imported.is_some() && selection.is_some_and(|mode| mode != MossImageAcceleration::Off) {
+        if imported.is_some() && selection.is_some_and(|mode| mode.is_full_fp32()) {
             return Err(gen_core::Error::Unsupported(
-                "imported MOSS transformer does not support published DMD replacement modes".into(),
+                "an imported MOSS transformer cannot run an FP32 acceleration mode: it would \
+                 replace or expand the imported weights; use turbo4_bf16, turbo8_bf16 or unmerged_bf16"
+                    .into(),
             ));
         }
         let shared_only = selection.is_none();

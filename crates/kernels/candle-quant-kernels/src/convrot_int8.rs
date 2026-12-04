@@ -4,6 +4,31 @@ use candle_core::{DType, Device, Tensor};
 use gen_core::convrot_int8::ConvRotInt8;
 use std::collections::HashMap;
 
+/// The path record of the one-launch activation prep (rotation + row quantizer) this codec shares
+/// with W4A8; the reference is the dense rotation followed by the row quantizer kernel.
+pub static CONVROT_PREP_PATH: crate::fused_path::FusedKernelPath =
+    crate::fused_path::FusedKernelPath::new("convrot_prep", "CANDLE_FUSED_CONVROT_PREP");
+
+/// The path record of the one-launch int8 GEMM with its epilogue
+/// ([`crate::int8_gemm`]); the reference is the cuBLASLt int32 IGEMM, then the epilogue.
+pub static CONVROT_GEMM_PATH: crate::fused_path::FusedKernelPath =
+    crate::fused_path::FusedKernelPath::new("convrot_gemm", "CANDLE_FUSED_CONVROT_GEMM");
+
+/// An activation already rotated and quantized for ConvRot INT8: its signed codes and unrounded
+/// row scales. Projections that read the same activation (q / k / v) share one.
+pub struct ConvRotInput {
+    #[cfg(feature = "cuda")]
+    codes: crate::cublaslt::DevInt8,
+    #[cfg(feature = "cuda")]
+    scales: Tensor,
+    #[cfg(feature = "cuda")]
+    group: usize,
+    #[cfg(feature = "cuda")]
+    dims: Vec<usize>,
+    #[cfg(feature = "cuda")]
+    dtype: DType,
+}
+
 /// One compact signed INT8 projection. Non-CUDA builds refuse, never dequantize.
 pub struct ConvRotLinear {
     descriptor: ConvRotInt8,
@@ -102,15 +127,17 @@ impl ConvRotLinear {
         &self.device
     }
     pub fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        self.forward_inner(x, None)
+        self.forward_prepared(&self.prepare(x)?, None)
     }
 
     /// Add a caller-owned bias in the same FP32 epilogue as a checkpoint-owned bias.
     pub fn forward_with_bias(&self, x: &Tensor, bias: &Tensor) -> Result<Tensor> {
-        self.forward_inner(x, Some(bias))
+        self.forward_prepared(&self.prepare(x)?, Some(bias))
     }
 
-    fn forward_inner(&self, x: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
+    /// Rotate and quantize `x` once, for [`Self::forward_prepared`] on this and every other
+    /// projection of the same input width, rotation group and device.
+    pub fn prepare(&self, x: &Tensor) -> Result<ConvRotInput> {
         #[cfg(feature = "cuda")]
         {
             let d = self.descriptor;
@@ -121,22 +148,89 @@ impl ConvRotLinear {
             {
                 candle_core::bail!("ConvRot INT8 activation shape/dtype/device mismatch");
             }
-            let rotated = crate::convrot::convrot_rotate(x, &self.rotation)?
-                .to_dtype(x.dtype())?
-                .reshape((x.elem_count() / d.in_features, d.in_features))?;
-            let out = match bias {
-                Some(b) => self
-                    .linear
-                    .forward_kitchen_with_bias(&rotated, x.dtype(), Some(b))?,
-                None => self.linear.forward_kitchen(&rotated, x.dtype())?,
-            };
-            let mut shape = x.dims().to_vec();
+            let rows = (x.elem_count() / d.in_features, d.in_features);
+            let (codes, scales) = CONVROT_PREP_PATH.dispatch(
+                || self.prepare_fused(x, rows),
+                || {
+                    let rotated = crate::convrot::convrot_rotate(x, &self.rotation)?
+                        .to_dtype(x.dtype())?
+                        .reshape(rows)?;
+                    self.linear
+                        .context()
+                        .quantize_kitchen_int8(&rotated, x.dtype())
+                },
+            )?;
+            Ok(ConvRotInput {
+                codes,
+                scales,
+                group: d.rotation_group,
+                dims: x.dims().to_vec(),
+                dtype: x.dtype(),
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = x;
+            candle_core::bail!("ConvRot INT8 requires native CUDA; no floating fallback")
+        }
+    }
+
+    /// The one-launch prep (the shared FHT + row quantizer kernel), served for the 256 group the
+    /// published files use. Same codes and scales as the reference: both round the rotated row to
+    /// the source dtype before its absmax.
+    #[cfg(feature = "cuda")]
+    fn prepare_fused(
+        &self,
+        x: &Tensor,
+        rows: (usize, usize),
+    ) -> Result<crate::fused_path::Attempt<(crate::cublaslt::DevInt8, Tensor)>> {
+        use crate::fused_path::{Attempt, PathReason};
+        use crate::w4a8_gemm::{convrot_quantize_activation, W4A8_QUANTIZE_GROUP};
+        if self.descriptor.rotation_group != W4A8_QUANTIZE_GROUP {
+            return Ok(Attempt::Reference(PathReason::Shape));
+        }
+        if x.track_op() {
+            return Ok(Attempt::Reference(PathReason::Autograd));
+        }
+        match convrot_quantize_activation(&x.reshape(rows)?, true) {
+            Ok((codes, scales)) => Ok(Attempt::Fused((
+                self.linear.context().stage_int8_bytes(&codes)?,
+                scales,
+            ))),
+            Err(e) => e.declined(),
+        }
+    }
+
+    /// Whether `input` was prepared for this projection's input width, rotation group and device.
+    #[cfg(feature = "cuda")]
+    pub fn accepts(&self, input: &ConvRotInput) -> bool {
+        input.dims.last() == Some(&self.descriptor.in_features)
+            && input.group == self.descriptor.rotation_group
+            && self.device.same_device(input.scales.device())
+    }
+
+    /// The projection of an activation [`prepared`](Self::prepare) by this projection or by one of
+    /// the same input width and rotation group.
+    pub fn forward_prepared(&self, input: &ConvRotInput, bias: Option<&Tensor>) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        {
+            let d = self.descriptor;
+            if !self.accepts(input) {
+                candle_core::bail!("ConvRot INT8 prepared activation does not fit this projection");
+            }
+            let out = self.linear.forward_kitchen_quantized(
+                &input.codes,
+                &input.scales,
+                input.dtype,
+                bias,
+            )?;
+            let mut shape = input.dims.clone();
             *shape.last_mut().unwrap() = d.out_features;
             out.reshape(shape)
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = (x, bias);
+            let _ = (input, bias);
             candle_core::bail!("ConvRot INT8 requires native CUDA; no floating fallback")
         }
     }
@@ -180,5 +274,86 @@ impl ProjectionResources {
         let r = crate::convrot::regular_hadamard(group, device)?;
         cache.insert(group, r.clone());
         Ok(r)
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod cuda_tests {
+    use super::*;
+    use crate::cublaslt::CublasLt;
+    use crate::int8_gemm::{int8_gemm, Int8GemmOperands};
+    use crate::w4a8_gemm::convrot_quantize_activation;
+
+    /// The codec's fused launches replay the op chains they replaced: the prep is the
+    /// butterfly, the cast to the activation dtype and the row quantizer (a rotated row rounded
+    /// BEFORE its absmax); the epilogue is the cast, the two scale products, the bias and one
+    /// rounding; the GEMM kernel is the IGEMM and that epilogue in one. Codes and scales byte-identical, outputs bit-identical, every dtype.
+    #[test]
+    #[ignore = "CUDA compute: run by the validation workflow, not CI"]
+    fn convrot_int8_gpu_fused_kernels_match_the_op_chains() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let lt = CublasLt::new(&dev)?;
+        let (m, k, n) = (61usize, 3072usize, 528usize);
+        let mut s = 0x9e37_79b9u64;
+        let mut draw = |amp: f32| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) as f32 * amp
+        };
+        let mut v: Vec<f32> = (0..m * k).map(|_| draw(6.0)).collect();
+        v[3] = 900.0;
+        v[(m - 1) * k..].fill(0.0);
+        let x32 = Tensor::from_vec(v, (m, k), &dev)?;
+        let mut codes: Vec<u8> = (0..n * k).map(|_| draw(127.9) as i8 as u8).collect();
+        codes[..k].fill(i8::MIN as u8);
+        let weight = lt.stage_int8_bytes(&Tensor::from_vec(codes, (n, k), &dev)?)?;
+        let sw: Vec<f32> = (0..n).map(|_| draw(0.01).abs() + 1e-5).collect();
+        let sw = Tensor::from_vec(sw, (1, n), &dev)?;
+        let bias: Vec<f32> = (0..n).map(|_| draw(2.0)).collect();
+        let bias = Tensor::from_vec(bias, n, &dev)?;
+        for dtype in [DType::BF16, DType::F16, DType::F32] {
+            let x = x32.to_dtype(dtype)?;
+            let (q, sx) = convrot_quantize_activation(&x, true).expect("fused prep");
+            let rotated = crate::convrot::convrot_fht_f32(&x, 256)?.to_dtype(dtype)?;
+            let (rq, rsx) = lt.quantize_kitchen_int8(&rotated, dtype)?;
+            assert_eq!(
+                q.flatten_all()?.to_vec1::<u8>()?,
+                rq.codes().flatten_all()?.to_vec1::<u8>()?,
+                "codes {dtype:?}"
+            );
+            let bits = |t: &Tensor| -> Result<Vec<u32>> {
+                let v = t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                Ok(v.into_iter().map(f32::to_bits).collect())
+            };
+            assert_eq!(bits(&sx)?, bits(&rsx)?, "scales {dtype:?}");
+            let acc = lt.matmul_int8_staged(&weight, &rq)?;
+            let y = acc
+                .to_dtype(DType::F32)?
+                .broadcast_mul(&sx)?
+                .broadcast_mul(&sw)?;
+            for bias in [None, Some(&bias)] {
+                let want = match bias {
+                    Some(b) => y.broadcast_add(b)?,
+                    None => y.clone(),
+                }
+                .to_dtype(dtype)?;
+                let got = lt.kitchen_int8_epilogue(&acc, &sx, &sw, bias, dtype)?;
+                assert_eq!(got.dtype(), dtype);
+                assert_eq!(bits(&got)?, bits(&want)?, "epilogue {dtype:?}");
+                let ops = Int8GemmOperands {
+                    qx: &q,
+                    xs: &sx,
+                    weight: weight.codes(),
+                    weight_dims: (n, k),
+                    s_channel: &sw,
+                    bias,
+                };
+                let got = int8_gemm(&ops, dtype).expect("fused int8 GEMM");
+                assert_eq!(got.dtype(), dtype);
+                assert_eq!(bits(&got)?, bits(&want)?, "gemm {dtype:?}");
+            }
+        }
+        Ok(())
     }
 }

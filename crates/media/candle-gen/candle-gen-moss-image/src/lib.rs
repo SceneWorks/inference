@@ -502,6 +502,9 @@ impl MossImageGenerator {
         // Steps report on completion, so without this boundary a caller shows the whole first step
         // as preparation.
         on_progress(Progress::ConditioningComplete);
+        // Every block synchronizes for cancellation; keep its working set mapped between them.
+        #[cfg(feature = "cuda")]
+        let retained = candle_gen::cuda_mempool::retain(&self.device);
         let sampled = if let (Some(edit), Some((references, _))) = (edit, edit_references.as_ref())
         {
             pipeline::sample_edit(
@@ -524,6 +527,8 @@ impl MossImageGenerator {
                 on_progress,
             )?
         };
+        #[cfg(feature = "cuda")]
+        drop(retained);
         let mut apply_reports = state
             .renderer
             .as_ref()
