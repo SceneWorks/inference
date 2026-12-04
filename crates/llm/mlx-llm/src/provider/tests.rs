@@ -1124,7 +1124,7 @@ fn spec_request(speculative: core_llm::Speculative) -> TextLlmRequest {
 }
 
 /// Generate, returning the output and the token ids the stream carried.
-fn run(provider: &LlamaProvider, req: &TextLlmRequest) -> (TextLlmOutput, Vec<u32>) {
+pub(super) fn run(provider: &LlamaProvider, req: &TextLlmRequest) -> (TextLlmOutput, Vec<u32>) {
     let mut ids = Vec::new();
     let out = provider
         .generate(req, &mut |ev| {
@@ -6863,26 +6863,6 @@ fn a_modelopt_nvfp4_snapshot_is_refused_by_name_before_admission() {
     }
 }
 
-/// Qwen4's config parses as a Qwen3.5 hybrid, but its decoder is not here yet (SW-7376), so the
-/// provider neither claims a snapshot nor reads its weights.
-#[test]
-fn a_qwen4_snapshot_is_refused_by_name_before_any_weight_is_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = include_str!("../../../testdata/qwen4/config.json");
-    std::fs::write(dir.path().join("config.json"), config).unwrap();
-    let spec = core_llm::LoadSpec::dense(dir.path().display().to_string());
-    assert!(!super::can_load(&spec));
-    assert!(!super::weightless_vision(&spec));
-    match super::LlamaProvider::load(&spec) {
-        Err(core_llm::Error::Unsupported(why)) => assert!(why.contains("qwen4_moe"), "{why}"),
-        Err(other) => panic!("expected the by-name refusal, got {other}"),
-        Ok(_) => panic!("a Qwen4 snapshot loaded"),
-    }
-    let config = serde_json::from_str(config).unwrap();
-    let error = crate::models::Qwen35Config::from_json(&config).unwrap_err();
-    assert!(error.to_string().contains("qwen4_moe"), "{error}");
-}
-
 // ---- Block drafts (epic SW-F360, story SW-7193). ----
 
 /// A draft directory holding only `config` — enough for every check before a weight is read.
@@ -8783,6 +8763,7 @@ fn multimodal_pre_vision_prefix_caches_hit_for_plain_and_block_draft() {
         let mut cold_c = qmodel.new_cache();
         let cold_logits = qmodel
             .prefill_with_deepstack(
+                &mm_b.expanded_ids,
                 &mm_b.embeds,
                 [t.as_slice(), h.as_slice(), w.as_slice()],
                 &mut cold_c,
@@ -8802,7 +8783,14 @@ fn multimodal_pre_vision_prefix_caches_hit_for_plain_and_block_draft() {
         .unwrap();
         let (sfx_e, sfx_p, sfx_m) = slice_multimodal_suffix(&mm_b, pre_vision_len).unwrap();
         let split_logits = qmodel
-            .prefill_with_deepstack(&sfx_e, sfx_p, &mut split_c, sfx_m, &mm_b.deepstack)
+            .prefill_with_deepstack(
+                &mm_b.expanded_ids[pre_vision_len..],
+                &sfx_e,
+                sfx_p,
+                &mut split_c,
+                sfx_m,
+                &mm_b.deepstack,
+            )
             .unwrap();
         let host_f32 = |a: &Array| {
             a.as_dtype(mlx_rs::Dtype::Float32)
