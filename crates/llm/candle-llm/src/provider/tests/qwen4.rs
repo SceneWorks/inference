@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use super::super::*;
 use super::spec_at;
 use crate::decode::ConstraintMask;
+use core_llm_testkit::qwen4::{tensor_bytes, tensor_shapes, write_headers, TensorShapes};
 
 fn testdata(name: &str) -> std::path::PathBuf {
     std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/qwen4")).join(name)
@@ -534,6 +535,121 @@ fn a_request_short_of_memory_frees_the_vision_encoder() {
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen4::a_request_short_of_memory_frees_the_vision_encoder");
+}
+
+/// The tensors and the config [`prepare`](crate::prepare) writes for the checkpoint `config`
+/// describes, as shapes.
+fn tier_shapes(config: &Value, quantize: Quantize) -> (TensorShapes, Value) {
+    let (body, bytes) = match quantize {
+        Quantize::Q4 => (QuantSpec::q4(), 18),
+        _ => (QuantSpec::q8(), 34),
+    };
+    let mut cfg = Qwen35Config::from_json(config).unwrap();
+    cfg.mtp_num_hidden_layers = 1;
+    let mut tensors = tensor_shapes(config);
+    for (name, (dtype, shape)) in &mut tensors {
+        let cols = *shape.last().unwrap();
+        let (block, bytes) = if core_llm::qwen4::is_table_tensor(name) && *dtype == "BF16" {
+            (32, bytes)
+        } else if cfg.is_qwen4_vocabulary_matrix(name) {
+            (32, 34)
+        } else if crate::models::qwen35::loads_quantized(&cfg, "model.language_model", name) {
+            match body.dtype_for_in_dim(cols).block_size() {
+                256 => (256, 144),
+                block => (block, bytes),
+            }
+        } else {
+            continue;
+        };
+        *dtype = "U8";
+        shape.pop();
+        shape.extend([cols.div_ceil(block), bytes]);
+    }
+    let mut config = config.clone();
+    config["quantization"] = json!({"bits": body.bits(), "storage": "ggml"});
+    if quantize == Quantize::Q4 {
+        for stem in ["lm_head", "model.language_model.embed_tokens"] {
+            config["quantization"][stem] = json!({"bits": 8});
+        }
+    }
+    (tensors, config)
+}
+
+#[test]
+fn the_tier_shapes_are_those_of_a_prepared_tier() {
+    let source = snapshot_to_quantize(false);
+    let config = read_json(source.path(), "config.json").unwrap();
+    for quantize in [Quantize::Q4, Quantize::Q8] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("tier");
+        crate::prepare::prepare(&tier(source.path(), &out, quantize)).unwrap();
+        let (shapes, config) = tier_shapes(&config, quantize);
+        assert_eq!(read_json(&out, "config.json").unwrap(), config);
+        let mut stored = 0;
+        for file in std::fs::read_dir(&out).unwrap() {
+            let file = file.unwrap().path();
+            if file.extension().is_none_or(|e| e != "safetensors") {
+                continue;
+            }
+            for (name, tensor) in candle_core::safetensors::load(file, &Device::Cpu).unwrap() {
+                assert_eq!(shapes[&name].1, tensor.dims(), "{name}");
+                stored += 1;
+            }
+        }
+        assert_eq!(stored, shapes.len());
+    }
+}
+
+const GIB: f64 = (1u64 << 30) as f64;
+
+/// What a load of the published model is charged, tier by tier, from the headers of its files: the
+/// resident weights without the lookup table, the embedding (system memory) and the vision encoder
+/// (read later), and the working copies of what is not stored in blocks.
+#[cfg(unix)]
+#[test]
+fn the_published_model_is_charged_what_it_holds() {
+    let published: Value =
+        serde_json::from_slice(&std::fs::read(testdata("config.json")).unwrap()).unwrap();
+    // GiB of the snapshot, and of its weights without the lookup table.
+    for (quantize, disk, resident) in [
+        (Some(Quantize::Q4), 31.40, 20.67),
+        (Some(Quantize::Q8), 56.98, 36.72),
+        (None, 105.84, 67.69),
+    ] {
+        let (tensors, config) = match quantize {
+            Some(quantize) => tier_shapes(&published, quantize),
+            None => (tensor_shapes(&published), published.clone()),
+        };
+        let gib = |keep: &dyn Fn(&str) -> bool| -> f64 {
+            let kept = tensors.iter().filter(|(name, _)| keep(name));
+            kept.map(|(_, (d, s))| tensor_bytes(d, s)).sum::<u64>() as f64 / GIB
+        };
+        assert!((gib(&|_| true) - disk).abs() < 0.01);
+        assert!((gib(&|name| !core_llm::qwen4::is_table_tensor(name)) - resident).abs() < 0.01);
+        let embedding = gib(&|name| name.contains("embed_tokens"));
+        let mtp = gib(&|name| name.starts_with("mtp."));
+        let on_the_card = resident - embedding - gib(&is_vision_tensor) - mtp;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_headers(dir.path(), &config, &tensors, 5_000_000_000);
+        let spec = spec_at(dir.path(), None);
+        let price = LlamaProvider::load_memory_estimate(&spec, true).unwrap();
+        let device = price.device_required_bytes.unwrap() as f64 / GIB;
+        println!("{quantize:?}: {on_the_card:.2} GiB on the card, charged {device:.2}; {price:?}");
+        // A dense load keeps a quarter of its source as headroom, a prepared one a quarter of the
+        // little it does not store in blocks.
+        let headroom = match quantize {
+            Some(_) => 0.6,
+            None => 0.25 * resident + embedding,
+        } + mtp;
+        assert!((on_the_card..on_the_card + headroom).contains(&device));
+        assert!(price.host_required_bytes as f64 / GIB > embedding);
+
+        // Refused from the headers: the weights are holes nobody reads.
+        let refused = with_load_budget(1 << 30, || LlamaProvider::load(&spec));
+        let refused = refused.err().unwrap().to_string();
+        assert!(refused.contains("memory"), "{refused}");
+    }
 }
 
 /// `text` as tokens that spell it: none of them is a control token, whatever it says.
