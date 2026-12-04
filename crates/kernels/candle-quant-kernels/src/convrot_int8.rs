@@ -10,7 +10,7 @@ pub static CONVROT_PREP_PATH: crate::fused_path::FusedKernelPath =
     crate::fused_path::FusedKernelPath::new("convrot_prep", "CANDLE_FUSED_CONVROT_PREP");
 
 /// The path record of the one-launch int8 GEMM with its epilogue
-/// ([`crate::w4a8_gemm::int8_gemm`]); the reference is the cuBLASLt int32 IGEMM, then the epilogue.
+/// ([`crate::int8_gemm::int8_gemm`]); the reference is the cuBLASLt int32 IGEMM, then the epilogue.
 pub static CONVROT_GEMM_PATH: crate::fused_path::FusedKernelPath =
     crate::fused_path::FusedKernelPath::new("convrot_gemm", "CANDLE_FUSED_CONVROT_GEMM");
 
@@ -281,7 +281,8 @@ impl ProjectionResources {
 mod cuda_tests {
     use super::*;
     use crate::cublaslt::CublasLt;
-    use crate::w4a8_gemm::{convrot_quantize_activation, int8_gemm, Int8GemmOperands};
+    use crate::int8_gemm::{int8_gemm, Int8GemmOperands};
+    use crate::w4a8_gemm::convrot_quantize_activation;
 
     /// The codec's fused launches replay the op chains they replaced: the prep is the
     /// butterfly, the cast to the activation dtype and the row quantizer (a rotated row rounded

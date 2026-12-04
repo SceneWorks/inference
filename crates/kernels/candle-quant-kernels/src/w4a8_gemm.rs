@@ -76,13 +76,11 @@ pub const W4A8_GEMM_MAX_K: usize = 131_072;
 pub const W4A8_GEMM_OPERAND_ALIGN: u64 = 16;
 /// The GEMM entry point.
 pub const W4A8_GEMM_FUNCTION: &str = "w4a8_int4_gemm";
-/// The plain int8-weight GEMM entry point.
-pub const INT8_GEMM_FUNCTION: &str = "int8_weight_gemm";
-/// Largest contraction width of the plain int8-weight GEMM: its codes may be `-128`, so
-/// `K · 128 · 128 < 2³¹`.
-pub const INT8_GEMM_MAX_K: usize = 131_071;
 /// The fused activation prep entry point (ConvRot FHT + row-wise int8 quantizer).
 pub const W4A8_QUANTIZE_FUNCTION: &str = "w4a8_quantize_fht256";
+/// Shared-memory bytes ahead of the activation prep's 64-byte-per-thread row buffer (one `F32` per
+/// warp of the widest block).
+pub const W4A8_QUANTIZE_SHARED_HEADER: u32 = 128;
 /// The rotation block the fused activation prep implements (the frozen W4A8 dialect's).
 pub const W4A8_QUANTIZE_GROUP: usize = 256;
 
@@ -350,6 +348,12 @@ pub fn check_w4a8_quantize(
     Ok(code)
 }
 
+/// Threads per block of the activation prep for rows of `k` values: one per 16 values in whole
+/// warps, at most what 48 KiB of shared memory buffers (a wider row is rotated in several chunks).
+pub fn w4a8_quantize_threads(k: usize) -> u32 {
+    (k / 16).clamp(1, 736).next_multiple_of(32) as u32
+}
+
 /// A W4A8 tier refusal: the device cannot execute W4A8 at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct W4A8TierRefusal {
@@ -393,27 +397,12 @@ pub struct W4A8GemmOperands<'a> {
     pub bias: Option<&'a candle_core::Tensor>,
 }
 
-/// Operands of one plain int8-weight launch, all resident and contiguous on one CUDA device.
-#[cfg(feature = "cuda")]
-pub struct Int8GemmOperands<'a> {
-    /// `U8` int8 activation codes, `m · k` bytes (`[m, k]` or flat).
-    pub qx: &'a candle_core::Tensor,
-    /// `F32`, `m` activation row scales.
-    pub xs: &'a candle_core::Tensor,
-    /// `U8` int8 weight codes, `n · k` bytes (`[n, k]` or flat).
-    pub weight: &'a candle_core::Tensor,
-    /// `(n, k)`.
-    pub weight_dims: (usize, usize),
-    /// `F32`, `n` per-output-channel scales.
-    pub s_channel: &'a candle_core::Tensor,
-    /// `F32`, `n` bias values.
-    pub bias: Option<&'a candle_core::Tensor>,
-}
-
 #[cfg(feature = "cuda")]
 pub use cuda_impl::{
-    convrot_quantize_activation, int8_gemm, w4a8_gemm, w4a8_gemm_aligned, w4a8_quantize_activation,
+    convrot_quantize_activation, w4a8_gemm, w4a8_gemm_aligned, w4a8_quantize_activation,
 };
+#[cfg(feature = "cuda")]
+pub(crate) use cuda_impl::{device_cap, operand_shape};
 
 #[cfg(feature = "cuda")]
 mod cuda_impl {
@@ -432,7 +421,6 @@ mod cuda_impl {
     struct Functions {
         gemm: CudaFunction,
         quantize: CudaFunction,
-        int8_gemm: CudaFunction,
     }
 
     fn functions(dev: &CudaDevice) -> Result<&'static Functions, W4A8GemmError> {
@@ -450,13 +438,12 @@ mod cuda_impl {
         let f = Functions {
             gemm: module.function(W4A8_GEMM_FUNCTION)?,
             quantize: module.function(W4A8_QUANTIZE_FUNCTION)?,
-            int8_gemm: module.function(INT8_GEMM_FUNCTION)?,
         };
         let mut w = table.write().unwrap_or_else(|p| p.into_inner());
         Ok(*w.entry(ordinal).or_insert_with(|| Box::leak(Box::new(f))))
     }
 
-    fn device_cap(dev: &CudaDevice) -> Result<(i32, i32), W4A8GemmError> {
+    pub(crate) fn device_cap(dev: &CudaDevice) -> Result<(i32, i32), W4A8GemmError> {
         crate::nvrtc::device_compute_cap(dev).map_err(|message| {
             W4A8GemmError::Compile(KernelCompileError::Device {
                 name: W4A8_GEMM_SRC.name,
@@ -497,10 +484,11 @@ mod cuda_impl {
         let mut scales = unsafe { dev.alloc::<f32>(m) }?;
         let ki = k as i32;
         let round_rows = i32::from(source_rounded_rows);
+        let threads = w4a8_quantize_threads(k);
         let cfg = LaunchConfig {
             grid_dim: (m as u32, 1, 1),
-            block_dim: (256, 1, 1),
-            shared_mem_bytes: 0,
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: W4A8_QUANTIZE_SHARED_HEADER + threads * 64,
         };
         let stream = dev.cuda_stream();
         let (g, l) = x.storage_and_layout();
@@ -550,79 +538,6 @@ mod cuda_impl {
         ptr
     }
 
-    /// The GEMM and epilogue over a plain int8 weight in one launch:
-    /// `((qx · weightᵀ) as f32 * xs[m]) * s_channel[n] [+ bias[n]]`, rounded once to `out_dtype`.
-    /// Returns `[m, n]`. The operand and alignment rules are [`w4a8_gemm`]'s.
-    pub fn int8_gemm(
-        ops: &Int8GemmOperands<'_>,
-        out_dtype: DType,
-    ) -> Result<Tensor, W4A8GemmError> {
-        use crate::dit_elementwise::{launch_output, operand_address};
-        let Device::Cuda(dev) = ops.qx.device() else {
-            return Err(W4A8GemmRefusal::Operands.into());
-        };
-        let (n, k) = ops.weight_dims;
-        if k == 0 || !ops.qx.elem_count().is_multiple_of(k) {
-            return Err(W4A8GemmRefusal::Operands.into());
-        }
-        let m = ops.qx.elem_count() / k;
-        let plan = check_w4a8_gemm(device_cap(dev)?, m, n, k, out_dtype)?;
-        if k > INT8_GEMM_MAX_K {
-            return Err(W4A8GemmRefusal::KOverflow { k }.into());
-        }
-        if [ops.xs, ops.weight, ops.s_channel]
-            .into_iter()
-            .chain(ops.bias)
-            .any(|t| !t.device().same_device(ops.qx.device()))
-        {
-            return Err(W4A8GemmRefusal::Operands.into());
-        }
-        operand_shape(ops.qx, DType::U8, m * k)?;
-        operand_shape(ops.xs, DType::F32, m)?;
-        operand_shape(ops.weight, DType::U8, n * k)?;
-        operand_shape(ops.s_channel, DType::F32, n)?;
-        if let Some(b) = ops.bias {
-            operand_shape(b, DType::F32, n)?;
-        }
-        let func = &functions(dev)?.int8_gemm;
-        let stream = dev.cuda_stream();
-        let qx = operand_address(ops.qx, &stream)?;
-        let weight = operand_address(ops.weight, &stream)?;
-        check_w4a8_gemm_alignment(qx, weight)?;
-        let xs = operand_address(ops.xs, &stream)?;
-        let sw = operand_address(ops.s_channel, &stream)?;
-        let has_bias = i32::from(ops.bias.is_some());
-        let bias = match ops.bias {
-            Some(b) => operand_address(b, &stream)?,
-            None => sw,
-        };
-        let (mi, ni, ki) = (m as i32, n as i32, k as i32);
-        let cfg = LaunchConfig {
-            grid_dim: (plan.grid.0, plan.grid.1, 1),
-            block_dim: (W4A8_GEMM_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        Ok(launch_output(dev, (m, n).into(), out_dtype, |out| {
-            let mut b = stream.launch_builder(func);
-            b.arg(&qx)
-                .arg(&xs)
-                .arg(&weight)
-                .arg(&sw)
-                .arg(&bias)
-                .arg(&out);
-            b.arg(&mi)
-                .arg(&ni)
-                .arg(&ki)
-                .arg(&has_bias)
-                .arg(&plan.out_code);
-            // SAFETY: the argument list matches the kernel; the checked operands outlive the
-            // launch, which the device stream orders before any later free.
-            unsafe { b.launch(cfg) }
-                .map(drop)
-                .map_err(|e| candle_core::Error::Cuda(format!("int8 weight GEMM: {e:?}").into()))
-        })?)
-    }
-
     /// `t` (a `U8` CUDA tensor) as a contiguous tensor whose first byte satisfies the fused GEMM's
     /// vector-load alignment ([`check_w4a8_gemm_alignment`]): `t` itself (no copy) when it
     /// already does, otherwise one copy into a fresh allocation. The bytes, and so the GEMM's
@@ -658,7 +573,11 @@ mod cuda_impl {
         Ok(fresh)
     }
 
-    fn operand_shape(t: &Tensor, dtype: DType, elems: usize) -> Result<(), W4A8GemmRefusal> {
+    pub(crate) fn operand_shape(
+        t: &Tensor,
+        dtype: DType,
+        elems: usize,
+    ) -> Result<(), W4A8GemmRefusal> {
         if t.dtype() != dtype || t.elem_count() != elems || !t.is_contiguous() {
             return Err(W4A8GemmRefusal::Operands);
         }
@@ -931,6 +850,20 @@ mod tests {
         );
     }
 
+    /// The prep's block fits the default 48 KiB of shared memory for every row width, in whole
+    /// warps, and covers a row in one chunk up to the widest transformer feed-forward.
+    #[test]
+    fn activation_prep_block_fits_shared_memory() {
+        for k in (256..=65_536).step_by(256) {
+            let t = w4a8_quantize_threads(k);
+            assert_eq!(t % 32, 0);
+            assert!(W4A8_QUANTIZE_SHARED_HEADER + t * 64 <= 48 * 1024, "{k}");
+            assert!(t / 32 * 4 <= W4A8_QUANTIZE_SHARED_HEADER);
+            assert!(k > 8_192 || t as usize * 16 >= k, "{k}");
+        }
+        assert_eq!(w4a8_quantize_threads(3_072), 192);
+    }
+
     #[test]
     fn tier_floor_is_sm80() {
         assert_eq!(
@@ -954,12 +887,7 @@ mod tests {
             "void __launch_bounds__(W4A8_THREADS) {W4A8_GEMM_FUNCTION}("
         )));
         assert!(src.contains("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32"));
-        assert!(src.contains(&format!(
-            "void __launch_bounds__(256) {W4A8_QUANTIZE_FUNCTION}("
-        )));
-        assert!(src.contains(&format!(
-            "void __launch_bounds__(W4A8_THREADS) {INT8_GEMM_FUNCTION}("
-        )));
+        assert!(src.contains(&format!("void {W4A8_QUANTIZE_FUNCTION}(")));
         // The tile constants the host plans with are the kernel's.
         assert!(src.contains(&format!("#define W4A8_BM {W4A8_GEMM_TILE_M}")));
         assert!(src.contains(&format!("#define W4A8_BN {W4A8_GEMM_TILE_N}")));

@@ -88,6 +88,7 @@ pub mod fused_path;
 pub mod gated_delta;
 pub mod gdn_prep;
 pub mod gdn_tree_kernels;
+pub mod int8_gemm;
 pub mod media_rope;
 pub mod moe_gemv;
 pub mod nvfp4;
@@ -205,6 +206,7 @@ pub const NVRTC_SOURCES: &[KernelSource] = &[
     cublaslt::W4A8_DEQUANT_SOURCE,
     cublaslt::KITCHEN_INT8_SOURCE,
     w4a8_gemm::W4A8_GEMM_SRC,
+    int8_gemm::INT8_GEMM_SRC,
     flux3_quant::FLUX3_QUANT_SRC,
     DECODE_ATTENTION_SRC,
     BLOCK_DRAFT_KERNELS_SRC,

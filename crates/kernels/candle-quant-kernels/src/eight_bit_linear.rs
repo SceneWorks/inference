@@ -235,7 +235,7 @@ impl Int8Linear {
             .transpose()?;
         crate::convrot_int8::CONVROT_GEMM_PATH.dispatch(
             || {
-                let ops = crate::w4a8_gemm::Int8GemmOperands {
+                let ops = crate::int8_gemm::Int8GemmOperands {
                     qx: qx.codes(),
                     xs: sx,
                     weight: w.codes(),
@@ -243,7 +243,7 @@ impl Int8Linear {
                     s_channel: sw,
                     bias: bias.as_ref(),
                 };
-                match crate::w4a8_gemm::int8_gemm(&ops, dtype) {
+                match crate::int8_gemm::int8_gemm(&ops, dtype) {
                     Ok(y) => Ok(crate::fused_path::Attempt::Fused(y)),
                     Err(e) => e.declined(),
                 }
