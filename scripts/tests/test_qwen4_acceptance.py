@@ -78,7 +78,9 @@ class PlanTests(unittest.TestCase):
 
     def test_a_tier_is_prepared_from_a_whole_repository_only(self):
         pin = f"hub:a/b@{'0' * 40}"
-        self.assertEqual(plan({"model": pin, "prepare": "q4", "mac_runner": "x"})[0]["prepare"], "q4")
+        self.assertEqual(plan({"model": pin, "prepare": "q4", "mac_runner": "cv-validation"})[0]["prepare"], "q4")
+        with self.assertRaisesRegex(acceptance.RequestError, "mac_runner"):
+            plan({"mac_runner": "cv-validaton"})
         self.assertEqual(plan({"prepare": "q8"})[0]["model"], acceptance.OFFICIAL)
         for request in ({"prepare": "bf16"}, {"prepare": "q4", "model": "/tiers"},
                         {"prepare": "q4", "model": pin + "/q4"}, {"prepare": "q4", "reference_run": 1}):

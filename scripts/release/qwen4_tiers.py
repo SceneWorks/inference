@@ -9,7 +9,7 @@ checkpoint without one is built and checked, never published.
     {"source": a key of SOURCES ("heretic"),
      "tiers": a list from q4, q8 and bf16 (all three),
      "publish": true to publish, instead of building, checking and reporting only,
-     "mac_runner": the runner label of the Mac an MLX job runs on (read by the workflow; `rw-llm`)}
+     "mac_runner": the runner label an MLX job uses, "rw-llm" (the default) or "cv-validation"}
 
 ``compare`` compares the source's tensors with Qwen's release, byte for byte, and writes
 ``DIFFERENCES_FROM_OFFICIAL.json``. It fails if one is in the vision encoder, the lookup table or the

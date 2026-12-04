@@ -122,7 +122,7 @@ class PlanTests(unittest.TestCase):
                          ("heretic", ["q4", "q8", "bf16"], False))
         self.assertEqual(document["hub_snapshots"]["QWEN4_SNAPSHOT"], {
             "repository": SOURCE, "revision": "589cbbc5b9ca330aaed92a76742048c4614c4059", "subfolder": ""})
-        self.assertEqual(plan(tiers=["q8", "q4"], publish=True, mac_runner="x")["tiers"], ["q4", "q8"])
+        self.assertEqual(plan(tiers=["q8", "q4"], publish=True, mac_runner="cv-validation")["tiers"], ["q4", "q8"])
 
     def test_the_official_checkpoint_is_built_and_never_published(self):
         self.assertEqual(plan(source="official")["hub_snapshots"]["QWEN4_SNAPSHOT"]["repository"],

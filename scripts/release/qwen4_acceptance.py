@@ -23,7 +23,7 @@ whose keys are all optional::
      "scenario_file": "a scenario in this repository to play as well",
      "reference_run": the id of the workflow run that recorded the transformers reference,
      "memory_cap_gib": the process footprint at which the MLX run is stopped,
-     "mac_runner": the runner label of the Mac an MLX job runs on (read by the workflow; `rw-llm`)}
+     "mac_runner": the runner label an MLX job uses, "rw-llm" (the default) or "cv-validation"}
 
 ``run`` (Windows/CUDA) picks a card with room for the load, plays the scenario with the
 ``run_conversations`` example and checks the record, against ``<output>/reference`` when that exists.
@@ -175,6 +175,10 @@ def absolute(path: str) -> bool:
     return bool(re.match(r"^(/|[A-Za-z]:[\\/])", path))
 
 
+# The labels the `runs-on` of the MLX jobs can give.
+MAC_RUNNERS = ("rw-llm", "cv-validation")
+
+
 def read_request(environ: dict[str, str], allowed: set[str]) -> dict[str, Any]:
     """``$QWEN4_REQUEST``, whose keys are `allowed` and the workflow's own `mac_runner`."""
     try:
@@ -186,6 +190,8 @@ def read_request(environ: dict[str, str], allowed: set[str]) -> dict[str, Any]:
     unknown = set(request) - allowed - {"mac_runner"}
     if unknown:
         raise RequestError(f"{REQUEST_ENV} has unknown keys {sorted(unknown)}")
+    if request.get("mac_runner", "rw-llm") not in MAC_RUNNERS:
+        raise RequestError(f"mac_runner must be one of {MAC_RUNNERS}")
     return request
 
 
