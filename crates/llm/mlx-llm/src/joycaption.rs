@@ -393,14 +393,17 @@ pub struct JoyCaptionProvider {
 impl JoyCaptionProvider {
     /// Load from a snapshot directory (config.json + tokenizer.json + shards).
     pub fn load(spec: &LoadSpec) -> CoreResult<Self> {
+        let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
+        spec.verify_source_pins()?;
         if spec.quantize.is_some() {
             return Err(CoreError::Unsupported(
                 "joycaption: load-time quantization is not supported".into(),
             ));
         }
-        let dir = Path::new(&spec.source);
+        let dir = spec.source_path();
         let model = JoyCaptionModel::from_dir(dir).map_err(to_core)?;
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+        spec.verify_source_pins()?;
         Ok(Self {
             descriptor: descriptor(),
             model,
@@ -673,7 +676,7 @@ fn load_registered(spec: &LoadSpec) -> CoreResult<Box<dyn TextLlm>> {
 /// signature — a nested `text_config` (the language decoder) plus a `vision_config` (the SigLIP
 /// tower) — which `JoyCaptionModel::from_dir` requires. Never opens a safetensors shard.
 pub fn can_load(spec: &LoadSpec) -> bool {
-    let dir = Path::new(&spec.source);
+    let dir = spec.source_path();
     let path = if dir.is_dir() {
         dir.join("config.json")
     } else {

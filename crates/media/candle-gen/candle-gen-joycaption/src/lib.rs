@@ -105,7 +105,7 @@ pub fn load_joycaption(spec: &LoadSpec) -> Result<JoyCaptioner> {
                     reg.load_for_model_with(
                         &CoreLoadSpec {
                             source: root.to_string_lossy().into_owned(),
-                            ..Default::default()
+                            ..CoreLoadSpec::default()
                         },
                         &ModelRequirements::default().with_vision(),
                     )

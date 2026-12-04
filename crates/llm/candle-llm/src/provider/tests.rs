@@ -1481,7 +1481,7 @@ fn nvfp4_spec(source: &str) -> core_llm::LoadSpec {
     core_llm::LoadSpec {
         source: source.into(),
         quantize: Some(core_llm::Quantize::Nvfp4),
-        ..Default::default()
+        ..core_llm::LoadSpec::default()
     }
 }
 
@@ -2124,6 +2124,54 @@ fn an_affine_triple_is_priced_only_where_the_loader_repacks_it() {
     }
 }
 
+/// SW-7337: the loader repacks a fused MLX-affine triple (Phi-3's `qkv_proj` / `gate_up_proj`)
+/// whole, and the head's (the embedding's, for a tied head), so admission prices those Q8_0 copies
+/// too, at the bytes the real load builds.
+#[test]
+fn fused_and_head_affine_triples_are_priced_as_the_loader_repacks_them() {
+    use candle_core::{quantized::GgmlDType, DType, Device};
+    for tied in [false, true] {
+        let (mut cfg, mut weights) = phi3_parts();
+        cfg["quantization"] = serde_json::json!({ "bits": 8, "group_size": 32 });
+        cfg["tie_word_embeddings"] = tied.into();
+        let head = if tied {
+            weights.remove("lm_head.weight");
+            "model.embed_tokens"
+        } else {
+            "lm_head"
+        };
+        let mut packed = vec![head.to_string()];
+        for i in 0..2 {
+            packed.push(format!("model.layers.{i}.self_attn.qkv_proj"));
+            packed.push(format!("model.layers.{i}.mlp.gate_up_proj"));
+        }
+        for stem in packed {
+            let key = format!("{stem}.weight");
+            let (rows, cols) = weights[&key].dims2().unwrap();
+            let codes = Tensor::zeros((rows, cols / 4), DType::U32, &Device::Cpu).unwrap();
+            let group = Tensor::ones((rows, cols / 32), DType::F32, &Device::Cpu).unwrap();
+            weights.insert(key, codes);
+            weights.insert(format!("{stem}.scales"), group.clone());
+            weights.insert(format!("{stem}.biases"), group);
+        }
+        let dir = write_snapshot(&cfg, &weights, 40);
+        let spec = spec_at(dir.path(), None);
+        let census = loaded_census(&spec);
+        assert_eq!(
+            census.projections.ggml.count,
+            2 * 4 + 1,
+            "tied={tied}: qkv, o, gate_up and down of each layer, the fused ones whole, and the head"
+        );
+        assert_eq!(
+            super::LlamaProvider::load_memory_estimate(&spec, true)
+                .unwrap()
+                .quantized_copy_bytes,
+            ggml_copy_built(&census, GgmlDType::Q8_0),
+            "tied={tied}"
+        );
+    }
+}
+
 /// The synthetic qwen3_5 decoder (every projection 32 or 64 wide, so Q8_0 can quantize it)
 /// written as a snapshot: with the MTP head, or with the MoE bank instead.
 fn q8_capable_qwen35_snapshot(moe: bool) -> tempfile::TempDir {
@@ -2637,9 +2685,9 @@ fn provider_logits(provider: &super::LlamaProvider) -> Vec<f32> {
     }
 }
 
-/// A tiny `Phi3ForCausalLM` snapshot: the llama parts with q‖k‖v fused into `qkv_proj` and
-/// gate‖up into `gate_up_proj`, 64 wide (Q8_0; Q4_0 under Q4), bf16 on disk.
-fn phi3_snapshot() -> tempfile::TempDir {
+/// A tiny `Phi3ForCausalLM`: the llama parts with q‖k‖v fused into `qkv_proj` and gate‖up into
+/// `gate_up_proj`, 64 wide (Q8_0; Q4_0 under Q4).
+fn phi3_parts() -> (serde_json::Value, HashMap<String, Tensor>) {
     let (mut cfg, mut w) = llama_parts(40, 64, 64, 2, 1, 2);
     cfg["architectures"] = serde_json::json!(["Phi3ForCausalLM"]);
     cfg["model_type"] = serde_json::json!("phi3");
@@ -2663,6 +2711,12 @@ fn phi3_snapshot() -> tempfile::TempDir {
         w.insert(p("self_attn.qkv_proj.weight"), qkv);
         w.insert(p("mlp.gate_up_proj.weight"), gate_up);
     }
+    (cfg, w)
+}
+
+/// [`phi3_parts`] as a snapshot, bf16 on disk.
+fn phi3_snapshot() -> tempfile::TempDir {
+    let (cfg, w) = phi3_parts();
     write_snapshot(&cfg, &w, 40)
 }
 
@@ -8203,5 +8257,86 @@ fn qwen35_27b_compact_tree_replay_bytes_bounded_under_0_8_gib() {
         total_tree_delta <= budget,
         "27B tree delta ({total_tree_delta} B = {:.3} GiB; replay={replay_bytes}, kv_mask={kv_mask_row_bytes}, graphs={graph_buckets}) exceeds 0.8 GiB budget",
         total_tree_delta as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+}
+
+#[test]
+fn weights_source_only_load_spec_routes_through_can_load_estimate_and_load_entry() {
+    use candle_core::Device;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "vocab_size": 32
+        }"#,
+    )
+    .unwrap();
+    let mut dummy = HashMap::new();
+    dummy.insert(
+        "model.embed_tokens.weight".to_owned(),
+        Tensor::zeros((32, 16), candle_core::DType::F32, &Device::Cpu).unwrap(),
+    );
+    candle_core::safetensors::save(&dummy, dir.path().join("model.safetensors")).unwrap();
+
+    let spec = core_llm::LoadSpec {
+        weights_source: Some(core_llm::WeightsSource::Dir(dir.path().to_path_buf())),
+        ..core_llm::LoadSpec::default()
+    };
+    assert!(spec.source.is_empty());
+    assert!(spec.verify_source_pins().is_ok());
+
+    // 1. Weightless probes + registry resolve route through `spec.source_path()`.
+    assert!(
+        super::can_load(&spec),
+        "can_load must accept weights_source-only Dir spec"
+    );
+    let reg = core_llm::TextLlmRegistryBuilder::new()
+        .register(super::REGISTRATION)
+        .build()
+        .unwrap();
+    assert_eq!(
+        (reg.select_for_model(&spec).unwrap().descriptor)().id,
+        super::PROVIDER_ID
+    );
+
+    // 2. Load memory estimator reads the snapshot via `spec.source_path()`.
+    let est = super::LlamaProvider::load_memory_estimate(&spec, false)
+        .expect("load_memory_estimate must resolve weights_source-only spec");
+    assert!(est.host_required_bytes > 0);
+
+    // 3. Adapter validation checks GGUF refusal on `spec.source_path()` when `source` is empty.
+    let gguf_path = dir.path().join("tiny.gguf");
+    std::fs::write(&gguf_path, b"gguf").unwrap();
+    let gguf_adapter_spec = core_llm::LoadSpec {
+        weights_source: Some(core_llm::WeightsSource::File(gguf_path)),
+        adapter: Some(core_llm::LlmAdapterSpec::from_source(
+            dir.path().to_string_lossy().as_ref(),
+        )),
+        ..core_llm::LoadSpec::default()
+    };
+    let adapter_err = super::validated_adapter_for_load(&gguf_adapter_spec).unwrap_err();
+    assert!(
+        matches!(adapter_err, core_llm::Error::Unsupported(ref msg) if msg.contains("GGUF")),
+        "validated_adapter_for_load should hit GGUF refusal via weights_source: {adapter_err}"
+    );
+
+    // 4. LlamaProvider::load reaches load_dir(dir), reads config.json and model.safetensors
+    //    inside `dir`, and fails on the missing tensor `model.norm.weight` (proving it never
+    //    fell back to empty `spec.source == ""`).
+    let load_err = super::LlamaProvider::load(&spec)
+        .err()
+        .expect("synthetic snapshot without model.norm.weight must fail cleanly")
+        .to_string();
+    assert!(
+        load_err.contains("model.norm.weight"),
+        "LlamaProvider::load should resolve weights_source dir and open its safetensors shard: {load_err}"
     );
 }

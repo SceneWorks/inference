@@ -41,9 +41,8 @@ use candle_audio::codec::{
     AudioCodecDescriptor, AudioCodecKind, AudioLatentCodec, CancelFlag, AUDIO_CODEC_TILING_LAW,
 };
 use candle_audio::{dsp, neural_codec, AudioError, Result};
-use candle_nn::{
-    Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, Linear, Module, VarBuilder,
-};
+use candle_audio::{linear, Linear};
+use candle_nn::{Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, Module, VarBuilder};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rand_distr::StandardNormal;
@@ -301,7 +300,7 @@ impl ConvRnnF0Predictor {
                 vb.pp("condnet").pp(2 * i),
             )?);
         }
-        let classifier = candle_nn::linear(BASE_CH, 1, vb.pp("classifier"))?;
+        let classifier = linear(BASE_CH, 1, vb.pp("classifier"))?;
         Ok(Self {
             condnet,
             classifier,
@@ -353,10 +352,24 @@ impl HiftGenerator {
             )));
         }
         let device = candle_audio::default_device()?;
-        let vb = candle_audio::weights::mmap_var_builder(
+        let plan = crate::weight_plan::chatterbox_weight_plan();
+        let cancel = candle_audio::gen_core::CancelFlag::new();
+        let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+            &plan,
+            "s3gen",
             std::slice::from_ref(&path),
-            DType::F32,
-            &device,
+            None,
+            &cancel,
+            &mut hooks,
+            || {
+                candle_audio::weights::mmap_var_builder(
+                    std::slice::from_ref(&path),
+                    DType::F32,
+                    &device,
+                )
+                .map_err(AudioError::from)
+            },
         )?;
         Ok(Self::load(vb.pp("mel2wav"), device)?)
     }

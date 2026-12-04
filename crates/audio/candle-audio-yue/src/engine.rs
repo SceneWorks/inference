@@ -190,8 +190,13 @@ impl YueEngine {
         let total = prompt.segments.len().min(req.segments as usize);
 
         // Stage 1: segment-by-segment codebook-0 decode, cancel checked before every step.
+        // Thread the unified CancelFlag into stage-1 `candle-llm` weight loading via the shared
+        // load-cancel guard so mid-load cancels abort promptly too.
         check_cancel(cancel)?;
-        let mut stage1 = (s.stage1)(&self.assets, self.tier)?;
+        let mut stage1 = {
+            let _load_cancel = candle_llm::core_llm::install_load_cancel(Some(cancel.clone()));
+            (s.stage1)(&self.assets, self.tier)?
+        };
         on_event(YueEvent::StageLoaded(Stage::Stage1));
         let segments = self.run_stage1(stage1.as_mut(), req, &prompt, total, cancel, on_event);
         release(Stage::Stage1, stage1, on_event);
@@ -218,7 +223,10 @@ impl YueEngine {
 
         // Stage 2: upsample each track to the full codebook grid.
         check_cancel(cancel)?;
-        let mut stage2 = (s.stage2)(&self.assets, self.tier)?;
+        let mut stage2 = {
+            let _load_cancel = candle_llm::core_llm::install_load_cancel(Some(cancel.clone()));
+            (s.stage2)(&self.assets, self.tier)?
+        };
         on_event(YueEvent::StageLoaded(Stage::Stage2));
         let grids = (|| {
             let mut out = Vec::with_capacity(2);

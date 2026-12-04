@@ -146,12 +146,13 @@ pub(crate) fn quantizes_layer_tensor(suffix: &str) -> bool {
 }
 
 /// The debug half of [`quantizes_layer_tensor`]'s contract: a layer tensor the loader stores in a
-/// requested `format` must be one admission priced.
+/// requested `format` must be one admission priced. The head is no layer tensor: admission prices
+/// it by [`head_source_key`].
 fn debug_assert_priced(key: &str, format: Option<&ProjectionFormat>) {
     debug_assert!(
         format.is_none()
             || super::split_layer_key(key)
-                .is_some_and(|(_, _, suffix)| quantizes_layer_tensor(suffix)),
+                .is_none_or(|(_, _, suffix)| quantizes_layer_tensor(suffix)),
         "`{key}` is quantized on load but `quantizes_layer_tensor` does not price it"
     );
 }
@@ -302,6 +303,17 @@ pub(crate) fn decoder_root(
 ) -> String {
     resolve_checkpoint_layout_from_keys(has_key, prefix, cfg, &EncoderLoadOptions::full())
         .layers_root
+}
+
+/// The checkpoint tensor a full load builds the LM head from — the embedding under a tied head —
+/// by the loader's own layout, for load admission.
+pub(crate) fn head_source_key(cfg: &ModelConfig, has_key: impl Fn(&str) -> bool) -> String {
+    let layout = resolve_checkpoint_layout_from_keys(has_key, "", cfg, &EncoderLoadOptions::full());
+    if cfg.tie_word_embeddings {
+        layout.embed_key
+    } else {
+        layout.head_key
+    }
 }
 
 /// Resolve `(weight_dtype, compute_dtype)` from `base_dtype` and [`ComputePrecision`].

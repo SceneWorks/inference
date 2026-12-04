@@ -1140,7 +1140,7 @@ struct ResidentBlockDraft {
 /// ([`crate::models::BlockDraft::load`]) plus that load's pacing slack — any other draft by the
 /// ordinary load estimate.
 fn draft_required_bytes(spec: &LoadSpec) -> CoreResult<u64> {
-    let dir = Path::new(&spec.source);
+    let dir = spec.source_path();
     if core_llm::BlockDraftFormat::of_dir(dir).is_none() {
         return crate::load_memory::required_bytes(spec);
     }
@@ -1171,7 +1171,7 @@ enum DraftPlan {
     /// No draft named.
     None,
     /// Admitted beside the target: load it from this spec.
-    Load(LoadSpec),
+    Load(Box<LoadSpec>),
     /// Refused before loading (unpriceable, or no room beside the target).
     Refused(DraftReport),
 }
@@ -1198,7 +1198,7 @@ impl DraftPlan {
         };
         Ok(
             match core_llm::admit_draft_load(target_required, draft_required, available)? {
-                None => DraftPlan::Load(draft_spec),
+                None => DraftPlan::Load(Box::new(draft_spec)),
                 Some(why) => DraftPlan::Refused(DraftReport::refused(source, why)),
             },
         )
@@ -1217,6 +1217,7 @@ fn draft_load_spec(spec: &LoadSpec, source: &str) -> LoadSpec {
         // A block draft's own precision (SW-F360 E8) and shadow head tier (SW-7353) travel with its spec.
         draft_quantize: spec.draft_quantize,
         draft_lm_head_quantize: spec.draft_lm_head_quantize,
+        cancel: spec.cancel.clone(),
         ..Default::default()
     }
 }
@@ -1894,8 +1895,10 @@ impl LlamaProvider {
     }
 
     fn load_inner(spec: &LoadSpec, materialize_campaign_weights: bool) -> CoreResult<Self> {
+        let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
+        spec.verify_source_pins()?;
         if spec.projector_source.is_some()
-            && Path::new(&spec.source).extension().and_then(|v| v.to_str()) != Some("gguf")
+            && spec.source_path().extension().and_then(|v| v.to_str()) != Some("gguf")
         {
             return Err(CoreError::Unsupported(
                 "[mlx-llama] projector_source is only valid for a separable Prism GGUF model; \
@@ -1905,12 +1908,12 @@ impl LlamaProvider {
         }
         // SW-7099: a ModelOpt NVFP4 snapshot is refused by name before admission too — MLX loads
         // the tier converted from it, never its packed U8 codes as dense weights.
-        modelopt_refusal(Path::new(&spec.source))?;
+        modelopt_refusal(spec.source_path())?;
         // sc-24135: NVFP4 is refused by name before admission, so a memory refusal cannot mask it.
         let quant = spec.quantize.map(quant_spec).transpose()?;
         let validated_adapter = if spec.adapter.is_some() {
             core_llm::adapter::reject_quantized_adapter_load(spec.quantize)?;
-            let source_path = Path::new(&spec.source);
+            let source_path = spec.source_path();
             if source_path.extension().and_then(|v| v.to_str()) == Some("gguf") {
                 return Err(CoreError::Unsupported(
                     "LoRA adapter requires a dense safetensors base snapshot directory with `config.json`; single-file GGUF bases are unsupported"
@@ -2007,6 +2010,7 @@ impl LlamaProvider {
             DraftPlan::Refused(report) => provider.load_report.record_draft(report),
             DraftPlan::Load(draft_spec) => provider.attach_draft(&draft_spec),
         }
+        spec.verify_source_pins()?;
         failed_load_fence.disarm();
         Ok(provider)
     }
@@ -2015,10 +2019,11 @@ impl LlamaProvider {
     /// ([`core_llm::draft_compatibility`]): resident — `draft_model` advertised — or refused
     /// with the reason in the load report, the target unaffected either way (sc-24436, E2).
     fn attach_draft(&mut self, spec: &LoadSpec) {
-        if let Some(format) = core_llm::BlockDraftFormat::of_dir(Path::new(&spec.source)) {
+        let source_path = spec.source_path();
+        if let Some(format) = core_llm::BlockDraftFormat::of_dir(source_path) {
             return self.attach_block_draft(spec, format);
         }
-        let source = spec.source.clone();
+        let source = source_path.to_string_lossy().into_owned();
         let target_logits = self.model.memory_geometry().vocab_size as usize;
         // The tokenizer is checked before any draft weight is touched when the draft ships one.
         let early = if self.descriptor.family == "sensenova_loop" {
@@ -2026,7 +2031,7 @@ impl LlamaProvider {
                 "SenseNova Loop has no qualified draft route",
             ))
         } else {
-            core_llm::draft_tokenizer_refusal(&self.tokenizer, Path::new(&source))
+            core_llm::draft_tokenizer_refusal(&self.tokenizer, source_path)
         };
         let outcome = match early {
             Some(why) => Err(why),
@@ -2067,7 +2072,8 @@ impl LlamaProvider {
     /// Resident — `block_draft` advertised — or refused with every typed reason named in the load
     /// report, the target unaffected either way (E1, AC2).
     fn attach_block_draft(&mut self, spec: &LoadSpec, format: core_llm::BlockDraftFormat) {
-        let source = spec.source.clone();
+        let source_path = spec.source_path();
+        let source = source_path.to_string_lossy().into_owned();
         let outcome = (|| -> std::result::Result<ResidentBlockDraft, String> {
             let refused = |e: core_llm::BlockDraftRefusal| e.to_string();
             let Decoder::Qwen35(target) = &self.model else {
@@ -2084,7 +2090,7 @@ impl LlamaProvider {
                 )
                 .to_string());
             }
-            let cfg = core_llm::BlockDraftConfig::read(Path::new(&source)).map_err(refused)?;
+            let cfg = core_llm::BlockDraftConfig::read(source_path).map_err(refused)?;
             let precision = core_llm::BlockDraftPrecision::from_request(spec.draft_quantize)
                 .map_err(refused)?;
             let shadow_precision = core_llm::BlockDraftPrecision::from_shadow_head_request(
@@ -2109,8 +2115,8 @@ impl LlamaProvider {
                 None => None,
             };
             let label = cfg.format.label();
-            let model = crate::models::BlockDraft::load(Path::new(&source), cfg, precision)
-                .map_err(refused)?;
+            let model =
+                crate::models::BlockDraft::load(source_path, cfg, precision).map_err(refused)?;
             Ok(ResidentBlockDraft {
                 model,
                 shadow_head,
@@ -2155,7 +2161,7 @@ impl LlamaProvider {
         materialize_campaign_weights: bool,
         validated_adapter: Option<&core_llm::adapter::ValidatedLlmAdapter>,
     ) -> CoreResult<Self> {
-        let dir = Path::new(&spec.source);
+        let dir = spec.source_path();
         if dir.extension().and_then(|v| v.to_str()) == Some("gguf") {
             if validated_adapter.is_some() {
                 return Err(CoreError::Unsupported(
@@ -2403,7 +2409,7 @@ impl LlamaProvider {
             execution_fence: LlamaProvider::new_execution_fence(),
             campaign_template_date: None,
             kv_reader: OnceCell::new(),
-            kv_model_name: spec.source.clone(),
+            kv_model_name: spec.source_path().to_string_lossy().into_owned(),
             _prism_vision_weights: prism_vision_weights,
             prefix: RefCell::new(PrefixCache::with_budget(0).with_active_adapter(prefix_adapter)),
             prefix_checkpoints_default: core_llm::defaults::MLX.prefix_checkpoints,
@@ -2536,7 +2542,7 @@ impl LlamaProvider {
             execution_fence: LlamaProvider::new_execution_fence(),
             campaign_template_date: None,
             kv_reader: OnceCell::new(),
-            kv_model_name: spec.source.clone(),
+            kv_model_name: spec.source_path().to_string_lossy().into_owned(),
             _prism_vision_weights: None,
             prefix: RefCell::new(PrefixCache::with_budget(
                 core_llm::defaults::MLX.prefix_cache_bytes,
@@ -8742,7 +8748,7 @@ fn load_registered(spec: &LoadSpec) -> CoreResult<Box<dyn TextLlm>> {
 /// LLaVA snapshot is ceded to `mlx-joycaption`, while a Qwen-VL (`qwen3_5`) wrapper is claimed here
 /// (its nested text decoder) so it no longer misroutes to JoyCaption (sc-7626).
 pub fn can_load(spec: &LoadSpec) -> bool {
-    let dir = Path::new(&spec.source);
+    let dir = spec.source_path();
     if dir.extension().and_then(|v| v.to_str()) == Some("gguf") {
         let language_is_prism = crate::gguf::GgufFile::open_metadata(dir)
             .ok()
@@ -8799,7 +8805,7 @@ fn can_load_value(v: &serde_json::Value) -> bool {
 /// only flipped on post-load when the loaded checkpoint carries `model.visual.*`). Without a
 /// per-snapshot probe a genuine Qwen3-VL snapshot would be rejected at the gate (the story-D gap).
 pub fn weightless_vision(spec: &LoadSpec) -> bool {
-    let dir = Path::new(&spec.source);
+    let dir = spec.source_path();
     if dir.extension().and_then(|v| v.to_str()) == Some("gguf") {
         return spec.projector_source.is_some() && can_load(spec);
     }
@@ -8848,7 +8854,7 @@ fn weightless_vision_value(v: &serde_json::Value) -> bool {
 /// static descriptor stays `supports_audio=false` and this probe is what lets a model-first
 /// audio-required load (`load_for_model_with(spec, with_audio())`) resolve here.
 pub fn weightless_audio(spec: &LoadSpec) -> bool {
-    let dir = Path::new(&spec.source);
+    let dir = spec.source_path();
     let path = if dir.is_dir() {
         dir.join("config.json")
     } else {

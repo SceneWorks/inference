@@ -14,8 +14,9 @@
 //! each layer maps directly under the `lstm` prefix with the matching `layer_idx`.
 
 use candle_audio::candle_core::{DType, Device, Result as CandleResult, Tensor};
+use candle_audio::{linear, Linear};
 use candle_nn::rnn::{LSTMConfig, RNN};
-use candle_nn::{Linear, Module, VarBuilder, LSTM};
+use candle_nn::{VarBuilder, LSTM};
 
 use crate::config;
 
@@ -49,7 +50,7 @@ impl SpeakerEncoder {
                 lstm_vb.clone(),
             )?);
         }
-        let proj = candle_nn::linear(config::HIDDEN, config::EMBED_DIM, vb.pp("proj"))?;
+        let proj = linear(config::HIDDEN, config::EMBED_DIM, vb.pp("proj"))?;
         Ok(Self {
             layers,
             proj,

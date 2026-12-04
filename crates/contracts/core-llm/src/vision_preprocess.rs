@@ -189,12 +189,17 @@ pub enum ResampleFilter {
 
 /// Catmull-Rom (`B = 0, C = 0.5`) cubic spline matching `image 0.25.10`'s
 /// `imageops::sample::bc_cubic_spline(x, 0.0, 0.5)` bit-for-bit in `f32`.
+///
+/// The powers are written as products, which is what an optimized `powi` compiles to. `f32::powi`
+/// itself has unspecified precision: an unoptimized MSVC build calls `powf`, whose differently
+/// rounded cube moved a resized pixel by one (SW-7344).
 fn catmull_rom_kernel(x: f32) -> f32 {
     let a = x.abs();
+    let (a2, a3) = (a * a, a * a * a);
     let k = if a < 1.0 {
-        9.0 * a.powi(3) - 15.0 * a.powi(2) + 6.0
+        9.0 * a3 - 15.0 * a2 + 6.0
     } else if a < 2.0 {
-        -3.0 * a.powi(3) + 15.0 * a.powi(2) - 24.0 * a + 12.0
+        -3.0 * a3 + 15.0 * a2 - 24.0 * a + 12.0
     } else {
         0.0
     };

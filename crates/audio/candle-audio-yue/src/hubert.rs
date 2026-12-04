@@ -22,7 +22,8 @@ use std::collections::HashMap;
 
 use candle_audio::candle_core::{Result, Tensor, D};
 use candle_audio::neural_codec::fold_weight_norm_dim;
-use candle_nn::{Conv1d, Conv1dConfig, LayerNorm, Linear, Module};
+use candle_audio::Linear;
+use candle_nn::{Conv1d, Conv1dConfig, LayerNorm, Module};
 
 /// Feature-encoder conv strides (`config.conv_stride`); kernels are read from the weights and
 /// checked against [`CONV_KERNELS`].

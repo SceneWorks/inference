@@ -43,6 +43,8 @@ use candle_audio::candle_core::{DType, Device, Tensor};
 use candle_audio::gen_core::safetensors_shards::{
     resolve_safetensors_shards, snapshot_shard_roots,
 };
+use candle_audio::gen_core::{CancelFlag, Progress};
+use candle_audio::runner::{run_tensor_flow_euler, EulerUpdateOp};
 use candle_audio::{AudioError, Result};
 use candle_nn::VarBuilder;
 use rand::rngs::StdRng;
@@ -104,40 +106,6 @@ fn crop_decoded_audio(mut samples: Vec<f32>, requested_samples: usize) -> Vec<f3
     samples
 }
 
-/// Pipeline-level progress events, mapped by the provider onto
-/// [`gen_core::Progress`](candle_audio::gen_core::Progress) (one callback so the caller's
-/// progress sink is borrowed exactly once).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PipelineProgress {
-    /// Text conditioning is about to be encoded.
-    EncodingPrompt,
-    /// The logical text-encoding call returned without forcing lazy device work.
-    PromptEncodingComplete,
-    /// Solver step `k` of the run just completed (`k = 1..=steps`).
-    Step(usize),
-    /// The terminal VAE decode is about to run (fires exactly once).
-    Decoding,
-}
-
-/// Adapt the universal prompt lifecycle to this pipeline's existing progress callback.
-pub(crate) fn with_prompt_encoding<T>(
-    progress: &mut dyn FnMut(PipelineProgress),
-    encode: impl FnOnce() -> candle_audio::Result<T>,
-) -> candle_audio::Result<T> {
-    candle_audio::gen_core::with_prompt_encoding(
-        &mut |event| match event {
-            candle_audio::gen_core::Progress::Loading(
-                candle_audio::gen_core::LoadPhase::EncodingPrompt,
-            ) => progress(PipelineProgress::EncodingPrompt),
-            candle_audio::gen_core::Progress::PromptEncodingComplete => {
-                progress(PipelineProgress::PromptEncodingComplete)
-            }
-            _ => unreachable!("prompt lifecycle helper emits only prompt boundaries"),
-        },
-        encode,
-    )
-}
-
 /// The loaded pipeline (all components resident, f32).
 pub struct MossSfxPipeline {
     pub config: SnapshotConfig,
@@ -156,8 +124,23 @@ fn text_encoder_shards(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn mmap_text_encoder_shards(shards: &[PathBuf], device: &Device) -> Result<VarBuilder<'static>> {
-    candle_audio::weights::mmap_var_builder(shards, DType::F32, device)
-        .map_err(|e| AudioError::Msg(format!("mmap text encoder shards: {e}")))
+    let plan = crate::weight_plan::moss_sfx_weight_plan();
+    let cancel = candle_audio::gen_core::CancelFlag::new();
+    let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+    let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+        &plan,
+        "text_encoder",
+        shards,
+        None,
+        &cancel,
+        &mut hooks,
+        || {
+            candle_audio::weights::mmap_var_builder(shards, DType::F32, device)
+                .map_err(AudioError::from)
+        },
+    )
+    .map_err(|e| AudioError::Msg(format!("mmap text encoder shards: {e}")))?;
+    Ok(vb)
 }
 
 impl MossSfxPipeline {
@@ -183,10 +166,24 @@ impl MossSfxPipeline {
             .map_err(|e| AudioError::Msg(format!("build qwen3 text encoder: {e}")))?;
 
         let dit_path = root.join("transformer/diffusion_pytorch_model.safetensors");
-        let vb = candle_audio::weights::mmap_var_builder(
+        let plan = crate::weight_plan::moss_sfx_weight_plan();
+        let cancel = candle_audio::gen_core::CancelFlag::new();
+        let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+            &plan,
+            "dit",
             std::slice::from_ref(&dit_path),
-            DType::F32,
-            device,
+            None,
+            &cancel,
+            &mut hooks,
+            || {
+                candle_audio::weights::mmap_var_builder(
+                    std::slice::from_ref(&dit_path),
+                    DType::F32,
+                    device,
+                )
+                .map_err(AudioError::from)
+            },
         )
         .map_err(|e| AudioError::Msg(format!("mmap {}: {e}", dit_path.display())))?;
         let dit = DiT::new(&config.dit, vb)
@@ -264,39 +261,39 @@ impl MossSfxPipeline {
         self.full_window_seconds()
     }
 
-    /// Synthesize one clip. `on_progress` receives [`PipelineProgress::Step`] after each
-    /// completed solver step (`k = 1..=steps`) and [`PipelineProgress::Decoding`] once before
-    /// the VAE decode; `cancel` is polled before every solver step, between DiT blocks, and
-    /// inside the VAE decode stages, returning the typed [`AudioError::Canceled`].
-    pub fn synthesize(
-        &self,
-        prompt: &str,
-        params: &SynthesisParams,
-        on_progress: &mut dyn FnMut(PipelineProgress),
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<Vec<f32>> {
+    /// Resolve synthesis geometry and record the window policy for execution evidence.
+    pub(crate) fn resolve_geometry(&self, seconds: f32) -> Result<(f32, usize, usize)> {
         let sample_rate = self.config.index.sample_rate;
-        let seconds = crate::text::round_seconds(params.seconds);
-        if seconds <= 0.0 {
+        let rounded = crate::text::round_seconds(seconds);
+        if rounded <= 0.0 {
             return Err(AudioError::Msg(format!(
-                "moss-sfx: seconds must be > 0 after 0.1 s rounding (got {seconds})"
+                "moss-sfx: seconds must be > 0 after 0.1 s rounding (got {rounded})"
             )));
         }
-        let geometry = synthesis_geometry(self.full_window_seconds(), sample_rate, seconds);
+        let geometry = synthesis_geometry(self.full_window_seconds(), sample_rate, rounded);
         candle_audio::execution::policy(
             "sfx-window",
-            serde_json::json!({"rounded_seconds_bits":seconds.to_bits(),"full_window_seconds":geometry.denoise_seconds,"requested_samples":geometry.requested_samples}),
+            serde_json::json!({
+                "rounded_seconds_bits": rounded.to_bits(),
+                "full_window_seconds": geometry.denoise_seconds,
+                "requested_samples": geometry.requested_samples,
+            }),
         );
         let latent_len = geometry.denoise_seconds as usize * sample_rate as usize / HOP_LENGTH;
+        Ok((rounded, latent_len, geometry.requested_samples))
+    }
 
-        if cancel() {
-            return Err(AudioError::Canceled);
-        }
-
-        // Text conditioning: positive prompt carries the duration suffix; the negative prompt
-        // is passed through as-is (reference behavior).
-        let (ctx_pos, ctx_neg) = with_prompt_encoding(on_progress, || {
-            let positive = with_duration_suffix(prompt, seconds);
+    /// Encode positive and (when CFG is active) negative prompt embeddings under the universal
+    /// prompt-encoding lifecycle.
+    pub(crate) fn encode_prompts(
+        &self,
+        prompt: &str,
+        rounded_seconds: f32,
+        params: &SynthesisParams,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<(crate::dit::ContextKv, Option<crate::dit::ContextKv>)> {
+        candle_audio::gen_core::with_prompt_encoding(on_progress, || {
+            let positive = with_duration_suffix(prompt, rounded_seconds);
             let ctx_pos = self.dit.embed_context(&self.encode_context(&positive)?)?;
             let use_cfg = params.cfg_scale != 1.0;
             let ctx_neg = if use_cfg {
@@ -308,61 +305,122 @@ impl MossSfxPipeline {
                 None
             };
             Ok((ctx_pos, ctx_neg))
-        })?;
+        })
+    }
 
+    /// Seeded standard-normal initial latents for a planned denoise trajectory.
+    pub(crate) fn init_latents(&self, latent_len: usize, seed: u64) -> Result<Tensor> {
+        self.seeded_noise(latent_len, seed)
+    }
+
+    /// Run the shared flow-matching Euler denoising loop via `candle_audio::runner`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn denoise_latents(
+        &self,
+        latents: Tensor,
+        latent_len: usize,
+        ctx_pos: &crate::dit::ContextKv,
+        ctx_neg: Option<&crate::dit::ContextKv>,
+        params: &SynthesisParams,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
+    ) -> Result<Tensor> {
         let schedule =
             FlowMatchSchedule::new(&self.config.scheduler, params.steps, params.sigma_shift);
         let (cos, sin) = self.dit.rope(latent_len, &self.device)?;
-        let mut latents = self.seeded_noise(latent_len, params.seed)?;
 
-        candle_audio::execution::schedule(
-            "flow-match-euler",
-            &(0..=schedule.num_steps())
-                .map(|k| schedule.sigma(k))
-                .collect::<Vec<_>>(),
-            "velocity",
-        );
         candle_audio::execution::sampling(
             "flow-match-euler",
-            serde_json::json!({"steps":schedule.num_steps()}),
+            serde_json::json!({"steps": schedule.num_steps()}),
         );
         candle_audio::execution::policy(
             "synthesis",
-            serde_json::json!({"seconds_bits":params.seconds.to_bits(),"latent_length":latent_len,"cfg_bits":params.cfg_scale.to_bits(),"num_train_timesteps":self.config.scheduler.num_train_timesteps}),
+            serde_json::json!({
+                "seconds_bits": params.seconds.to_bits(),
+                "latent_length": latent_len,
+                "cfg_bits": params.cfg_scale.to_bits(),
+                "num_train_timesteps": self.config.scheduler.num_train_timesteps,
+            }),
         );
-        for k in 0..schedule.num_steps() {
-            if cancel() {
-                return Err(AudioError::Canceled);
-            }
-            let t = schedule.timestep(k);
-            let v_pos = self
-                .dit
-                .forward(&latents, t, &ctx_pos, &cos, &sin, cancel)?
-                .ok_or(AudioError::Canceled)?;
-            let v = if let Some(ctx_neg) = &ctx_neg {
-                let v_neg = self
+        let evals_per_step = if ctx_neg.is_some() { 2 } else { 1 };
+        let (final_latents, _state) = run_tensor_flow_euler(
+            "moss_sfx_flow_euler",
+            "flow-match-euler",
+            schedule.as_shared(),
+            EulerUpdateOp::AffineDt,
+            evals_per_step,
+            latents,
+            params.seed,
+            cancel,
+            on_progress,
+            |_k, cur, t, cancel| {
+                let probe = || cancel.is_cancelled();
+                let v_pos = self
                     .dit
-                    .forward(&latents, t, ctx_neg, &cos, &sin, cancel)?
+                    .forward(cur, t, ctx_pos, &cos, &sin, &probe)?
                     .ok_or(AudioError::Canceled)?;
-                // v = v_neg + s·(v_pos − v_neg)
-                (&v_neg + (v_pos - &v_neg)?.affine(params.cfg_scale as f64, 0.0)?)?
-            } else {
-                v_pos
-            };
-            latents = schedule.step(&v, &latents, k)?;
-            on_progress(PipelineProgress::Step(k + 1));
-        }
+                if let Some(ctx_neg) = ctx_neg {
+                    let v_neg = self
+                        .dit
+                        .forward(cur, t, ctx_neg, &cos, &sin, &probe)?
+                        .ok_or(AudioError::Canceled)?;
+                    // v = v_neg + s·(v_pos − v_neg)
+                    Ok((&v_neg + (v_pos - &v_neg)?.affine(params.cfg_scale as f64, 0.0)?)?)
+                } else {
+                    Ok(v_pos)
+                }
+            },
+        )?;
+        Ok(final_latents)
+    }
 
-        on_progress(PipelineProgress::Decoding);
-        if cancel() {
+    /// Decode final latents through the continuous DAC VAE and crop to the requested sample count.
+    pub(crate) fn decode_audio(
+        &self,
+        latents: &Tensor,
+        requested_samples: usize,
+        cancel: &CancelFlag,
+    ) -> Result<Vec<f32>> {
+        if cancel.is_cancelled() {
             return Err(AudioError::Canceled);
         }
+        let probe = || cancel.is_cancelled();
         let audio = self
             .vae
-            .decode(&latents, cancel)?
+            .decode(latents, &probe)?
             .ok_or(AudioError::Canceled)?; // [1, 1, window·sr]
         let full: Vec<f32> = audio.flatten_all()?.to_vec1::<f32>()?;
-        Ok(crop_decoded_audio(full, geometry.requested_samples))
+        Ok(crop_decoded_audio(full, requested_samples))
+    }
+
+    /// Synthesize one clip. `on_progress` receives standard [`Progress`] events (`EncodingPrompt`,
+    /// `PromptEncodingComplete`, `Step { current, total }` for `1..=steps`, and `Decoding`);
+    /// `cancel` is polled before every solver step, between DiT blocks, and inside the VAE decode
+    /// stages, returning the typed [`AudioError::Canceled`].
+    pub fn synthesize(
+        &self,
+        prompt: &str,
+        params: &SynthesisParams,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
+    ) -> Result<Vec<f32>> {
+        let (rounded, latent_len, requested_samples) = self.resolve_geometry(params.seconds)?;
+        if cancel.is_cancelled() {
+            return Err(AudioError::Canceled);
+        }
+        let (ctx_pos, ctx_neg) = self.encode_prompts(prompt, rounded, params, on_progress)?;
+        let initial = self.init_latents(latent_len, params.seed)?;
+        let latents = self.denoise_latents(
+            initial,
+            latent_len,
+            &ctx_pos,
+            ctx_neg.as_ref(),
+            params,
+            on_progress,
+            cancel,
+        )?;
+        on_progress(Progress::Decoding);
+        self.decode_audio(&latents, requested_samples, cancel)
     }
 
     /// Complete this native call with same-attempt execution metadata, retaining its original output.
@@ -371,18 +429,19 @@ impl MossSfxPipeline {
         &self,
         prompt: &str,
         params: &SynthesisParams,
-        on_progress: &mut dyn FnMut(PipelineProgress),
-        cancel: &dyn Fn() -> bool,
+        on_progress: &mut dyn FnMut(Progress),
+        cancel: &CancelFlag,
     ) -> Result<candle_audio::execution::CompletedNative<Vec<f32>>> {
+        let is_canceled = || cancel.is_cancelled();
         candle_audio::execution::capture_native(
             &crate::model::descriptor(),
-            cancel,
+            &is_canceled,
             || {
                 self.synthesize(
                     prompt,
                     params,
                     &mut |value| candle_audio::execution::callback(|| on_progress(value)),
-                    &|| candle_audio::execution::callback(cancel),
+                    cancel,
                 )
             },
             |value| {
@@ -537,12 +596,14 @@ mod prompt_progress_tests {
             let trace = RefCell::new(Vec::new());
             let mut progress = |event| {
                 trace.borrow_mut().push(match event {
-                    PipelineProgress::EncodingPrompt => "encoding",
-                    PipelineProgress::PromptEncodingComplete => "yielded",
+                    Progress::Loading(candle_audio::gen_core::LoadPhase::EncodingPrompt) => {
+                        "encoding"
+                    }
+                    Progress::PromptEncodingComplete => "yielded",
                     _ => panic!("prompt stage must not emit generation steps"),
                 })
             };
-            let result = with_prompt_encoding(&mut progress, || {
+            let result = candle_audio::gen_core::with_prompt_encoding(&mut progress, || {
                 trace.borrow_mut().push("encoder-call");
                 if canceled {
                     Err(candle_audio::AudioError::Canceled)

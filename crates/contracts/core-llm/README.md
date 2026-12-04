@@ -43,6 +43,48 @@ Ok(())
 
 [`TextLlm`]: https://docs.rs/core-llm
 
+## Unified Runtime Lifecycle & External Consumer Compatibility (`XL-2` / `XL-3` / `XL-4`)
+
+`core-llm` remains strictly tensor-free and shares its 5 runtime lifecycle contracts directly with
+`sceneworks-gen-core` (zero duplicate runtime wrappers):
+
+1. **Cancellation**: `core_llm::CancelFlag` IS `gen_core::CancelFlag` (with additive
+   `LoadSpec::cancel` / `.with_cancel(...)` and thread-scoped `install_load_cancel` /
+   `check_load_canceled`).
+2. **Progress**: `core_llm::LoadPhase` IS `gen_core::LoadPhase`, while
+   `GenerationProgressObserver` / `GenerationPhase` / `StreamEvent` remain unchanged and bridge
+   into `gen_core::runtime::{generation_progress_observer_for, UnifiedProgressSink}`.
+3. **Load activity**: `core_llm::load_activity` re-exports `sceneworks-load-progress` directly
+   (zero transitive dependencies); both `candle-llm` and `mlx-llm` emit load activity on
+   safetensors and GGUF loads.
+4. **Weight source & residency**: `core_llm::WeightsSource` IS `gen_core::WeightsSource` and
+   `core_llm::OffloadPolicy` IS `gen_core::OffloadPolicy` and `mlx_llm::residency::EncoderResidency`.
+   `LoadSpec::source: String` is preserved intact alongside additive `LoadSpec::weights_source`.
+5. **Source pins**: `core_llm::SourceSeal` (`ArtifactSeal`) and `PreparedSourcePins`
+   (`PreparedFilePins`) enforce portable stat + SHA-256 verification on `LoadSpec::source_seal`
+   and `LoadSpec::prepared_pins`, with lossless conversion from `gen_core::ArtifactSeal` /
+   `gen_core::PreparedFilePins`.
+
+### Consumer surface compatibility & migration notes (`XL-4`)
+- **ChatWorks**: LLM-only (`--no-default-features`) and LLM+audio
+  (`--no-default-features --features audio`) partitions on `runtime-{cpu,cuda,macos}` plus public
+  `core_llm` / `candle_llm` / `mlx_llm` APIs remain additive and backward-compatible.
+  `LoadSpec` intentionally omits `#[non_exhaustive]` so `LoadSpec { source, ..Default::default() }`
+  struct literals continue compiling unchanged; callers that construct `LoadSpec` with exhaustive
+  field lists (without `..Default::default()` or builder constructors like `LoadSpec::dense` /
+  `LoadSpec::from_weights_source`) must add the four additive optional fields (`weights_source`,
+  `cancel`, `source_seal`, `prepared_pins`) or switch to `..Default::default()`.
+- **SceneWorks-Art**: `gen_core::CancelFlag` is intentionally unified as `pub use core_llm::CancelFlag;`
+  (true `XL-2` single-type unification with zero duplicate wrapper types; `CancelFlag::to_llm` is
+  retained as a zero-cost clone helper). Downstream crates that previously held distinct conversions
+  or duplicate trait impls for both `gen_core::CancelFlag` and `core_llm::CancelFlag` (such as
+  `SceneWorks/crates/sceneworks-worker/src/progress.rs`) migrate to the single shared type in
+  `SW-7022`. Existing `LoadSpec::dense`, `LoadSpec { source, ..Default::default() }`, `ArtifactSeal`,
+  and `PreparedFilePins` paths gain zero-copy LLM source-pin / cancel bridging.
+- **SceneWorks-mobile (`runtime-ios`)**: Strict `XL-3` feature partitioning is preserved — default
+  (`media`) and `--no-default-features` (LLM-only) pull zero Candle, audio, video, or training
+  crates.
+
 ## License
 
 Apache-2.0.

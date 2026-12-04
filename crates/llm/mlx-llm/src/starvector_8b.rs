@@ -164,12 +164,14 @@ pub struct StarVector8bProvider {
 impl StarVector8bProvider {
     /// Load one local, exact StarVector-8B snapshot. This never downloads or executes snapshot code.
     pub fn load(spec: &LoadSpec) -> CoreResult<Self> {
+        let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
+        spec.verify_source_pins()?;
         if spec.quantize.is_some() {
             return Err(CoreError::Unsupported(
                 "StarVector-8B MLX does not support load-time quantization".into(),
             ));
         }
-        let dir = Path::new(&spec.source);
+        let dir = spec.source_path();
         validate_snapshot(dir).map_err(to_core)?;
         let descriptor = descriptor();
         let starvector = starvector_descriptor();
@@ -184,11 +186,13 @@ impl StarVector8bProvider {
             &starvector,
             tokenizer.encode(SVG_PROMPT, false)?.len(),
         )?;
+        let model = StarVector8bModel::from_dir(dir).map_err(to_core)?;
+        spec.verify_source_pins()?;
         Ok(Self {
             speculative_default: core_llm::defaults::MLX.speculative,
             descriptor,
             starvector,
-            model: StarVector8bModel::from_dir(dir).map_err(to_core)?,
+            model,
             tokenizer,
         })
     }
@@ -495,7 +499,7 @@ fn load_registered(spec: &LoadSpec) -> CoreResult<Box<dyn TextLlm>> {
 
 /// Weightless structural probe used by the existing model-first registry selection.
 pub fn can_load(spec: &LoadSpec) -> bool {
-    core_llm::starvector::starvector_8b::snapshot_matches(&spec.source)
+    core_llm::starvector::starvector_8b::snapshot_matches_path(spec.source_path())
 }
 
 fn validate_snapshot(dir: &Path) -> Result<()> {

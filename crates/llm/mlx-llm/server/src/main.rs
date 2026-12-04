@@ -101,7 +101,7 @@ impl Args {
             mtp_head_source: self.mtp_head.clone(),
             prefix_cache_bytes: self.prefix_cache_bytes,
             draft_source: self.draft_model.clone(),
-            ..Default::default()
+            ..LoadSpec::default()
         }
     }
 }

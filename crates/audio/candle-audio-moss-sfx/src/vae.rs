@@ -57,52 +57,67 @@ pub struct DacDecoder {
 /// with weight-norm pairs resolved to plain `weight`s in f32.
 fn load_decode_tensors(pth: &Path, device: &Device) -> Result<HashMap<String, Tensor>> {
     let path = candle_audio::weights::checkpoint_file(pth.to_owned());
-    let pth = path.as_path();
-    if path.extension().is_some_and(|ext| ext == "safetensors") {
-        let source = candle_audio::weights::AudioCheckpoint::open(pth, device)?;
-        let keys = source.names();
-        let prefix = if keys.iter().any(|k| k.starts_with("state_dict.decoder.")) {
-            "state_dict."
-        } else {
-            ""
-        };
-        let selected = source.coefficients(DType::F32, device, |key| {
-            key.strip_prefix(prefix)
-                .is_some_and(|n| n.starts_with("decoder.") || n.starts_with("post_quant_conv."))
-        })?;
-        let raw = selected
-            .into_iter()
-            .map(|(k, v)| (k[prefix.len()..].to_owned(), v))
-            .collect();
-        return Ok(resolve_weight_norm(raw)?);
-    }
-    let tensors = PthTensors::new(pth, Some("state_dict"))
-        .map_err(|e| AudioError::Msg(format!("open {}: {e}", pth.display())))?;
-    let names: Vec<String> = tensors
-        .tensor_infos()
-        .keys()
-        .filter(|n| n.starts_with("decoder.") || n.starts_with("post_quant_conv."))
-        .cloned()
-        .collect();
-    if names.is_empty() {
-        return Err(AudioError::Msg(format!(
-            "{}: no decoder tensors in state_dict — not a MOSS DAC VAE checkpoint",
-            pth.display()
-        )));
-    }
-    let mut raw: HashMap<String, Tensor> = HashMap::with_capacity(names.len());
-    for name in names {
-        let t = tensors
-            .get(&name)
-            .map_err(|e| AudioError::Msg(format!("read {name}: {e}")))?
-            .ok_or_else(|| AudioError::Msg(format!("tensor {name} vanished")))?
-            .to_dtype(DType::F32)?
-            .to_device(device)?;
-        raw.insert(name, t);
-    }
-    // Resolve old-style weight norm: `X.weight = X.weight_g · X.weight_v / ‖X.weight_v‖`
-    // (norm over all dims except 0).
-    Ok(resolve_weight_norm(raw)?)
+    let plan = crate::weight_plan::moss_sfx_weight_plan();
+    let cancel = candle_audio::gen_core::CancelFlag::new();
+    let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+    let (decoded, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+        &plan,
+        "vae",
+        std::slice::from_ref(&path),
+        None,
+        &cancel,
+        &mut hooks,
+        || {
+            let pth = path.as_path();
+            if path.extension().is_some_and(|ext| ext == "safetensors") {
+                let source = candle_audio::weights::AudioCheckpoint::open(pth, device)?;
+                let keys = source.names();
+                let prefix = if keys.iter().any(|k| k.starts_with("state_dict.decoder.")) {
+                    "state_dict."
+                } else {
+                    ""
+                };
+                let selected = source.coefficients(DType::F32, device, |key| {
+                    key.strip_prefix(prefix).is_some_and(|n| {
+                        n.starts_with("decoder.") || n.starts_with("post_quant_conv.")
+                    })
+                })?;
+                let raw = selected
+                    .into_iter()
+                    .map(|(k, v)| (k[prefix.len()..].to_owned(), v))
+                    .collect();
+                return Ok(resolve_weight_norm(raw)?);
+            }
+            let tensors = PthTensors::new(pth, Some("state_dict"))
+                .map_err(|e| AudioError::Msg(format!("open {}: {e}", pth.display())))?;
+            let names: Vec<String> = tensors
+                .tensor_infos()
+                .keys()
+                .filter(|n| n.starts_with("decoder.") || n.starts_with("post_quant_conv."))
+                .cloned()
+                .collect();
+            if names.is_empty() {
+                return Err(AudioError::Msg(format!(
+                    "{}: no decoder tensors in state_dict — not a MOSS DAC VAE checkpoint",
+                    pth.display()
+                )));
+            }
+            let mut raw: HashMap<String, Tensor> = HashMap::with_capacity(names.len());
+            for name in names {
+                let t = tensors
+                    .get(&name)
+                    .map_err(|e| AudioError::Msg(format!("read {name}: {e}")))?
+                    .ok_or_else(|| AudioError::Msg(format!("tensor {name} vanished")))?
+                    .to_dtype(DType::F32)?
+                    .to_device(device)?;
+                raw.insert(name, t);
+            }
+            // Resolve old-style weight norm: `X.weight = X.weight_g · X.weight_v / ‖X.weight_v‖`
+            // (norm over all dims except 0).
+            Ok(resolve_weight_norm(raw)?)
+        },
+    )?;
+    Ok(decoded)
 }
 
 impl DacDecoder {

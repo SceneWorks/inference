@@ -18,7 +18,7 @@ use candle_audio_stable_audio_3::candle_audio::candle_core::{
 };
 use candle_audio_stable_audio_3::dit::Guidance;
 use candle_audio_stable_audio_3::pipeline::{
-    StableAudio3Pipeline, SynthesisHooks, SynthesisParameters, SynthesisRequest,
+    StableAudio3Pipeline, SynthesisParameters, SynthesisRequest,
 };
 use candle_audio_stable_audio_3::same::SameDecodeChunkNoise;
 use candle_audio_stable_audio_3::sampler::SamplerKind;
@@ -123,6 +123,7 @@ fn thirty_second_eight_step_provider_matches_frozen_torch() {
         .collect::<Vec<_>>();
     let mut progress = Vec::new();
     let mut decoding = 0;
+    let cancel = candle_audio::gen_core::CancelFlag::new();
     let (latents, audio) = pipeline
         .synthesize_controlled(
             SynthesisRequest {
@@ -144,11 +145,16 @@ fn thirty_second_eight_step_provider_matches_frozen_torch() {
             &initial,
             pingpong,
             &decode,
-            SynthesisHooks {
-                on_progress: &mut |current, total| progress.push((current, total)),
-                on_decoding: &mut || decoding += 1,
-                is_canceled: &|| false,
+            &mut |event| match event {
+                candle_audio::gen_core::Progress::Step { current, total } => {
+                    progress.push((current as usize, total as usize));
+                }
+                candle_audio::gen_core::Progress::Decoding => {
+                    decoding += 1;
+                }
+                _ => {}
             },
+            &cancel,
         )
         .unwrap();
     assert_eq!(progress, (1..=8).map(|step| (step, 8)).collect::<Vec<_>>());

@@ -448,7 +448,7 @@ origin = candle_llm::model_input_proof::SourceOrigin::ExternalSelected
     let provider = candle_llm::LlamaProvider::load(&LoadSpec {
         source: snapshot.to_string_lossy().into_owned(),
         quantize: Some(core_llm::Quantize::Nvfp4),
-        ..Default::default()
+        ..LoadSpec::default()
     })
     .expect("provider NVFP4 load");
     let provider_load_secs = started.elapsed().as_secs_f64();
@@ -502,7 +502,7 @@ fn nvfp4_refused_on_cpu_for_the_real_snapshot() {
     match candle_llm::LlamaProvider::load(&LoadSpec {
         source: snapshot,
         quantize: Some(core_llm::Quantize::Nvfp4),
-        ..Default::default()
+        ..LoadSpec::default()
     }) {
         Err(core_llm::Error::Unsupported(msg)) => {
             assert!(msg.starts_with("nvfp4: "), "{msg}");

@@ -137,7 +137,7 @@ fn gemma4_provider(quantize: Option<Quantize>) -> Option<LlamaProvider> {
     let spec = LoadSpec {
         source: dir,
         quantize,
-        ..Default::default()
+        ..LoadSpec::default()
     };
     Some(LlamaProvider::load(&spec).expect("load gemma 4"))
 }

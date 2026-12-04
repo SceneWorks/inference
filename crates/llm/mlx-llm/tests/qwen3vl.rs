@@ -495,7 +495,7 @@ fn qwen3vl_vision_q4_q8_import_path() {
         let spec = LoadSpec {
             source: source.clone(),
             quantize: Some(q),
-            ..Default::default()
+            ..LoadSpec::default()
         };
 
         // The concrete provider exposes `is_quantized()` — assert the decoder actually quantized

@@ -185,6 +185,7 @@ version = "0.0.0"
 dependencies = [
  "candle-checkpoint",
  "candle-core",
+ "candle-layers",
  "candle-nn",
  "libc",
  "sceneworks-gen-core",
@@ -1448,6 +1449,7 @@ dependencies = [
  "libc",
  "minijinja",
  "minijinja-contrib",
+ "sceneworks-load-progress",
  "serde",
  "serde_json",
  "sha2",

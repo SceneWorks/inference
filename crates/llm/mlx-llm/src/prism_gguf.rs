@@ -96,6 +96,7 @@ pub fn load(file: &GgufFile) -> Result<LoadedPrismGguf> {
     let inner = meta_usize(file, "qwen35.ssm.inner_size")?;
     validate_gdn_geometry(inner, time_step_rank, group_count)?;
     for info in &file.tensors {
+        core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
         let canonical = map_weight_name(&info.name)?;
         if matches!(info.ggml_type, 142 | 143) {
             let row_map = gguf_row_map(&info.name, inner, time_step_rank, group_count);

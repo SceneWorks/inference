@@ -8,7 +8,8 @@
 
 use crate::config;
 use candle_audio::candle_core::{DType, Device, Result, Tensor, D};
-use candle_nn::{embedding, layer_norm, linear, Embedding, LayerNorm, Linear, Module, VarBuilder};
+use candle_audio::{linear, Linear};
+use candle_nn::{embedding, layer_norm, Embedding, LayerNorm, Module, VarBuilder};
 
 struct Embeddings {
     word: Embedding,

@@ -150,8 +150,10 @@ pub fn route() -> gen_core::RouteRecord {
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 required_components: &[CODEC_COMPONENT_ID],
+                plan: Some(crate::weight_plan::moss_tts_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::weight_plan::moss_tts_memory_contract_spec()),
             audio: gen_core::AudioSurface {
                 sample_rates: vec![SAMPLE_RATE],
                 languages: LANGUAGES.to_vec(),
@@ -177,7 +179,8 @@ pub fn route() -> gen_core::RouteRecord {
             audio_language: Some("en"),
             ..Default::default()
         },
-        bindings: gen_core::RouteBindings::generator(descriptor, load),
+        bindings: gen_core::RouteBindings::generator(descriptor, load)
+            .with_memory_registration(crate::weight_plan::MEMORY_REGISTRATION),
     }
 }
 
@@ -285,10 +288,24 @@ impl Loaded {
         }
         let device = candle_audio::default_device()?;
         // The BF16 checkpoint is loaded as F32 (CPU-friendly; the reference runs the AR head in f32).
-        let vb = candle_audio::weights::mmap_var_builder(
+        let plan = crate::weight_plan::moss_tts_weight_plan();
+        let cancel = gen_core::CancelFlag::new();
+        let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+            &plan,
+            "backbone",
             std::slice::from_ref(&weights),
-            DType::F32,
-            &device,
+            None,
+            &cancel,
+            &mut hooks,
+            || {
+                candle_audio::weights::mmap_var_builder(
+                    std::slice::from_ref(&weights),
+                    DType::F32,
+                    &device,
+                )
+                .map_err(candle_audio::AudioError::from)
+            },
         )
         .map_err(|e| {
             gen_core::Error::Msg(format!("{MODEL_ID}: mmap {}: {e}", weights.display()))
@@ -447,6 +464,7 @@ impl Generator for MossTtsdGenerator {
 /// Construct the (lazy) generator, returning the **concrete** type (so the conformance test can reach
 /// [`MossTtsdGenerator::rvq_frames`]). [`load`] wraps it behind `dyn Generator`.
 pub fn load_generator(spec: &LoadSpec) -> gen_core::Result<MossTtsdGenerator> {
+    spec.validate_prepared_file_pins()?;
     let root = match &spec.weights {
         WeightsSource::Dir(p) => p.clone(),
         WeightsSource::File(_) => {

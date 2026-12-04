@@ -161,6 +161,7 @@ pub mod snapshot;
 pub mod tier;
 pub mod tokenizer;
 pub mod vae;
+pub mod weight_plan;
 pub mod weights;
 
 #[cfg(test)]

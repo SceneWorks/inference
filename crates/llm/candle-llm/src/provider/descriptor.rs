@@ -245,9 +245,9 @@ pub(super) fn load_registered(spec: &LoadSpec) -> CoreResult<Box<dyn TextLlm>> {
 /// embedder loads alongside the decoder, sc-18772). Reads only `config.json` — never a weight shard.
 /// GGUF is declined (candle's GGUF path is dense text-only).
 pub fn can_load_vision(spec: &LoadSpec) -> bool {
-    if crate::gguf::is_gguf_path(&spec.source) {
-        return crate::prism_checkpoint::PrismGgufCheckpoint::is_prism(Path::new(&spec.source))
-            .unwrap_or(false)
+    let source = spec.source_path();
+    if crate::gguf::is_gguf_file_path(source) {
+        return crate::prism_checkpoint::PrismGgufCheckpoint::is_prism(source).unwrap_or(false)
             && spec.projector_source.as_deref().is_some_and(|path| {
                 crate::prism_vision_gguf::PrismVisionGguf::is_qwen3vl_merger(Path::new(path))
             });
@@ -286,10 +286,10 @@ pub fn can_load_audio(spec: &LoadSpec) -> bool {
 /// Read and parse a snapshot's `config.json` for a weightless probe, or `None` when the source is a
 /// GGUF path (no `config.json`, and candle's GGUF path is dense text-only) or is unreadable.
 pub(super) fn probe_config(spec: &LoadSpec) -> Option<serde_json::Value> {
-    if crate::gguf::is_gguf_path(&spec.source) {
+    let dir = spec.source_path();
+    if crate::gguf::is_gguf_file_path(dir) {
         return None;
     }
-    let dir = Path::new(&spec.source);
     let path = if dir.is_dir() {
         dir.join("config.json")
     } else {
@@ -334,9 +334,9 @@ pub(super) fn gemma4_multimodal(v: &serde_json::Value, block: &str, token_key: &
 /// declined so the vision provider claims it instead, **except** the families this provider serves
 /// end-to-end: Qwen3.6, Qwen3-VL, and Gemma 4 unified.
 pub fn can_load(spec: &LoadSpec) -> bool {
-    if crate::gguf::is_gguf_path(&spec.source) {
-        let prism = crate::prism_checkpoint::PrismGgufCheckpoint::is_prism(Path::new(&spec.source))
-            .unwrap_or(false);
+    let source = spec.source_path();
+    if crate::gguf::is_gguf_file_path(source) {
+        let prism = crate::prism_checkpoint::PrismGgufCheckpoint::is_prism(source).unwrap_or(false);
         if prism {
             return spec.projector_source.as_deref().is_none_or(|path| {
                 crate::prism_vision_gguf::PrismVisionGguf::is_qwen3vl_merger(Path::new(path))
@@ -348,12 +348,12 @@ pub fn can_load(spec: &LoadSpec) -> bool {
         // Confirm the GGUF's architecture from its header alone (weightless) — accept iff the loader
         // can actually reconstruct it. A `.gguf` that is missing/corrupt or names an unsupported arch
         // resolves to `None` and is declined.
-        return crate::gguf::gguf_architecture(&spec.source)
+        return crate::gguf::gguf_architecture(source)
             .as_deref()
             .and_then(crate::gguf::gguf_arch_to_hf)
             .is_some();
     }
-    let dir = Path::new(&spec.source);
+    let dir = source;
     let path = if dir.is_dir() {
         dir.join("config.json")
     } else {

@@ -52,9 +52,10 @@ use candle_audio::codec::{
 };
 use candle_audio::neural_codec::{resolve_weight_norm, rvq_dequantize};
 use candle_audio::vocos::{hann_window, Vocos, VocosConfig};
+use candle_audio::{linear_b, Linear};
 use candle_audio::{AudioError, Result};
 use candle_nn::{
-    Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, LayerNorm, Linear, VarBuilder,
+    Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, LayerNorm, VarBuilder,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -142,7 +143,7 @@ fn load_decode_tensors(ckpt: &Path) -> Result<HashMap<String, Tensor>> {
 // --------------------------------------------------------------------------------------------
 
 fn linear(vb: &VarBuilder, name: &str, out: usize, inp: usize, bias: bool) -> CandleResult<Linear> {
-    candle_nn::linear_b(inp, out, bias, vb.pp(name))
+    linear_b(inp, out, bias, vb.pp(name))
 }
 
 fn layer_norm(vb: &VarBuilder, name: &str, dim: usize, eps: f64) -> CandleResult<LayerNorm> {
@@ -503,21 +504,38 @@ impl XyTokenizerCodec {
     pub fn load(ckpt: &Path) -> Result<Self> {
         let device = candle_audio::default_device()?;
         let resolved = candle_audio::weights::checkpoint_file(ckpt.to_owned());
-        if candle_audio::weights::is_safetensors(&resolved) {
-            let vb =
-                candle_audio::weights::normalized_state_builder(&resolved, DType::F32, &device)?;
-            let vb = if vb.contains_tensor("generator.quantizer.quantizers.0.codebook") {
-                vb.pp("generator")
-            } else {
-                vb
-            };
-            return Self::from_var_builder(vb, device);
-        }
-        let tensors = load_decode_tensors(ckpt)?
-            .into_iter()
-            .map(|(k, v)| Ok((k, v.to_device(&device)?)))
-            .collect::<Result<HashMap<_, _>>>()?;
-        let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
+        let plan = crate::weight_plan::moss_tts_weight_plan();
+        let cancel = candle_audio::gen_core::CancelFlag::new();
+        let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+            &plan,
+            "codec",
+            std::slice::from_ref(&resolved),
+            None,
+            &cancel,
+            &mut hooks,
+            || {
+                if candle_audio::weights::is_safetensors(&resolved) {
+                    let vb = candle_audio::weights::normalized_state_builder(
+                        &resolved,
+                        DType::F32,
+                        &device,
+                    )?;
+                    let vb = if vb.contains_tensor("generator.quantizer.quantizers.0.codebook") {
+                        vb.pp("generator")
+                    } else {
+                        vb
+                    };
+                    Ok(vb)
+                } else {
+                    let tensors = load_decode_tensors(ckpt)?
+                        .into_iter()
+                        .map(|(k, v)| Ok((k, v.to_device(&device)?)))
+                        .collect::<Result<HashMap<_, _>>>()?;
+                    Ok(VarBuilder::from_tensors(tensors, DType::F32, &device))
+                }
+            },
+        )?;
         Self::from_var_builder(vb, device)
     }
 

@@ -1441,7 +1441,13 @@ pub fn resolve_base_config_path(base_source: &str) -> Result<PathBuf> {
     if trimmed.is_empty() {
         return Err(Error::Load("base model source must not be empty".into()));
     }
-    let path = Path::new(trimmed);
+    resolve_base_config_path_for(Path::new(trimmed))
+}
+
+fn resolve_base_config_path_for(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return Err(Error::Load("base model source must not be empty".into()));
+    }
     if path.extension().and_then(|e| e.to_str()) == Some("gguf") {
         return Err(Error::Unsupported(
             "LoRA adapter requires a dense safetensors base snapshot directory with `config.json`; single-file GGUF bases are unsupported"
@@ -1475,7 +1481,7 @@ pub fn validate_qwen_adapter_load(load_spec: &LoadSpec) -> Result<Option<Validat
         return Ok(None);
     };
     reject_quantized_adapter_load(load_spec.quantize)?;
-    let base_config_path = resolve_base_config_path(&load_spec.source)?;
+    let base_config_path = resolve_base_config_path_for(load_spec.source_path())?;
     validate_qwen_peft_adapter(&base_config_path, adapter_spec, load_spec.quantize).map(Some)
 }
 
@@ -2897,5 +2903,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn validate_qwen_adapter_load_routes_through_weights_source_when_source_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("model.gguf");
+        std::fs::write(&gguf, b"gguf").unwrap();
+        let gguf_spec = LoadSpec {
+            weights_source: Some(crate::WeightsSource::File(gguf)),
+            adapter: Some(LlmAdapterSpec::from_source(
+                dir.path().to_string_lossy().as_ref(),
+            )),
+            ..LoadSpec::default()
+        };
+        assert!(gguf_spec.source.is_empty());
+        let err = validate_qwen_adapter_load(&gguf_spec).unwrap_err();
+        assert!(
+            matches!(err, Error::Unsupported(ref msg) if msg.contains("single-file GGUF")),
+            "weights_source GGUF should hit GGUF refusal rather than empty-source error: {err}"
+        );
+
+        let base_dir = dir.path().join("base");
+        std::fs::create_dir(&base_dir).unwrap();
+        std::fs::write(
+            base_dir.join("config.json"),
+            r#"{"model_type":"llama","hidden_size":16}"#,
+        )
+        .unwrap();
+        let dir_spec = LoadSpec {
+            weights_source: Some(crate::WeightsSource::Dir(base_dir)),
+            adapter: Some(LlmAdapterSpec::from_source(
+                dir.path().to_string_lossy().as_ref(),
+            )),
+            ..LoadSpec::default()
+        };
+        assert!(dir_spec.source.is_empty());
+        let err = validate_qwen_adapter_load(&dir_spec).unwrap_err();
+        assert!(
+            !err.to_string().contains("must not be empty"),
+            "weights_source Dir should resolve base config.json rather than empty-source error: {err}"
+        );
     }
 }

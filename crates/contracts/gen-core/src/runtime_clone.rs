@@ -53,26 +53,11 @@ impl CloneLaw for PathComponentFingerprint {
 }
 impl CloneLaw for ArtifactSeal {
     fn clone_bytes(&self) -> crate::Result<u64> {
-        let Self {
-            loader_path,
-            canonical_target_path,
-            path_component_fingerprints,
-            entry_fingerprint,
-            target_fingerprint,
-            sha256,
-            #[cfg(test)]
-            hash_work,
-        } = self;
-        #[cfg(test)]
-        let _shared_counter = hash_work.clone_bytes()?;
-        sum([
-            loader_path.clone_bytes(),
-            canonical_target_path.clone_bytes(),
-            path_component_fingerprints.clone_bytes(),
-            entry_fingerprint.clone_bytes(),
-            target_fingerprint.clone_bytes(),
-            scalar(sha256),
-        ])
+        let Self(inner) = self;
+        let _ = inner;
+        // `ArtifactSeal` wraps `core_llm::SourceSeal` (`Arc<SourceSealInner>`): `Clone` only
+        // increments the `Arc` refcount with zero heap allocation.
+        Ok(0)
     }
 }
 impl CloneLaw for PreparedFilePins {

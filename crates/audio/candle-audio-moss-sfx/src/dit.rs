@@ -12,7 +12,8 @@
 //! below is the native forward).
 
 use candle_audio::candle_core::{DType, Device, Result as CandleResult, Tensor, D};
-use candle_nn::{conv1d, linear, Conv1d, Conv1dConfig, Linear, Module, VarBuilder};
+use candle_audio::{linear, Linear};
+use candle_nn::{conv1d, Conv1d, Conv1dConfig, Module, VarBuilder};
 
 use crate::config::DitConfig;
 

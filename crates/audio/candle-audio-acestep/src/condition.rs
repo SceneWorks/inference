@@ -27,7 +27,8 @@ use std::sync::OnceLock;
 
 use candle_audio::candle_core::{Device, Result as CandleResult, Tensor};
 use candle_audio::ops::{repeat_kv, rope_tables};
-use candle_nn::{linear, linear_b, rms_norm, Linear, Module, RmsNorm, VarBuilder};
+use candle_audio::{linear, linear_b, Linear};
+use candle_nn::{rms_norm, Module, RmsNorm, VarBuilder};
 
 use crate::config::ConditionEncoderConfig;
 

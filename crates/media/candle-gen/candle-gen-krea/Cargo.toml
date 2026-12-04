@@ -46,7 +46,9 @@ metal = ["candle-gen/metal", "candle-llm/metal", "candle-gen-qwen-image/metal", 
 cuda = ["candle-gen/cuda", "candle-llm/cuda", "candle-gen-qwen-image/cuda", "candle-gen-pid/cuda", "candle-gen-perceptual/cuda"]
 # FlashAttention-2 through the shared candle-gen router (SW-7284): selected by the explicit
 # block-level flash-vs-materialized model proof.
-flash-attn = ["cuda", "candle-gen/flash-attn", "candle-llm/flash-attn"]
+# Never forward `candle-llm/flash-attn`: it would unify into the bundle and turn CUDA graphs off
+# for every language model (see `runtime-cuda`).
+flash-attn = ["cuda", "candle-gen/flash-attn"]
 
 [dev-dependencies]
 # RAII fixture roots for the test helpers (sc-17791). A `TempDir` guard removes the tree on

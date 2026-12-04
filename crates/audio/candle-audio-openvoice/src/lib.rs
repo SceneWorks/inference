@@ -61,6 +61,7 @@ pub mod pipeline;
 pub mod prepare;
 pub mod reference_encoder;
 pub mod spectrogram;
+pub mod weight_plan;
 pub mod weights;
 
 pub use model::{

@@ -37,7 +37,7 @@ pub(crate) fn required_bytes_with_adapter(
     if spec.adapter.is_some() {
         core_llm::adapter::reject_quantized_adapter_load(spec.quantize)?;
     }
-    let path = Path::new(&spec.source);
+    let path = spec.source_path();
     if path.extension().and_then(|s| s.to_str()) == Some("gguf") {
         if spec.adapter.is_some() {
             return Err(Error::Unsupported(

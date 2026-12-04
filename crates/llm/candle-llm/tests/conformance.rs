@@ -184,7 +184,7 @@ fn run_quantized_conformance(env_var: &str, quant: Quantize) {
     let spec = LoadSpec {
         source: dir,
         quantize: Some(quant),
-        ..Default::default()
+        ..LoadSpec::default()
     };
     textllm_conformance(
         || {

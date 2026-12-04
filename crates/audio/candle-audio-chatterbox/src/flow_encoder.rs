@@ -27,11 +27,9 @@
 
 use candle_audio::candle_core::{Device, Result as CandleResult, Tensor};
 use candle_audio::ops::nearest_upsample1d;
+use candle_audio::{linear, linear_no_bias, Linear};
 use candle_nn::ops::softmax_last_dim;
-use candle_nn::{
-    conv1d, layer_norm, linear, linear_no_bias, Conv1d, Conv1dConfig, LayerNorm, Linear, Module,
-    VarBuilder,
-};
+use candle_nn::{conv1d, layer_norm, Conv1d, Conv1dConfig, LayerNorm, Module, VarBuilder};
 
 /// Encoder width (`output_size`).
 pub const ENC_DIM: usize = 512;

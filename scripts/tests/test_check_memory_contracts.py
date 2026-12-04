@@ -273,6 +273,37 @@ mod tests {
         )
         self.assertEqual(guard.check(allowed), [])
 
+    def test_audio_routes_require_computed_memory_contract_and_forbid_hand_authored_contracts(
+        self,
+    ) -> None:
+        missing_spec = self.tree(
+            {
+                **VALID_CANONICAL_FILES,
+                "crates/audio/candle-audio-demo/src/model.rs": (
+                    "pub fn route() -> RouteRecord {\n"
+                    "    RouteRecord { route_id: \"demo\", ..Default::default() }\n"
+                    "}\n"
+                ),
+            }
+        )
+        violations = guard.check(missing_spec)
+        self.assertEqual(len(violations), 1, violations)
+        self.assertIn("[route-memory-contract-derivation]", violations[0])
+
+        hand_authored = self.tree(
+            {
+                **VALID_CANONICAL_FILES,
+                "crates/audio/candle-audio-demo/src/weight_plan.rs": (
+                    "fn build() -> MemoryProviderContract {\n"
+                    "    MemoryProviderContract { provider_id: \"demo\".into() }\n"
+                    "}\n"
+                ),
+            }
+        )
+        violations = guard.check(hand_authored)
+        self.assertEqual(len(violations), 1, violations)
+        self.assertIn("[hand-authored-provider-contract]", violations[0])
+
 
 if __name__ == "__main__":
     unittest.main()

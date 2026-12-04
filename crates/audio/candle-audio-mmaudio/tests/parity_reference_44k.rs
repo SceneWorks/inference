@@ -90,7 +90,7 @@ fn assembly_44k_matches_reference_waveform() {
             cfg,
             steps,
             &mut |_| {},
-            &|| false,
+            &candle_audio_mmaudio::gen_core::CancelFlag::new(),
         )
         .expect("candle 44k assembly synthesize_from_features");
 

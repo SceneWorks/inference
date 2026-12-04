@@ -16,10 +16,40 @@ pub struct Weights {
 
 impl Weights {
     /// Load every tensor of `path` onto the CPU (float32 is required downstream; nothing is cast
-    /// here, so the LoRA merge sees the stored values).
+    /// here, so the LoRA merge sees the stored values). Honors any installed load cancellation
+    /// handle via [`candle_audio::gen_core::core_llm::install_load_cancel`].
     pub fn load(label: &'static str, path: &Path) -> Result<Self, Error> {
-        let tensors = candle_audio::candle_core::safetensors::load(path, &Device::Cpu)
-            .map_err(|e| Error::Config(format!("{label}: cannot read {}: {e}", path.display())))?;
+        let cancel = candle_audio::gen_core::core_llm::active_load_cancel().unwrap_or_default();
+        if cancel.is_cancelled() {
+            return Err(Error::Canceled);
+        }
+        let plan = crate::weight_plan::sheetsage2_weight_plan();
+        let component_id = if label.contains("mert") || label.contains("MERT") {
+            "mert_v2"
+        } else {
+            "sheetsage2_decoder"
+        };
+        let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+        let paths = [path.to_path_buf()];
+        let (tensors, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+            &plan,
+            component_id,
+            &paths,
+            None,
+            &cancel,
+            &mut hooks,
+            || {
+                if cancel.is_cancelled() {
+                    return Err(candle_audio::AudioError::Canceled);
+                }
+                candle_audio::candle_core::safetensors::load(path, &Device::Cpu)
+                    .map_err(candle_audio::AudioError::from)
+            },
+        )
+        .map_err(|e| match e {
+            candle_audio::AudioError::Canceled => Error::Canceled,
+            other => Error::Config(format!("{label}: cannot read {}: {other}", path.display())),
+        })?;
         Ok(Self { label, tensors })
     }
 
@@ -65,5 +95,21 @@ impl Weights {
             self.label,
             names.iter().take(8).collect::<Vec<_>>()
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weights_load_honors_unified_load_cancel_before_reading_file() {
+        let cancel = candle_audio::gen_core::CancelFlag::new();
+        cancel.cancel();
+        let _guard = candle_audio::gen_core::core_llm::install_load_cancel(Some(cancel));
+        let err = Weights::load("SheetSage2", Path::new("/nonexistent/model.safetensors"))
+            .err()
+            .expect("cancelled load must return Error::Canceled");
+        assert!(matches!(err, Error::Canceled), "got {err:?}");
     }
 }

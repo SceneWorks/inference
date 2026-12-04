@@ -178,6 +178,26 @@ impl CapabilitiesExportV2 {
         }
         Ok(hex)
     }
+
+    /// Sorted route IDs of exported audio diffusion/flow routes retained for `ENG-16` (`FEAT-2`
+    /// chained denoise) acceptance while `ENG-16` remains open (`SW-7021`, `ENG-14`, `E4`).
+    pub fn audio_chain_candidate_route_ids(&self) -> Vec<&str> {
+        self.audio_routes
+            .values()
+            .filter(|route| route.is_retained_for_eng16_audio_chain_acceptance())
+            .map(|route| route.route_id.as_str())
+            .collect()
+    }
+
+    /// Sorted route IDs of non-diffusion/AR audio routes explicitly excluded from diffusion
+    /// recipe and `ENG-16` chained-denoise acceptance (`SW-7021`, `ENG-14`).
+    pub fn non_diffusion_audio_route_ids(&self) -> Vec<&str> {
+        self.audio_routes
+            .values()
+            .filter(|route| route.is_non_diffusion_audio())
+            .map(|route| route.route_id.as_str())
+            .collect()
+    }
 }
 
 /// Recursively canonicalize any `serde_json::Value` so every object's keys are in deterministic
@@ -587,6 +607,33 @@ pub struct ExportedRouteV2 {
 }
 
 impl ExportedRouteV2 {
+    /// Whether this exported route is an audio diffusion/flow runner route (`modality == "audio"`,
+    /// `has_render_plan == true`, non-`non_diffusion` denoiser, non-empty `solvers`).
+    pub fn supports_audio_denoise_runner(&self) -> bool {
+        self.modality == "audio"
+            && self.memory.has_render_plan
+            && self.denoiser.kind != "non_diffusion"
+            && !self.solvers.is_empty()
+    }
+
+    /// Whether this exported route is a non-diffusion/AR audio route (`modality == "audio"`,
+    /// `denoiser.kind == "non_diffusion"`, `has_render_plan == false`).
+    pub fn is_non_diffusion_audio(&self) -> bool {
+        self.modality == "audio"
+            && self.denoiser.kind == "non_diffusion"
+            && !self.memory.has_render_plan
+    }
+
+    /// Whether this exported audio route is structurally retained for `ENG-16` (`FEAT-2` chained
+    /// denoise) acceptance while `ENG-16` remains open (`SW-7021`, `ENG-14`, `E4`).
+    pub fn is_retained_for_eng16_audio_chain_acceptance(&self) -> bool {
+        self.supports_audio_denoise_runner()
+            && self
+                .features
+                .iter()
+                .any(|f| f.feature_id == "trajectory_observer" && f.applicable)
+    }
+
     /// Construct an [`ExportedRouteV2`] purely from a primary [`RouteRecord`] and its owning
     /// [`ProviderRegistry`] context (for memory/plan registrations and `HOOK-4` evaluation).
     pub fn from_route_record(
@@ -728,7 +775,8 @@ impl ExportedRouteV2 {
                 )
                 .to_string(),
                 supports_per_phase: capabilities.supports_phases
-                    && (capabilities.supports_lora || capabilities.supports_lokr),
+                    && (capabilities.supports_lora || capabilities.supports_lokr)
+                    && record.structure.adapters.supports_residual_switch(),
             },
             quant: ExportedQuantSurfaceV2 {
                 supported_tiers: capabilities
@@ -3771,6 +3819,115 @@ mod tests {
                     .low_res_start_forbids_reference_conditioning
             );
         }
+    }
+
+    #[test]
+    fn sw7021_audio_export_helpers_and_merge_only_adapter_per_phase_refusal() {
+        use crate::{AudioSurface, GenerationRequest, LoadSpec};
+
+        fn stub_audio_desc() -> ModelDescriptor {
+            stub_audio_diffusion_route().compute_descriptor()
+        }
+
+        fn stub_audio_load(_: &LoadSpec) -> Result<Box<dyn crate::Generator>> {
+            Err(Error::Unsupported("stub".into()))
+        }
+
+        fn stub_audio_compile(
+            _spec: &LoadSpec,
+            _req: &GenerationRequest,
+        ) -> Result<Option<crate::RenderPlan>> {
+            Ok(None)
+        }
+
+        fn stub_audio_diffusion_route() -> RouteRecord {
+            let mut r = sample_low_res_route();
+            r.route_id = "sample_sa3_music";
+            r.family = "stable_audio_3";
+            r.backend = "candle";
+            r.modality = Modality::Audio;
+            r.structure.denoiser = ModelBinding::family_model(
+                FamilyModelSpec::new("sa3_small_dit").with_multiphase_denoise(),
+            );
+            r.structure.latent_codec = LatentCodecDeclaration {
+                codec_id: Some("same_s_ae"),
+                ..Default::default()
+            }
+            .with_tiling_law(&crate::latent_codec::AUDIO_BOUNDED_TILING_LAW);
+            r.structure.adapters = AdapterSurface::lora_only(AdapterInstallPolicy::FusedMerge);
+            r.structure.conditioning = ConditioningSurface::default();
+            r.structure.output = OutputSurface::default();
+            r.structure.audio = AudioSurface {
+                sample_rates: vec![44_100],
+                ..Default::default()
+            };
+            r.limits = ProductLimits::default();
+            r.defaults = RouteDefaults {
+                steps: Some(8),
+                sampler: Some("euler"),
+                audio_sample_rate: Some(44_100),
+                ..Default::default()
+            };
+            r.bindings = RouteBindings::generator(stub_audio_desc, stub_audio_load)
+                .with_render_plan(stub_audio_compile);
+            r
+        }
+
+        let diff_record = stub_audio_diffusion_route();
+        let diff_export = ExportedRouteV2::from_route_record(&diff_record, None, false);
+        assert!(diff_export.adapters.supports_lora);
+        assert!(!diff_export.adapters.supports_lokr);
+        assert_eq!(diff_export.adapters.install_policy, "fused_merge");
+        // FusedMerge without residual switching never exports per-phase adapter switching (`WGT-3`).
+        assert!(!diff_export.adapters.supports_per_phase);
+        assert!(diff_export.supports_audio_denoise_runner());
+        assert!(!diff_export.is_non_diffusion_audio());
+        assert!(diff_export.is_retained_for_eng16_audio_chain_acceptance());
+
+        let mut ar_record = stub_audio_diffusion_route();
+        ar_record.route_id = "sample_kokoro";
+        ar_record.family = "kokoro";
+        ar_record.structure.denoiser = ModelBinding::non_diffusion("kokoro_ar");
+        ar_record.structure.adapters = AdapterSurface::unsupported();
+        ar_record.structure.sampling = SamplingSurface::default();
+        ar_record.bindings.render_plan = None;
+        let ar_export = ExportedRouteV2::from_route_record(&ar_record, None, false);
+        assert!(!ar_export.supports_audio_denoise_runner());
+        assert!(ar_export.is_non_diffusion_audio());
+        assert!(!ar_export.is_retained_for_eng16_audio_chain_acceptance());
+
+        let mut export = sample_export(ExportedRouteV2::from_route_record(
+            &sample_low_res_route(),
+            None,
+            false,
+        ));
+        export
+            .audio_routes
+            .insert(diff_export.route_id.clone(), diff_export);
+        export
+            .audio_routes
+            .insert(ar_export.route_id.clone(), ar_export);
+
+        assert_eq!(
+            export.audio_chain_candidate_route_ids(),
+            vec!["sample_sa3_music"]
+        );
+        assert_eq!(
+            export.non_diffusion_audio_route_ids(),
+            vec!["sample_kokoro"]
+        );
+
+        // Schema backward-compatibility round-trip check (`XL-4`).
+        let bytes = export.to_canonical_json_bytes().unwrap();
+        let reparsed = CapabilitiesExportV2::from_json_bytes(&bytes).unwrap();
+        assert_eq!(
+            reparsed.audio_chain_candidate_route_ids(),
+            vec!["sample_sa3_music"]
+        );
+        assert_eq!(
+            reparsed.non_diffusion_audio_route_ids(),
+            vec!["sample_kokoro"]
+        );
     }
 }
 

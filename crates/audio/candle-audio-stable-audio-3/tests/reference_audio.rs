@@ -67,7 +67,7 @@ use candle_audio_stable_audio_3::gen_core::{
 };
 use candle_audio_stable_audio_3::pipeline::{
     prepare_reference_pcm, reference_halves_agree, sampler_strength_for, ReferenceAudio,
-    SynthesisHooks, SynthesisRequest, SAMPLE_RATE,
+    SynthesisRequest, SAMPLE_RATE,
 };
 use candle_audio_stable_audio_3::sampler::{
     adapt_sample_size_for_max, build_schedule, initialized_start, DistributionShift, Schedule,
@@ -965,6 +965,7 @@ fn real_initial_sampler_noise_precedes_the_source_encode() {
             guidance: Default::default(),
             seed: 11,
         };
+        let cancel = candle_audio::gen_core::CancelFlag::new();
         let (samples, order) = pipeline
             .synthesize_with_reference_traced(
                 SynthesisRequest {
@@ -978,11 +979,8 @@ fn real_initial_sampler_noise_precedes_the_source_encode() {
                     channels: 2,
                     noise_level: reference_noise_level(Some(0.5)),
                 }),
-                SynthesisHooks {
-                    on_progress: &mut |_, _| {},
-                    on_decoding: &mut || {},
-                    is_canceled: &|| false,
-                },
+                &mut |_| {},
+                &cancel,
             )
             .unwrap_or_else(|error| panic!("{id}: {error}"));
         assert_eq!(samples.len(), frames * CHANNELS);

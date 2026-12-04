@@ -54,12 +54,10 @@ use std::path::{Path, PathBuf};
 
 use candle_audio::candle_core::{DType, Device, Result as CResult, Tensor, D};
 use candle_audio::gen_core::WeightsSource;
+use candle_audio::{linear, linear_no_bias, Linear};
 use candle_audio::{AudioError, Result};
 use candle_nn::ops::{silu, softmax_last_dim};
-use candle_nn::{
-    conv1d, conv1d_no_bias, linear, linear_no_bias, Conv1d, Conv1dConfig, Linear, Module,
-    VarBuilder,
-};
+use candle_nn::{conv1d, conv1d_no_bias, Conv1d, Conv1dConfig, Module, VarBuilder};
 
 // ---------------------------------------------------------------------------------------------
 // Configuration (small_16k — reference `networks.py::small_16k` + `sequence_config.CONFIG_16K`)
@@ -1213,8 +1211,22 @@ pub fn load_config_from_pth(cfg: Config, weights: &Path, device: &Device) -> Res
             weights.display()
         )));
     }
-    let vb = candle_audio::weights::state_builder(weights, None, DType::F32, device)
-        .map_err(AudioError::from)?;
+    let plan = crate::weight_plan::mmaudio_weight_plan();
+    let cancel = candle_audio::gen_core::CancelFlag::new();
+    let mut hooks = candle_audio::weight_plan::NoopLifecycleHooks;
+    let paths = [weights.to_path_buf()];
+    let (vb, _receipt) = candle_audio::weight_plan::execute_audio_checkpoint_lifecycle(
+        &plan,
+        "dit",
+        &paths,
+        None,
+        &cancel,
+        &mut hooks,
+        || {
+            candle_audio::weights::state_builder(weights, None, DType::F32, device)
+                .map_err(AudioError::from)
+        },
+    )?;
     MmAudioDit::load(cfg, vb, device.clone()).map_err(AudioError::from)
 }
 
