@@ -8,7 +8,7 @@ autotests = false
 
 [dependencies]
 # Core crate — re-exports gen_core + candle, so this provider links exactly one gen-core / candle build.
-candle-gen = { path = "../candle-gen" }
+candle-gen = { path = "../candle-gen", features = ["backend"] }
 # The ported SD/SDXL AutoencoderKL decoder (sd-vae-ft-mse shares its block structure; scale 0.18215).
 candle-gen-sdxl = { path = "../candle-gen-sdxl" }
 # The T5 v1.1 encoder (Flan-T5-Base: 12 blocks / 12 heads, gated-GELU).
@@ -16,6 +16,7 @@ candle-transformers = { workspace = true }
 # Flan-T5 `config.json` → candle's T5 `Config`.
 serde_json = { workspace = true }
 sceneworks-gen-core-checkpoint = { workspace = true }
+sceneworks-gen-model-supra2 = { workspace = true }
 
 [features]
 default = []
@@ -24,6 +25,7 @@ metal = ["candle-gen/metal", "candle-gen-sdxl/metal", "candle-transformers/metal
 
 [dev-dependencies]
 image = { workspace = true }
+sceneworks-gen-backend = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 

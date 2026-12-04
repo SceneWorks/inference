@@ -7,10 +7,13 @@ pub mod trainer;
 
 use std::collections::BTreeMap;
 
-use candle_gen::candle_core::{DType, Tensor, Var};
+use candle_gen::candle_core::{backprop::GradStore, DType, Tensor, Var};
 use candle_gen::{CandleError, Result};
+use gen_backend::{ParameterSet, TrainableParam};
 use gen_core_flux3::training::{lora_targets, LoraTarget};
+use gen_model_flux3::{flow_matching_loss, flow_matching_loss_and_grads, Flux3TrainModel};
 
+use crate::dit::CandleFlux3Backend;
 use crate::{Flux3Dit, SampleTokens};
 
 /// Master-f32 factors. The native graph keeps the SAME Var storage across updates.
@@ -112,24 +115,85 @@ impl TrainingGraph {
                 "flux3 training: loss weight must be nonnegative and finite".into(),
             ));
         }
-        let prediction = self.dit.forward_training(samples)?.to_dtype(DType::F32)?;
-        if prediction.dims() != target.dims() {
-            return Err(CandleError::Unsupported(
-                "flux3 training: packed velocity target shape mismatch".into(),
-            ));
+        flow_matching_loss(self.dit.inner(), samples, target, weight as f32)
+    }
+
+    /// Evaluate scalar F32 velocity loss and accumulate gradients through the backend-generic
+    /// [`gen_model_flux3::flow_matching_loss_and_grads`] graph under `OpMode::Composable`.
+    pub fn loss_and_grads(
+        &self,
+        samples: &[SampleTokens<'_>],
+        target: &Tensor,
+        weight: f32,
+    ) -> Result<(f32, GradStore)> {
+        let mut model = CandleTrainModel(self);
+        flow_matching_loss_and_grads(
+            self.dit.inner().backend(),
+            &mut model,
+            samples,
+            target,
+            weight,
+        )
+    }
+}
+
+struct CandleTrainModel<'a>(&'a TrainingGraph);
+
+impl ParameterSet<CandleFlux3Backend> for CandleTrainModel<'_> {
+    fn named_params(&self) -> Vec<TrainableParam<Tensor>> {
+        self.0
+            .factors
+            .iter()
+            .flat_map(|f| {
+                [
+                    TrainableParam {
+                        name: format!("{}.lora_A.weight", f.target.native),
+                        tensor: f.down.as_tensor().clone(),
+                    },
+                    TrainableParam {
+                        name: format!("{}.lora_B.weight", f.target.native),
+                        tensor: f.up.as_tensor().clone(),
+                    },
+                ]
+            })
+            .collect()
+    }
+
+    fn update_params(&mut self, updates: &[(&str, Tensor)]) -> Result<()> {
+        for &(name, ref value) in updates {
+            let (stem, is_down) = name
+                .strip_suffix(".lora_A.weight")
+                .map(|s| (s, true))
+                .or_else(|| name.strip_suffix(".lora_B.weight").map(|s| (s, false)))
+                .ok_or_else(|| {
+                    CandleError::Unsupported(format!("flux3 training: unexpected parameter {name}"))
+                })?;
+            let factor = self
+                .0
+                .factors
+                .iter()
+                .find(|f| f.target.native == stem)
+                .ok_or_else(|| {
+                    CandleError::Unsupported(format!("flux3 training: unknown parameter {name}"))
+                })?;
+            let var = if is_down { &factor.down } else { &factor.up };
+            var.set(value)?;
         }
-        Ok((prediction
-            .sub(&target.to_dtype(DType::F32)?)?
-            .sqr()?
-            .mean_all()?
-            * weight)?)
+        Ok(())
+    }
+}
+
+impl Flux3TrainModel<CandleFlux3Backend> for CandleTrainModel<'_> {
+    fn dit(&self) -> &gen_model_flux3::Flux3Dit<CandleFlux3Backend> {
+        self.0.dit.inner()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::nn::{rmsnorm_rope, rmsnorm_rope_training, Rope};
+    use crate::nn::{rmsnorm_rope, Rope};
     use candle_gen::candle_core::{Device, Tensor, Var};
+    use candle_gen::candle_layers::op_mode::{with_op_mode, OpMode};
 
     #[test]
     fn training_rmsnorm_preserves_forward_and_nonzero_earlier_projection_gradient() {
@@ -141,8 +205,11 @@ mod tests {
             cos: Tensor::new(&[[0.8f32, 0.6]], &device).unwrap(),
             sin: Tensor::new(&[[0.6f32, 0.8]], &device).unwrap(),
         };
-        let output = rmsnorm_rope_training(x.as_tensor(), &scale, &rope).unwrap();
-        let inference = rmsnorm_rope(x.as_tensor(), &scale, &rope).unwrap();
+        let output = with_op_mode(OpMode::Composable, || {
+            rmsnorm_rope(x.as_tensor(), &scale, &rope)
+        })
+        .unwrap();
+        let inference = rmsnorm_rope(&x.as_tensor().detach(), &scale, &rope).unwrap();
         let delta = output
             .sub(&inference)
             .unwrap()

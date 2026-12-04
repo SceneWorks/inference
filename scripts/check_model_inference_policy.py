@@ -608,6 +608,7 @@ def reviewed_storage_cleanup(root: Path) -> bool:
 
 NEUTRAL_TEST_PACKAGES = {
     'core-llm', 'core-llm-testkit', 'sceneworks-load-progress',
+    'sceneworks-gen-backend',
     'sceneworks-gen-core', 'sceneworks-gen-core-testkit',
     'sceneworks-gen-core-dist', 'sceneworks-gen-core-telemetry',
     'sceneworks-gen-core-checkpoint', 'sceneworks-gen-core-supra2-policy',
@@ -620,6 +621,8 @@ NEUTRAL_TEST_PACKAGES = {
     'sceneworks-gen-core-pag-policy',
     'sceneworks-gen-core-tokenizer',
     'sceneworks-gen-core-train',
+    'sceneworks-gen-model-flux3',
+    'sceneworks-gen-model-supra2',
 }
 
 

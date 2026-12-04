@@ -206,6 +206,9 @@ pub use preview::{emit_preview, emit_preview_at, project_latents, PreviewCounter
 
 pub mod request_scope;
 
+#[cfg(feature = "backend")]
+pub mod backend;
+
 // The shared native training harness (epic 5164 / sc-5165) — the candle twin of `mlx_gen::train`.
 // Provider crates (sdxl/z-image/wan/lens) build their `gen_core::Trainer` on top of this.
 pub mod train;

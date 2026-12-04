@@ -419,6 +419,17 @@ class SelectLanesTests(unittest.TestCase):
         cuda = self.run_selector("--only", "windows_cuda")
         self.assertEqual({k for k, v in cuda.items() if v == "true"}, {"windows_cuda"})
 
+    def test_gen_backend_and_gen_model_supra2_select_contracts_and_target_lanes(self) -> None:
+        expected = {"workspace", "contracts", "candle_cpu", "macos_metal", "windows_cuda", "real_weights"}
+        for path in (
+            "crates/contracts/gen-backend/src/layers.rs",
+            "crates/media/gen-model-flux3/src/dit.rs",
+            "crates/media/gen-model-supra2/src/dit.rs",
+        ):
+            with self.subTest(path=path):
+                selected = {lane for lane, enabled in select_lanes([path]).items() if enabled}
+                self.assertEqual(selected, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

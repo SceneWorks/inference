@@ -1,0 +1,148 @@
+// Shared deterministic tensor generators and SHA-256 hashing for sga_dec1_pilot_comparison.py.
+// Each probe imports `sha256_hex` from `gen_core::vector::sha256_hex` via its backend crate's
+// `gen_core` re-export, preserving shared digest behavior identically on both BASE and HEAD.
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+
+#[allow(dead_code)]
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+#[inline]
+#[allow(dead_code)]
+fn xorshift64(state: &mut u64) -> u64 {
+    let mut s = *state;
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    *state = s;
+    s
+}
+
+#[allow(dead_code)]
+fn fill_f32(key: &str, seed: u64, amp: f32, bias: f32, len: usize) -> Vec<f32> {
+    let mut s = (seed ^ fnv1a64(key.as_bytes())) | 1;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        let r = xorshift64(&mut s);
+        let u = (r >> 11) as f64 / (1u64 << 53) as f64;
+        out.push((u * 2.0 - 1.0) as f32 * amp + bias);
+    }
+    out
+}
+
+#[inline]
+#[allow(dead_code)]
+fn f32_to_bf16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let round = ((bits >> 16) & 1) + 0x7fff;
+    ((bits.wrapping_add(round)) >> 16) as u16
+}
+
+#[allow(dead_code)]
+fn fill_bf16_le_bytes(key: &str, seed: u64, amp: f32, bias: f32, len: usize) -> Vec<u8> {
+    let mut palette = [[0u8; 2]; 256];
+    for (i, slot) in palette.iter_mut().enumerate() {
+        let frac = 2.0 * ((i as f32 + 0.5) / 256.0) - 1.0;
+        let bf = f32_to_bf16_bits(bias + amp * frac);
+        *slot = bf.to_le_bytes();
+    }
+    let mut s = (seed ^ fnv1a64(key.as_bytes())) | 1;
+    let mut out = vec![0u8; len * 2];
+    let mut chunks = out.chunks_exact_mut(16);
+    for chunk in &mut chunks {
+        let r = xorshift64(&mut s);
+        for lane in 0..8 {
+            let idx = ((r >> (lane * 8)) & 0xff) as usize;
+            let bytes = palette[idx];
+            chunk[lane * 2] = bytes[0];
+            chunk[lane * 2 + 1] = bytes[1];
+        }
+    }
+    let rem = chunks.into_remainder();
+    if !rem.is_empty() {
+        let mut r = xorshift64(&mut s);
+        for slot in rem.chunks_exact_mut(2) {
+            let idx = (r & 0xff) as usize;
+            r >>= 8;
+            let bytes = palette[idx];
+            slot[0] = bytes[0];
+            slot[1] = bytes[1];
+        }
+    }
+    out
+}
+
+fn verify_and_hash_f32_slice(
+    values: &[f32],
+    label: &str,
+) -> std::result::Result<String, Box<dyn std::error::Error>> {
+    if values.is_empty() {
+        return Err(format!("{label}: empty output slice").into());
+    }
+    let first = values[0].to_bits();
+    let mut any_diff = false;
+    let mut any_nonzero = false;
+    let mut le_bytes = Vec::with_capacity(values.len() * 4);
+    for &value in values {
+        if !value.is_finite() {
+            return Err(format!("{label}: non-finite output value {value}").into());
+        }
+        if value != 0.0 {
+            any_nonzero = true;
+        }
+        if value.to_bits() != first {
+            any_diff = true;
+        }
+        le_bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    if !any_nonzero || !any_diff {
+        return Err(format!("{label}: degenerate constant/zero output").into());
+    }
+    Ok(sha256_hex(&le_bytes))
+}
+
+fn single_observed_device(
+    scopes: &[(&str, &std::collections::BTreeSet<String>)],
+) -> std::result::Result<String, Box<dyn std::error::Error>> {
+    let mut union = std::collections::BTreeSet::new();
+    for &(name, set) in scopes {
+        if set.is_empty() {
+            return Err(format!("missing execution device observations for scope {name}").into());
+        }
+        for dev in set {
+            union.insert(dev.clone());
+        }
+    }
+    if union.len() != 1 {
+        return Err(format!("multiple execution devices observed across scopes: {union:?}").into());
+    }
+    Ok(union.into_iter().next().unwrap())
+}
+
+fn write_result_atomic(
+    output: &std::path::Path,
+    row: &serde_json::Value,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let pending = output.join("result.pending");
+    let target = output.join("result.json");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&pending)?;
+    serde_json::to_writer(&mut file, row)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+    assert!(!target.exists());
+    std::fs::rename(pending, target)?;
+    Ok(())
+}

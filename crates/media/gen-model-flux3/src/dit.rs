@@ -1,0 +1,924 @@
+//! Backend-generic FLUX 3 `[klein]` DiT graph (`SGA Pilot B`, `SW-7024`) shared by
+//! `mlx-gen-flux3` and `candle-gen-flux3`.
+//!
+//! Per-mode input projections (`image`, `image_cond`, `text`), timestep + optional flow-map
+//! target-time MLP embedders, per-mode `early` and `single` modulations, `depth` per-mode blocks,
+//! `depth_single` shared single-stream blocks over `[image, image_cond, text]`, and `LastLayer`
+//! over the leading image tokens.
+//!
+//! Single forward path across generation, PAG perturbation, and `OpMode::Composable` LoRA
+//! training (`WGT-4`).
+
+use gen_backend::{promote_dtype, DType, OpMode};
+use gen_core::error::Error as CoreError;
+use gen_core_flux3::{DitConfig, MODES};
+
+use crate::Flux3Backend;
+
+/// Upstream `checkpoint.FLOW_MAP_KEY` (`ref_time_in`): the target-time embedder pair carried by the
+/// distilled flow-map checkpoint and absent from the undistilled CFG base checkpoint.
+pub const REF_TIME_KEYS: [&str; 2] = [
+    "ref_time_in.in_layer.weight",
+    "ref_time_in.out_layer.weight",
+];
+
+/// Validate `ref_time_in` presence against resolved `cfg.flow_map` before any weight tensor is
+/// decoded: both projections or neither, present iff `cfg.flow_map`.
+pub fn check_ref_time_pair(
+    cfg: &DitConfig,
+    contains: impl Fn(&str) -> bool,
+) -> Result<bool, CoreError> {
+    let [has_in, has_out] = REF_TIME_KEYS.map(contains);
+    if has_in != has_out {
+        let [present, absent] = if has_in {
+            REF_TIME_KEYS
+        } else {
+            [REF_TIME_KEYS[1], REF_TIME_KEYS[0]]
+        };
+        return Err(CoreError::Unsupported(format!(
+            "flux3: the checkpoint carries half a `ref_time_in` pair ({present} present, \
+             {absent} absent); flow_map cannot be resolved from a partial target-time embedder"
+        )));
+    }
+    if has_in != cfg.flow_map {
+        return Err(CoreError::Unsupported(format!(
+            "flux3: the resolved checkpoint config has flow_map = {} but the DiT weights {} \
+             `ref_time_in` (the flow-map key `checkpoint.FLOW_MAP_KEY`)",
+            cfg.flow_map,
+            if has_in {
+                "carry (and unexpectedly carries)"
+            } else {
+                "lack (and checkpoint lacks)"
+            }
+        )));
+    }
+    Ok(has_in)
+}
+
+#[inline]
+fn to_dtype_if_needed<B: Flux3Backend>(
+    b: &B,
+    t: &B::Tensor,
+    target: DType,
+) -> Result<B::Tensor, B::Error> {
+    if b.dtype(t)? == target {
+        Ok(t.clone())
+    } else {
+        b.to_dtype(t, target)
+    }
+}
+
+#[inline]
+pub(crate) fn promote_add<B: Flux3Backend>(
+    b: &B,
+    lhs: &B::Tensor,
+    rhs: &B::Tensor,
+) -> Result<B::Tensor, B::Error> {
+    let dt_l = b.dtype(lhs)?;
+    let dt_r = b.dtype(rhs)?;
+    if dt_l == dt_r {
+        b.add(lhs, rhs)
+    } else {
+        let dt = promote_dtype(dt_l, dt_r);
+        let l = to_dtype_if_needed(b, lhs, dt)?;
+        let r = to_dtype_if_needed(b, rhs, dt)?;
+        b.add(&l, &r)
+    }
+}
+
+#[inline]
+pub(crate) fn promote_mul<B: Flux3Backend>(
+    b: &B,
+    lhs: &B::Tensor,
+    rhs: &B::Tensor,
+) -> Result<B::Tensor, B::Error> {
+    let dt_l = b.dtype(lhs)?;
+    let dt_r = b.dtype(rhs)?;
+    if dt_l == dt_r {
+        b.mul(lhs, rhs)
+    } else {
+        let dt = promote_dtype(dt_l, dt_r);
+        let l = to_dtype_if_needed(b, lhs, dt)?;
+        let r = to_dtype_if_needed(b, rhs, dt)?;
+        b.mul(&l, &r)
+    }
+}
+
+pub(crate) fn promote_cat<B: Flux3Backend>(
+    b: &B,
+    parts: &[&B::Tensor],
+    axis: usize,
+) -> Result<B::Tensor, B::Error> {
+    if parts.is_empty() {
+        return Err(CoreError::Msg("flux3: cat over empty tensor slice".into()).into());
+    }
+    if parts.len() == 1 {
+        let dt = b.dtype(parts[0])?;
+        let _ = dt;
+        return b.cat(parts, axis);
+    }
+    let first_dt = b.dtype(parts[0])?;
+    let mut target = first_dt;
+    let mut mixed = false;
+    for p in &parts[1..] {
+        let dt = b.dtype(p)?;
+        if dt != target {
+            mixed = true;
+            target = promote_dtype(target, dt);
+        }
+    }
+    if !mixed {
+        return b.cat(parts, axis);
+    }
+    let cast: Vec<B::Tensor> = parts
+        .iter()
+        .map(|p| to_dtype_if_needed(b, p, target))
+        .collect::<Result<Vec<_>, _>>()?;
+    let refs: Vec<&B::Tensor> = cast.iter().collect();
+    b.cat(&refs, axis)
+}
+
+#[inline]
+fn chunk_last<B: Flux3Backend>(b: &B, x: &B::Tensor, n: usize) -> Result<Vec<B::Tensor>, B::Error> {
+    let rank = b.rank(x)?;
+    b.chunk(x, n, rank - 1)
+}
+
+/// `MLPEmbedder`: `out_layer(silu(in_layer(x)))`, bias-free.
+pub struct MlpParts<L> {
+    pub in_layer: L,
+    pub out_layer: L,
+}
+
+struct MlpEmbedder<B: Flux3Backend> {
+    in_layer: B::Flux3Linear,
+    out_layer: B::Flux3Linear,
+}
+
+impl<B: Flux3Backend> MlpEmbedder<B> {
+    fn from_parts(parts: MlpParts<B::Flux3Linear>) -> Self {
+        Self {
+            in_layer: parts.in_layer,
+            out_layer: parts.out_layer,
+        }
+    }
+
+    fn forward(&self, b: &B, x: &B::Tensor) -> Result<B::Tensor, B::Error> {
+        let h = b.apply_flux3_linear(&self.in_layer, x)?;
+        let h = b.silu(&h)?;
+        b.apply_flux3_linear(&self.out_layer, &h)
+    }
+}
+
+/// `ModeModulation`: `lin(silu(vec)).chunk(3)` -> `(shift, scale, gate)`.
+struct ModeModulation<B: Flux3Backend> {
+    lin: B::Flux3Linear,
+}
+
+impl<B: Flux3Backend> ModeModulation<B> {
+    fn forward(&self, b: &B, vec: &B::Tensor) -> Result<[B::Tensor; 3], B::Error> {
+        let h = b.silu(vec)?;
+        let proj = b.apply_flux3_linear(&self.lin, &h)?;
+        let mut parts = chunk_last(b, &proj, 3)?;
+        let gate = parts.pop().expect("three chunks");
+        let scale = parts.pop().expect("three chunks");
+        let shift = parts.pop().expect("three chunks");
+        Ok([shift, scale, gate])
+    }
+}
+
+/// Projections and QK-norm weights for one FLUX.3 transformer block.
+pub struct BlockParts<L, T> {
+    pub q_proj: L,
+    pub k_proj: L,
+    pub v_proj: L,
+    pub mlp_in: L,
+    pub attn_out: L,
+    pub mlp_out: L,
+    pub query_norm: T,
+    pub key_norm: T,
+}
+
+struct Block<B: Flux3Backend> {
+    projection_pack: Option<B::ProjectionPack>,
+    q_proj: B::Flux3Linear,
+    k_proj: B::Flux3Linear,
+    v_proj: B::Flux3Linear,
+    mlp_in: B::Flux3Linear,
+    attn_out: B::Flux3Linear,
+    mlp_out: B::Flux3Linear,
+    query_norm: B::Tensor,
+    key_norm: B::Tensor,
+}
+
+struct Modulation<'a, T> {
+    shift: &'a T,
+    scale: &'a T,
+    gate: &'a T,
+}
+
+impl<B: Flux3Backend> Block<B> {
+    fn from_parts(parts: BlockParts<B::Flux3Linear, B::Tensor>) -> Self {
+        Self {
+            projection_pack: None,
+            q_proj: parts.q_proj,
+            k_proj: parts.k_proj,
+            v_proj: parts.v_proj,
+            mlp_in: parts.mlp_in,
+            attn_out: parts.attn_out,
+            mlp_out: parts.mlp_out,
+            query_norm: parts.query_norm,
+            key_norm: parts.key_norm,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward(
+        &self,
+        b: &B,
+        x: &B::Tensor,
+        rope: &B::RopeTable,
+        bounds: &[(usize, usize)],
+        m: Modulation<'_, B::Tensor>,
+        heads: usize,
+        compute: DType,
+        pag_image_placements: Option<&[(usize, usize)]>,
+    ) -> Result<B::Tensor, B::Error> {
+        let x_mod = b.layernorm_modulation(x, m.scale, m.shift)?;
+        let [q, k, v] = b.apply_qkv_projections(
+            self.projection_pack.as_ref(),
+            &self.q_proj,
+            &self.k_proj,
+            &self.v_proj,
+            &x_mod,
+        )?;
+        let split = |t: B::Tensor| -> Result<B::Tensor, B::Error> {
+            let batched = b.unsqueeze(&t, 0)?;
+            b.split_heads(&batched, heads)
+        };
+        let q = b.rmsnorm_rope(&split(q)?, &self.query_norm, rope)?;
+        let k = b.rmsnorm_rope(&split(k)?, &self.key_norm, rope)?;
+        let v = split(v)?;
+        let attn = b.packed_attention(&q, &k, &v, bounds, compute, pag_image_placements)?;
+        let mlp_in_out = b.apply_flux3_linear(&self.mlp_in, &x_mod)?;
+        let mut gate_up = chunk_last(b, &mlp_in_out, 2)?;
+        let up = gate_up.pop().expect("two chunks");
+        let gate_in = gate_up.pop().expect("two chunks");
+        let gated_mlp = promote_mul(b, &b.silu(&gate_in)?, &up)?;
+        let mlp = b.apply_flux3_linear(&self.mlp_out, &gated_mlp)?;
+        let attn_proj = b.apply_flux3_linear(&self.attn_out, &attn)?;
+        let delta = promote_add(b, &attn_proj, &mlp)?;
+        let gated_delta = promote_mul(b, m.gate, &delta)?;
+        promote_add(b, x, &gated_delta)
+    }
+
+    fn projection_mut(
+        &mut self,
+        leaf: &str,
+        full_target: &str,
+    ) -> Result<&mut B::Flux3Linear, B::Error> {
+        match leaf {
+            "q_proj" => Ok(&mut self.q_proj),
+            "k_proj" => Ok(&mut self.k_proj),
+            "v_proj" => Ok(&mut self.v_proj),
+            "attn_out" => Ok(&mut self.attn_out),
+            "mlp_in" => Ok(&mut self.mlp_in),
+            "mlp_out" => Ok(&mut self.mlp_out),
+            _ => Err(CoreError::Unsupported(format!(
+                "flux3 LoRA: unknown projection {full_target}"
+            ))
+            .into()),
+        }
+    }
+}
+
+struct LastLayer<B: Flux3Backend> {
+    linear: B::Flux3Linear,
+    adaln: B::Flux3Linear,
+}
+
+impl<B: Flux3Backend> LastLayer<B> {
+    fn forward(&self, b: &B, x: &B::Tensor, vec: &B::Tensor) -> Result<B::Tensor, B::Error> {
+        let act = b.silu(vec)?;
+        let mod_out = b.apply_flux3_linear(&self.adaln, &act)?;
+        let mut parts = chunk_last(b, &mod_out, 2)?;
+        let scale = parts.pop().expect("two chunks");
+        let shift = parts.pop().expect("two chunks");
+        let moded = b.layernorm_modulation(x, &scale, &shift)?;
+        b.apply_flux3_linear(&self.linear, &moded)
+    }
+}
+
+/// Complete FLUX.3 DiT component bundle supplied by backend weight loaders.
+pub struct Flux3DitParts<B: Flux3Backend> {
+    pub cfg: DitConfig,
+    pub compute: DType,
+    pub device: B::Device,
+    pub state: B::State,
+    pub emb_in_image: B::Flux3Linear,
+    pub emb_in_image_cond: B::Flux3Linear,
+    pub txt_in: B::Flux3Linear,
+    pub time_in: MlpParts<B::Flux3Linear>,
+    pub ref_time_in: Option<MlpParts<B::Flux3Linear>>,
+    pub early_mod: [B::Flux3Linear; 3],
+    pub single_mod: [B::Flux3Linear; 3],
+    pub image_blocks: Vec<BlockParts<B::Flux3Linear, B::Tensor>>,
+    pub image_cond_blocks: Vec<BlockParts<B::Flux3Linear, B::Tensor>>,
+    pub txt_blocks: Vec<BlockParts<B::Flux3Linear, B::Tensor>>,
+    pub single_blocks: Vec<BlockParts<B::Flux3Linear, B::Tensor>>,
+    pub final_linear: B::Flux3Linear,
+    pub final_adaln: B::Flux3Linear,
+}
+
+/// One sample of a packed forward: its text tokens, image tokens, optional reference tokens,
+/// positional ids, and scalar timesteps.
+pub struct SampleTokens<'a, T> {
+    /// `[Lt, text_in_channels]` (or `[Lt, hidden]` when pre-projected training caption active).
+    pub text: &'a T,
+    /// `Lt` ids `(0, 0, 0, position)`.
+    pub text_ids: &'a [[f32; 4]],
+    /// `[Ni, image_in_channels]` — noisy image tokens.
+    pub image: &'a T,
+    /// `Ni` scaled ids `(0, row*0.5, col*0.5, 0)`.
+    pub image_ids: &'a [[f32; 4]],
+    /// Optional `image_cond` reference tokens and ids (`None` for text-to-image).
+    pub image_cond: Option<(&'a T, &'a [[f32; 4]])>,
+    /// Image tokens' time `t` (`text` and `image_cond` sit at `0.0`).
+    pub timestep: f32,
+    /// Flow map only: target timestep (`timesteps_ref`).
+    pub target_timestep: Option<f32>,
+}
+
+/// Backend-generic FLUX.3 Diffusion Transformer (`FLUX.3 [klein]` flow-map and CFG base).
+pub struct Flux3Dit<B: Flux3Backend> {
+    backend: B,
+    cfg: DitConfig,
+    compute: DType,
+    device: B::Device,
+    state: B::State,
+    emb_in_image: B::Flux3Linear,
+    emb_in_image_cond: B::Flux3Linear,
+    txt_in: B::Flux3Linear,
+    time_in: MlpEmbedder<B>,
+    ref_time_in: Option<MlpEmbedder<B>>,
+    early_mod: [ModeModulation<B>; 3],
+    single_mod: [ModeModulation<B>; 3],
+    image_blocks: Vec<Block<B>>,
+    image_cond_blocks: Vec<Block<B>>,
+    txt_blocks: Vec<Block<B>>,
+    single_blocks: Vec<Block<B>>,
+    final_layer: LastLayer<B>,
+}
+
+fn push_mode<'a, B: Flux3Backend>(
+    b: &B,
+    mode: usize,
+    data: &mut [Vec<&'a B::Tensor>; 3],
+    ids: &mut [Vec<[f32; 4]>; 3],
+    bounds: &mut [Vec<(usize, usize)>; 3],
+    tokens: Option<(&'a B::Tensor, &[[f32; 4]])>,
+) -> Result<(), B::Error> {
+    let start = ids[mode].len();
+    if let Some((t, i)) = tokens {
+        let dims = b.dims(t)?;
+        let len = dims.first().copied().unwrap_or(0);
+        if len != i.len() {
+            return Err(CoreError::Msg(format!(
+                "flux3: {} ids for {} {} tokens",
+                i.len(),
+                len,
+                MODES[mode]
+            ))
+            .into());
+        }
+        data[mode].push(t);
+        ids[mode].extend_from_slice(i);
+    }
+    bounds[mode].push((start, ids[mode].len()));
+    Ok(())
+}
+
+impl<B: Flux3Backend> Flux3Dit<B> {
+    /// Construct from backend-validated projections and state.
+    pub fn from_parts(backend: B, parts: Flux3DitParts<B>) -> Result<Self, B::Error> {
+        if parts.ref_time_in.is_some() != parts.cfg.flow_map {
+            return Err(CoreError::Unsupported(format!(
+                "flux3: ref_time_in presence ({}) disagrees with cfg.flow_map ({})",
+                parts.ref_time_in.is_some(),
+                parts.cfg.flow_map
+            ))
+            .into());
+        }
+        for (name, got, want) in [
+            ("image_blocks", parts.image_blocks.len(), parts.cfg.depth),
+            (
+                "image_cond_blocks",
+                parts.image_cond_blocks.len(),
+                parts.cfg.depth,
+            ),
+            ("txt_blocks", parts.txt_blocks.len(), parts.cfg.depth),
+            (
+                "single_blocks",
+                parts.single_blocks.len(),
+                parts.cfg.depth_single,
+            ),
+        ] {
+            if got != want {
+                return Err(CoreError::Msg(format!(
+                    "flux3: {name} has {got} blocks, config implies {want}"
+                ))
+                .into());
+            }
+        }
+        let [em0, em1, em2] = parts.early_mod;
+        let [sm0, sm1, sm2] = parts.single_mod;
+        Ok(Self {
+            backend,
+            cfg: parts.cfg,
+            compute: parts.compute,
+            device: parts.device,
+            state: parts.state,
+            emb_in_image: parts.emb_in_image,
+            emb_in_image_cond: parts.emb_in_image_cond,
+            txt_in: parts.txt_in,
+            time_in: MlpEmbedder::from_parts(parts.time_in),
+            ref_time_in: parts.ref_time_in.map(MlpEmbedder::from_parts),
+            early_mod: [
+                ModeModulation { lin: em0 },
+                ModeModulation { lin: em1 },
+                ModeModulation { lin: em2 },
+            ],
+            single_mod: [
+                ModeModulation { lin: sm0 },
+                ModeModulation { lin: sm1 },
+                ModeModulation { lin: sm2 },
+            ],
+            image_blocks: parts
+                .image_blocks
+                .into_iter()
+                .map(Block::from_parts)
+                .collect(),
+            image_cond_blocks: parts
+                .image_cond_blocks
+                .into_iter()
+                .map(Block::from_parts)
+                .collect(),
+            txt_blocks: parts
+                .txt_blocks
+                .into_iter()
+                .map(Block::from_parts)
+                .collect(),
+            single_blocks: parts
+                .single_blocks
+                .into_iter()
+                .map(Block::from_parts)
+                .collect(),
+            final_layer: LastLayer {
+                linear: parts.final_linear,
+                adaln: parts.final_adaln,
+            },
+        })
+    }
+
+    /// Borrow the underlying backend handle.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Model configuration.
+    pub fn config(&self) -> &DitConfig {
+        &self.cfg
+    }
+
+    /// DiT compute dtype.
+    pub fn compute_dtype(&self) -> DType {
+        self.compute
+    }
+
+    /// Backend execution device.
+    pub fn device(&self) -> &B::Device {
+        &self.device
+    }
+
+    /// True iff this DiT carries the flow-map `ref_time_in` embedder.
+    pub fn is_flow_map(&self) -> bool {
+        self.ref_time_in.is_some()
+    }
+
+    /// Borrow backend-owned state (training RoPE/caption cache / frequencies).
+    pub fn backend_state(&self) -> &B::State {
+        &self.state
+    }
+
+    /// Mutably borrow backend-owned state.
+    pub fn backend_state_mut(&mut self) -> &mut B::State {
+        &mut self.state
+    }
+
+    /// Borrow the text input projection (`txt_in`), used when pre-projecting frozen training text.
+    pub fn txt_in(&self) -> &B::Flux3Linear {
+        &self.txt_in
+    }
+
+    /// Borrow every linear projection in deterministic model order (for MLX eager eval).
+    pub fn linears(&self) -> Vec<&B::Flux3Linear> {
+        let mut out = vec![
+            &self.emb_in_image,
+            &self.emb_in_image_cond,
+            &self.txt_in,
+            &self.time_in.in_layer,
+            &self.time_in.out_layer,
+        ];
+        if let Some(r) = &self.ref_time_in {
+            out.push(&r.in_layer);
+            out.push(&r.out_layer);
+        }
+        for m in self.early_mod.iter().chain(&self.single_mod) {
+            out.push(&m.lin);
+        }
+        for b in self
+            .image_blocks
+            .iter()
+            .chain(&self.image_cond_blocks)
+            .chain(&self.txt_blocks)
+            .chain(&self.single_blocks)
+        {
+            out.push(&b.q_proj);
+            out.push(&b.k_proj);
+            out.push(&b.v_proj);
+            out.push(&b.mlp_in);
+            out.push(&b.attn_out);
+            out.push(&b.mlp_out);
+        }
+        out.push(&self.final_layer.linear);
+        out.push(&self.final_layer.adaln);
+        out
+    }
+
+    /// Borrow every raw QK-norm tensor across all blocks (for MLX eager eval).
+    pub fn qk_norms(&self) -> Vec<&B::Tensor> {
+        let mut out = Vec::new();
+        for b in self
+            .image_blocks
+            .iter()
+            .chain(&self.image_cond_blocks)
+            .chain(&self.txt_blocks)
+            .chain(&self.single_blocks)
+        {
+            out.push(&b.query_norm);
+            out.push(&b.key_norm);
+        }
+        out
+    }
+
+    /// Mutable access to a single LoRA-targetable block projection by upstream path, refusing
+    /// invalid/unknown/out-of-range targets with `Error::Unsupported`.
+    pub fn projection_mut(&mut self, target: &str) -> Result<&mut B::Flux3Linear, B::Error> {
+        let (parent, leaf) = target.rsplit_once('.').ok_or_else(|| {
+            CoreError::Unsupported(format!("flux3 LoRA: invalid target {target}"))
+        })?;
+        let (blocks, index) = if let Some(index) = parent.strip_prefix("content_mode_blocks.image.")
+        {
+            (&mut self.image_blocks, index)
+        } else if let Some(index) = parent.strip_prefix("content_mode_blocks.image_cond.") {
+            (&mut self.image_cond_blocks, index)
+        } else if let Some(index) = parent.strip_prefix("txt_mode_blocks.") {
+            (&mut self.txt_blocks, index)
+        } else if let Some(index) = parent.strip_prefix("single_blocks.") {
+            (&mut self.single_blocks, index)
+        } else {
+            return Err(
+                CoreError::Unsupported(format!("flux3 LoRA: unknown target {target}")).into(),
+            );
+        };
+        let index: usize = index
+            .parse()
+            .map_err(|_| CoreError::Unsupported(format!("flux3 LoRA: invalid block {target}")))?;
+        let block = blocks.get_mut(index).ok_or_else(|| {
+            CoreError::Unsupported(format!("flux3 LoRA: block out of range {target}"))
+        })?;
+        block.projection_mut(leaf, target)
+    }
+
+    /// Prepare frozen QKV projection packs across all early and single-stream blocks (Candle training).
+    pub fn prepare_block_packs(
+        &mut self,
+        mut prepare: impl FnMut(
+            &mut B::Flux3Linear,
+            &mut B::Flux3Linear,
+            &mut B::Flux3Linear,
+        ) -> Result<Option<B::ProjectionPack>, B::Error>,
+    ) -> Result<(), B::Error> {
+        for block in self
+            .image_blocks
+            .iter_mut()
+            .chain(&mut self.image_cond_blocks)
+            .chain(&mut self.txt_blocks)
+            .chain(&mut self.single_blocks)
+        {
+            if block.projection_pack.is_none() {
+                block.projection_pack =
+                    prepare(&mut block.q_proj, &mut block.k_proj, &mut block.v_proj)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sinusoidal timestep embedding `emb(t, 256, 10000)` in compute dtype (`1000 * t` rounded in
+    /// compute dtype before the F32 sinusoid).
+    pub fn timestep_embedding(&self, t: f32) -> Result<B::Tensor, B::Error> {
+        self.backend
+            .timestep_embedding(&self.state, t, self.compute, &self.device)
+    }
+
+    fn mode_vec(&self, t: f32, t_ref: Option<f32>) -> Result<B::Tensor, B::Error> {
+        let b = &self.backend;
+        let t_emb = self.timestep_embedding(t)?;
+        let mut vec = self.time_in.forward(b, &t_emb)?;
+        if let Some(r) = &self.ref_time_in {
+            let t_ref = t_ref.ok_or_else(|| {
+                CoreError::Msg(
+                    "flux3: a flow-map DiT needs the target timestep of every sample".into(),
+                )
+            })?;
+            let ref_emb = self.timestep_embedding(t_ref)?;
+            let ref_vec = r.forward(b, &ref_emb)?;
+            vec = b.add(&vec, &ref_vec)?;
+        } else if t_ref.is_some() {
+            return Err(CoreError::Msg(
+                "flux3: a CFG DiT takes no target timestep (timesteps_ref is a flow-map input)"
+                    .into(),
+            )
+            .into());
+        }
+        Ok(vec)
+    }
+
+    fn rope(&self, ids: &[[f32; 4]]) -> Result<B::RopeTable, B::Error> {
+        self.backend.build_rope_table(
+            &self.state,
+            ids,
+            &self.cfg.axes_dim,
+            self.cfg.theta,
+            &self.device,
+        )
+    }
+
+    /// Velocity prediction for the image tokens of every sample, `[Σ Ni, image_in_channels]` in
+    /// compute dtype, in sample order.
+    pub fn forward(&self, samples: &[SampleTokens<'_, B::Tensor>]) -> Result<B::Tensor, B::Error> {
+        self.forward_pag(samples, None)
+    }
+
+    /// Training forward pass executed strictly under [`OpMode::Composable`] so backend autodiff
+    /// routes through differentiable primitive ops while reusing the single shared [`Flux3Dit`]
+    /// graph (`WGT-4`).
+    ///
+    /// Refuses distilled flow-map checkpoints ([`Self::is_flow_map`]); FLUX.3 LoRA training
+    /// requires the undistilled base DiT.
+    pub fn forward_training(
+        &self,
+        samples: &[SampleTokens<'_, B::Tensor>],
+    ) -> Result<B::Tensor, B::Error> {
+        if self.is_flow_map() {
+            return Err(CoreError::Unsupported(
+                "flux3 training: requires the undistilled base DiT".into(),
+            )
+            .into());
+        }
+        self.backend
+            .with_op_mode(OpMode::Composable, || self.forward_pag(samples, None))
+    }
+
+    /// Single-path forward supporting generation, PAG perturbation over `pag_layers`, and
+    /// `OpMode::Composable` differentiable execution (selected cleanly through `Backend::OpMode`
+    /// and backend state rather than a duplicated training branch).
+    pub fn forward_pag(
+        &self,
+        samples: &[SampleTokens<'_, B::Tensor>],
+        pag_layers: Option<&[u32]>,
+    ) -> Result<B::Tensor, B::Error> {
+        if samples.is_empty() {
+            return Err(CoreError::Msg("flux3: forward over no samples".into()).into());
+        }
+        let b = &self.backend;
+        let heads = self.cfg.heads;
+        let compute = self.compute;
+        let expected_txt_in = b.expected_text_in_channels(&self.state, &self.cfg);
+
+        // --- per-mode packs (0 image, 1 image_cond, 2 text) -----------------------------------
+        let mut data: [Vec<&B::Tensor>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut ids: [Vec<[f32; 4]>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut bounds: [Vec<(usize, usize)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut early: Vec<[[B::Tensor; 3]; 3]> = Vec::with_capacity(samples.len());
+        let mut single: Vec<[[B::Tensor; 3]; 3]> = Vec::with_capacity(samples.len());
+        let mut vecs: Vec<[B::Tensor; 3]> = Vec::with_capacity(samples.len());
+
+        for s in samples {
+            let img_dims = b.dims(s.image)?;
+            let txt_dims = b.dims(s.text)?;
+            if img_dims.len() != 2 || txt_dims.len() != 2 {
+                return Err(CoreError::Msg(format!(
+                    "flux3: expected 2-D image/text tokens, got {img_dims:?} / {txt_dims:?}"
+                ))
+                .into());
+            }
+            let (n_img, c_img) = (img_dims[0], img_dims[1]);
+            let (n_txt, c_txt) = (txt_dims[0], txt_dims[1]);
+            if s.image_ids.len() != n_img || s.text_ids.len() != n_txt {
+                return Err(CoreError::Msg(format!(
+                    "flux3: ids ({} image, {} text) do not match the tokens ({n_img}, {n_txt})",
+                    s.image_ids.len(),
+                    s.text_ids.len()
+                ))
+                .into());
+            }
+            if c_img != self.cfg.image_in_channels || c_txt != expected_txt_in {
+                return Err(CoreError::Msg(format!(
+                    "flux3: token widths {img_dims:?} / {txt_dims:?} do not match the DiT ({} / {})",
+                    self.cfg.image_in_channels, self.cfg.text_in_channels
+                ))
+                .into());
+            }
+            push_mode(
+                b,
+                0,
+                &mut data,
+                &mut ids,
+                &mut bounds,
+                Some((s.image, s.image_ids)),
+            )?;
+            push_mode(b, 1, &mut data, &mut ids, &mut bounds, s.image_cond)?;
+            push_mode(
+                b,
+                2,
+                &mut data,
+                &mut ids,
+                &mut bounds,
+                Some((s.text, s.text_ids)),
+            )?;
+
+            let v_img = self.mode_vec(s.timestep, s.target_timestep)?;
+            let v_zero = self.mode_vec(0.0, s.target_timestep)?;
+            let v = [v_img, v_zero.clone(), v_zero];
+            let mut e: Vec<[B::Tensor; 3]> = Vec::with_capacity(3);
+            let mut g: Vec<[B::Tensor; 3]> = Vec::with_capacity(3);
+            for (mode, vec) in v.iter().enumerate() {
+                e.push(self.early_mod[mode].forward(b, vec)?);
+                g.push(self.single_mod[mode].forward(b, vec)?);
+            }
+            early.push([e.remove(0), e.remove(0), e.remove(0)]);
+            single.push([g.remove(0), g.remove(0), g.remove(0)]);
+            vecs.push(v);
+        }
+
+        // --- per-mode streams ------------------------------------------------------------------
+        let mut streams: [Option<B::Tensor>; 3] = [None, None, None];
+        for mode in 0..3 {
+            if data[mode].is_empty() {
+                continue;
+            }
+            let x = promote_cat(b, &data[mode], 0)?;
+            let x = match mode {
+                0 => b.apply_flux3_linear(&self.emb_in_image, &x)?,
+                1 => b.apply_flux3_linear(&self.emb_in_image_cond, &x)?,
+                _ => b.project_text_tokens(&self.state, &self.txt_in, &x, &self.device)?,
+            };
+            let rope = self.rope(&ids[mode])?;
+            let m = self.broadcast_modulation(&early, mode, &bounds[mode])?;
+            let blocks = match mode {
+                0 => &self.image_blocks,
+                1 => &self.image_cond_blocks,
+                _ => &self.txt_blocks,
+            };
+            let mut x = x;
+            for (idx, block) in blocks.iter().enumerate() {
+                let pag_placements = (mode == 0)
+                    .then(|| {
+                        pag_layers.and_then(|layers| {
+                            layers
+                                .binary_search(&(idx as u32))
+                                .ok()
+                                .map(|_| bounds[0].as_slice())
+                        })
+                    })
+                    .flatten();
+                x = block.forward(
+                    b,
+                    &x,
+                    &rope,
+                    &bounds[mode],
+                    Modulation {
+                        shift: &m[0],
+                        scale: &m[1],
+                        gate: &m[2],
+                    },
+                    heads,
+                    compute,
+                    pag_placements,
+                )?;
+            }
+            streams[mode] = Some(x);
+        }
+
+        // --- single stream: per sample, [image, image_cond, text] -------------------------------
+        let hidden = self.cfg.hidden;
+        let mut chunks: Vec<B::Tensor> = Vec::new();
+        let mut id_chunks: Vec<[f32; 4]> = Vec::new();
+        let mut mods: [Vec<B::Tensor>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut run_lengths: Vec<usize> = Vec::new();
+        let mut sample_bounds: Vec<(usize, usize)> = Vec::with_capacity(samples.len());
+        let mut placement: Vec<(usize, usize)> = Vec::with_capacity(samples.len());
+        let mut offset = 0usize;
+        for (s, single_rows) in single.iter().enumerate() {
+            let start = offset;
+            for (mode, stream) in streams.iter().enumerate() {
+                let (span_a, span_b) = bounds[mode][s];
+                if span_b > span_a {
+                    let stream = stream.as_ref().expect("a non-empty mode ran");
+                    chunks.push(b.narrow(stream, 0, span_a, span_b - span_a)?);
+                    id_chunks.extend_from_slice(&ids[mode][span_a..span_b]);
+                    for (i, m) in mods.iter_mut().enumerate() {
+                        m.push(single_rows[mode][i].clone());
+                    }
+                    let len = span_b - span_a;
+                    run_lengths.push(len);
+                    if mode == 0 {
+                        placement.push((offset, offset + len));
+                    }
+                    offset += len;
+                }
+            }
+            sample_bounds.push((start, offset));
+        }
+        let chunk_refs: Vec<&B::Tensor> = chunks.iter().collect();
+        let mut h = promote_cat(b, &chunk_refs, 0)?;
+        let rope = self.rope(&id_chunks)?;
+        let expand = |rows: &[B::Tensor]| -> Result<B::Tensor, B::Error> {
+            let mut parts = Vec::with_capacity(rows.len());
+            for (row, &len) in rows.iter().zip(&run_lengths) {
+                parts.push(b.expand_modulation_row(row, len, hidden)?);
+            }
+            let refs: Vec<&B::Tensor> = parts.iter().collect();
+            promote_cat(b, &refs, 0)
+        };
+        let m = [expand(&mods[0])?, expand(&mods[1])?, expand(&mods[2])?];
+        let depth = self.cfg.depth;
+        for (idx, block) in self.single_blocks.iter().enumerate() {
+            let pag_placements = pag_layers.and_then(|layers| {
+                layers
+                    .binary_search(&((depth + idx) as u32))
+                    .ok()
+                    .map(|_| placement.as_slice())
+            });
+            h = block.forward(
+                b,
+                &h,
+                &rope,
+                &sample_bounds,
+                Modulation {
+                    shift: &m[0],
+                    scale: &m[1],
+                    gate: &m[2],
+                },
+                heads,
+                compute,
+                pag_placements,
+            )?;
+        }
+
+        // --- leading image tokens through LastLayer --------------------------------------------
+        let mut outs = Vec::with_capacity(samples.len());
+        for (s, &(start, end)) in placement.iter().enumerate() {
+            let image = b.narrow(&h, 0, start, end - start)?;
+            outs.push(self.final_layer.forward(b, &image, &vecs[s][0])?);
+        }
+        let refs: Vec<&B::Tensor> = outs.iter().collect();
+        promote_cat(b, &refs, 0)
+    }
+
+    fn broadcast_modulation(
+        &self,
+        rows: &[[[B::Tensor; 3]; 3]],
+        mode: usize,
+        bounds: &[(usize, usize)],
+    ) -> Result<[B::Tensor; 3], B::Error> {
+        let hidden = self.cfg.hidden;
+        let b = &self.backend;
+        let one = |i: usize| -> Result<B::Tensor, B::Error> {
+            let mut parts = Vec::with_capacity(bounds.len());
+            for (s, &(span_a, span_b)) in bounds.iter().enumerate() {
+                if span_b > span_a {
+                    parts.push(b.expand_modulation_row(
+                        &rows[s][mode][i],
+                        span_b - span_a,
+                        hidden,
+                    )?);
+                }
+            }
+            let refs: Vec<&B::Tensor> = parts.iter().collect();
+            promote_cat(b, &refs, 0)
+        };
+        Ok([one(0)?, one(1)?, one(2)?])
+    }
+}

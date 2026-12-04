@@ -43,7 +43,7 @@ from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable
 
 ROOT = Path(__file__).resolve().parents[2]
-MODEL_CRATES = ("mlx-gen-*", "candle-gen-*", "candle-audio-*")
+MODEL_CRATES = ("mlx-gen-*", "candle-gen-*", "candle-audio-*", "sceneworks-gen-model-*")
 COMPOSITION_ROOTS = ("*-catalog",)
 NARROWED_EVENTS = {"pull_request", "merge_group"}
 DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")

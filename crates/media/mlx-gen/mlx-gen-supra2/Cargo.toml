@@ -7,7 +7,7 @@ license = "Apache-2.0"
 autotests = false
 
 [dependencies]
-mlx-gen = { path = ".." }
+mlx-gen = { path = "..", features = ["backend"] }
 # Must match the core crate's MLX binding exactly (shared `Array` type). See root Cargo.toml.
 mlx-rs = { workspace = true }
 # The SD AutoencoderKL (sd-vae-ft-mse shares SDXL's VAE block structure; scaling 0.18215).
@@ -15,6 +15,7 @@ mlx-gen-sdxl = { path = "../mlx-gen-sdxl" }
 # Component config.json geometry checks.
 serde_json = { workspace = true }
 sceneworks-gen-core-checkpoint = { workspace = true }
+sceneworks-gen-model-supra2 = { workspace = true }
 
 [dev-dependencies]
 image = { workspace = true }

@@ -1,0 +1,214 @@
+// Installed only into disposable exact source checkouts by sga_dec1_pilot_comparison.py.
+use gen_core_checkpoint::supra2::Supra2Config;
+use mlx_gen::array::contiguous;
+use mlx_gen::exec_policy::{materialize, materialize_all};
+use mlx_gen::gen_core::vector::sha256_hex;
+use mlx_gen::weights::Weights;
+use mlx_gen::{CancelFlag, Progress};
+use mlx_gen_supra2::sampling::{self, ContextBatch};
+use mlx_gen_supra2::SupraDit;
+use mlx_rs::{Array, DeviceType, Dtype, Stream};
+use serde_json::json;
+use std::{
+    collections::{BTreeSet, HashMap},
+    env,
+    path::PathBuf,
+    time::Instant,
+};
+
+type ProofResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const SEED: u64 = 2026_1201;
+const STEPS: u32 = 8;
+const GUIDANCE: f32 = 3.0;
+
+// __SGA_DEC1_COMMON__
+
+fn pilot_config() -> Supra2Config {
+    Supra2Config {
+        latent_channels: 4,
+        latent_size: 64,
+        patch: 2,
+        d_model: 1152,
+        depth: 24,
+        num_heads: 16,
+        mlp_hidden: 4608,
+        ctx_dim: 768,
+        ctx_len: 120,
+        freq_dim: 256,
+    }
+}
+
+fn observe_stream_device() -> ProofResult<String> {
+    let device = Stream::task_local_or_default().get_device()?;
+    let index = device.get_index()?;
+    let label = match device.get_type()? {
+        DeviceType::Gpu => format!("mlx-metal:{index}"),
+        DeviceType::Cpu => format!("mlx-cpu:{index}"),
+    };
+    Ok(label)
+}
+
+fn record_stream_device(set: &mut BTreeSet<String>) -> ProofResult<()> {
+    set.insert(observe_stream_device()?);
+    Ok(())
+}
+
+fn main() -> ProofResult<()> {
+    let cfg = pilot_config();
+    let param_count = cfg.parameter_count();
+    let plan = json!({
+        "profile": "supra2",
+        "backend": "mlx",
+        "config": {
+            "latent_channels": cfg.latent_channels,
+            "latent_size": cfg.latent_size,
+            "patch": cfg.patch,
+            "d_model": cfg.d_model,
+            "depth": cfg.depth,
+            "num_heads": cfg.num_heads,
+            "mlp_hidden": cfg.mlp_hidden,
+            "ctx_dim": cfg.ctx_dim,
+            "ctx_len": cfg.ctx_len,
+            "freq_dim": cfg.freq_dim,
+        },
+        "steps": STEPS,
+        "guidance_bits": GUIDANCE.to_bits(),
+        "seed": SEED,
+        "param_count": param_count,
+    });
+    match env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => (),
+        [flag] if flag == "--preflight" => {
+            println!("SGA_DEC1_PILOT_PREFLIGHT {plan}");
+            return Ok(());
+        }
+        _ => return Err("unknown sga-dec1 supra2 option".into()),
+    }
+
+    let initial_device = observe_stream_device()?;
+    assert_eq!(initial_device, "mlx-metal:0");
+    let output = PathBuf::from(env::var_os("PAIR_OUT").ok_or("missing proof output")?);
+    let init_start = Instant::now();
+
+    let mut weight_map = HashMap::new();
+    for (name, shape) in cfg.expected_tensors() {
+        let numel: usize = shape.iter().product();
+        let vals = fill_f32(&name, SEED, 0.02, 0.0, numel);
+        let shape_i32: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
+        let arr = Array::from_slice(&vals, &shape_i32);
+        materialize(&arr)?;
+        weight_map.insert(name, arr);
+    }
+    let weights = Weights::from_map(weight_map);
+    let dit = SupraDit::from_weights(&weights, &cfg)?;
+    drop(weights);
+
+    let z0 = Array::from_slice(
+        &fill_f32("input.z0", SEED, 1.0, 0.0, cfg.latent_numel()),
+        &[1, cfg.latent_channels as i32, cfg.latent_size as i32, cfg.latent_size as i32],
+    );
+    let cond_ctx = Array::from_slice(
+        &fill_f32("input.cond_ctx", SEED, 0.5, 0.0, cfg.ctx_len * cfg.ctx_dim),
+        &[1, cfg.ctx_len as i32, cfg.ctx_dim as i32],
+    );
+    let uncond_ctx = Array::from_slice(
+        &fill_f32("input.uncond_ctx", SEED, 0.5, 0.0, cfg.ctx_len * cfg.ctx_dim),
+        &[1, cfg.ctx_len as i32, cfg.ctx_dim as i32],
+    );
+    let mut cond_mask01 = vec![0.0f32; cfg.ctx_len];
+    cond_mask01[..77].fill(1.0);
+    let mut uncond_mask01 = vec![0.0f32; cfg.ctx_len];
+    uncond_mask01[0] = 1.0;
+    let cond_mask = SupraDit::additive_mask(&cond_mask01, 1, cfg.ctx_len)?;
+    let uncond_mask = SupraDit::additive_mask(&uncond_mask01, 1, cfg.ctx_len)?;
+    materialize_all([&z0, &cond_ctx, &uncond_ctx, &cond_mask, &uncond_mask])?;
+    let init_seconds = init_start.elapsed().as_secs_f64();
+
+    let cond = ContextBatch {
+        context: &cond_ctx,
+        mask: &cond_mask,
+    };
+    let uncond = ContextBatch {
+        context: &uncond_ctx,
+        mask: &uncond_mask,
+    };
+    let cancel = CancelFlag::new();
+    let mut progress = Vec::with_capacity(STEPS as usize);
+    let mut step_seconds = Vec::with_capacity(STEPS as usize);
+    let mut denoise_devices = BTreeSet::new();
+
+    let e2e_start = Instant::now();
+    let denoise_start = Instant::now();
+    let mut prev_step = denoise_start;
+    record_stream_device(&mut denoise_devices)?;
+    let out = sampling::denoise(
+        &dit,
+        z0,
+        STEPS,
+        GUIDANCE,
+        cond,
+        Some(uncond),
+        &cancel,
+        &mut |event| {
+            if let Progress::Step { current, total } = event {
+                assert_eq!(total, STEPS);
+                if let Ok(dev) = observe_stream_device() {
+                    denoise_devices.insert(dev);
+                } else {
+                    denoise_devices.insert("mlx-unknown".to_string());
+                }
+                progress.push(current);
+                let now = Instant::now();
+                step_seconds.push(now.duration_since(prev_step).as_secs_f64());
+                prev_step = now;
+            }
+        },
+    )?;
+    materialize(&out)?;
+    record_stream_device(&mut denoise_devices)?;
+    let denoise_seconds = denoise_start.elapsed().as_secs_f64();
+
+    assert_eq!(out.dtype(), Dtype::Float32);
+    assert_eq!(
+        out.shape(),
+        &[1, cfg.latent_channels as i32, cfg.latent_size as i32, cfg.latent_size as i32]
+    );
+    let host_out = contiguous(&out)?;
+    materialize(&host_out)?;
+    let output_sha256 = verify_and_hash_f32_slice(host_out.as_slice::<f32>(), "supra2")?;
+    let end_to_end_seconds = e2e_start.elapsed().as_secs_f64();
+    let seconds_per_step = denoise_seconds / f64::from(STEPS);
+    let observed_device = single_observed_device(&[("denoise", &denoise_devices)])?;
+    assert_eq!(observed_device, "mlx-metal:0");
+
+    assert_eq!(progress, (1..=STEPS).collect::<Vec<_>>());
+    let row = json!({
+        "plan": plan,
+        "sample": {
+            "dtype": "F32",
+            "device": observed_device,
+            "device_observations": {
+                "denoise": denoise_devices.iter().collect::<Vec<_>>(),
+            },
+            "output_shape": [1, cfg.latent_channels, cfg.latent_size, cfg.latent_size],
+            "output_numel": cfg.latent_numel(),
+        },
+        "progress": progress,
+        "output_sha256": output_sha256,
+        "timing": {
+            "seconds_per_step": seconds_per_step,
+            "end_to_end_seconds": end_to_end_seconds,
+        },
+        "diagnostics": {
+            "init_seconds": init_seconds,
+            "denoise_seconds": denoise_seconds,
+            "step_seconds": step_seconds,
+            "param_count": param_count,
+            "finite_checked": true,
+        },
+    });
+    write_result_atomic(&output, &row)?;
+    println!("SGA_DEC1_PILOT_COMPLETE supra2");
+    Ok(())
+}

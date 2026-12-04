@@ -33,6 +33,7 @@ use gen_core_flux3::{
     assemble_window, latent_ids, scaled_image_ids, GenerationResources, AUTOENCODER_COMPONENT,
     DIT_WEIGHTS_FILE, FAMILY, IMAGE_ROPE_SCALE, TEXT_ENCODER_COMPONENT,
 };
+use gen_model_flux3::flow_match_pair;
 use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::gen_core::{
     self, AdapterKind, AdapterSpec, CancelFlag, LoadSpec, Modality, Precision, WeightsSource,
@@ -286,11 +287,12 @@ impl SourceTrainingSession for MlxSession {
                     &(0..count).map(|_| noise.normal()).collect::<Vec<_>>(),
                     example.latent.shape(),
                 );
-                let image = example
-                    .latent
-                    .multiply(Array::from_f32(1.0 - sigma))?
-                    .add(noise.multiply(Array::from_f32(sigma))?)?;
-                let target = noise.subtract(&example.latent)?;
+                let (image, target) = flow_match_pair(
+                    self.graph.dit.inner().backend(),
+                    &example.latent,
+                    &noise,
+                    sigma,
+                )?;
                 let mut caption = NativeRng::keyed(self.seed, "caption-dropout", stream);
                 let text = match caption_choice(
                     caption.uniform(),
@@ -328,8 +330,7 @@ impl SourceTrainingSession for MlxSession {
                 let (loss, grads) =
                     self.graph
                         .loss_and_grads(&self.params, &samples, &target, weight * scale)?;
-                materialize(&loss)?;
-                raw_loss += loss.item::<f32>() / scale / indices.len() as f32;
+                raw_loss += loss / scale / indices.len() as f32;
                 for (name, gradient) in grads {
                     // The functional gradient returns ZEROS for factors this workflow's graph
                     // never reaches (the reference-only projections of a captioned run); the

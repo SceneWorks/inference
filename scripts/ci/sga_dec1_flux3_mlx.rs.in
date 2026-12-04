@@ -1,0 +1,313 @@
+// Installed only into disposable exact source checkouts by sga_dec1_pilot_comparison.py.
+use gen_core_flux3::quantization::{expected_tensors, DitFormat};
+use gen_core_flux3::{assemble_window, flow_map_schedule, text_ids, DitConfig};
+use mlx_gen::array::contiguous;
+use mlx_gen::exec_policy::{materialize, materialize_all};
+use mlx_gen::gen_core::vector::sha256_hex;
+use mlx_gen::weights::Weights;
+use mlx_gen::CancelFlag;
+use mlx_gen_flux3::pipeline::{denoise_flow_map, image_ids};
+use mlx_gen_flux3::{Flux3Dit, SampleTokens, TextConditioning};
+use mlx_rs::{Array, DeviceType, Dtype, Stream};
+use serde_json::json;
+use std::{
+    collections::{BTreeSet, HashMap},
+    env,
+    path::PathBuf,
+    time::Instant,
+};
+
+type ProofResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const SEED: u64 = 2026_1201;
+const LATENT_H: usize = 64;
+const LATENT_W: usize = 64;
+const TEXT_LEN: usize = 80;
+const REAL_TEXT_LEN: usize = 64;
+const STEPS: u32 = 4;
+const ALPHA: f32 = 6.93;
+const PAG_LAYERS: [u32; 4] = [0, 2, 5, 10];
+
+// __SGA_DEC1_COMMON__
+
+fn pilot_config() -> DitConfig {
+    DitConfig {
+        hidden: 3072,
+        heads: 24,
+        depth: 5,
+        depth_single: 28,
+        mlp_ratio: 3.0,
+        axes_dim: vec![32, 32, 32, 32],
+        theta: 10000.0,
+        image_in_channels: 128,
+        image_cond_in_channels: 128,
+        text_in_channels: 20480,
+        out_modes: vec!["image".to_string()],
+        vec_in_dim: None,
+        image_rope_scale: 0.5,
+        flow_map: true,
+    }
+}
+
+fn observe_stream_device() -> ProofResult<String> {
+    let device = Stream::task_local_or_default().get_device()?;
+    let index = device.get_index()?;
+    let label = match device.get_type()? {
+        DeviceType::Gpu => format!("mlx-metal:{index}"),
+        DeviceType::Cpu => format!("mlx-cpu:{index}"),
+    };
+    Ok(label)
+}
+
+fn record_stream_device(set: &mut BTreeSet<String>) -> ProofResult<()> {
+    set.insert(observe_stream_device()?);
+    Ok(())
+}
+
+fn bf16_array_from_key(
+    key: &str,
+    shape: &[usize],
+    amp: f32,
+    bias: f32,
+) -> ProofResult<Array> {
+    let numel: usize = shape.iter().product();
+    let bytes = fill_bf16_le_bytes(key, SEED, amp, bias, numel);
+    let shape_i32: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
+    // SAFETY: `bytes` has exact length `numel * 2` matching `Dtype::Bfloat16`, and
+    // `Array::from_raw_data` copies the payload synchronously into MLX-owned storage.
+    let arr = unsafe {
+        Array::from_raw_data(
+            bytes.as_ptr().cast::<std::ffi::c_void>(),
+            &shape_i32,
+            Dtype::Bfloat16,
+        )
+    };
+    Ok(arr)
+}
+
+fn read_hash(arr: &Array, label: &str) -> ProofResult<String> {
+    let f32_arr = contiguous(&arr.as_dtype(Dtype::Float32)?)?;
+    materialize(&f32_arr)?;
+    verify_and_hash_f32_slice(f32_arr.as_slice::<f32>(), label)
+}
+
+fn main() -> ProofResult<()> {
+    let cfg = pilot_config();
+    let expected = expected_tensors(&cfg, DitFormat::Dense)
+        .map_err(|e| format!("flux3 expected_tensors failed: {e}"))?;
+    let param_count: usize = expected
+        .values()
+        .map(|spec| spec.shape.iter().product::<usize>())
+        .sum();
+    let schedule = flow_map_schedule(STEPS, ALPHA)?;
+    let schedule_bits: Vec<u32> = schedule.iter().map(|s| s.to_bits()).collect();
+    let plan = json!({
+        "profile": "flux3",
+        "backend": "mlx",
+        "config": {
+            "hidden": cfg.hidden,
+            "heads": cfg.heads,
+            "depth": cfg.depth,
+            "depth_single": cfg.depth_single,
+            "mlp_ratio": cfg.mlp_ratio,
+            "axes_dim": cfg.axes_dim,
+            "theta": cfg.theta,
+            "image_in_channels": cfg.image_in_channels,
+            "image_cond_in_channels": cfg.image_cond_in_channels,
+            "text_in_channels": cfg.text_in_channels,
+            "out_modes": cfg.out_modes,
+            "vec_in_dim": cfg.vec_in_dim,
+            "image_rope_scale": cfg.image_rope_scale,
+            "flow_map": cfg.flow_map,
+        },
+        "latent_grid": [LATENT_H, LATENT_W],
+        "image_tokens": LATENT_H * LATENT_W,
+        "text_tokens": TEXT_LEN,
+        "steps": STEPS,
+        "alpha_bits": ALPHA.to_bits(),
+        "schedule_bits": schedule_bits,
+        "pag_layers": PAG_LAYERS,
+        "compute_dtype": "BF16",
+        "seed": SEED,
+        "param_count": param_count,
+    });
+    match env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => (),
+        [flag] if flag == "--preflight" => {
+            println!("SGA_DEC1_PILOT_PREFLIGHT {plan}");
+            return Ok(());
+        }
+        _ => return Err("unknown sga-dec1 flux3 option".into()),
+    }
+
+    let initial_device = observe_stream_device()?;
+    assert_eq!(initial_device, "mlx-metal:0");
+    let output = PathBuf::from(env::var_os("PAIR_OUT").ok_or("missing proof output")?);
+    let init_start = Instant::now();
+
+    let mut weight_map = HashMap::with_capacity(expected.len());
+    for (name, spec) in &expected {
+        let is_norm = name.ends_with(".scale");
+        let (amp, bias) = if is_norm { (0.05, 1.0) } else { (0.02, 0.0) };
+        let arr = bf16_array_from_key(name, &spec.shape, amp, bias)?;
+        weight_map.insert(name.clone(), arr);
+    }
+    let weights = Weights::from_map(weight_map);
+    let dit = Flux3Dit::from_weights(&weights, &cfg, Dtype::Bfloat16)?;
+    let arrays = dit.arrays();
+    for chunk in arrays.chunks(64) {
+        materialize_all(chunk.iter().copied())?;
+    }
+    drop(weights);
+
+    let img_tokens = LATENT_H * LATENT_W;
+    let img_ids = image_ids(LATENT_H, LATENT_W, cfg.image_rope_scale as f32);
+    let noise = bf16_array_from_key("input.noise", &[img_tokens, cfg.image_in_channels], 1.0, 0.0)?
+        .as_dtype(Dtype::Float32)?;
+    let text_tokens =
+        bf16_array_from_key("input.text", &[TEXT_LEN, cfg.text_in_channels], 0.5, 0.0)?;
+    materialize_all([&noise, &text_tokens])?;
+    let t_ids = text_ids(TEXT_LEN);
+    let window = assemble_window(&vec![1; REAL_TEXT_LEN], 0, TEXT_LEN, 4096)?;
+    assert_eq!(window.length(), TEXT_LEN);
+    let text = TextConditioning {
+        tokens: text_tokens,
+        ids: t_ids,
+        window,
+    };
+    let init_seconds = init_start.elapsed().as_secs_f64();
+
+    let cancel = CancelFlag::new();
+    let mut progress = Vec::with_capacity(STEPS as usize);
+    let mut step_seconds = Vec::with_capacity(STEPS as usize);
+    let mut denoise_devices = BTreeSet::new();
+    let mut forward_devices = BTreeSet::new();
+    let mut pag_devices = BTreeSet::new();
+
+    let e2e_start = Instant::now();
+    let denoise_start = Instant::now();
+    let mut prev_step = denoise_start;
+    record_stream_device(&mut denoise_devices)?;
+    let denoised = denoise_flow_map(
+        &dit,
+        &text,
+        &noise,
+        &img_ids,
+        &schedule,
+        &cancel,
+        |step| {
+            if let Ok(dev) = observe_stream_device() {
+                denoise_devices.insert(dev);
+            } else {
+                denoise_devices.insert("mlx-unknown".to_string());
+            }
+            progress.push(step);
+            let now = Instant::now();
+            step_seconds.push(now.duration_since(prev_step).as_secs_f64());
+            prev_step = now;
+        },
+    )?;
+    materialize(&denoised)?;
+    record_stream_device(&mut denoise_devices)?;
+    let denoise_seconds = denoise_start.elapsed().as_secs_f64();
+
+    assert_eq!(denoised.dtype(), Dtype::Float32);
+    assert_eq!(
+        denoised.shape(),
+        &[img_tokens as i32, cfg.image_in_channels as i32]
+    );
+
+    let sample = SampleTokens {
+        text: &text.tokens,
+        text_ids: &text.ids,
+        image: &denoised,
+        image_ids: &img_ids,
+        image_cond: None,
+        timestep: schedule[1],
+        target_timestep: Some(schedule[2]),
+    };
+
+    let fwd_start = Instant::now();
+    record_stream_device(&mut forward_devices)?;
+    let fwd_out = dit.forward(std::slice::from_ref(&sample))?;
+    materialize(&fwd_out)?;
+    record_stream_device(&mut forward_devices)?;
+    let forward_seconds = fwd_start.elapsed().as_secs_f64();
+    assert_eq!(fwd_out.dtype(), Dtype::Bfloat16);
+    assert_eq!(
+        fwd_out.shape(),
+        &[img_tokens as i32, cfg.image_in_channels as i32]
+    );
+
+    let pag_start = Instant::now();
+    record_stream_device(&mut pag_devices)?;
+    let pag_out = dit.forward_pag(std::slice::from_ref(&sample), Some(&PAG_LAYERS))?;
+    materialize(&pag_out)?;
+    record_stream_device(&mut pag_devices)?;
+    let pag_seconds = pag_start.elapsed().as_secs_f64();
+    assert_eq!(pag_out.dtype(), Dtype::Bfloat16);
+    assert_eq!(
+        pag_out.shape(),
+        &[img_tokens as i32, cfg.image_in_channels as i32]
+    );
+
+    let denoise_sha256 = read_hash(&denoised, "flux3.denoise")?;
+    let forward_sha256 = read_hash(&fwd_out, "flux3.forward")?;
+    let pag_sha256 = read_hash(&pag_out, "flux3.forward_pag")?;
+    assert_ne!(
+        forward_sha256, pag_sha256,
+        "flux3 PAG perturbation must change DiT velocity output"
+    );
+    let output_sha256 = sha256_hex(
+        format!("{denoise_sha256}:{forward_sha256}:{pag_sha256}").as_bytes(),
+    );
+
+    let end_to_end_seconds = e2e_start.elapsed().as_secs_f64();
+    let seconds_per_step = denoise_seconds / f64::from(STEPS);
+    let observed_device = single_observed_device(&[
+        ("denoise", &denoise_devices),
+        ("forward", &forward_devices),
+        ("forward_pag", &pag_devices),
+    ])?;
+    assert_eq!(observed_device, "mlx-metal:0");
+
+    assert_eq!(progress, (1..=STEPS as usize).collect::<Vec<_>>());
+    let row = json!({
+        "plan": plan,
+        "sample": {
+            "compute_dtype": "BF16",
+            "denoise_dtype": "F32",
+            "forward_dtype": "BF16",
+            "pag_dtype": "BF16",
+            "device": observed_device,
+            "device_observations": {
+                "denoise": denoise_devices.iter().collect::<Vec<_>>(),
+                "forward": forward_devices.iter().collect::<Vec<_>>(),
+                "forward_pag": pag_devices.iter().collect::<Vec<_>>(),
+            },
+            "denoise_shape": [img_tokens, cfg.image_in_channels],
+            "pag_shape": [img_tokens, cfg.image_in_channels],
+        },
+        "progress": progress,
+        "denoise_sha256": denoise_sha256,
+        "forward_sha256": forward_sha256,
+        "pag_sha256": pag_sha256,
+        "output_sha256": output_sha256,
+        "timing": {
+            "seconds_per_step": seconds_per_step,
+            "end_to_end_seconds": end_to_end_seconds,
+        },
+        "diagnostics": {
+            "init_seconds": init_seconds,
+            "denoise_seconds": denoise_seconds,
+            "forward_seconds": forward_seconds,
+            "pag_seconds": pag_seconds,
+            "step_seconds": step_seconds,
+            "param_count": param_count,
+            "finite_checked": true,
+        },
+    });
+    write_result_atomic(&output, &row)?;
+    println!("SGA_DEC1_PILOT_COMPLETE flux3");
+    Ok(())
+}

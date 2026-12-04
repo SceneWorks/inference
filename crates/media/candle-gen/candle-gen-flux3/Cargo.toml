@@ -14,7 +14,9 @@ autotests = false
 [dependencies]
 # Core crate — re-exports gen_core + candle, so this provider links exactly one gen-core / candle
 # build (single resolution; see scripts/check-gen-core-skew.sh).
-candle-gen = { path = "../candle-gen" }
+candle-gen = { path = "../candle-gen", features = ["backend"] }
+sceneworks-gen-backend = { workspace = true }
+sceneworks-gen-model-flux3 = { workspace = true }
 # The Qwen3-VL-4B language tower is the shared generic decoder (`candle_llm::CausalLm`, which reads
 # the `qwen3_vl` VLM-nested layout and returns HF-ordered hidden states at explicit positions) —
 # the same reuse the MLX twin makes of `mlx_llm::CausalLm`. The `candle-gen-* -> candle-llm`
@@ -39,7 +41,7 @@ sceneworks-gen-core-train = { workspace = true }
 # Pass the backend selection through to the core crate so a downstream `--features metal`/`cuda` on
 # this provider crate selects the matching candle backend everywhere.
 default = []
-model-inference-proof = ["candle-gen/model-inference-proof", "candle-llm/model-inference-proof"]
+model-inference-proof = ["candle-gen/model-inference-proof", "candle-llm/model-inference-proof", "sceneworks-gen-model-flux3/model-inference-proof"]
 metal = ["candle-gen/metal", "candle-llm/metal"]
 cuda = ["candle-gen/cuda", "candle-llm/cuda", "candle-quant-kernels/cuda"]
 
