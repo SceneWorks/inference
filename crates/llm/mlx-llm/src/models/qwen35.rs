@@ -43,9 +43,10 @@ use crate::primitives::decode_kernels;
 #[cfg(test)]
 use crate::primitives::gated_delta::compute_g;
 use crate::primitives::gated_delta::{
-    causal_depthwise_conv_traced, causal_depthwise_conv_traced_f32_accum, gated_delta_recurrence,
-    prepare_gdn_recurrence_inputs, rms_norm_gated, tree_conv_windows, tree_depthwise_conv_for_plan,
-    ConvTrace, DeltaNetCache, TreePlan,
+    causal_depthwise_conv_traced, causal_depthwise_conv_traced_f32_accum,
+    causal_depthwise_conv_traced_fused, gated_delta_recurrence, prepare_gdn_recurrence_inputs,
+    rms_norm_gated, tree_conv_windows, tree_depthwise_conv_for_plan, ConvTrace, DeltaNetCache,
+    TreePlan,
 };
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache};
 use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu, SwitchLinear};
@@ -84,6 +85,11 @@ enum PrecisionProfile {
 }
 
 impl PrecisionProfile {
+    /// Whether the kernels of [`decode_kernels`] may run.
+    fn is_qwen4(self) -> bool {
+        matches!(self, Self::Qwen4 { .. })
+    }
+
     fn norm_weight(self, weight: Array, prism: bool) -> Result<Array> {
         if self != Self::Native {
             debug_assert!(!prism);
@@ -97,10 +103,12 @@ impl PrecisionProfile {
     }
 
     fn norm(self, x: &Array, weight: &Array, eps: f32) -> Result<Array> {
-        if self != Self::Native {
+        if self.is_qwen4() {
             if let Some(out) = decode_kernels::rms_norm_f32(x, weight, eps)? {
                 return Ok(out);
             }
+        }
+        if self != Self::Native {
             // Both fused-kernel inputs are F32, so normalization AND multiplication precede
             // the single output narrowing, without relying on mixed-input promotion.
             Ok(rms_norm(&x.as_dtype(Dtype::Float32)?, weight, eps)?.as_dtype(x.dtype())?)
@@ -117,7 +125,7 @@ impl PrecisionProfile {
                 gate: OutputGate::Sigmoid
             }
         );
-        if self != Self::Native {
+        if self.is_qwen4() {
             let fused = decode_kernels::rms_norm_gated_f32(x, weight, gate, eps, !sigmoid_gate)?;
             if let Some(out) = fused {
                 return Ok(out);
@@ -154,7 +162,9 @@ impl PrecisionProfile {
     }
 
     fn convolve(self, x: &Array, weight: &Array, state: &Array) -> Result<(Array, ConvTrace)> {
-        if self != Self::Native {
+        if self.is_qwen4() {
+            causal_depthwise_conv_traced_fused(x, weight, state)
+        } else if self != Self::Native {
             causal_depthwise_conv_traced_f32_accum(x, weight, state)
         } else {
             causal_depthwise_conv_traced(x, weight, state)
@@ -1689,7 +1699,7 @@ impl Qwen35Attention {
                 .reshape(&[b, s, self.num_heads * self.head_dim])?;
         // Output gate: multiply by sigmoid(gate) before the output projection.
         // Qwen4's is computed in f32 and rounded once, as Transformers does.
-        let fp32 = matches!(self.precision, PrecisionProfile::Qwen4 { .. });
+        let fp32 = self.precision.is_qwen4();
         let gated = match (use_compiled_epilogues(), fp32) {
             (true, true) => {
                 with_qwen35_compiled(|ops| ops.sigmoid_mul_fp32.call_mut((&merged, gate)))?

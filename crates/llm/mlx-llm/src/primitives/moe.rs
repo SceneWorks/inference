@@ -402,21 +402,23 @@ impl GateUp {
         idx: &Array,
         sorted: bool,
         offsets: Option<&[i32]>,
-        fp32: bool,
+        qwen4: bool,
     ) -> Result<Array> {
         match self {
             Self::Fused(bank) => {
                 let gu = bank.forward(x, idx, sorted, offsets)?;
-                if let Some(out) = decode_kernels::silu_times(&gu, None, fp32)? {
-                    return Ok(out);
+                if qwen4 {
+                    if let Some(out) = decode_kernels::silu_times(&gu, None)? {
+                        return Ok(out);
+                    }
                 }
                 let halves = split_sections(&gu, &[bank.out_features() / 2], -1)?;
-                silu_times(&halves[0], &halves[1], fp32)
+                silu_times(&halves[0], &halves[1], qwen4)
             }
             Self::Split { gate, up } => silu_times(
                 &gate.forward(x, idx, sorted, offsets)?,
                 &up.forward(x, idx, sorted, offsets)?,
-                fp32,
+                qwen4,
             ),
         }
     }
@@ -437,16 +439,18 @@ fn mixed_bank() -> Error {
     )
 }
 
-/// `silu(gate) * up`, the SiLU as `fp32` says in [`SparseMoe::for_qwen4`].
-fn silu_times(gate: &Array, up: &Array, fp32: bool) -> Result<Array> {
-    if let Some(out) = decode_kernels::silu_times(gate, Some(up), fp32)? {
-        return Ok(out);
+/// `silu(gate) * up`, as [`SparseMoe::for_qwen4`] says.
+fn silu_times(gate: &Array, up: &Array, qwen4: bool) -> Result<Array> {
+    if !qwen4 {
+        return Ok(multiply(&silu(gate)?, up)?);
     }
-    let gate = if fp32 { silu_fp32(gate)? } else { silu(gate)? };
-    Ok(multiply(&gate, up)?)
+    match decode_kernels::silu_times(gate, Some(up))? {
+        Some(out) => Ok(out),
+        None => Ok(multiply(&silu_fp32(gate)?, up)?),
+    }
 }
 
-/// `x` through `projection`, which takes a few rows as [`SparseMoe::for_qwen4`] says.
+/// `x` through `projection`, as [`SparseMoe::for_qwen4`] says.
 fn project(projection: &Projection, x: &Array, qwen4: bool) -> Result<Array> {
     match qwen4 {
         true => projection.forward_with_dense(x, decode_kernels::linear),
@@ -604,11 +608,13 @@ impl SparseMoe {
         })
     }
 
-    /// Run as Qwen4 does. The SiLU of every expert and the shared expert's sigmoid are computed in
+    /// Run as Qwen4 does, which other models do not, so that their outputs stay what they are. The
+    /// block runs the kernels of [`decode_kernels`] where they apply. The SiLU of every expert and the shared expert's sigmoid are computed in
     /// f32 and rounded once, as in Transformers; MLX otherwise rounds after each step inside them,
-    /// which in bf16 is 1.6 to 1.8 times the error. A few rows are multiplied by
-    /// [`few_rows`](decode_kernels::few_rows).
+    /// which in bf16 is 1.6 to 1.8 times the error. Qwen4 always divides the chosen experts' weights
+    /// by their sum.
     pub(crate) fn for_qwen4(mut self) -> Self {
+        debug_assert!(self.routing.norm_topk_prob);
         self.qwen4 = true;
         self
     }
@@ -653,12 +659,10 @@ impl SparseMoe {
     pub fn route(&self, xf: &Array) -> Result<(Array, Array)> {
         let k = self.routing.experts_per_tok.clamp(1, self.num_experts) as i32;
         let logits = project(&self.router, xf, self.qwen4)?; // [t, E]
-        let (normalize, factor) = match self.routing.norm_topk_prob {
-            true => (true, f32::MIN_POSITIVE),
-            false => (false, self.routing.routed_scaling_factor),
-        };
-        if let Some(routed) = decode_kernels::route_experts(&logits, k, normalize, factor)? {
-            return Ok(routed);
+        if self.qwen4 {
+            if let Some(routed) = decode_kernels::route_experts(&logits, k)? {
+                return Ok(routed);
+            }
         }
         let probs = softmax_axis(logits.as_dtype(Dtype::Float32)?, -1, true)?;
         // The k largest probabilities (unordered) sit in the first k positions of a partition.
@@ -739,8 +743,8 @@ impl SparseMoe {
             .map(|g| project(g, &xf, self.qwen4))
             .transpose()?;
         let joined = match &gate {
-            Some(gate) => decode_kernels::join_experts(&y, &weights, &shared, gate, self.qwen4)?,
-            None => None,
+            Some(gate) if self.qwen4 => decode_kernels::join_experts(&y, &weights, &shared, gate)?,
+            _ => None,
         };
         let out = match joined {
             Some(out) => out,
