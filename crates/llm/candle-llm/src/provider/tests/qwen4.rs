@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use super::super::*;
 use super::spec_at;
 use crate::decode::ConstraintMask;
-use core_llm_testkit::qwen4::{tensor_bytes, tensor_shapes, write_headers, TensorShapes};
+#[cfg(unix)]
+use core_llm_testkit::qwen4::{tensor_bytes, write_headers};
+use core_llm_testkit::qwen4::{tensor_shapes, TensorShapes};
 
 fn testdata(name: &str) -> std::path::PathBuf {
     std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/qwen4")).join(name)
@@ -689,6 +691,7 @@ fn the_tier_shapes_are_those_of_a_prepared_tier() {
     }
 }
 
+#[cfg(unix)]
 const GIB: f64 = (1u64 << 30) as f64;
 
 /// What a load of the published model is charged, tier by tier, from the headers of its files: the
@@ -750,6 +753,32 @@ fn the_published_model_is_charged_what_it_holds() {
         let refused = refused.err().unwrap().to_string();
         assert!(refused.contains("memory"), "{refused}");
     }
+}
+
+/// The config names the format a tier's blocks are priced in, so a tier whose config lost it is
+/// refused. The lookup table's blocks are not priced, so a dense model may have a table in blocks.
+#[cfg(unix)]
+#[test]
+fn a_tier_whose_config_does_not_name_its_blocks_is_refused() {
+    let dense: Value =
+        serde_json::from_slice(&std::fs::read(testdata("config.json")).unwrap()).unwrap();
+    let (tier, config) = tier_shapes(&dense, Quantize::Q4);
+    let dir = tempfile::tempdir().unwrap();
+    write_headers(dir.path(), &dense, &tier, 5_000_000_000);
+    refuse_undeclared_blocks(dir.path(), &config).unwrap();
+    let refused = refuse_undeclared_blocks(dir.path(), &dense).unwrap_err();
+    let refused = refused.to_string();
+    assert!(refused.contains("no quantization block"), "{refused}");
+
+    let mut with_table = tensor_shapes(&dense);
+    for (name, tensor) in tier {
+        if core_llm::qwen4::is_table_tensor(&name) {
+            with_table.insert(name, tensor);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write_headers(dir.path(), &dense, &with_table, 5_000_000_000);
+    refuse_undeclared_blocks(dir.path(), &dense).unwrap();
 }
 
 /// `text` as tokens that spell it: none of them is a control token, whatever it says.
