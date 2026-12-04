@@ -194,7 +194,14 @@ fn the_best_groups_are_selected_and_the_earliest_wins_a_tie() {
         (40, 12, 5),
         (4097, 512, 3),
         (9000, 2048, 1000),
+        // Whole pieces, in the first round of sorting and in the second.
+        (8191, 512, 900),
+        (8192, 512, 900),
+        (8193, 512, 900),
         (20_000, 512, 20_000),
+        (65_535, 512, 900),
+        (65_536, 512, 900),
+        (65_537, 512, 900),
     ] {
         // A fixed linear congruence: scores repeat about `groups / values` times.
         let rows = 4;
@@ -342,25 +349,36 @@ fn a_rolled_back_or_copied_cache_continues_exactly() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_rolled_back_or_copied_cache_continues_exactly");
 }
 
-/// A prompt longer than one piece, as tokens and as embeddings: the pieces run as forwards of their
-/// own would, which the divisions above compare with the reference.
+/// A prompt longer than two pieces, as tokens and as embeddings: the pieces run as forwards of their
+/// own would, which the divisions above compare with the reference. Every token is a group here, so
+/// the second piece ends on exactly two device sorts of groups, as a published model's prompt does
+/// at 32,768 tokens.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_long_prompt_runs_in_pieces() {
     let (_guard, device) = proof_device();
-    let model = tiny(&device, DType::F32);
-    let length = PREFILL_CHUNK + 301;
+    let weights = Weights::from_dir(fixtures().join("tiny"), &device).unwrap();
+    let mut config = tiny_config();
+    let sparse = &mut config.qwen4.as_mut().unwrap().sparse_attention;
+    sparse.group_size = 1;
+    assert_eq!(2 * PREFILL_CHUNK, 2 * SORT_WIDTH);
+    let prefix = "model.language_model";
+    let model = Qwen35Model::from_weights_dtype(&weights, prefix, config, None, DType::F32);
+    let model = model.unwrap();
+    let length = 2 * PREFILL_CHUNK + 301;
     let tokens: Vec<u32> = (0..length as u32).map(|i| (i * i + 7 * i) % 249).collect();
     let pieces = run(
         &model,
         &mut model.new_cache(),
         &tokens,
-        &[PREFILL_CHUNK, 301],
+        &[PREFILL_CHUNK, PREFILL_CHUNK, 301],
     );
     let pieces = pieces
         .narrow(1, length - 301, 301)
         .unwrap()
         .squeeze(0)
+        .unwrap()
+        .to_device(&Device::Cpu)
         .unwrap();
     let last = |logits: Tensor| gap(&logits.narrow(1, length - 301, 301).unwrap(), &pieces);
     let whole = run(&model, &mut model.new_cache(), &tokens, &[length]);
