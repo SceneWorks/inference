@@ -146,8 +146,10 @@ impl Drop for Part<'_> {
 
 /// A failed wait is the device's next error to report, not this measurement's.
 fn drain(timing: StepTiming, device: &Device) {
+    use candle_layers::exec_policy::CandleExecPolicy;
+    use candle_layers::gen_core::exec_policy::ExecPolicy;
     if timing == StepTiming::Device {
-        let _ = device.synchronize();
+        let _ = ExecPolicy::synchronize(&CandleExecPolicy::new(device.clone()));
     }
 }
 
