@@ -1242,10 +1242,10 @@ impl LlamaProvider {
         // Structured-output constraint: build a JSON mask over the cached decode table.
         let constraint_starts_in_reasoning =
             self.descriptor.capabilities.supports_thinking && prompt_opens_thinking(&prompt);
-        let mut json_mask = match &req.constraint {
-            Some(constraint) => Some(self.json_mask(constraint, constraint_starts_in_reasoning)),
-            None => None,
-        };
+        let mut json_mask = req
+            .constraint
+            .as_ref()
+            .map(|constraint| self.json_mask(constraint, constraint_starts_in_reasoning));
 
         let stop_matcher = StopMatcher::new(req.stop.iter().cloned());
         let stop_active = !stop_matcher.is_empty();

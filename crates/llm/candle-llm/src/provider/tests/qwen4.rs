@@ -452,7 +452,7 @@ fn snapshot_with_a_table_larger_than_any_memory() -> tempfile::TempDir {
 fn a_lookup_table_is_never_loaded() {
     let (small, huge) = (snapshot(), snapshot_with_a_table_larger_than_any_memory());
     let held = |dir: &std::path::Path| {
-        let census = load(dir).load_record().census.clone().unwrap();
+        let census = load(dir).load_record().census.unwrap();
         format!("{census:?}")
     };
     assert_eq!(held(small.path()), held(huge.path()));
@@ -616,7 +616,7 @@ fn a_quantized_load_decodes_like_the_dense_one() {
     let tokens = [[72u32, 69, 76, 76, 79, 12, 34, 56, 78, 90, 11]];
     let run = |quantize| {
         let provider = LlamaProvider::load(&spec_at(dir.path(), quantize)).unwrap();
-        let census = provider.load_record().census.clone().unwrap().projections;
+        let census = provider.load_record().census.unwrap().projections;
         if quantize.is_some() {
             // Three small matrices around each of the 16 blocks and two behind the last, two
             // attention indexes, the lookup's two, and the recurrent layers' `a` and `b`.
