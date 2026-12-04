@@ -295,6 +295,27 @@ pub(super) fn stored_block_window_bytes(tensors: &SnapshotTensors) -> Option<u64
     held.into_values().max().unwrap_or(0).checked_mul(2)
 }
 
+/// Refuse the snapshot in `dir` if it stores GGML blocks and its `config` does not say so: what the
+/// blocks take on the device is priced from the format the config names. The rows of a Qwen4 lookup
+/// table stay in their files and are not priced.
+pub(super) fn refuse_undeclared_blocks(dir: &Path, config: &Value) -> CoreResult<()> {
+    let decoder = PricedDecoder::from_config(Some(config));
+    if decoder.is_packed() || decoder.format(None).is_some() {
+        return Ok(());
+    }
+    let tensors = snapshot_tensor_headers(dir)?;
+    let blocks = tensors
+        .iter()
+        .filter(|(name, t)| is_stored_block(t) && !core_llm::qwen4::is_table_tensor(name));
+    match blocks.map(|(name, _)| name).min() {
+        None => Ok(()),
+        Some(name) => Err(CoreError::Load(format!(
+            "`{name}` is stored as GGML blocks, but config.json has no quantization block with \
+             `bits` 4 or 8 and `storage: \"ggml\"`"
+        ))),
+    }
+}
+
 fn is_stored_block(tensor: &TensorHeader) -> bool {
     crate::primitives::quant::ggml_block_storage(tensor.dtype == "U8", &tensor.shape).is_some()
 }

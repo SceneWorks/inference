@@ -7,7 +7,7 @@
 //! (`AP13 class (a)`).
 
 use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
-use candle_core::{DType, Device, Tensor};
+use candle_core::{DType, Device, Tensor, D};
 use candle_nn::{Linear, Module};
 use candle_quant_kernels::{nvfp4_shape_refusal, Nvfp4Context, Nvfp4Weight};
 use thiserror::Error;
@@ -1042,6 +1042,13 @@ impl QuantizedLinear {
     /// Forward pass: `x @ dequant(weight)ᵀ (+ bias)`. The quantized matmul runs in f32; the result is
     /// cast back to `x`'s dtype so it composes with a bf16 decoder.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if x.rank() > 3 && matches!(self.inner, QuantizedWeight::Matmul(_)) {
+            // Candle's CUDA product takes one leading dimension or two.
+            let (rows, mut dims) = (x.flatten_to(D::Minus2)?, x.dims().to_vec());
+            dims.pop();
+            dims.push(self.dims().0);
+            return Ok(self.forward(&rows)?.reshape(dims)?);
+        }
         let y = match &self.inner {
             QuantizedWeight::Matmul(inner) if native_mmvq(inner, x) => {
                 // CUDA MMVQ quantizes a bf16/f16 activation and writes a bf16/f16 result with the
@@ -2307,6 +2314,33 @@ mod tests {
                 assert_eq!(blocks(part), blocks(&alone.unwrap()), "{dtype:?} {i}");
             }
             assert!(matrix.narrow_rows(5, 2).is_err());
+        }
+    }
+
+    /// The CUDA product refuses a fourth dimension, the CPU one takes it. The CPU one refuses a view
+    /// that is not contiguous, so it answers here only if it was given rows.
+    #[test]
+    fn a_quantized_product_is_given_rows_whatever_the_rank() {
+        let device = Device::Cpu;
+        let wave = |shape: &[usize]| {
+            let n = shape.iter().product::<usize>();
+            let values: Vec<f32> = (0..n).map(|i| (i as f32 * 0.7).sin()).collect();
+            Tensor::from_vec(values, shape, &device).unwrap()
+        };
+        let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        for (dtype, bias) in [(GgmlDType::Q8_0, None), (GgmlDType::Q4_0, Some(wave(&[5])))] {
+            let linear = QuantizedLinear::quantize(&wave(&[5, 64]), dtype, bias).unwrap();
+            let view = wave(&[2, 4, 3, 64]).transpose(1, 2).unwrap();
+            assert!(!view.is_contiguous());
+            let rows = view.contiguous().unwrap().reshape((24, 64)).unwrap();
+            let expected = flat(&linear.forward(&rows).unwrap());
+            let out = linear.forward(&view).unwrap();
+            assert_eq!(out.dims(), [2, 3, 4, 5]);
+            assert_eq!(flat(&out), expected);
+            let out = rows.reshape((2, 1, 3, 4, 64)).unwrap();
+            let out = linear.forward(&out).unwrap();
+            assert_eq!(out.dims(), [2, 1, 3, 4, 5]);
+            assert_eq!(flat(&out), expected);
         }
     }
 
