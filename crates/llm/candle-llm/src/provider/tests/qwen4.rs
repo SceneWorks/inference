@@ -454,7 +454,9 @@ fn a_prepared_tier_stores_every_part_at_its_own_width() {
         assert_eq!(report.num_tensors, before.len());
         assert!(after.keys().eq(before.keys()));
         let index = read_json(&out, "model.safetensors.index.json").unwrap();
-        assert_eq!(index["weight_map"].as_object().unwrap().len(), after.len());
+        let indexed = index["weight_map"].as_object().unwrap();
+        assert_eq!(indexed.len(), after.len());
+        assert!(indexed.keys().is_sorted());
 
         // The bytes of one block, for a tensor stored in blocks.
         let width = |name: &str| {

@@ -76,6 +76,17 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(document, {"model": path, "snapshot": path})
             self.assertEqual(len(scenario["conversations"]), 1)
 
+    def test_a_tier_is_prepared_from_a_whole_repository_only(self):
+        pin = f"hub:a/b@{'0' * 40}"
+        self.assertEqual(plan({"model": pin, "prepare": "q4", "mac_runner": "cv-validation"})[0]["prepare"], "q4")
+        with self.assertRaisesRegex(acceptance.RequestError, "mac_runner"):
+            plan({"mac_runner": "cv-validaton"})
+        self.assertEqual(plan({"prepare": "q8"})[0]["model"], acceptance.OFFICIAL)
+        for request in ({"prepare": "bf16"}, {"prepare": "q4", "model": "/tiers"},
+                        {"prepare": "q4", "model": pin + "/q4"}, {"prepare": "q4", "reference_run": 1}):
+            with self.subTest(request=request), self.assertRaises(acceptance.RequestError):
+                plan(request)
+
     def test_a_scenario_file_is_played_after_the_chosen_conversations(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root).resolve()
@@ -199,6 +210,23 @@ class CheckTests(unittest.TestCase):
             self.assertIsNone(acceptance.read_json(output / "summary.json")["memory"])
             self.assertIn("PASS", (output / "summary.md").read_text(encoding="utf-8"))
 
+    def test_a_missing_reading_fails_a_run_on_a_device(self):
+        runs = {"device": {**RUN, "device": {"index": 0}},
+                "guard": {**RUN, "guard": {"max_process_lifetime_max_bytes": 90}}}
+        for name, run in runs.items():
+            self.assertTrue(acceptance.check(good_record(), run)["passed"], name)
+            for key in ("device_bytes_before_load", "device_bytes_after_load", "device_bytes_load_peak",
+                        "memory_before_bytes", "peak_memory_bytes"):
+                record = good_record()
+                where = record if key in record else record["conversations"][1]["replies"][1]["sample"]
+                where[key] = None
+                with self.subTest(run=name, reading=key):
+                    failed = [c for c in acceptance.check(record, run)["checks"] if not c["passed"]]
+                    self.assertEqual([c["check"] for c in failed], ["memory: every reading was taken"])
+                    self.assertIn(key, failed[0]["observed"][0])
+        failed = [c for c in acceptance.check(good_record(), {**RUN, "guard": None})["checks"] if not c["passed"]]
+        self.assertEqual([c["observed"] for c in failed], [["guard"]])
+
 
 class MlxTests(unittest.TestCase):
     """`run-mlx` with a stand-in for the Rust binary and the guard it runs under."""
@@ -219,7 +247,7 @@ class MlxTests(unittest.TestCase):
             with mock.patch.object(acceptance.subprocess, "run", guarded), \
                     mock.patch.object(acceptance, "snapshot_bytes", return_value=RUN), \
                     mock.patch.dict("os.environ", clear=True), mock.patch("sys.stdout"):
-                passed = acceptance.run_mlx(output, Path("binary"), 90)
+                passed = acceptance.run_mlx(output, output, Path("binary"), 90)
             summary = output / "summary.json"
             return passed, commands[0], acceptance.read_json(summary) if summary.is_file() else None
 
@@ -254,6 +282,49 @@ class MlxTests(unittest.TestCase):
     def test_a_process_that_held_the_table_fails(self):
         passed, _, _ = self.run_mlx({}, f"GUARD_SUMMARY exit=0 max_process_lifetime_max_bytes={SHARDS}")
         self.assertFalse(passed)
+
+
+    def test_a_small_table_is_not_judged_by_the_process_footprint(self):
+        """A q4 table is smaller than the buffers MLX keeps, so only what MLX holds can show it."""
+        record = good_record()
+        run = {"weight_bytes": WEIGHTS, "shard_bytes": WEIGHTS + 11 * GIB,
+               "guard": {"max_process_lifetime_max_bytes": WEIGHTS + 16 * GIB}}
+        self.assertTrue(acceptance.check(record, run)["passed"])
+        for conversation in record["conversations"]:
+            for entry in conversation["replies"]:
+                entry["sample"]["memory_before_bytes"] += 11 * GIB
+        failed = [c["check"] for c in acceptance.check(record, run)["checks"] if not c["passed"]]
+        self.assertEqual(failed, ["memory: after a request, the model holds its weights and not the n-gram table"])
+
+
+class PreparedTierTests(unittest.TestCase):
+    def test_the_tier_is_what_runs_and_is_deleted_whatever_happens(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output, scratch = Path(folder, "output"), Path(folder, "scratch")
+            output.mkdir()
+            (output / "config.json").write_text("{}", encoding="utf-8")
+            document = {"snapshot": str(output), "prepare": "q4"}
+            acceptance.write_json(output / "plan.json", document)
+            commands = []
+
+            def prepare(command, check):
+                commands.append(command)
+                Path(command[-2]).mkdir()
+            with mock.patch.object(acceptance.subprocess, "run", prepare), mock.patch("sys.stdout"), \
+                    mock.patch.object(acceptance.sys, "platform", "win32"), \
+                    mock.patch.object(acceptance, "headroom") as headroom:
+                with self.assertRaises(ZeroDivisionError):
+                    with acceptance.snapshot_to_run(output, Path("preparer"), scratch) as snapshot:
+                        self.assertTrue(snapshot.is_dir())
+                        self.assertEqual(commands, [["preparer", str(output), str(snapshot), "q4"]])
+                        raise ZeroDivisionError
+                self.assertFalse(snapshot.exists())
+                headroom.assert_called_once_with(scratch, 34)
+                del document["prepare"]
+                acceptance.write_json(output / "plan.json", document)
+                with acceptance.snapshot_to_run(output, Path("preparer"), scratch) as snapshot:
+                    self.assertEqual(snapshot, output)
+            self.assertEqual(len(commands), 1)
 
 
 class ReferenceTests(unittest.TestCase):
@@ -338,6 +409,21 @@ class ReferenceTests(unittest.TestCase):
                         {"reference_run": 1, "model": f"hub:a/b@{'0' * 40}"}):
             with self.assertRaises(acceptance.RequestError):
                 plan(request)
+
+    def test_a_reference_is_recorded_of_the_official_describe_request_only(self):
+        def record(request):
+            with tempfile.TemporaryDirectory() as folder:
+                output = Path(folder)
+                document, scenario = plan(request)
+                acceptance.write_json(output / "plan.json", document)
+                acceptance.write_json(output / "scenario.json", scenario)
+                return acceptance.run_reference(output, 1, 1)
+        with mock.patch.object(acceptance, "snapshot_of", side_effect=InterruptedError):
+            for request in ({"model": f"hub:a/b@{'0' * 40}"}, {"prepare": "q4"}, {"conversations": ["chat"]}):
+                with self.subTest(request=request), self.assertRaisesRegex(acceptance.RequestError, "official bf16"):
+                    record(request)
+            with self.assertRaises(InterruptedError):  # goes on to the snapshot
+                record({"conversations": ["describe"]})
 
     def test_the_device_needs_room_for_the_weights_without_the_table_and_the_mtp_head(self):
         header = {"__metadata__": {}, "a": {"data_offsets": [0, 10]}, "mtp.b": {"data_offsets": [10, 30]},

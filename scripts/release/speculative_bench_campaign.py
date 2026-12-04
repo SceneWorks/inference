@@ -827,7 +827,7 @@ def loaded_bytes(path: str) -> int:
     total = sum(
         _tensor_bytes(info)
         for file in root.glob("*.safetensors")
-        for name, info in _safetensors_header(file)[1].items()
+        for name, info in safetensors_header(file)[1].items()
         if name != "__metadata__" and ".ngram_embedding." not in name
     )
     if not total:
@@ -857,7 +857,7 @@ def _is_mtp(key: str) -> bool:
     return key.startswith("mtp.")
 
 
-def _safetensors_header(path: Path) -> tuple[int, dict[str, Any]]:
+def safetensors_header(path: Path) -> tuple[int, dict[str, Any]]:
     """The byte offset a safetensors file's data starts at, and its header."""
     with path.open("rb") as source:
         length = int.from_bytes(source.read(8), "little")
@@ -878,7 +878,7 @@ def _tensor_bytes(info: dict[str, Any]) -> int:
 def _write_safetensors_without(source: Path, target: Path, drop) -> dict[str, int]:
     """Write ``source`` to ``target`` without the tensors ``drop`` names, the kept tensors' bytes
     unchanged and packed in their stored order; returns each dropped tensor's byte size."""
-    start, header = _safetensors_header(source)
+    start, header = safetensors_header(source)
     metadata = header.pop("__metadata__", None)
     dropped = {k: _tensor_bytes(v) for k, v in header.items() if drop(k)}
     kept = sorted(
@@ -971,7 +971,7 @@ def prepare_without_mtp(source: str, destination: str) -> bool:
                 target.write_text(_config_without_mtp(file.read_text(encoding="utf-8")), encoding="utf-8")
             except ValueError as error:
                 raise CampaignError(f"{file}: {error}") from error
-        elif file.suffix == ".safetensors" and any(map(_is_mtp, _safetensors_header(file)[1])):
+        elif file.suffix == ".safetensors" and any(map(_is_mtp, safetensors_header(file)[1])):
             dropped.update(_write_safetensors_without(file, target, _is_mtp))
         else:
             _link_or_copy(file, target)
