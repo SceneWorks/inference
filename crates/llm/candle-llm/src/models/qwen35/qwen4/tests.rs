@@ -114,9 +114,10 @@ fn tiny_logits_match_transformers_in_every_division_of_the_prompt() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::tiny_logits_match_transformers_in_every_division_of_the_prompt");
 }
 
-/// The compute type of a GPU: transformers' own bf16 logits are 0.01 (`text`) and 0.024 (`long`)
-/// from its f32 ones on average, and a lookup that added nothing moves them by 0.35. The CPU has no
-/// bf16 matrix product, so there f16 stands in and every mix of types runs.
+/// The compute type of a GPU. In bf16 on the CPU (with a widened matrix product) the logits were
+/// 0.014 (`text`) and 0.022 (`long`) from the f32 reference on average, and transformers' own bf16
+/// is 0.011 and 0.024 from it; a lookup that adds nothing moves them by 0.35. The CPU has no bf16
+/// matrix product of its own, so there f16 stands in and every mix of types runs.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn half_precision_logits_stay_near_the_reference() {
@@ -140,7 +141,7 @@ fn half_precision_logits_stay_near_the_reference() {
         let mean = differences(&logits, &reference[&format!("{case}.logits")]);
         let mean: f32 = mean.mean_all().unwrap().to_scalar().unwrap();
         println!("{case} {dtype:?} {sizes:?}: {mean:e} on average");
-        assert!(mean < 0.06, "{case}, {sizes:?}: {mean}");
+        assert!(mean < 0.045, "{case}, {sizes:?}: {mean}");
     }
 
     #[cfg(feature = "model-inference-proof")]
