@@ -133,9 +133,8 @@ unsafe extern "C" fn commit(buffer: Id, selector: Selector) {
     }
 }
 
-/// Start counting, and return the bytes the GPU can keep resident at once. Call it once, before
-/// another thread uses Metal.
-pub fn count() -> Result<usize, String> {
+/// Start counting. Call it once, before another thread uses Metal.
+pub fn count() -> Result<(), String> {
     // SAFETY: the messages and their types are those of `MTLDevice`, `MTLCommandQueue` and
     // `MTLCommandBuffer`. Each replacement has the type of the method it replaces, and the original
     // is stored before any kernel runs.
@@ -174,11 +173,10 @@ pub fn count() -> Result<usize, String> {
             original.store(method_setImplementation(method, replacement), Relaxed);
         }
         ask::<()>(encoder, c"endEncoding");
-        let resident = ask(device, c"recommendedMaxWorkingSetSize");
         objc_release(queue);
         objc_release(device);
         objc_autoreleasePoolPop(pool);
-        Ok(resident)
+        Ok(())
     }
 }
 
