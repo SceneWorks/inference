@@ -4115,6 +4115,16 @@ impl Qwen35Model {
                 .filter_map(|c| c.paged_kv.as_mut())
                 .collect();
             if !paged.is_empty() {
+                if !paged
+                    .windows(2)
+                    .all(|w| Rc::ptr_eq(w[0].pool(), w[1].pool()))
+                {
+                    return Err(Error::Config(
+                        "Qwen35Model::decode_logits_per_seq requires all paged caches to share \
+                         one BlockPool"
+                            .into(),
+                    ));
+                }
                 let nkv = self.cfg.num_kv_heads.max(0) as usize;
                 let hd = self.cfg.head_dim.max(0) as usize;
                 paged[0].ensure_pool_store(nkv, hd, self.dtype, &self.device)?;

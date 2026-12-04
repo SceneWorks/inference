@@ -2217,10 +2217,16 @@ pub(crate) fn select_qwen35_batch_concurrency(
     1
 }
 
-fn core_to_candle_error(error: CoreError) -> crate::Error {
+fn clone_core_error(error: &CoreError) -> CoreError {
     match error {
-        CoreError::Canceled => crate::Error::Canceled,
-        other => crate::Error::Msg(other.to_string()),
+        CoreError::Backend(e) => CoreError::Msg(format!("backend error: {e}")),
+        CoreError::Load(s) => CoreError::Load(s.clone()),
+        CoreError::InvalidRequest(s) => CoreError::InvalidRequest(s.clone()),
+        CoreError::RequestResourceExhausted(r) => CoreError::RequestResourceExhausted(*r),
+        CoreError::Unsupported(s) => CoreError::Unsupported(s.clone()),
+        CoreError::Canceled => CoreError::Canceled,
+        CoreError::Io(e) => CoreError::Io(std::io::Error::new(e.kind(), e.to_string())),
+        CoreError::Msg(s) => CoreError::Msg(s.clone()),
     }
 }
 
@@ -2738,13 +2744,8 @@ impl LlamaProvider {
         let available = match request_available_memory(self.model.device()) {
             Ok(bytes) => bytes,
             Err(error) => {
-                let message = error.to_string();
-                let mut first = Some(error);
                 for p in &prepared {
-                    let err = first
-                        .take()
-                        .unwrap_or_else(|| CoreError::InvalidRequest(message.clone()));
-                    results.push((p.orig_index, Err(err)));
+                    results.push((p.orig_index, Err(clone_core_error(&error))));
                 }
                 return results;
             }
@@ -2839,19 +2840,21 @@ impl LlamaProvider {
                     Box::new(move |m, pool| {
                         let mm = self
                             .prepare_multimodal(&prompt_ids, orig_messages)
-                            .map_err(core_to_candle_error)?;
+                            .map_err(crate::decode::continuous::HybridPrefillError::Core)?;
                         validate_context_window(max_context, mm.expanded_ids.len(), max_new_tokens)
-                            .map_err(core_to_candle_error)?;
+                            .map_err(crate::decode::continuous::HybridPrefillError::Core)?;
                         let mut cache = m.new_paged_cache(pool.clone());
                         let (t, h, w, delta) = &mm.positions;
                         let pos = [t.as_slice(), h.as_slice(), w.as_slice()];
-                        let logits = m.decode_logits_from_embeds_deepstack(
-                            &mm.embeds,
-                            pos,
-                            &mut cache,
-                            &mm.visual_pos_mask,
-                            &mm.deepstack,
-                        )?;
+                        let logits = m
+                            .decode_logits_from_embeds_deepstack(
+                                &mm.embeds,
+                                pos,
+                                &mut cache,
+                                &mm.visual_pos_mask,
+                                &mm.deepstack,
+                            )
+                            .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
                         Ok(crate::decode::continuous::PrefilledHybridSlot {
                             cache,
                             logits,
@@ -2862,8 +2865,11 @@ impl LlamaProvider {
                 } else {
                     Box::new(move |m, pool| {
                         let mut cache = m.new_paged_cache(pool.clone());
-                        let logits =
-                            m.decode_logits(&input_ids(&prompt_ids, m.device())?, &mut cache, 0)?;
+                        let ids = input_ids(&prompt_ids, m.device())
+                            .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                        let logits = m
+                            .decode_logits(&ids, &mut cache, 0)
+                            .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
                         Ok(crate::decode::continuous::PrefilledHybridSlot {
                             cache,
                             logits,
@@ -2880,6 +2886,7 @@ impl LlamaProvider {
                         max_new_tokens: req.max_new_tokens as usize,
                         stop_tokens: self.stop_tokens.clone(),
                     },
+                    prompt_len: p.admitted_prompt,
                     cancel: req.cancel.clone(),
                     constraint: mask_opt
                         .as_mut()
@@ -2914,13 +2921,9 @@ impl LlamaProvider {
         let outputs = match outputs {
             Ok(outputs) => outputs,
             Err(error) => {
-                let message = error.to_string();
-                let mut error = Some(to_core(error));
+                let core = to_core(error);
                 for p in &prepared {
-                    let err = error
-                        .take()
-                        .unwrap_or_else(|| CoreError::Msg(message.clone()));
-                    results.push((p.orig_index, Err(err)));
+                    results.push((p.orig_index, Err(clone_core_error(&core))));
                 }
                 return results;
             }
@@ -2933,11 +2936,22 @@ impl LlamaProvider {
             reason: nvfp4.cublaslt_reason.map(str::to_string),
         };
 
-        for ((p, (pipeline, halt)), out) in prepared
+        for ((p, (pipeline, halt)), slot_res) in prepared
             .iter()
             .zip(pipelines.into_iter().zip(&halts))
             .zip(outputs)
         {
+            let out = match slot_res {
+                Ok(out) => out,
+                Err(crate::decode::continuous::HybridPrefillError::Core(error)) => {
+                    results.push((p.orig_index, Err(error)));
+                    continue;
+                }
+                Err(crate::decode::continuous::HybridPrefillError::Backend(error)) => {
+                    results.push((p.orig_index, Err(to_core(error))));
+                    continue;
+                }
+            };
             let req = &reqs[p.orig_index];
             let stop_active = !req.stop.is_empty();
             let tools_active = self.descriptor.capabilities.supports_tools && !req.tools.is_empty();

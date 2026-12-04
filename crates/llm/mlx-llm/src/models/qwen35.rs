@@ -2735,6 +2735,11 @@ impl Qwen35Model {
             ));
         }
         let sh = input_ids.shape();
+        if sh.len() != 2 || sh[0] <= 0 || sh[1] <= 0 {
+            return Err(Error::Msg(format!(
+                "decode_logits_per_seq: expected non-empty [b, s], got {sh:?}"
+            )));
+        }
         let (b, s) = (sh[0], sh[1]);
         if caches.len() != b as usize {
             return Err(Error::Msg(format!(

@@ -204,13 +204,22 @@ pub(crate) struct PrefilledHybridSlot {
     pub position_delta: i32,
 }
 
-pub(crate) type HybridPrefillFn<'a> =
-    Box<dyn FnOnce(&Qwen35Model) -> Result<PrefilledHybridSlot> + 'a>;
+pub(crate) enum HybridPrefillError {
+    Backend(Error),
+    Core(core_llm::Error),
+}
+
+pub(crate) type HybridPrefillFn<'a> = Box<
+    dyn FnOnce(&Qwen35Model) -> std::result::Result<PrefilledHybridSlot, HybridPrefillError> + 'a,
+>;
 
 /// One request slot scheduled into [`generate_continuous_qwen35_slots`]. Prefill is deferred until
 /// slot admission so at most one slot's vision/prefill workspace is live at a time.
 pub(crate) struct HybridContinuousSlot<'a> {
     pub request: BatchRequest,
+    /// Admitted prompt length (expanded multimodal token count when known) used if the slot
+    /// retires before `prefill` executes (`max_new_tokens == 0` or pre-admission cancel).
+    pub prompt_len: usize,
     pub cancel: CancelFlag,
     pub constraint: Option<&'a mut dyn ConstraintMask>,
     pub should_stop: Option<&'a dyn Fn() -> bool>,
@@ -1005,14 +1014,18 @@ pub fn generate_continuous_qwen35(
         .iter()
         .map(|r| {
             let prompt_ids = r.prompt_ids.clone();
+            let prompt_len = prompt_ids.len();
             HybridContinuousSlot {
                 request: r.clone(),
+                prompt_len,
                 cancel: CancelFlag::new(),
                 constraint: None,
                 should_stop: None,
                 prefill: Box::new(move |m| {
                     let mut cache = m.new_cache();
-                    let logits = m.decode_logits(&input_ids(&prompt_ids), &mut cache, 0)?;
+                    let logits = m
+                        .decode_logits(&input_ids(&prompt_ids), &mut cache, 0)
+                        .map_err(HybridPrefillError::Backend)?;
                     Ok(PrefilledHybridSlot {
                         cache,
                         logits,
@@ -1023,23 +1036,27 @@ pub fn generate_continuous_qwen35(
             }
         })
         .collect();
-    Ok(
-        generate_continuous_qwen35_slots(model, slots, config, cancel, on_event)?
-            .into_iter()
-            .map(|o| o.output)
-            .collect(),
-    )
+    generate_continuous_qwen35_slots(model, slots, config, cancel, on_event)?
+        .into_iter()
+        .map(|slot_res| match slot_res {
+            Ok(o) => Ok(o.output),
+            Err(HybridPrefillError::Backend(err)) => Err(err),
+            Err(HybridPrefillError::Core(err)) => Err(Error::Msg(err.to_string())),
+        })
+        .collect()
 }
 
 /// Provider continuous entry point for hybrid [`Qwen35Model`] supporting lazy per-slot multimodal
 /// prefill, independent per-slot constraints, stop-string predicates, and per-slot cancellation.
+/// Per-slot deferred prefill failures are isolated in the returned `Vec` so already-completed and
+/// healthy active slots finish cleanly.
 pub(crate) fn generate_continuous_qwen35_slots<'a>(
     model: &Qwen35Model,
     slots: Vec<HybridContinuousSlot<'a>>,
     config: &ContinuousConfig,
     cancel: &CancelFlag,
     on_event: &mut dyn FnMut(usize, StreamEvent),
-) -> Result<Vec<HybridContinuousOutput>> {
+) -> Result<Vec<std::result::Result<HybridContinuousOutput, HybridPrefillError>>> {
     if !model.is_continuous_capable() {
         return Err(Error::Unsupported(
             "generate_continuous_qwen35 requires a continuous-capable Qwen35Model".into(),
@@ -1048,7 +1065,7 @@ pub(crate) fn generate_continuous_qwen35_slots<'a>(
     let requests: Vec<BatchRequest> = slots.iter().map(|s| s.request.clone()).collect();
     validate_continuous_args(&requests, config, cancel)?;
 
-    let prompt_lens = slots.iter().map(|s| s.request.prompt_ids.len()).collect();
+    let prompt_lens = slots.iter().map(|s| s.prompt_len).collect();
     let cancels = slots.iter().map(|s| s.cancel.clone()).collect();
     let n = slots.len();
     let mut driver = Qwen35Driver {
@@ -1059,6 +1076,7 @@ pub(crate) fn generate_continuous_qwen35_slots<'a>(
         prompt_lens,
         prefill_forwards: vec![0; n],
         decode_steps: vec![0; n],
+        slot_errors: (0..n).map(|_| None).collect(),
         exactness: config.exactness,
     };
     let (sched, seq_ids) =
@@ -1067,16 +1085,21 @@ pub(crate) fn generate_continuous_qwen35_slots<'a>(
     Ok(seq_ids
         .iter()
         .enumerate()
-        .map(|(ri, &seq)| HybridContinuousOutput {
-            output: generation_output(&sched, seq),
-            resolved_seed: driver.resolved_seeds[ri].or_else(|| {
-                (sched.finish_reason(seq) == Some(CoreFinish::Length))
-                    .then(|| requests[ri].seed.unwrap_or_else(default_seed))
-            }),
-            prompt_len: driver.prompt_lens[ri],
-            target_forwards: driver.prefill_forwards[ri] + driver.decode_steps[ri],
-            prefill_forwards: driver.prefill_forwards[ri],
-            decode_steps: driver.decode_steps[ri],
+        .map(|(ri, &seq)| {
+            if let Some(err) = driver.slot_errors[ri].take() {
+                return Err(err);
+            }
+            Ok(HybridContinuousOutput {
+                output: generation_output(&sched, seq),
+                resolved_seed: driver.resolved_seeds[ri].or_else(|| {
+                    (sched.finish_reason(seq) == Some(CoreFinish::Length))
+                        .then(|| requests[ri].seed.unwrap_or_else(default_seed))
+                }),
+                prompt_len: driver.prompt_lens[ri],
+                target_forwards: driver.prefill_forwards[ri] + driver.decode_steps[ri],
+                prefill_forwards: driver.prefill_forwards[ri],
+                decode_steps: driver.decode_steps[ri],
+            })
         })
         .collect())
 }
@@ -1089,6 +1112,7 @@ struct Qwen35Driver<'m, 'a> {
     prompt_lens: Vec<usize>,
     prefill_forwards: Vec<u64>,
     decode_steps: Vec<u64>,
+    slot_errors: Vec<Option<HybridPrefillError>>,
     exactness: BatchExactness,
 }
 
@@ -1108,13 +1132,24 @@ impl<'a> ContinuousDriver<'a> for Qwen35Driver<'_, 'a> {
     ) -> PreparedLane<'a, Qwen35Cache, Array> {
         let slot = self.slots[ri].take().expect("slot admitted once");
         core_llm::report_generation_phase_for(ri, Some(core_llm::GenerationPhase::Prefilling));
-        let prefilled = (slot.prefill)(self.model)?;
+        let prefilled = match (slot.prefill)(self.model) {
+            Ok(prefilled) => prefilled,
+            Err(err) => {
+                core_llm::report_generation_phase_for(ri, None);
+                self.slot_errors[ri] = Some(err);
+                return Ok(None);
+            }
+        };
         // Materialize prefill logits + DeltaNet live slices now so large prefill conv traces are
         // released before another slot prefills.
         {
             let mut to_eval = vec![&prefilled.logits];
             prefilled.cache.push_live_delta_arrays(&mut to_eval);
-            MlxExecPolicy::new().materialize_all(to_eval)?;
+            if let Err(err) = MlxExecPolicy::new().materialize_all(to_eval) {
+                core_llm::report_generation_phase_for(ri, None);
+                self.slot_errors[ri] = Some(HybridPrefillError::Backend(err.into()));
+                return Ok(None);
+            }
         }
         let seed = slot.request.seed.unwrap_or_else(default_seed);
         let prompt_len = prefilled.history.len();
