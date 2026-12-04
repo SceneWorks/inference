@@ -54,16 +54,21 @@ pub(crate) fn read_safetensors_header(
 /// Bytes of the checkpoint file `path` that a weight load reads: all of it but the rows of a Qwen4
 /// lookup table, which stay in the file.
 pub(crate) fn loaded_file_bytes(path: &Path) -> std::io::Result<u64> {
-    let table: u64 = safetensors_header(path)
+    file_bytes_without(path, core_llm::qwen4::is_table_tensor)
+}
+
+/// Bytes of the checkpoint file `path` but for the tensors `skip` names.
+fn file_bytes_without(path: &Path, skip: impl Fn(&str) -> bool) -> std::io::Result<u64> {
+    let skipped: u64 = safetensors_header(path)
         .into_iter()
         .flatten()
-        .filter(|(name, _)| core_llm::qwen4::is_table_tensor(name))
+        .filter(|(name, _)| skip(name))
         .filter_map(|(_, entry)| {
             let offsets = &entry["data_offsets"];
             offsets[1].as_u64()?.checked_sub(offsets[0].as_u64()?)
         })
         .sum();
-    Ok(path.metadata()?.len().saturating_sub(table))
+    Ok(path.metadata()?.len().saturating_sub(skipped))
 }
 
 /// Whether `config` is a Qwen4 snapshot's.
@@ -71,12 +76,28 @@ pub(crate) fn is_qwen4(config: &Value) -> bool {
     matches!(Qwen4Moe::from_config(config), Ok(Some(_)))
 }
 
+/// Whether a snapshot's tensor belongs to its native MTP head.
+pub(super) fn is_mtp_tensor(name: &str) -> bool {
+    name.starts_with("mtp.")
+}
+
+/// What the native MTP head of the Qwen4 snapshot in `dir` settles to, from its config and its
+/// files' headers: a head that will not run is neither priced nor read.
+pub(super) fn qwen4_native_mtp(dir: &Path, qwen4: &Qwen4Moe) -> CoreResult<core_llm::NativeMtp> {
+    let (layers, dedicated) = qwen4
+        .mtp
+        .map_or((0, false), |mtp| (mtp.layers, mtp.dedicated_embeddings));
+    let stored = snapshot_tensor_headers(dir)?;
+    core_llm::native_mtp_plan(layers, dedicated, stored.keys().any(|n| is_mtp_tensor(n)))
+}
+
 /// [`core_llm::checkpoint_payload_bytes`] and [`core_llm::checkpoint_staging_bytes`] of a Qwen4
-/// snapshot, without its lookup table ([`loaded_file_bytes`]).
-pub(super) fn qwen4_checkpoint_bytes(dir: &Path) -> CoreResult<(u64, u64)> {
+/// snapshot, without its lookup table, and without its MTP head unless `head`.
+pub(super) fn qwen4_checkpoint_bytes(dir: &Path, head: bool) -> CoreResult<(u64, u64)> {
+    let skip = |name: &str| core_llm::qwen4::is_table_tensor(name) || !head && is_mtp_tensor(name);
     let mut bytes = (0u64, 0u64);
     for shard in snapshot_shards(dir)? {
-        let read = loaded_file_bytes(&shard)
+        let read = file_bytes_without(&shard, skip)
             .map_err(|e| CoreError::Load(format!("checkpoint admission: {e}")))?;
         bytes = (bytes.0.saturating_add(read), bytes.1.max(read));
     }

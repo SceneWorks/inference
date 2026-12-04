@@ -5690,7 +5690,8 @@ fn prism_provider(head: Option<&std::path::Path>) -> (tempfile::TempDir, super::
     )
     .unwrap();
     let mut provider =
-        super::LlamaProvider::load_dir(target.path(), &candle_core::Device::Cpu, None).unwrap();
+        super::LlamaProvider::load_dir(target.path(), &candle_core::Device::Cpu, None, true)
+            .unwrap();
     provider.attach_mtp_head(head);
     (target, provider)
 }
@@ -6202,7 +6203,14 @@ mod prefix_cache {
                 .unwrap();
             assert!(held > 0 && held <= estimate, "{held} > {estimate}");
 
-            for next in ["t5 t7", "t8 t2 t6"] {
+            // The second turn finds the first one's conversation. Asking something else after the
+            // same reply finds what the turn before it kept: that reply too.
+            let replied = chat(
+                vec![user.clone(), Message::assistant(out1.text.clone())],
+                speculative,
+            );
+            let replied = rendered_ids(&provider, &replied, false).len();
+            for (next, reused) in [("t5 t7", boundary), ("t8 t2 t6", replied)] {
                 let turn = chat(
                     vec![
                         user.clone(),
@@ -6213,7 +6221,7 @@ mod prefix_cache {
                 );
                 let (out, ids) = run(&provider, &turn);
                 let report = out.decode.unwrap();
-                assert_eq!(report.prefix_hit_tokens, boundary as u64, "{speculative:?}");
+                assert_eq!(report.prefix_hit_tokens, reused as u64, "{speculative:?}");
                 assert_eq!(report.prefix_cache.path, "hit");
                 assert!(report.fallbacks.is_empty(), "{:?}", report.fallbacks);
                 if mtp {
@@ -7333,6 +7341,8 @@ fn qwen35_batch_admission_prices_hybrid_states_and_clamps_to_one() {
         intermediate_size: 17_408,
         vocab_size: 248_320,
         block_size: 16,
+        index_bytes_per_slot: 0,
+        index_bytes_per_token: 0,
     };
     let slots: Vec<Qwen35BatchSlotGeom> = (0..8)
         .map(|i| Qwen35BatchSlotGeom {

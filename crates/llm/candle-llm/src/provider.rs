@@ -270,9 +270,10 @@ fn priced_request_bytes_tapped(
         let positions = admitted_prompt
             .checked_add(max_new_tokens as usize)?
             .checked_add(route.drafts() as usize)?;
-        return decoder
-            .qwen4_request_bytes(admitted_prompt, positions, keep)?
-            .checked_add(vision_workspace);
+        let head = route.proposer() == ProposerKind::Mtp;
+        let [kept, working] =
+            decoder.qwen4_request_bytes(admitted_prompt, positions, keep, head)?;
+        return kept.checked_add(working)?.checked_add(vision_workspace);
     }
     let geometry = match route {
         DecodeRoute::Engine { drafts, .. } => model.step_memory_geometry(drafts as usize),
@@ -443,14 +444,6 @@ fn spliced_prompt_bytes(
         .checked_add(graphs)?
         .checked_add(model.device_step_bytes(drafts, positions)?)
 }
-
-/// Why a Qwen4 snapshot's own MTP head does not run.
-const QWEN4_MTP_FALLBACK: &str =
-    "mtp: this runtime does not run Qwen4's predictor head yet; the model loaded without it";
-
-/// Why a Qwen4 request does not use the prefix cache.
-const QWEN4_PREFIX_BYPASS: &str =
-    "qwen4: a prefix snapshot does not hold the lookup and attention-index state yet";
 
 impl Decoder {
     /// The Qwen4 settings of a Qwen4 decoder.
@@ -1903,13 +1896,15 @@ impl LlamaProvider {
                         .checked_mul(c.head_dim.max(0) as u64)?
                         .checked_mul(2 * 4)?
                         .checked_mul(b as u64)?
-                        .checked_add((c.hidden_size.max(0) as u64).checked_mul(4)?)?
+                        .checked_add(m.mtp_row_bytes().max(c.hidden_size.max(0) as u64 * 4))?
+                        .checked_add(m.mtp_index_bytes(b))?
                 } else {
                     0
                 };
                 u64::try_from(m.static_kv_bytes(b))
                     .ok()?
                     .checked_add(u64::try_from(m.recurrent_state_bytes(1)).ok()?)?
+                    .checked_add(m.qwen4_state_bytes(b, 0))?
                     .checked_add(head)
             }
             (Decoder::Qwen35(_), None) => Some(0),
@@ -2008,17 +2003,6 @@ impl LlamaProvider {
         // the typed refusal naming the capability, never a fallback to another representation.
         let nvfp4 = nvfp4_format(spec, &device)?;
         ensure_supported_device(source_path, &device)?;
-        let LoadMemoryEstimate {
-            host_required_bytes: host_required,
-            device_required_bytes: device_required,
-            ..
-        } = Self::load_memory_estimate_for_device_with_adapter(
-            spec,
-            device.is_cuda(),
-            true,
-            Some(&device),
-            validated_adapter.as_ref(),
-        )?;
         let budget = load_memory_budget()?;
         // A discrete CUDA launcher's override describes device headroom. Host staging is a separate
         // allocation domain and must be checked against host capacity rather than GPU capacity.
@@ -2026,12 +2010,42 @@ impl LlamaProvider {
             core_llm::available_host_memory_bytes(),
             host_load_budget(device.is_cuda(), budget),
         )?;
-        core_llm::admit_load_memory(host_required, host_available)?;
-        let device_available = device_required
-            .map(|_| request_available_memory(&device))
-            .transpose()?;
-        if let (Some(device_required), Some(available)) = (device_required, device_available) {
-            core_llm::admit_load_memory(device_required, available)?;
+        // What the load requires in each domain, with a Qwen4 snapshot's own MTP head or without
+        // it, and whether it fits.
+        let admit = |native_head: bool| -> CoreResult<_> {
+            let estimate = Self::load_memory_estimate_for_device_with_adapter(
+                spec,
+                device.is_cuda(),
+                true,
+                Some(&device),
+                validated_adapter.as_ref(),
+                native_head,
+            )?;
+            let (host, required) = (estimate.host_required_bytes, estimate.device_required_bytes);
+            let available = required
+                .map(|_| request_available_memory(&device))
+                .transpose()?;
+            let fits = core_llm::admit_load_memory(host, host_available).and_then(|()| {
+                required
+                    .zip(available)
+                    .map_or(Ok(()), |(required, available)| {
+                        core_llm::admit_load_memory(required, available)
+                    })
+            });
+            Ok((host, required, available, fits))
+        };
+        let mut fallbacks = Vec::new();
+        let mut native_head = true;
+        let (mut host_required, mut device_required, mut device_available, fits) = admit(true)?;
+        if let Err(refusal) = fits {
+            if !read_json(source_path, "config.json").is_some_and(|c| is_qwen4(&c)) {
+                return Err(refusal);
+            }
+            let fits;
+            (host_required, device_required, device_available, fits) = admit(false)?;
+            fits?;
+            native_head = false;
+            fallbacks.push(core_llm::native_mtp_not_admitted(&refusal));
         }
         // A named draft (sc-24436, E7) is priced beside the admitted target in both domains.
         let draft = Self::admit_draft(
@@ -2057,7 +2071,6 @@ impl LlamaProvider {
         // E7: a companion head is resident weights; it is admitted on top of the target and any
         // admitted draft, and a head that does not fit is refused by name while the target still
         // loads (E2).
-        let mut fallbacks = Vec::new();
         let mtp_head = spec.mtp_head_source.as_deref().and_then(|source| {
             admit_companion_head(
                 Path::new(source),
@@ -2108,7 +2121,7 @@ impl LlamaProvider {
                     "an external projector is only valid with a GGUF language checkpoint; safetensors vision must be embedded".into(),
                 ));
             }
-            Self::load_dir(source_path, &device, requested.as_ref())?
+            Self::load_dir(source_path, &device, requested.as_ref(), native_head)?
         };
         provider.load_record.requested = spec.quantize;
         provider.load_record.cuda_graphs = Some(cuda_graphs);
@@ -2383,7 +2396,7 @@ impl LlamaProvider {
                         requested.and_then(ProjectionFormat::ggml),
                     )
                 } else {
-                    Self::load_dir(path, device, requested)
+                    Self::load_dir(path, device, requested, true)
                 };
                 match loaded {
                     Err(e) => Err(core_llm::draft_load_refusal(e)),
@@ -2673,15 +2686,18 @@ impl LlamaProvider {
             target,
             device,
             validated_adapter.as_ref(),
+            true,
         )
     }
 
+    /// `native_head`: a Qwen4 snapshot's own MTP head is loaded, if it can run.
     fn load_memory_estimate_for_device_with_adapter(
         spec: &LoadSpec,
         cuda: bool,
         target: bool,
         device: Option<&Device>,
         validated_adapter: Option<&core_llm::ValidatedLlmAdapter>,
+        native_head: bool,
     ) -> CoreResult<LoadMemoryEstimate> {
         let source = spec.source_path();
         let config = source
@@ -2692,6 +2708,15 @@ impl LlamaProvider {
             .as_ref()
             .filter(|v| v["model_type"] == "sensenova_loop");
         let requested = CopyFormat::requested(spec.quantize);
+        let qwen4 = config
+            .as_ref()
+            .and_then(|c| Qwen4Moe::from_config(c).ok().flatten());
+        let without_head = match &qwen4 {
+            Some(qwen4) => {
+                !native_head || qwen4_native_mtp(source, qwen4)? != core_llm::NativeMtp::Build
+            }
+            None => false,
+        };
         let (payload, staging) = if let Some(v) = loop_config {
             core_llm::sensenova_loop::SenseNovaLoop::from_config(v).map_err(CoreError::Load)?;
             let projection = match requested {
@@ -2705,8 +2730,8 @@ impl LlamaProvider {
             };
             let tier = crate::sensenova_loop::tier(v, projection.as_ref()).map_err(to_core)?;
             crate::sensenova_loop::indexed_sizes(source, tier).map_err(to_core)?
-        } else if config.as_ref().is_some_and(is_qwen4) {
-            qwen4_checkpoint_bytes(source)?
+        } else if qwen4.is_some() {
+            qwen4_checkpoint_bytes(source, !without_head)?
         } else {
             (
                 core_llm::checkpoint_payload_bytes(source)?,
@@ -2738,7 +2763,10 @@ impl LlamaProvider {
                 gguf_working_set(source, requested, cuda)?
             }
         } else {
-            let decoder = PricedDecoder::from_config(config.as_ref());
+            let mut decoder = PricedDecoder::from_config(config.as_ref());
+            if let (PricedDecoder::Qwen35(cfg, _), true) = (&mut decoder, without_head) {
+                cfg.mtp_num_hidden_layers = 0;
+            }
             moe_tables = decoder.moe_indexed_table_bytes();
             hidden_steps |=
                 matches!(&decoder, PricedDecoder::Qwen35(cfg, _) if cfg.mtp_num_hidden_layers > 0);
@@ -2758,6 +2786,7 @@ impl LlamaProvider {
             let mut resident_payload = payload;
             let (cast, copy, held) = if builds && (cuda || format.is_some() || device.is_some()) {
                 let mut tensors = snapshot_tensor_headers(source)?;
+                tensors.retain(|name, _| !(without_head && is_mtp_tensor(name)));
                 let decoder_root = decoder.snapshot_root(&tensors);
                 if let Some(device) = device {
                     if let Some((encoded_source, encoded_resident)) = price_checkpoint_rows(
@@ -2884,10 +2913,14 @@ impl LlamaProvider {
     /// [`prepare`](crate::prepare) writer) is honored, so a `LoadSpec::dense` of a prepared Q4/Q8
     /// snapshot loads quantized. The qwen3_5 decoder honours only a stored-block (`storage:
     /// "ggml"`, sc-19375) block, so a qwen3_5 tier prepared before then keeps loading dense.
+    ///
+    /// Without `native_head` a Qwen4 snapshot's own MTP head stays in its files: the caller found
+    /// no room for it.
     fn load_dir(
         dir: &Path,
         device: &Device,
         requested: Option<&ProjectionFormat>,
+        native_head: bool,
     ) -> CoreResult<Self> {
         let cfg_value = read_json(dir, "config.json")
             .ok_or_else(|| CoreError::Load(format!("read config.json in {}", dir.display())))?;
@@ -2941,6 +2974,11 @@ impl LlamaProvider {
             let q = crate::sensenova_loop::tier(&cfg_value, requested).map_err(to_core)?;
             crate::sensenova_loop::validate_snapshot(dir, q).map_err(to_core)?;
         }
+        // Settled before any weight is read: a Qwen4 head that will not run is not read either.
+        let qwen4_head = Qwen4Moe::from_config(&cfg_value)
+            .map_err(CoreError::Unsupported)?
+            .map(|qwen4| qwen4_native_mtp(dir, &qwen4))
+            .transpose()?;
         let (mut weights, prism) = if is_prism {
             let checkpoint =
                 crate::prism_checkpoint::PrismMlxCheckpoint::open(dir, device, &cfg_value)
@@ -2953,7 +2991,11 @@ impl LlamaProvider {
                 None,
             )
         } else {
-            (Weights::from_dir(dir, device).map_err(to_core)?, None)
+            let build = native_head && qwen4_head == Some(core_llm::NativeMtp::Build);
+            let skip_head = qwen4_head.is_some() && !build;
+            let weights =
+                Weights::from_dir_without(dir, device, |name| skip_head && is_mtp_tensor(name));
+            (weights.map_err(to_core)?, None)
         };
         // What the decoder's own load could not attach (E2): a configured native MTP head the
         // snapshot does not carry, or a variant this runtime does not run.
@@ -3009,19 +3051,18 @@ impl LlamaProvider {
             let cfg = m.config();
             let mtp = if cfg.sensenova_loop.is_some() {
                 None
-            } else if let Some(qwen4) = &cfg.qwen4 {
-                if qwen4.mtp.is_some() {
-                    load_fallbacks.push(QWEN4_MTP_FALLBACK.into());
-                }
-                None
             } else {
-                let has_mtp = weights.keys().any(|key| key.starts_with("mtp."));
-                match core_llm::native_mtp_plan(
-                    cfg.mtp_num_hidden_layers,
-                    cfg.mtp_use_dedicated_embeddings,
-                    has_mtp,
-                )? {
+                let plan = match qwen4_head {
+                    Some(plan) => plan,
+                    None => core_llm::native_mtp_plan(
+                        cfg.mtp_num_hidden_layers,
+                        cfg.mtp_use_dedicated_embeddings,
+                        weights.keys().any(is_mtp_tensor),
+                    )?,
+                };
+                match plan {
                     core_llm::NativeMtp::Absent => None,
+                    core_llm::NativeMtp::Build if !native_head => None,
                     core_llm::NativeMtp::Build => Some(
                         Qwen35Mtp::from_weights_format_consuming(&mut weights, &m, format.as_ref())
                             .map_err(to_core)?,
