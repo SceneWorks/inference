@@ -2070,8 +2070,10 @@ pub struct DeltaNetCache {
     /// ([`capture_at`](DeltaNetCache::capture_at) /
     /// [`capture_at_many`](DeltaNetCache::capture_at_many)), if any.
     captures: Vec<i32>,
-    /// `(position, conv_state, ssm_state)` entries the last forward captured.
+    /// `(position, conv_state, ssm_state)` entries the last forward captured, or the forwards up to
+    /// `capture_end` ([`capture_across`](DeltaNetCache::capture_across)).
     captured: Vec<(i32, Array, Array)>,
+    capture_end: i32,
     /// The per-row states of a tree verify forward not yet kept or dropped (feature SW-F328).
     tree: Option<TreeStates>,
     /// The tree the next forward verifies ([`arm_tree`](DeltaNetCache::arm_tree)).
@@ -2210,16 +2212,25 @@ impl DeltaNetCache {
         }
         let conv_state = conv.tail_after(t - 1)?;
         let offset = self.offset;
-        self.captured.clear();
-        let pending = std::mem::take(&mut self.captures);
-        let mut cuts: Vec<i32> = if recording {
-            Vec::new()
+        let mut pending = std::mem::take(&mut self.captures);
+        let mut at_end = false;
+        if offset < self.capture_end {
+            at_end = !recording && pending.contains(&(offset + t));
+            self.captures = pending
+                .iter()
+                .copied()
+                .filter(|&p| p > offset + t)
+                .collect();
         } else {
-            pending
-                .into_iter()
-                .filter(|&p| p > offset && p < offset + t)
-                .collect()
-        };
+            self.captured.clear();
+        }
+        if recording {
+            pending.clear();
+        }
+        let mut cuts: Vec<i32> = pending
+            .into_iter()
+            .filter(|&p| p > offset && p < offset + t)
+            .collect();
         cuts.sort_unstable();
         cuts.dedup();
         let (y, ssm_state) = if !cuts.is_empty() {
@@ -2270,6 +2281,10 @@ impl DeltaNetCache {
             }
             (y, last)
         };
+        if at_end {
+            self.captured
+                .push((offset + t, conv_state.clone(), ssm_state.clone()));
+        }
         self.conv_state = Some(conv_state);
         self.ssm_state = Some(ssm_state);
         self.offset += t;
@@ -2449,11 +2464,24 @@ impl DeltaNetCache {
         self.captures = positions.to_vec();
     }
 
+    /// The prefill that the pending captures belong to runs in several forwards, up to position
+    /// `end`: each takes the boundaries it passes or stops at and leaves the rest to the next, and
+    /// the captured states stay until a forward past `end`.
+    pub fn capture_across(&mut self, end: i32) {
+        self.capture_end = end;
+    }
+
     /// Drop any pending [`capture_at`](Self::capture_at) /
     /// [`capture_at_many`](Self::capture_at_many) the last forward did not consume: a later
     /// forward must never capture a stale boundary.
     pub fn clear_capture(&mut self) {
         self.captures.clear();
+        self.capture_end = 0;
+    }
+
+    /// The captured states, for a caller that computes them.
+    pub(crate) fn captured_arrays(&self) -> impl Iterator<Item = &Array> {
+        self.captured.iter().flat_map(|(_, conv, ssm)| [conv, ssm])
     }
 
     /// This layer as it was after `position`, from the state the last forward captured there — no
@@ -2575,6 +2603,7 @@ impl DeltaNetCache {
         self.window = None;
         self.captures.clear();
         self.captured.clear();
+        self.capture_end = 0;
         self.tree = None;
         self.tree_plan = None;
     }

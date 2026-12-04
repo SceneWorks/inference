@@ -5,6 +5,9 @@ use core_llm::{Error, LoadSpec, Result};
 use serde_json::Value;
 use std::{fs::File, io::Read, path::Path};
 
+/// What the tensors of a Qwen4 snapshot's own MTP head are named by.
+pub(crate) const MTP_HEAD: &str = "mtp.";
+
 fn overflow() -> Error {
     Error::Load("MLX load memory estimate overflow".into())
 }
@@ -26,6 +29,22 @@ fn overflow() -> Error {
 /// Every safetensors bound adds the load's host heap ([`host_bytes`]).
 pub(crate) fn required_bytes(spec: &LoadSpec) -> Result<u64> {
     required_bytes_with_adapter(spec, None)
+}
+
+/// [`required_bytes`] of the Qwen4 snapshot `spec` names when it loads without its MTP head; `None`
+/// for a snapshot of another family or without a head this runtime runs.
+pub(crate) fn required_bytes_without_qwen4_head(spec: &LoadSpec) -> Result<Option<u64>> {
+    let path = spec.source_path();
+    if path.extension().and_then(|s| s.to_str()) == Some("gguf") {
+        return Ok(None);
+    }
+    let mut facts = SnapshotFacts::read(path)?;
+    if facts.qwen4_head()? != Some(core_llm::NativeMtp::Build) {
+        return Ok(None);
+    }
+    facts.drop_qwen4_head()?;
+    let quant = spec.quantize.map(crate::provider::quant_spec).transpose()?;
+    facts.required(quant).map(Some)
 }
 
 /// Like [`required_bytes`], reusing an already-validated PEFT adapter when the caller has already
@@ -192,13 +211,52 @@ impl SnapshotFacts {
             headers.push(header);
         }
         let source_load_extra = source_load_extra(&shards, &headers)?;
-        Ok(Self {
+        let mut facts = Self {
             config,
             headers,
             payload,
             tokenizer_bytes,
             source_load_extra,
-        })
+        };
+        if let Some(core_llm::NativeMtp::Fallback(_)) = facts.qwen4_head()? {
+            facts.drop_qwen4_head()?;
+        }
+        Ok(facts)
+    }
+
+    /// What the load makes of a Qwen4 snapshot's own MTP head; `None` for another family.
+    fn qwen4_head(&self) -> Result<Option<core_llm::NativeMtp>> {
+        let Some(qwen4) = Qwen4Moe::from_config(&self.config).map_err(Error::Unsupported)? else {
+            return Ok(None);
+        };
+        let (layers, dedicated) = qwen4
+            .mtp
+            .map_or((0, false), |head| (head.layers, head.dedicated_embeddings));
+        let mut names = self
+            .headers
+            .iter()
+            .filter_map(Value::as_object)
+            .flat_map(|header| header.keys());
+        let stored = names.any(|name| name.starts_with(MTP_HEAD));
+        core_llm::native_mtp_plan(layers, dedicated, stored).map(Some)
+    }
+
+    /// Forget the head's tensors, which the load then does not read.
+    fn drop_qwen4_head(&mut self) -> Result<()> {
+        for header in &mut self.headers {
+            for tensor in header_tensors(header)? {
+                if tensor.name.starts_with(MTP_HEAD) {
+                    self.payload = self
+                        .payload
+                        .checked_sub(tensor.stored)
+                        .ok_or_else(overflow)?;
+                }
+            }
+            if let Some(tensors) = header.as_object_mut() {
+                tensors.retain(|name, _| !name.starts_with(MTP_HEAD));
+            }
+        }
+        Ok(())
     }
 
     /// The bound a load at `quant` is charged ([`required_bytes`]).
