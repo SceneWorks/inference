@@ -265,19 +265,275 @@ fn what_qwen4_does_not_support_yet_is_refused_by_name() {
         "{fallbacks:?}"
     );
 
-    // A prepared tier and a ModelOpt conversion would be written without the lookup table.
+    // A ModelOpt conversion would be written without the lookup table.
     let out = dir.path().join("out");
-    let tier = PrepareSpec {
-        quantize: Some(Quantize::Q4),
-        ..PrepareSpec::dense(dir.path(), &out)
-    };
-    assert!(!crate::prepare::can_prepare(&tier));
-    let refusal = crate::prepare::prepare(&tier).unwrap_err().to_string();
-    assert!(refusal.contains("Qwen4"), "{refusal}");
-    assert!(!out.exists());
     let refusal = crate::modelopt::convert_snapshot_to_bf16(dir.path(), &out);
     assert!(refusal.is_err());
     assert!(!out.exists());
+}
+
+fn tier(source: &std::path::Path, out: &std::path::Path, quantize: Quantize) -> PrepareSpec {
+    PrepareSpec {
+        quantize: Some(quantize),
+        ..PrepareSpec::dense(source, out)
+    }
+}
+
+/// A [`snapshot`] with MLPs twice as wide, 32, which is the width of a GGML block. With
+/// `a_tensor_per_expert` it is laid out as transformers saves a fine-tuned model: one tensor per
+/// expert and projection.
+fn snapshot_to_quantize(a_tensor_per_expert: bool) -> tempfile::TempDir {
+    let (dir, tensors) = taken_apart();
+    let mut wide = HashMap::new();
+    for (name, tensor) in tensors {
+        let axis = match name.rsplit_once(".mlp.") {
+            Some((_, "experts.gate_up_proj")) => 1,
+            Some((_, "experts.down_proj")) => 2,
+            Some((_, "shared_expert.down_proj.weight")) => 1,
+            Some((_, name)) if name.starts_with("shared_expert.") => 0,
+            _ => {
+                wide.insert(name, tensor);
+                continue;
+            }
+        };
+        let tensor = Tensor::cat(&[&tensor, &tensor], axis).unwrap();
+        let Some((stem, projection)) = name
+            .split_once(".mlp.experts.")
+            .filter(|_| a_tensor_per_expert)
+        else {
+            wide.insert(name, tensor);
+            continue;
+        };
+        for expert in 0..tensor.dim(0).unwrap() {
+            let one = tensor.get(expert).unwrap();
+            let parts = match projection {
+                "down_proj" => vec![("down_proj", one)],
+                _ => ["gate_proj", "up_proj"]
+                    .into_iter()
+                    .zip(one.chunk(2, 0).unwrap())
+                    .collect(),
+            };
+            for (projection, part) in parts {
+                let name = format!("{stem}.mlp.experts.{expert}.{projection}.weight");
+                wide.insert(name, part.force_contiguous().unwrap());
+            }
+        }
+    }
+    candle_core::safetensors::save(&wide, dir.path().join("model.safetensors")).unwrap();
+    let path = dir.path().join("config.json");
+    let mut config = read_json(dir.path(), "config.json").unwrap();
+    for field in ["moe_intermediate_size", "shared_expert_intermediate_size"] {
+        config["text_config"][field] = json!(32);
+    }
+    std::fs::write(&path, config.to_string()).unwrap();
+    dir
+}
+
+/// The logits of every prompt token of `case`, image encoder included.
+fn logits_of(provider: &LlamaProvider, case: &str) -> Vec<f32> {
+    let (request, ..) = reference(case);
+    let (_, prompt) = provider
+        .render_request(&request, &request.messages)
+        .unwrap();
+    let prepared = provider
+        .prepare_multimodal(&prompt, &request.messages)
+        .unwrap();
+    let Decoder::Qwen35(model) = &provider.model else {
+        panic!("not the hybrid decoder");
+    };
+    let mut cache = model.new_cache();
+    cache.set_prompt_ids(&prepared.expanded_ids);
+    let (t, h, w, _) = &prepared.positions;
+    let (logits, _) = model
+        .forward_from_embeds_deepstack_with_hidden(
+            &prepared.embeds,
+            [t, h, w],
+            &mut cache,
+            &prepared.visual_pos_mask,
+            &prepared.deepstack,
+        )
+        .unwrap();
+    let logits = logits.to_dtype(DType::F32).unwrap();
+    logits.flatten_all().unwrap().to_vec1().unwrap()
+}
+
+fn largest_gap(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max)
+}
+
+/// A prepared tier holds what quantizing the bf16 source while loading it makes, from a fused and
+/// from a per-expert source, down to the rounded rows of the lookup table: the logits are the same
+/// bits.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_prepared_tier_answers_as_a_tier_quantized_at_load() {
+    let mut tiers = Vec::new();
+    for source in [false, true].map(snapshot_to_quantize) {
+        let bf16 = logits_of(&load(source.path()), "image");
+        for quantize in [Quantize::Q8, Quantize::Q4] {
+            let out = tempfile::tempdir().unwrap();
+            let out = out.path().join("tier");
+            let spec = tier(source.path(), &out, quantize);
+            assert!(crate::prepare::can_prepare(&spec));
+            crate::prepare::prepare(&spec).unwrap();
+            let prepared = load(&out);
+            let mut at_load = LlamaProvider::load(&spec_at(source.path(), Some(quantize))).unwrap();
+            at_load.vision.as_mut().unwrap().processor.min_pixels = 64;
+            let [prepared, at_load] = [prepared, at_load].map(|p| logits_of(&p, "image"));
+            let rounding = largest_gap(&prepared, &bf16);
+            println!("{quantize:?}: {rounding} from bf16");
+            assert!(rounding > 1e-3);
+            assert_eq!(largest_gap(&prepared, &at_load), 0.0, "{quantize:?}");
+            tiers.push(prepared);
+        }
+    }
+    // The two layouts are one model.
+    assert_eq!(largest_gap(&tiers[0], &tiers[2]), 0.0);
+    assert_eq!(largest_gap(&tiers[1], &tiers[3]), 0.0);
+    assert!(largest_gap(&tiers[0], &tiers[1]) > 1e-3);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen4::a_prepared_tier_answers_as_a_tier_quantized_at_load");
+}
+
+/// What each tensor of a prepared tier is stored as.
+#[test]
+fn a_prepared_tier_stores_every_part_at_its_own_width() {
+    let source = snapshot_to_quantize(false);
+    let stored = |dir: &std::path::Path| -> std::collections::BTreeMap<String, Tensor> {
+        let files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
+        files
+            .filter(|file| file.extension().is_some_and(|e| e == "safetensors"))
+            .flat_map(|file| candle_core::safetensors::load(file, &Device::Cpu).unwrap())
+            .collect()
+    };
+    let before = stored(source.path());
+    for (quantize, block) in [(Quantize::Q4, 18), (Quantize::Q8, 34)] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("tier");
+        let report = crate::prepare::prepare(&tier(source.path(), &out, quantize)).unwrap();
+        let after = stored(&out);
+        assert_eq!(report.num_tensors, before.len());
+        assert!(after.keys().eq(before.keys()));
+        let index = read_json(&out, "model.safetensors.index.json").unwrap();
+        assert_eq!(index["weight_map"].as_object().unwrap().len(), after.len());
+
+        // The bytes of one block, for a tensor stored in blocks.
+        let width = |name: &str| {
+            let tensor = &after[name];
+            (tensor.dtype() == DType::U8).then(|| *tensor.dims().last().unwrap())
+        };
+        let model = "model.language_model";
+        for name in ["lm_head.weight", "model.language_model.embed_tokens.weight"] {
+            assert_eq!(width(name), Some(34), "{name}");
+        }
+        for name in [
+            format!("{model}.layers.0.linear_attn.in_proj_qkv.weight"),
+            format!("{model}.layers.0.mlp.experts.gate_up_proj"),
+            format!("{model}.layers.0.mlp.experts.down_proj"),
+            format!("{model}.layers.3.self_attn.q_proj.weight"),
+            "mtp.layers.0.mlp.experts.gate_up_proj".into(),
+            "mtp.layers.0.self_attn.o_proj.weight".into(),
+        ] {
+            assert_eq!(width(&name), Some(block), "{name}");
+        }
+        for (name, tensor) in &after {
+            if core_llm::qwen4::is_table_tensor(name) && name.ends_with(".weight") {
+                assert_eq!(width(name), Some(block), "{name}");
+            }
+            let small = [
+                ".self_attn.indexer.",
+                ".ple.",
+                "norm",
+                "model.visual.",
+                ".mlp.gate.",
+            ];
+            if small.iter().any(|part| name.contains(part))
+                && !core_llm::qwen4::is_table_tensor(name)
+            {
+                let bytes = |t: &Tensor| {
+                    let t = t.flatten_all().unwrap().to_dtype(DType::F32).unwrap();
+                    t.to_vec1::<f32>().unwrap()
+                };
+                assert_eq!(tensor.dtype(), before[name].dtype(), "{name}");
+                assert_eq!(bytes(tensor), bytes(&before[name]), "{name}");
+            }
+        }
+
+        // A tier is not the source of another, and has no fuller one.
+        let again = tier(&out, &dir.path().join("again"), Quantize::Q4);
+        let refusal = crate::prepare::prepare(&again).unwrap_err().to_string();
+        assert!(refusal.contains("already a Qwen4 tier"), "{refusal}");
+        let refusal =
+            crate::prepare::prepare_fully_quantized(&tier(source.path(), &again.out_dir, quantize));
+        assert!(refusal.unwrap_err().to_string().contains("Qwen4"));
+        assert!(!again.out_dir.exists());
+    }
+    // The published layout is the bf16 tier.
+    let dense = PrepareSpec::dense(source.path(), source.path().join("unused"));
+    let report = crate::prepare::prepare(&dense).unwrap();
+    assert!(report.passthrough && report.out_dir == source.path());
+}
+
+/// The image encoder is read when a request first has an image, stays for the next request, and is
+/// freed by a request that does not fit beside it. The replies are the same either way.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_request_short_of_memory_frees_the_vision_encoder() {
+    let dir = snapshot();
+    let provider = load(dir.path());
+    let loaded = || {
+        let tower = &provider.vision.as_ref().unwrap().tower;
+        assert_eq!(tower.load_bytes() == 0, tower.freeable_bytes().unwrap() > 0);
+        tower.load_bytes() == 0
+    };
+    let image = reference("image").0;
+    let text = request(vec![Content::text("Hello there.")]);
+    let ask = |request: &TextLlmRequest| provider.generate(request, &mut |_| {});
+    // The least memory a request runs in, which a refusal names.
+    let least = |request: &TextLlmRequest| {
+        let Err(CoreError::RequestResourceExhausted(refused)) =
+            with_load_budget(1, || ask(request))
+        else {
+            panic!("not refused");
+        };
+        refused.required_bytes
+    };
+
+    assert!(!loaded());
+    let plain = ask(&text).unwrap().text;
+    assert!(!loaded());
+    let needed = least(&image);
+    assert!(!loaded());
+    assert!(with_load_budget(needed - 1, || ask(&image)).is_err());
+    let short = with_load_budget(needed, || ask(&image)).unwrap();
+    assert!(!loaded());
+    let ample = ask(&image).unwrap();
+    assert!(loaded());
+    assert_eq!(short.text, ample.text);
+
+    // A request without an image also gets the encoder's bytes.
+    let resident = provider
+        .vision
+        .as_ref()
+        .unwrap()
+        .tower
+        .freeable_bytes()
+        .unwrap();
+    let needed = least(&text);
+    assert!(loaded());
+    let short = with_load_budget(needed, || ask(&text)).unwrap();
+    assert!(!loaded());
+    assert_eq!(short.text, plain);
+    assert_eq!(least(&text), needed + resident);
+    assert_eq!(ask(&image).unwrap().text, ample.text);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen4::a_request_short_of_memory_frees_the_vision_encoder");
 }
 
 /// `text` as tokens that spell it: none of them is a control token, whatever it says.
@@ -595,27 +851,7 @@ fn batched_and_constrained_requests_decode() {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_quantized_load_decodes_like_the_dense_one() {
-    // The tiny experts are 16 wide and GGML blocks 32, so this model's are doubled.
-    let (dir, mut tensors) = taken_apart();
-    for (name, tensor) in &mut tensors {
-        let axis = match name.rsplit_once(".mlp.") {
-            Some((_, "experts.gate_up_proj")) => 1,
-            Some((_, "experts.down_proj")) => 2,
-            Some((_, "shared_expert.down_proj.weight")) => 1,
-            Some((_, name)) if name.starts_with("shared_expert.") => 0,
-            _ => continue,
-        };
-        *tensor = Tensor::cat(&[&*tensor, &*tensor], axis).unwrap();
-    }
-    candle_core::safetensors::save(&tensors, dir.path().join("model.safetensors")).unwrap();
-    let path = dir.path().join("config.json");
-    let mut config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    for field in ["moe_intermediate_size", "shared_expert_intermediate_size"] {
-        config["text_config"][field] = json!(32);
-    }
-    std::fs::write(&path, config.to_string()).unwrap();
-
+    let dir = snapshot_to_quantize(false);
     let tokens = [[72u32, 69, 76, 76, 79, 12, 34, 56, 78, 90, 11]];
     let run = |quantize| {
         let provider = LlamaProvider::load(&spec_at(dir.path(), quantize)).unwrap();

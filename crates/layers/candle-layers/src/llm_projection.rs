@@ -638,6 +638,11 @@ impl Q8RowEmbedding {
         Ok(codes.broadcast_mul(&scales)?.reshape((b, s, cols))?)
     }
 
+    /// The device the table is on.
+    pub fn device(&self) -> &Device {
+        self.codes.device()
+    }
+
     /// `(rows, cols)` of the logical table.
     pub fn dims(&self) -> Result<(usize, usize)> {
         Ok(self.codes.dims2()?)

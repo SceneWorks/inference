@@ -957,6 +957,17 @@ impl LlamaProvider {
             Ok::<_, CoreError>((plan, items))
         };
         let available = request_available_memory(self.model.device())?;
+        // A Qwen4 encoder that a short request cannot keep is freed once it has run.
+        let without_tower = self
+            .vision
+            .as_ref()
+            .filter(|_| required > available)
+            .and_then(|vision| {
+                let freed =
+                    vision.required_freeing_tower(required, vision_workspace, visual_tokens)?;
+                Some((vision, freed)).filter(|_| freed < required)
+            });
+        let required = without_tower.map_or(required, |(_, freed)| freed);
         let (boundary_plan, planned_with_costs, planned_admission) = if prefix_store {
             let mut prefix = self.prefix_cache();
             let hit = prefix.peek_match_for_adapter(adapter_key, lookup_prompt, prefix_mtp);
@@ -1168,6 +1179,10 @@ impl LlamaProvider {
         } else {
             None
         };
+        if let Some((vision, _)) = without_tower {
+            sync_device(self.model.device()).map_err(|e| to_core(e.into()))?;
+            vision.tower.release();
+        }
         let g4 = if gemma4_mm_request {
             core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
             Some(self.prepare_gemma4(&prompt_ids, &req.messages)?)

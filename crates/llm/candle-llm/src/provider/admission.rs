@@ -54,16 +54,21 @@ pub(crate) fn read_safetensors_header(
 /// Bytes of the checkpoint file `path` that a weight load reads: all of it but the rows of a Qwen4
 /// lookup table, which stay in the file.
 pub(crate) fn loaded_file_bytes(path: &Path) -> std::io::Result<u64> {
-    let table: u64 = safetensors_header(path)
+    file_bytes_without(path, core_llm::qwen4::is_table_tensor)
+}
+
+/// Bytes of the checkpoint file `path` but for the tensors `skip` names.
+fn file_bytes_without(path: &Path, skip: impl Fn(&str) -> bool) -> std::io::Result<u64> {
+    let skipped: u64 = safetensors_header(path)
         .into_iter()
         .flatten()
-        .filter(|(name, _)| core_llm::qwen4::is_table_tensor(name))
+        .filter(|(name, _)| skip(name))
         .filter_map(|(_, entry)| {
             let offsets = &entry["data_offsets"];
             offsets[1].as_u64()?.checked_sub(offsets[0].as_u64()?)
         })
         .sum();
-    Ok(path.metadata()?.len().saturating_sub(table))
+    Ok(path.metadata()?.len().saturating_sub(skipped))
 }
 
 /// Whether `config` is a Qwen4 snapshot's.
@@ -72,11 +77,13 @@ pub(crate) fn is_qwen4(config: &Value) -> bool {
 }
 
 /// [`core_llm::checkpoint_payload_bytes`] and [`core_llm::checkpoint_staging_bytes`] of a Qwen4
-/// snapshot, without its lookup table ([`loaded_file_bytes`]).
+/// snapshot, without its lookup table, and without its vision encoder, which is read when a request
+/// first needs it ([`VisionTower`]).
 pub(super) fn qwen4_checkpoint_bytes(dir: &Path) -> CoreResult<(u64, u64)> {
+    let skip = |name: &str| core_llm::qwen4::is_table_tensor(name) || is_vision_tensor(name);
     let mut bytes = (0u64, 0u64);
     for shard in snapshot_shards(dir)? {
-        let read = loaded_file_bytes(&shard)
+        let read = file_bytes_without(&shard, skip)
             .map_err(|e| CoreError::Load(format!("checkpoint admission: {e}")))?;
         bytes = (bytes.0.saturating_add(read), bytes.1.max(read));
     }
@@ -256,6 +263,38 @@ pub(super) fn stored_block_bytes(tensors: &SnapshotTensors) -> Option<u64> {
                 .try_fold(1u64, |n, &d| n.checked_mul(d as u64))?;
             total.checked_add(bytes)
         })
+}
+
+/// Bytes of the token embedding a CUDA load keeps in system memory
+/// ([`Qwen35Config::embedding_on_host`](crate::models::qwen35::Qwen35Config::embedding_on_host)):
+/// one code byte per weight and the row scales under a GGML `format`, the bf16 table otherwise.
+/// `None` on overflow.
+pub(super) fn host_embedding_bytes(
+    decoder: &PricedDecoder,
+    root: Option<&str>,
+    format: Option<CopyFormat>,
+    tensors: &SnapshotTensors,
+) -> Option<u64> {
+    let (PricedDecoder::Qwen35(cfg, _), Some(root)) = (decoder, root) else {
+        return Some(0);
+    };
+    let embedding = tensors.get(&format!("{root}.embed_tokens.weight"));
+    let Some(embedding) = embedding.filter(|_| cfg.embedding_on_host()) else {
+        return Some(0);
+    };
+    let stored =
+        crate::primitives::quant::ggml_block_storage(embedding.dtype == "U8", &embedding.shape);
+    let dims = stored
+        .map(|(_, rows, cols)| (rows, cols))
+        .or_else(|| embedding.dims2());
+    let Some((rows, cols)) = dims else {
+        return Some(0);
+    };
+    if stored.is_some() || matches!(format, Some(CopyFormat::Ggml(_))) {
+        crate::primitives::quant::Q8RowEmbedding::device_bytes(rows, cols)
+    } else {
+        (rows as u64).checked_mul(cols as u64)?.checked_mul(2)
+    }
 }
 
 /// The payload bytes of a ModelOpt NVFP4 snapshot's projection triples (SW-7099) — the packed
@@ -1063,7 +1102,9 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                             "linear_attn.in_proj_a.weight" | "linear_attn.in_proj_b.weight"
                         )
                 });
-                if *key == embed_key {
+                if *key == embed_key && cfg.embedding_on_host() {
+                    continue;
+                } else if *key == embed_key {
                     add(crate::primitives::quant::Q8RowEmbedding::device_bytes(
                         rows, cols,
                     )?)?;
@@ -1087,6 +1128,12 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                 if !cfg.tie_word_embeddings && !format.keeps_dense(rows, cols) {
                     consumed.insert("lm_head.weight");
                 }
+                let format = match format {
+                    CopyFormat::Ggml(_) if cfg.is_qwen4_vocabulary_matrix(&head) => {
+                        CopyFormat::Ggml(QuantSpec::q8())
+                    }
+                    other => other,
+                };
                 add(format.projection_bytes(rows, cols)?)?;
             }
         }

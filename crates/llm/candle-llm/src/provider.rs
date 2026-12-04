@@ -87,6 +87,7 @@ mod generate;
 #[cfg(any(feature = "test-kv-arm", feature = "model-inference-proof"))]
 mod sensenova_proof;
 mod snapshot_headers;
+mod vision_tower;
 pub use admission::LoadMemoryEstimate;
 #[cfg(test)]
 pub(crate) use admission::MAX_SAFETENSORS_HEADER_BYTES;
@@ -105,6 +106,7 @@ use generate::*;
 #[cfg(test)]
 pub(crate) use snapshot_headers::write_test_snapshot_tensors;
 use snapshot_headers::*;
+use vision_tower::{is_vision_tensor, VisionTower};
 
 /// The prefix-cache reason for a failed [`PrefixCache::store`]: the paged backing's typed refusal
 /// (`Unsupported` — the only one a snapshot raises) is named as such; anything else is a failed
@@ -671,7 +673,7 @@ impl Decoder {
 /// checkpoint carries `model.visual.*`. The two share the identical Qwen3-VL ViT tower
 /// ([`Qwen35VisionModel`]); only the decoder prefill differs (hybrid vs generic-causal).
 struct Qwen35Vision {
-    tower: Qwen35VisionModel,
+    tower: VisionTower,
     processor: Qwen35ImageProcessor,
     image_token_id: i32,
     /// The `<|video_pad|>` placeholder token id (151656 for Qwen3-VL) — the per-frame video
@@ -728,6 +730,8 @@ fn prefix_path_for(
 }
 
 impl Qwen35Vision {
+    /// The visual tokens of `images` and `videos`, and the bytes encoding them needs, loading an
+    /// encoder that is not on the device included.
     fn estimate_workspace(
         &self,
         images: &[&ImageRef],
@@ -794,8 +798,12 @@ impl Qwen35Vision {
             .and_then(|v| v.checked_mul(merge as u64))
             .ok_or_else(|| CoreError::InvalidRequest("visual patch geometry overflow".into()))?;
         let attention = patches
-            .checked_mul(patches)
-            .and_then(|v| v.checked_mul(cfg.num_heads.max(0) as u64))
+            .checked_mul(cfg.num_heads.max(0) as u64)
+            .and_then(|row| {
+                let scores = row.checked_mul(patches)?;
+                // A block computes a tile of them at a time, of one patch's row at least.
+                Some(scores.min(row.max(self.tower.attention_scores())))
+            })
             .and_then(|v| v.checked_mul(12))
             .ok_or_else(|| {
                 CoreError::InvalidRequest("visual attention workspace overflow".into())
@@ -808,6 +816,7 @@ impl Qwen35Vision {
             .checked_add(activations)
             .and_then(|v| v.checked_add(attention))
             .and_then(|v| v.checked_add(mlp))
+            .and_then(|v| v.checked_add(self.tower.load_bytes()))
             .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
         Ok((tokens, required))
     }
@@ -829,9 +838,33 @@ impl Qwen35Vision {
             .map_err(to_core)?;
         let out = self
             .tower
+            .get()?
             .forward_with_deepstack(&pixels, &grid)
             .map_err(to_core)?;
         Ok((out.pooler_output, out.deepstack_features, grid[0]))
+    }
+
+    /// What a request that needs `required` bytes, `encoding` of them to encode its images, needs
+    /// when the encoder is freed as soon as it has run (before the request, if it has no images):
+    /// the larger of encoding and decoding, where decoding also holds the encoder's output and
+    /// gains the bytes of an encoder that is loaded now. `None` for an encoder that stays loaded.
+    fn required_freeing_tower(
+        &self,
+        required: u64,
+        encoding: u64,
+        visual_tokens: usize,
+    ) -> Option<u64> {
+        let freed = self.tower.freeable_bytes()?;
+        let cfg = self.tower.config();
+        let features = (visual_tokens as u64)
+            .saturating_mul(cfg.out_hidden_size.max(0) as u64)
+            .saturating_mul(1 + cfg.deepstack_visual_indexes.len() as u64)
+            .saturating_mul(4);
+        let decoding = required
+            .saturating_sub(encoding)
+            .saturating_add(features)
+            .saturating_sub(freed);
+        Some(encoding.max(decoding))
     }
 
     /// Encode one **video** (sampled frames) to its merged patch rows `[grid_t·n_per_frame, hidden]`,
@@ -852,6 +885,7 @@ impl Qwen35Vision {
             .map_err(to_core)?;
         let out = self
             .tower
+            .get()?
             .forward_with_deepstack(&pixels, &[grid])
             .map_err(to_core)?;
         Ok((out.pooler_output, out.deepstack_features, grid))
@@ -2695,6 +2729,7 @@ impl LlamaProvider {
             .as_ref()
             .filter(|v| v["model_type"] == "sensenova_loop");
         let requested = CopyFormat::requested(spec.quantize);
+        let qwen4 = config.as_ref().is_some_and(is_qwen4);
         let (payload, staging) = if let Some(v) = loop_config {
             core_llm::sensenova_loop::SenseNovaLoop::from_config(v).map_err(CoreError::Load)?;
             let projection = match requested {
@@ -2708,7 +2743,7 @@ impl LlamaProvider {
             };
             let tier = crate::sensenova_loop::tier(v, projection.as_ref()).map_err(to_core)?;
             crate::sensenova_loop::indexed_sizes(source, tier).map_err(to_core)?
-        } else if config.as_ref().is_some_and(is_qwen4) {
+        } else if qwen4 {
             qwen4_checkpoint_bytes(source)?
         } else {
             (
@@ -2725,6 +2760,8 @@ impl LlamaProvider {
         let overflow = || CoreError::Load("load memory estimate overflow".into());
         // What the load holds on its device while it builds the decoder.
         let mut moe_tables = 0u64;
+        // The token embedding a CUDA load keeps in system memory.
+        let mut host_embedding = 0u64;
         // Whether the load can run steps that ask for hidden rows — an MTP head, native (a
         // Qwen3.5 snapshot configuring one) or a companion — which the graph runner captures as
         // shapes of their own (sc-24446).
@@ -2761,6 +2798,7 @@ impl LlamaProvider {
             let mut resident_payload = payload;
             let (cast, copy, held) = if builds && (cuda || format.is_some() || device.is_some()) {
                 let mut tensors = snapshot_tensor_headers(source)?;
+                tensors.retain(|name, _| !(qwen4 && is_vision_tensor(name)));
                 let decoder_root = decoder.snapshot_root(&tensors);
                 if let Some(device) = device {
                     if let Some((encoded_source, encoded_resident)) = price_checkpoint_rows(
@@ -2775,6 +2813,11 @@ impl LlamaProvider {
                             .and_then(|remaining| remaining.checked_add(encoded_resident))
                             .ok_or_else(overflow)?;
                     }
+                }
+                if cuda {
+                    host_embedding =
+                        host_embedding_bytes(&decoder, decoder_root.as_deref(), format, &tensors)
+                            .ok_or_else(overflow)?;
                 }
                 let (copy, consumed) = match format {
                     Some(format) => snapshot_quantized_copy_bytes(
@@ -2844,6 +2887,7 @@ impl LlamaProvider {
         }
         host_required = host_required
             .checked_add(adapter_host_bytes)
+            .and_then(|bytes| bytes.checked_add(host_embedding))
             .ok_or_else(overflow)?;
         let on_device = |bytes: u64| if cuda { bytes } else { 0 };
         let graphs = target
@@ -2944,6 +2988,8 @@ impl LlamaProvider {
             let q = crate::sensenova_loop::tier(&cfg_value, requested).map_err(to_core)?;
             crate::sensenova_loop::validate_snapshot(dir, q).map_err(to_core)?;
         }
+        // A Qwen4 encoder stays in its files until a request needs it.
+        let reads_vision_later = is_qwen4(&cfg_value);
         let (mut weights, prism) = if is_prism {
             let checkpoint =
                 crate::prism_checkpoint::PrismMlxCheckpoint::open(dir, device, &cfg_value)
@@ -2956,7 +3002,10 @@ impl LlamaProvider {
                 None,
             )
         } else {
-            (Weights::from_dir(dir, device).map_err(to_core)?, None)
+            let weights = Weights::from_dir_without(dir, device, |name| {
+                reads_vision_later && is_vision_tensor(name)
+            });
+            (weights.map_err(to_core)?, None)
         };
         // What the decoder's own load could not attach (E2): a configured native MTP head the
         // snapshot does not carry, or a variant this runtime does not run.
@@ -3059,15 +3108,23 @@ impl LlamaProvider {
         // VLM) and the config exposes a `vision_config`. Covers Qwen3.6 (`qwen3_5`) and Qwen3-VL
         // (`qwen3_vl`), which share the identical Qwen3-VL ViT tower (Qwen3-VL adds DeepStack taps).
         // Absent → a text-only checkpoint.
-        let dense_vision = weights.contains("model.visual.patch_embed.proj.weight");
+        let later = match Qwen35VisionConfig::from_json(&cfg_value) {
+            Ok(vcfg) if reads_vision_later => VisionTower::on_demand(dir, device, &vcfg)?,
+            _ => None,
+        };
+        let dense_vision =
+            later.is_some() || weights.contains("model.visual.patch_embed.proj.weight");
         let prism_vision = is_prism && weights.contains("vision_tower.patch_embed.proj.weight");
         let vision = if (arch == Architecture::Qwen35 || arch == Architecture::Qwen3Vl)
             && cfg_value.get("vision_config").is_some()
             && (dense_vision || prism_vision)
         {
             let vcfg = Qwen35VisionConfig::from_json(&cfg_value).map_err(to_core)?;
-            let tower = if prism_vision {
+            let tower = if let Some(later) = later {
+                Ok(later)
+            } else if prism_vision {
                 Qwen35VisionModel::from_mlx_weights(&weights, "vision_tower", vcfg.clone())
+                    .map(VisionTower::resident)
             } else if loop_model.is_some() {
                 Qwen35VisionModel::from_weights_dtype(
                     &weights,
@@ -3075,8 +3132,10 @@ impl LlamaProvider {
                     vcfg.clone(),
                     crate::device::compute_dtype(device),
                 )
+                .map(VisionTower::resident)
             } else {
                 Qwen35VisionModel::from_weights(&weights, "model.visual", vcfg.clone())
+                    .map(VisionTower::resident)
             }
             .map_err(to_core)?;
             // Both real configs carry `image_token_id`; the fallback is the family's canonical id
@@ -3340,7 +3399,7 @@ impl LlamaProvider {
                 descriptor.capabilities.supports_vision = true;
                 descriptor.capabilities.supports_video = true;
                 Some(Qwen35Vision {
-                    tower: loaded.model,
+                    tower: VisionTower::resident(loaded.model),
                     processor: Qwen35ImageProcessor::default(),
                     image_token_id,
                     video_token_id,

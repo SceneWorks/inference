@@ -414,13 +414,23 @@ impl VisionBlock {
         head_dim: usize,
         norm_eps: f64,
         cu_seqlens: &[usize],
+        attention_scores: usize,
     ) -> Result<Tensor> {
         let y = __model_proof_output!(layer_norm(x, &self.n1_w, &self.n1_b, norm_eps))?;
-        let x = x.broadcast_add(&self.attn(&y, cos, sin, num_heads, head_dim, cu_seqlens)?)?;
+        let x = x.broadcast_add(&self.attn(
+            &y,
+            cos,
+            sin,
+            num_heads,
+            head_dim,
+            cu_seqlens,
+            attention_scores,
+        )?)?;
         let y = __model_proof_output!(layer_norm(&x, &self.n2_w, &self.n2_b, norm_eps))?;
         Ok(x.broadcast_add(&self.mlp(&y)?)?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attn(
         &self,
         x: &Tensor,
@@ -429,6 +439,7 @@ impl VisionBlock {
         num_heads: usize,
         head_dim: usize,
         cu_seqlens: &[usize],
+        attention_scores: usize,
     ) -> Result<Tensor> {
         let n = x.dim(0)?;
         let hidden = num_heads * head_dim;
@@ -459,7 +470,7 @@ impl VisionBlock {
             cu_seqlens,
             scale,
             softmax_last_dim,
-            AttentionPlan::budgeted(attention_budget_from_usize(ATTN_SCORES_BUDGET)),
+            AttentionPlan::budgeted(attention_budget_from_usize(attention_scores)),
         )?;
         let out = out.transpose(0, 1)?.contiguous()?.reshape((n, hidden))?;
         self.proj.forward(&out)
@@ -524,6 +535,8 @@ pub struct Qwen35VisionModel {
     merger: PatchMerger,
     deepstack_mergers: Vec<PatchMerger>,
     cfg: Qwen35VisionConfig,
+    /// The most attention scores a block computes at once.
+    attention_scores: usize,
 }
 
 impl Qwen35VisionModel {
@@ -718,6 +731,7 @@ impl Qwen35VisionModel {
             merger,
             deepstack_mergers,
             cfg,
+            attention_scores: ATTN_SCORES_BUDGET,
         })
     }
 
@@ -823,7 +837,19 @@ impl Qwen35VisionModel {
             merger,
             deepstack_mergers,
             cfg,
+            attention_scores: ATTN_SCORES_BUDGET,
         })
+    }
+
+    /// The most attention scores a block computes at once.
+    pub(crate) fn attention_scores(&self) -> usize {
+        self.attention_scores
+    }
+
+    /// Compute at most `scores` attention scores at once.
+    pub(crate) fn with_attention_scores(mut self, scores: usize) -> Self {
+        self.attention_scores = scores;
+        self
     }
 
     /// The tower geometry.
@@ -897,6 +923,7 @@ impl Qwen35VisionModel {
                 head_dim,
                 norm_eps,
                 &cu,
+                self.attention_scores,
             )?;
             if let Some(tap) = cfg
                 .deepstack_visual_indexes

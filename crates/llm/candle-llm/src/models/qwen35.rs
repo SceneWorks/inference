@@ -62,8 +62,8 @@ use core_llm::sensenova_loop::SenseNovaLoop;
 /// Whether a dense [`Qwen35Model`] / [`Qwen35Mtp`] load stores the checkpoint tensor `key` in a
 /// requested projection format rather than dense: in every decoder (and MTP) layer the Gated
 /// DeltaNet in/out projections (`in_proj_qkv`, `in_proj_z`, `out_proj`), the attention q/k/v/o,
-/// the dense MLP, the MoE experts (stacked, or per expert) and the shared expert; and the MTP `fc`. The per-head
-/// `in_proj_a` / `in_proj_b`, the conv, `A_log` / `dt_bias`, the norms, the MoE router and
+/// the dense MLP, the MoE experts (stacked, or per expert) and the shared expert; and the MTP `fc`
+/// (two matrices in a Qwen4 head). The per-head `in_proj_a` / `in_proj_b`, the conv, `A_log` / `dt_bias`, the norms, the MoE router and
 /// shared-expert gate, and the embeddings stay dense. The LM head is quantized under every
 /// format — a tied head from a copy of the embedding — and is not a keyed rule here.
 ///
@@ -87,7 +87,12 @@ pub(crate) fn quantizes_tensor(key: &str) -> bool {
         "mlp.shared_expert.up_proj.weight",
         "mlp.shared_expert.down_proj.weight",
     ];
-    key == "mtp.fc.weight"
+    const MTP_FUSION: [&str; 3] = [
+        "mtp.fc.weight",
+        "mtp.fc_embedding.weight",
+        "mtp.fc_hidden.weight",
+    ];
+    MTP_FUSION.contains(&key)
         || super::split_layer_key(key).is_some_and(|(_, _, suffix)| {
             LAYER_PROJECTIONS.contains(&suffix) || is_per_expert_projection(suffix)
         })
@@ -823,11 +828,22 @@ enum QwenEmbedding {
 }
 
 impl QwenEmbedding {
+    /// The rows of `ids` on the device of `ids`, wherever the table is
+    /// ([`Qwen35Config::embedding_device`]).
     fn forward(&self, ids: &Tensor) -> Result<Tensor> {
+        let table = match self {
+            Self::Dense(weight) => weight.device(),
+            Self::Q8(table) => table.device(),
+            Self::Prism(weight) => return __model_proof_output!(weight.embedding(ids)),
+        };
+        let device = ids.device();
+        if table.is_cpu() && !device.is_cpu() {
+            return Ok(self.forward(&ids.to_device(table)?)?.to_device(device)?);
+        }
         match self {
             Self::Dense(weight) => __model_proof_output!(embed(weight, ids)),
             Self::Q8(table) => __model_proof_output!(table.forward(ids)),
-            Self::Prism(weight) => __model_proof_output!(weight.embedding(ids)),
+            Self::Prism(_) => unreachable!("returned above"),
         }
     }
 }
@@ -1019,7 +1035,39 @@ impl Qwen35Config {
         let stem = key.strip_suffix(".weight").unwrap_or(key);
         match (format, self.stored_overrides.get(stem)) {
             (Some(ProjectionFormat::Ggml(_)), Some(spec)) => Some(ProjectionFormat::Ggml(*spec)),
+            (Some(ProjectionFormat::Ggml(_)), None) if self.is_qwen4_vocabulary_matrix(key) => {
+                Some(crate::prepare::REMAINING_MATRIX_SPEC.into())
+            }
             (format, _) => format.cloned(),
+        }
+    }
+
+    /// Whether `key` is a matrix every quantized Qwen4 tier holds at
+    /// [`REMAINING_MATRIX_SPEC`](crate::prepare::REMAINING_MATRIX_SPEC): the token embedding or the
+    /// LM head, prepared or quantized at load. (Published Qwen4 models do not tie the two.)
+    pub(crate) fn is_qwen4_vocabulary_matrix(&self, key: &str) -> bool {
+        self.qwen4.is_some()
+            && !self.tie_word_embeddings
+            && (key == "lm_head.weight"
+                || key
+                    .strip_suffix("embed_tokens.weight")
+                    .is_some_and(|root| matches!(root, "model.language_model." | "model.")))
+    }
+
+    /// Whether a CUDA load leaves the token embedding in system RAM. A Qwen4 decoder has the token
+    /// ids on the host before every forward anyway and uploads their lookup rows from there, so
+    /// the embedding's rows go along and the table's bytes are free for the context. A tied table
+    /// is also the LM head and stays on the device.
+    pub(crate) fn embedding_on_host(&self) -> bool {
+        self.qwen4.is_some() && !self.tie_word_embeddings
+    }
+
+    /// The device the token embedding of a decoder on `device` is held on.
+    fn embedding_device(&self, device: &Device) -> Device {
+        if self.embedding_on_host() {
+            Device::Cpu
+        } else {
+            device.clone()
         }
     }
 
@@ -6672,11 +6720,34 @@ impl Qwen35Model {
                         }
                         QwenEmbedding::Q8(std::sync::Arc::new(
                             crate::primitives::quant::Q8RowEmbedding::from_stored(
-                                stem, t, &device,
+                                stem,
+                                t,
+                                &cfg.embedding_device(&device),
                             )?,
                         ))
                     }
-                    None => QwenEmbedding::Dense(req(embed_key.clone())?),
+                    // A Qwen4 tier's table is Q8, so a load-time tier's is too.
+                    None if cfg.is_qwen4_vocabulary_matrix(&embed_key)
+                        && matches!(dense_format, Some(ProjectionFormat::Ggml(_))) =>
+                    {
+                        let table = req(embed_key.clone())?
+                            .to_device(&Device::Cpu)?
+                            .to_dtype(DType::F32)?;
+                        let blocks = candle_core::quantized::QTensor::quantize(
+                            &table,
+                            crate::prepare::REMAINING_MATRIX_SPEC.dtype,
+                        )?;
+                        QwenEmbedding::Q8(std::sync::Arc::new(
+                            crate::primitives::quant::Q8RowEmbedding::from_stored(
+                                &embed_key,
+                                &crate::primitives::quant::to_ggml_block_tensor(&blocks)?,
+                                &cfg.embedding_device(&device),
+                            )?,
+                        ))
+                    }
+                    None => QwenEmbedding::Dense(
+                        req(embed_key.clone())?.to_device(&cfg.embedding_device(&device))?,
+                    ),
                 },
             };
             let norm = match &cfg.qwen4 {
@@ -6730,7 +6801,8 @@ impl Qwen35Model {
                     {
                         head
                     } else {
-                        Projection::load_as(req(head_key)?, None, dense_format)?
+                        let format = cfg.tensor_format(&head_key, dense_format);
+                        Projection::load_as(req(head_key)?, None, format.as_ref())?
                     },
                 ))
             };
@@ -6934,7 +7006,7 @@ impl Qwen35Model {
             .as_ref()
             .map(|qwen4| {
                 let mixer = join("hyper_connection_mixer");
-                qwen4::Decoder::load(w_access.as_ref(), &mixer, &cfg, qwen4, dtype)
+                qwen4::Decoder::load(w_access.as_ref(), &mixer, &cfg, qwen4, dtype, dense_format)
             })
             .transpose()?;
         Ok(Self {

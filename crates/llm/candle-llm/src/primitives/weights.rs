@@ -133,7 +133,7 @@ impl Weights {
     /// Load every tensor from a single `.safetensors` file onto `device`.
     pub fn from_file(path: impl AsRef<Path>, device: &Device) -> Result<Self> {
         let path = path.as_ref();
-        let weights = Self::mapped(&[path.to_owned()], device, None, false)?;
+        let weights = Self::mapped(&[path.to_owned()], device, None, false, &|_| false)?;
         #[cfg(feature = "model-inference-proof")]
         crate::model_input_proof::record_reader_paths(
             "candle-llm::primitives::Weights::from_file",
@@ -153,7 +153,7 @@ impl Weights {
         register_load_activity_files(&[path.to_path_buf()]);
         let mapped = unsafe { MmapedSafetensors::new(path)? };
         Ok(Self::from_map(
-            Self::plain_tensors(&mapped, &Device::Cpu, None, true, None)?,
+            Self::plain_tensors(&mapped, &Device::Cpu, None, true, &is_table_tensor)?,
             Device::Cpu,
         ))
     }
@@ -186,6 +186,15 @@ impl Weights {
     /// bytes, so a copy of them on `device` would only be a second, transient device residency of
     /// every quantized projection. Load admission prices them on the host accordingly.
     pub fn from_dir(dir: impl AsRef<Path>, device: &Device) -> Result<Self> {
+        Self::from_dir_without(dir, device, |_| false)
+    }
+
+    /// [`Self::from_dir`] that leaves the tensors `skip` names in their files.
+    pub(crate) fn from_dir_without(
+        dir: impl AsRef<Path>,
+        device: &Device,
+        skip: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
         let dir = dir.as_ref();
         let mut shards: Vec<_> = std::fs::read_dir(dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -198,11 +207,19 @@ impl Weights {
             )));
         }
         shards.sort();
-        Self::from_shards(shards, device)
+        Self::from_shards_without(shards, device, &skip)
     }
 
     pub(crate) fn from_shards(shards: Vec<std::path::PathBuf>, device: &Device) -> Result<Self> {
-        let weights = Self::mapped(&shards, device, None, true)?;
+        Self::from_shards_without(shards, device, &|_| false)
+    }
+
+    fn from_shards_without(
+        shards: Vec<std::path::PathBuf>,
+        device: &Device,
+        skip: &dyn Fn(&str) -> bool,
+    ) -> Result<Self> {
+        let weights = Self::mapped(&shards, device, None, true, skip)?;
         #[cfg(feature = "model-inference-proof")]
         crate::model_input_proof::record_reader_paths(
             "candle-llm::primitives::Weights::from_dir",
@@ -236,7 +253,7 @@ impl Weights {
             )));
         }
         shards.sort();
-        let weights = Self::mapped(&shards, &device, Some(&place), false)?;
+        let weights = Self::mapped(&shards, &device, Some(&place), false, &|_| false)?;
         #[cfg(feature = "model-inference-proof")]
         crate::model_input_proof::record_reader_paths(
             "candle-llm::primitives::Weights::from_dir_sharded",
@@ -291,7 +308,11 @@ impl Weights {
         device: &Device,
         place: Option<&dyn Fn(&str) -> Device>,
         host_packed: bool,
+        skip: &dyn Fn(&str) -> bool,
     ) -> Result<Self> {
+        // A Qwen4 lookup table is larger than the rest of the model together, and is read row by
+        // row from its file instead.
+        let skip = |name: &str| is_table_tensor(name) || skip(name);
         check_load_canceled()?;
         register_load_activity_files(files);
         let snapshot_dir = files.first().and_then(|f| f.parent()).map(Path::to_owned);
@@ -299,7 +320,7 @@ impl Weights {
             Err(plain) => Ok(Self {
                 snapshot_dir,
                 ..Self::from_map(
-                    Self::plain_tensors(&plain, device, place, host_packed, None)?,
+                    Self::plain_tensors(&plain, device, place, host_packed, &skip)?,
                     device.clone(),
                 )
             }),
@@ -308,8 +329,9 @@ impl Weights {
                 let claimed = plan
                     .all_physical_keys()
                     .collect::<std::collections::HashSet<_>>();
+                let skip = |name: &str| claimed.contains(name) || skip(name);
                 let tensors =
-                    Self::plain_tensors(source.mmap(), device, place, host_packed, Some(&claimed))?;
+                    Self::plain_tensors(source.mmap(), device, place, host_packed, &skip)?;
                 let encoded = Self::encoded_rows(&source, device, place);
                 Ok(Self {
                     tensors,
@@ -354,14 +376,12 @@ impl Weights {
         device: &Device,
         place: Option<&dyn Fn(&str) -> Device>,
         host_packed: bool,
-        claimed: Option<&std::collections::HashSet<&str>>,
+        skip: &dyn Fn(&str) -> bool,
     ) -> Result<HashMap<String, Tensor>> {
         let mut tensors = HashMap::new();
         for (name, view) in mapped.tensors() {
             check_load_canceled()?;
-            // A Qwen4 lookup table is larger than the rest of the model together, and is read row
-            // by row from its file instead.
-            if claimed.is_some_and(|keys| keys.contains(name.as_str())) || is_table_tensor(&name) {
+            if skip(&name) {
                 continue;
             }
             let is_u8 = DType::try_from(view.dtype()).is_ok_and(|d| d == DType::U8);
