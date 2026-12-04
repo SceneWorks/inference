@@ -1,18 +1,19 @@
 use candle_core::cuda_backend::cudarc::driver::{result, sys, CudaContext};
 use std::sync::{Arc, OnceLock};
 
-/// The device's bytes in use (`cuMemGetInfo` total minus free) on the CUDA card this process sees
-/// (SW-7200): device-wide, so it includes the weights and whatever else holds the card. `None` off
+/// The bytes in use on the CUDA card this process sees (SW-7200), as the driver reports them
+/// (`cuMemGetInfo` total minus free), and without the memory this process has freed and keeps: what
+/// tensors hold. Both are device-wide, so they include whatever else holds the card. `None` off
 /// CUDA. Shared by the benchmark entry point and the `run_conversations` example.
-pub fn cuda_used_bytes() -> Option<u64> {
+pub fn cuda_used_and_live_bytes() -> Option<(u64, u64)> {
     let (free, total) = context()?.mem_get_info().ok()?;
-    Some((total - free) as u64)
+    let used = (total - free) as u64;
+    Some((used, used.saturating_sub(idle_pool_bytes()?)))
 }
 
 /// The bytes this process's allocation pool holds without using them: freed tensors, above all the
 /// temporaries of a load, whose memory the driver keeps for the next allocation and reports as used.
-#[allow(dead_code)] // the benchmark entry point does not read it
-pub fn cuda_idle_pool_bytes() -> Option<u64> {
+fn idle_pool_bytes() -> Option<u64> {
     let context = context()?;
     if !context.has_async_alloc() {
         return Some(0);

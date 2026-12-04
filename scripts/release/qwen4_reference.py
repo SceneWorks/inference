@@ -43,6 +43,8 @@ Written to ``--output``:
     implementation, and (for the generated part) from cached decoding. Where they differ from ``top``
     is how far rounding alone moves this model in BF16.
   - ``bf16_feature_error``: relative RMS error of the BF16 vision tower against the float32 one.
+  - ``hub_kernels``: the modules whose code came from a Hub kernel. Always empty: the run fails
+    otherwise, because the reference is transformers' own Python code.
 * ``pixels.f32``: the image processor's patches. ``features.f32``: the vision tower's output with
   the same weights in float32, which is how the Rust backends run the tower.
 """
@@ -50,6 +52,7 @@ Written to ``--output``:
 import argparse
 import copy
 import json
+import os
 import re
 import struct
 import sys
@@ -112,7 +115,19 @@ class MappedRows(torch.nn.Module):
 DTYPE = torch.bfloat16
 
 
+def hub_kernels(model):
+    """The modules and functions of `model` that `kernels.kernelize` gave the code of a Hub repository."""
+    return [
+        f"{name}: {part.__dict__['_kernel_repo']}"
+        for name, module in model.named_modules()
+        for part in (module, *getattr(module, "_kernel_funcs", {}).values())
+        if "_kernel_repo" in part.__dict__
+    ]
+
+
 def load(snapshot, device):
+    # By default transformers replaces layers with compiled code from the Hub when it loads on a GPU.
+    os.environ["USE_HUB_KERNELS"] = "NO"
     embedding = modeling_qwen4_moe.Qwen4MoeTextNGramEmbedding
     construct = embedding.__init__
 
@@ -131,6 +146,8 @@ def load(snapshot, device):
     unexpected = [name for name in info["unexpected_keys"] if ".ngram_embedding." not in name]
     if info["missing_keys"] or info["mismatched_keys"] or unexpected:
         raise SystemExit(f"the checkpoint does not load cleanly: {info}")
+    if model.use_kernels or hub_kernels(model):
+        raise SystemExit(f"Hub kernels replaced part of the model: {hub_kernels(model)}")
     return model.eval()
 
 
@@ -249,6 +266,7 @@ def main():
     document |= {
         "dtype": args.dtype,
         "versions": {"torch": torch.__version__, "transformers": transformers.__version__},
+        "hub_kernels": hub_kernels(model),
         "device": torch.cuda.get_device_name(args.device) if cuda else args.device,
         "device_peak_bytes": torch.cuda.max_memory_allocated(args.device) if cuda else None,
         "host_memory": host,

@@ -53,15 +53,14 @@ REQUEST_ENV = "QWEN4_REQUEST"
 SNAPSHOT_ENV = "QWEN4_SNAPSHOT"
 OFFICIAL = "hub:Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920"
 GIB = 1024**3
-MIB = 1024**2
 #: Free memory asked for beyond what the load admits against, so the load itself never refuses a
 #: card this script admitted a moment earlier.
 DEVICE_MARGIN_BYTES = 1 * GIB
 #: The default cap of an MLX run beyond its weights: the caches and activations of a context over
 #: 16,000 tokens, and the buffers the allocator keeps.
 MLX_MARGIN_GIB = 20
-#: What a loaded model may hold beyond its weights: the MTP head, the CUDA context, kernels and rope
-#: tables.
+#: What a model may hold beyond its weights between two requests: the MTP head, the CUDA context,
+#: kernels, rope tables and the prefix cache.
 RESIDENT_MARGIN_BYTES = 6 * GIB
 #: What the transformers reference needs beyond its weights: the logits of the whole sequence, the
 #: eager attention's scores and the float32 copy of the vision tower.
@@ -358,16 +357,17 @@ def compare_reference(reference: dict[str, Any], ours: dict[str, Any], tokens: l
             "transformers_eager_to_sdpa": mean([rounding[i] for i in positions]),
             "same_best_token": sum(ours["best"][i] == reference["top_ids"][i][0] for i in positions),
         }
-    # The other attention implementation changes only a quarter of the layers and another
-    # library's kernels change all of them, hence the factor.
+    # transformers' two attention implementations differ in a quarter of the layers; another
+    # library, or another GPU, rounds differently in all of them. Hence the factor, the same for CUDA
+    # and Metal.
     limit = 4 * max(1e-3, mean(rounding))
     beyond = [i for i, value in enumerate(difference) if value > limit]
     expect("reference: logits within four times transformers' own rounding", mean(difference) <= limit,
            {"mean_difference": mean(difference), "limit": limit,
             "first_position_beyond_it": beyond[0] if beyond else None, "positions_beyond_it": len(beyond)})
 
-    result = {"regions": regions, "greedy_tokens": len(greedy),
-              "same_tokens": tokens[:len(greedy)] == greedy, "difference": None}
+    result = {"regions": regions, "mean_difference": mean(difference), "limit": limit,
+              "greedy_tokens": len(greedy), "same_tokens": tokens[:len(greedy)] == greedy, "difference": None}
     if not result["same_tokens"]:
         step = first_difference(tokens[:len(greedy)], greedy)
         position = start + step
@@ -408,13 +408,16 @@ def check_memory(record: dict[str, Any], run: dict[str, Any], expect) -> dict[st
     if before is None or after is None:
         return None
     weights, shards = run["weight_bytes"], run["shard_bytes"]
-    replies = [reply["sample"]["peak_memory_bytes"]
-               for conversation in record["conversations"] for reply in conversation["replies"]]
+    samples = [reply["sample"] for conversation in record["conversations"] for reply in conversation["replies"]]
+    replies = [sample["peak_memory_bytes"] for sample in samples]
     memory = {
         "weights_without_table_bytes": weights,
         "table_bytes": shards - weights,
         "other_use_before_load_bytes": before,
-        "resident_bytes": after - before,
+        "in_use_after_load_bytes": after - before,
+        # A backend may bring weights to the device when it first uses them, so only the second request
+        # starts with all of them there.
+        "resident_bytes": samples[1]["memory_before_bytes"] - before if len(samples) > 1 else None,
         "load_peak_bytes": record["device_bytes_load_peak"] - before,
         # Without a reply there is only the load, and its peak is not what a request needs.
         "peak_bytes": max([record["device_bytes_load_peak"], *replies]) - before if replies else None,
@@ -425,9 +428,10 @@ def check_memory(record: dict[str, Any], run: dict[str, Any], expect) -> dict[st
                       ("driver_used_bytes_peak", "reported_by_the_driver_peak_bytes")):
         if record.get(key) is not None:
             memory[name] = record[key] - before
-    expect("memory: the loaded model holds its weights and not the n-gram table",
-           weights * 0.9 <= memory["resident_bytes"] <= weights + RESIDENT_MARGIN_BYTES,
-           memory["resident_bytes"])
+    if memory["resident_bytes"] is not None:
+        expect("memory: after a request, the model holds its weights and not the n-gram table",
+               weights * 0.9 <= memory["resident_bytes"] <= weights + RESIDENT_MARGIN_BYTES,
+               memory["resident_bytes"])
     expect("memory: the peak is below the weights plus the n-gram table",
            bool(replies) and memory["peak_bytes"] < shards,
            memory["peak_bytes"] if replies else "not measured: no request ran")
@@ -457,7 +461,7 @@ def markdown(summary: dict[str, Any]) -> str:
     if summary["memory"]:
         lines += ["", "| device memory | GiB |", "|---|---|"]
         lines += [f"| {key.removesuffix('_bytes').replace('_', ' ')} | "
-                  f"{'not measured: no request ran' if value is None else f'{value / GIB:.2f}'} |"
+                  f"{'not measured: too few requests ran' if value is None else f'{value / GIB:.2f}'} |"
                   for key, value in summary["memory"].items()]
     lines += ["", "| reply | prompt | prefilled | generated | prefill tok/s | decode tok/s | proposer |",
               "|---|---|---|---|---|---|---|"]
@@ -479,6 +483,9 @@ def reference_markdown(reference: dict[str, Any]) -> list[str]:
              f"{difference['token']} instead of {difference['transformers_token']}. Logit gap between "
              f"them: {difference['gap_in_transformers']:.4f} in transformers, "
              f"{difference['gap_here']:.4f} here.",
+             "", f"Mean logit difference over every position: {reference['mean_difference']:.4f}. Allowed: "
+             f"{reference['limit']:.4f}, which is four times the difference between transformers' own eager "
+             "and sdpa attention in this run's reference, and at least 0.004.",
              "", "| mean logit difference | positions | here | transformers eager to sdpa | same best token |",
              "|---|---|---|---|---|"]
     return lines + [
@@ -511,20 +518,6 @@ def summarize(output: Path) -> bool:
     return summary["passed"]
 
 
-def claim_card(output: Path, required_bytes: int, wait_minutes: float):
-    """Whichever card has the room, waiting while other jobs hold it."""
-    required_mib = -(-required_bytes // MIB)
-    deadline = time.monotonic() + wait_minutes * 60
-    while True:
-        try:
-            return veda_cuda_guard.claim_device(output, required_mib)
-        except RuntimeError as error:
-            if time.monotonic() >= deadline:
-                raise
-            print(f"waiting for a card with {required_mib} MiB free: {error}", flush=True)
-            time.sleep(30)
-
-
 def snapshot_of(output: Path) -> Path:
     snapshot = Path(read_json(output / "plan.json")["snapshot"])
     if not (snapshot / "config.json").is_file():
@@ -537,7 +530,7 @@ def run_on_card(name: str, command: list[str], output: Path, required_bytes: int
     """Run `command` on whichever card has the room, and leave `<name>.json` and its logs."""
     from scripts.media_campaign_windows import WindowsJob
 
-    device, lock, baseline = claim_card(output, required_bytes, wait_minutes)
+    device, lock, baseline = speculative_bench_campaign.claim_card(output, required_bytes, wait_minutes)
     with lock:  # the host-global lock on this card, held until the process has exited
         print(f"running on GPU {device['index']} ({device['uuid']}), {device['free_mib']} MiB free",
               flush=True)
@@ -557,13 +550,18 @@ def run(output: Path, binary: Path, wait_minutes: float, run_minutes: float) -> 
     estimate = json.loads(subprocess.run(
         [str(binary), "estimate", str(snapshot)], check=True, stdout=subprocess.PIPE,
         encoding="utf-8", timeout=600).stdout)
+    result = run_on_card("run", run_command(output, binary, snapshot), output,
+                         estimate["device_required_bytes"] + DEVICE_MARGIN_BYTES,
+                         wait_minutes, run_minutes, estimate=estimate, **snapshot_bytes(snapshot))
+    return finish(output, result["returncode"])
+
+
+def run_command(output: Path, binary: Path, snapshot: Path) -> list[str]:
     command = [str(binary), "run", str(snapshot), str(output / "scenario.json"), str(output / "record.json")]
     if (output / "reference").is_dir():
         (output / "trace").mkdir()
         command += [str(output / "reference"), str(output / "trace")]
-    result = run_on_card("run", command, output, estimate["device_required_bytes"] + DEVICE_MARGIN_BYTES,
-                         wait_minutes, run_minutes, estimate=estimate, **snapshot_bytes(snapshot))
-    return finish(output, result["returncode"])
+    return command
 
 
 def finish(output: Path, returncode: int) -> bool:
@@ -575,14 +573,11 @@ def finish(output: Path, returncode: int) -> bool:
 def run_mlx(output: Path, binary: Path, run_minutes: float) -> bool:
     """Run on this Mac's GPU under the external footprint guard, which ends the process at the cap."""
     document, snapshot = read_json(output / "plan.json"), snapshot_of(output)
-    if "reference_run" in document:
-        raise RequestError("the MLX run does not compare with the transformers reference yet")
     sizes = snapshot_bytes(snapshot)
     cap = document.get("memory_cap_gib") or -(-sizes["weight_bytes"] // GIB) + MLX_MARGIN_GIB
     print(f"the run is stopped at a process footprint of {cap} GiB", flush=True)
     command = [sys.executable, "-I", str(REPOSITORY / "scripts/ci/mlx_tree_guard.py"), str(cap),
-               str(run_minutes * 60), "--", str(binary), "run", str(snapshot),
-               str(output / "scenario.json"), str(output / "record.json")]
+               str(run_minutes * 60), "--", *run_command(output, binary, snapshot)]
     log = output / "run.log"
     with log.open("wb") as handle:
         returncode = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT).returncode

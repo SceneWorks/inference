@@ -33,7 +33,8 @@ def reply(turn, round_, text, *, prompt, thinking=None, calls=(), generated=100,
         "turn": turn, "round": round_, "prompt_tokens": prompt, "finish_reason": finish,
         "text": text, "thinking": thinking, "tool_calls": list(calls), "token_ids": [1] * generated,
         "sample": {"generated_tokens": generated, "prefix_hit_tokens": 0, "prefill_ms": 2000.0,
-                   "decode_tok_s": 50.0, "peak_memory_bytes": 3 * GIB + WEIGHTS + 5 * GIB},
+                   "decode_tok_s": 50.0, "memory_before_bytes": 3 * GIB + WEIGHTS + GIB,
+                   "peak_memory_bytes": 3 * GIB + WEIGHTS + 5 * GIB},
         "decode": {"proposer": "none"},
     }
 
@@ -120,6 +121,9 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(summary["memory"]["resident_bytes"], WEIGHTS + GIB)
         self.assertEqual(summary["memory"]["peak_bytes"], WEIGHTS + 5 * GIB)
         self.assertEqual(summary["speed"][0]["prefill_tok_s"], 1450)
+        # What is there right after the load says nothing: weights may arrive when they are first used.
+        for after_load in (WEIGHTS // 2, SHARDS):
+            self.assertEqual(self.failed({**good_record(), "device_bytes_after_load": after_load}), [])
         self.assertIn("PASS", acceptance.markdown({"model": "m", "load_seconds": 1.0, **summary}))
 
     def test_each_way_a_run_can_be_wrong_fails_its_own_check(self):
@@ -146,7 +150,8 @@ class CheckTests(unittest.TestCase):
             ((*chat, 2, "text"), "EUR 250, day 283", "computes"),
             ((*chat, 2, "finish_reason"), "length", "ends by itself"),
             (("conversations", 0, "error"), "generate failed", "describe: finished"),
-            (("device_bytes_after_load",), SHARDS, "not the n-gram table"),
+            ((*chat, 0, "sample", "memory_before_bytes"), 3 * GIB + SHARDS, "not the n-gram table"),
+            ((*chat, 0, "sample", "memory_before_bytes"), 3 * GIB + WEIGHTS // 2, "holds its weights"),
             (("device_bytes_load_peak",), 3 * GIB + SHARDS, "the peak is below"),
         ):
             with self.subTest(check=expected):
@@ -162,9 +167,10 @@ class CheckTests(unittest.TestCase):
         summary = acceptance.check(record, RUN)
         self.assertFalse(summary["passed"])
         self.assertIsNone(summary["memory"]["peak_bytes"])
+        self.assertIsNone(summary["memory"]["resident_bytes"])
         text = acceptance.markdown({"model": "m", "load_seconds": 1, **summary})
         self.assertIn("finished\n  - observed: generate failed: needs 144 bytes of workspace", text)
-        self.assertIn("| peak | not measured: no request ran |", text)
+        self.assertIn("| peak | not measured: too few requests ran |", text)
         # What the driver keeps for reuse is shown, and is not taken for the table.
         self.assertIn("| reported by the driver after load | 94.00 |", text)
         self.assertEqual([c["check"] for c in summary["checks"] if not c["passed"]], [
@@ -184,18 +190,6 @@ class CheckTests(unittest.TestCase):
             self.assertTrue(acceptance.summarize(output))
             self.assertIsNone(acceptance.read_json(output / "summary.json")["memory"])
             self.assertIn("PASS", (output / "summary.md").read_text(encoding="utf-8"))
-
-
-class CardTests(unittest.TestCase):
-    def test_a_busy_host_is_waited_for_and_then_refused(self):
-        claim = mock.Mock(side_effect=[RuntimeError("busy"), "card"])
-        with mock.patch.object(acceptance.veda_cuda_guard, "claim_device", claim), \
-                mock.patch.object(acceptance.time, "sleep"), mock.patch("builtins.print"):
-            self.assertEqual(acceptance.claim_card(Path("out"), 3 * GIB + 1, 1), "card")
-            claim.assert_called_with(Path("out"), 3 * 1024 + 1)
-            claim.side_effect = RuntimeError("busy")
-            with self.assertRaises(RuntimeError):
-                acceptance.claim_card(Path("out"), GIB, 0)
 
 
 class MlxTests(unittest.TestCase):
@@ -230,6 +224,15 @@ class MlxTests(unittest.TestCase):
         for cap in (True, "80", 4, 200):
             with self.assertRaises(acceptance.RequestError):
                 plan({"memory_cap_gib": cap})
+
+    def test_a_downloaded_reference_is_passed_to_the_binary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            self.assertEqual(len(acceptance.run_command(output, Path("binary"), output)), 5)
+            (output / "reference").mkdir()
+            command = acceptance.run_command(output, Path("binary"), output)
+            self.assertEqual(command[5:], [str(output / "reference"), str(output / "trace")])
+            self.assertTrue((output / "trace").is_dir())
 
     def test_a_process_that_held_the_table_fails(self):
         passed, _, _ = self.run_mlx({}, f"GUARD_SUMMARY exit=0 max_process_lifetime_max_bytes={SHARDS}")
@@ -271,7 +274,9 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(failed, [])
         self.assertTrue(result["same_tokens"])
         self.assertEqual([row["positions"] for row in result["regions"].values()], [2, 2, 1, 4])
-        self.assertIn("all 3 greedy tokens", "\n".join(acceptance.reference_markdown(result)))
+        text = "\n".join(acceptance.reference_markdown(result))
+        self.assertIn("all 3 greedy tokens", text)
+        self.assertIn("Allowed: 0.5000", text)  # the reference's eager logits are 0.125 higher
 
     def test_a_failure_names_the_first_stage_that_differs(self):
         _, failed = self.compare(pixels=(0.5, -0.4))

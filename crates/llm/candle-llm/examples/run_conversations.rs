@@ -29,16 +29,16 @@ mod cuda_memory;
 /// counts the memory of freed tensors that the process keeps for reuse.
 #[cfg(feature = "cuda")]
 mod high_water {
-    use super::cuda_memory::{cuda_idle_pool_bytes, cuda_used_bytes};
+    use super::cuda_memory::cuda_used_and_live_bytes;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     static PEAK: AtomicU64 = AtomicU64::new(0);
     static USED_PEAK: AtomicU64 = AtomicU64::new(0);
 
     pub fn live() -> Option<u64> {
-        let used = cuda_used_bytes()?;
+        let (used, live) = cuda_used_and_live_bytes()?;
         USED_PEAK.fetch_max(used, Relaxed);
-        Some(used.saturating_sub(cuda_idle_pool_bytes()?))
+        Some(live)
     }
 
     /// The highest the driver reported since the process started.
@@ -144,7 +144,7 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
     #[cfg(feature = "cuda")]
     header.insert(
         "driver_used_bytes_after_load".into(),
-        json!(cuda_memory::cuda_used_bytes()),
+        json!(cuda_memory::cuda_used_and_live_bytes().map(|(used, _)| used)),
     );
     #[cfg_attr(not(feature = "cuda"), allow(unused))]
     let mut document =
