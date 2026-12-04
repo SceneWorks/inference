@@ -1,12 +1,13 @@
 # SW-7366 — MLX: H3-Image renders from every RefMod kind
-# (h3_image_refmod_real::h3_image_renders_from_every_refmod_kind). Eighteen 1024² bf16 renders and five
-# RefMod extractions in one process, from images the run renders or draws itself. The identity score is
+# (h3_image_refmod_real::h3_image_renders_from_every_refmod_kind). Twenty-two 1024² bf16 renders and
+# five RefMod extractions in one process, from images the run renders or draws itself. The identity score is
 # reported, never gated. The test runs under the external process-tree footprint guard
 # (scripts/ci/mlx_tree_guard.py) with a stated cap of 80 GiB: the staged bf16 DiT's estimate is 66.5 GB
-# and its measured MLX peak 54.5 GB (SW-7104 at3). It is name-selected with `--exact`, built with the
-# registered `model-inference-proof` feature, run with MODEL_INFERENCE_CASE_FQN set and checked by
-# verify_model_inference_log.py. PNGs, RefMods, receipt.json, contact-sheet.png and the log go to
-# $RUNNER_TEMP/minimax-h3-image-refmod.
+# and its measured MLX peak 54.5 GB (SW-7104 at3). Its 10800 s wall limit is for weights on local disk
+# (stage-the-probe-weights-locally.sh), where the whole run should take 45-75 minutes. It is
+# name-selected with `--exact`, built with the registered `model-inference-proof` feature, run with
+# MODEL_INFERENCE_CASE_FQN set and checked by verify_model_inference_log.py. PNGs, RefMods, receipt.json,
+# contact-sheet.png and the log go to $RUNNER_TEMP/minimax-h3-image-refmod.
 set -o pipefail
 out="$RUNNER_TEMP/minimax-h3-image-refmod"
 mkdir -p "$out"
