@@ -2,7 +2,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use super::*;
+use crate::decode::engine::tree_tests::{chi_square, dense};
+use crate::decode::engine::{DraftSampler, Drafts, Proposal, ProposeContext, Proposer};
+use crate::decode::step::generate_step;
+use crate::decode::{
+    generate_speculative, CancelFlag, GenerationConfig, MtpProposer, SpeculativePrompt, StepModel,
+    StepRequest,
+};
 use crate::models::block_draft::tests::proof_device;
+use crate::primitives::input_ids;
+use crate::primitives::sampler::{shaped_candidates, SamplingParams};
 
 fn fixtures() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/qwen4"))
@@ -127,7 +136,9 @@ fn half_precision_logits_stay_near_the_reference() {
         _ => DType::BF16,
     };
     let reference = reference();
-    let model = tiny(&device, dtype);
+    let mut weights = Weights::from_dir(fixtures().join("tiny"), &device).unwrap();
+    let model = model(&weights, dtype);
+    let head = Qwen35Mtp::from_weights_format_consuming(&mut weights, &model, None).unwrap();
     for (case, sizes) in [
         ("text", vec![12]),
         ("text", vec![1; 12]),
@@ -143,6 +154,21 @@ fn half_precision_logits_stay_near_the_reference() {
         println!("{case} {dtype:?} {sizes:?}: {mean:e} on average");
         assert!(mean < 0.045, "{case}, {sizes:?}: {mean}");
     }
+
+    // And the head's, after the target's own streams.
+    let tokens = ids_of(&reference, "long");
+    let next: Vec<i32> = tokens[1..].iter().map(|&id| id as i32).collect();
+    let (_, rows) = model
+        .forward_with_hidden(&ids(&model, &tokens), &mut model.new_cache(), 0)
+        .unwrap();
+    let rows = rows.narrow(1, 0, 63).unwrap();
+    let (logits, _) = head
+        .forward_sequence(&next, &rows, 1, &mut head.new_cache())
+        .unwrap();
+    let mean = differences(&logits, &reference["long.mtp_logits"]);
+    let mean: f32 = mean.mean_all().unwrap().to_scalar().unwrap();
+    println!("head {dtype:?}: {mean:e} on average");
+    assert!(mean < 0.045, "head: {mean}");
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::half_precision_logits_stay_near_the_reference");
@@ -549,4 +575,238 @@ fn a_restored_prefix_continues_as_the_whole_prompt_does() {
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_restored_prefix_continues_as_the_whole_prompt_does");
+}
+
+/// The tiny checkpoint and its head, with the attention budget `budget` tokens instead of 12.
+fn with_head(device: &Device, budget: usize) -> (Qwen35Model, Qwen35Mtp) {
+    let mut weights = Weights::from_dir(fixtures().join("tiny"), device).unwrap();
+    let mut config = tiny_config();
+    let sparse = &mut config.qwen4.as_mut().unwrap().sparse_attention;
+    sparse.budget_tokens = budget;
+    let prefix = "model.language_model";
+    let model = Qwen35Model::from_weights_dtype(&weights, prefix, config, None, DType::F32);
+    let model = model.unwrap();
+    let head = Qwen35Mtp::from_weights_format_consuming(&mut weights, &model, None).unwrap();
+    (model, head)
+}
+
+fn config(max_new_tokens: usize, sampling: SamplingParams, seed: u64) -> GenerationConfig {
+    GenerationConfig {
+        max_new_tokens,
+        sampling,
+        seed: Some(seed),
+        stop_tokens: Vec::new(),
+    }
+}
+
+/// The head, whose drafts are exchanged for ones that are right for a known number of tokens: for
+/// none, for one, and so on in turn. What the head itself proposed is kept.
+struct Corrected<'a> {
+    head: MtpProposer<'a>,
+    /// The prompt and the reply.
+    truth: &'a [i32],
+    wrong: i32,
+    proposed: Vec<(usize, Vec<i32>)>,
+}
+
+impl Proposer for Corrected<'_> {
+    fn kind(&self) -> core_llm::ProposerKind {
+        self.head.kind()
+    }
+    fn wants_hidden(&self) -> bool {
+        true
+    }
+    fn warm(&mut self, prompt: &[i32], hidden: Option<&Tensor>) -> Result<()> {
+        self.head.warm(prompt, hidden)
+    }
+    fn propose(
+        &mut self,
+        ctx: &ProposeContext<'_>,
+        sampler: &mut DraftSampler<'_, '_>,
+    ) -> Result<Proposal> {
+        let Some(Drafts::Device(ids)) = self.head.propose(ctx, sampler)?.drafts else {
+            panic!("greedy drafts stay on the device");
+        };
+        let ids: Vec<u32> = ids.flatten_all()?.to_vec1()?;
+        let at = ctx.history.len();
+        let kept = self.proposed.len() % (ids.len() + 1);
+        let drafts = (0..ids.len())
+            .map(|i| match self.truth.get(at + i) {
+                Some(&token) if i < kept => token,
+                Some(&token) if token == self.wrong => token - 1,
+                _ => self.wrong,
+            })
+            .collect();
+        let ids = ids.into_iter().map(|id| id as i32).collect();
+        self.proposed.push((at, ids));
+        Ok(Proposal {
+            drafts: Some(Drafts::Host(drafts)),
+            ..Proposal::default()
+        })
+    }
+    fn commit(&mut self, cur: i32, accepted: &[i32], kept: Option<&Tensor>, at: i32) -> Result<()> {
+        self.head.commit(cur, accepted, kept, at)
+    }
+}
+
+/// Every draft length from none to all of it is accepted at every place in a group, around an end of
+/// text in the prompt and in a rejected draft, below the attention budget and above it. The reply
+/// stays the plain one, and what the head proposes after each rejection is what a head proposes that
+/// saw nothing but the accepted tokens.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
+    let (_guard, device) = proof_device();
+    let tokens: Vec<i32> = ids_of(&reference(), "long")
+        .into_iter()
+        .map(|id| id as i32)
+        .collect();
+    let end_of_text = tokens[37];
+    for budget in [12, 2048] {
+        let (model, head) = with_head(&device, budget);
+        let mut rejected_after = std::collections::BTreeSet::new();
+        for length in [1, 9, 10, 11, 12, 36, 37, 38, 39, 40, 64] {
+            let prompt = &tokens[..length];
+            let greedy = config(24, SamplingParams::default(), 0);
+            let cancel = CancelFlag::new();
+            let (plain, record) =
+                generate_step(&model, prompt, &greedy, &cancel, &mut |_| {}, None).unwrap();
+            // One token read per step, like any model's, beside what the experts' dispatch reads
+            // (on a GPU that of the prompt alone): the lookup gets its ids from the host. Drafts
+            // made on the device are read once more.
+            let forwards = if device.is_cpu() { 24 } else { 1 };
+            assert!(
+                record.host_syncs <= 24 + 8 * forwards,
+                "{}",
+                record.host_syncs
+            );
+            let run = generate_speculative(
+                &model,
+                &mut MtpProposer::new(&head),
+                SpeculativePrompt::Tokens(prompt),
+                &greedy,
+                3,
+                &cancel,
+                &mut |_| {},
+                None,
+            )
+            .unwrap();
+            let syncs = run.record.host_syncs_per_verify_step().unwrap();
+            let experts = if device.is_cpu() { 8.0 + 3.0 } else { 0.0 };
+            assert!(syncs <= 2.0 + experts, "{syncs}");
+            assert_eq!(run.output.tokens, plain.tokens, "{budget}, {length} tokens");
+            let truth = [prompt, &plain.tokens].concat();
+            let mut proposer = Corrected {
+                head: MtpProposer::new(&head),
+                truth: &truth,
+                wrong: end_of_text,
+                proposed: Vec::new(),
+            };
+            let run = generate_speculative(
+                &model,
+                &mut proposer,
+                SpeculativePrompt::Tokens(prompt),
+                &greedy,
+                3,
+                &cancel,
+                &mut |_| {},
+                None,
+            )
+            .unwrap();
+            assert_eq!(run.output.tokens, plain.tokens, "{budget}, {length} tokens");
+            assert!(run.record.accepted_tokens > 0);
+            // `truth[..at]` is committed, and its last token is the first that is fed. The target's
+            // hidden rows for all of it but that one warm the head.
+            let all = input_ids(&truth, &device).unwrap();
+            let mut cache = model.new_cache();
+            let (_, rows) = model.forward_with_hidden(&all, &mut cache, 0).unwrap();
+            for (step, (at, proposed)) in proposer.proposed.iter().enumerate() {
+                rejected_after.insert((at + step % (proposed.len() + 1)) % 4);
+                let mut cache = head.new_cache();
+                let seen = rows.narrow(1, 0, at - 1).unwrap();
+                let (logits, streams) = head
+                    .forward_sequence(&truth[1..*at], &seen, 1, &mut cache)
+                    .unwrap_or_else(|e| panic!("{at}: {e}"));
+                let last = |t: Tensor| t.narrow(1, at - 2, 1).unwrap();
+                let (mut logits, mut row) = (last(logits), last(streams));
+                for (depth, &draft) in proposed.iter().enumerate() {
+                    let best = logits.flatten_all().unwrap().argmax(0).unwrap();
+                    let best: u32 = best.to_scalar().unwrap();
+                    assert_eq!(
+                        best as i32, draft,
+                        "{budget}, {length}: draft {depth} at {at}"
+                    );
+                    let next = (at + depth) as i32;
+                    (logits, row) = head.step(draft, &row, depth + 1, next, &mut cache).unwrap();
+                }
+            }
+        }
+        assert_eq!(rejected_after.len(), 4, "{rejected_after:?}");
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::rejected_drafts_leave_no_trace_in_the_model_or_its_head");
+}
+
+/// Sampled tokens follow the model's own distribution when the head drafts them: the first three
+/// tokens of many replies against the product of their probabilities.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn sampled_mtp_drafts_keep_the_target_distribution() {
+    let (_guard, device) = proof_device();
+    let (model, head) = with_head(&device, 12);
+    // Above the budget, with an end of text four tokens back.
+    let prompt: Vec<i32> = ids_of(&reference(), "long")[..42]
+        .iter()
+        .map(|&id| id as i32)
+        .collect();
+    let sampling = SamplingParams {
+        temperature: 1.0,
+        top_k: 3,
+        top_p: 1.0,
+        ..SamplingParams::default()
+    };
+    let distribution = |history: &[i32]| {
+        let mut cache = StepModel::new_cache(&model);
+        let step = model.forward_step(&mut cache, StepRequest::last(history));
+        let some = shaped_candidates(&step.unwrap().logits, history, &sampling, None).unwrap();
+        let p = dense(&some, 256);
+        p.into_iter().enumerate().filter(|&(_, p)| p > 0.0)
+    };
+    let mut cells = HashMap::new();
+    let mut p = Vec::new();
+    for (a, pa) in distribution(&prompt) {
+        let one = [&prompt[..], &[a as i32]].concat();
+        for (b, pb) in distribution(&one) {
+            let two = [&one[..], &[b as i32]].concat();
+            for (c, pc) in distribution(&two) {
+                cells.insert([a as i32, b as i32, c as i32], p.len());
+                p.push(pa * pb * pc);
+            }
+        }
+    }
+    let mut counts = vec![0u64; p.len()];
+    let (mut proposed, mut accepted) = (0, 0);
+    for seed in 0..3000 {
+        let run = generate_speculative(
+            &model,
+            &mut MtpProposer::new(&head),
+            SpeculativePrompt::Tokens(&prompt),
+            &config(4, sampling, seed),
+            2,
+            &CancelFlag::new(),
+            &mut |_| {},
+            None,
+        )
+        .unwrap();
+        counts[cells[&run.output.tokens[..3]]] += 1;
+        proposed += run.record.proposed_tokens;
+        accepted += run.record.accepted_tokens;
+    }
+    let (chi2, critical) = chi_square(&counts, &p);
+    println!("{accepted} of {proposed} accepted, chi-square {chi2:.1} (critical {critical:.1})");
+    assert!(accepted > 0 && chi2 < critical, "{chi2:.1}");
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::sampled_mtp_drafts_keep_the_target_distribution");
 }

@@ -536,21 +536,48 @@ fn kinds() -> Vec<(String, TextLlmRequest)> {
     kinds
 }
 
-/// A [`snapshot`] whose attention keeps `budget` groups' tokens, and whose model is eager to stop
+/// A [`snapshot`] whose attention selects `budget` tokens, and whose model is eager to stop
 /// reasoning, so that an answer follows its thoughts. The tiny budget is 12 tokens, which every
 /// prompt here passes; 2048 is the published one, which none does.
-fn snapshot_with_budget(budget: usize) -> tempfile::TempDir {
+///
+/// The random head's drafts are right by chance only. Where `head_agrees`, every block adds a tenth
+/// of what it did, so a reply depends on the last token more than on the others, and the head mixes
+/// the next token's embedding as the target does: its drafts are right if it gets the right token.
+fn snapshot_with_budget(budget: usize, head_agrees: bool) -> tempfile::TempDir {
     let dir = snapshot_with(|tensors| {
-        let head = tensors.get_mut("lm_head.weight").unwrap();
-        let scale: Vec<f32> = (0..head.dim(0).unwrap() as u32)
+        let scaled = |tensor: &Tensor, by: &[f32]| {
+            let by = Tensor::new(by, &Device::Cpu)?.unsqueeze(1)?;
+            let tensor = tensor.to_dtype(DType::F32)?.broadcast_mul(&by)?;
+            tensor.to_dtype(DType::BF16)
+        };
+        let by: Vec<f32> = (0..256)
             .map(|id| if id == THINK_END { 3.0 } else { 1.0 })
             .collect();
-        let scale = Tensor::new(scale, &Device::Cpu).unwrap();
-        *head = head
-            .to_dtype(DType::F32)
-            .and_then(|head| head.broadcast_mul(&scale.unsqueeze(1)?))
-            .and_then(|head| head.to_dtype(DType::BF16))
-            .unwrap();
+        let head = tensors.get_mut("lm_head.weight").unwrap();
+        *head = scaled(head, &by).unwrap();
+        if !head_agrees {
+            return;
+        }
+        for (name, tensor) in tensors.iter_mut() {
+            let adds = [
+                "o_proj.weight",
+                "out_proj.weight",
+                "down_proj",
+                "down_proj.weight",
+            ];
+            let adds = adds.iter().any(|end| name.ends_with(&format!(".{end}")))
+                || name == "mtp.fc_hidden.weight";
+            if adds && !name.contains("visual") {
+                *tensor = scaled(tensor, &[0.1]).unwrap();
+            }
+        }
+        for part in ["hc_norm", "input_mix_weight_down", "input_mix_weight_up"] {
+            let mixer = format!("hyper_connection_mixer.{part}.weight");
+            let target = tensors[&format!("model.language_model.{mixer}")].clone();
+            tensors.insert(format!("mtp.{mixer}"), target);
+        }
+        let same = Tensor::eye(32, DType::BF16, &Device::Cpu).unwrap();
+        tensors.insert("mtp.fc_embedding.weight".into(), same);
     });
     edit_config(dir.path(), |config| {
         config["indexer_budget"] = json!(budget)
@@ -610,8 +637,8 @@ fn run(provider: &LlamaProvider, request: &TextLlmRequest) -> (TextLlmOutput, Ve
 fn speculative_requests_give_the_plain_reply() {
     let mtp = |depth| Speculative::proposer(SpeculativeProposer::Mtp, depth);
     let lookup = |depth| Speculative::proposer(SpeculativeProposer::PromptLookup, depth);
-    for budget in [12, 2048] {
-        let dir = snapshot_with_budget(budget);
+    for (budget, head_agrees) in [(12, false), (12, true), (2048, false), (2048, true)] {
+        let dir = snapshot_with_budget(budget, head_agrees);
         let provider = load_exact(dir.path());
         let mut accepted = HashMap::new();
         for (name, request) in kinds() {
@@ -660,14 +687,34 @@ fn speculative_requests_give_the_plain_reply() {
                 if drafted_by == ProposerKind::Mtp {
                     assert!(report.proposed_tokens > 0, "{name}, {speculative:?}");
                 }
+                if drafted_by == ProposerKind::Mtp && head_agrees {
+                    assert!(
+                        report.accepted_tokens * 5 > report.proposed_tokens,
+                        "{name}"
+                    );
+                }
                 println!(
-                    "{budget}, {name}, {speculative:?}: {} of {}",
+                    "{budget}, {head_agrees}, {name}, {speculative:?}: {} of {}",
                     report.accepted_tokens, report.proposed_tokens
                 );
                 *accepted.entry(format!("{drafted_by:?}")).or_insert(0) += report.accepted_tokens;
             }
         }
         assert!(accepted.values().all(|&n| n > 0), "{accepted:?}");
+        if head_agrees {
+            // In the type the provider computes in, where a draft can be off by a rounding.
+            let provider = load(dir.path());
+            for (name, request) in kinds().into_iter().take(4).step_by(2) {
+                let speculative = Some(mtp(3));
+                let request = TextLlmRequest {
+                    speculative,
+                    ..request
+                };
+                let report = run(&provider, &request).0.decode.unwrap();
+                let (accepted, proposed) = (report.accepted_tokens, report.proposed_tokens);
+                assert!(accepted * 2 > proposed, "{name}: {accepted} of {proposed}");
+            }
+        }
     }
 
     #[cfg(feature = "model-inference-proof")]
@@ -761,7 +808,7 @@ fn a_head_that_does_not_fit_is_left_out() {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_request_without_room_for_the_head_runs_without_it() {
-    let dir = snapshot_with_budget(12);
+    let dir = snapshot_with_budget(12, false);
     let provider = load_exact(dir.path());
     let ask = |speculative| TextLlmRequest {
         speculative: Some(speculative),
@@ -827,7 +874,7 @@ fn a_second_turn_continues_from_the_first() {
         _ => unreachable!(),
     };
     for budget in [12, 2048] {
-        let dir = snapshot_with_budget(budget);
+        let dir = snapshot_with_budget(budget, true);
         for speculative in [
             Speculative::Off,
             Speculative::proposer(SpeculativeProposer::Mtp, 3),
@@ -890,7 +937,7 @@ fn a_second_turn_continues_from_the_first() {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn batched_and_constrained_requests_decode() {
     for budget in [12, 2048] {
-        let dir = snapshot_with_budget(budget);
+        let dir = snapshot_with_budget(budget, true);
         let provider = load_exact(dir.path());
         let mut requests: Vec<TextLlmRequest> = kinds().into_iter().map(|(_, r)| r).collect();
         requests.push(reference("video").0);

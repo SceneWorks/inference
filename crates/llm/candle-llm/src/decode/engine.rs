@@ -1509,20 +1509,22 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             }
 
             // 2. Verify `[cur, drafts…]` in one target step.
-            let verify_ids = match &drafted {
+            let (on_host, on_device);
+            let tokens = match &drafted {
                 Drafts::Host(d) => {
-                    let mut verify = Vec::with_capacity(1 + d.len());
-                    verify.push(cur);
-                    verify.extend_from_slice(d);
-                    input_ids(&verify, device)?
+                    on_host = [&[cur], d.as_slice()].concat();
+                    StepTokens::Host(&on_host)
                 }
-                Drafts::Device(d) => Tensor::cat(&[&cur_ids, d], 1)?,
+                Drafts::Device(d) => {
+                    on_device = Tensor::cat(&[&cur_ids, d], 1)?;
+                    StepTokens::Device(&on_device)
+                }
             };
             let ver_clock = clock.as_ref().map(|c| c.now());
             let out = model.forward_step(
                 cache,
                 StepRequest {
-                    tokens: StepTokens::Device(&verify_ids),
+                    tokens,
                     scope: LogitsScope::All,
                     want_hidden: step_want_hidden,
                     prefill: false,
@@ -2743,7 +2745,7 @@ mod tests {
             multimodal.record.target_forwards_per_verify_step(),
             Some(1.0)
         );
-        assert_eq!(multimodal.stats, text.stats);
+        assert_eq!(untimed(&multimodal.stats), untimed(&text.stats));
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::equal_embedding_multimodal_prefill_matches_the_text_engine_run");
@@ -2841,8 +2843,15 @@ mod tests {
         assert_eq!(run.record.proposer.label(), "none");
         assert_eq!(run.record.path, DecodePath::StepModel);
         assert_eq!(run.record.proposed_tokens, 0);
+        let untimed = |record: &DecodeRecord| {
+            let mut record = record.clone();
+            record.phase_timings = None;
+            record.adaptive_speculative.as_mut().unwrap().cost = None;
+            record
+        };
         assert_eq!(
-            run.record, record,
+            untimed(&run.record),
+            untimed(&record),
             "generate_step's record is the engine's, field for field"
         );
         assert_eq!(
@@ -3924,7 +3933,7 @@ mod tests {
         let first = run(&model, &mut a, &PROMPT, &config, 3);
         let second = run(&model, &mut b, &PROMPT, &config, 3);
         assert_eq!(first.output.tokens, second.output.tokens);
-        assert_eq!(first.stats, second.stats);
+        assert_eq!(untimed(&first.stats), untimed(&second.stats));
         assert!(first.stats.accepted <= first.stats.proposed);
         assert!(first.stats.proposed > 0);
         // Stochastic drafts are host-sampled (a shaped-distribution and a sample transfer each);
@@ -4325,7 +4334,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(via_prefilled.output.tokens, via_tokens.output.tokens);
-        assert_eq!(via_prefilled.stats, via_tokens.stats);
+        assert_eq!(untimed(&via_prefilled.stats), untimed(&via_tokens.stats));
         assert_eq!(via_prefilled.record.kv_cache, via_tokens.record.kv_cache);
 
         #[cfg(feature = "model-inference-proof")]
@@ -4675,6 +4684,15 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::a_demotion_on_the_runs_last_step_is_recorded");
+    }
+
+    /// `stats` without the wall times a run measures, which no two runs share.
+    fn untimed(stats: &SpeculativeStats) -> SpeculativeStats {
+        SpeculativeStats {
+            draft_time: None,
+            phase_timings: None,
+            ..*stats
+        }
     }
 
     fn assert_forward_accounting(label: &str, run: &SpeculativeRun) {
@@ -5819,4 +5837,4 @@ mod tests {
 #[cfg(test)]
 mod adaptive_tests;
 #[cfg(test)]
-mod tree_tests;
+pub(crate) mod tree_tests;
