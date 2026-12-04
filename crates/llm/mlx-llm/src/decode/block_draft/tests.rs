@@ -18,7 +18,7 @@ use crate::decode::stream::{
 use crate::decode::CancelFlag;
 use crate::models::dspine::tests::{tiny_random_target, tiny_target, TINY_VOCAB};
 use crate::models::{dflash2, dspine};
-use crate::primitives::sampler::SamplingParams;
+use crate::primitives::sampler::{penalized_logits, shape_probs_rows_device, SamplingParams};
 use core_llm::BlockDraftPrecision;
 
 /// Each format's tiny draft at `precision` (`None`: dense BF16), labelled.
@@ -421,6 +421,26 @@ fn the_rolled_back_state_is_the_committed_sequence() {
     );
 }
 
+/// The distribution the engine draws a `logits` row from, under the request's knobs and mask: its
+/// top k keeps every token tied on the last place, which in bf16 several tokens of a tiny model are.
+/// The sampler's host [`distribution`](TokenSampler::distribution) keeps the first of them only.
+fn exact_dist(
+    logits: &Array,
+    history: &[i32],
+    params: SamplingParams,
+    mask: Option<&[bool]>,
+) -> Vec<(i32, f64)> {
+    let row = penalized_logits(logits, history, &params, mask).unwrap();
+    let row = Array::from_slice(&row, &[1, row.len() as i32]);
+    let probs = shape_probs_rows_device(&row, &params).unwrap();
+    let probs = crate::primitives::kv_cache::testing::host(&probs);
+    (0..)
+        .zip(probs)
+        .filter(|&(_, p)| p > 0.0)
+        .map(|(token, p)| (token, f64::from(p)))
+        .collect()
+}
+
 /// The exact target distribution of a token after `history`, under the request's knobs and mask.
 fn target_dist(
     model: &Qwen35Model,
@@ -432,19 +452,7 @@ fn target_dist(
     let logits = model
         .decode_logits(&input_ids(history), &mut cache, 0)
         .unwrap();
-    let mut sampler = MlxSampler::new(params, 0);
-    let dist = sampler.distribution(&logits, history, mask).unwrap();
-    let total: f64 = dist.iter().map(|&(_, w)| f64::from(w)).sum();
-    dist.into_iter()
-        .filter(|&(_, w)| w > 0.0)
-        .map(|(t, w)| (t, f64::from(w) / total))
-        .collect()
-}
-
-/// Run `proof` computing in f32. In bf16 several tokens of a tiny model tie on the last place of the
-/// top k: the sampler keeps them all (`sample_device`), where [`target_dist`] keeps the first.
-fn without_ties(proof: fn()) {
-    crate::models::qwen35::with_compute_dtype(Dtype::Float32, proof);
+    exact_dist(&logits, history, params, mask)
 }
 
 /// AC1 (sampled): for each format, the block draft's committed tokens follow the target's
@@ -457,14 +465,6 @@ fn without_ties(proof: fn()) {
 #[ignore = "model inference; explicit model-proof workflow"]
 #[test]
 fn sampled_block_draft_keeps_the_target_distribution() {
-    without_ties(sampled_block_draft_keeps_the_target_distribution_body);
-    crate::model_inference_device::record_model_inference_device();
-    println!(
-        "MODEL_INFERENCE_BODY_COMPLETED decode::block_draft::tests::sampled_block_draft_keeps_the_target_distribution"
-    );
-}
-
-fn sampled_block_draft_keeps_the_target_distribution_body() {
     let model = tiny_random_target();
     let q8 = Some(BlockDraftPrecision::Q8);
     let mut dspine_cfg = dspine::tests::tiny_config();
@@ -564,6 +564,10 @@ fn sampled_block_draft_keeps_the_target_distribution_body() {
         );
         }
     }
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "MODEL_INFERENCE_BODY_COMPLETED decode::block_draft::tests::sampled_block_draft_keeps_the_target_distribution"
+    );
 }
 
 /// The image placeholder id of the multimodal fixture (any non-mask id of the tiny vocabulary).
@@ -1329,14 +1333,6 @@ fn block_draft_tree_context_is_the_accepted_path() {
 #[ignore = "model inference; explicit model-proof workflow"]
 #[test]
 fn sampled_block_draft_tree_keeps_the_target_distribution() {
-    without_ties(sampled_block_draft_tree_keeps_the_target_distribution_body);
-    crate::model_inference_device::record_model_inference_device();
-    println!(
-        "MODEL_INFERENCE_BODY_COMPLETED decode::block_draft::tests::sampled_block_draft_tree_keeps_the_target_distribution"
-    );
-}
-
-fn sampled_block_draft_tree_keeps_the_target_distribution_body() {
     let model: &'static Qwen35Model = Box::leak(Box::new(tiny_random_target()));
     let q8 = Some(BlockDraftPrecision::Q8);
     let mut dspine_cfg = dspine::tests::tiny_config();
@@ -1457,6 +1453,10 @@ fn sampled_block_draft_tree_keeps_the_target_distribution_body() {
             );
         }
     }
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "MODEL_INFERENCE_BODY_COMPLETED decode::block_draft::tests::sampled_block_draft_tree_keeps_the_target_distribution"
+    );
 }
 
 /// A block-draft proposer that cancels the request as it hands over its tree, keeping the tree
@@ -1870,13 +1870,7 @@ fn image_target_dist(
             .unwrap();
     }
     let history: Vec<i32> = prompt.ids.iter().chain(suffix).copied().collect();
-    let mut sampler = MlxSampler::new(params, 0);
-    let dist = sampler.distribution(&logits, &history, mask).unwrap();
-    let total: f64 = dist.iter().map(|&(_, w)| f64::from(w)).sum();
-    dist.into_iter()
-        .filter(|&(_, w)| w > 0.0)
-        .map(|(t, w)| (t, f64::from(w) / total))
-        .collect()
+    exact_dist(&logits, &history, params, mask)
 }
 
 /// A tiny draft of each format whose every matrix but the norms is scaled by a tenth, scoring 32
@@ -1972,14 +1966,6 @@ fn chi_square(
 #[ignore = "model inference; explicit model-proof workflow"]
 #[test]
 fn sampled_image_block_draft_tree_keeps_the_target_distribution() {
-    without_ties(sampled_image_block_draft_tree_keeps_the_target_distribution_body);
-    crate::model_inference_device::record_model_inference_device();
-    println!(
-        "MODEL_INFERENCE_BODY_COMPLETED decode::block_draft::tests::sampled_image_block_draft_tree_keeps_the_target_distribution"
-    );
-}
-
-fn sampled_image_block_draft_tree_keeps_the_target_distribution_body() {
     let model = crate::models::dspine::tests::tiny_target_biased();
     let prompt = ImagePrompt::new(&model);
     let plain_params = SamplingParams {
@@ -2075,6 +2061,10 @@ fn sampled_image_block_draft_tree_keeps_the_target_distribution_body() {
             );
         }
     }
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "MODEL_INFERENCE_BODY_COMPLETED decode::block_draft::tests::sampled_image_block_draft_tree_keeps_the_target_distribution"
+    );
 }
 
 /// SW-7209 (abort / cancel): on a 64-row image prompt (`mrope_delta` −56), a request cancelled as
