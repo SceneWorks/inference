@@ -831,20 +831,16 @@ impl QwenEmbedding {
     /// The rows of `ids` on the device of `ids`, wherever the table is
     /// ([`Qwen35Config::embedding_device`]).
     fn forward(&self, ids: &Tensor) -> Result<Tensor> {
-        let table = match self {
-            Self::Dense(weight) => weight.device(),
-            Self::Q8(table) => table.device(),
-            Self::Prism(weight) => return __model_proof_output!(weight.embedding(ids)),
-        };
         let device = ids.device();
-        if table.is_cpu() && !device.is_cpu() {
-            return Ok(self.forward(&ids.to_device(table)?)?.to_device(device)?);
-        }
-        match self {
-            Self::Dense(weight) => __model_proof_output!(embed(weight, ids)),
-            Self::Q8(table) => __model_proof_output!(table.forward(ids)),
-            Self::Prism(_) => unreachable!("returned above"),
-        }
+        let rows = || -> Result<Tensor> {
+            let rows = match self {
+                Self::Dense(weight) => embed(weight, &ids.to_device(weight.device())?)?,
+                Self::Q8(table) => table.forward(&ids.to_device(table.device())?)?,
+                Self::Prism(weight) => weight.embedding(ids)?,
+            };
+            Ok(rows.to_device(device)?)
+        };
+        __model_proof_output!(rows())
     }
 }
 

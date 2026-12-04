@@ -295,6 +295,46 @@ fn a_checkpoint_with_one_tensor_per_expert_is_the_same_model() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_checkpoint_with_one_tensor_per_expert_is_the_same_model");
 }
 
+/// A token embedding in system memory, as a GPU load of Qwen4 keeps it, gives the rows it gives from
+/// the device, bit for bit.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn the_embedding_gives_the_same_rows_from_system_memory() {
+    let (_guard, device) = proof_device();
+    let weights = Weights::from_dir(fixtures().join("tiny"), &Device::Cpu).unwrap();
+    let table = weights
+        .require("model.language_model.embed_tokens.weight")
+        .unwrap();
+    let blocks = candle_core::quantized::QTensor::quantize(
+        &table.to_dtype(DType::F32).unwrap(),
+        crate::prepare::REMAINING_MATRIX_SPEC.dtype,
+    )
+    .unwrap();
+    let blocks = crate::primitives::quant::to_ggml_block_tensor(&blocks).unwrap();
+    let q8 = |device: &Device| {
+        let table = crate::primitives::quant::Q8RowEmbedding::from_stored("t", &blocks, device);
+        QwenEmbedding::Q8(std::sync::Arc::new(table.unwrap()))
+    };
+    let dense = |device: &Device| QwenEmbedding::Dense(table.to_device(device).unwrap());
+    let ids = Tensor::from_iter(0..256u32, &device).unwrap();
+    let ids = ids.reshape((2, 128)).unwrap();
+    let mut seen = Vec::new();
+    for make in [&q8 as &dyn Fn(&Device) -> QwenEmbedding, &dense] {
+        let [here, there] = [&device, &Device::Cpu].map(|at| {
+            let rows = make(at).forward(&ids).unwrap();
+            assert!(rows.device().same_device(&device));
+            let rows = rows.to_dtype(DType::F32).unwrap().flatten_all().unwrap();
+            rows.to_vec1::<f32>().unwrap()
+        });
+        assert!(here == there && here.iter().any(|&x| x != 0.0));
+        seen.push(here);
+    }
+    assert!(seen[0] != seen[1]);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::the_embedding_gives_the_same_rows_from_system_memory");
+}
+
 /// Returning to an earlier position restores everything a draft changed: the n-gram history, the
 /// convolution's rows, the group a rejected token completed, and the KV and recurrent states.
 #[test]
