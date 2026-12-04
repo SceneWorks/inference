@@ -1504,4 +1504,4 @@ impl Head {
 
 #[cfg(test)]
 #[path = "qwen4/tests.rs"]
-mod tests;
+pub(crate) mod tests;

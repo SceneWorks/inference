@@ -4,7 +4,8 @@
 //! out on the host which tokens each query may read. The step here does neither: what it keeps lives
 //! in buffers of a fixed size, written in place, and everything that depends on the step's position
 //! is in [`Fixed::index`] and [`Fixed::bounds`], which [`Decoder::stage`] writes on the host before
-//! the step together with the step's rows of the n-gram table.
+//! the step together with the step's rows of the n-gram table and of the token embedding. Those two
+//! tables are in system memory on a GPU.
 
 use super::*;
 use crate::decode::graph::capturing;
@@ -22,6 +23,8 @@ pub(in super::super) struct Fixed {
     /// `[3, MAX]`, per query of the step: how many groups are complete at its position, the first
     /// token after them, and the token after its own.
     bounds: Tensor,
+    /// The embeddings of the step's tokens `[1, MAX, hidden]`.
+    embeds: Tensor,
     /// One per lookup layer: the step's table rows `[1, MAX, embed_dim]`.
     table_rows: Vec<Tensor>,
     /// One per lookup layer: the convolution's newest input rows, position `p` in row
@@ -36,7 +39,7 @@ pub(in super::super) struct Fixed {
     numbers: Tensor,
     /// `[Size::groups]`: see [`Ordinals`].
     descending: Tensor,
-    /// The position and tokens the first four were written for.
+    /// The position and tokens the buffers up to [`Self::table_rows`] were written for.
     staged: Option<(usize, Vec<u32>)>,
     /// They were written since the last step, so the step need not look at its tokens.
     fresh: bool,
@@ -64,7 +67,9 @@ pub(in super::super) struct Size {
     reach: usize,
     group: usize,
     budget: usize,
-    /// Widths of a table row, a convolution input row, a group key and a [`Fixed::recent`] row.
+    /// Widths of a token's embedding, a table row, a convolution input row, a group key and a
+    /// [`Fixed::recent`] row.
+    hidden: usize,
     embed: usize,
     tail: usize,
     key: usize,
@@ -84,14 +89,16 @@ impl Size {
         keep: usize,
     ) -> Self {
         let (ngram, index) = (&qwen4.ngram, qwen4.sparse_attention);
+        let hidden = cfg.hidden_size.max(0) as usize;
         Self {
             tokens,
             keep,
             reach: (ngram.conv_kernel - 1) * ngram.ngram_size,
             group: index.group_size,
             budget: index.budget_groups(),
+            hidden,
             embed: ngram.embed_dim,
-            tail: qwen4.residual_streams.count * cfg.hidden_size.max(0) as usize,
+            tail: qwen4.residual_streams.count * hidden,
             key: index.head_dim,
             recent: index.head_dim + 2 * cfg.rotary_dim().max(0) as usize,
             lookups: ngram.layers.len(),
@@ -148,7 +155,8 @@ impl Size {
 
     /// Bytes of [`Fixed`]'s tensors.
     pub(in super::super) fn bytes(&self) -> u64 {
-        let rows = self.lookups * (MAX * self.embed + self.tail_rows() * self.tail)
+        let rows = MAX * self.hidden
+            + self.lookups * (MAX * self.embed + self.tail_rows() * self.tail)
             + self.attentions * (self.recent_rows() * self.recent + self.key_rows() * self.key);
         let numbers = self.index()[5] + 3 * MAX + self.numbers() + self.groups();
         (rows * self.dtype.size_in_bytes() + numbers * 4) as u64
@@ -170,6 +178,7 @@ impl Fixed {
         Ok(Self {
             index: Tensor::zeros(size.index()[5], DType::U32, device)?,
             bounds: Tensor::zeros((3, MAX), DType::F32, device)?,
+            embeds: Tensor::zeros((1, MAX, size.hidden), size.dtype, device)?,
             table_rows: rows(size.lookups, MAX, size.embed)?,
             tails: rows(size.lookups, size.tail_rows(), size.tail)?,
             recent: rows(size.attentions, size.recent_rows(), size.recent)?,
@@ -189,7 +198,15 @@ impl Fixed {
 
     /// Every buffer a step reads or writes.
     fn buffers(&self) -> impl Iterator<Item = &Tensor> {
-        [&self.index, &self.bounds, &self.numbers, &self.descending]
+        let Self {
+            index,
+            bounds,
+            embeds,
+            numbers,
+            descending,
+            ..
+        } = self;
+        [index, bounds, embeds, numbers, descending]
             .into_iter()
             .chain(&self.table_rows)
             .chain(&self.tails)
@@ -340,8 +357,9 @@ impl Fixed {
         Self::new(self.size, self.index.device())
     }
 
-    /// Write what the step of `ids` at position `at` reads of the host, `rows` being its table rows.
-    fn write(&mut self, at: usize, ids: &[u32], rows: &[Tensor]) -> Result<()> {
+    /// Write what the step of `ids` at position `at` reads of the host, `embeds` being their
+    /// embeddings and `rows` their table rows.
+    fn write(&mut self, at: usize, ids: &[u32], embeds: &Tensor, rows: &[Tensor]) -> Result<()> {
         let (size, device) = (self.size, self.index.device());
         let (tail_rows, recent_rows) = (size.tail_rows(), size.recent_rows());
         let first = at / size.group;
@@ -374,6 +392,7 @@ impl Fixed {
             .slice_set(&Tensor::from_vec(index, self.index.dim(0)?, device)?, 0, 0)?;
         self.bounds
             .slice_set(&Tensor::from_vec(bounds, (3, MAX), device)?, 0, 0)?;
+        self.embeds.slice_set(embeds, 1, 0)?;
         for (buffer, rows) in self.table_rows.iter().zip(rows) {
             buffer.slice_set(rows, 1, 0)?;
         }
@@ -393,6 +412,11 @@ impl Fixed {
             )?;
         }
         Ok(())
+    }
+
+    /// The embeddings of the step's `n` tokens.
+    pub(in super::super) fn embeds(&self, n: usize) -> Result<Tensor> {
+        Ok(self.embeds.narrow(1, 0, n)?)
     }
 
     /// Run `lookup`, the `layer`th of its kind, over the step's streams.
@@ -563,13 +587,14 @@ impl State {
 }
 
 impl Decoder {
-    /// Prepare the fixed buffers of `state` for a step of the tokens `ids`: read their table rows
-    /// and write everything that depends on the position. Nothing is uploaded when the buffers hold
-    /// it already.
+    /// Prepare the fixed buffers of `state` for a step of the tokens `ids`: read their table rows and
+    /// what `embed` makes of them, and write everything that depends on the position. Nothing is
+    /// uploaded when the buffers hold it already.
     pub(in super::super) fn stage(
         &self,
         state: &mut State,
         ids: &[u32],
+        embed: impl Fn(&[u32]) -> Result<Tensor>,
         dtype: DType,
         device: &Device,
     ) -> Result<()> {
@@ -579,7 +604,10 @@ impl Decoder {
             None => return Err(unsupported("a step at fixed addresses on this cache")),
             Some(fixed) if fixed.held() && current(fixed) => None,
             Some(_) if capturing() => return Err(state.not_staged(ids.len())),
-            Some(_) => Some(self.table_rows(&[&*state], &[ids], dtype, device)?),
+            Some(_) => Some((
+                embed(ids)?,
+                self.table_rows(&[&*state], &[ids], dtype, device)?,
+            )),
         };
         let State {
             fixed: Some(fixed),
@@ -596,8 +624,8 @@ impl Decoder {
             tails.fill_with(Trail::default);
             indexes.fill_with(IndexState::default);
         }
-        if let Some(rows) = rows {
-            fixed.write(at, ids, &rows)?;
+        if let Some((embeds, rows)) = rows {
+            fixed.write(at, ids, &embeds, &rows)?;
         }
         fixed.fresh = true;
         Ok(())

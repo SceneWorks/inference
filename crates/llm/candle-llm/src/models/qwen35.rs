@@ -831,19 +831,37 @@ enum QwenEmbedding {
 }
 
 impl QwenEmbedding {
-    /// The rows of `ids` on the device of `ids`, wherever the table is
-    /// ([`Qwen35Config::embedding_device`]).
+    /// The rows of `ids` on the device of `ids`. Where the table is in system memory
+    /// ([`Qwen35Config::embedding_device`]) and `ids` is not, this waits for the device: a caller that
+    /// knows the ids on the host takes [`rows`](Self::rows).
     fn forward(&self, ids: &Tensor) -> Result<Tensor> {
-        let device = ids.device();
+        if !self.device(ids.device()).same_device(ids.device()) {
+            crate::primitives::host_sync::note_host_sync();
+        }
+        self.rows(ids, ids.device())
+    }
+
+    /// The rows of `ids`, which are on the host or where the table is, on `device`.
+    fn rows(&self, ids: &Tensor, device: &Device) -> Result<Tensor> {
         let rows = || -> Result<Tensor> {
+            let ids = ids.to_device(self.device(device))?;
             let rows = match self {
-                Self::Dense(weight) => embed(weight, &ids.to_device(weight.device())?)?,
-                Self::Q8(table) => table.forward(&ids.to_device(table.device())?)?,
-                Self::Prism(weight) => weight.embedding(ids)?,
+                Self::Dense(weight) => embed(weight, &ids)?,
+                Self::Q8(table) => table.forward(&ids)?,
+                Self::Prism(weight) => weight.embedding(&ids)?,
             };
             Ok(rows.to_device(device)?)
         };
         __model_proof_output!(rows())
+    }
+
+    /// The device of the table of a decoder on `device`.
+    fn device<'a>(&'a self, device: &'a Device) -> &'a Device {
+        match self {
+            Self::Dense(weight) => weight.device(),
+            Self::Q8(table) => table.device(),
+            Self::Prism(_) => device,
+        }
     }
 }
 
@@ -4411,13 +4429,13 @@ impl Qwen35Mtp {
         position: i32,
         cache: &mut Qwen35MtpCache,
     ) -> Result<(Tensor, Tensor)> {
-        let ids = Tensor::from_vec(vec![input_id as i64], (1, 1), &self.device)?;
-        self.step_ids(&ids, previous_hidden, step_idx, position, cache)
+        let embeddings = self.embed(&[input_id])?;
+        self.step_from_embeddings(&embeddings, previous_hidden, step_idx, position, cache)
     }
 
     /// [`step`](Self::step) over a `[1, 1]` id tensor already on the device — how the greedy
     /// proposer feeds each draft's device argmax straight into the next draft step without a host
-    /// transfer (sc-24130).
+    /// transfer (sc-24130), unless the token embedding is in system memory.
     pub fn step_ids(
         &self,
         ids: &Tensor,
@@ -4426,11 +4444,17 @@ impl Qwen35Mtp {
         position: i32,
         cache: &mut Qwen35MtpCache,
     ) -> Result<(Tensor, Tensor)> {
-        if self.layers.is_empty() {
-            return Err(Error::Msg("qwen3_5 MTP has no predictor layers".into()));
-        }
         let embeddings = self.embed_tokens.forward(ids)?.to_dtype(self.dtype)?;
         self.step_from_embeddings(&embeddings, previous_hidden, step_idx, position, cache)
+    }
+
+    /// The embeddings `[1, S, hidden]` of `ids`.
+    fn embed(&self, ids: &[i32]) -> Result<Tensor> {
+        let ids = crate::primitives::input_ids(ids, &Device::Cpu)?;
+        Ok(self
+            .embed_tokens
+            .rows(&ids, &self.device)?
+            .to_dtype(self.dtype)?)
     }
 
     /// Embedding-input twin of [`Self::step`], used when the shifted MTP input row is a fused visual
@@ -4443,6 +4467,9 @@ impl Qwen35Mtp {
         position: i32,
         cache: &mut Qwen35MtpCache,
     ) -> Result<(Tensor, Tensor)> {
+        if self.layers.is_empty() {
+            return Err(Error::Msg("qwen3_5 MTP has no predictor layers".into()));
+        }
         let (logits, hidden) = self.forward_sequence_from_embeddings(
             embeddings,
             previous_hidden,
@@ -4474,9 +4501,7 @@ impl Qwen35Mtp {
                 "qwen3_5 MTP sequence input must not be empty".into(),
             ));
         }
-        let ids: Vec<i64> = input_ids.iter().map(|&id| id as i64).collect();
-        let ids = Tensor::from_vec(ids, (1, input_ids.len()), &self.device)?;
-        let embeddings = self.embed_tokens.forward(&ids)?.to_dtype(self.dtype)?;
+        let embeddings = self.embed(input_ids)?;
         self.forward_sequence_from_embeddings(&embeddings, previous_hidden, 0, position, cache)
     }
 
@@ -4494,9 +4519,7 @@ impl Qwen35Mtp {
                 "qwen3_5 MTP sequence input must not be empty".into(),
             ));
         }
-        let ids: Vec<i64> = input_ids.iter().map(|&id| id as i64).collect();
-        let ids = Tensor::from_vec(ids, (1, input_ids.len()), &self.device)?;
-        let embeddings = self.embed_tokens.forward(&ids)?.to_dtype(self.dtype)?;
+        let embeddings = self.embed(input_ids)?;
         let (cos, sin) =
             self.rope
                 .cos_sin(input_ids.len() as i32, position, self.dtype, &self.device)?;
@@ -5771,7 +5794,11 @@ impl Qwen35Model {
     ) -> Result<()> {
         cache.stage_positions()?;
         let state = cache.qwen4.as_mut().ok_or_else(DecoderLayer::mismatch)?;
-        qwen4.stage(state, ids, self.dtype, &self.device)
+        let embed = |ids: &[u32]| {
+            let _timed = part("token embeddings", &self.device);
+            self.embed_host_ids(ids, 1)
+        };
+        qwen4.stage(state, ids, embed, self.dtype, &self.device)
     }
 
     /// [`streams_hidden`](Self::streams_hidden) of a step [`stage_streams`](Self::stage_streams)
@@ -5796,11 +5823,11 @@ impl Qwen35Model {
             return Err(DecoderLayer::mismatch());
         };
         let fixed = state.staged(s).ok_or_else(|| state.not_staged(s))?;
-        let timed = part("embedding and RoPE tables", &self.device);
+        let timed = part("RoPE tables", &self.device);
         let (cos, sin) = self
             .device_rope
             .cos_sin(&positions.rope_positions(s)?, self.dtype)?;
-        let mut h = qwen4::widen(&self.embed_input_ids(input_ids)?, qwen4.streams)?;
+        let mut h = qwen4::widen(&fixed.embeds(s)?, qwen4.streams)?;
         drop(timed);
         let visible = fixed.visible(s)?;
         let mut at = [0, 0];
@@ -5863,8 +5890,7 @@ impl Qwen35Model {
             let (cos, sin) =
                 self.rope
                     .cos_sin(n as i32, offset + at as i32, self.dtype, &self.device)?;
-            let embeds = self.embed_input_ids(&input_ids.narrow(1, at, n)?)?;
-            Ok((embeds, cos, sin))
+            Ok((self.embed_host_ids(&ids[at..at + n], 1)?, cos, sin))
         };
         self.streams_hidden(qwen4, &ids, cache, check, &input, want_streams)
     }
@@ -6218,7 +6244,6 @@ impl Qwen35Model {
         let rd = self.rope.dim();
         let cos = cos.reshape((b, s, rd))?;
         let sin = sin.reshape((b, s, rd))?;
-        let mut h = self.embed_tokens.forward(input_ids)?.to_dtype(self.dtype)?;
         let keep = caches.iter().map(|c| c.max_checkpoints).max().unwrap_or(0);
         let (mut slots, mut paged, mut states) = (Vec::new(), Vec::new(), Vec::new());
         for cache in caches.iter_mut() {
@@ -6226,9 +6251,8 @@ impl Qwen35Model {
             paged.extend(&mut cache.paged_kv);
             states.extend(&mut cache.qwen4);
         }
-        let mut step = match &self.qwen4 {
+        let (mut h, mut step) = match &self.qwen4 {
             Some(qwen4) => {
-                h = qwen4::widen(&h, qwen4.streams)?;
                 // Every slot gives its ids up, also when another has none: kept ones would be taken
                 // for those of its next forward.
                 let staged = states.iter_mut().map(|state| state.take_staged_ids(s));
@@ -6237,10 +6261,12 @@ impl Qwen35Model {
                     Some(ids) => ids.concat(),
                     None => host_ids(input_ids)?,
                 };
+                let h = qwen4::widen(&self.embed_host_ids(&ids, b)?, qwen4.streams)?;
                 let ids = ids.chunks(s).collect::<Vec<_>>();
-                Some(qwen4.step(states, &ids, keep, self.dtype, &self.device)?)
+                let step = qwen4.step(states, &ids, keep, self.dtype, &self.device)?;
+                (h, Some(step))
             }
-            None => None,
+            None => (self.embed_input_ids(input_ids)?, None),
         };
         let mut attn_idx = 0usize;
         for (i, &physical) in self.visits.iter().enumerate() {
@@ -6804,6 +6830,14 @@ impl Qwen35Model {
     /// ([`Self::splice_image_features`]).
     pub fn embed_input_ids(&self, input_ids: &Tensor) -> Result<Tensor> {
         Ok(self.embed_tokens.forward(input_ids)?.to_dtype(self.dtype)?)
+    }
+
+    /// [`embed_input_ids`](Self::embed_input_ids) of `batch` equally long rows of ids that are on the
+    /// host.
+    fn embed_host_ids(&self, ids: &[u32], batch: usize) -> Result<Tensor> {
+        let ids = Tensor::from_slice(ids, (batch, ids.len() / batch), &Device::Cpu)?;
+        let rows = self.embed_tokens.rows(&ids, &self.device)?;
+        Ok(rows.to_dtype(self.dtype)?)
     }
 
     /// Replace the `image_token_id` rows of `embeds` `[1, S, hidden]` with `image_features`

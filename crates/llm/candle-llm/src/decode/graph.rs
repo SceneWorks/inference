@@ -2730,6 +2730,7 @@ mod cuda_tests {
         generate_speculative, DraftSampler, Drafts, NoProposer, Proposal, ProposeContext, Proposer,
         SpeculativePrompt,
     };
+    use crate::decode::proposers::MtpProposer;
     use crate::decode::step::generate_step;
     use crate::decode::stream::GenerationConfig;
     use crate::primitives::decode_cache::CacheMemory;
@@ -4079,6 +4080,59 @@ mod cuda_tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::graph::cuda_tests::production_decoders_capture_and_replay_token_identical");
+    }
+
+    /// Qwen4's token embedding and n-gram tables are in system memory. Its steps are captured and
+    /// replayed all the same, the verify steps of an MTP head's drafts too.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn a_qwen4_step_replays_with_its_embedding_in_system_memory() {
+        use crate::models::qwen35::qwen4::tests::with_head;
+        let Some((_guard, device, _)) = device() else {
+            #[cfg(feature = "model-inference-proof")]
+            crate::model_proof::missing_required_work("no capturable CUDA device");
+            return;
+        };
+        let (model, _) = with_head(&device, DType::F32, 12);
+        let (mut host, _) = with_head(&device, DType::F32, 12);
+        host.set_device_positions(false);
+        assert_production_model_captures("qwen4", &model, &host);
+        drop((model, host));
+
+        // In bf16, as a GPU computes: the replayed steps give what the same eager steps do.
+        let prompt = [1i32, 7, 3, 42, 9];
+        for budget in [12, 2048] {
+            let (model, head) = with_head(&device, DType::BF16, budget);
+            let decode = |model: &dyn StepModel<Cache = crate::models::Qwen35Cache>, k: usize| {
+                let mut none = NoProposer;
+                let mut mtp = MtpProposer::new(&head);
+                let proposer: &mut dyn Proposer = if k == 0 { &mut none } else { &mut mtp };
+                generate_speculative(
+                    model,
+                    proposer,
+                    SpeculativePrompt::Tokens(&prompt),
+                    &greedy(24),
+                    k,
+                    &CancelFlag::new(),
+                    &mut |_| {},
+                    None,
+                )
+                .unwrap()
+            };
+            for drafts in [0, 3] {
+                let what = format!("qwen4 bf16, {budget} tokens attended, {drafts} MTP drafts");
+                let eager = decode(&model, drafts);
+                let graphs = decode(&GraphRunner::new(&model), drafts);
+                let tally = graphs.record.cuda_graphs;
+                eprintln!("[runner] {what}: {}", tally.describe());
+                assert_eq!(graphs.output.tokens, eager.output.tokens, "{what}");
+                assert_eq!(tally.fallback_reason, None, "{what}");
+                assert!(tally.captured > 0 && tally.replayed > 0, "{what}");
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::graph::cuda_tests::a_qwen4_step_replays_with_its_embedding_in_system_memory");
     }
 
     /// A request decoded through the runner on a thread that then exits leaves nothing recorded

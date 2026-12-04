@@ -977,6 +977,37 @@ fn a_step_replays_at_the_same_addresses() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_step_replays_at_the_same_addresses");
 }
 
+/// A graph replay repeats the device work of a step and nothing the host did beside it, and the token
+/// embedding of a GPU model is in system memory: a step takes its embeddings from what was staged,
+/// whatever the ids it is given say.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_prepared_step_does_not_look_its_tokens_up() {
+    let reference = reference();
+    let (_guard, device) = proof_device();
+    let mut model = tiny(&device, DType::F32);
+    model.set_device_positions(true);
+    let tokens = ids_of(&reference, "long");
+    let expected = &reference["long.logits"];
+    for steps in [1, 4] {
+        let mut cache = model.new_cache_for(72, 3).unwrap();
+        run(&model, &mut cache, &tokens[..16], &[16]);
+        for at in (16..64).step_by(steps) {
+            let step = &tokens[at..at + steps];
+            let others: Vec<u32> = step.iter().map(|&id| (id + 1) % 249).collect();
+            let staged: Vec<i32> = step.iter().map(|&id| id as i32).collect();
+            let staged = StepTokens::Host(&staged);
+            model.stage_step(&mut cache, &staged).unwrap();
+            let logits = run(&model, &mut cache, &others, &[steps]);
+            let gap = gap(&logits, &expected.narrow(0, at, steps).unwrap());
+            assert!(gap < TOLERANCE, "{steps} tokens at {at}: {gap}");
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_prepared_step_does_not_look_its_tokens_up");
+}
+
 /// The buffers of those steps are priced exactly, below the attention budget and above it.
 #[test]
 fn the_fixed_buffers_hold_what_they_are_priced_at() {
@@ -991,14 +1022,15 @@ fn the_fixed_buffers_hold_what_they_are_priced_at() {
 }
 
 /// The tiny checkpoint and its head, with the attention budget `budget` tokens instead of 12.
-fn with_head(device: &Device, budget: usize) -> (Qwen35Model, Qwen35Mtp) {
+pub(crate) fn with_head(device: &Device, dtype: DType, budget: usize) -> (Qwen35Model, Qwen35Mtp) {
     let mut weights = Weights::from_dir(fixtures().join("tiny"), device).unwrap();
     let mut config = tiny_config();
     let sparse = &mut config.qwen4.as_mut().unwrap().sparse_attention;
     sparse.budget_tokens = budget;
     let prefix = "model.language_model";
-    let model = Qwen35Model::from_weights_dtype(&weights, prefix, config, None, DType::F32);
+    let model = Qwen35Model::from_weights_dtype(&weights, prefix, config, None, dtype);
     let model = model.unwrap();
+    assert!(model.embed_tokens.device(device).is_cpu());
     let head = Qwen35Mtp::from_weights_format_consuming(&mut weights, &model, None).unwrap();
     (model, head)
 }
@@ -1076,7 +1108,7 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
         .collect();
     let end_of_text = tokens[37];
     for (budget, stepping) in [(12, false), (2048, false), (12, true), (2048, true)] {
-        let (mut model, head) = with_head(&device, budget);
+        let (mut model, head) = with_head(&device, DType::F32, budget);
         model.set_device_positions(stepping);
         let mut rejected_after = std::collections::BTreeSet::new();
         for length in [1, 9, 10, 11, 12, 36, 37, 38, 39, 40, 64] {
@@ -1087,7 +1119,8 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
                 generate_step(&model, prompt, &greedy, &cancel, &mut |_| {}, None).unwrap();
             // One token read per step, like any model's, beside what the experts' dispatch reads
             // (on a GPU that of the prompt alone): the lookup gets its ids from the host. Drafts
-            // made on the device are read once more.
+            // made on the device are read once more, and all but the last already for the head's
+            // embeddings, which are in system memory.
             let forwards = if device.is_cpu() { 24 } else { 1 };
             assert!(
                 record.host_syncs <= 24 + 8 * forwards,
@@ -1106,8 +1139,8 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
             )
             .unwrap();
             let syncs = run.record.host_syncs_per_verify_step().unwrap();
-            let experts = if device.is_cpu() { 8.0 + 3.0 } else { 0.0 };
-            assert!(syncs <= 2.0 + experts, "{syncs}");
+            let others = if device.is_cpu() { 8.0 + 3.0 } else { 2.0 };
+            assert!(syncs <= 2.0 + others, "{syncs}");
             assert_eq!(run.output.tokens, plain.tokens, "{budget}, {length} tokens");
             let truth = [prompt, &plain.tokens].concat();
             let mut proposer = Corrected {
@@ -1168,7 +1201,7 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn sampled_mtp_drafts_keep_the_target_distribution() {
     let (_guard, device) = proof_device();
-    let (model, head) = with_head(&device, 12);
+    let (model, head) = with_head(&device, DType::F32, 12);
     // Above the budget, with an end of text four tokens back.
     let prompt: Vec<i32> = ids_of(&reference(), "long")[..42]
         .iter()
@@ -1243,7 +1276,7 @@ fn requests_join_and_leave_a_batch_unchanged() {
         ..SamplingParams::default()
     };
     for budget in [12, 2048] {
-        let (model, _) = with_head(&device, budget);
+        let (model, _) = with_head(&device, DType::F32, budget);
         let requests: Vec<BatchRequest> = [1, 9, 64, 38, 12, 39, 3, 50]
             .into_iter()
             .enumerate()
@@ -1285,7 +1318,7 @@ fn requests_join_and_leave_a_batch_unchanged() {
 
     // The second sequence's caller staged its ids, the first one's did not. The second one's are
     // used up all the same, and its next token is read from what it is given.
-    let (model, _) = with_head(&device, 12);
+    let (model, _) = with_head(&device, DType::F32, 12);
     let alone = |next: u32| {
         let mut cache = model.new_cache();
         run(&model, &mut cache, &[5, 6, 7, next], &[3, 1])
