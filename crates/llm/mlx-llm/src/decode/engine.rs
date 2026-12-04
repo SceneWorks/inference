@@ -61,6 +61,7 @@
 //! verify rounds a few bf16 ULP differently from the single-token step, so on real weights a greedy
 //! speculative run tracks, rather than bit-matches, the token-at-a-time run where a near-tie flips.
 
+use std::borrow::Cow;
 use std::time::Instant;
 
 use mlx_layers::exec_policy::MlxExecPolicy;
@@ -90,8 +91,11 @@ use crate::primitives::input_ids;
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache};
 pub use crate::primitives::sampler::SampledToken;
 use crate::primitives::sampler::{
-    acceptance_target, argmax_rows_array, argmax_rows_device, materialize_argmax_and_drafts,
-    read_i32_array, sample_with_path, SamplingParams, SplitMix64, TokenRng,
+    acceptance_target, argmax_masked_rows_device, argmax_rows_array, argmax_rows_device,
+    materialize_argmax_and_drafts, read_i32_array, sample_sparse_candidates,
+    sample_with_packed_mask, sample_with_path, sampler_path, shape_sparse_candidates,
+    verify_linear_device, verify_tree_device, DeviceDraftDist, PackedMaskSlice, SamplingParams,
+    SplitMix64, TokenRng,
 };
 
 /// Constraint state that can be rewound after speculative exploration. The committed state is
@@ -101,6 +105,11 @@ pub trait RewindableConstraintMask: ConstraintMask {
     fn checkpoint(&self) -> usize;
     /// Restore a checkpoint previously returned by [`Self::checkpoint`].
     fn rewind(&mut self, checkpoint: usize);
+    /// Probe up to `max_len` consecutive deterministic tokens allowed by the constraint without
+    /// mutating `self`. Empty when constrained grammar cannot deterministically jump forward.
+    fn forced_tokens(&mut self, _max_len: usize) -> Vec<i32> {
+        Vec::new()
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -930,13 +939,93 @@ pub trait TokenSampler {
     fn reads_history(&self) -> bool {
         true
     }
+    /// Whether this sampler supports on-device packed-bitmask / penalty verification.
+    fn supports_device_verify(&self) -> bool {
+        false
+    }
+    /// Draw one token with a compact packed `u32` allow bitset (falls back to unpacked host slice
+    /// for custom sampler implementations).
+    fn sample_packed(
+        &mut self,
+        logits: &Array,
+        history: &[i32],
+        mask: Option<PackedMaskSlice<'_>>,
+    ) -> Result<SampledToken> {
+        let vocab = *logits.shape().last().unwrap_or(&0) as usize;
+        let bool_mask = mask.map(|m| {
+            (0..vocab)
+                .map(|i| {
+                    let w = m.words.get(i >> 5).copied().unwrap_or(0);
+                    ((w >> (i & 31)) & 1) != 0
+                })
+                .collect::<Vec<bool>>()
+        });
+        self.sample(logits, history, bool_mask.as_deref())
+    }
+    /// Batched masked/penalized greedy argmax across verify rows.
+    fn argmax_masked_rows(
+        &mut self,
+        logits: &Array,
+        base_history: &[i32],
+        extra_histories: &[&[i32]],
+        masks: &[Option<PackedMaskSlice<'_>>],
+    ) -> Result<Vec<i32>> {
+        let _ = (logits, base_history, extra_histories, masks);
+        Err(Error::Unsupported(
+            "sampler does not support batched masked device argmax".into(),
+        ))
+    }
+    /// On-device linear speculative verification.
+    fn verify_linear(
+        &mut self,
+        logits: &Array,
+        draft_ids: &[i32],
+        draft_dists: &[DeviceDraftDist<'_>],
+        base_history: &[i32],
+        stop_tokens: &[i32],
+        masks: &[Option<PackedMaskSlice<'_>>],
+    ) -> Result<(Vec<i32>, usize)> {
+        let _ = (
+            logits,
+            draft_ids,
+            draft_dists,
+            base_history,
+            stop_tokens,
+            masks,
+        );
+        Err(Error::Unsupported(
+            "sampler does not support on-device linear speculative verification".into(),
+        ))
+    }
+    /// On-device tree speculative verification.
+    fn verify_tree(
+        &mut self,
+        logits: &Array,
+        tree: &DraftTree,
+        base_history: &[i32],
+        extra_histories: &[&[i32]],
+        stop_tokens: &[i32],
+        masks: &[Option<PackedMaskSlice<'_>>],
+    ) -> Result<TreeWalk> {
+        let _ = (
+            logits,
+            tree,
+            base_history,
+            extra_histories,
+            stop_tokens,
+            masks,
+        );
+        Err(Error::Unsupported(
+            "sampler does not support on-device tree speculative verification".into(),
+        ))
+    }
 }
 
 /// The MLX sampler: the shared decode sampler [`sample_with_path`] with the seeded [`SplitMix64`].
-/// Plain greedy and temperature / top-k / top-p draws stay on the device and are returned
-/// unevaluated ([`SampledToken::Device`]) — only the chosen id is ever read back, and the engine
-/// can pipeline them; a penalty, a constraint or a degenerate temperature draws on the host and
-/// says why. Every draw is recorded at the branch that ran.
+/// Every non-degenerate draw — including packed-bitmask constraints and repetition/presence
+/// penalties — runs on the device when [`DEVICE_SAMPLER`](crate::switches::DEVICE_SAMPLER) is on;
+/// only degenerate temperatures and disabled device sampler fallbacks draw on the host. Every draw
+/// is recorded at the branch that ran.
 #[derive(Clone, Debug)]
 pub struct MlxSampler {
     params: SamplingParams,
@@ -1054,6 +1143,81 @@ impl TokenSampler for MlxSampler {
     fn reads_history(&self) -> bool {
         self.penalized()
     }
+
+    fn supports_device_verify(&self) -> bool {
+        sampler_path(&self.params, true) == SamplerPath::Device
+    }
+
+    fn sample_packed(
+        &mut self,
+        logits: &Array,
+        history: &[i32],
+        mask: Option<PackedMaskSlice<'_>>,
+    ) -> Result<SampledToken> {
+        let (token, path) =
+            sample_with_packed_mask(logits, history, &self.params, &mut self.rng, mask)?;
+        self.note(path);
+        Ok(token)
+    }
+
+    fn argmax_masked_rows(
+        &mut self,
+        logits: &Array,
+        base_history: &[i32],
+        extra_histories: &[&[i32]],
+        masks: &[Option<PackedMaskSlice<'_>>],
+    ) -> Result<Vec<i32>> {
+        let ids =
+            argmax_masked_rows_device(logits, base_history, extra_histories, &self.params, masks)?;
+        self.device_draws += ids.len() as u64;
+        Ok(ids)
+    }
+
+    fn verify_linear(
+        &mut self,
+        logits: &Array,
+        draft_ids: &[i32],
+        draft_dists: &[DeviceDraftDist<'_>],
+        base_history: &[i32],
+        stop_tokens: &[i32],
+        masks: &[Option<PackedMaskSlice<'_>>],
+    ) -> Result<(Vec<i32>, usize)> {
+        let res = verify_linear_device(
+            logits,
+            draft_ids,
+            draft_dists,
+            base_history,
+            &self.params,
+            stop_tokens,
+            &mut self.rng,
+            masks,
+        )?;
+        self.device_draws += res.0.len().max(1) as u64;
+        Ok(res)
+    }
+
+    fn verify_tree(
+        &mut self,
+        logits: &Array,
+        tree: &DraftTree,
+        base_history: &[i32],
+        extra_histories: &[&[i32]],
+        stop_tokens: &[i32],
+        masks: &[Option<PackedMaskSlice<'_>>],
+    ) -> Result<TreeWalk> {
+        let walk = verify_tree_device(
+            logits,
+            tree,
+            base_history,
+            extra_histories,
+            &self.params,
+            stop_tokens,
+            &mut self.rng,
+            masks,
+        )?;
+        self.device_draws += walk.committed.len().max(1) as u64;
+        Ok(walk)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1096,9 +1260,12 @@ impl Drafts {
 pub struct Proposal {
     /// The proposed continuation after `cur`, in order.
     pub drafts: Drafts,
-    /// For a stochastic run, the proposal distribution `q` each draft was drawn from, one per
-    /// draft. Empty for a greedy run, and for a deterministic proposer (a point mass is assumed).
+    /// For a stochastic run, the host proposal distribution `q` each draft was drawn from, one per
+    /// draft (populated when `device_draft_logits` is not used). Empty for greedy / point-mass.
     pub dists: Vec<Vec<(i32, f32)>>,
+    /// Device-resident `[1, vocab]` draft logits per stochastic draft when on-device speculative
+    /// verification applies (`dists` left empty to avoid vocab-sized DtoH copies).
+    pub device_draft_logits: Vec<Array>,
 }
 
 /// What a proposer sees when asked for drafts.
@@ -1127,6 +1294,7 @@ pub struct ProposeContext<'a> {
 /// One host-sampled draft: the token and, for a stochastic run, the proposal distribution it was
 /// drawn from.
 pub type DraftSample = (i32, Option<Vec<(i32, f32)>>);
+pub type DraftSampleWithLogits = (i32, Option<Vec<(i32, f32)>>, Option<Array>);
 
 /// The engine's draft-sampling policy handed to a proposer: the knobs, the run's sampler and the
 /// (rewindable) constraint.
@@ -1156,16 +1324,73 @@ impl DraftSampler<'_, '_> {
         self.config.stop_tokens.contains(&token)
     }
 
+    /// Whether this step can draw drafts on-device via packed bitmasks and verify target/draft
+    /// probabilities directly on the device without pulling `[vocab]` distributions to host.
+    pub fn device_verify_eligible(&self, _logits: &Array) -> bool {
+        self.sampler.supports_device_verify()
+    }
+
+    /// Sample one draft, using on-device packed-bitmask sampling and keeping `[1, vocab]` draft
+    /// logits on-device for stochastic verification when eligible.
+    pub fn sample_draft_for_verify(
+        &mut self,
+        logits: &Array,
+        draft_history: &[i32],
+    ) -> Result<DraftSampleWithLogits> {
+        if self.device_verify_eligible(logits) {
+            let vocab = *logits.shape().last().unwrap_or(&0) as usize;
+            let packed = self.constraint.as_mut().map(|c| {
+                let (words, cache_id, any) = c.allowed_packed_cached(vocab);
+                PackedMaskSlice {
+                    words: Cow::Owned(words.into_owned()),
+                    cache_id,
+                    any_allowed: any,
+                }
+            });
+            let draft = self
+                .sampler
+                .sample_packed(logits, draft_history, packed)?
+                .resolve()?;
+            if !self.is_stop(draft) {
+                if let Some(c) = self.constraint.as_mut() {
+                    c.accept(draft);
+                    self.advanced = true;
+                }
+            }
+            let keep_logits = (!self.greedy()).then(|| logits.clone());
+            return Ok((draft, None, keep_logits));
+        }
+        let (draft, dist) = self.sample_draft(logits, draft_history)?;
+        Ok((draft, dist, None))
+    }
+
     /// Sample one draft from `[1, vocab]` `logits` given the provisional `draft_history`: the
     /// token and — for a stochastic run — its proposal distribution. Advances the constraint by
     /// the draft unless it is a stop token (the engine rewinds the constraint after the proposal).
-    ///
-    /// A stochastic draft is drawn from the returned distribution itself (one uniform of the seeded
-    /// stream, the host reference's inverse-CDF walk), so the draft is exactly distributed as the
-    /// `q` the acceptance test divides by — a device draw from the same knobs matches `q` only in
-    /// distribution, and only up to threshold ties.
     pub fn sample_draft(&mut self, logits: &Array, draft_history: &[i32]) -> Result<DraftSample> {
         let greedy = self.greedy();
+        if greedy && self.device_verify_eligible(logits) {
+            let vocab = *logits.shape().last().unwrap_or(&0) as usize;
+            let packed = self.constraint.as_mut().map(|c| {
+                let (words, cache_id, any) = c.allowed_packed_cached(vocab);
+                PackedMaskSlice {
+                    words: Cow::Owned(words.into_owned()),
+                    cache_id,
+                    any_allowed: any,
+                }
+            });
+            let draft = self
+                .sampler
+                .sample_packed(logits, draft_history, packed)?
+                .resolve()?;
+            if !self.is_stop(draft) {
+                if let Some(c) = self.constraint.as_mut() {
+                    c.accept(draft);
+                    self.advanced = true;
+                }
+            }
+            return Ok((draft, None));
+        }
         let mask = self.constraint.as_mut().map(|c| c.allowed());
         let (draft, dist) = if greedy {
             let draft = self
@@ -1188,13 +1413,10 @@ impl DraftSampler<'_, '_> {
 }
 
 impl DraftSampler<'_, '_> {
-    /// Sample one draft among `candidates` (distinct ids below `width`, ascending) scored
-    /// `scores`, every other id of the `width`-wide vocabulary at `-inf` — a block draft's
-    /// refined row (SW-F360). The draw is [`sample_draft`](Self::sample_draft)'s over that dense
-    /// row, so the knobs, penalties and constraint apply and a stochastic draft's `q` is exactly
-    /// what it was drawn from. A plain greedy run (no penalty, no constraint) takes the row's
-    /// argmax on the host — the lowest id among equal scores, as the dense argmax. `None` when
-    /// the constraint allows no candidate: the proposal stops there.
+    /// Sample one draft among `candidates` (distinct ids below `width`) scored `scores`, every other
+    /// id of the `width`-wide vocabulary at `-inf` — a block draft's refined row (SW-F360).
+    /// Evaluates candidates sparsely in host memory without allocating a full `width`-wide dense
+    /// row. `None` when the constraint allows no candidate: the proposal stops there.
     pub fn sample_among(
         &mut self,
         candidates: &[i32],
@@ -1207,17 +1429,37 @@ impl DraftSampler<'_, '_> {
         }
         if self.greedy() && self.constraint.is_none() && !self.sampler.reads_history() {
             let best =
-                scores
+                candidates
                     .iter()
-                    .enumerate()
-                    .fold(None, |best: Option<(usize, f32)>, (i, &s)| match best {
-                        Some((_, b)) if s <= b => best,
-                        _ => Some((i, s)),
+                    .zip(scores)
+                    .fold(None, |best: Option<(i32, f32)>, (&t, &s)| match best {
+                        Some((b, bs)) if s < bs || (s == bs && t > b) => best,
+                        _ => Some((t, s)),
                     });
-            return Ok(best.map(|(i, _)| (candidates[i], None)));
+            return Ok(best.map(|(t, _)| (t, None)));
         }
-        self.sample_draft(&dense_row(candidates, scores, width), draft_history)
-            .map(Some)
+        let params = *self.sampler.params();
+        let (mask, mut u_fn) = (self.constraint.as_mut().map(|c| c.allowed()), || {
+            self.sampler.uniform()
+        });
+        let Some((draft, dist)) = sample_sparse_candidates(
+            candidates,
+            scores,
+            width,
+            draft_history,
+            &params,
+            &mut u_fn,
+            mask,
+        ) else {
+            return Ok(None);
+        };
+        if !self.is_stop(draft) {
+            if let Some(c) = self.constraint.as_mut() {
+                c.accept(draft);
+                self.advanced = true;
+            }
+        }
+        Ok(Some((draft, dist)))
     }
 
     /// The `candidates` the constraint (if any) allows in its current state, in order.
@@ -1239,9 +1481,7 @@ impl DraftSampler<'_, '_> {
 
     /// The stochastic proposal distribution `q` over a block draft's row — exactly the one
     /// [`sample_among`](Self::sample_among) draws a stochastic draft from — without drawing, or
-    /// `None` when the constraint allows no candidate. A tree proposal (SW-7196) reads it to
-    /// rank a node's deterministic siblings and draws the node's sampled child from it with
-    /// [`draw`](Self::draw).
+    /// `None` when the constraint allows no candidate. Evaluated sparsely without allocating `width`.
     pub fn among_distribution(
         &mut self,
         candidates: &[i32],
@@ -1252,11 +1492,16 @@ impl DraftSampler<'_, '_> {
         if self.allowed_among(candidates).is_empty() {
             return Ok(None);
         }
-        let logits = dense_row(candidates, scores, width);
+        let params = *self.sampler.params();
         let mask = self.constraint.as_mut().map(|c| c.allowed());
-        self.sampler
-            .distribution(&logits, draft_history, mask)
-            .map(Some)
+        Ok(Some(shape_sparse_candidates(
+            candidates,
+            scores,
+            width,
+            draft_history,
+            &params,
+            mask,
+        )))
     }
 
     /// One draw from `dist` with the run's seeded stream — the inverse-CDF draw
@@ -1356,18 +1601,6 @@ impl<'a, 'c> DraftSampler<'a, 'c> {
     }
 }
 
-/// A block draft's refined row as dense `[1, width]` logits: `scores` at `candidates`, `-inf`
-/// elsewhere.
-fn dense_row(candidates: &[i32], scores: &[f32], width: usize) -> Array {
-    let mut row = vec![f32::NEG_INFINITY; width];
-    for (&t, &s) in candidates.iter().zip(scores) {
-        if let Some(slot) = usize::try_from(t).ok().and_then(|t| row.get_mut(t)) {
-            *slot = s;
-        }
-    }
-    Array::from_slice(&row, &[1, width as i32])
-}
-
 /// The inverse-CDF draw over an unnormalised, never-empty distribution given a uniform `u` in
 /// `[0, 1)` — [`sample`](crate::primitives::sample)'s host walk; the draft rule of every MLX
 /// speculative loop.
@@ -1426,7 +1659,7 @@ pub trait Proposer<T: SpeculativeTarget + ?Sized> {
         ctx: &ProposeContext<'_>,
         sampler: &mut DraftSampler<'_, '_>,
     ) -> Result<DraftTree> {
-        let Proposal { drafts, dists } = self.propose(target, ctx, sampler)?;
+        let Proposal { drafts, dists, .. } = self.propose(target, ctx, sampler)?;
         let drafts = match drafts {
             Drafts::Host(d) => d,
             Drafts::Device(a) => read_i32_array(&a)?,
@@ -1927,10 +2160,7 @@ where
         stats.phase_timings = Some(DecodePhaseTimings::default());
     }
     let first_clock = clock.as_ref().map(|c| c.now());
-    let first = {
-        let mask = constraint.as_mut().map(|c| c.allowed());
-        sampler.sample(&logits, &history, mask)?
-    };
+    let first = draw_packed(&logits, &history, sampler, constraint.as_deref_mut())?;
     // Whether the token-at-a-time steps may pipeline: the draws are device-resident and
     // independent of the host. A run with no proposer pipelines from token 0; a speculative run
     // `auto` demotes hands its remaining plain steps to the same loop.
@@ -2060,7 +2290,27 @@ where
         let sync_ns;
         let rollback_ns;
         let mut step_host_syncs = 0u64;
-        if use_primary && !probed.is_empty() {
+        let remaining = config.max_new_tokens - generated.len();
+        let active_depth = (step_plan.depth as usize).min(provisioned_width);
+        let k = if demoted || probing || step_plan.proposer == ProposerKind::None {
+            0
+        } else {
+            active_depth.min(remaining.saturating_sub(1))
+        };
+        let jump_cap = if tree_rows > 0 { k.min(tree_rows) } else { k };
+        let mut forced = if jump_cap > 0 {
+            constraint
+                .as_deref_mut()
+                .map(|c| c.forced_tokens(jump_cap))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if let Some(stop) = forced.iter().position(|t| config.stop_tokens.contains(t)) {
+            forced.truncate(stop + 1);
+        }
+        let forced_jump = !forced.is_empty();
+        if !forced_jump && use_primary && !probed.is_empty() {
             let cu_clock = clock.as_ref().map(|c| c.now());
             catch_up(target, &mut *proposer, &mut probed, probe_position)?;
             catchup_ns = elapsed_ns(cu_clock);
@@ -2071,20 +2321,17 @@ where
                 step_host_syncs += 1;
             }
         }
-
-        let remaining = config.max_new_tokens - generated.len();
-        let active_depth = (step_plan.depth as usize).min(provisioned_width);
-        let k = if demoted || probing || step_plan.proposer == ProposerKind::None {
-            0
-        } else {
-            active_depth.min(remaining.saturating_sub(1))
-        };
         let keep_primary_hidden =
             wants_hidden && !demoted && (probing || use_primary || controller.can_switch_to(kind));
         let base = target.cache_len(cache);
         let position = base + position_delta;
+        let forced_mtp_defer = forced_jump
+            && kind == ProposerKind::Mtp
+            && !demoted
+            && (use_primary || controller.can_switch_to(ProposerKind::Mtp));
         let record_catchup = !demoted
             && (probing
+                || forced_mtp_defer
                 || (use_lookup
                     && ((wants_hidden
                         && kind == ProposerKind::Mtp
@@ -2098,11 +2345,33 @@ where
         };
         let checkpoint = constraint.as_ref().map(|c| c.checkpoint());
 
-        // 1. Propose. The constraint is rewound only when a sampled draft advanced it. A tree run
-        // (feature SW-F328) asks for a tree; a one-branch tree takes the linear path below, whose
-        // decision is the same rule, so only a branching tree runs a tree forward.
+        // 1. Propose. Deterministic grammar jump-forward emits a zero-draft-cost linear chain
+        //    without invoking the proposer; otherwise the constraint is rewound only when a
+        //    sampled draft advanced it, and tree runs ask for a tree.
         let (proposal, branching) = if k == 0 {
             (Proposal::default(), None)
+        } else if forced_jump {
+            let prop_clock = clock.as_ref().map(|c| c.now());
+            let draft_started = std::time::Instant::now();
+            let dists = if config.sampling.temperature <= 0.0 {
+                Vec::new()
+            } else {
+                forced.iter().map(|&d| vec![(d, 1.0)]).collect()
+            };
+            let proposed = (
+                Proposal {
+                    drafts: Drafts::Host(forced),
+                    dists,
+                    device_draft_logits: Vec::new(),
+                },
+                None,
+            );
+            proposal_ns = proposal_ns.saturating_add(elapsed_ns(prop_clock));
+            stats
+                .draft_time
+                .get_or_insert_with(core_llm::DraftTime::default)
+                .record(draft_started.elapsed(), true);
+            proposed
         } else {
             let ctx = ProposeContext {
                 cur,
@@ -2142,6 +2411,7 @@ where
                             Proposal {
                                 drafts: Drafts::Host(drafts),
                                 dists,
+                                ..Proposal::default()
                             },
                             None,
                         )
@@ -2174,6 +2444,7 @@ where
                         Proposal {
                             drafts: Drafts::Host(drafts),
                             dists,
+                            ..Proposal::default()
                         },
                         None,
                     )
@@ -2257,7 +2528,11 @@ where
                 tree.len(),
             )
         } else {
-            let Proposal { drafts, dists } = proposal;
+            let Proposal {
+                drafts,
+                dists,
+                device_draft_logits,
+            } = proposal;
             let drafted = match drafts {
                 Drafts::Host(mut host) => {
                     // Nothing past the first stop token is a proposal: it could never be committed.
@@ -2340,6 +2615,7 @@ where
                 &out.logits,
                 &drafted,
                 &dists,
+                &device_draft_logits,
                 &history,
                 config,
                 sampler,
@@ -2429,7 +2705,16 @@ where
                         probed.push((tok, pred));
                     }
                 }
-                if !probing {
+                if forced_mtp_defer {
+                    if probed.len() >= MAX_MTP_CATCHUP_TOKENS {
+                        let cu_clock = clock.as_ref().map(|c| c.now());
+                        catch_up(target, &mut *proposer, &mut probed, probe_position)?;
+                        commit_extra_ns = commit_extra_ns.saturating_add(elapsed_ns(cu_clock));
+                        if matches!(kind, ProposerKind::Mtp | ProposerKind::DraftModel) {
+                            step_host_syncs += 1;
+                        }
+                    }
+                } else if !probing {
                     let catchup_limit = match kind {
                         ProposerKind::Mtp => Some(MAX_MTP_CATCHUP_TOKENS),
                         ProposerKind::DraftModel => Some(MAX_DRAFT_CATCHUP_TOKENS),
@@ -2441,9 +2726,10 @@ where
                     }
                 }
             }
-            if use_primary
-                || probing
-                || (use_lookup && kind != ProposerKind::Mtp && controller.can_switch_to(kind))
+            if !forced_mtp_defer
+                && (use_primary
+                    || probing
+                    || (use_lookup && kind != ProposerKind::Mtp && controller.can_switch_to(kind)))
             {
                 let commit_clock = clock.as_ref().map(|c| c.now());
                 proposer.commit(
@@ -2729,6 +3015,41 @@ fn tree_walk(
             Ok(greedy_tree_step(tree, children, argmax[row]))
         });
     }
+    if sampler.supports_device_verify() {
+        let vocab = *logits.shape().last().unwrap_or(&0) as usize;
+        let mut extra_histories = vec![Vec::new(); rows];
+        let mut masks: Vec<Option<PackedMaskSlice<'static>>> = vec![None; rows];
+        let mut path_tokens = Vec::new();
+        collect_tree_contexts(
+            0,
+            tree,
+            &config.stop_tokens,
+            vocab,
+            &mut path_tokens,
+            &mut constraint,
+            &mut extra_histories,
+            &mut masks,
+        );
+        let extra_refs: Vec<&[i32]> = extra_histories.iter().map(Vec::as_slice).collect();
+        let borrowed_masks: Vec<Option<PackedMaskSlice<'_>>> = masks
+            .iter()
+            .map(|m| {
+                m.as_ref().map(|p| PackedMaskSlice {
+                    words: Cow::Borrowed(p.words.as_ref()),
+                    cache_id: p.cache_id,
+                    any_allowed: p.any_allowed,
+                })
+            })
+            .collect();
+        return sampler.verify_tree(
+            logits,
+            tree,
+            history,
+            &extra_refs,
+            &config.stop_tokens,
+            &borrowed_masks,
+        );
+    }
     let greedy = config.sampling.temperature <= 0.0;
     let mut running = history.to_vec();
     walk_tree(tree, is_stop, |row, children| -> Result<TreeStep> {
@@ -2752,6 +3073,114 @@ fn tree_walk(
         }
         Ok(step)
     })
+}
+
+/// One packed-mask draw through `sampler` when supported, falling back to `allowed()` otherwise.
+fn draw_packed(
+    logits: &Array,
+    history: &[i32],
+    sampler: &mut dyn TokenSampler,
+    constraint: Option<&mut (dyn RewindableConstraintMask + '_)>,
+) -> Result<SampledToken> {
+    if sampler.supports_device_verify() {
+        let vocab = *logits.shape().last().unwrap_or(&0) as usize;
+        let packed = constraint.map(|c| {
+            let (words, cache_id, any) = c.allowed_packed_cached(vocab);
+            PackedMaskSlice {
+                words: Cow::Owned(words.into_owned()),
+                cache_id,
+                any_allowed: any,
+            }
+        });
+        sampler.sample_packed(logits, history, packed)
+    } else {
+        let mask = constraint.map(|c| c.allowed());
+        sampler.sample(logits, history, mask)
+    }
+}
+
+fn collect_linear_masks(
+    drafts: &[i32],
+    stop_tokens: &[i32],
+    vocab: usize,
+    constraint: &mut Option<&mut (dyn RewindableConstraintMask + '_)>,
+) -> Vec<Option<PackedMaskSlice<'static>>> {
+    let mut masks = Vec::with_capacity(drafts.len() + 1);
+    let mut accepted_any = 0usize;
+    let cp = constraint.as_ref().map(|c| c.checkpoint());
+    for i in 0..=drafts.len() {
+        let m = constraint.as_mut().map(|c| {
+            let (words, cache_id, any) = c.allowed_packed_cached(vocab);
+            PackedMaskSlice {
+                words: Cow::Owned(words.into_owned()),
+                cache_id,
+                any_allowed: any,
+            }
+        });
+        masks.push(m);
+        if i < drafts.len() {
+            let tok = drafts[i];
+            if !stop_tokens.contains(&tok) {
+                if let Some(c) = constraint.as_mut() {
+                    c.accept(tok);
+                    accepted_any += 1;
+                }
+            }
+        }
+    }
+    if accepted_any > 0 {
+        if let (Some(c), Some(cp)) = (constraint.as_mut(), cp) {
+            c.rewind(cp);
+        }
+    }
+    masks
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_tree_contexts(
+    row: usize,
+    tree: &DraftTree,
+    stop_tokens: &[i32],
+    vocab: usize,
+    path_tokens: &mut Vec<i32>,
+    constraint: &mut Option<&mut (dyn RewindableConstraintMask + '_)>,
+    extra_histories: &mut [Vec<i32>],
+    masks: &mut [Option<PackedMaskSlice<'static>>],
+) {
+    extra_histories[row] = path_tokens.clone();
+    masks[row] = constraint.as_mut().map(|c| {
+        let (words, cache_id, any) = c.allowed_packed_cached(vocab);
+        PackedMaskSlice {
+            words: Cow::Owned(words.into_owned()),
+            cache_id,
+            any_allowed: any,
+        }
+    });
+    for child in tree.children(row) {
+        let tok = tree.node(child).token;
+        if stop_tokens.contains(&tok) {
+            continue;
+        }
+        let cp = constraint.as_ref().map(|c| c.checkpoint());
+        if let Some(c) = constraint.as_mut() {
+            c.accept(tok);
+        }
+        path_tokens.push(tok);
+        collect_tree_contexts(
+            child,
+            tree,
+            stop_tokens,
+            vocab,
+            path_tokens,
+            constraint,
+            extra_histories,
+            masks,
+        );
+        path_tokens.pop();
+        if let (Some(c), Some(cp)) = (constraint.as_mut(), cp) {
+            c.rewind(cp);
+        }
+    }
 }
 
 /// Hand the plain probe's steps to the proposer ([`Proposer::catch_up`]): each probed token with
@@ -3064,18 +3493,19 @@ struct Decision {
 /// in one transfer and applies [`greedy_commit`]; a penalized or constrained greedy run draws each
 /// row on the host with the running history; a stochastic run applies the distribution-preserving
 /// [`accept_token`] test per draft and draws the bonus from the row past the last accepted draft.
+#[allow(clippy::too_many_arguments)]
 fn decide_with_drafts(
     logits: &Array,
     drafts: &Drafts,
     dists: &[Vec<(i32, f32)>],
+    device_draft_logits: &[Array],
     history: &[i32],
     config: &GenerationConfig,
     sampler: &mut dyn TokenSampler,
-    mut constraint: Option<&mut (dyn RewindableConstraintMask + '_)>,
+    constraint: Option<&mut (dyn RewindableConstraintMask + '_)>,
 ) -> Result<(Vec<i32>, Decision)> {
     if drafts.is_empty() {
-        let mask = constraint.as_mut().map(|c| c.allowed());
-        let token = sampler.sample(logits, history, mask)?;
+        let token = draw_packed(logits, history, sampler, constraint)?;
         return Ok((
             Vec::new(),
             Decision {
@@ -3109,7 +3539,14 @@ fn decide_with_drafts(
         {
             draft_ids.truncate(stop + 1);
         }
-        let (committed, accepted) = greedy_commit(&target_argmax[..=draft_ids.len()], &draft_ids);
+        let (mut committed, accepted) =
+            greedy_commit(&target_argmax[..=draft_ids.len()], &draft_ids);
+        if let Some(stop) = committed
+            .iter()
+            .position(|t| config.stop_tokens.contains(t))
+        {
+            committed.truncate(stop + 1);
+        }
         return Ok((
             draft_ids,
             Decision {
@@ -3130,23 +3567,31 @@ fn decide_with_drafts(
         draft_ids.truncate(stop + 1);
     }
     let decision = decide(
-        logits, &draft_ids, dists, history, config, sampler, constraint,
+        logits,
+        &draft_ids,
+        dists,
+        device_draft_logits,
+        history,
+        config,
+        sampler,
+        constraint,
     )?;
     Ok((draft_ids, decision))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decide(
     logits: &Array,
     drafts: &[i32],
     dists: &[Vec<(i32, f32)>],
+    device_draft_logits: &[Array],
     history: &[i32],
     config: &GenerationConfig,
     sampler: &mut dyn TokenSampler,
     mut constraint: Option<&mut (dyn RewindableConstraintMask + '_)>,
 ) -> Result<Decision> {
     if drafts.is_empty() {
-        let mask = constraint.as_mut().map(|c| c.allowed());
-        let token = sampler.sample(logits, history, mask)?;
+        let token = draw_packed(logits, history, sampler, constraint)?;
         return Ok(Decision {
             committed: vec![token.resolve()?],
             accepted: 0,
@@ -3156,7 +3601,73 @@ fn decide(
     let greedy = config.sampling.temperature <= 0.0;
     if config.sampling.is_plain_greedy() && constraint.is_none() {
         let target_argmax = sampler.argmax_rows(logits)?;
-        let (committed, accepted) = greedy_commit(&target_argmax, drafts);
+        let (mut committed, accepted) = greedy_commit(&target_argmax, drafts);
+        if let Some(stop) = committed
+            .iter()
+            .position(|t| config.stop_tokens.contains(t))
+        {
+            committed.truncate(stop + 1);
+        }
+        return Ok(Decision {
+            committed,
+            accepted,
+            last: None,
+        });
+    }
+
+    if sampler.supports_device_verify() {
+        let vocab = *logits.shape().last().unwrap_or(&0) as usize;
+        let masks = collect_linear_masks(drafts, &config.stop_tokens, vocab, &mut constraint);
+        let borrowed_masks: Vec<Option<PackedMaskSlice<'_>>> = masks
+            .iter()
+            .map(|m| {
+                m.as_ref().map(|p| PackedMaskSlice {
+                    words: Cow::Borrowed(p.words.as_ref()),
+                    cache_id: p.cache_id,
+                    any_allowed: p.any_allowed,
+                })
+            })
+            .collect();
+        if greedy {
+            let mut extra_storage: Vec<Vec<i32>> = Vec::with_capacity(drafts.len() + 1);
+            for r in 0..=drafts.len() {
+                extra_storage.push(drafts[..r].to_vec());
+            }
+            let extra_refs: Vec<&[i32]> = extra_storage.iter().map(Vec::as_slice).collect();
+            let targets =
+                sampler.argmax_masked_rows(logits, history, &extra_refs, &borrowed_masks)?;
+            let (mut committed, accepted) = greedy_commit(&targets, drafts);
+            if let Some(stop) = committed
+                .iter()
+                .position(|t| config.stop_tokens.contains(t))
+            {
+                committed.truncate(stop + 1);
+            }
+            return Ok(Decision {
+                committed,
+                accepted,
+                last: None,
+            });
+        }
+        let dev_dists: Vec<DeviceDraftDist<'_>> = (0..drafts.len())
+            .map(|i| {
+                if let Some(dl) = device_draft_logits.get(i) {
+                    DeviceDraftDist::DeviceLogits(dl)
+                } else if let Some(q) = dists.get(i) {
+                    DeviceDraftDist::Sparse(q)
+                } else {
+                    DeviceDraftDist::PointMass
+                }
+            })
+            .collect();
+        let (committed, accepted) = sampler.verify_linear(
+            logits,
+            drafts,
+            &dev_dists,
+            history,
+            &config.stop_tokens,
+            &borrowed_masks,
+        )?;
         return Ok(Decision {
             committed,
             accepted,

@@ -147,7 +147,11 @@ fn expected_q(
     let mut h = history.to_vec();
     h.extend(&path);
     let mask: Vec<bool> = (0..WIDTH as i32).map(|t| !path.contains(&t)).collect();
-    shaped_candidates(&logits, &h, params, constrained.then_some(mask.as_slice())).unwrap()
+    shaped_candidates(&logits, &h, params, constrained.then_some(mask.as_slice()))
+        .unwrap()
+        .into_iter()
+        .filter(|&(_, w)| w > 0.0)
+        .collect()
 }
 
 #[test]

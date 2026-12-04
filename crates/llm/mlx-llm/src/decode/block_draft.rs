@@ -460,6 +460,7 @@ impl Proposer<TappedQwen35<'_>> for BlockDraftProposer<'_> {
             return Ok(Proposal {
                 drafts: Drafts::Device(drafts),
                 dists: Vec::new(),
+                ..Proposal::default()
             });
         }
         let width = self.run_draft(target, ctx)?;
@@ -490,6 +491,7 @@ impl Proposer<TappedQwen35<'_>> for BlockDraftProposer<'_> {
         Ok(Proposal {
             drafts: Drafts::Host(drafts),
             dists,
+            ..Proposal::default()
         })
     }
 

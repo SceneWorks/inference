@@ -47,6 +47,8 @@
 //! [`greedy_commit`]: core_llm::speculative::greedy_commit
 //! [`accept_token`]: core_llm::speculative::accept_token
 
+use std::borrow::Cow;
+
 use candle_core::Tensor;
 use core_llm::speculative::tree::{greedy_tree_step, sampled_tree_step, walk_tree, TreeStep};
 use core_llm::speculative::{accept_token, greedy_commit, Acceptance};
@@ -69,8 +71,10 @@ use crate::primitives::decode_cache::{CacheMemory, DecodeCache};
 use crate::primitives::host_sync::{host_sync_count, note_sampler_path};
 use crate::primitives::input_ids;
 use crate::primitives::sampler::{
-    acceptance_target_host, argmax_rows_tensor, host_row_reason, logits_rows_host, sample,
-    sample_row_host, shaped_candidates, SplitMix64, TokenRng,
+    acceptance_target_host, argmax_masked_rows_device, argmax_rows_tensor, host_row_reason,
+    logits_rows_host, sample, sample_row_host, sample_sparse_candidates, sample_with_packed_mask,
+    sampler_path, shape_sparse_candidates, shaped_candidates, verify_linear_device,
+    verify_tree_device, DeviceDraftDist, PackedMaskSlice, SplitMix64, TokenRng,
 };
 
 /// Constraint state that can be rewound after speculative exploration. The committed state is
@@ -80,6 +84,11 @@ pub trait RewindableConstraintMask: ConstraintMask {
     fn checkpoint(&self) -> usize;
     /// Restore a checkpoint previously returned by [`Self::checkpoint`].
     fn rewind(&mut self, checkpoint: usize);
+    /// Probe up to `max_len` consecutive deterministic tokens allowed by the constraint without
+    /// mutating `self`. Empty when constrained grammar cannot deterministically jump forward.
+    fn forced_tokens(&mut self, _max_len: usize) -> Vec<i32> {
+        Vec::new()
+    }
 }
 
 /// A proposer's drafts: host ids, or a `[1, K]` `u32` tensor that never left the device (the
@@ -116,6 +125,9 @@ pub struct Proposal {
     /// `(token, weight)` candidate set), one per draft — what [`accept_token`] needs. Empty for a
     /// greedy run.
     pub dists: Vec<Vec<(i32, f32)>>,
+    /// Device-resident `[1, vocab]` draft logits captured when the proposer drew on CUDA without
+    /// pulling logits to host, consumed by [`verify_linear_device`].
+    pub device_draft_logits: Vec<Tensor>,
 }
 
 /// What a proposer sees when asked for drafts.
@@ -146,6 +158,7 @@ pub struct ProposeContext<'a> {
 /// One host-sampled draft: the token and, for a stochastic run, the shaped proposal distribution
 /// it was drawn from.
 pub type DraftSample = (i32, Option<Vec<(i32, f32)>>);
+pub type DraftSampleWithLogits = (i32, Option<Vec<(i32, f32)>>, Option<Tensor>);
 
 /// The engine's draft-sampling policy handed to a proposer: the sampling knobs, the seeded RNG
 /// and the (rewindable) constraint, plus whether drafts may stay on the device.
@@ -179,6 +192,31 @@ impl DraftSampler<'_, '_> {
     /// distribution it was drawn from. Advances the constraint by the draft unless it is a stop
     /// token (the engine rewinds the constraint after the proposal either way).
     pub fn sample_draft(&mut self, logits: &Tensor, draft_history: &[i32]) -> Result<DraftSample> {
+        let vocab = logits.elem_count();
+        if self.greedy() && self.device_verify_eligible(logits) {
+            let row_logits = logits.reshape((1, vocab))?;
+            let packed = self.constraint.as_mut().map(|c| {
+                let (words, cache_id, any) = c.allowed_packed_cached(vocab);
+                PackedMaskSlice {
+                    words: Cow::Owned(words.into_owned()),
+                    cache_id,
+                    any_allowed: any,
+                }
+            });
+            let draft = sample_with_packed_mask(
+                &row_logits,
+                draft_history,
+                &self.config.sampling,
+                self.rng,
+                packed,
+            )?;
+            if !self.is_stop(draft) {
+                if let Some(c) = self.constraint.as_mut() {
+                    c.accept(draft);
+                }
+            }
+            return Ok((draft, None));
+        }
         let dist = if self.greedy() {
             None
         } else {
@@ -200,12 +238,66 @@ impl DraftSampler<'_, '_> {
         Ok((draft, dist))
     }
 
+    /// True when drafts can be drawn via packed GPU bitmasks and verified directly against
+    /// target logits on CUDA without pulling `[vocab]` tensors to host.
+    pub fn device_verify_eligible(&self, logits: &Tensor) -> bool {
+        let vocab = logits.elem_count();
+        logits.device().is_cuda()
+            && sampler_path(
+                logits.device(),
+                vocab,
+                &self.config.sampling,
+                self.constraint.is_some(),
+            ) == SamplerPath::Device
+            && vocab <= candle_quant_kernels::SPEC_MAX_VOCAB
+    }
+
+    /// Sample one draft, preferring the packed on-device CUDA sampler when
+    /// [`device_verify_eligible`](Self::device_verify_eligible) is true and returning `[1, vocab]`
+    /// draft logits for on-device target/draft verify (`None` for host `dist`).
+    pub fn sample_draft_for_verify(
+        &mut self,
+        logits: &Tensor,
+        draft_history: &[i32],
+    ) -> Result<DraftSampleWithLogits> {
+        let vocab = logits.elem_count();
+        if self.device_verify_eligible(logits) {
+            let row_logits = logits.reshape((1, vocab))?;
+            let packed = self.constraint.as_mut().map(|c| {
+                let (words, cache_id, any) = c.allowed_packed_cached(vocab);
+                PackedMaskSlice {
+                    words: Cow::Owned(words.into_owned()),
+                    cache_id,
+                    any_allowed: any,
+                }
+            });
+            let draft = sample_with_packed_mask(
+                &row_logits,
+                draft_history,
+                &self.config.sampling,
+                self.rng,
+                packed,
+            )?;
+            if !self.is_stop(draft) {
+                if let Some(c) = self.constraint.as_mut() {
+                    c.accept(draft);
+                }
+            }
+            let keep_logits = if self.greedy() {
+                None
+            } else {
+                Some(row_logits)
+            };
+            return Ok((draft, None, keep_logits));
+        }
+        let (draft, dist) = self.sample_draft(logits, draft_history)?;
+        Ok((draft, dist, None))
+    }
+
     /// Sample one draft among `candidates` (distinct ids below `width`) scored `scores`, every
     /// other id of the `width`-wide vocabulary at `-inf` — a block draft's scored row (SW-F360,
-    /// the MLX engine's rule). The draw is [`sample_draft`](Self::sample_draft)'s over that dense
-    /// host row, so the knobs, penalties and constraint apply and a stochastic draft's `q` is the
-    /// shaped distribution it was drawn from. A plain greedy run (no penalty, no constraint)
-    /// takes the row's argmax on the host — the lowest id among equal scores, as the dense argmax.
+    /// the MLX engine's rule). Evaluates candidates sparsely in host memory without allocating a
+    /// full `width`-wide dense row.
     /// `None` when the constraint allows no candidate: the proposal stops there.
     pub fn sample_among(
         &mut self,
@@ -228,8 +320,24 @@ impl DraftSampler<'_, '_> {
                     });
             return Ok(best.map(|(t, _)| (t, None)));
         }
-        let logits = dense_row(candidates, scores, width)?;
-        self.sample_draft(&logits, draft_history).map(Some)
+        let mask = self.constraint.as_mut().map(|c| c.allowed());
+        let Some((draft, dist)) = sample_sparse_candidates(
+            candidates,
+            scores,
+            width,
+            draft_history,
+            &self.config.sampling,
+            self.rng,
+            mask,
+        ) else {
+            return Ok(None);
+        };
+        if !self.is_stop(draft) {
+            if let Some(c) = self.constraint.as_mut() {
+                c.accept(draft);
+            }
+        }
+        Ok(Some((draft, dist)))
     }
 
     /// The stochastic proposal distribution `q` over a block draft's row — exactly the one
@@ -247,9 +355,15 @@ impl DraftSampler<'_, '_> {
         if self.allowed_among(candidates).is_empty() {
             return Ok(None);
         }
-        let logits = dense_row(candidates, scores, width)?;
         let mask = self.constraint.as_mut().map(|c| c.allowed());
-        shaped_candidates(&logits, draft_history, &self.config.sampling, mask).map(Some)
+        Ok(Some(shape_sparse_candidates(
+            candidates,
+            scores,
+            width,
+            draft_history,
+            &self.config.sampling,
+            mask,
+        )))
     }
 
     /// One draw from `dist` with the run's seeded stream (an inverse-CDF walk over a fresh
@@ -363,22 +477,6 @@ impl<'a, 'c> DraftSampler<'a, 'c> {
             device_greedy: false,
         }
     }
-}
-
-/// A block draft's scored row as dense host `[1, width]` logits: `scores` at `candidates`, `-inf`
-/// elsewhere.
-fn dense_row(candidates: &[i32], scores: &[f32], width: usize) -> Result<Tensor> {
-    let mut row = vec![f32::NEG_INFINITY; width];
-    for (&t, &s) in candidates.iter().zip(scores) {
-        if let Some(slot) = usize::try_from(t).ok().and_then(|t| row.get_mut(t)) {
-            *slot = s;
-        }
-    }
-    Ok(Tensor::from_vec(
-        row,
-        (1, width),
-        &candle_core::Device::Cpu,
-    )?)
 }
 
 /// A proposal source for the engine. Implementations: [`MtpProposer`](super::proposers::MtpProposer),
@@ -1043,16 +1141,18 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
         stats.phase_timings = Some(DecodePhaseTimings::default());
     }
     let first_clock = clock.as_ref().map(|c| c.now());
-    let first = {
-        let mask = constraint.as_mut().map(|c| c.allowed());
-        draw(
-            sampler.as_deref_mut(),
+    let first = match sampler.as_deref_mut() {
+        Some(sampler) => {
+            let mask = constraint.as_mut().map(|c| c.allowed());
+            draw(Some(sampler), &logits, &history, config, &mut rng, mask)?
+        }
+        None => draw_packed(
             &logits,
             &history,
             config,
             &mut rng,
-            mask,
-        )?
+            constraint.as_deref_mut(),
+        )?,
     };
     record_phase_step(
         &mut stats.phase_timings,
@@ -1119,12 +1219,6 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
         let verify_ns;
         let sync_ns;
         let rollback_ns;
-        if use_primary && !probed.is_empty() {
-            let cu_clock = clock.as_ref().map(|c| c.now());
-            catch_up(&mut *proposer, &mut probed, probe_position)?;
-            catchup_ns = elapsed_ns(cu_clock);
-            proposal_ns = proposal_ns.saturating_add(catchup_ns);
-        }
         let remaining = config.max_new_tokens - generated.len();
         let active_depth = (step_plan.depth as usize).min(provisioned_width);
         let k = if demoted || probing || step_plan.proposer == ProposerKind::None {
@@ -1132,6 +1226,25 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
         } else {
             active_depth.min(remaining.saturating_sub(1))
         };
+        let jump_cap = if tree_rows > 0 { k.min(tree_rows) } else { k };
+        let mut forced = if jump_cap > 0 {
+            constraint
+                .as_deref_mut()
+                .map(|c| c.forced_tokens(jump_cap))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if let Some(stop) = forced.iter().position(|t| config.stop_tokens.contains(t)) {
+            forced.truncate(stop + 1);
+        }
+        let forced_jump = !forced.is_empty();
+        if !forced_jump && use_primary && !probed.is_empty() {
+            let cu_clock = clock.as_ref().map(|c| c.now());
+            catch_up(&mut *proposer, &mut probed, probe_position)?;
+            catchup_ns = elapsed_ns(cu_clock);
+            proposal_ns = proposal_ns.saturating_add(catchup_ns);
+        }
         let keep_primary_hidden =
             wants_hidden && !demoted && (probing || use_primary || controller.can_switch_to(kind));
         // On a hidden-row primary route (`Mtp` / `BlockDraft`), keep `want_hidden = true` on
@@ -1142,8 +1255,13 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
         let step_want_hidden = wants_hidden && !demoted;
         let base = cache.len();
         let position = base + position_delta;
+        let forced_mtp_defer = forced_jump
+            && kind == ProposerKind::Mtp
+            && !demoted
+            && (use_primary || controller.can_switch_to(ProposerKind::Mtp));
         let record_catchup = !demoted
             && (probing
+                || forced_mtp_defer
                 || (use_lookup
                     && ((wants_hidden
                         && kind == ProposerKind::Mtp
@@ -1158,11 +1276,33 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
         let cur_ids = input_ids(&[cur], device)?;
         let constraint_checkpoint = constraint.as_ref().map(|c| c.checkpoint());
 
-        // 1. Propose. A tree run (feature SW-F328) asks for a tree; a one-branch tree takes the
-        //    linear path below, whose decision is the same rule, so only a branching tree runs a
-        //    tree forward.
+        // 1. Propose. Deterministic grammar jump-forward (`forced_tokens`) emits a zero-draft-cost
+        //    linear chain without invoking the proposer; otherwise a tree run asks for a tree,
+        //    falling back to linear when single-branch.
         let (proposal, branching) = if k == 0 {
             (Proposal::default(), None)
+        } else if forced_jump {
+            let prop_clock = clock.as_ref().map(|c| c.now());
+            let draft_started = std::time::Instant::now();
+            let dists = if greedy {
+                Vec::new()
+            } else {
+                forced.iter().map(|&d| vec![(d, 1.0)]).collect()
+            };
+            let proposed = (
+                Proposal {
+                    drafts: Some(Drafts::Host(forced)),
+                    dists,
+                    device_draft_logits: Vec::new(),
+                },
+                None,
+            );
+            proposal_ns = proposal_ns.saturating_add(elapsed_ns(prop_clock));
+            stats
+                .draft_time
+                .get_or_insert_with(core_llm::DraftTime::default)
+                .record(draft_started.elapsed(), true);
+            proposed
         } else {
             let ctx = ProposeContext {
                 cur,
@@ -1212,6 +1352,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                                 chain.nodes().iter().map(|n| n.token).collect(),
                             )),
                             dists: chain.nodes().iter().map_while(|n| n.dist.clone()).collect(),
+                            device_draft_logits: Vec::new(),
                         },
                         None,
                     ),
@@ -1403,6 +1544,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                     &out.logits,
                     &drafted,
                     &proposal.dists,
+                    &proposal.device_draft_logits,
                     &history,
                     config,
                     &mut rng,
@@ -1479,7 +1621,13 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                         probed.push((tok, pred));
                     }
                 }
-                if !probing {
+                if forced_mtp_defer {
+                    if probed.len() >= MAX_MTP_CATCHUP_TOKENS {
+                        let cu_clock = clock.as_ref().map(|c| c.now());
+                        catch_up(&mut *proposer, &mut probed, probe_position)?;
+                        commit_extra_ns = commit_extra_ns.saturating_add(elapsed_ns(cu_clock));
+                    }
+                } else if !probing {
                     let catchup_limit = match kind {
                         ProposerKind::Mtp => Some(MAX_MTP_CATCHUP_TOKENS),
                         ProposerKind::DraftModel => Some(MAX_DRAFT_CATCHUP_TOKENS),
@@ -1491,9 +1639,10 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                     }
                 }
             }
-            if use_primary
-                || probing
-                || (use_lookup && kind != ProposerKind::Mtp && controller.can_switch_to(kind))
+            if !forced_mtp_defer
+                && (use_primary
+                    || probing
+                    || (use_lookup && kind != ProposerKind::Mtp && controller.can_switch_to(kind)))
             {
                 let commit_clock = clock.as_ref().map(|c| c.now());
                 proposer.commit(
@@ -1502,7 +1651,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                     kept_hidden.as_ref(),
                     position + 1,
                 )?;
-                commit_extra_ns = elapsed_ns(commit_clock);
+                commit_extra_ns = commit_extra_ns.saturating_add(elapsed_ns(commit_clock));
             }
             if keep_primary_hidden {
                 previous_hidden = last_row(kept_hidden.as_ref())?;
@@ -1690,21 +1839,82 @@ fn last_row(hidden: Option<&Tensor>) -> Result<Option<Tensor>> {
     }
 }
 
+/// One packed-mask draw when no caller `TokenSampler` is present.
+fn draw_packed(
+    logits: &Tensor,
+    history: &[i32],
+    config: &GenerationConfig,
+    rng: &mut SplitMix64,
+    constraint: Option<&mut (dyn RewindableConstraintMask + '_)>,
+) -> Result<i32> {
+    if let Some(c) = constraint {
+        let vocab = logits.dim(logits.rank().saturating_sub(1))?;
+        let (words, cache_id, any) = c.allowed_packed_cached(vocab);
+        let packed = PackedMaskSlice {
+            words: Cow::Owned(words.into_owned()),
+            cache_id,
+            any_allowed: any,
+        };
+        sample_with_packed_mask(logits, history, &config.sampling, rng, Some(packed))
+    } else {
+        sample(logits, history, &config.sampling, rng, None)
+    }
+}
+
+struct TreeContextScratch<'a, 'c> {
+    stop_tokens: &'a [i32],
+    vocab: usize,
+    path_tokens: Vec<i32>,
+    constraint: Option<&'a mut (dyn RewindableConstraintMask + 'c)>,
+    extra_histories: Vec<Vec<i32>>,
+    masks: Vec<Option<PackedMaskSlice<'static>>>,
+}
+
+impl TreeContextScratch<'_, '_> {
+    fn collect(&mut self, row: usize, tree: &DraftTree) {
+        self.extra_histories[row] = self.path_tokens.clone();
+        self.masks[row] = self.constraint.as_mut().map(|c| {
+            let (words, cache_id, any) = c.allowed_packed_cached(self.vocab);
+            PackedMaskSlice {
+                words: Cow::Owned(words.into_owned()),
+                cache_id,
+                any_allowed: any,
+            }
+        });
+        for child in tree.children(row) {
+            let tok = tree.node(child).token;
+            if self.stop_tokens.contains(&tok) {
+                continue;
+            }
+            let cp = self.constraint.as_ref().map(|c| c.checkpoint());
+            if let Some(c) = self.constraint.as_mut() {
+                c.accept(tok);
+            }
+            self.path_tokens.push(tok);
+            self.collect(child, tree);
+            self.path_tokens.pop();
+            if let (Some(c), Some(cp)) = (self.constraint.as_mut(), cp) {
+                c.rewind(cp);
+            }
+        }
+    }
+}
+
 /// The verify decision from one device->host transfer. Returns the drafts as host ids (truncated
 /// after the first stop token among them), the committed run (accepted drafts + the bonus /
 /// correction token) and the accepted count.
 ///
 /// A step with **no drafts** (the [`NoProposer`] run, or a step whose width the budget clamped to
-/// zero) has no decision to make: its one verify row is an ordinary draw through [`sample`] — the
-/// device argmax or the device sampler where the request allows it, the host reference where a
-/// penalty or a constraint needs the row — exactly the token-at-a-time loop's draw, with the
-/// same seeded stream, and recorded by the sampler. With drafts, every host draw is recorded too:
-/// each acceptance test and the bonus (sc-24140).
+/// zero) has no decision to make: its one verify row is an ordinary draw through
+/// [`sample_with_packed_mask`] — on device (packed bitmask + history kernels on CUDA) or host
+/// reference fallback. With drafts, CUDA executes masked/penalized/stochastic verification directly
+/// on the device, reading back only `O(K)` scalars (`[accepted, len, committed...]`).
 #[allow(clippy::too_many_arguments)]
 fn decide(
     logits: &Tensor,
     drafts: &Drafts,
     dists: &[Vec<(i32, f32)>],
+    device_draft_logits: &[Tensor],
     history: &[i32],
     config: &GenerationConfig,
     rng: &mut SplitMix64,
@@ -1713,14 +1923,14 @@ fn decide(
     mut constraint: Option<&mut (dyn RewindableConstraintMask + '_)>,
 ) -> Result<(Vec<i32>, Vec<i32>, usize)> {
     let n = logits.dim(1)?; // 1 + K verify positions
+    let vocab = logits.dim(2)?;
     if drafts.is_empty()? {
         if n != 1 {
             return Err(Error::Msg(format!(
                 "verify returned {n} positions for 0 drafts"
             )));
         }
-        let mask = constraint.as_mut().map(|c| c.allowed());
-        let token = sample(logits, history, &config.sampling, rng, mask)?;
+        let token = draw_packed(logits, history, config, rng, constraint)?;
         return Ok((Vec::new(), vec![token], 0));
     }
     if plain_greedy && constraint.is_none() {
@@ -1763,7 +1973,14 @@ fn decide(
         {
             draft_ids.truncate(stop + 1);
         }
-        let (committed, accepted) = greedy_commit(&target_argmax[..=draft_ids.len()], &draft_ids);
+        let (mut committed, accepted) =
+            greedy_commit(&target_argmax[..=draft_ids.len()], &draft_ids);
+        if let Some(stop) = committed
+            .iter()
+            .position(|t| config.stop_tokens.contains(t))
+        {
+            committed.truncate(stop + 1);
+        }
         // Every committed token is a device argmax (the sampler telemetry's device path).
         for _ in &committed {
             note_sampler_path(SamplerPath::Device);
@@ -1771,8 +1988,7 @@ fn decide(
         return Ok((draft_ids, committed, accepted));
     }
 
-    // Penalties, a constraint or stochastic sampling: every row in one copy, shaped on host.
-    let draft_ids = match drafts {
+    let mut draft_ids = match drafts {
         Drafts::Host(d) => d.clone(),
         Drafts::Device(d) => {
             crate::primitives::host_sync::note_host_sync();
@@ -1783,6 +1999,118 @@ fn decide(
                 .collect()
         }
     };
+    if n != draft_ids.len() + 1 {
+        return Err(Error::Msg(format!(
+            "verify returned {n} positions for {} drafts",
+            draft_ids.len()
+        )));
+    }
+
+    if logits.device().is_cuda()
+        && sampler_path(
+            logits.device(),
+            vocab,
+            &config.sampling,
+            constraint.is_some(),
+        ) == SamplerPath::Device
+        && vocab <= candle_quant_kernels::SPEC_MAX_VOCAB
+    {
+        if let Some(stop) = draft_ids
+            .iter()
+            .position(|t| config.stop_tokens.contains(t))
+        {
+            draft_ids.truncate(stop + 1);
+        }
+        let logits_view = if logits.dim(1)? == draft_ids.len() + 1 {
+            logits.clone()
+        } else {
+            logits.narrow(1, 0, draft_ids.len() + 1)?
+        };
+        let mut masks = Vec::with_capacity(draft_ids.len() + 1);
+        if let Some(c) = constraint.as_deref_mut() {
+            let mut hit_stop = false;
+            for r in 0..=draft_ids.len() {
+                if hit_stop {
+                    masks.push(None);
+                } else {
+                    let (words, cache_id, any) = c.allowed_packed_cached(vocab);
+                    masks.push(Some(PackedMaskSlice {
+                        words: Cow::Owned(words.into_owned()),
+                        cache_id,
+                        any_allowed: any,
+                    }));
+                    if let Some(&tok) = draft_ids.get(r) {
+                        if config.stop_tokens.contains(&tok) {
+                            hit_stop = true;
+                        } else {
+                            c.accept(tok);
+                        }
+                    }
+                }
+            }
+        } else {
+            masks.resize_with(draft_ids.len() + 1, || None);
+        }
+
+        if greedy {
+            let extra_slices: Vec<&[i32]> = (0..=draft_ids.len())
+                .map(|r| &draft_ids[..r.min(draft_ids.len())])
+                .collect();
+            let target_argmax = argmax_masked_rows_device(
+                &logits_view,
+                history,
+                &extra_slices,
+                &config.sampling,
+                &masks,
+            )?;
+            let (mut committed, accepted) =
+                greedy_commit(&target_argmax[..=draft_ids.len()], &draft_ids);
+            if let Some(stop) = committed
+                .iter()
+                .position(|t| config.stop_tokens.contains(t))
+            {
+                committed.truncate(stop + 1);
+            }
+            for _ in &committed {
+                note_sampler_path(SamplerPath::Device);
+            }
+            return Ok((draft_ids, committed, accepted));
+        }
+
+        let draft_dists: Vec<DeviceDraftDist<'_>> = (0..draft_ids.len())
+            .map(|i| {
+                if let Some(dl) = device_draft_logits.get(i) {
+                    DeviceDraftDist::DeviceLogits(dl)
+                } else if let Some(d) = dists.get(i) {
+                    if d.is_empty() || (d.len() == 1 && d[0].0 == draft_ids[i]) {
+                        DeviceDraftDist::PointMass
+                    } else if d.len() <= 64 {
+                        DeviceDraftDist::Sparse(d)
+                    } else {
+                        DeviceDraftDist::DenseHost(d)
+                    }
+                } else {
+                    DeviceDraftDist::PointMass
+                }
+            })
+            .collect();
+        let (committed, accepted) = verify_linear_device(
+            &logits_view,
+            &draft_ids,
+            &draft_dists,
+            history,
+            &config.sampling,
+            &config.stop_tokens,
+            rng,
+            &masks,
+        )?;
+        for _ in &committed {
+            note_sampler_path(SamplerPath::Device);
+        }
+        return Ok((draft_ids, committed, accepted));
+    }
+
+    // Host fallback (CPU, Reference, DegenerateTemperature, or unavailable CUDA kernels).
     let rows = logits_rows_host(logits)?;
     if rows.len() != draft_ids.len() + 1 {
         return Err(Error::Msg(format!(
@@ -1890,6 +2218,58 @@ fn tree_walk(
             Ok::<_, Error>(greedy_tree_step(tree, children, argmax[row]))
         })?;
         // Every committed token is a device argmax (the sampler telemetry's device path).
+        for _ in &walk.committed {
+            note_sampler_path(SamplerPath::Device);
+        }
+        return Ok(walk);
+    }
+    let vocab = logits.dim(2)?;
+    if logits.device().is_cuda()
+        && n <= candle_quant_kernels::SPEC_MAX_TREE_ROWS
+        && sampler_path(
+            logits.device(),
+            vocab,
+            &config.sampling,
+            constraint.is_some(),
+        ) == SamplerPath::Device
+        && vocab <= candle_quant_kernels::SPEC_MAX_VOCAB
+    {
+        let mut ctx = TreeContextScratch {
+            stop_tokens: &config.stop_tokens,
+            vocab,
+            path_tokens: Vec::new(),
+            constraint,
+            extra_histories: vec![Vec::new(); n],
+            masks: vec![None; n],
+        };
+        ctx.collect(0, tree);
+        let extra_histories = ctx.extra_histories;
+        let masks = ctx.masks;
+        let _constraint = ctx.constraint;
+        let walk = if config.sampling.temperature <= 0.0 {
+            let extra_slices: Vec<&[i32]> = extra_histories.iter().map(Vec::as_slice).collect();
+            let target_argmax = argmax_masked_rows_device(
+                logits,
+                history,
+                &extra_slices,
+                &config.sampling,
+                &masks,
+            )?;
+            walk_tree(tree, is_stop, |row, children| {
+                Ok::<_, Error>(greedy_tree_step(tree, children, target_argmax[row]))
+            })?
+        } else {
+            verify_tree_device(
+                logits,
+                tree,
+                &extra_histories,
+                history,
+                &config.sampling,
+                &config.stop_tokens,
+                rng,
+                &masks,
+            )?
+        };
         for _ in &walk.committed {
             note_sampler_path(SamplerPath::Device);
         }
@@ -2585,6 +2965,7 @@ mod tests {
                 &Drafts::Host(vec![2]),
                 &[vec![(2, 1.0)]],
                 &[],
+                &[],
                 &config,
                 &mut SplitMix64::new(3),
                 false,
@@ -2929,6 +3310,7 @@ mod tests {
             Ok(Proposal {
                 drafts: Some(Drafts::Host(drafts)),
                 dists: Vec::new(),
+                ..Proposal::default()
             })
         }
         fn commit(
@@ -3087,6 +3469,7 @@ mod tests {
                     self.0.iter().copied().take(ctx.max_drafts).collect(),
                 )),
                 dists: Vec::new(),
+                ..Proposal::default()
             })
         }
         fn commit(&mut self, _: i32, _: &[i32], _: Option<&Tensor>, _: i32) -> Result<()> {
@@ -3266,6 +3649,7 @@ mod tests {
                         .collect(),
                 )),
                 dists: Vec::new(),
+                ..Proposal::default()
             })
         }
         fn commit(&mut self, _: i32, _: &[i32], _: Option<&Tensor>, _: i32) -> Result<()> {
@@ -3582,6 +3966,7 @@ mod tests {
                     &logits,
                     &Drafts::Host(vec![proposed]),
                     &[dist_of(proposed)],
+                    &[],
                     &[],
                     &config,
                     &mut rng,
@@ -4030,6 +4415,7 @@ mod tests {
             Ok(Proposal {
                 drafts: Some(Drafts::Host(drafts)),
                 dists: Vec::new(),
+                ..Proposal::default()
             })
         }
         fn commit(&mut self, _: i32, _: &[i32], _: Option<&Tensor>, _: i32) -> Result<()> {
@@ -4860,6 +5246,554 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::a_demoted_mtp_head_decodes_the_rest_plainly");
+    }
+
+    #[test]
+    fn draft_sampler_sparse_candidates_match_dense_host_without_allocating_vocab() {
+        use crate::primitives::host_sync::sampler_counters;
+
+        struct OddForbidden(Vec<bool>);
+        impl ConstraintMask for OddForbidden {
+            fn allowed(&mut self) -> &[bool] {
+                &self.0
+            }
+            fn accept(&mut self, _: i32) {}
+        }
+        impl RewindableConstraintMask for OddForbidden {
+            fn checkpoint(&self) -> usize {
+                0
+            }
+            fn rewind(&mut self, _: usize) {}
+        }
+
+        const WIDTH: usize = 248_320;
+        let candidates = [248_319i32, 7, 99_999, 1_024];
+        let scores = [0.5f32, 2.4, 2.4, -1.2];
+        let history = [7, 99_999, 7, 12];
+        let mut allowed_vec = vec![true; WIDTH];
+        allowed_vec[99_999] = false;
+
+        let dense_logits = {
+            let mut row = vec![f32::NEG_INFINITY; WIDTH];
+            for (&t, &s) in candidates.iter().zip(&scores) {
+                row[t as usize] = s;
+            }
+            Tensor::from_vec(row, (1, WIDTH), &Device::Cpu).unwrap()
+        };
+
+        let configs = [
+            GenerationConfig {
+                max_new_tokens: 4,
+                sampling: SamplingParams::default(),
+                seed: Some(11),
+                stop_tokens: Vec::new(),
+            },
+            GenerationConfig {
+                max_new_tokens: 4,
+                sampling: SamplingParams {
+                    temperature: 0.0,
+                    repetition_penalty: 1.5,
+                    repetition_context: 16,
+                    presence_penalty: 0.6,
+                    ..Default::default()
+                },
+                seed: Some(11),
+                stop_tokens: Vec::new(),
+            },
+            GenerationConfig {
+                max_new_tokens: 4,
+                sampling: SamplingParams {
+                    temperature: 0.7,
+                    top_p: 0.9,
+                    top_k: 3,
+                    repetition_penalty: 1.35,
+                    repetition_context: 16,
+                    presence_penalty: 0.4,
+                    ..Default::default()
+                },
+                seed: Some(77),
+                stop_tokens: Vec::new(),
+            },
+        ];
+
+        for cfg in &configs {
+            for constrained in [false, true] {
+                let before = sampler_counters();
+                let mut mask = OddForbidden(allowed_vec.clone());
+                let mut rng = SplitMix64::new(cfg.seed.unwrap());
+                let mut ds = DraftSampler {
+                    config: cfg,
+                    rng: &mut rng,
+                    constraint: constrained
+                        .then_some(&mut mask as &mut dyn RewindableConstraintMask),
+                    device_greedy: false,
+                };
+                if cfg.sampling.temperature > 0.0 {
+                    let sparse_q = ds
+                        .among_distribution(&candidates, &scores, WIDTH, &history)
+                        .unwrap()
+                        .unwrap();
+                    let after_q = sampler_counters();
+                    assert_eq!(
+                        after_q.logits_to_host - before.logits_to_host,
+                        0,
+                        "sparse distribution never pulls vocab logits"
+                    );
+                    let dense_q: Vec<(i32, f32)> = crate::primitives::sampler::shaped_candidates(
+                        &dense_logits,
+                        &history,
+                        &cfg.sampling,
+                        constrained.then_some(allowed_vec.as_slice()),
+                    )
+                    .unwrap()
+                    .into_iter()
+                    .filter(|x| x.1 > 0.0)
+                    .collect();
+                    assert_eq!(sparse_q, dense_q, "{cfg:?} constrained={constrained}");
+                }
+                let before_draw = sampler_counters();
+                let sparse_draw = ds
+                    .sample_among(&candidates, &scores, WIDTH, &history)
+                    .unwrap()
+                    .unwrap();
+                let after = sampler_counters();
+                assert_eq!(
+                    after.logits_to_host - before_draw.logits_to_host,
+                    0,
+                    "sparse candidate selection never pulls vocab logits"
+                );
+
+                let mut ref_rng = SplitMix64::new(cfg.seed.unwrap());
+                let ref_draw = crate::primitives::sampler::sample_host(
+                    &dense_logits,
+                    &history,
+                    &cfg.sampling,
+                    &mut ref_rng,
+                    constrained.then_some(allowed_vec.as_slice()),
+                )
+                .unwrap();
+                assert_eq!(sparse_draw.0, ref_draw, "{cfg:?} constrained={constrained}");
+            }
+        }
+
+        // No candidate allowed by constraint -> Ok(None) cleanly.
+        let mut none_allowed = OddForbidden(vec![false; WIDTH]);
+        let mut rng = SplitMix64::new(1);
+        let mut ds = DraftSampler {
+            config: &configs[2],
+            rng: &mut rng,
+            constraint: Some(&mut none_allowed),
+            device_greedy: false,
+        };
+        assert!(ds
+            .among_distribution(&candidates, &scores, WIDTH, &history)
+            .unwrap()
+            .is_none());
+        assert!(ds
+            .sample_among(&candidates, &scores, WIDTH, &history)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn forced_tokens_jump_forward_preserves_exact_distribution_and_cuts_forwards() {
+        use core_llm::{Constraint, ConstraintDecodeTable, JsonConstraint, JsonSchema};
+        use std::collections::HashSet;
+
+        struct RewindableJson<'a> {
+            inner: JsonConstraint<'a>,
+            accepted: Vec<i32>,
+            packed: Vec<u32>,
+        }
+        impl<'a> RewindableJson<'a> {
+            fn new(constraint: &Constraint, table: &'a ConstraintDecodeTable, stop: u32) -> Self {
+                Self {
+                    inner: JsonConstraint::for_constraint(constraint, table, [stop]),
+                    accepted: Vec::new(),
+                    packed: vec![0u32; table.pieces.len().div_ceil(32)],
+                }
+            }
+        }
+        impl ConstraintMask for RewindableJson<'_> {
+            fn allowed(&mut self) -> &[bool] {
+                self.inner.allowed()
+            }
+            fn allowed_packed_cached(
+                &mut self,
+                vocab: usize,
+            ) -> (Cow<'_, [u32]>, Option<u64>, bool) {
+                let (p, id, any) = self.inner.allowed_packed_with_id();
+                let need = vocab.div_ceil(32);
+                if p.len() == need {
+                    return (Cow::Borrowed(p), Some(id), any);
+                }
+                self.packed.clear();
+                self.packed.extend_from_slice(&p[..p.len().min(need)]);
+                self.packed.resize(need, 0);
+                let any = core_llm::mask_has_any_allowed(&self.packed, vocab);
+                (Cow::Borrowed(&self.packed), Some(id), any)
+            }
+            fn accept(&mut self, token: i32) {
+                self.inner.accept(token as u32);
+                self.accepted.push(token);
+            }
+        }
+        impl RewindableConstraintMask for RewindableJson<'_> {
+            fn checkpoint(&self) -> usize {
+                self.accepted.len()
+            }
+            fn rewind(&mut self, checkpoint: usize) {
+                if checkpoint == self.accepted.len() {
+                    return;
+                }
+                self.accepted.truncate(checkpoint);
+                self.inner.restart();
+                for &t in &self.accepted {
+                    self.inner.accept(t as u32);
+                }
+            }
+            fn forced_tokens(&mut self, max_len: usize) -> Vec<i32> {
+                self.inner.forced_tokens(max_len)
+            }
+        }
+
+        // Schema with deterministic chains AND consecutive two-way branches ({3,4} then {5,6})
+        // so both forced jump-forward AND non-forced propose/catch_up/rollback execute:
+        //  0: "{\"a\":\""
+        //  1: "yes\""
+        //  2: ",\"b\":\""
+        //  3: "p"
+        //  4: "q"
+        //  5: "x\""
+        //  6: "y\""
+        //  7: "}"
+        //  8: "" (stop / EOS)
+        let schema = JsonSchema::compile(&serde_json::json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "string", "const": "yes"},
+                "b": {"type": "string", "enum": ["px", "py", "qx", "qy"]}
+            },
+            "required": ["a", "b"],
+            "additionalProperties": false
+        }))
+        .unwrap();
+        let pieces = [
+            "{\"a\":\"",
+            "yes\"",
+            ",\"b\":\"",
+            "p",
+            "q",
+            "x\"",
+            "y\"",
+            "}",
+            "",
+        ];
+        let table = ConstraintDecodeTable {
+            pieces: pieces.iter().map(|s| (*s).to_string()).collect(),
+            special: HashSet::from([8u32]),
+        };
+
+        // Target model returning fixed non-uniform logits over [3, 4] and equal logits elsewhere,
+        // recording target forwards and exposing sequential hidden rows [1, n, 1].
+        #[derive(Clone, Default)]
+        struct MockCache {
+            len: i32,
+            history: Vec<i32>,
+        }
+        impl DecodeCache for MockCache {
+            fn len(&self) -> i32 {
+                self.len
+            }
+            fn rollback_to(&mut self, len: i32) -> Result<()> {
+                self.len = len;
+                self.history.truncate(len as usize);
+                Ok(())
+            }
+            fn reset(&mut self) {
+                self.len = 0;
+                self.history.clear();
+            }
+            fn memory(&self) -> CacheMemory {
+                CacheMemory::default()
+            }
+        }
+        struct FixedJsonMock {
+            logits_row: Vec<f32>,
+            forwards: Cell<usize>,
+        }
+        impl StepModel for FixedJsonMock {
+            type Cache = MockCache;
+            fn new_cache(&self) -> MockCache {
+                MockCache::default()
+            }
+            fn device(&self) -> &Device {
+                &Device::Cpu
+            }
+            fn vocab_size(&self) -> usize {
+                9
+            }
+            fn forward_step(
+                &self,
+                cache: &mut MockCache,
+                request: StepRequest<'_>,
+            ) -> Result<StepOutput> {
+                self.forwards.set(self.forwards.get() + 1);
+                let n = request.len()?;
+                let start = cache.len;
+                cache.len += n as i32;
+                let mut rows = Vec::with_capacity(n * 9);
+                for _ in 0..n {
+                    rows.extend_from_slice(&self.logits_row);
+                }
+                let all = Tensor::from_vec(rows, (1, n, 9), &Device::Cpu)?;
+                let logits = match request.scope {
+                    LogitsScope::All => all,
+                    LogitsScope::Last => all.narrow(1, n - 1, 1)?.reshape((1, 9))?,
+                };
+                let hidden = request.want_hidden.then(|| {
+                    let h: Vec<f32> = (0..n).map(|i| (start + i as i32) as f32).collect();
+                    Tensor::from_vec(h, (1, n, 1), &Device::Cpu).unwrap()
+                });
+                Ok(StepOutput { logits, hidden })
+            }
+        }
+
+        // Stateful MTP-like proposer that verifies contiguous hidden positions across
+        // forced-jump deferrals and rejects on branches (draft=3) so mixed accept/reject/catch-up
+        // paths execute under jump-forward.
+        struct StatefulMtpMock {
+            positions: Vec<i32>,
+            propose_calls: usize,
+            catchup_calls: usize,
+        }
+        impl Proposer for StatefulMtpMock {
+            fn kind(&self) -> ProposerKind {
+                ProposerKind::Mtp
+            }
+            fn wants_hidden(&self) -> bool {
+                true
+            }
+            fn warm(&mut self, prompt: &[i32], _: Option<&Tensor>) -> Result<()> {
+                for pos in 1..prompt.len() {
+                    self.positions.push(pos as i32);
+                }
+                Ok(())
+            }
+            fn propose(
+                &mut self,
+                ctx: &ProposeContext<'_>,
+                sampler: &mut DraftSampler<'_, '_>,
+            ) -> Result<Proposal> {
+                assert_eq!(
+                    self.positions.last().map(|p| p + 1),
+                    Some(ctx.position),
+                    "stateful proposer caught up to cur's position before propose"
+                );
+                self.propose_calls += 1;
+                // Intentionally draft `[5]` at the second branch (`"x\""`) so when target draws
+                // `"y\""` it rejects at draft 0 and rolls back cleanly.
+                let drafts = vec![5; 1.min(ctx.max_drafts)];
+                let dists = if sampler.greedy() {
+                    Vec::new()
+                } else {
+                    vec![vec![(5, 1.0)]]
+                };
+                Ok(Proposal {
+                    drafts: Some(Drafts::Host(drafts)),
+                    dists,
+                    device_draft_logits: Vec::new(),
+                })
+            }
+            fn commit(
+                &mut self,
+                _: i32,
+                _: &[i32],
+                kept_hidden: Option<&Tensor>,
+                position: i32,
+            ) -> Result<()> {
+                let h = kept_hidden.unwrap().flatten_all()?.to_vec1::<f32>()?;
+                for (i, x) in h.iter().enumerate() {
+                    let expected_h = position - 1 + i as i32;
+                    assert_eq!(*x as i32, expected_h);
+                    self.positions.push(expected_h);
+                }
+                Ok(())
+            }
+            fn catch_up(
+                &mut self,
+                tokens: &[i32],
+                preceding: Option<&Tensor>,
+                position: i32,
+            ) -> Result<()> {
+                self.catchup_calls += 1;
+                let h = preceding.unwrap().flatten_all()?.to_vec1::<f32>()?;
+                assert_eq!(h.len(), tokens.len());
+                for (i, x) in h.iter().enumerate() {
+                    let expected_h = position - 1 + i as i32;
+                    assert_eq!(*x as i32, expected_h);
+                    self.positions.push(position + i as i32);
+                }
+                Ok(())
+            }
+        }
+
+        let constraint_spec = Constraint::JsonSchema(schema);
+        // Logits prefer id 4 ("q") over id 3 ("p") and id 6 ("y\"") over id 5 ("x\"").
+        let model = FixedJsonMock {
+            logits_row: vec![0.0, 0.0, 0.0, 1.4, 2.2, 1.4, 2.2, 0.0, 0.0],
+            forwards: Cell::new(0),
+        };
+        let prompt = [8i32];
+
+        // 1. Greedy parity + forward reduction + JsonMask state invariance.
+        let mut greedy_cfg = greedy(12);
+        greedy_cfg.stop_tokens = vec![8];
+        let mut mask_plain = RewindableJson::new(&constraint_spec, &table, 8);
+        model.forwards.set(0);
+        let plain = generate_speculative(
+            &model,
+            &mut NoProposer,
+            SpeculativePrompt::Tokens(&prompt),
+            &greedy_cfg,
+            0,
+            &CancelFlag::new(),
+            &mut |_| {},
+            Some(&mut mask_plain),
+        )
+        .unwrap();
+        let plain_fwds = model.forwards.get();
+        assert_eq!(plain.output.tokens, vec![0, 1, 2, 4, 6, 7]);
+        assert_eq!(plain.output.finish_reason, FinishReason::StopToken);
+
+        let mut mask_jump = RewindableJson::new(&constraint_spec, &table, 8);
+        let mut mtp = StatefulMtpMock {
+            positions: Vec::new(),
+            propose_calls: 0,
+            catchup_calls: 0,
+        };
+        model.forwards.set(0);
+        let jumped = generate_speculative(
+            &model,
+            &mut mtp,
+            SpeculativePrompt::Tokens(&prompt),
+            &greedy_cfg,
+            4,
+            &CancelFlag::new(),
+            &mut |_| {},
+            Some(&mut mask_jump),
+        )
+        .unwrap();
+        let jumped_fwds = model.forwards.get();
+        assert_eq!(jumped.output.tokens, plain.output.tokens);
+        assert_eq!(jumped.output.finish_reason, FinishReason::StopToken);
+        assert!(
+            jumped_fwds < plain_fwds,
+            "expected fewer forwards with jump-forward: jumped {jumped_fwds} vs plain {plain_fwds}"
+        );
+        assert!(mtp.catchup_calls > 0 && mtp.propose_calls > 0);
+        // Tokens 1..4 fed via catch_up & commit before final jump step (whose StopToken exit ends before next step).
+        assert_eq!(mtp.positions, vec![1, 2, 3, 4]);
+
+        // 2. Budget clamp + stop-token inside/at end of forced span.
+        let mut clamped_cfg = greedy(3);
+        clamped_cfg.stop_tokens = vec![8];
+        let mut mask_clamp = RewindableJson::new(&constraint_spec, &table, 8);
+        let clamped = generate_speculative(
+            &model,
+            &mut NgramProposer::default(),
+            SpeculativePrompt::Tokens(&prompt),
+            &clamped_cfg,
+            4,
+            &CancelFlag::new(),
+            &mut |_| {},
+            Some(&mut mask_clamp),
+        )
+        .unwrap();
+        assert_eq!(clamped.output.tokens, vec![0, 1, 2]);
+        assert_eq!(clamped.output.finish_reason, FinishReason::MaxTokens);
+
+        // 3. Stochastic (T=0.4, top_p=0.9) distribution parity: constrained branch distribution
+        //    under jump-forward matches NoProposer target distribution.
+        let mut stoch_cfg = GenerationConfig {
+            max_new_tokens: 12,
+            sampling: SamplingParams {
+                temperature: 0.4,
+                top_p: 0.9,
+                ..Default::default()
+            },
+            seed: Some(0),
+            stop_tokens: vec![8],
+        };
+        let p_diff = (2.2f64 - 1.4f64) / 0.4f64;
+        let expected_p_ok = p_diff.exp() / (1.0 + p_diff.exp());
+        // Verify top_p = 0.9 keeps both tokens since expected_p_ok ~= 0.8808 < 0.9!
+        assert!(expected_p_ok < 0.9 && expected_p_ok > 0.85);
+
+        let trials = 600usize;
+        let mut ok_plain = 0usize;
+        let mut ok_jump = 0usize;
+        for seed in 0..trials {
+            stoch_cfg.seed = Some(10_000 + seed as u64);
+            let mut mp = RewindableJson::new(&constraint_spec, &table, 8);
+            let rp = generate_speculative(
+                &model,
+                &mut NoProposer,
+                SpeculativePrompt::Tokens(&prompt),
+                &stoch_cfg,
+                0,
+                &CancelFlag::new(),
+                &mut |_| {},
+                Some(&mut mp),
+            )
+            .unwrap();
+            assert!(
+                rp.output.tokens.len() == 6
+                    && rp.output.tokens[..3] == [0, 1, 2]
+                    && (rp.output.tokens[3] == 3 || rp.output.tokens[3] == 4)
+                    && (rp.output.tokens[4] == 5 || rp.output.tokens[4] == 6)
+                    && rp.output.tokens[5] == 7,
+                "unexpected plain JSON tokens: {:?}",
+                rp.output.tokens
+            );
+            if rp.output.tokens[3] == 4 {
+                ok_plain += 1;
+            }
+
+            let mut mj = RewindableJson::new(&constraint_spec, &table, 8);
+            model.forwards.set(0);
+            let rj = generate_speculative(
+                &model,
+                &mut NgramProposer::default(),
+                SpeculativePrompt::Tokens(&prompt),
+                &stoch_cfg,
+                4,
+                &CancelFlag::new(),
+                &mut |_| {},
+                Some(&mut mj),
+            )
+            .unwrap();
+            assert!(
+                rj.output.tokens.len() == 6
+                    && rj.output.tokens[..3] == [0, 1, 2]
+                    && (rj.output.tokens[3] == 3 || rj.output.tokens[3] == 4)
+                    && (rj.output.tokens[4] == 5 || rj.output.tokens[4] == 6)
+                    && rj.output.tokens[5] == 7,
+                "unexpected jump JSON tokens: {:?}",
+                rj.output.tokens
+            );
+            assert!(model.forwards.get() <= 4);
+            if rj.output.tokens[3] == 4 {
+                ok_jump += 1;
+            }
+        }
+        let exp = trials as f64 * expected_p_ok;
+        let chi2 = ((ok_jump as f64 - exp).powi(2) / exp)
+            + (((trials - ok_jump) as f64 - (trials as f64 - exp)).powi(2) / (trials as f64 - exp));
+        assert!(
+            chi2 < 10.83,
+            "stochastic jump-forward distribution drift: ok_jump={ok_jump}, ok_plain={ok_plain}, exp={exp:.1}, chi2={chi2:.2}"
+        );
     }
 }
 

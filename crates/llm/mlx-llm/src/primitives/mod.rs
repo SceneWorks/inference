@@ -78,7 +78,11 @@ pub use paged_packed_kv::{
 pub use projection::{KvProjection, Projection, QuantGrid, QuantSpec};
 pub use quant::QuantizedLinear;
 pub use rope::{apply_rope, Rope};
-pub use sampler::{sample, shaped_candidates, SamplingParams, SplitMix64, TokenRng};
+pub use sampler::{
+    sample, sample_sparse_candidates, sample_with_packed_mask, shape_probs_rows_device,
+    shape_sparse_candidates, shaped_candidates, verify_linear_device, verify_tree_device,
+    DeviceDraftDist, PackedMaskSlice, SamplingParams, SplitMix64, TokenRng,
+};
 pub use weights::{Materialized, Weights};
 
 /// Fence the EXACT native stream retained by a provider. mlx-rs does not expose

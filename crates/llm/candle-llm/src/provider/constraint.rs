@@ -1,6 +1,8 @@
 //! The JSON-constraint adapter for [`LlamaProvider`](super::LlamaProvider)'s decode (sc-27302): a
 //! `core_llm::JsonConstraint` behind the engine's constraint-mask seams.
 
+use std::borrow::Cow;
+
 use super::*;
 
 /// Adapts a `core_llm::JsonConstraint` to the engine's [`ConstraintMask`] decode seam.
@@ -13,6 +15,7 @@ pub(super) struct JsonMask<'a> {
     reasoning: bool,
     reasoning_tail: String,
     allow: Vec<bool>,
+    allow_packed: Vec<u32>,
 }
 
 impl<'a> JsonMask<'a> {
@@ -42,6 +45,7 @@ impl<'a> JsonMask<'a> {
             reasoning,
             reasoning_tail: String::new(),
             allow: vec![false; table.pieces.len()],
+            allow_packed: vec![0u32; table.pieces.len().div_ceil(32)],
         }
     }
 
@@ -64,13 +68,8 @@ impl<'a> JsonMask<'a> {
                 .drain(..self.reasoning_tail.len() - keep);
         }
     }
-}
 
-impl ConstraintMask for JsonMask<'_> {
-    fn allowed(&mut self) -> &[bool] {
-        if !self.reasoning {
-            return self.inner.allowed();
-        }
+    fn fill_reasoning_allow(&mut self) {
         for (id, slot) in self.allow.iter_mut().enumerate() {
             if self.stop_ids.contains(&(id as u32)) {
                 *slot = false;
@@ -82,8 +81,55 @@ impl ConstraintMask for JsonMask<'_> {
                 .find("</think>")
                 .is_none_or(|end| self.inner.allows_text(&candidate[end + "</think>".len()..]));
         }
+    }
+}
+
+impl ConstraintMask for JsonMask<'_> {
+    fn allowed(&mut self) -> &[bool] {
+        if !self.reasoning {
+            return self.inner.allowed();
+        }
+        self.fill_reasoning_allow();
         &self.allow
     }
+
+    fn allowed_packed(&mut self, vocab: usize) -> Cow<'_, [u32]> {
+        self.allowed_packed_cached(vocab).0
+    }
+
+    fn allowed_packed_cached(&mut self, vocab: usize) -> (Cow<'_, [u32]>, Option<u64>, bool) {
+        let need_words = vocab.div_ceil(32);
+        if !self.reasoning {
+            let table_vocab = self.table.pieces.len();
+            let (packed, mask_id, inner_any) = self.inner.allowed_packed_with_id();
+            if vocab == table_vocab {
+                return (Cow::Borrowed(packed), Some(mask_id), inner_any);
+            }
+            self.allow_packed.clear();
+            let copy_words = packed.len().min(need_words);
+            self.allow_packed.extend_from_slice(&packed[..copy_words]);
+            if self.allow_packed.len() < need_words {
+                self.allow_packed.resize(need_words, 0);
+            }
+            let rem = vocab % 32;
+            if rem > 0 {
+                if let Some(last) = self.allow_packed.last_mut() {
+                    *last &= (1u32 << rem) - 1;
+                }
+            }
+            let any = core_llm::mask_has_any_allowed(&self.allow_packed, vocab);
+            return (Cow::Borrowed(&self.allow_packed), Some(mask_id), any);
+        }
+        self.fill_reasoning_allow();
+        let len = vocab.min(self.allow.len());
+        core_llm::pack_allow_mask_into(&self.allow[..len], &mut self.allow_packed);
+        if self.allow_packed.len() < need_words {
+            self.allow_packed.resize(need_words, 0);
+        }
+        let any = core_llm::mask_has_any_allowed(&self.allow_packed, vocab);
+        (Cow::Borrowed(&self.allow_packed), None, any)
+    }
+
     fn accept(&mut self, token: i32) {
         if self.reasoning {
             let piece = self
@@ -106,6 +152,9 @@ impl RewindableConstraintMask for JsonMask<'_> {
     }
 
     fn rewind(&mut self, checkpoint: usize) {
+        if checkpoint == self.accepted.len() {
+            return;
+        }
         self.accepted.truncate(checkpoint);
         // Back to the document start; the inner constraint keeps the masks it has computed.
         self.inner.restart();
@@ -117,5 +166,70 @@ impl RewindableConstraintMask for JsonMask<'_> {
             self.accept(token);
         }
         self.accepted.truncate(checkpoint);
+    }
+
+    fn forced_tokens(&mut self, max_len: usize) -> Vec<i32> {
+        if self.reasoning {
+            Vec::new()
+        } else {
+            self.inner.forced_tokens(max_len)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_llm::JsonSchema;
+    use std::collections::HashSet;
+
+    #[test]
+    fn json_mask_forced_tokens_and_packed_bitset_honor_reasoning_and_rewind() {
+        let schema = JsonSchema::compile(&serde_json::json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "string", "const": "yes"},
+                "b": {"type": "string", "enum": ["no", "ok"]}
+            },
+            "required": ["a", "b"],
+            "additionalProperties": false
+        }))
+        .unwrap();
+        let pieces = [
+            "{\"a\":\"",
+            "yes\"",
+            ",\"b\":\"",
+            "no\"",
+            "ok\"",
+            "}",
+            "</think>",
+            "",
+        ];
+        let table = ConstraintDecodeTable {
+            pieces: pieces.iter().map(|s| (*s).to_string()).collect(),
+            special: HashSet::from([7u32]),
+        };
+
+        // While reasoning is active, forced_tokens stays empty and packed bitmask tracks reasoning.
+        let mut mask =
+            JsonMask::for_constraint(&Constraint::JsonSchema(schema), &table, [7u32], true);
+        assert_eq!(mask.forced_tokens(8), Vec::<i32>::new());
+        let (packed_r, id_r, any_r) = mask.allowed_packed_cached(table.pieces.len());
+        assert!(id_r.is_none());
+        assert!(any_r);
+        assert_eq!(packed_r[0] & (1 << 7), 0, "stop disabled while reasoning");
+
+        // Close reasoning -> deterministic jump-forward emits [0, 1, 2] without mutating state.
+        let cp_before = mask.checkpoint();
+        mask.accept(6);
+        assert_eq!(mask.forced_tokens(8), vec![0, 1, 2]);
+        let (packed_j, id_j, any_j) = mask.allowed_packed_cached(table.pieces.len());
+        assert!(id_j.is_some());
+        assert!(any_j);
+        assert_eq!(packed_j[0] & 1, 1);
+
+        // Rewinding back into reasoning restores reasoning-phase empty forced_tokens cleanly.
+        mask.rewind(cp_before);
+        assert_eq!(mask.forced_tokens(8), Vec::<i32>::new());
     }
 }

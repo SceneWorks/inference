@@ -456,6 +456,17 @@ impl ConstraintMask for CommitOnly<'_, '_> {
         self.inner.allowed()
     }
 
+    fn allowed_packed(&mut self, vocab: usize) -> std::borrow::Cow<'_, [u32]> {
+        self.inner.allowed_packed(vocab)
+    }
+
+    fn allowed_packed_cached(
+        &mut self,
+        vocab: usize,
+    ) -> (std::borrow::Cow<'_, [u32]>, Option<u64>, bool) {
+        self.inner.allowed_packed_cached(vocab)
+    }
+
     fn accept(&mut self, token: i32) {
         self.accepted += 1;
         self.inner.accept(token);

@@ -119,6 +119,34 @@ pub struct GenerationOutput {
 pub trait ConstraintMask {
     /// The per-vocab allow mask for the current step.
     fn allowed(&mut self) -> &[bool];
+    /// Compact LSB-first `u32` packed allow bitset (`ceil(vocab / 32)` words) for `vocab`
+    /// positions. Defaults to packing [`Self::allowed`].
+    fn allowed_packed(&mut self, vocab: usize) -> std::borrow::Cow<'_, [u32]> {
+        let allow = self.allowed();
+        let len = vocab.min(allow.len());
+        let mut packed = core_llm::pack_allow_mask(&allow[..len]);
+        let need_words = vocab.div_ceil(32);
+        if packed.len() < need_words {
+            packed.resize(need_words, 0);
+        }
+        std::borrow::Cow::Owned(packed)
+    }
+    /// Packed allow bitset (`ceil(vocab / 32)` words), optional process-unique nonzero cache key for
+    /// device-resident reuse, and whether at least one token in `0..vocab` is allowed.
+    fn allowed_packed_cached(
+        &mut self,
+        vocab: usize,
+    ) -> (std::borrow::Cow<'_, [u32]>, Option<u64>, bool) {
+        let allow = self.allowed();
+        let len = vocab.min(allow.len());
+        let any = allow[..len].iter().any(|&b| b);
+        let mut packed = core_llm::pack_allow_mask(&allow[..len]);
+        let need_words = vocab.div_ceil(32);
+        if packed.len() < need_words {
+            packed.resize(need_words, 0);
+        }
+        (std::borrow::Cow::Owned(packed), None, any)
+    }
     /// Advance the constraint after `token` is chosen.
     fn accept(&mut self, token: i32);
 }

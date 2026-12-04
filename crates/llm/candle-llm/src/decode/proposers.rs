@@ -340,16 +340,22 @@ impl Proposer for MtpProposer<'_> {
             return Ok(Proposal {
                 drafts: Some(Drafts::Device(Tensor::cat(&refs, 1)?)),
                 dists: Vec::new(),
+                device_draft_logits: Vec::new(),
             });
         }
 
         let mut drafts = Vec::with_capacity(k);
         let mut dists = Vec::with_capacity(k);
+        let mut device_draft_logits = Vec::with_capacity(k);
         let mut draft_history = ctx.history.to_vec();
         for step in 0..k {
-            let (draft, dist) = sampler.sample_draft(&draft_logits, &draft_history)?;
+            let (draft, dist, dev_logits) =
+                sampler.sample_draft_for_verify(&draft_logits, &draft_history)?;
             if let Some(dist) = dist {
                 dists.push(dist);
+            }
+            if let Some(dl) = dev_logits {
+                device_draft_logits.push(dl);
             }
             drafts.push(draft);
             draft_history.push(draft);
@@ -369,6 +375,7 @@ impl Proposer for MtpProposer<'_> {
         Ok(Proposal {
             drafts: Some(Drafts::Host(drafts)),
             dists,
+            device_draft_logits,
         })
     }
 
@@ -453,6 +460,7 @@ impl Proposer for NgramProposer {
         Ok(Proposal {
             drafts: Some(Drafts::Host(drafts)),
             dists,
+            device_draft_logits: Vec::new(),
         })
     }
 
@@ -687,11 +695,13 @@ impl<D: StepModel> DraftModelProposer<'_, D> {
             return Ok(Proposal {
                 drafts: Some(Drafts::Device(Tensor::cat(&refs, 1)?)),
                 dists: Vec::new(),
+                device_draft_logits: Vec::new(),
             });
         }
 
         let mut drafts = Vec::with_capacity(k);
         let mut dists = Vec::with_capacity(k);
+        let mut device_draft_logits = Vec::with_capacity(k);
         let mut draft_history = ctx.history.to_vec();
         let mut feed = ctx.cur;
         for step in 0..=k {
@@ -702,9 +712,14 @@ impl<D: StepModel> DraftModelProposer<'_, D> {
                 .logits;
             self.draft_forwards += 1;
             if step < k {
-                let (d, dist) = sampler.sample_draft(&self.shaped(logits)?, &draft_history)?;
+                let shaped_logits = self.shaped(logits)?;
+                let (d, dist, dev_logits) =
+                    sampler.sample_draft_for_verify(&shaped_logits, &draft_history)?;
                 if let Some(dist) = dist {
                     dists.push(dist);
+                }
+                if let Some(dl) = dev_logits {
+                    device_draft_logits.push(dl);
                 }
                 drafts.push(d);
                 draft_history.push(d);
@@ -717,6 +732,7 @@ impl<D: StepModel> DraftModelProposer<'_, D> {
         Ok(Proposal {
             drafts: Some(Drafts::Host(drafts)),
             dists,
+            device_draft_logits,
         })
     }
 }
