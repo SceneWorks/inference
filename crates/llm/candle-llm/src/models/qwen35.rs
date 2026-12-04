@@ -5106,6 +5106,31 @@ impl Qwen35Model {
             .unwrap_or(0)
     }
 
+    /// What a request of `prompt` tokens that reaches `positions` positions allocates on this Qwen4
+    /// decoder ([`qwen4::request_bytes`]); `None` for the others, or on overflow.
+    pub(crate) fn qwen4_request_bytes(
+        &self,
+        prompt: usize,
+        positions: usize,
+        keep: usize,
+    ) -> Option<u64> {
+        let experts = |rows| {
+            let bytes = self.layers.iter().filter_map(|l| match &l.ffn {
+                Ffn::Moe(m) => Some(m.forward_bytes(rows)),
+                Ffn::Dense(_) => None,
+            });
+            bytes.max().unwrap_or(0)
+        };
+        qwen4::request_bytes(
+            &self.cfg,
+            self.cfg.qwen4.as_ref()?,
+            self.dtype,
+            [prompt, positions, keep],
+            u64::try_from(self.recurrent_state_bytes(1 + keep)).ok()?,
+            experts,
+        )
+    }
+
     /// Bytes [`new_static_cache`](Self::new_static_cache) preallocates for `capacity` positions:
     /// K and V for every full-attention layer in the compute dtype — the term admission charges
     /// for the preallocation (E6). Saturating.
