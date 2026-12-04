@@ -107,11 +107,12 @@ mod profile {
     const TOKENS: u32 = 96;
 
     /// Time the parts of a decode step on one long prompt, plain and with one to three drafts of the
-    /// loaded model's MTP head. Every request is the same. It runs as served, and then with every
-    /// part computed before the next one starts. Last, the requests run as served while MLX keeps
-    /// what it allocates resident, which by default it leaves to the system.
+    /// loaded model's MTP head. It runs as served, then with every part computed before the next one
+    /// starts, and then as served with a reply about something else each time. The first two repeat
+    /// one request, so a lookup table's rows are in the file cache; the third reads its own from the
+    /// disk, as a first reply does.
     pub fn run(snapshot: &str, output: &Path) -> Result<(), String> {
-        let resident = metal_work::count()?;
+        metal_work::count()?;
         let table = table_reads(snapshot.as_ref())?;
         println!("table: {table}");
         let provider =
@@ -120,18 +121,16 @@ mod profile {
         let lines: String = (1..=capabilities.max_context_tokens.min(12_000) / 80)
             .map(|day| format!("Day {day}: the lamp burned {} hours.\n", day * 7 % 13))
             .collect();
-        let mut request = TextLlmRequest {
+        let asking = |question: &str| TextLlmRequest {
             sampling: Sampling::greedy(),
             seed: Some(0),
             thinking: ThinkingMode::Disabled,
             ..TextLlmRequest::new(
-                vec![Message::text(
-                    Role::User,
-                    format!("{lines}\nContinue the log for the next twenty days in the same form."),
-                )],
+                vec![Message::text(Role::User, format!("{lines}\n{question}"))],
                 TOKENS,
             )
         };
+        let repeated = "Continue the log for the next twenty days in the same form.";
         let mtp = SpeculativeProposer::Mtp;
         let drafts = capabilities.proposer(mtp).map_or(0, |_| 3);
         let variants: Vec<Speculative> = std::iter::once(Speculative::Off)
@@ -139,7 +138,8 @@ mod profile {
             .collect();
 
         let mut passes = Vec::new();
-        let mut pass = |speculative: Speculative, name: &str, timing| -> Result<(), String> {
+        let mut pass = |speculative: Speculative, name: &str, timing, question: &str| {
+            let mut request = asking(question);
             request.speculative = Some(speculative);
             step_profile::start(timing, metal_work::work);
             let reply = provider.generate(&request, &mut |_| ());
@@ -200,27 +200,54 @@ mod profile {
                     }))
                     .collect::<Vec<_>>(),
             }));
-            Ok(())
+            Ok::<_, String>(())
         };
-        pass(Speculative::Off, "first request", StepTiming::Host)?;
+        pass(
+            Speculative::Off,
+            "first request",
+            StepTiming::Host,
+            repeated,
+        )?;
         for speculative in &variants {
-            pass(*speculative, "as served", StepTiming::Host)?;
-            pass(*speculative, "part by part", StepTiming::Device)?;
+            pass(*speculative, "as served", StepTiming::Host, repeated)?;
+            pass(*speculative, "part by part", StepTiming::Device, repeated)?;
         }
-        memory::set_wired_limit(resident);
+        // Another keeper and number per run and variant, so that no earlier reply read these rows.
+        let mut number = unix_nanos();
         for speculative in &variants {
-            pass(*speculative, "as served, kept resident", StepTiming::Host)?;
+            number = number.wrapping_mul(48_271).wrapping_add(11) % 999_983;
+            let name: String = (0..4)
+                .map(|at| {
+                    [
+                        "ka", "ro", "vel", "shu", "min", "tor", "ey", "dru", "bo", "zan",
+                    ][(number / 10u32.pow(at) % 10) as usize]
+                })
+                .collect();
+            let question = format!(
+                "Tell a story about the keeper {name} and what {name} found in crate {number}. Use \
+                 unusual words."
+            );
+            pass(*speculative, "new text", StepTiming::Host, &question)?;
         }
 
-        let document = json!({"table": table, "resident_limit_bytes": resident, "passes": passes});
+        let document = json!({"table": table, "passes": passes});
         let text = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
         std::fs::write(output, text + "\n").map_err(|e| format!("write {}: {e}", output.display()))
     }
 
-    /// What it costs a token to read its rows of a Qwen4 model's lookup table from the disk, and
-    /// from the system's file cache. Null for another model.
+    /// A number that differs from run to run.
+    fn unix_nanos() -> u32 {
+        std::time::UNIX_EPOCH
+            .elapsed()
+            .map_or(0, |t| t.subsec_nanos())
+    }
+
+    /// How long a Qwen4 model's lookup table takes to give the rows of one token row by row, and of
+    /// one to four tokens and a prompt together, from the disk and then from the system's file cache.
+    /// Null for another model.
     fn table_reads(snapshot: &Path) -> Result<Value, String> {
-        const READ_TOKENS: u32 = 200;
+        const READS: usize = 100;
+        const PROMPT_TOKENS: usize = 2048;
         let config = std::fs::read_to_string(snapshot.join("config.json"))
             .map_err(|e| format!("config.json: {e}"))?;
         let config: Value = serde_json::from_str(&config).map_err(|e| e.to_string())?;
@@ -230,25 +257,38 @@ mod profile {
         let table = NgramTable::open(snapshot, &config, 0).map_err(|e| e.to_string())?;
         let hasher = NgramHasher::new(&config, 0);
         // Unrelated tokens, whose rows no text has read before.
-        let seed = std::time::UNIX_EPOCH
-            .elapsed()
-            .map_or(0, |t| t.subsec_nanos());
+        let mut token = unix_nanos();
         let mut history = hasher.history_after(&[]);
-        let rows: Vec<Vec<u64>> = (0..READ_TOKENS)
-            .map(|i| seed.wrapping_add(i).wrapping_mul(2_654_435_761) % 100_000)
-            .map(|token| hasher.rows(&mut history, &[token]))
-            .collect();
-        let read = || -> Result<f64, String> {
-            let started = Instant::now();
-            for rows in &rows {
-                table.read(rows).map_err(|e| e.to_string())?;
-            }
-            Ok(started.elapsed().as_secs_f64() * 1e3 / f64::from(READ_TOKENS))
+        let mut unread = |tokens: usize| -> Vec<u64> {
+            let tokens: Vec<u32> = (0..tokens)
+                .map(|_| {
+                    token = token.wrapping_add(1);
+                    token.wrapping_mul(2_654_435_761) % 100_000
+                })
+                .collect();
+            hasher.rows(&mut history, &tokens)
+        };
+        let mut milliseconds = |reads: usize, tokens: usize, together: usize| {
+            let rows: Vec<Vec<u64>> = (0..reads).map(|_| unread(tokens)).collect();
+            let read = || -> Result<f64, String> {
+                let started = Instant::now();
+                for rows in &rows {
+                    for rows in rows.chunks(together) {
+                        table.read(rows).map_err(|e| e.to_string())?;
+                    }
+                }
+                Ok(started.elapsed().as_secs_f64() * 1e3 / reads as f64)
+            };
+            let cold = read()?;
+            Ok::<_, String>(json!({ "cold_ms": cold, "warm_ms": read()? }))
         };
         Ok(json!({
             "rows_per_token": hasher.rows_per_token(),
-            "cold_ms_per_token": read()?,
-            "warm_ms_per_token": read()?,
+            "one_token_row_by_row": milliseconds(READS, 1, 1)?,
+            "one_token": milliseconds(READS, 1, usize::MAX)?,
+            "two_tokens": milliseconds(READS, 2, usize::MAX)?,
+            "four_tokens": milliseconds(READS, 4, usize::MAX)?,
+            "prompt_of_2048_tokens": milliseconds(1, PROMPT_TOKENS, usize::MAX)?,
         }))
     }
 }

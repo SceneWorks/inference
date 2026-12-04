@@ -28,9 +28,10 @@ use mlx_rs::{ops::indexing::IndexOp, Array, Dtype};
 
 use crate::decode::step_profile;
 use crate::error::{Error, Result};
+use crate::primitives::decode_kernels;
 #[cfg(test)]
 use crate::primitives::nn::linear;
-use crate::primitives::nn::silu;
+use crate::primitives::nn::{sigmoid_fp32, silu, silu_fp32};
 use crate::primitives::projection::{Projection, QuantSpec};
 
 /// Routed (token, slot) pairs at or above this count are sorted by expert before the gathered
@@ -362,26 +363,29 @@ pub enum GateUp {
 }
 
 impl GateUp {
-    /// `(gate, up)` activations for `x` routed through `idx`.
-    fn forward(
+    /// `silu(gate) * up` for `x` routed through `idx`.
+    fn swiglu(
         &self,
         x: &Array,
         idx: &Array,
         sorted: bool,
         offsets: Option<&[i32]>,
-    ) -> Result<(Array, Array)> {
+        fp32: bool,
+    ) -> Result<Array> {
         match self {
             Self::Fused(bank) => {
                 let gu = bank.forward(x, idx, sorted, offsets)?;
-                let mut halves = split_sections(&gu, &[bank.out_features() / 2], -1)?;
-                let up = halves.pop().expect("two halves");
-                let gate = halves.pop().expect("two halves");
-                Ok((gate, up))
+                if let Some(out) = decode_kernels::silu_times(&gu, None, fp32)? {
+                    return Ok(out);
+                }
+                let halves = split_sections(&gu, &[bank.out_features() / 2], -1)?;
+                silu_times(&halves[0], &halves[1], fp32)
             }
-            Self::Split { gate, up } => Ok((
-                gate.forward(x, idx, sorted, offsets)?,
-                up.forward(x, idx, sorted, offsets)?,
-            )),
+            Self::Split { gate, up } => silu_times(
+                &gate.forward(x, idx, sorted, offsets)?,
+                &up.forward(x, idx, sorted, offsets)?,
+                fp32,
+            ),
         }
     }
 
@@ -401,6 +405,23 @@ fn mixed_bank() -> Error {
     )
 }
 
+/// `silu(gate) * up`, the SiLU as `fp32` says in [`SparseMoe::for_qwen4`].
+fn silu_times(gate: &Array, up: &Array, fp32: bool) -> Result<Array> {
+    if let Some(out) = decode_kernels::silu_times(gate, Some(up), fp32)? {
+        return Ok(out);
+    }
+    let gate = if fp32 { silu_fp32(gate)? } else { silu(gate)? };
+    Ok(multiply(&gate, up)?)
+}
+
+/// `x` through `projection`, which takes a few rows as [`SparseMoe::for_qwen4`] says.
+fn project(projection: &Projection, x: &Array, qwen4: bool) -> Result<Array> {
+    match qwen4 {
+        true => projection.forward_with_dense(x, decode_kernels::linear),
+        false => projection.forward(x),
+    }
+}
+
 /// A SwiGLU MLP over three projections — the always-on shared expert.
 #[derive(Debug)]
 pub struct SwiGlu {
@@ -413,10 +434,10 @@ pub struct SwiGlu {
 }
 
 impl SwiGlu {
-    fn forward(&self, x: &Array) -> Result<Array> {
-        let g = silu(&self.gate.forward(x)?)?;
-        let up = self.up.forward(x)?;
-        self.down.forward(&multiply(&g, &up)?)
+    fn forward(&self, x: &Array, qwen4: bool) -> Result<Array> {
+        let gate = project(&self.gate, x, qwen4)?;
+        let up = project(&self.up, x, qwen4)?;
+        project(&self.down, &silu_times(&gate, &up, qwen4)?, qwen4)
     }
 
     /// The arrays the three projections hold, for load-time materialization (sc-24446).
@@ -455,6 +476,7 @@ pub struct SparseMoe {
     /// Shared-expert sigmoid gate `[1, hidden]`; `None` ⇒ the shared expert is added ungated.
     shared_gate: Option<Projection>,
     routing: MoeRouting,
+    qwen4: bool,
 }
 
 impl SparseMoe {
@@ -546,7 +568,17 @@ impl SparseMoe {
             shared: Box::new(shared),
             shared_gate,
             routing,
+            qwen4: false,
         })
+    }
+
+    /// Run as Qwen4 does. The SiLU of every expert and the shared expert's sigmoid are computed in
+    /// f32 and rounded once, as in Transformers; MLX otherwise rounds after each step inside them,
+    /// which in bf16 is 1.6 to 1.8 times the error. A few rows are multiplied by
+    /// [`few_rows`](decode_kernels::few_rows).
+    pub(crate) fn for_qwen4(mut self) -> Self {
+        self.qwen4 = true;
+        self
     }
 
     /// The routed-expert count.
@@ -588,7 +620,14 @@ impl SparseMoe {
     /// weights `[t, k]` (f32), from `xf` `[t, hidden]`.
     pub fn route(&self, xf: &Array) -> Result<(Array, Array)> {
         let k = self.routing.experts_per_tok.clamp(1, self.num_experts) as i32;
-        let logits = self.router.forward(xf)?; // [t, E]
+        let logits = project(&self.router, xf, self.qwen4)?; // [t, E]
+        let (normalize, factor) = match self.routing.norm_topk_prob {
+            true => (true, f32::MIN_POSITIVE),
+            false => (false, self.routing.routed_scaling_factor),
+        };
+        if let Some(routed) = decode_kernels::route_experts(&logits, k, normalize, factor)? {
+            return Ok(routed);
+        }
         let probs = softmax_axis(logits.as_dtype(Dtype::Float32)?, -1, true)?;
         // The k largest probabilities (unordered) sit in the first k positions of a partition.
         let part = argpartition_axis(negative(&probs)?, k - 1, -1)?;
@@ -622,9 +661,8 @@ impl SparseMoe {
             || matches!(self.down, SwitchLinear::Source { .. });
         let swiglu =
             |x: &Array, idx: &Array, sorted: bool, offsets: Option<&[i32]>| -> Result<Array> {
-                let (g, up) = self.gate_up.forward(x, idx, sorted, offsets)?;
-                self.down
-                    .forward(&multiply(&silu(&g)?, &up)?, idx, sorted, offsets)
+                let gated = self.gate_up.swiglu(x, idx, sorted, offsets, self.qwen4)?;
+                self.down.forward(&gated, idx, sorted, offsets)
             };
         if has_source || t * k >= SORT_THRESHOLD {
             // Sort the (token, slot) pairs by expert so each expert's rows are contiguous, run
@@ -659,17 +697,33 @@ impl SparseMoe {
         step_profile::end(part, &[&inds, &weights])?;
         let part = step_profile::part("experts: the chosen ones");
         let y = self.experts(&xf, &inds)?; // [t, k, h]
-        let w = weights.as_dtype(dtype)?.expand_dims(-1)?; // [t, k, 1]
-        let routed = sum_axis(&multiply(&y, &w)?, 1, false)?; // [t, h]
-        step_profile::end(part, &[&routed])?;
+        step_profile::end(part, &[&y])?;
 
-        let part = step_profile::part("experts: the shared one");
-        let shared = self.shared.forward(&xf)?;
-        let shared = match &self.shared_gate {
-            Some(g) => multiply(&shared, &sigmoid(&g.forward(&xf)?)?)?,
-            None => shared,
+        let part = step_profile::part("experts: the shared one and the sum");
+        let shared = self.shared.forward(&xf, self.qwen4)?;
+        let gate = self
+            .shared_gate
+            .as_ref()
+            .map(|g| project(g, &xf, self.qwen4))
+            .transpose()?;
+        let joined = match &gate {
+            Some(gate) => decode_kernels::join_experts(&y, &weights, &shared, gate, self.qwen4)?,
+            None => None,
         };
-        let out = add(&routed, &shared)?.reshape(&[b, s, h])?;
+        let out = match joined {
+            Some(out) => out,
+            None => {
+                let w = weights.as_dtype(dtype)?.expand_dims(-1)?; // [t, k, 1]
+                let routed = sum_axis(&multiply(&y, &w)?, 1, false)?; // [t, h]
+                let shared = match &gate {
+                    Some(gate) if self.qwen4 => multiply(&shared, &sigmoid_fp32(gate)?)?,
+                    Some(gate) => multiply(&shared, &sigmoid(gate)?)?,
+                    None => shared,
+                };
+                add(&routed, &shared)?
+            }
+        }
+        .reshape(&[b, s, h])?;
         step_profile::end(part, &[&out])?;
         Ok(out)
     }
@@ -943,7 +997,7 @@ mod tests {
                 .iter()
                 .map(|ws| ws.clone().map(|w| Projection::load(w, Some(q)).unwrap()))
                 .collect();
-            let shared = host(&f.moe.shared.forward(&x).unwrap());
+            let shared = host(&f.moe.shared.forward(&x, false).unwrap());
             let sg = host(&sigmoid(linear(&x, &f.shared_gate, None).unwrap()).unwrap());
             let h = f.h as usize;
             let mut want = vec![0.0f32; t as usize * h];
@@ -977,7 +1031,7 @@ mod tests {
     /// the loader used to cut out of it — dense f32 and bf16, Q8 and Q4, on the unsorted decode
     /// shape (t = 1) and the sorted prefill shape (t·k ≥ 64).
     ///
-    /// MUTATION: swap the halves in `GateUp::forward` (gate ↔ up), and every case goes RED.
+    /// MUTATION: swap the halves in `GateUp::swiglu` (gate ↔ up), and every case goes RED.
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
     fn a_fused_gate_up_bank_matches_the_split_banks_exactly() {

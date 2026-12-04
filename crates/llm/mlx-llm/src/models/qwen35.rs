@@ -39,6 +39,7 @@ use crate::decode::step_profile;
 use crate::error::{Error, Result};
 use crate::models::deepstack::{self, deepstack_fused_decoder_layers};
 use crate::primitives::attention::{sdpa_capped, AttnMask};
+use crate::primitives::decode_kernels;
 #[cfg(test)]
 use crate::primitives::gated_delta::compute_g;
 use crate::primitives::gated_delta::{
@@ -48,7 +49,7 @@ use crate::primitives::gated_delta::{
 };
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache};
 use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu, SwitchLinear};
-use crate::primitives::nn::{embed, rms_norm, silu};
+use crate::primitives::nn::{embed, rms_norm, sigmoid_fp32, silu};
 use crate::primitives::prism::PrismEmbedding;
 use crate::primitives::projection::{Projection, QuantSpec};
 use crate::primitives::quant::{QuantizedEmbedding, QuantizedLinear};
@@ -97,6 +98,9 @@ impl PrecisionProfile {
 
     fn norm(self, x: &Array, weight: &Array, eps: f32) -> Result<Array> {
         if self != Self::Native {
+            if let Some(out) = decode_kernels::rms_norm_f32(x, weight, eps)? {
+                return Ok(out);
+            }
             // Both fused-kernel inputs are F32, so normalization AND multiplication precede
             // the single output narrowing, without relying on mixed-input promotion.
             Ok(rms_norm(&x.as_dtype(Dtype::Float32)?, weight, eps)?.as_dtype(x.dtype())?)
@@ -105,7 +109,21 @@ impl PrecisionProfile {
         }
     }
 
+    /// `x`, rounded to the dtype of `gate`, normalized and gated in it.
     fn gated_norm(self, x: &Array, weight: &Array, gate: &Array, eps: f32) -> Result<Array> {
+        let sigmoid_gate = matches!(
+            self,
+            Self::Qwen4 {
+                gate: OutputGate::Sigmoid
+            }
+        );
+        if self != Self::Native {
+            let fused = decode_kernels::rms_norm_gated_f32(x, weight, gate, eps, !sigmoid_gate)?;
+            if let Some(out) = fused {
+                return Ok(out);
+            }
+        }
+        let x = &x.as_dtype(gate.dtype())?;
         if self != Self::Native {
             // Frozen Qwen3_5RMSNormGated differs from its zero-centered RMSNorm:
             // narrow the normalized values BEFORE the direct weight multiplication,
@@ -116,15 +134,22 @@ impl PrecisionProfile {
                 .as_dtype(x.dtype())?;
             let weighted = multiply(weight, &normalized)?;
             let gate = gate.as_dtype(Dtype::Float32)?;
-            let gate = match self {
-                Self::Qwen4 {
-                    gate: OutputGate::Sigmoid,
-                } => sigmoid(&gate)?,
-                _ => silu(&gate)?,
+            let gate = if sigmoid_gate {
+                sigmoid(&gate)?
+            } else {
+                silu(&gate)?
             };
             Ok(multiply(&weighted.as_dtype(Dtype::Float32)?, &gate)?.as_dtype(x.dtype())?)
         } else {
             rms_norm_gated(x, weight, gate, eps)
+        }
+    }
+
+    /// `x` through `projection`.
+    fn project(self, projection: &Projection, x: &Array) -> Result<Array> {
+        match self {
+            Self::Qwen4 { .. } => projection.forward_with_dense(x, decode_kernels::linear),
+            _ => projection.forward(x),
         }
     }
 
@@ -202,10 +227,18 @@ fn sigmoid_mul_compiled_impl(
     multiply(merged, &sigmoid(gate)?)
 }
 
+fn sigmoid_mul_fp32_compiled_impl(
+    (merged, gate): (&Array, &Array),
+) -> std::result::Result<Array, mlx_rs::error::Exception> {
+    let gate32 = gate.as_dtype(Dtype::Float32)?;
+    multiply(merged, &sigmoid(&gate32)?.as_dtype(gate.dtype())?)
+}
+
 struct Qwen35CompiledEpilogues {
     swiglu_native: Box<dyn mlx_rs::transforms::compile::RetainedBinary>,
     swiglu_frozen_hf: Box<dyn mlx_rs::transforms::compile::RetainedBinary>,
     sigmoid_mul: Box<dyn mlx_rs::transforms::compile::RetainedBinary>,
+    sigmoid_mul_fp32: Box<dyn mlx_rs::transforms::compile::RetainedBinary>,
 }
 
 impl Qwen35CompiledEpilogues {
@@ -215,6 +248,7 @@ impl Qwen35CompiledEpilogues {
             swiglu_native: compile_retained(swiglu_native_compiled_impl, true),
             swiglu_frozen_hf: compile_retained(swiglu_frozen_hf_compiled_impl, true),
             sigmoid_mul: compile_retained(sigmoid_mul_compiled_impl, true),
+            sigmoid_mul_fp32: compile_retained(sigmoid_mul_fp32_compiled_impl, true),
         }
     }
 }
@@ -960,17 +994,17 @@ impl<const N: usize> HorizGroup<N> {
         }
     }
 
-    fn forward_split(&self, x: &Array) -> Result<[Array; N]> {
+    fn forward_split(&self, x: &Array, precision: PrecisionProfile) -> Result<[Array; N]> {
         match self {
             Self::Separate(parts) => {
                 let mut outs = Vec::with_capacity(N);
                 for p in parts {
-                    outs.push(p.forward(x)?);
+                    outs.push(precision.project(p, x)?);
                 }
                 Ok(outs.try_into().unwrap_or_else(|_| unreachable!()))
             }
             Self::Fused { proj, widths } => {
-                let total = proj.forward(x)?;
+                let total = precision.project(proj, x)?;
                 if N == 1 {
                     return Ok(vec![total].try_into().unwrap_or_else(|_| unreachable!()));
                 }
@@ -1140,12 +1174,12 @@ impl DeltaInProj {
         }
     }
 
-    fn forward_split(&self, x: &Array) -> Result<[Array; 4]> {
+    fn forward_split(&self, x: &Array, precision: PrecisionProfile) -> Result<[Array; 4]> {
         match self {
-            Self::FusedAll(g) => g.forward_split(x),
+            Self::FusedAll(g) => g.forward_split(x, precision),
             Self::Paired { qkvz, ab } => {
-                let [qkv, z] = qkvz.forward_split(x)?;
-                let [a, b] = ab.forward_split(x)?;
+                let [qkv, z] = qkvz.forward_split(x, precision)?;
+                let [a, b] = ab.forward_split(x, precision)?;
                 Ok([qkv, z, a, b])
             }
         }
@@ -1421,7 +1455,7 @@ impl GatedDeltaNet {
     fn project_conv_inputs(&self, x: &Array) -> Result<(Array, Dtype, Array, Array, Array)> {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
-        let [mixed, z_flat, a_in, b_in] = self.in_proj.forward_split(x)?;
+        let [mixed, z_flat, a_in, b_in] = self.in_proj.forward_split(x, self.precision)?;
         let dt = mixed.dtype();
         let z = z_flat.reshape(&[b, s, self.num_v_heads, self.head_v_dim])?;
         Ok((mixed, dt, z, a_in, b_in))
@@ -1456,10 +1490,10 @@ impl GatedDeltaNet {
         )
     }
 
-    fn finish_output(&self, y: &Array, z: &Array, dt: Dtype, b: i32, s: i32) -> Result<Array> {
-        let out = self.normalize_output(&y.as_dtype(dt)?, z)?;
-        self.out_proj
-            .forward(&out.reshape(&[b, s, self.value_dim])?)
+    fn finish_output(&self, y: &Array, z: &Array, b: i32, s: i32) -> Result<Array> {
+        let out = self.normalize_output(y, z)?;
+        self.precision
+            .project(&self.out_proj, &out.reshape(&[b, s, self.value_dim])?)
     }
 
     fn forward(&self, x: &Array, cache: &mut DeltaNetCache) -> Result<Array> {
@@ -1513,7 +1547,7 @@ impl GatedDeltaNet {
 
         // Gated RMS-norm with z (back in the layer dtype), then the output projection.
         let part = step_profile::part("DeltaNet: output");
-        let out = self.finish_output(&y, &z, dt, b, s)?;
+        let out = self.finish_output(&y, &z, b, s)?;
         step_profile::end(part, &[&out])?;
         Ok(out)
     }
@@ -1597,7 +1631,7 @@ impl GatedDeltaNet {
         for (c, (tail, state)) in caches.iter_mut().zip(next_convs.into_iter().zip(next_ssms)) {
             c.update(tail, state, s);
         }
-        self.finish_output(&y, &z, dt, b, s)
+        self.finish_output(&y, &z, b, s)
     }
 }
 
@@ -1628,7 +1662,7 @@ impl Qwen35Attention {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
 
-        let [qg_flat, k_flat, v_flat] = self.qkv.forward_split(x)?;
+        let [qg_flat, k_flat, v_flat] = self.qkv.forward_split(x, self.precision)?;
         let qg = qg_flat.reshape(&[b, s, self.num_heads, 2 * self.head_dim])?;
         let qp = split_sections(&qg, &[self.head_dim], 3)?;
         let q = self.precision.norm(&qp[0], &self.q_norm, self.eps)?; // [B,S,H,hd]
@@ -1654,12 +1688,17 @@ impl Qwen35Attention {
             out.transpose_axes(&[0, 2, 1, 3])?
                 .reshape(&[b, s, self.num_heads * self.head_dim])?;
         // Output gate: multiply by sigmoid(gate) before the output projection.
-        let gated = if use_compiled_epilogues() {
-            with_qwen35_compiled(|ops| ops.sigmoid_mul.call_mut((&merged, gate)))?
-        } else {
-            multiply(&merged, &sigmoid(gate)?)?
+        // Qwen4's is computed in f32 and rounded once, as Transformers does.
+        let fp32 = matches!(self.precision, PrecisionProfile::Qwen4 { .. });
+        let gated = match (use_compiled_epilogues(), fp32) {
+            (true, true) => {
+                with_qwen35_compiled(|ops| ops.sigmoid_mul_fp32.call_mut((&merged, gate)))?
+            }
+            (true, false) => with_qwen35_compiled(|ops| ops.sigmoid_mul.call_mut((&merged, gate)))?,
+            (false, true) => multiply(&merged, &sigmoid_fp32(gate)?)?,
+            (false, false) => multiply(&merged, &sigmoid(gate)?)?,
         };
-        let out = self.o_proj.forward(&gated)?;
+        let out = self.precision.project(&self.o_proj, &gated)?;
         step_profile::end(part, &[&out])?;
         Ok(out)
     }
@@ -1772,7 +1811,7 @@ struct Mlp {
 
 impl Mlp {
     fn forward(&self, x: &Array, precision: PrecisionProfile) -> Result<Array> {
-        let [gate, up] = self.gate_up.forward_split(x)?;
+        let [gate, up] = self.gate_up.forward_split(x, precision)?;
         let act = if use_compiled_epilogues() {
             with_qwen35_compiled(|ops| {
                 if precision == PrecisionProfile::Native {
@@ -1785,7 +1824,7 @@ impl Mlp {
             let g = precision.silu(&gate)?;
             multiply(&g, &up)?
         };
-        self.down.forward(&act)
+        precision.project(&self.down, &act)
     }
 }
 
@@ -4959,6 +4998,10 @@ fn build_ffn(
             down: proj_q(lp("mlp.down_proj.weight"))?,
         }));
     };
+    let sparse = |moe: SparseMoe| match &cfg.qwen4 {
+        Some(_) => Ffn::Moe(moe.for_qwen4()),
+        None => Ffn::Moe(moe),
+    };
     let h = cfg.hidden_size;
     let mi = moe.moe_intermediate_size;
     let expert0 = lp("mlp.experts.0.gate_proj");
@@ -5004,7 +5047,7 @@ fn build_ffn(
             || req(down_key.clone()),
             quant,
         )?;
-        return Ok(Ffn::Moe(SparseMoe::with_gate_up(
+        return Ok(sparse(SparseMoe::with_gate_up(
             gate_projection(lp("mlp.gate.weight"))?,
             crate::primitives::moe::GateUp::Fused(gate_up),
             down,
@@ -5013,7 +5056,7 @@ fn build_ffn(
             routing(moe),
         )?));
     };
-    Ok(Ffn::Moe(SparseMoe::with_gate_up(
+    Ok(sparse(SparseMoe::with_gate_up(
         gate_projection(lp("mlp.gate.weight"))?,
         crate::primitives::moe::GateUp::Split { gate, up },
         down,
