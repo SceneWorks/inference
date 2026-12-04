@@ -379,6 +379,10 @@ impl<'d> BlockDraftProposer<'d> {
                 None => model.lm_head_rows(ids),
             },
         )?;
+        // The candidates are column by column in memory on the CPU device: they are taken from a
+        // gather along the second axis, and its sort keeps the order.
+        let cand = crate::primitives::contiguous(&cand)?;
+        let table = crate::primitives::contiguous(&table)?;
         MlxExecPolicy::new().materialize_all([&cand, &table])?;
         self.draft_forwards += 1;
         let k = cand.shape()[1] as usize;
