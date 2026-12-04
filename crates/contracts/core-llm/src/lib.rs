@@ -28,6 +28,8 @@
 //!   offered tools render into the chat template (`tools` context), and the model's `<tool_call>`
 //!   output (Qwen3.6 XML or JSON/Hermes) is parsed back into structure; paired with the request
 //!   [`tools`](TextLlmRequest::tools) field and the `supports_tools` capability.
+//! - [`qwen4`] — the tensor-free half of Qwen4 (`qwen4_moe`): its config, its n-gram hash and the
+//!   memory-mapped reader of its lookup table, and its chat format.
 //! - [`Scheduler`] — backend-neutral continuous-batching policy (admission + per-sequence retire).
 //! - [`PrefixIndex`] — backend-neutral shared-prefix KV-reuse policy (longest-match + LRU).
 //! - [`BlockAllocator`] — backend-neutral paged-KV block allocation policy (refcounts + free list).
@@ -83,6 +85,7 @@ pub mod prefix;
 pub mod prepare;
 pub mod prism;
 pub mod progress;
+pub mod qwen4;
 pub mod registry;
 pub mod report;
 pub mod request;
@@ -155,7 +158,7 @@ pub use load_activity::{
     LoadActivity, LoadActivityContext, LoadActivityFile, LoadActivityObserver, LoadActivityPhase,
     LoadActivityScope,
 };
-pub use message::{AudioRef, Content, ImageRef, Message, Role, VideoRef};
+pub use message::{merged_frame_timestamps, AudioRef, Content, ImageRef, Message, Role, VideoRef};
 pub use mtp_head::{
     admit_companion_head, check_companion_unused, companion_head_fallback,
     companion_head_payload_bytes, companion_head_weight_source, companion_mtp_prefix,
@@ -275,7 +278,7 @@ pub use tap::{
     TapMaskMode, TapPolicy, TapPolicyError, TapSlot,
 };
 pub use template::{
-    ChatMlTemplate, ChatTemplate, JinjaChatTemplate, Llama3Template, RenderOptions,
+    ChatMlTemplate, ChatTemplate, JinjaChatTemplate, Llama3Template, PromptSegment, RenderOptions,
 };
 pub use text_llm::{CompletedTextLlm, TextLlm};
 pub use thinking::{ThinkingSegmenter, ThinkingSpan};

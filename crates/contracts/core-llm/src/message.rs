@@ -81,6 +81,19 @@ pub struct VideoRef {
     pub timestamps: Vec<f32>,
 }
 
+/// The Qwen-VL **merged per-frame timestamps** of a sampled video, mirroring
+/// `Qwen3VLProcessor._calculate_timestamps`. The vision encoder folds `temporal_patch_size` frames
+/// into one temporal patch, so the per-sample timestamps are padded up to a multiple of
+/// `temporal_patch_size` (repeating the last) and then **averaged within each temporal patch**,
+/// yielding one timestamp per emitted vision frame (`grid_t = padded / temporal_patch_size`). These
+/// are the `<{t:.1f} seconds>` values the Text–Timestamp-Alignment placeholder uses.
+pub fn merged_frame_timestamps(timestamps: &[f32], temporal_patch_size: usize) -> Vec<f32> {
+    timestamps
+        .chunks(temporal_patch_size.max(1))
+        .map(|patch| (patch[0] + patch[patch.len() - 1]) / 2.0)
+        .collect()
+}
+
 impl VideoRef {
     /// Construct a video with complete, finite, non-negative, ordered temporal metadata.
     pub fn new(frames: Vec<ImageRef>, timestamps: Vec<f32>) -> Result<Self, String> {

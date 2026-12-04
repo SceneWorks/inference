@@ -55,6 +55,7 @@ use crate::primitives::quant::is_ggml_block_tensor;
 use crate::primitives::rope::{rms_norm_rope, Rope};
 use crate::primitives::{BlockPool, KvCache, PagedKvCache, PrismRegistry, Weights};
 use core_llm::adapter::{QwenLoraProjection, ValidatedLlmAdapter};
+use core_llm::qwen4::Qwen4Moe;
 use core_llm::sensenova_loop::SenseNovaLoop;
 
 /// Whether a dense [`Qwen35Model`] / [`Qwen35Mtp`] load stores the checkpoint tensor `key` in a
@@ -845,6 +846,17 @@ pub struct MoeParams {
     pub shared_expert_intermediate_size: i32,
 }
 
+/// Refuse Qwen4 by name. Its config belongs to this family, but [`Qwen35Model`] has none of its
+/// residual streams, sparse attention and lookup table yet (SW-7377).
+pub(crate) fn refuse_qwen4(config: &Value) -> Result<()> {
+    match Qwen4Moe::from_config(config).map_err(Error::Unsupported)? {
+        None => Ok(()),
+        Some(_) => Err(Error::Unsupported(
+            "Qwen4 (`qwen4_moe`) is not supported by the Candle backend yet".into(),
+        )),
+    }
+}
+
 /// Parsed Qwen3.6 (`qwen3_5` / `qwen3_5_moe`) text-decoder configuration. Read from the nested
 /// `text_config` of the VLM wrapper (or the top-level config if not wrapped).
 #[derive(Clone, Debug)]
@@ -905,6 +917,7 @@ impl Qwen35Config {
 
     /// Parse from a `config.json` value, descending into `text_config` for the VLM wrapper.
     pub fn from_json(v: &Value) -> Result<Self> {
+        refuse_qwen4(v)?;
         let sensenova_loop = SenseNovaLoop::from_config(v).map_err(Error::Config)?;
         let c = v.get("text_config").unwrap_or(v);
         let int = |k: &str| -> Option<i32> { c.get(k).and_then(|x| x.as_i64()).map(|x| x as i32) };

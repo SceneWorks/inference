@@ -626,6 +626,13 @@ impl Architecture {
         {
             return Ok(Architecture::Qwen35);
         }
+        // Qwen4 is the same hybrid with more settings, which `Qwen4Moe` carries.
+        if crate::qwen4::Qwen4Moe::from_config(v)
+            .map_err(ModelConfigError::Unsupported)?
+            .is_some()
+        {
+            return Ok(Architecture::Qwen35);
+        }
         let names_decoder =
             |cfg: &Value| cfg.get("architectures").is_some() || cfg.get("model_type").is_some();
         let cfg = v

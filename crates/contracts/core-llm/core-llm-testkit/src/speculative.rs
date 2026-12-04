@@ -52,14 +52,14 @@ pub enum BenchThinking {
     Off,
     /// `on`: [`ThinkingMode::Enabled`] (`enable_thinking=true`) at the template's default effort.
     On,
-    /// `xhigh` / `medium` / `low`: [`ThinkingMode::Enabled`] with Qwen's `reasoning_effort` at that
+    /// `xhigh` / `high` / `medium` / `low`: [`ThinkingMode::Enabled`] with Qwen's `reasoning_effort` at that
     /// level (refused by a provider that does not advertise `supports_reasoning_effort`).
     Effort(ReasoningEffort),
 }
 
 impl BenchThinking {
     /// Parse a `SPECULATIVE_BENCH_THINKING` value: `default`, `off`, `on`, or a `reasoning_effort`
-    /// level (`xhigh`, `medium`, `low`). Anything else is an error, never the default.
+    /// level (`xhigh`, `high`, `medium`, `low`). Anything else is an error, never the default.
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "default" => Ok(Self::Default),
@@ -70,14 +70,14 @@ impl BenchThinking {
                 .map(Self::Effort)
                 .map_err(|_| {
                     format!(
-                    "SPECULATIVE_BENCH_THINKING must be default, off, on, xhigh, medium or low, \
+                    "SPECULATIVE_BENCH_THINKING must be default, off, on, xhigh, high, medium or low, \
                      got {value}"
                 )
                 }),
         }
     }
 
-    /// The setting's spelling (`default`, `off`, `on`, `xhigh`, `medium`, `low`).
+    /// The setting's spelling (`default`, `off`, `on`, `xhigh`, `high`, `medium`, `low`).
     pub fn label(self) -> &'static str {
         match self {
             Self::Default => "default",
@@ -2472,7 +2472,7 @@ pub fn bench_config(
 /// | `SPECULATIVE_BENCH_MODEL` | model label recorded verbatim (default: the snapshot's directory name, `@<format>` appended unless bf16) |
 /// | `SPECULATIVE_BENCH_BACKEND` | backend label recorded verbatim (default: the entry point's) |
 /// | `SPECULATIVE_BENCH_WARMUP` | `0` skips the untimed warm-up per row (default on) |
-/// | `SPECULATIVE_BENCH_THINKING` | reasoning setting of every request ([`BenchThinking::parse`]): `default` (the template's; the default), `off`, `on`, or a `reasoning_effort` level `xhigh` / `medium` / `low` (thinking on at that effort) |
+/// | `SPECULATIVE_BENCH_THINKING` | reasoning setting of every request ([`BenchThinking::parse`]): `default` (the template's; the default), `off`, `on`, or a `reasoning_effort` level `xhigh` / `high` / `medium` / `low` (thinking on at that effort) |
 /// | `SPECULATIVE_BENCH_GIT_SHA` | the operator's SHA, only with `SPECULATIVE_BENCH_ALLOW_SHA_OVERRIDE=1` and no compile-time SHA ([`BENCH_GIT_SHA_ENV`]) |
 ///
 /// At **compile time** `SPECULATIVE_BENCH_BUILD_GIT_SHA` / `SPECULATIVE_BENCH_BUILD_GIT_DIRTY`
@@ -3350,6 +3350,12 @@ mod tests {
                 Some(true),
             ),
             (
+                "high",
+                ThinkingMode::Enabled,
+                Some(ReasoningEffort::High),
+                Some(true),
+            ),
+            (
                 "medium",
                 ThinkingMode::Enabled,
                 Some(ReasoningEffort::Medium),
@@ -3380,7 +3386,7 @@ mod tests {
                 json!(effort.map(ReasoningEffort::as_str))
             );
         }
-        for bad in ["", "ON", "true", "high", "auto", "think"] {
+        for bad in ["", "ON", "true", "maximum", "auto", "think"] {
             let err = BenchThinking::parse(bad).unwrap_err();
             assert!(err.contains("SPECULATIVE_BENCH_THINKING"), "{bad}: {err}");
         }

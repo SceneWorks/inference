@@ -560,6 +560,26 @@ fn bonsai_sampling_defaults_match_official_thinking_modes() {
     assert_eq!(defaults.non_thinking.repetition_context, 0);
 }
 
+/// Qwen4's config parses as a Qwen3.5 hybrid, but its decoder is not here yet (SW-7377), so the
+/// provider neither claims a snapshot nor reads its weights.
+#[test]
+fn a_qwen4_snapshot_is_refused_by_name_before_any_weight_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = include_str!("../../../testdata/qwen4/config.json");
+    std::fs::write(dir.path().join("config.json"), config).unwrap();
+    let spec = core_llm::LoadSpec::dense(dir.path().display().to_string());
+    assert!(!super::can_load(&spec));
+    assert!(!super::can_load_vision(&spec));
+    match super::LlamaProvider::load(&spec) {
+        Err(core_llm::Error::Unsupported(why)) => assert!(why.contains("qwen4_moe"), "{why}"),
+        Err(other) => panic!("expected the by-name refusal, got {other}"),
+        Ok(_) => panic!("a Qwen4 snapshot loaded"),
+    }
+    let config = serde_json::from_str(config).unwrap();
+    let error = crate::models::Qwen35Config::from_json(&config).unwrap_err();
+    assert!(error.to_string().contains("qwen4_moe"), "{error}");
+}
+
 #[test]
 fn prism_mlx_weightless_probe_requires_declared_embedded_vision() {
     let dir = tempfile::tempdir().unwrap();

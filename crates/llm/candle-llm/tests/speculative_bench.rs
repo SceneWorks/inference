@@ -193,7 +193,8 @@ fn the_baseline_driver_runs_the_harness_prompt_set_and_budgets() {
 }
 
 /// The baseline driver reads `SPECULATIVE_BENCH_THINKING` exactly as the harness does: the same
-/// spellings set the same request controls, and the same values are refused.
+/// spellings set the same request controls, and the same values are refused. Only the harness knows
+/// `high`: the revision the baseline measures has no such effort.
 #[test]
 fn the_baseline_driver_parses_the_harness_thinking_settings() {
     use core_llm::TextLlmCapabilities;
@@ -216,7 +217,7 @@ fn the_baseline_driver_parses_the_harness_thinking_settings() {
         );
     }
     assert_eq!(baseline::Thinking::default().label, "default");
-    for bad in ["", "ON", "true", "high", "auto"] {
+    for bad in ["", "ON", "true", "maximum", "auto"] {
         assert!(BenchThinking::parse(bad).is_err(), "{bad}");
         assert!(baseline::parse_thinking(bad).is_err(), "{bad}");
     }
