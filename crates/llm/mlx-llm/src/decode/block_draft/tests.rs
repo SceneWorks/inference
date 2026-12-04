@@ -18,7 +18,10 @@ use crate::decode::stream::{
 use crate::decode::CancelFlag;
 use crate::models::dspine::tests::{tiny_random_target, tiny_target, TINY_VOCAB};
 use crate::models::{dflash2, dspine};
-use crate::primitives::sampler::{penalized_logits, shape_probs_rows_device, SamplingParams};
+use crate::primitives::kv_cache::testing::on_cpu;
+use crate::primitives::sampler::{
+    penalized_logits, sample_device, shape_probs_rows_device, SamplingParams,
+};
 use core_llm::BlockDraftPrecision;
 
 /// Each format's tiny draft at `precision` (`None`: dense BF16), labelled.
@@ -439,6 +442,39 @@ fn exact_dist(
         .filter(|&(_, p)| p > 0.0)
         .map(|(token, p)| (token, f64::from(p)))
         .collect()
+}
+
+/// [`exact_dist`] is what the sampler draws by, tokens tied on the last place of the top k included.
+#[test]
+fn the_expected_distribution_keeps_every_tied_token() {
+    on_cpu(|| {
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_k: 2,
+            ..SamplingParams::default()
+        };
+        for dtype in [Dtype::Float32, Dtype::Bfloat16] {
+            let row = Array::from_slice(&[0.0f32, 1.0, 2.0, 1.0, 1.0, -1.0], &[1, 6]);
+            let row = row.as_dtype(dtype).unwrap();
+            let expected = exact_dist(&row, &[], params, None);
+            let tokens: Vec<i32> = expected.iter().map(|&(token, _)| token).collect();
+            assert_eq!(tokens, [1, 2, 3, 4], "{dtype:?}");
+            let n = 400;
+            let mut counts = [0; 6];
+            for i in 0..n {
+                let u = (i as f32 + 0.5) / n as f32;
+                let drawn = sample_device(&row, &params, u).unwrap().item::<i32>();
+                counts[drawn as usize] += 1;
+            }
+            for (token, p) in expected {
+                let drawn = f64::from(counts[token as usize]);
+                assert!(
+                    (drawn - p * f64::from(n)).abs() <= 1.0,
+                    "{dtype:?}: {counts:?}"
+                );
+            }
+        }
+    });
 }
 
 /// The exact target distribution of a token after `history`, under the request's knobs and mask.
