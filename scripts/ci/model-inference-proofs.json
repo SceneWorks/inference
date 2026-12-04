@@ -111399,6 +111399,40 @@
     "package": "candle-llm",
     "target": "candle_llm",
     "target_kind": "lib",
+    "fqn": "decode::engine::tests::real_proposers_keep_their_state_across_a_pause",
+    "source": "crates/llm/candle-llm/src/decode/engine.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/decode/engine.rs::decode::engine::tests::real_proposers_keep_their_state_across_a_pause; source setup helpers=text_model_with_mtp,text_model,text_model_with_layers,tiny_target,tiny_draft; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/src/decode/engine.rs::decode::engine::tests::real_proposers_keep_their_state_across_a_pause",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/decode/engine.rs::decode::engine::tests::real_proposers_keep_their_state_across_a_pause",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
     "fqn": "decode::engine::tests::a_demotion_on_the_runs_last_step_is_recorded",
     "source": "crates/llm/candle-llm/src/decode/engine.rs",
     "cargo_target_metadata": {
@@ -262394,7 +262428,7 @@
     "package": "mlx-llm",
     "target": "mlx_llm",
     "target_kind": "lib",
-    "fqn": "decode::engine::tests::a_demoted_run_asks_for_no_hidden_rows",
+    "fqn": "decode::engine::tests::a_paused_run_keeps_the_hidden_rows",
     "execution_role": "direct",
     "backend": "mlx",
     "device_binding": "runtime-stream",
@@ -262416,7 +262450,37 @@
     "source": "crates/llm/mlx-llm/src/decode/engine/tests.rs",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/llm/mlx-llm/src/decode/engine/tests.rs::decode::engine::tests::a_demoted_run_asks_for_no_hidden_rows@43d975af4f021eaa95d41fc9ee867ff9129b8429dcede2f938ff6da70df0a919",
+      "source_identity": "crates/llm/mlx-llm/src/decode/engine/tests.rs::decode::engine::tests::a_paused_run_keeps_the_hidden_rows@5bf6ec80f20689b8323474c3484f1ea7b59661aacb494f9aabdee1af5f727214",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "fqn": "decode::engine::tests::real_proposers_keep_their_state_across_a_pause",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic in-code arrays",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/llm/mlx-llm/src/decode/engine/tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/decode/engine/tests.rs::decode::engine::tests::real_proposers_keep_their_state_across_a_pause@5bf6ec80f20689b8323474c3484f1ea7b59661aacb494f9aabdee1af5f727214",
       "requirements": []
     }
   },
