@@ -3927,10 +3927,10 @@ impl Qwen35Model {
 
     /// The decoder over `input_ids` with **hidden-state taps** (SW-F360 E2): the rows of each
     /// decoder layer in `layers` (0-based, in order) that a block draft reads
-    /// ([`core_llm::BlockDraftFamily`]), concatenated on the feature axis — `[B, rows, layers.len() · hidden]` — beside the logits (`all`: every position,
-    /// else the last, as [`Self::forward`] / [`Self::decode_logits`]). `keep` caps the tapped rows
-    /// at the **last** `keep` positions (a block draft's context window, E5), so a long prefill
-    /// never holds every prompt row's taps.
+    /// ([`core_llm::BlockDraftFamily`]), concatenated on the feature axis — `[B, rows, layers.len() ·
+    /// hidden]` — beside the logits (`all`: every position, else the last, as [`Self::forward`] /
+    /// [`Self::decode_logits`]). `keep` caps the tapped rows at the **last** `keep` positions (a block
+    /// draft's context window, E5), so a long prefill never holds every prompt row's taps.
     pub(crate) fn forward_tapped(
         &self,
         input_ids: &Array,
@@ -4019,11 +4019,12 @@ impl Qwen35Model {
         cache.check_plan(&self.cfg)?;
         let s = h0.shape()[1];
         let rows = keep.map_or(s, |k| i32::try_from(k).unwrap_or(i32::MAX).min(s));
-        let mut pieces = vec![0..s];
-        if self.streams.is_some() && s > qwen4::PREFILL_TOKENS {
+        let pieces: Vec<_> = if self.streams.is_some() && s > qwen4::PREFILL_TOKENS {
             cache.capture_across(cache.offset() + s);
-            pieces = qwen4::prefill_pieces(s).collect();
-        }
+            qwen4::prefill_pieces(s).collect()
+        } else {
+            std::iter::once(0..s).collect()
+        };
         let (mut tapped, mut out) = (Vec::new(), Vec::new());
         for piece in pieces {
             let part = |a: &Array| qwen4::prefill_piece(a, &piece);
