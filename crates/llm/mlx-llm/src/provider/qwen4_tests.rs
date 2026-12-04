@@ -635,11 +635,9 @@ fn what_qwen4_does_not_run_is_named_and_decodes_plainly() {
         assert_eq!(ids, plain);
         let report = out.decode.unwrap();
         assert!(report.proposer == ProposerKind::Mtp && report.proposed_tokens > 0);
-        assert!(
-            report.fallbacks.iter().any(|why| why.contains("Qwen4")),
-            "{:?}",
-            report.fallbacks
-        );
+        let why = core_llm::speculative::tree::TREE_VERIFY_NOT_ADVERTISED;
+        let why = format!("speculative: {why}");
+        assert_eq!(report.fallbacks, [why]);
         req.speculative_verify = core_llm::SpeculativeVerify::Linear;
 
         provider.attach_draft(&spec);
