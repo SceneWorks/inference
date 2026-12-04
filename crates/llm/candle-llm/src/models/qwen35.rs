@@ -2660,11 +2660,13 @@ impl Qwen35Cache {
                     Qwen35LayerCache::Attn(a) => (live.saturating_add(a.bytes()), checkpoint),
                     Qwen35LayerCache::StaticAttn(s) => (live.saturating_add(s.bytes()), checkpoint),
                 });
-        let live_bytes = live_bytes.saturating_add(
-            self.paged_kv
-                .as_ref()
-                .map_or(0, PagedKvCache::reserved_bytes),
-        );
+        let live_bytes = live_bytes
+            .saturating_add(
+                self.paged_kv
+                    .as_ref()
+                    .map_or(0, PagedKvCache::reserved_bytes),
+            )
+            .saturating_add(self.tree_graph_workspace_bytes());
         CacheMemory {
             live_bytes,
             checkpoint_bytes,
@@ -4665,6 +4667,49 @@ impl Qwen35Model {
                 Mixer::Attn(_) => None,
             })
             .fold(0usize, usize::saturating_add)
+    }
+
+    /// Resident bytes allocated by `TreeGraphWorkspace` (fixed `max_rows = 1 + max(TREE_GRAPH_BUCKETS)`)
+    /// across all linear layers (including `conv_out`) plus `BucketWorkspace::attn_mask` and staging
+    /// tensors for `kv_capacity`.
+    pub fn tree_graph_workspace_estimate_bytes(&self, kv_capacity: usize) -> usize {
+        let max_rows = 1 + *TREE_GRAPH_BUCKETS.last().unwrap_or(&16);
+        let conv_elem = self.dtype.size_in_bytes();
+        let delta_bytes = self
+            .visits
+            .iter()
+            .filter_map(|&physical| match &self.layers[physical].mixer {
+                Mixer::Delta(d) => {
+                    let replay = DeltaTreeWorkspace::compact_tree_replay_bytes(
+                        d.conv_kernel.saturating_sub(1),
+                        d.conv_dim,
+                        self.dtype,
+                        d.num_k_heads,
+                        d.head_k_dim,
+                        d.num_v_heads,
+                        d.head_v_dim,
+                        max_rows,
+                    );
+                    let conv_out = max_rows
+                        .saturating_mul(d.conv_dim)
+                        .saturating_mul(conv_elem);
+                    Some(replay.saturating_add(conv_out))
+                }
+                Mixer::Attn(_) => None,
+            })
+            .fold(0usize, usize::saturating_add);
+        let attn_mask_bytes = max_rows
+            .saturating_mul(kv_capacity)
+            .saturating_mul(conv_elem);
+        let u32_bytes = DType::U32.size_in_bytes();
+        // BucketWorkspace staging tensors: ids [1, P], rope_pos [3, 1, P], parents [P], vis [P*P], meta [4].
+        let staging_bytes = max_rows
+            .saturating_mul(5usize.saturating_add(max_rows))
+            .saturating_add(4)
+            .saturating_mul(u32_bytes);
+        delta_bytes
+            .saturating_add(attn_mask_bytes)
+            .saturating_add(staging_bytes)
     }
 
     /// Number of full-attention decoder visits per pass.

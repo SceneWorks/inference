@@ -2157,7 +2157,6 @@ pub(crate) mod cuda {
                         Some(h) => Some(h.zeros_like()?),
                         None => None,
                     };
-                    model.stage_tree_verify(cache, tree, bucket)?;
                     Ok((logits, hidden))
                 })();
                 let (logits, hidden) = match staged {

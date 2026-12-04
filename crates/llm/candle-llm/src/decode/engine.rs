@@ -1281,7 +1281,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             let verify = TreeVerify {
                 tree: &tree,
                 anchor: cur,
-                want_hidden: keep_primary_hidden,
+                want_hidden: step_want_hidden,
             };
             let ver_clock = clock.as_ref().map(|c| c.now());
             let out = match model.forward_tree(cache, &verify) {

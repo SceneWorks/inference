@@ -747,7 +747,7 @@ impl LlamaProvider {
                     self.tree_tap_width(admission_route.proposer()),
                 )?)?;
                 if cuda_graphs_on && tree_rows > 0 && admission_route.proposer().builds_trees() {
-                    if let Decoder::Qwen35(_) = &self.model {
+                    if let Decoder::Qwen35(qwen35) = &self.model {
                         let reach = u64::try_from(admitted_prompt)
                             .ok()?
                             .checked_add(u64::from(req.max_new_tokens))?
@@ -764,7 +764,17 @@ impl LlamaProvider {
                         let tree_graphs = crate::decode::graph_workspace_tree_admission_bytes(
                             &geometry, reach, hidden_row, tree_rows,
                         )?;
-                        total = total.checked_add(tree_graphs)?;
+                        let replay_already =
+                            u64::try_from(qwen35.tree_replay_bytes(1 + tree_rows)).ok()?;
+                        let workspace_full = u64::try_from(
+                            qwen35
+                                .tree_graph_workspace_estimate_bytes(usize::try_from(reach).ok()?),
+                        )
+                        .ok()?;
+                        let workspace_delta = workspace_full.saturating_sub(replay_already);
+                        total = total
+                            .checked_add(tree_graphs)?
+                            .checked_add(workspace_delta)?;
                     }
                 }
                 Some(total)
