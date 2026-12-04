@@ -1183,7 +1183,7 @@ struct MemoryReading {
 /// entry point. The readings include the resident weights (and, on a device, whatever else holds
 /// it), so a row's peak minus its `memory_before_bytes` is what the request itself added.
 pub struct BenchMemory<'a> {
-    /// What the readings are, recorded verbatim (`mlx_allocator`, `cuda_device_used`).
+    /// What the readings are, recorded verbatim (`mlx_allocator`, `cuda_device_used_without_idle_pool`).
     pub source: &'static str,
     /// The bytes in use now, or `None` when the device cannot say.
     pub used: &'a dyn Fn() -> Option<u64>,

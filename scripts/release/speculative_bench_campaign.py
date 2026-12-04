@@ -3517,7 +3517,7 @@ def paths_markdown(report: dict[str, Any]) -> str:
         "for the draft's device work and anything still queued ahead of it (the previous verify), "
         "so it is an upper bound on the draft's own cost; rows marked `enqueue-only` left their "
         "drafts on the device (Candle greedy MTP / draft model), so it is a lower bound. Peak "
-        "GiB is the backend's reading (MLX allocator high-water; CUDA device-used at tokens, a "
+        "GiB is the backend's reading (MLX allocator high-water; CUDA memory in use at tokens, a "
         "lower bound) and `+request` what the request added over its start.",
         "",
     ]

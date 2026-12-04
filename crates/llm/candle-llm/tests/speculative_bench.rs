@@ -61,8 +61,8 @@ mod cuda_memory;
 fn speculative_bench_writes_the_baseline_document() {
     #[cfg(feature = "cuda")]
     let memory = Some(core_llm_testkit::BenchMemory {
-        source: "cuda_device_used",
-        used: &cuda_memory::cuda_used_bytes,
+        source: "cuda_device_used_without_idle_pool",
+        used: &|| cuda_memory::cuda_used_and_live_bytes().map(|(_, live)| live),
         peak: None,
     });
     #[cfg(not(feature = "cuda"))]
