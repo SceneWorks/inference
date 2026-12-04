@@ -755,22 +755,26 @@ class RunTests(unittest.TestCase):
             self.assertEqual(record["env"].get("CUDA_VISIBLE_DEVICES"), None if record["build"] else "GPU-b")
 
     def test_without_a_card_no_process_runs(self) -> None:
-        with mock.patch.object(campaign, "loaded_bytes", return_value=1600), \
-                mock.patch.object(campaign.veda_cuda_guard, "claim_device", side_effect=RuntimeError("busy")):
-            code, _, summary, records = self.run_plan(
-                [{"id": "a", "snapshot": "qwen38"}], "--claim-card-minutes", "0")
-        self.assertEqual((code, summary["rows"], summary["complete"]), (1, [], False))
-        self.assertTrue(all(record["build"] for record in records))
+        for error in (RuntimeError("busy"), subprocess.TimeoutExpired("nvidia-smi", 1.9)):
+            with self.subTest(error), mock.patch.object(campaign, "loaded_bytes", return_value=1600), \
+                    mock.patch.object(campaign.veda_cuda_guard, "claim_device", side_effect=error):
+                code, _, summary, records = self.run_plan(
+                    [{"id": "a", "snapshot": "qwen38"}], "--claim-card-minutes", "0")
+                self.assertEqual((code, summary["rows"], summary["complete"]), (1, [], False))
+                self.assertTrue(all(record["build"] for record in records))
 
     def test_a_busy_host_is_waited_for_and_then_refused(self) -> None:
         with mock.patch.object(campaign.veda_cuda_guard, "claim_device",
-                               side_effect=[RuntimeError("busy"), "card"]) as claim, \
+                               side_effect=[RuntimeError("busy"), subprocess.TimeoutExpired("nvidia-smi", 1.9),
+                                            TimeoutError("sampling deadline"), "card"]) as claim, \
                 mock.patch.object(campaign.time, "sleep"), mock.patch("builtins.print"):
             self.assertEqual(campaign.claim_card(Path("out"), 3 * 1024**3 + 1, 1), "card")
             claim.assert_called_with(Path("out"), 3 * 1024 + 1)
-            claim.side_effect = RuntimeError("busy")
-            with self.assertRaises(RuntimeError):
-                campaign.claim_card(Path("out"), 1, 0)
+            self.assertEqual(claim.call_count, 4)
+            for error in (RuntimeError("busy"), subprocess.TimeoutExpired("nvidia-smi", 1.9)):
+                claim.side_effect = error
+                with self.assertRaises(type(error)):
+                    campaign.claim_card(Path("out"), 1, 0)
 
     def test_the_card_holds_the_weights_without_the_ngram_table(self) -> None:
         header = json.dumps({

@@ -804,14 +804,14 @@ def row_card_bytes(row: dict[str, Any]) -> int:
 
 
 def claim_card(output: Path, required_bytes: int, wait_minutes: float):
-    """Whichever card has the room, waiting while other jobs hold it. The returned open lock is the
-    claim."""
+    """Whichever card has the room, waiting while other jobs hold it, or slow `nvidia-smi` down so far
+    that the guard cannot take its samples. The returned open lock is the claim."""
     required_mib = -(-required_bytes // 1024**2)
     deadline = time.monotonic() + wait_minutes * 60
     while True:
         try:
             return veda_cuda_guard.claim_device(output, required_mib)
-        except RuntimeError as error:
+        except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as error:
             if time.monotonic() >= deadline:
                 raise
             print(f"waiting for a card with {required_mib} MiB free: {error}", flush=True)
@@ -1295,7 +1295,7 @@ def run_plan(
             required = max(map(row_card_bytes, plan["rows"]))
             # The open `lock` is the claim: it ends when this function returns.
             device, lock, baseline = claim_card(output, required, claim_card_minutes)
-        except (CampaignError, OSError, RuntimeError) as error:
+        except (CampaignError, OSError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"::error::no card for the campaign: {error}", file=sys.stderr)
             write_summary(output, summary)
             return 1
