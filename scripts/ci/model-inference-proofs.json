@@ -308933,7 +308933,7 @@
     "cargo_features": [
       "model-inference-proof"
     ],
-    "fixture_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests.rs::models::qwen35::qwen4::tests::sampled_mtp_drafts_keep_the_target_distribution; source setup helpers=proof_device,reference,with_head,tiny_config,ids_of,config; source-bound asset/control facts below",
+    "fixture_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests.rs::models::qwen35::qwen4::tests::sampled_mtp_drafts_keep_the_target_distribution; source setup helpers=proof_device,reference,with_head,tiny_config,ids_of,config,sampled_drafts_keep_the_distribution; source-bound asset/control facts below",
     "configuration_source": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests.rs::models::qwen35::qwen4::tests::sampled_mtp_drafts_keep_the_target_distribution",
     "required_environment": [],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
@@ -309047,6 +309047,286 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests.rs::models::qwen35::qwen4::tests::requests_join_and_leave_a_batch_unchanged",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::qwen35::qwen4::tests::dflash2::a_dflash2_draft_matches_sglang",
+    "source": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::a_dflash2_draft_matches_sglang; source setup helpers=proof_device,tiny,draft,taps,reference,ids_of,gap; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::a_dflash2_draft_matches_sglang",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cpu",
+    "configurations": {
+      "source-fixed-candle-cpu": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::a_dflash2_draft_matches_sglang/source-fixed-candle-cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      },
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::a_dflash2_draft_matches_sglang/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::a_dflash2_draft_matches_sglang",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::qwen35::qwen4::tests::dflash2::rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft",
+    "source": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft; source setup helpers=proof_device,reference,ids_of,draft,taps,tiny_config,config,Corrected; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cpu",
+    "configurations": {
+      "source-fixed-candle-cpu": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft/source-fixed-candle-cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      },
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::qwen35::qwen4::tests::dflash2::sampled_block_drafts_keep_the_target_distribution",
+    "source": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::sampled_block_drafts_keep_the_target_distribution; source setup helpers=proof_device,agreeable,draft,sampled_drafts_keep_the_distribution; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::sampled_block_drafts_keep_the_target_distribution",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cpu",
+    "configurations": {
+      "source-fixed-candle-cpu": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::sampled_block_drafts_keep_the_target_distribution/source-fixed-candle-cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      },
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::sampled_block_drafts_keep_the_target_distribution/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::sampled_block_drafts_keep_the_target_distribution",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::qwen35::qwen4::tests::dflash2::a_long_prompt_feeds_the_draft_from_every_piece",
+    "source": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::a_long_prompt_feeds_the_draft_from_every_piece; source setup helpers=proof_device,tiny,draft,taps,gap; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::a_long_prompt_feeds_the_draft_from_every_piece",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cpu",
+    "configurations": {
+      "source-fixed-candle-cpu": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::a_long_prompt_feeds_the_draft_from_every_piece/source-fixed-candle-cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      },
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::a_long_prompt_feeds_the_draft_from_every_piece/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::a_long_prompt_feeds_the_draft_from_every_piece",
       "requirements": []
     }
   },
@@ -309805,6 +310085,216 @@
     }
   },
   {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::tests::qwen4::block_draft::block_draft_requests_give_the_plain_reply",
+    "source": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs::provider::tests::qwen4::block_draft::block_draft_requests_give_the_plain_reply; source setup helpers=snapshot,snapshot_with_budget,snapshot_a_draft_agrees_with,draft_that_agrees,changed_draft,mismatched_drafts,attach,load,kinds,run; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs::provider::tests::qwen4::block_draft::block_draft_requests_give_the_plain_reply",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cpu",
+    "configurations": {
+      "source-fixed-candle-cpu": {
+        "source_identity": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs::provider::tests::qwen4::block_draft::block_draft_requests_give_the_plain_reply/source-fixed-candle-cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      },
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs::provider::tests::qwen4::block_draft::block_draft_requests_give_the_plain_reply/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs::provider::tests::qwen4::block_draft::block_draft_requests_give_the_plain_reply",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::tests::qwen4::block_draft::a_second_turn_continues_the_draft",
+    "source": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs::provider::tests::qwen4::block_draft::a_second_turn_continues_the_draft; source setup helpers=snapshot_a_draft_agrees_with,draft_that_agrees,attach,load,run; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs::provider::tests::qwen4::block_draft::a_second_turn_continues_the_draft",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cpu",
+    "configurations": {
+      "source-fixed-candle-cpu": {
+        "source_identity": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs::provider::tests::qwen4::block_draft::a_second_turn_continues_the_draft/source-fixed-candle-cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      },
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs::provider::tests::qwen4::block_draft::a_second_turn_continues_the_draft/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs::provider::tests::qwen4::block_draft::a_second_turn_continues_the_draft",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::tests::qwen4::block_draft::a_block_draft_runs_on_every_tier",
+    "source": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs::provider::tests::qwen4::block_draft::a_block_draft_runs_on_every_tier; source setup helpers=snapshot_to_quantize,tier,attach,load,run; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs::provider::tests::qwen4::block_draft::a_block_draft_runs_on_every_tier",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cpu",
+    "configurations": {
+      "source-fixed-candle-cpu": {
+        "source_identity": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs::provider::tests::qwen4::block_draft::a_block_draft_runs_on_every_tier/source-fixed-candle-cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      },
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs::provider::tests::qwen4::block_draft::a_block_draft_runs_on_every_tier/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/tests/qwen4/block_draft.rs::provider::tests::qwen4::block_draft::a_block_draft_runs_on_every_tier",
+      "requirements": []
+    }
+  },
+  {
     "package": "mlx-llm",
     "target": "mlx_llm",
     "target_kind": "lib",
@@ -310252,6 +310742,171 @@
       "model-inference-proof"
     ],
     "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::qwen35::qwen4::tests::dflash2::a_dflash2_draft_matches_sglang",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::a_dflash2_draft_matches_sglang; checked-in tiny random checkpoint and SGLang reference in crates/llm/testdata/qwen4",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::a_dflash2_draft_matches_sglang",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::a_dflash2_draft_matches_sglang",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::qwen35::qwen4::tests::dflash2::metal_runs_the_block_of_a_dflash2_draft",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::metal_runs_the_block_of_a_dflash2_draft; checked-in tiny random checkpoint and SGLang reference in crates/llm/testdata/qwen4",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::metal_runs_the_block_of_a_dflash2_draft",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::metal_runs_the_block_of_a_dflash2_draft",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::qwen35::qwen4::tests::dflash2::rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/qwen4",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::rejected_block_drafts_leave_no_trace_in_the_model_or_the_draft",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::qwen35::qwen4::tests::dflash2::sampled_block_drafts_keep_the_target_distribution",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::sampled_block_drafts_keep_the_target_distribution; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/qwen4",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::sampled_block_drafts_keep_the_target_distribution",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::sampled_block_drafts_keep_the_target_distribution",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::qwen35::qwen4::tests::dflash2::a_long_prompt_feeds_the_draft_from_every_piece",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::a_long_prompt_feeds_the_draft_from_every_piece; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/qwen4",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::a_long_prompt_feeds_the_draft_from_every_piece",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/qwen4/tests/dflash2.rs::models::qwen35::qwen4::tests::dflash2::a_long_prompt_feeds_the_draft_from_every_piece",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
     "fqn": "provider::qwen4_tests::an_image_request_and_a_video_request_match_the_reference",
     "source": "crates/llm/mlx-llm/src/provider/qwen4_tests.rs",
     "fixture_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests.rs::provider::qwen4_tests::an_image_request_and_a_video_request_match_the_reference; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/qwen4",
@@ -310561,6 +311216,138 @@
     },
     "expected_devices": [
       "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "provider::qwen4_tests::block_draft::block_draft_requests_give_the_plain_reply",
+    "source": "crates/llm/mlx-llm/src/provider/qwen4_tests/block_draft.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests/block_draft.rs::provider::qwen4_tests::block_draft::block_draft_requests_give_the_plain_reply; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/qwen4",
+    "configuration_source": "crates/llm/mlx-llm/src/provider/qwen4_tests/block_draft.rs::provider::qwen4_tests::block_draft::block_draft_requests_give_the_plain_reply",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests/block_draft.rs::provider::qwen4_tests::block_draft::block_draft_requests_give_the_plain_reply",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "provider::qwen4_tests::block_draft::a_second_turn_continues_the_draft",
+    "source": "crates/llm/mlx-llm/src/provider/qwen4_tests/block_draft.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests/block_draft.rs::provider::qwen4_tests::block_draft::a_second_turn_continues_the_draft; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/qwen4",
+    "configuration_source": "crates/llm/mlx-llm/src/provider/qwen4_tests/block_draft.rs::provider::qwen4_tests::block_draft::a_second_turn_continues_the_draft",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests/block_draft.rs::provider::qwen4_tests::block_draft::a_second_turn_continues_the_draft",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "provider::qwen4_tests::block_draft::a_block_draft_runs_on_every_tier",
+    "source": "crates/llm/mlx-llm/src/provider/qwen4_tests/block_draft.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests/block_draft.rs::provider::qwen4_tests::block_draft::a_block_draft_runs_on_every_tier; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/qwen4",
+    "configuration_source": "crates/llm/mlx-llm/src/provider/qwen4_tests/block_draft.rs::provider::qwen4_tests::block_draft::a_block_draft_runs_on_every_tier",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests/block_draft.rs::provider::qwen4_tests::block_draft::a_block_draft_runs_on_every_tier",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "provider::qwen4_tests::block_draft::metal_drafts_with_a_block_draft",
+    "source": "crates/llm/mlx-llm/src/provider/qwen4_tests/block_draft.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests/block_draft.rs::provider::qwen4_tests::block_draft::metal_drafts_with_a_block_draft; checked-in tiny random checkpoint and transformers reference in crates/llm/testdata/qwen4",
+    "configuration_source": "crates/llm/mlx-llm/src/provider/qwen4_tests/block_draft.rs::provider::qwen4_tests::block_draft::metal_drafts_with_a_block_draft",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests/block_draft.rs::provider::qwen4_tests::block_draft::metal_drafts_with_a_block_draft",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
     ]
   },
   {
