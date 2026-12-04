@@ -178,9 +178,10 @@ const PROFILED_TOKENS: u32 = 96;
 /// each part timed as the host issues it, then with the device drained around each part. The next two
 /// each tell of something else, so a lookup table's rows are read from the disk, as in a first reply.
 /// The "long context" passes repeat a request of about 34,000 tokens, the context and reply budget of
-/// the acceptance chat: a step at fixed addresses works over all of it. The "large reply budget"
-/// passes ask the short question again and allow the longest reply that the context and the card do, to
-/// within an eighth, and stop after [`PROFILED_TOKENS`].
+/// the acceptance chat. The "large reply budget" passes ask the short question again and allow the
+/// longest reply that the context and the card do, to within an eighth, and stop after
+/// [`PROFILED_TOKENS`]: a step works over what its position needs, so they take as long as the short
+/// ones.
 fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
     let provider = LlamaProvider::load(spec).map_err(|e| format!("load: {e}"))?;
     let context = provider.descriptor().capabilities.max_context_tokens;

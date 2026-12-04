@@ -4087,9 +4087,16 @@ mod cuda_tests {
         assert_production_model_captures("qwen4", &model, &host);
         drop((model, host));
 
-        // In bf16, as a GPU computes: the replayed steps give what the same eager steps do.
-        let prompt = [1i32, 7, 3, 42, 9];
-        for budget in [12, 2048] {
+        // In bf16, as a GPU computes: the replayed steps give what the same eager steps do. After the
+        // longer prompt they outgrow the 1,024 positions they work over, and the runner records them
+        // again unless they read all before them on both sides.
+        let long: Vec<i32> = (0..1_096).map(|i| (i * 37 + 11) % 249).collect();
+        for (budget, prompt, new) in [12, 1024, 2048].into_iter().flat_map(|budget| {
+            [
+                (budget, &[1, 7, 3, 42, 9][..], 24),
+                (budget, &long[..980], 60),
+            ]
+        }) {
             let (model, head) = with_head(&device, DType::BF16, budget);
             let decode = |model: &dyn StepModel<Cache = crate::models::Qwen35Cache>, k: usize| {
                 let mut none = NoProposer;
@@ -4098,8 +4105,8 @@ mod cuda_tests {
                 generate_speculative(
                     model,
                     proposer,
-                    SpeculativePrompt::Tokens(&prompt),
-                    &greedy(24),
+                    SpeculativePrompt::Tokens(prompt),
+                    &greedy(new),
                     k,
                     &CancelFlag::new(),
                     &mut |_| {},
@@ -4108,32 +4115,48 @@ mod cuda_tests {
                 .unwrap()
             };
             for drafts in [0, 3] {
-                let what = format!("qwen4 bf16, {budget} tokens attended, {drafts} MTP drafts");
+                let what = format!(
+                    "qwen4 bf16, {budget} tokens attended, {drafts} MTP drafts, prompt of {}",
+                    prompt.len()
+                );
                 let eager = decode(&model, drafts);
                 let graphs = decode(&GraphRunner::new(&model), drafts);
                 let tally = graphs.record.cuda_graphs;
                 eprintln!("[runner] {what}: {}", tally.describe());
                 assert_eq!(graphs.output.tokens, eager.output.tokens, "{what}");
-                assert_eq!(tally.fallback_reason, None, "{what}");
-                assert!(tally.captured > 0 && tally.replayed > 0, "{what}");
+                // A prompt of more than 16 tokens is too long for a graph.
+                let reason = (prompt.len() > 16).then_some(REASON_SHAPE);
+                assert_eq!(tally.fallback_reason, reason, "{what}");
+                let least = if prompt.len() > 16 && budget < 2048 {
+                    2
+                } else {
+                    1
+                };
+                assert!(tally.captured >= least && tally.replayed > 0, "{what}");
             }
         }
 
         // Past the attention budget, 12 tokens in groups of four: every query of every step
-        // leaves groups out, which moves one of its logits by at least 0.05.
-        let tokens: Vec<i32> = (0..64).map(|i| (i * 37 + 11) % 249).collect();
+        // leaves groups out, which moves one of its logits by at least 0.05. From position 1,009 on a
+        // step works over 2,048 positions and not over 1,024, with graphs of its own.
         for dtype in [DType::F32, DType::BF16] {
             let (model, _) = with_head(&device, dtype, 12);
-            for rows in [1, 4] {
-                let what = format!("qwen4 {dtype:?}, groups left out, {rows} tokens");
+            for (rows, from, to, graphs) in [
+                (1, 17, 64, 1),
+                (4, 17, 64, 1),
+                (1, 961, 1_057, 2),
+                (4, 961, 1_057, 2),
+            ] {
+                let what = format!("qwen4 {dtype:?}, groups left out, {rows} tokens from {from}");
                 let runner = GraphRunner::new(&model);
-                let [mut cache, mut bare] = [(); 2].map(|()| model.new_cache_for(72, 4).unwrap());
+                let [mut cache, mut bare] =
+                    [(); 2].map(|()| model.new_cache_for(from + 4_096, 4).unwrap());
                 for cache in [&mut cache, &mut bare] {
-                    let prompt = StepRequest::last(&tokens[..17]);
+                    let prompt = StepRequest::last(&long[..from]);
                     model.forward_step(cache, prompt).unwrap();
                 }
                 let start = graph_tally();
-                for step in tokens[17..].chunks_exact(rows) {
+                for step in long[from..to].chunks_exact(rows) {
                     let at = bare.len();
                     let request = || StepRequest::all(step);
                     let graph = runner.forward_step(&mut cache, request()).unwrap();
@@ -4144,9 +4167,14 @@ mod cuda_tests {
                 let tally = graph_tally().since(&start);
                 eprintln!("[runner] {what}: {}", tally.describe());
                 assert_eq!(tally.fallback_reason, None, "{what}");
-                assert_eq!(tally.captured, 1, "{what}");
-                // All but the one that warms up and the one that is captured.
-                assert_eq!(tally.replayed as usize, 47 / rows - 2, "{what}");
+                assert_eq!(tally.captured, graphs, "{what}");
+                // All but the one that warms up and the one that is captured, per graph.
+                let eager = 2 * graphs as usize;
+                assert_eq!(
+                    tally.replayed as usize,
+                    (to - from) / rows - eager,
+                    "{what}"
+                );
             }
         }
 

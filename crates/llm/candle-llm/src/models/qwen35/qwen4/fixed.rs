@@ -6,6 +6,9 @@
 //! is in [`Fixed::index`] and [`Fixed::bounds`], which [`Decoder::stage`] writes on the host before
 //! the step together with the step's rows of the n-gram table and of the token embedding. Those two
 //! tables are in system memory on a GPU.
+//!
+//! The buffers have room for the whole request, and a step works over the part of them that its
+//! position calls for ([`Size::up_to`]).
 
 use super::*;
 use crate::decode::graph::capturing;
@@ -13,6 +16,11 @@ use crate::primitives::storage_address;
 
 /// Longest step.
 const MAX: usize = MAX_DEVICE_STEP_TOKENS;
+
+/// What the positions a step works over are rounded up to, at least. In a published model every
+/// position costs a step 0.5 us, and a CUDA graph per length of step is recorded anew each time the
+/// number changes, in about the time of ten steps.
+const SPAN: usize = 1024;
 
 /// The buffers of one sequence.
 #[derive(Debug)]
@@ -107,6 +115,24 @@ impl Size {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn tokens(&self) -> usize {
+        self.tokens
+    }
+
+    /// The same buffers as far as a step at position `at` reads them: up to its own tokens, rounded up
+    /// to [`SPAN`] or to a sixteenth of the next power of two. The rounding is small beside the
+    /// position, and the number changes eight times at most while a long context doubles. It
+    /// depends on nothing but `at`, so a sequence that goes back finds what it had there.
+    pub(in super::super) fn up_to(&self, at: usize) -> Self {
+        let end = at + MAX;
+        let step = SPAN.max(end.next_power_of_two() / 16);
+        Self {
+            tokens: end.next_multiple_of(step).min(self.tokens),
+            ..*self
+        }
+    }
+
     /// Enough that a step never overwrites a row that it, or a step after a rollback, still reads,
     /// nor reads a written row for a position before the first token.
     fn tail_rows(&self) -> usize {
@@ -122,7 +148,7 @@ impl Size {
         (n - 1) / self.group + 1
     }
 
-    /// Groups that can ever be complete. The device sort takes whole rows of [`SORT_WIDTH`].
+    /// Groups that can be complete within `tokens`. The device sort takes whole rows of [`SORT_WIDTH`].
     fn groups(&self) -> usize {
         let groups = (self.tokens / self.group).max(1);
         match groups > SORT_WIDTH {
@@ -136,7 +162,7 @@ impl Size {
         self.groups() + self.completes(MAX)
     }
 
-    /// Whether a query may ever have more complete groups than it reads.
+    /// Whether a query may have more complete groups within `tokens` than it reads.
     fn selects(&self) -> bool {
         self.tokens / self.group > self.budget
     }
@@ -436,11 +462,18 @@ impl Fixed {
         lookup.convolve(&gated, &window.to_dtype(DType::F32)?)
     }
 
+    /// What the staged step works over.
+    fn span(&self) -> Size {
+        self.size
+            .up_to(self.staged.as_ref().map_or(0, |(at, _)| *at))
+    }
+
     /// Which tokens the step's queries may read, for every attention layer: the groups that are
     /// complete `[n, groups]` and the tokens after them up to the query's own `[n, tokens]`, each
-    /// `1` or `0`. `None` when no query can ever have more groups than it reads.
+    /// `1` or `0`. `None` when no query can have more groups than it reads.
     pub(in super::super) fn visible(&self, n: usize) -> Result<Option<[Tensor; 2]>> {
-        if !self.size.selects() {
+        let span = self.span();
+        if !span.selects() {
             return Ok(None);
         }
         let bound = |i: usize| {
@@ -449,11 +482,8 @@ impl Fixed {
                 .narrow(1, 0, n)?
                 .reshape((n, 1))
         };
-        let groups = self
-            .numbers
-            .narrow(0, 0, self.size.groups())?
-            .unsqueeze(0)?;
-        let tokens = self.numbers.narrow(0, 0, self.size.tokens)?.unsqueeze(0)?;
+        let groups = self.numbers.narrow(0, 0, span.groups())?.unsqueeze(0)?;
+        let tokens = self.numbers.narrow(0, 0, span.tokens)?.unsqueeze(0)?;
         let complete = groups.broadcast_lt(&bound(0)?)?.to_dtype(DType::F32)?;
         let own = (tokens.broadcast_ge(&bound(1)?)?.to_dtype(DType::F32)?
             * tokens.broadcast_lt(&bound(2)?)?.to_dtype(DType::F32)?)?;
@@ -472,7 +502,7 @@ impl Fixed {
         visible: Option<&[Tensor; 2]>,
     ) -> Result<Option<Tensor>> {
         let timed = part("attention group index", x.device());
-        let (n, size) = (x.dim(1)?, self.size);
+        let (n, size) = (x.dim(1)?, self.span());
         let [_, _, recent, members, first, _] = size.index();
         let qk = index.qk.forward(x)?;
         let raw = qk.narrow(D::Minus1, index.heads * index.head_dim, index.head_dim)?;
@@ -498,11 +528,12 @@ impl Fixed {
         };
         let _timed = part("attention group selection", x.device());
         let queries = index.queries(&qk, cos, sin)?;
-        let keys = keys.narrow(1, 0, size.groups())?.squeeze(0)?;
+        let groups = size.groups();
+        let keys = keys.narrow(1, 0, groups)?.squeeze(0)?;
         let scores = group_scores(&queries, &keys.to_dtype(DType::F32)?)?;
         // `-1` marks a group the query may not select.
         let scores = ((scores * complete)? + (complete - 1.0)?)?;
-        let selected = select_groups(&scores, size.budget, &self.descending)?;
+        let selected = select_groups(&scores, size.budget, &self.descending.narrow(0, 0, groups)?)?;
         let covered = size.tokens / size.group * size.group;
         let selected = spread(&selected, size.group)?.narrow(1, 0, covered)?;
         let selected = match size.tokens - covered {
@@ -518,6 +549,17 @@ impl State {
     pub(in super::super) fn with_fixed(mut self, size: Size, device: &Device) -> Result<Self> {
         self.fixed = Some(Box::new(Fixed::new(size, device)?));
         Ok(self)
+    }
+
+    /// Write `value` into the key of every group that is not complete after `n` tokens.
+    #[cfg(test)]
+    pub(super) fn fill_keys_from(&self, n: usize, value: f32) -> Result<()> {
+        for keys in self.fixed.iter().flat_map(|fixed| &fixed.keys) {
+            let from = n / self.group;
+            keys.narrow(1, from, keys.dim(1)? - from)?
+                .const_set(value.into())?;
+        }
+        Ok(())
     }
 
     /// Rebuild those buffers for a rollback of up to `keep` positions.
@@ -536,10 +578,16 @@ impl State {
         self.fixed.as_deref().filter(|fixed| fixed.held())
     }
 
-    /// The addresses a recorded step reads and writes.
-    pub(in super::super) fn addresses(&self) -> Result<Vec<usize>> {
-        let fixed = self.fixed.as_deref();
-        fixed.map_or(Ok(Vec::new()), Fixed::addresses)
+    /// What a step recorded at the state's position depends on beside the step itself: the addresses
+    /// it reads and writes, and how many positions it chooses from, zero where it reads all before it.
+    pub(in super::super) fn recorded(&self) -> Result<Vec<usize>> {
+        let Some(fixed) = self.fixed.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let mut recorded = fixed.addresses()?;
+        let span = fixed.size.up_to(self.len);
+        recorded.push(if span.selects() { span.tokens } else { 0 });
+        Ok(recorded)
     }
 
     /// Put the newest state back where a prompt's forward reads it.

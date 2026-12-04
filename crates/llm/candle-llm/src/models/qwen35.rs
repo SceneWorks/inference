@@ -1750,6 +1750,9 @@ impl Qwen35Attention {
             }
             (KvSlot::IndexedTree(fixed, start, mask), _) => {
                 let (k_all, v_all) = fixed.update_at(0, &k, &v, start)?;
+                // The mask may cover a part of the buffers that the step does not read past.
+                let span = mask.dim(3)?;
+                let (k_all, v_all) = (k_all.narrow(2, 0, span)?, v_all.narrow(2, 0, span)?);
                 sdpa_gqa(&q, &k_all, &v_all, self.scale, AttnMask::Additive(mask))?
             }
             // A short cached step of a model with device positions (sc-24441): the static
@@ -3470,7 +3473,8 @@ impl DecodeCache for Qwen35Cache {
     /// [`set_max_checkpoints`](Qwen35Cache::set_max_checkpoints) (a deeper retention mid-request)
     /// or a fresh cache moved into this one's place (a restored prefix) holds different buffers,
     /// so the identity changes and the runner drops its graphs instead of replaying into freed
-    /// memory (sc-24441).
+    /// memory (sc-24441). It changes as well when a Qwen4 sequence outgrows the positions its steps
+    /// choose from ([`qwen4::Size::up_to`]).
     fn graph_identity(&self) -> usize {
         use crate::primitives::decode_cache::fold_graph_identity;
         let mut id = self as *const Self as usize;
@@ -3483,8 +3487,8 @@ impl DecodeCache for Qwen35Cache {
         if let Some(Ok(positions)) = self.positions.as_ref().map(DevicePositions::addresses) {
             id = fold_graph_identity(id, [positions]);
         }
-        if let Some(Ok(fixed)) = self.qwen4.as_ref().map(qwen4::State::addresses) {
-            id = fold_graph_identity(id, fixed.into_iter().map(|address| (address, 0)));
+        if let Some(Ok(recorded)) = self.qwen4.as_ref().map(qwen4::State::recorded) {
+            id = fold_graph_identity(id, recorded.into_iter().map(|part| (part, 0)));
         }
         id
     }
