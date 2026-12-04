@@ -126,7 +126,7 @@ jobs:
         shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 900 -- /bin/bash -e {0}
     name: Qwen4-35B-A3B acceptance (MLX)
     if: github.event_name == 'workflow_dispatch' && inputs.profile == 'qwen4-mlx'
-    runs-on: [self-hosted, macOS, ARM64, rw-llm]
+    runs-on: [self-hosted, macOS, ARM64, rw-llm, cv-validation]
     timeout-minutes: 360
     env:
       QWEN4_REQUEST: ${{ inputs.qwen4_request }}

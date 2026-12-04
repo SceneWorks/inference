@@ -16,9 +16,13 @@
 //! residual`. The MLP is a dense SwiGLU for the 27B; the 35B MoE bank is wired in sc-7630. The KV
 //! cache (full-attn layers) and the recurrent [`DeltaNetCache`] (linear layers) live side by side in
 //! a per-layer [`Qwen35Cache`]. RMSNorm weights follow the Qwen3-Next `(1 + weight)` convention.
+//!
+//! Qwen4 (`qwen4_moe`) is the same decoder with several residual streams, sparse attention and a
+//! lookup table; the `qwen4` submodule holds those.
 
+pub(crate) mod qwen4;
 mod sensenova;
-use core_llm::qwen4::Qwen4Moe;
+use core_llm::qwen4::{OutputGate, Qwen4Moe};
 use core_llm::sensenova_loop::SenseNovaLoop;
 use sensenova::RoutedBlock;
 use std::cell::Cell;
@@ -70,6 +74,11 @@ enum PrecisionProfile {
     Native,
     MossFrozenHf,
     SenseNovaFrozenHf,
+    /// The same intermediate precision as SenseNova, with the Gated DeltaNet output gate its config
+    /// names.
+    Qwen4 {
+        gate: OutputGate,
+    },
 }
 
 impl PrecisionProfile {
@@ -105,11 +114,14 @@ impl PrecisionProfile {
             let normalized = multiply(&x32, &rsqrt(&add(&variance, Array::from_f32(eps))?)?)?
                 .as_dtype(x.dtype())?;
             let weighted = multiply(weight, &normalized)?;
-            Ok(multiply(
-                &weighted.as_dtype(Dtype::Float32)?,
-                &silu(&gate.as_dtype(Dtype::Float32)?)?,
-            )?
-            .as_dtype(x.dtype())?)
+            let gate = gate.as_dtype(Dtype::Float32)?;
+            let gate = match self {
+                Self::Qwen4 {
+                    gate: OutputGate::Sigmoid,
+                } => sigmoid(&gate)?,
+                _ => silu(&gate)?,
+            };
+            Ok(multiply(&weighted.as_dtype(Dtype::Float32)?, &gate)?.as_dtype(x.dtype())?)
         } else {
             rms_norm_gated(x, weight, gate, eps)
         }
@@ -303,22 +315,13 @@ pub struct MoeParams {
     pub shared_expert_intermediate_size: i32,
 }
 
-/// Refuse Qwen4 by name. Its config belongs to this family, but [`Qwen35Model`] has none of its
-/// residual streams, sparse attention and lookup table yet (SW-7376).
-pub(crate) fn refuse_qwen4(config: &serde_json::Value) -> Result<()> {
-    match Qwen4Moe::from_config(config).map_err(Error::Unsupported)? {
-        None => Ok(()),
-        Some(_) => Err(Error::Unsupported(
-            "Qwen4 (`qwen4_moe`) is not supported by the MLX backend yet".into(),
-        )),
-    }
-}
-
 /// Parsed Qwen3.6 (`qwen3_5` / `qwen3_5_moe`) text-decoder configuration. Read from the nested
 /// `text_config` of the VLM wrapper (or the top-level config if not wrapped).
 #[derive(Clone, Debug)]
 pub struct Qwen35Config {
     pub sensenova_loop: Option<SenseNovaLoop>,
+    /// Qwen4's residual streams, sparse attention and lookup table (`qwen4_moe`).
+    pub qwen4: Option<Qwen4Moe>,
     pub hidden_size: i32,
     pub num_layers: usize,
     pub intermediate_size: i32,
@@ -363,7 +366,7 @@ pub struct Qwen35Config {
 impl Qwen35Config {
     /// Parse from a `config.json` value, descending into `text_config` for the VLM wrapper.
     pub fn from_json(v: &serde_json::Value) -> Result<Self> {
-        refuse_qwen4(v)?;
+        let qwen4 = Qwen4Moe::from_config(v).map_err(Error::Unsupported)?;
         let sensenova_loop = SenseNovaLoop::from_config(v).map_err(Error::Config)?;
         let c = v.get("text_config").unwrap_or(v);
         let int = |k: &str| -> Option<i32> { c.get(k).and_then(|x| x.as_i64()).map(|x| x as i32) };
@@ -437,6 +440,7 @@ impl Qwen35Config {
         }
         Ok(Self {
             sensenova_loop,
+            qwen4,
             hidden_size,
             num_layers: req("num_hidden_layers")? as usize,
             intermediate_size,
@@ -563,7 +567,7 @@ impl Qwen35Config {
         }
     }
 
-    fn physical(&self, visit: usize) -> usize {
+    pub(crate) fn physical(&self, visit: usize) -> usize {
         self.sensenova_loop
             .map_or(visit, |plan| plan.visits().nth(visit).expect("valid visit"))
     }
@@ -1413,7 +1417,10 @@ impl GatedDeltaNet {
             self.num_v_heads,
             self.head_k_dim,
             self.head_v_dim,
-            self.precision == PrecisionProfile::SenseNovaFrozenHf,
+            matches!(
+                self.precision,
+                PrecisionProfile::SenseNovaFrozenHf | PrecisionProfile::Qwen4 { .. }
+            ),
             self.precision != PrecisionProfile::Native,
             self.precision == PrecisionProfile::Native,
         )
@@ -1566,6 +1573,8 @@ struct Qwen35Attention {
     head_dim: i32,
     scale: f32,
     eps: f32,
+    /// Picks the tokens each query attends to (Qwen4); `None` attends to all of them.
+    index: Option<qwen4::SparseIndex>,
 }
 
 impl Qwen35Attention {
@@ -1614,6 +1623,13 @@ impl Qwen35Attention {
     fn forward(&self, x: &Array, cos: &Array, sin: &Array, cache: &mut AttnKv) -> Result<Array> {
         let (q, k, v, gate, b, s) = self.project_qkv_gate(x, cos, sin)?;
         let (k_all, v_all) = cache.update(&k, &v)?;
+        if let Some(index) = &self.index {
+            let state = cache.index.as_mut().ok_or_else(|| {
+                Error::Msg("qwen4: the cache belongs to a model without sparse attention".into())
+            })?;
+            let out = index.attend(x, &q, &k_all, &v_all, (cos, sin), self.scale, state)?;
+            return self.finish_output(&out, &gate, b, s);
+        }
         // A tree verify forward (feature SW-F328) attends through its ancestor-only mask.
         let mask = cache
             .tree_mask
@@ -1718,12 +1734,25 @@ enum Mixer {
     Attn(Qwen35Attention),
 }
 
+/// How a layer's mixer and FFN read from and write to the residual stream.
+#[derive(Debug)]
+enum Residual {
+    Normed {
+        input_ln: Array,
+        post_ln: Array,
+        routed: Option<RoutedBlock>,
+    },
+    /// Qwen4: several streams, mixed into each block's input.
+    Streams {
+        attention: Box<qwen4::StreamMixer>,
+        ffn: Box<qwen4::StreamMixer>,
+    },
+}
+
 #[derive(Debug)]
 struct DecoderLayer {
-    routed: Option<RoutedBlock>,
     precision: PrecisionProfile,
-    input_ln: Array,
-    post_ln: Array,
+    residual: Residual,
     mixer: Mixer,
     ffn: Ffn,
     eps: f32,
@@ -1941,9 +1970,23 @@ impl DecoderLayer {
     /// Fine-grained per-layer groups for [`Weights::materialize_groups`] so horizontally fused
     /// sources drop immediately after their sub-group finishes (SW-7358 AC2).
     fn push_param_groups(&self, out: &mut Vec<Vec<Array>>) {
-        let mut g_in = vec![self.input_ln.clone()];
-        if let Some(block) = &self.routed {
-            block.arrays(&mut g_in);
+        let (mut g_in, mut g_ffn) = (Vec::new(), Vec::new());
+        match &self.residual {
+            Residual::Normed {
+                input_ln,
+                post_ln,
+                routed,
+            } => {
+                g_in.push(input_ln.clone());
+                if let Some(block) = routed {
+                    block.arrays(&mut g_in);
+                }
+                g_ffn.push(post_ln.clone());
+            }
+            Residual::Streams { attention, ffn } => {
+                attention.push_arrays(&mut g_in);
+                ffn.push_arrays(&mut g_ffn);
+            }
         }
         let mut g_out = Vec::new();
         match &self.mixer {
@@ -1960,6 +2003,9 @@ impl DecoderLayer {
             Mixer::Attn(a) => {
                 a.qkv.push_arrays(&mut g_in);
                 g_in.extend([a.q_norm.clone(), a.k_norm.clone()]);
+                if let Some(index) = &a.index {
+                    index.push_arrays(&mut g_in);
+                }
                 a.o_proj.push_arrays(&mut g_out);
             }
         }
@@ -1967,7 +2013,6 @@ impl DecoderLayer {
         if !g_out.is_empty() {
             out.push(g_out);
         }
-        let mut g_ffn = vec![self.post_ln.clone()];
         match &self.ffn {
             Ffn::Dense(m) => {
                 m.gate_up.push_arrays(&mut g_ffn);
@@ -1992,25 +2037,35 @@ impl DecoderLayer {
         sin: &Array,
         cache: &mut Qwen35LayerCache,
     ) -> Result<Array> {
-        let attention = |x: &Array| {
-            let normed = self.precision.norm(x, &self.input_ln, self.eps)?;
-            match (&self.mixer, cache) {
-                (Mixer::Delta(d), Qwen35LayerCache::Delta(c)) => d.forward(&normed, c),
-                (Mixer::Attn(a), Qwen35LayerCache::Attn(c)) => a.forward(&normed, cos, sin, c),
-                _ => Err(Error::Msg("qwen3_5: cache/mixer type mismatch".into())),
+        let mix = |x: &Array| match (&self.mixer, cache) {
+            (Mixer::Delta(d), Qwen35LayerCache::Delta(c)) => d.forward(x, c),
+            (Mixer::Attn(a), Qwen35LayerCache::Attn(c)) => a.forward(x, cos, sin, c),
+            _ => Err(Error::Msg("qwen3_5: cache/mixer type mismatch".into())),
+        };
+        match &self.residual {
+            Residual::Normed {
+                input_ln,
+                post_ln,
+                routed,
+            } => {
+                let attention = |x: &Array| mix(&self.precision.norm(x, input_ln, self.eps)?);
+                let ffn = |x: &Array| {
+                    self.ffn
+                        .forward(&self.precision.norm(x, post_ln, self.eps)?, self.precision)
+                };
+                if let Some(block) = routed {
+                    return block.forward(x, attention, ffn);
+                }
+                let h = add(x, attention(x)?)?;
+                Ok(add(&h, ffn(&h)?)?)
             }
-        };
-        let ffn = |x: &Array| {
-            self.ffn.forward(
-                &self.precision.norm(x, &self.post_ln, self.eps)?,
-                self.precision,
-            )
-        };
-        if let Some(block) = &self.routed {
-            return block.forward(x, attention, ffn);
+            Residual::Streams { attention, ffn } => {
+                let (input, normed) = attention.read(x, self.eps)?;
+                let h = attention.write(x, &normed, &mix(&input)?)?;
+                let (input, normed) = ffn.read(&h, self.eps)?;
+                ffn.write(&h, &normed, &self.ffn.forward(&input, self.precision)?)
+            }
         }
-        let h = add(x, attention(x)?)?;
-        Ok(add(&h, ffn(&h)?)?)
     }
 
     fn forward_per_seq(
@@ -2021,12 +2076,17 @@ impl DecoderLayer {
         caches: &mut [&mut Qwen35Cache],
         layer_idx: usize,
     ) -> Result<Array> {
-        if self.routed.is_some() {
+        let Residual::Normed {
+            input_ln,
+            post_ln,
+            routed: None,
+        } = &self.residual
+        else {
             return Err(Error::Unsupported(
-                "continuous batching does not support SenseNova routed layers".into(),
+                "continuous batching does not support layers with several residual streams".into(),
             ));
-        }
-        let normed = self.precision.norm(x, &self.input_ln, self.eps)?;
+        };
+        let normed = self.precision.norm(x, input_ln, self.eps)?;
         let r = match &self.mixer {
             Mixer::Delta(d) => {
                 let mut slots: Vec<&mut DeltaNetCache> = Vec::with_capacity(caches.len());
@@ -2054,10 +2114,9 @@ impl DecoderLayer {
             }
         };
         let h = add(x, r)?;
-        let post = self.ffn.forward(
-            &self.precision.norm(&h, &self.post_ln, self.eps)?,
-            self.precision,
-        )?;
+        let post = self
+            .ffn
+            .forward(&self.precision.norm(&h, post_ln, self.eps)?, self.precision)?;
         Ok(add(&h, &post)?)
     }
 }
@@ -2077,6 +2136,8 @@ pub struct AttnKv {
     kv: ContiguousKvCache,
     /// The additive ancestor-only mask of an armed tree verify forward (feature SW-F328).
     tree_mask: Option<Array>,
+    /// What Qwen4's sparse attention keeps to pick earlier tokens by.
+    index: Option<qwen4::IndexState>,
 }
 
 impl Default for AttnKv {
@@ -2084,6 +2145,7 @@ impl Default for AttnKv {
         Self {
             kv: ContiguousKvCache::new(1),
             tree_mask: None,
+            index: None,
         }
     }
 }
@@ -2096,6 +2158,7 @@ impl AttnKv {
         Self {
             kv: ContiguousKvCache::with_block_tokens(1, block),
             tree_mask: None,
+            index: None,
         }
     }
 
@@ -2114,13 +2177,27 @@ impl AttnKv {
 
     fn reset(&mut self) -> Result<()> {
         self.tree_mask = None;
+        if let Some(index) = &mut self.index {
+            index.reset();
+        }
         self.kv.reset()
     }
 
     /// Keep positions `0..len` — bookkeeping only: the rolled-back positions stay in the block
     /// buffer as padding and the next update overwrites them in place.
     fn truncate(&mut self, len: i32) -> Result<()> {
+        if let Some(index) = &mut self.index {
+            index.truncate(len)?;
+        }
         self.kv.truncate(len)
+    }
+
+    fn can_truncate(&self, len: i32) -> bool {
+        self.index.as_ref().is_none_or(|i| i.can_truncate(len))
+    }
+
+    fn bytes(&self) -> u64 {
+        self.kv.bytes() + self.index.as_ref().map_or(0, |i| i.bytes() as u64)
     }
 
     /// A copy of positions `0..len` in its own buffers ([`ContiguousKvCache::prefix`]).
@@ -2128,11 +2205,15 @@ impl AttnKv {
         Ok(Self {
             kv: self.kv.prefix(len)?,
             tree_mask: None,
+            index: None,
         })
     }
 
     fn push_raw_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
         self.kv.push_raw_arrays(out);
+        if let Some(index) = &self.index {
+            index.push_arrays(out);
+        }
     }
 }
 
@@ -2157,6 +2238,8 @@ pub enum Qwen35LayerCache {
 pub struct Qwen35Cache {
     loop_plan: Option<SenseNovaLoop>,
     layers: Vec<Qwen35LayerCache>,
+    /// Qwen4's token history and lookup state.
+    streams: Option<qwen4::StreamState>,
 }
 
 impl Clone for Qwen35Cache {
@@ -2166,6 +2249,7 @@ impl Clone for Qwen35Cache {
         Self {
             loop_plan: self.loop_plan,
             layers: self.layers.clone(),
+            streams: self.streams.clone(),
         }
     }
 }
@@ -2199,12 +2283,17 @@ impl Qwen35Cache {
             layers: vec![Qwen35LayerCache::Attn(AttnKv {
                 kv,
                 tree_mask: None,
+                index: None,
             })],
+            streams: None,
         }
     }
 
     fn check_plan(&self, cfg: &Qwen35Config) -> Result<()> {
-        if self.loop_plan != cfg.sensenova_loop || self.layers.len() != cfg.visit_count() {
+        if self.loop_plan != cfg.sensenova_loop
+            || self.layers.len() != cfg.visit_count()
+            || self.streams.is_some() != cfg.qwen4.is_some()
+        {
             return Err(Error::Config(
                 "incompatible Qwen3.5/SenseNova Loop cache execution plan".into(),
             ));
@@ -2257,6 +2346,9 @@ impl Qwen35Cache {
                 Qwen35LayerCache::Attn(a) => a.reset()?,
             }
         }
+        if let Some(streams) = &mut self.streams {
+            streams.reset();
+        }
         Ok(())
     }
 
@@ -2266,13 +2358,15 @@ impl Qwen35Cache {
     /// an entry holding this cache (story sc-24437). A stored entry's window is closed, so it is
     /// charged exactly its live state.
     pub fn bytes(&self) -> u64 {
-        self.layers
+        let layers: u64 = self
+            .layers
             .iter()
             .map(|l| match l {
-                Qwen35LayerCache::Attn(a) => a.kv.bytes(),
+                Qwen35LayerCache::Attn(a) => a.bytes(),
                 Qwen35LayerCache::Delta(c) => c.resident_bytes() as u64,
             })
-            .sum()
+            .sum();
+        layers + self.streams.as_ref().map_or(0, |s| s.bytes() as u64)
     }
 
     /// Open a checkpoint window at the current position in every DeltaNet layer: the state here
@@ -2286,9 +2380,17 @@ impl Qwen35Cache {
     /// (layer 0 of every hybrid schedule) before any layer's cache is written.
     pub fn arm_checkpoints(&mut self, max_tokens: i32) {
         for l in &mut self.layers {
-            if let Qwen35LayerCache::Delta(c) = l {
-                c.arm_checkpoints(max_tokens);
+            match l {
+                Qwen35LayerCache::Delta(c) => c.arm_checkpoints(max_tokens),
+                Qwen35LayerCache::Attn(a) => {
+                    if let Some(index) = &mut a.index {
+                        index.hold();
+                    }
+                }
             }
+        }
+        if let Some(streams) = &mut self.streams {
+            streams.hold();
         }
     }
 
@@ -2363,6 +2465,9 @@ impl Qwen35Cache {
     /// ([`capture_boundary`](Self::capture_boundary)) — the cache a prefill that stopped at `len`
     /// would have left, with no checkpoint window. A layer holding no state at `len` is an error.
     pub fn at_boundary(&self, len: i32) -> Result<Self> {
+        if self.streams.is_some() {
+            return Err(Error::Unsupported(QWEN4_PREFIX_REFUSAL.into()));
+        }
         let layers = self
             .layers
             .iter()
@@ -2390,6 +2495,7 @@ impl Qwen35Cache {
         Ok(Self {
             layers,
             loop_plan: self.loop_plan,
+            streams: None,
         })
     }
 
@@ -2422,6 +2528,7 @@ impl Qwen35Cache {
                 c.discard_checkpoints();
             }
         }
+        self.release_rows();
     }
 
     /// Close the checkpoint window: later forwards stop recording (and drop it).
@@ -2431,6 +2538,62 @@ impl Qwen35Cache {
                 c.close_checkpoints();
             }
         }
+        self.release_rows();
+    }
+
+    /// Let the next forward drop the Qwen4 rows a checkpoint window kept.
+    fn release_rows(&mut self) {
+        for l in &mut self.layers {
+            if let Qwen35LayerCache::Attn(AttnKv {
+                index: Some(index), ..
+            }) = l
+            {
+                index.release();
+            }
+        }
+        if let Some(streams) = &mut self.streams {
+            streams.release();
+        }
+    }
+
+    /// Record the ids of the tokens the next forwards run. Qwen4's lookup reads them; every other
+    /// model ignores them.
+    fn push_tokens(&mut self, tokens: &[i32]) -> Result<()> {
+        let offset = self.offset();
+        match &mut self.streams {
+            Some(streams) => streams.push_tokens(offset, tokens),
+            None => Ok(()),
+        }
+    }
+
+    /// The arrays of Qwen4's own state.
+    fn stream_arrays(&self) -> Vec<&Array> {
+        let mut out = Vec::new();
+        for l in &self.layers {
+            if let Qwen35LayerCache::Attn(AttnKv {
+                index: Some(index), ..
+            }) = l
+            {
+                index.push_arrays(&mut out);
+            }
+        }
+        if let Some(streams) = &self.streams {
+            streams.push_arrays(&mut out);
+        }
+        out
+    }
+
+    /// Compute everything the cache holds, so a long prompt's next piece starts from finished
+    /// arrays.
+    fn materialize(&self) -> Result<()> {
+        let mut out = self.stream_arrays();
+        self.push_live_delta_arrays(&mut out);
+        for l in &self.layers {
+            if let Qwen35LayerCache::Attn(a) = l {
+                a.kv.push_raw_arrays(&mut out);
+            }
+        }
+        Ok(MlxExecPolicy::new().materialize_all(out)?)
     }
 
     /// The positions [`truncate`](Self::truncate) can return to besides `0` and the current one:
@@ -2480,6 +2643,17 @@ impl Qwen35Cache {
                 held.start, held.end
             )));
         }
+        let rows_held = self.streams.as_ref().is_none_or(|s| s.can_truncate(len))
+            && self.layers.iter().all(|l| match l {
+                Qwen35LayerCache::Attn(a) => a.can_truncate(len),
+                Qwen35LayerCache::Delta(_) => true,
+            });
+        if !rows_held {
+            return Err(Error::Unsupported(format!(
+                "Qwen35Cache: cannot truncate {offset} positions to {len}: the sparse-attention \
+                 and lookup state of that position was not kept"
+            )));
+        }
         let mut restored = Vec::new();
         for l in &mut self.layers {
             match l {
@@ -2492,6 +2666,11 @@ impl Qwen35Cache {
                 Qwen35LayerCache::Attn(a) => a.truncate(len)?,
             }
         }
+        if let Some(streams) = &mut self.streams {
+            streams.truncate(len)?;
+        }
+        self.release_rows();
+        restored.extend(self.stream_arrays().into_iter().cloned());
         MlxExecPolicy::new().async_eval(&restored)?;
         Ok(())
     }
@@ -2614,7 +2793,7 @@ pub struct Qwen35Model {
     precision: PrecisionProfile,
     embed_tokens: TokenEmbedding,
     layers: Vec<DecoderLayer>,
-    norm: Array,
+    norm: OutputNorm,
     lm_head: Option<Projection>,
     rope: Rope,
     mtp: Option<MtpPredictor>,
@@ -2630,7 +2809,21 @@ pub struct Qwen35Model {
     /// quantized triples were loaded, else the load-time spec; `None` for dense or Prism.
     resident_quant: Option<QuantSpec>,
     prism: bool,
+    /// Qwen4's stream count and lookup tables.
+    streams: Option<qwen4::Streams>,
 }
+
+/// What turns the last layer's output into the LM head's input.
+#[derive(Debug)]
+enum OutputNorm {
+    Rms(Array),
+    /// Qwen4 has no final norm: a last mixer reduces the streams.
+    Streams(Box<qwen4::StreamMixer>),
+}
+
+/// Why a Qwen4 cache is not stored for, or restored from, an earlier prompt yet (SW-7380).
+pub(crate) const QWEN4_PREFIX_REFUSAL: &str =
+    "prefix reuse does not support Qwen4's sparse-attention and lookup state yet";
 
 #[derive(Debug)]
 enum TokenEmbedding {
@@ -2942,7 +3135,13 @@ impl Qwen35Model {
     pub fn param_groups(&self) -> Vec<Vec<Array>> {
         let mut top = Vec::new();
         self.embed_tokens.push_arrays(&mut top);
-        top.push(self.norm.clone());
+        match &self.norm {
+            OutputNorm::Rms(weight) => top.push(weight.clone()),
+            OutputNorm::Streams(mixer) => mixer.push_arrays(&mut top),
+        }
+        if let Some(streams) = &self.streams {
+            streams.push_arrays(&mut top);
+        }
         if self.cfg.tie_word_embeddings {
             if let Some(head) = &self.lm_head {
                 head.push_arrays(&mut top);
@@ -3050,19 +3249,108 @@ impl Qwen35Model {
                 if self.cfg.is_linear(self.cfg.physical(i)) {
                     Qwen35LayerCache::Delta(DeltaNetCache::new())
                 } else {
-                    Qwen35LayerCache::Attn(AttnKv::default())
+                    Qwen35LayerCache::Attn(AttnKv {
+                        index: self
+                            .cfg
+                            .qwen4
+                            .as_ref()
+                            .map(|q| qwen4::IndexState::new(q.sparse_attention)),
+                        ..AttnKv::default()
+                    })
                 }
             })
             .collect();
         Qwen35Cache {
             layers,
             loop_plan: self.cfg.sensenova_loop,
+            streams: self.streams.as_ref().map(qwen4::Streams::new_state),
         }
+    }
+
+    /// Run the `visit`-th layer of the schedule. Every walk over the decoder goes through here.
+    fn visit(
+        &self,
+        visit: usize,
+        x: &Array,
+        cos: &Array,
+        sin: &Array,
+        cache: &mut Qwen35Cache,
+    ) -> Result<Array> {
+        let layer = &self.layers[self.cfg.physical(visit)];
+        let (Some(streams), Some(state)) = (&self.streams, &mut cache.streams) else {
+            return layer.forward(x, cos, sin, &mut cache.layers[visit]);
+        };
+        let x = streams.enter_layer(visit, x, state, self.eps)?;
+        let h = layer.forward(&x, cos, sin, &mut cache.layers[visit])?;
+        if visit + 1 == self.layers.len() {
+            // Nothing reads an index key before the context outgrows the budget. Started here, its
+            // graph does not pile up over the tokens until then.
+            MlxExecPolicy::new().async_eval(cache.stream_arrays())?;
+        }
+        Ok(h)
+    }
+
+    /// Refuse, for Qwen4, a decoding feature it does not run yet.
+    fn refuse_streams(&self, feature: &str) -> Result<()> {
+        match self.streams {
+            Some(_) => Err(Error::Unsupported(format!(
+                "Qwen4 does not support {feature} yet"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// The LM head's input for the last layer's output.
+    fn output_norm(&self, h: &Array) -> Result<Array> {
+        match &self.norm {
+            OutputNorm::Rms(weight) => self.precision.norm(h, weight, self.eps),
+            OutputNorm::Streams(mixer) => Ok(mixer.read(h, self.eps)?.0),
+        }
+    }
+
+    /// Record `input_ids` for Qwen4's lookup. This waits for an id that is still being sampled,
+    /// because the table is read on the CPU.
+    fn push_tokens(&self, input_ids: &Array, cache: &mut Qwen35Cache) -> Result<()> {
+        cache.check_plan(&self.cfg)?;
+        if self.streams.is_none() {
+            return Ok(());
+        }
+        let ids = crate::primitives::nn::contiguous(&input_ids.as_dtype(Dtype::Int32)?)?;
+        MlxExecPolicy::new().materialize(&ids)?;
+        cache.push_tokens(ids.as_slice::<i32>())
+    }
+
+    /// [`Self::hidden_from_embeds`] for a caller that only needs the last position: Qwen4 runs a
+    /// long prompt in pieces of [`qwen4::PREFILL_TOKENS`] and returns the last piece's states.
+    fn last_hidden_from_embeds(
+        &self,
+        embeds: &Array,
+        cos: &Array,
+        sin: &Array,
+        cache: &mut Qwen35Cache,
+    ) -> Result<Array> {
+        use mlx_rs::ops::indexing::TryIndexOp;
+        let s = embeds.shape()[1];
+        if self.streams.is_none() || s <= qwen4::PREFILL_TOKENS {
+            return self.hidden_from_embeds(embeds, cos, sin, cache);
+        }
+        let piece = |start: i32, end: i32, cache: &mut Qwen35Cache| -> Result<Array> {
+            let part = |a: &Array| a.try_index((.., start..end, ..));
+            self.hidden_from_embeds(&part(embeds)?, &part(cos)?, &part(sin)?, cache)
+        };
+        let mut start = 0;
+        while s - start > qwen4::PREFILL_TOKENS {
+            piece(start, start + qwen4::PREFILL_TOKENS, cache)?;
+            cache.materialize()?;
+            start += qwen4::PREFILL_TOKENS;
+        }
+        piece(start, s, cache)
     }
 
     /// Run the decoder stack over `input_ids` `[B, S]` at sequence `offset`, returning the final
     /// hidden states `[B, S, hidden]` (before the final norm / lm_head).
     fn hidden(&self, input_ids: &Array, cache: &mut Qwen35Cache, offset: i32) -> Result<Array> {
+        self.push_tokens(input_ids, cache)?;
         let h = self.embed_tokens.forward(input_ids)?.as_dtype(compute())?;
         let s = h.shape()[1];
         let (cos, sin) = self.rope.cos_sin(s, offset, compute())?;
@@ -3092,18 +3380,16 @@ impl Qwen35Model {
         offset: i32,
         hook: &mut dyn FnMut(usize, &Array) -> Result<()>,
     ) -> Result<Array> {
-        cache.check_plan(&self.cfg)?;
+        self.push_tokens(input_ids, cache)?;
         let h = self.embed_tokens.forward(input_ids)?.as_dtype(compute())?;
         let (cos, sin) = self.rope.cos_sin(h.shape()[1], offset, compute())?;
         let h = walk_hidden_blocks(
             h,
-            (0..self.cfg.visit_count())
-                .map(|i| &self.layers[self.cfg.physical(i)])
-                .zip(cache.layers.iter_mut()),
-            |h, (layer, slot)| layer.forward(&h, &cos, &sin, slot),
+            0..self.cfg.visit_count(),
+            |h, i| self.visit(i, &h, &cos, &sin, cache),
             &mut *hook,
         )?;
-        let normalized = self.precision.norm(&h, &self.norm, self.eps)?;
+        let normalized = self.output_norm(&h)?;
         hook(self.cfg.visit_count() + 1, &normalized)?;
         Ok(normalized)
     }
@@ -3125,7 +3411,7 @@ impl Qwen35Model {
         offset: i32,
     ) -> Result<(Array, Array)> {
         let h = self.hidden(input_ids, cache, offset)?;
-        let normalized = self.precision.norm(&h, &self.norm, self.eps)?;
+        let normalized = self.output_norm(&h)?;
         let logits = self.language_head()?.forward(&normalized)?;
         Ok((normalized, logits))
     }
@@ -3138,7 +3424,7 @@ impl Qwen35Model {
         offset: i32,
     ) -> Result<(Array, Array)> {
         let h = self.hidden(input_ids, cache, offset)?;
-        let normalized = self.precision.norm(&h, &self.norm, self.eps)?;
+        let normalized = self.output_norm(&h)?;
         let s = normalized.shape()[1];
         let last = normalized.take_axis(Array::from_slice(&[s - 1], &[1]), 1)?;
         let logits = self.language_head()?.forward(&last)?;
@@ -3169,16 +3455,14 @@ impl Qwen35Model {
             compute(),
         )?;
         let h0 = embeds.as_dtype(compute())?;
-        let layers = &self.layers;
-        let cache_layers = &mut cache.layers;
         let h = deepstack_fused_decoder_layers(
             &h0,
             visual_pos_mask,
             deepstack,
             self.cfg.visit_count(),
-            |i, h| layers[self.cfg.physical(i)].forward(h, &cos, &sin, &mut cache_layers[i]),
+            |i, h| self.visit(i, h, &cos, &sin, cache),
         )?;
-        let normalized = self.precision.norm(&h, &self.norm, self.eps)?;
+        let normalized = self.output_norm(&h)?;
         let logits = self.language_head()?.forward(&normalized)?;
         Ok((normalized, logits))
     }
@@ -3199,16 +3483,14 @@ impl Qwen35Model {
             compute(),
         )?;
         let h0 = embeds.as_dtype(compute())?;
-        let layers = &self.layers;
-        let cache_layers = &mut cache.layers;
         let h = deepstack_fused_decoder_layers(
             &h0,
             visual_pos_mask,
             deepstack,
             self.cfg.visit_count(),
-            |i, h| layers[self.cfg.physical(i)].forward(h, &cos, &sin, &mut cache_layers[i]),
+            |i, h| self.visit(i, h, &cos, &sin, cache),
         )?;
-        let normalized = self.precision.norm(&h, &self.norm, self.eps)?;
+        let normalized = self.output_norm(&h)?;
         let s = normalized.shape()[1];
         let last = normalized.take_axis(Array::from_slice(&[s - 1], &[1]), 1)?;
         let logits = self.language_head()?.forward(&last)?;
@@ -3331,18 +3613,15 @@ impl Qwen35Model {
     ) -> Result<Array> {
         cache.check_plan(&self.cfg)?;
         let mut h = embeds.clone();
-        for (layer, slot) in (0..self.cfg.visit_count())
-            .map(|i| &self.layers[self.cfg.physical(i)])
-            .zip(cache.layers.iter_mut())
-        {
-            h = layer.forward(&h, cos, sin, slot)?;
+        for i in 0..self.cfg.visit_count() {
+            h = self.visit(i, &h, cos, sin, cache)?;
         }
         Ok(h)
     }
 
     /// Final RMSNorm + `lm_head` over hidden states `[B, n, hidden]` → logits `[B, n, vocab]`.
     fn project(&self, h: &Array) -> Result<Array> {
-        let normed = self.precision.norm(h, &self.norm, self.eps)?;
+        let normed = self.output_norm(h)?;
         self.language_head()?.forward(&normed)
     }
 
@@ -3435,17 +3714,14 @@ impl Qwen35Model {
         keep: Option<usize>,
         mut fuse: impl FnMut(usize, Array) -> Result<Array>,
     ) -> Result<(Array, Array)> {
+        self.refuse_streams("a block draft")?;
         cache.check_plan(&self.cfg)?;
         let s = h0.shape()[1];
         let rows = keep.map_or(s, |k| i32::try_from(k).unwrap_or(i32::MAX).min(s));
         let mut taps: Vec<Option<Array>> = vec![None; layers.len()];
         let mut h = h0;
-        for (i, (layer, slot)) in (0..self.cfg.visit_count())
-            .map(|i| &self.layers[self.cfg.physical(i)])
-            .zip(cache.layers.iter_mut())
-            .enumerate()
-        {
-            h = fuse(i, layer.forward(&h, cos, sin, slot)?)?;
+        for i in 0..self.cfg.visit_count() {
+            h = fuse(i, self.visit(i, &h, cos, sin, cache)?)?;
             for (tap, _) in taps.iter_mut().zip(layers).filter(|(_, &l)| l == i) {
                 *tap = Some(if rows < s {
                     let idx = Array::arange::<i32, i32>(s - rows, s, None)?;
@@ -3600,11 +3876,12 @@ impl Qwen35Model {
         mask: &Array,
         want_hidden: bool,
     ) -> Result<(Array, Option<Array>)> {
+        self.refuse_streams("tree verification")?;
         cache.arm_tree(plan, mask);
         let h = self.embed_tokens.forward(input_ids)?.as_dtype(compute())?;
         let (cos, sin) = self.rope.cos_sin_at(positions, compute())?;
         let h = self.hidden_from_embeds(&h, &cos, &sin, cache)?;
-        let normalized = self.precision.norm(&h, &self.norm, self.eps)?;
+        let normalized = self.output_norm(&h)?;
         let logits = self.language_head()?.forward(&normalized)?;
         Ok((logits, want_hidden.then_some(normalized)))
     }
@@ -3624,6 +3901,7 @@ impl Qwen35Model {
         mask: &Array,
         layers: &[usize],
     ) -> Result<(Array, Array)> {
+        self.refuse_streams("tree verification")?;
         cache.arm_tree(plan, mask);
         let h0 = self.embed_tokens.forward(input_ids)?.as_dtype(compute())?;
         let (cos, sin) = self.rope.cos_sin_at(positions, compute())?;
@@ -3639,7 +3917,10 @@ impl Qwen35Model {
         cache: &mut Qwen35Cache,
         offset: i32,
     ) -> Result<Array> {
-        let h = self.hidden(input_ids, cache, offset)?;
+        self.push_tokens(input_ids, cache)?;
+        let h = self.embed_tokens.forward(input_ids)?.as_dtype(compute())?;
+        let (cos, sin) = self.rope.cos_sin(h.shape()[1], offset, compute())?;
+        let h = self.last_hidden_from_embeds(&h, &cos, &sin, cache)?;
         self.project_last(&h)
     }
 
@@ -3657,7 +3938,7 @@ impl Qwen35Model {
 
     /// Whether this hybrid model supports concurrent continuous batching (`B >= 1`).
     pub fn is_continuous_capable(&self) -> bool {
-        self.lm_head.is_some() && self.cfg.sensenova_loop.is_none()
+        self.lm_head.is_some() && self.cfg.sensenova_loop.is_none() && self.cfg.qwen4.is_none()
     }
 
     /// Bytes of persistent recurrent DeltaNet state (SSM `f32` state + conv tail) per linear
@@ -3727,7 +4008,7 @@ impl Qwen35Model {
     ) -> Result<Array> {
         if !self.is_continuous_capable() {
             return Err(Error::Unsupported(
-                "decode_logits_per_seq is unavailable for headless or SenseNova Loop Qwen3.5 models"
+                "decode_logits_per_seq is unavailable for headless, SenseNova Loop or Qwen4 models"
                     .into(),
             ));
         }
@@ -3892,7 +4173,7 @@ impl Qwen35Model {
             self.cfg.mrope_section_resolved(),
             compute(),
         )?;
-        let h = self.hidden_from_embeds(&embeds.as_dtype(compute())?, &cos, &sin, cache)?;
+        let h = self.last_hidden_from_embeds(&embeds.as_dtype(compute())?, &cos, &sin, cache)?;
         self.project_last(&h)
     }
 
@@ -3907,6 +4188,9 @@ impl Qwen35Model {
     /// decoder layers (HF indexes by decoder position, not by the vision tap index). Returns
     /// last-position logits `[1, vocab]`. With an empty `deepstack` this equals
     /// [`Self::decode_logits_from_embeds`].
+    ///
+    /// Qwen4 also reads the prompt's token ids: pass them through
+    /// [`VlmDecode::prefill_with_deepstack`](crate::models::VlmDecode::prefill_with_deepstack).
     pub fn decode_logits_from_embeds_with_deepstack(
         &self,
         embeds: &Array,
@@ -3922,14 +4206,22 @@ impl Qwen35Model {
             compute(),
         )?;
         let h0 = embeds.as_dtype(compute())?;
-        let layers = &self.layers;
-        let cache_layers = &mut cache.layers;
+        if self.streams.is_some() {
+            if !deepstack.is_empty() {
+                return Err(Error::Unsupported(
+                    "qwen4: DeepStack features have no defined place in its residual streams"
+                        .into(),
+                ));
+            }
+            let h = self.last_hidden_from_embeds(&h0, &cos, &sin, cache)?;
+            return self.project_last(&h);
+        }
         let h = deepstack_fused_decoder_layers(
             &h0,
             visual_pos_mask,
             deepstack,
             self.cfg.visit_count(),
-            |i, h| layers[self.cfg.physical(i)].forward(h, &cos, &sin, &mut cache_layers[i]),
+            |i, h| self.visit(i, h, &cos, &sin, cache),
         )?;
         self.project_last(&h)
     }
@@ -4059,10 +4351,12 @@ impl Qwen35Model {
                     .into(),
             ));
         }
-        let precision = if cfg.sensenova_loop.is_some() {
-            PrecisionProfile::SenseNovaFrozenHf
-        } else {
-            precision
+        let precision = match &cfg.qwen4 {
+            Some(qwen4) => PrecisionProfile::Qwen4 {
+                gate: qwen4.output_gate,
+            },
+            None if cfg.sensenova_loop.is_some() => PrecisionProfile::SenseNovaFrozenHf,
+            None => precision,
         };
         if cfg.sensenova_loop.is_some() && quant.is_some() {
             return Err(Error::Config(
@@ -4162,7 +4456,19 @@ impl Qwen35Model {
                 )));
             }
         }
-        let norm = norm_w(dp("norm.weight"))?;
+        let (norm, streams) = match &cfg.qwen4 {
+            None => (OutputNorm::Rms(norm_w(dp("norm.weight"))?), None),
+            Some(q) => (
+                OutputNorm::Streams(Box::new(qwen4::StreamMixer::load(
+                    w,
+                    &dp("hyper_connection_mixer"),
+                    q.residual_streams,
+                    false,
+                    precision,
+                )?)),
+                Some(qwen4::Streams::load(w, prefix, q, precision)?),
+            ),
+        };
         let lm_head = if !with_lm_head {
             None
         } else {
@@ -4234,18 +4540,49 @@ impl Qwen35Model {
                     head_dim: cfg.head_dim,
                     scale: (cfg.head_dim as f32).powf(-0.5),
                     eps,
+                    index: cfg
+                        .qwen4
+                        .as_ref()
+                        .map(|q| {
+                            qwen4::SparseIndex::load(
+                                w,
+                                &lp("self_attn.indexer"),
+                                q.sparse_attention,
+                                eps,
+                                precision,
+                            )
+                        })
+                        .transpose()?,
                 })
             };
             let ffn = build_ffn(w, &dp(&format!("layers.{i}.")), &cfg, quant, &proj_q)?;
+            let residual = match &cfg.qwen4 {
+                Some(q) => {
+                    let mixer = |name: &str| {
+                        let streams = q.residual_streams;
+                        qwen4::StreamMixer::load(w, &lp(name), streams, true, precision)
+                            .map(Box::new)
+                    };
+                    Residual::Streams {
+                        attention: mixer("attn_hyper_connection")?,
+                        ffn: mixer("mlp_hyper_connection")?,
+                    }
+                }
+                None => Residual::Normed {
+                    routed: cfg
+                        .sensenova_loop
+                        .filter(|plan| plan.mhc(i))
+                        .map(|_| {
+                            RoutedBlock::load(w, &dp(&format!("layers.{i}")), i, cfg.hidden_size)
+                        })
+                        .transpose()?,
+                    input_ln: norm_w(lp("input_layernorm.weight"))?,
+                    post_ln: norm_w(lp("post_attention_layernorm.weight"))?,
+                },
+            };
             layers.push(DecoderLayer {
-                routed: cfg
-                    .sensenova_loop
-                    .filter(|plan| plan.mhc(i))
-                    .map(|_| RoutedBlock::load(w, &dp(&format!("layers.{i}")), i, cfg.hidden_size))
-                    .transpose()?,
                 precision,
-                input_ln: norm_w(lp("input_layernorm.weight"))?,
-                post_ln: norm_w(lp("post_attention_layernorm.weight"))?,
+                residual,
                 mixer,
                 ffn,
                 eps,
@@ -4260,6 +4597,14 @@ impl Qwen35Model {
         let mut cfg = cfg;
         let mut mtp_fallback = None;
         let mtp = if !with_lm_head || cfg.sensenova_loop.is_some() {
+            cfg.mtp_num_hidden_layers = 0;
+            None
+        } else if cfg.qwen4.is_some() {
+            if cfg.mtp_num_hidden_layers > 0 {
+                mtp_fallback = Some(
+                    "mtp: this runtime does not run Qwen4's multi-token-prediction head yet".into(),
+                );
+            }
             cfg.mtp_num_hidden_layers = 0;
             None
         } else {
@@ -4314,6 +4659,7 @@ impl Qwen35Model {
                 None => quant,
             },
             prism: prism.is_some(),
+            streams,
         };
         Ok(model)
     }
@@ -4537,10 +4883,12 @@ fn build_mtp_predictor(
     let eps = cfg.rms_norm_eps;
     let lp = |s: &str| format!("{prefix}layers.0.{s}");
     let layer = DecoderLayer {
-        routed: None,
         precision: PrecisionProfile::Native,
-        input_ln: norm(lp("input_layernorm.weight"))?,
-        post_ln: norm(lp("post_attention_layernorm.weight"))?,
+        residual: Residual::Normed {
+            input_ln: norm(lp("input_layernorm.weight"))?,
+            post_ln: norm(lp("post_attention_layernorm.weight"))?,
+            routed: None,
+        },
         mixer: Mixer::Attn(Qwen35Attention {
             precision: PrecisionProfile::Native,
             qkv: HorizGroup::from_parts([
@@ -4556,6 +4904,7 @@ fn build_mtp_predictor(
             head_dim: cfg.head_dim,
             scale: (cfg.head_dim as f32).powf(-0.5),
             eps,
+            index: None,
         }),
         ffn: ffn(&format!("{prefix}layers.0."))?,
         eps,
@@ -4800,6 +5149,7 @@ impl crate::models::VlmDecode for Qwen35Model {
 
     fn prefill_with_deepstack(
         &self,
+        input_ids: &[i32],
         embeds: &Array,
         positions: [&[i32]; 3],
         cache: &mut dyn KvCache,
@@ -4814,6 +5164,8 @@ impl crate::models::VlmDecode for Qwen35Model {
             .ok_or_else(|| {
                 Error::Msg("Qwen35Model::prefill_with_deepstack: cache is not a Qwen35Cache".into())
             })?;
+        cache.check_plan(&self.cfg)?;
+        cache.push_tokens(input_ids)?;
         self.decode_logits_from_embeds_with_deepstack(
             embeds,
             positions,

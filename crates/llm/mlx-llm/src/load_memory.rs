@@ -1,5 +1,6 @@
 //! Header-only upper bounds for the actual MLX checkpoint load paths.
 use crate::primitives::projection::QuantSpec;
+use core_llm::qwen4::{is_table_tensor, Qwen4Moe};
 use core_llm::{Error, LoadSpec, Result};
 use serde_json::Value;
 use std::{fs::File, io::Read, path::Path};
@@ -134,7 +135,8 @@ fn adapter_required_bytes(
 pub(crate) struct SnapshotFacts {
     pub(crate) config: Value,
     pub(crate) headers: Vec<Value>,
-    /// Total `*.safetensors` bytes ([`core_llm::checkpoint_payload_bytes`]).
+    /// Total `*.safetensors` bytes ([`core_llm::checkpoint_payload_bytes`]), without a Qwen4 lookup
+    /// table: its rows are read from disk as tokens need them, so loading holds none of it.
     pub(crate) payload: u64,
     /// `tokenizer.json` bytes (0 when absent).
     pub(crate) tokenizer_bytes: u64,
@@ -149,7 +151,16 @@ impl SnapshotFacts {
             File::open(dir.join("config.json")).map_err(|e| Error::Load(e.to_string()))?,
         )
         .map_err(|e| Error::Load(e.to_string()))?;
-        let tokenizer_bytes = match std::fs::metadata(dir.join("tokenizer.json")) {
+        let qwen4 = Qwen4Moe::from_config(&config)
+            .map_err(Error::Unsupported)?
+            .is_some();
+        let tokenizer = dir.join("tokenizer.json");
+        let tokenizer = if qwen4 && !tokenizer.is_file() {
+            dir.join("tokenizer-compat").join("tokenizer.json")
+        } else {
+            tokenizer
+        };
+        let tokenizer_bytes = match std::fs::metadata(tokenizer) {
             Ok(meta) => meta.len(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
             Err(e) => return Err(Error::Load(e.to_string())),
@@ -158,6 +169,7 @@ impl SnapshotFacts {
             .map_err(crate::error::to_core)?
         {
             Some(shards) => shards,
+            None if qwen4 => core_llm::qwen4::weight_shards(dir)?,
             None => safetensors_shards(dir)?,
         };
         let mut payload = 0u64;
@@ -166,7 +178,18 @@ impl SnapshotFacts {
             payload = payload
                 .checked_add(path.metadata()?.len())
                 .ok_or_else(overflow)?;
-            headers.push(read_safetensors_header(path)?);
+            let mut header = read_safetensors_header(path)?;
+            if qwen4 {
+                for tensor in header_tensors(&header)? {
+                    if is_table_tensor(tensor.name) {
+                        payload = payload.checked_sub(tensor.stored).ok_or_else(overflow)?;
+                    }
+                }
+                if let Some(tensors) = header.as_object_mut() {
+                    tensors.retain(|name, _| !is_table_tensor(name));
+                }
+            }
+            headers.push(header);
         }
         let source_load_extra = source_load_extra(&shards, &headers)?;
         Ok(Self {
@@ -182,11 +205,18 @@ impl SnapshotFacts {
     pub(crate) fn required(&self, quant: Option<QuantSpec>) -> Result<u64> {
         let cell = LoadCell::of(&self.config, &self.headers, quant);
         let main = self.main_verified_arrays(&cell)?;
-        let arrays = if cell.is_in(MATERIALIZED_VERIFIED) {
-            let is_qwen35 = matches!(
-                cell.model_type.as_str(),
-                "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe"
-            );
+        // The published Qwen4 checkpoint is 68 GiB beside its lookup table, so the two-copy floor
+        // refuses it on the Macs that hold it. It loads in the Qwen3.5 decoder's materialize-at-load
+        // order, whose bound counts every array of every tier. A source with a codec of its own is
+        // outside that bound here as it is for the other families.
+        let qwen4 =
+            cell.conversion.is_some() && matches!(Qwen4Moe::from_config(&self.config), Ok(Some(_)));
+        let arrays = if qwen4 || cell.is_in(MATERIALIZED_VERIFIED) {
+            let is_qwen35 = qwen4
+                || matches!(
+                    cell.model_type.as_str(),
+                    "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe"
+                );
             let materialized = materialized_bound_for(&self.headers, quant, is_qwen35)?;
             main.map_or(materialized, |main| main.min(materialized))
         } else if let Some(main) = main {
@@ -832,13 +862,20 @@ fn media_tensor(name: &str) -> bool {
 }
 
 /// Dense matrices the decoders read with load-time quantization requested but never quantize:
-/// the MoE router and shared-expert gate, and Qwen3.5's per-head decay / delta-strength inputs.
+/// the MoE router and shared-expert gate, Qwen3.5's per-head decay / delta-strength inputs, and the
+/// small matrices Qwen4 adds (stream mixers, attention index, lookup projections).
 /// (Embeddings and the LM head are excluded by name below; conv kernels by their width.)
-const NEVER_QUANTIZED: [&str; 4] = [
+const NEVER_QUANTIZED: [&str; 10] = [
     ".mlp.gate.weight",
     "shared_expert_gate.weight",
     "linear_attn.in_proj_a.weight",
     "linear_attn.in_proj_b.weight",
+    ".input_mix_weight_down.weight",
+    ".input_mix_weight_up.weight",
+    ".block_inject_weight.weight",
+    ".indexer.index_qk_proj.weight",
+    ".ple.key_proj.weight",
+    ".ple.value_proj.weight",
 ];
 
 /// The packed words + scales + biases a decoder tensor quantizes to at load, if it does: every

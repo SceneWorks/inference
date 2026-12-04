@@ -2841,6 +2841,7 @@ impl crate::models::VlmDecode for CausalLm {
 
     fn prefill_with_deepstack(
         &self,
+        _input_ids: &[i32],
         embeds: &Array,
         positions: [&[i32]; 3],
         cache: &mut dyn KvCache,
