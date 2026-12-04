@@ -2466,9 +2466,12 @@ impl DeltaNetCache {
 
     /// The prefill that the pending captures belong to runs in several forwards, up to position
     /// `end`: each takes the boundaries it passes or stops at and leaves the rest to the next, and
-    /// the captured states stay until a forward past `end`.
+    /// the captured states stay until a forward past `end`. Without a pending capture this does
+    /// nothing, so that the steps of a reply do not keep the prompt's states.
     pub fn capture_across(&mut self, end: i32) {
-        self.capture_end = end;
+        if !self.captures.is_empty() {
+            self.capture_end = end;
+        }
     }
 
     /// Drop any pending [`capture_at`](Self::capture_at) /

@@ -428,7 +428,7 @@ impl StreamState {
 
     pub(super) fn capture_across(&mut self, end: i32) {
         for lookup in &mut self.lookups {
-            lookup.rows.capture_end = end;
+            lookup.rows.capture_across(end);
         }
     }
 
@@ -542,6 +542,12 @@ impl Rows {
     fn capture(&mut self, ranges: impl Iterator<Item = Range<i32>>) {
         let end = self.end();
         self.wanted = ranges.filter(|range| range.end > end).collect();
+    }
+
+    fn capture_across(&mut self, end: i32) {
+        if !self.wanted.is_empty() {
+            self.capture_end = end;
+        }
     }
 
     fn clear_capture(&mut self) {
@@ -928,7 +934,7 @@ impl IndexState {
     }
 
     pub(super) fn capture_across(&mut self, end: i32) {
-        self.tail.capture_end = end;
+        self.tail.capture_across(end);
     }
 
     pub(super) fn clear_capture(&mut self) {
