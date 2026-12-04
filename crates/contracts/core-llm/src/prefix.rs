@@ -611,6 +611,36 @@ pub struct BoundaryCandidates {
     pub prev_message: Option<usize>,
     /// End of conversation / prompt header before the final generation lead-in.
     pub conversation_end: Option<usize>,
+    /// Whether the prompt up to [`conversation_end`](Self::conversation_end) also begins the next
+    /// user turn's. A template that drops the reasoning of past turns then rewrites it.
+    pub conversation_lasts: bool,
+}
+
+/// Whether `messages` render the same once the model has replied and the user has asked again.
+fn conversation_lasts(
+    template: &dyn crate::template::ChatTemplate,
+    messages: &[crate::message::Message],
+    req: &crate::request::TextLlmRequest,
+    date_string: Option<&str>,
+) -> bool {
+    use crate::message::Message;
+    let options = crate::template::RenderOptions {
+        add_generation_prompt: false,
+        enable_thinking: req.enable_thinking_kwarg(),
+        reasoning_effort: req.reasoning_effort,
+        preserve_thinking: req.preserve_thinking,
+        tools: &req.tools,
+        date_string,
+    };
+    let mut next = messages.to_vec();
+    next.extend([Message::assistant("a"), Message::user("a")]);
+    match (
+        template.render_with(messages, &options),
+        template.render_with(&next, &options),
+    ) {
+        (Ok(now), Ok(next)) => next.starts_with(&now),
+        _ => false,
+    }
 }
 
 /// Render `prefix_messages` without a generation prompt and return its token length iff it is
@@ -785,6 +815,8 @@ pub fn resolve_boundary_candidates(
             shared_root,
             prev_message,
             conversation_end,
+            conversation_lasts: conversation_end.is_some()
+                && conversation_lasts(template, messages, req, date_string),
         },
         doc_unaligned,
     )
@@ -1113,6 +1145,10 @@ pub struct PrefixPlannedContext<'a> {
     /// Reuse mode of the request's final `Conversation` snapshot, if one is stored (`AnyPrefix`
     /// supersedes matching unprotected `AnyPrefix` entries at store time).
     pub conversation_reuse: Option<PrefixReuse>,
+    /// [`BoundaryCandidates::conversation_lasts`]: the next turn can resume from the request's
+    /// `Conversation` snapshot, so a [`PrefixReuse::WholeEntry`] one may replace the matched entry
+    /// when the budget does not hold both.
+    pub conversation_lasts: bool,
 }
 
 /// Result of [`PrefixStore::admit_planned`].
@@ -2073,15 +2109,17 @@ impl<S> PrefixStore<S> {
                     // If the remaining protected candidates exceed their combined protected cap,
                     // drop the lowest-priority protected boundary before touching unprotected ones.
                     let drop_prot = !self.combined_protected_cap_ok(&working);
+                    // The end of the conversation is what its next turn resumes from; an earlier
+                    // message only serves an edited one, so it goes first.
+                    let rank = |b: &PlannedBoundary| {
+                        let conversation = b.kind == PrefixKind::Conversation;
+                        (b.protected, conversation, b.kind.priority(), b.position)
+                    };
                     let drop_idx = working
                         .iter()
                         .enumerate()
                         .filter(|(_, (b, _))| !drop_prot || b.protected)
-                        .min_by(|(ia, (a, _)), (ib, (b, _))| {
-                            (a.protected, a.kind.priority(), a.position)
-                                .cmp(&(b.protected, b.kind.priority(), b.position))
-                                .then_with(|| ia.cmp(ib))
-                        })
+                        .min_by_key(|(i, (b, _))| (rank(b), *i))
                         .map(|(i, _)| i)
                         .expect("non-empty working set");
                     working.remove(drop_idx);
@@ -2209,11 +2247,15 @@ impl<S> PrefixStore<S> {
             }
             _ => None,
         };
+        let has_conversation = working
+            .iter()
+            .any(|(b, _)| !b.protected && b.kind == PrefixKind::Conversation);
         let has_any_prefix_conv = ctx.conversation_reuse == Some(PrefixReuse::AnyPrefix)
             && ctx.prompt.is_some()
-            && working
-                .iter()
-                .any(|(b, _)| !b.protected && b.kind == PrefixKind::Conversation);
+            && has_conversation;
+        let extends_hit = ctx.conversation_reuse == Some(PrefixReuse::WholeEntry)
+            && ctx.conversation_lasts
+            && has_conversation;
 
         let mut excluded = vec![false; self.entries.len()];
         let mut order = Vec::new();
@@ -2415,6 +2457,12 @@ impl<S> PrefixStore<S> {
                 if need == 0 {
                     break;
                 }
+                // Nothing but the matched entry is left to make room in the budget. The request
+                // resumes from it and then leaves the conversation's new end, which replaces it
+                // when stored; until then the memory holds both, so it covers no shortfall there.
+                let replaced = keep_pin
+                    .filter(|&i| extends_hit && !self.entries[i].protected && promo_pin != Some(i))
+                    .map_or(0, |i| self.entries[i].bytes);
                 if let Some(idx) =
                     self.pick_unprotected_victim_excluding(&excluded, keep_pin, promo_pin)
                 {
@@ -2423,6 +2471,8 @@ impl<S> PrefixStore<S> {
                     let e = &self.entries[idx];
                     freed_avail = freed_avail.saturating_add(e.bytes);
                     sim_resident -= e.bytes;
+                } else if short == 0 && over_budget <= replaced {
+                    break;
                 } else {
                     let evictable_prot: u64 = self
                         .entries
@@ -2926,6 +2976,7 @@ mod tests {
             shared_root: Some(40),
             prev_message: Some(80), // collides with document -> must keep Document + protected: true
             conversation_end: Some(150),
+            conversation_lasts: false,
         };
         // Inactive policy -> only conversation_end on WholeEntry; empty on AnyPrefix.
         let off_whole = plan_prefix_boundaries(
@@ -3066,6 +3117,7 @@ mod tests {
             shared_root: Some(40),
             prev_message: Some(60),
             conversation_end: Some(80),
+            conversation_lasts: false,
         };
         let capped = plan_prefix_boundaries(
             600,
@@ -3276,6 +3328,7 @@ mod tests {
             shared_root: None,
             prev_message: Some(100),
             conversation_end: None,
+            conversation_lasts: false,
         };
         let plan = plan_prefix_boundaries_with_exact(
             turn2_prompt.len(),
@@ -3315,6 +3368,7 @@ mod tests {
             keep_match: Some(match_idx),
             promote_reused: plan.promote_reused,
             conversation_reuse: Some(PrefixReuse::AnyPrefix),
+            conversation_lasts: false,
         };
         // Full headroom keeps both Document@60 and superseded Conversation@150 without evicting
         // Turn-1 before restore.
@@ -3398,6 +3452,7 @@ mod tests {
                 keep_match: Some(idx),
                 promote_reused: None,
                 conversation_reuse: Some(PrefixReuse::AnyPrefix),
+                conversation_lasts: false,
             },
         );
         assert!(adm.admission.snapshot);
@@ -3419,6 +3474,7 @@ mod tests {
                 keep_match: Some(idx),
                 promote_reused: None,
                 conversation_reuse: Some(PrefixReuse::AnyPrefix),
+                conversation_lasts: false,
             },
         );
         assert!(!no_snap.admission.snapshot);
@@ -3435,12 +3491,78 @@ mod tests {
                 keep_match: Some(idx),
                 promote_reused: None,
                 conversation_reuse: Some(PrefixReuse::AnyPrefix),
+                conversation_lasts: false,
             },
         );
         assert!(!bare_req.admission.snapshot);
         assert_eq!(bare_req.evicted_entries, 1);
         assert_eq!(bare_req.admission.available, 1_100);
         assert!(!store.contains_exact(&[1, 2, 3, 4]));
+    }
+
+    /// A conversation whose state takes more than half the budget keeps its newest end, turn after
+    /// turn: the new end replaces the matched one, and is kept before an earlier message's.
+    #[test]
+    fn admit_planned_replaces_a_matched_whole_entry_over_half_the_budget() {
+        let at = |position, kind| PlannedBoundary {
+            position,
+            kind,
+            protected: false,
+        };
+        let prompt: Vec<i32> = (0..12).collect();
+        let (message, end) = (
+            at(6, PrefixKind::MessageBoundary),
+            at(8, PrefixKind::Conversation),
+        );
+        let planned = [(message, 610), (end, 620)];
+        let admit = |store: &mut PrefixStore<&str>, available, conversation_lasts| {
+            let (idx, reused) = store.peek_match(&prompt, |_| Some(4)).unwrap();
+            assert_eq!(reused, 4);
+            store.admit_planned_with(
+                300,
+                &planned,
+                available,
+                PrefixPlannedContext {
+                    prompt: Some(&prompt),
+                    keep_match: Some(idx),
+                    conversation_reuse: Some(PrefixReuse::WholeEntry),
+                    conversation_lasts,
+                    ..PrefixPlannedContext::default()
+                },
+            )
+        };
+        let store = |protected| {
+            let mut store = PrefixStore::new(1_000);
+            store.insert_with_meta(
+                prompt[..4].to_vec(),
+                PrefixReuse::WholeEntry,
+                600,
+                "first",
+                match protected {
+                    true => PrefixKind::Document,
+                    false => PrefixKind::Conversation,
+                },
+                protected,
+            );
+            store
+        };
+
+        let cold = PrefixStore::<&str>::new(1_000).admit_planned(300, &planned, 10_000);
+        assert_eq!(cold.kept, [end]);
+
+        let mut held = store(false);
+        let admission = admit(&mut held, 920, true);
+        assert_eq!(admission.kept, [end]);
+        assert_eq!(admission.evicted_entries, 0);
+        assert!(held.contains_exact(&prompt[..4]), "restored from first");
+        held.insert(prompt[..8].to_vec(), PrefixReuse::WholeEntry, 620, "second");
+        assert_eq!(held.keys(), [&prompt[..8]]);
+
+        // Until the new end is stored the memory holds both.
+        assert!(!admit(&mut store(false), 919, true).admission.snapshot);
+        // A protected entry stays, and so does one whose successor the next turn cannot resume from.
+        assert!(!admit(&mut store(true), 10_000, true).admission.snapshot);
+        assert!(!admit(&mut store(false), 10_000, false).admission.snapshot);
     }
 
     #[test]

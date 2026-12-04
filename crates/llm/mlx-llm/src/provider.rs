@@ -5823,6 +5823,7 @@ impl LlamaProvider {
                         keep_match,
                         promote_reused: plan.promote_reused,
                         conversation_reuse: Some(reuse_mode),
+                        conversation_lasts: boundary_candidates.conversation_lasts,
                     },
                 )
             };

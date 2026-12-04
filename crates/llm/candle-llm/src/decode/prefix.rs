@@ -1811,6 +1811,7 @@ mod tests {
                 keep_match: Some(match_idx),
                 promote_reused: None,
                 conversation_reuse: Some(PrefixReuse::AnyPrefix),
+                conversation_lasts: false,
             },
         );
         assert!(adm.admission.snapshot);
@@ -2124,6 +2125,7 @@ mod tests {
                 shared_root: None,
                 prev_message: Some(8),
                 conversation_end: None,
+                conversation_lasts: false,
             },
             core_llm::NearTailConfig::default(),
             |pos| pc.contains_exact(&turn2[..pos]),

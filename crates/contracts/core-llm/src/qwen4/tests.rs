@@ -668,6 +668,51 @@ fn a_conversation_prefix_aligns_when_messages_spell_control_tokens() {
     );
 }
 
+/// The end of a tool round begins the next user turn's prompt too, unless past reasoning is dropped.
+#[test]
+fn a_conversation_lasts_while_its_reasoning_is_kept() {
+    let tokenizer = tokenizer();
+    let template = Qwen4ChatTemplate::new(2);
+    let call = ToolCall::new("find", serde_json::Map::new());
+    let mut request = crate::TextLlmRequest::new(
+        vec![
+            Message::user("Find it."),
+            Message::assistant("")
+                .with_thinking("Look it up.")
+                .with_tool_calls(vec![call]),
+            Message::text(Role::Tool, "found"),
+        ],
+        8,
+    );
+    for (preserve_thinking, lasts) in [(None, true), (Some(true), true), (Some(false), false)] {
+        request.preserve_thinking = preserve_thinking;
+        let options = RenderOptions::generation().with_preserve_thinking(preserve_thinking);
+        let segments = template
+            .render_segments(&request.messages, &options)
+            .unwrap();
+        let prompt: Vec<i32> = tokenizer
+            .encode_segments(&segments)
+            .unwrap()
+            .into_iter()
+            .map(|id| id as i32)
+            .collect();
+        let (candidates, _) = crate::resolve_boundary_candidates(
+            &template,
+            &tokenizer,
+            &request.messages,
+            &request,
+            &prompt,
+            crate::PrefixCheckpointPolicy::default(),
+            None,
+        );
+        assert!(candidates.conversation_end.is_some());
+        assert_eq!(
+            candidates.conversation_lasts, lasts,
+            "{preserve_thinking:?}"
+        );
+    }
+}
+
 // ---- replies -----------------------------------------------------------------------------------
 
 #[test]
