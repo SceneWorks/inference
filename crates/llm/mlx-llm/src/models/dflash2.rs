@@ -8,8 +8,9 @@
 //! context, whose roped keys and values each draft layer caches over the 2,048-token window
 //! (E5). A block `[anchor, mask × (block_size - 1)]` — the trained block whatever the depth, cut
 //! short only at the token budget's end — embedded by the target, runs through the draft layers
-//! in **one parallel pass** — the published drafts are non-causal (`is_causal: false`): every
-//! block row attends to the whole block, and to the context rows its window still covers. Each
+//! in **one parallel pass**. In the drafts for Qwen3.8 (`is_causal: false`) every block row attends
+//! to the whole block, in the one for Qwen4 (`is_causal: true`) to the rows up to itself, and the
+//! block is only as long as the depth. Both attend to the context rows the window still covers. Each
 //! layer wraps its attention and its MLP in a **two-tap dynamic convolution**: a grouped causal
 //! convolution over the block whose per-position, per-group taps are a learned base kernel plus a
 //! projection of the row, applied once before the sublayer (`prepare`) and once to its output

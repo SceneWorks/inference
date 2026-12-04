@@ -1190,8 +1190,8 @@ pub struct LlamaProvider {
     /// [`DraftModelProposer`] with its own static cache per request.
     draft: Option<ResidentDraft>,
     /// The resident block draft for `block_draft` speculation (SW-F360, SW-7197), present iff the
-    /// load's named draft is a block draft (its `architectures`) that fits this Qwen3.5/3.8
-    /// target; `block_draft` is advertised exactly then.
+    /// load's named draft is a block draft (its `architectures`) that fits this Qwen3.5/3.8 or
+    /// Qwen4 target; `block_draft` is advertised exactly then.
     block_draft: Option<ResidentBlockDraft>,
     /// What became of the load's named draft (resident, or refused with the reason), reported in
     /// [`TextLlm::load_report`]. `None` when no draft was named.
@@ -1248,7 +1248,7 @@ struct ResidentDraft {
     context: usize,
 }
 
-/// A block draft resident beside its Qwen3.5/3.8 target (SW-F360, SW-7197).
+/// A block draft resident beside its Qwen3.5/3.8 or Qwen4 target (SW-F360, SW-7197).
 struct ResidentBlockDraft {
     model: crate::models::BlockDraft,
     /// Optional draft-only quantized shadow copy of a dense BF16 target's `lm_head` (SW-7353 AC2).

@@ -395,7 +395,7 @@ pub enum BlockDraftHead {
         /// Width of the selector's predecessor/successor codebooks and hidden projection.
         selector_rank: usize,
         /// Whether a block row attends only to the block rows before it (`is_causal`; the
-        /// published drafts are non-causal: every block row sees the whole block).
+        /// published drafts for Qwen3.8 are non-causal: every block row sees the whole block).
         causal: bool,
         /// Factor on the block's input embeddings.
         input_embedding_scale: f32,
