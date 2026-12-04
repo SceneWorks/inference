@@ -514,7 +514,8 @@ mod cuda_impl {
             return Err(msg("gdn_tree: expected CUDA tensor".into()));
         };
         let s = c.as_cuda_slice::<u32>()?;
-        Ok(s.device_ptr(stream).0 + (layout.start_offset() * 4) as u64)
+        let ptr = s.device_ptr(stream).0 + (layout.start_offset() * 4) as u64;
+        Ok(ptr)
     }
 
     fn float_address(
@@ -526,13 +527,18 @@ mod cuda_impl {
             return Err(msg("gdn_tree: expected CUDA tensor".into()));
         };
         let at = layout.start_offset();
-        match x.dtype() {
-            DType::F32 => Ok(c.as_cuda_slice::<f32>()?.device_ptr(stream).0 + (at * 4) as u64),
-            DType::BF16 => {
-                Ok(c.as_cuda_slice::<half::bf16>()?.device_ptr(stream).0 + (at * 2) as u64)
+        let ptr = match x.dtype() {
+            DType::F32 => {
+                let s = c.as_cuda_slice::<f32>()?;
+                s.device_ptr(stream).0 + (at * 4) as u64
             }
-            other => Err(msg(format!("gdn_tree: unexpected dtype {other:?}"))),
-        }
+            DType::BF16 => {
+                let s = c.as_cuda_slice::<half::bf16>()?;
+                s.device_ptr(stream).0 + (at * 2) as u64
+            }
+            other => return Err(msg(format!("gdn_tree: unexpected dtype {other:?}"))),
+        };
+        Ok(ptr)
     }
 
     pub(super) fn conv_silu_into(

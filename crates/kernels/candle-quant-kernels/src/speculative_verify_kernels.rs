@@ -793,7 +793,7 @@ pub fn verify_tree_f32(
 #[cfg(feature = "cuda")]
 mod cuda_impl {
     use super::*;
-    use candle_core::backend::BackendStorage;
+    use candle_core::backend::BackendDevice;
     use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
     use candle_core::op::BackpropOp;
     use candle_core::{CudaStorage, Storage};
