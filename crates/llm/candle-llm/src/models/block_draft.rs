@@ -854,26 +854,59 @@ impl DraftShadowHead {
         device: &Device,
     ) -> Result<Self> {
         let (vocab, hidden) = weight.dims2()?;
+        if vocab == 0 {
+            return Err(Error::Msg("DraftShadowHead: empty vocab weight".into()));
+        }
         let spec = quant_spec(Some(precision)).expect("block draft precision");
         let ggml_dtype = spec.dtype_for_in_dim(hidden);
         let chunk_rows = core_llm::BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS.max(1);
-        let mut all_bytes = Vec::new();
-        for start in (0..vocab).step_by(chunk_rows) {
+        let first_take = vocab.min(chunk_rows);
+        let first_slice = weight
+            .narrow(0, 0, first_take)?
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?;
+        let first_qt = QTensor::quantize(&first_slice, ggml_dtype)?;
+        let first_data = first_qt.data()?;
+        if first_data.len() % first_take != 0 {
+            return Err(Error::Msg(format!(
+                "DraftShadowHead: quantized chunk byte length {} not divisible by {first_take} rows",
+                first_data.len()
+            )));
+        }
+        let row_bytes = first_data.len() / first_take;
+        let total_bytes = vocab.checked_mul(row_bytes).ok_or_else(|| {
+            Error::Msg(format!(
+                "DraftShadowHead: byte length overflow for {vocab} rows of {row_bytes} bytes"
+            ))
+        })?;
+        // Single 8-byte-aligned host buffer: chunks write directly in place without a second
+        // full-sized `Vec<u8>` copy on host RAM.
+        let mut words = vec![0u64; total_bytes.div_ceil(8)];
+        // SAFETY: `words` owns `words.len() * 8 >= total_bytes` initialized bytes and `u8` has
+        // alignment 1; `aligned` does not outlive `words`.
+        let aligned =
+            unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), total_bytes) };
+        aligned[..first_data.len()].copy_from_slice(&first_data);
+        drop(first_qt);
+        drop(first_slice);
+        for start in (first_take..vocab).step_by(chunk_rows) {
             let take = (vocab - start).min(chunk_rows);
             let slice = weight
                 .narrow(0, start, take)?
                 .to_device(&Device::Cpu)?
                 .to_dtype(DType::F32)?;
             let qt = QTensor::quantize(&slice, ggml_dtype)?;
-            all_bytes.extend_from_slice(&qt.data()?);
+            let data = qt.data()?;
+            let expected = take * row_bytes;
+            if data.len() != expected {
+                return Err(Error::Msg(format!(
+                    "DraftShadowHead: quantized chunk byte length {} != expected {expected}",
+                    data.len()
+                )));
+            }
+            let offset = start * row_bytes;
+            aligned[offset..offset + expected].copy_from_slice(&data);
         }
-        let mut words = vec![0u64; all_bytes.len().div_ceil(8)];
-        // SAFETY: `words` owns `words.len() * 8 >= all_bytes.len()` initialized bytes and `u8` has
-        // alignment 1; `aligned` does not outlive `words`.
-        let aligned = unsafe {
-            std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), all_bytes.len())
-        };
-        aligned.copy_from_slice(&all_bytes);
         let qtensor = candle_core::quantized::ggml_file::qtensor_from_ggml(
             ggml_dtype,
             aligned,

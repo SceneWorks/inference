@@ -7686,6 +7686,24 @@ fn draft_shadow_lm_head_is_priced_and_preserves_target_lora_eligibility() {
             cfg.load_bytes(BlockDraftPrecision::Q8) + slack
         );
 
+        // Large-vocab checkpoints (`vocab_size > BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS`) take the
+        // chunked concat path in `build_draft_shadow_lm_head` and must price the concurrent
+        // chunk+concat unified-memory transient.
+        let mut large_cfg_json = draft_cfg_json.clone();
+        large_cfg_json["vocab_size"] = (core_llm::BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS + 128).into();
+        let large_dir = write_tiny_block_draft_dir(&large_cfg_json);
+        let large_cfg = core_llm::BlockDraftConfig::from_json(&large_cfg_json).unwrap();
+        let mut large_spec = LoadSpec::dense(large_dir.path().to_string_lossy());
+        large_spec.draft_lm_head_quantize = Some(Quantize::Q8);
+        assert_eq!(
+            draft_required_bytes(&large_spec).unwrap(),
+            large_cfg.load_bytes_with_shadow_head(
+                BlockDraftPrecision::Q8,
+                Some(BlockDraftPrecision::Q8)
+            ) + large_cfg.shadow_lm_head_resident_bytes(Some(BlockDraftPrecision::Q8))
+                + slack
+        );
+
         let load_spec = LoadSpec::dense(qwen_dir.to_string_lossy())
             .with_draft(draft_dir.path().to_string_lossy())
             .with_draft_lm_head_quantize(Quantize::Q8)

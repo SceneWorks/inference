@@ -1149,7 +1149,17 @@ fn draft_required_bytes(spec: &LoadSpec) -> CoreResult<u64> {
         core_llm::BlockDraftPrecision::from_shadow_head_request(spec.draft_lm_head_quantize)
             .map_err(refused)?;
     let effective_shadow = spec.quantize.is_none().then_some(shadow).flatten();
-    Ok(cfg.load_bytes_with_shadow_head(precision, effective_shadow)
+    // When `vocab_size > BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS`, `build_draft_shadow_lm_head`
+    // materializes per-chunk quantized arrays and concatenates them into the resident shadow head
+    // before dropping the chunks, briefly holding a second copy on unified memory.
+    let chunk_concat_transient = if cfg.vocab_size > core_llm::BLOCK_DRAFT_SHADOW_HEAD_CHUNK_ROWS {
+        cfg.shadow_lm_head_resident_bytes(effective_shadow)
+    } else {
+        0
+    };
+    Ok(cfg
+        .load_bytes_with_shadow_head(precision, effective_shadow)
+        .saturating_add(chunk_concat_transient)
         + crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES)
 }
 

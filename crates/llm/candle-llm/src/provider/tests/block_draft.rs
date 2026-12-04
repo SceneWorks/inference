@@ -760,17 +760,28 @@ fn draft_shadow_lm_head_is_priced_and_preserves_target_lora_eligibility() {
         let dir = draft_dir(&config, true);
         let cfg = core_llm::BlockDraftConfig::from_json(&config).unwrap();
 
-        let estimate_bytes = |target_q: Option<Quantize>, shadow_q: Option<Quantize>| {
+        let estimate = |target_q: Option<Quantize>, shadow_q: Option<Quantize>| {
             let mut s = spec(&dir, None);
             s.quantize = target_q;
             s.draft_lm_head_quantize = shadow_q;
             block_draft_load_estimate(&s, true)
+        };
+        let estimate_bytes = |target_q: Option<Quantize>, shadow_q: Option<Quantize>| {
+            estimate(target_q, shadow_q)
                 .unwrap()
                 .map(|e| e.device_required_bytes.unwrap())
         };
-        let none_bytes = estimate_bytes(None, None).unwrap();
+        let none_est = estimate(None, None).unwrap().unwrap();
+        let q8_est = estimate(None, Some(Quantize::Q8)).unwrap().unwrap();
+        let none_bytes = none_est.device_required_bytes.unwrap();
         let q4_bytes = estimate_bytes(None, Some(Quantize::Q4)).unwrap();
-        let q8_bytes = estimate_bytes(None, Some(Quantize::Q8)).unwrap();
+        let q8_bytes = q8_est.device_required_bytes.unwrap();
+        assert!(
+            q8_est.host_required_bytes
+                >= none_est.host_required_bytes
+                    + cfg.shadow_lm_head_resident_bytes(Some(BlockDraftPrecision::Q8)),
+            "CUDA host estimate must price the aligned quantized shadow head buffer before upload"
+        );
         let table = match format {
             BlockDraftFormat::DSpine => 50 * 8,
             BlockDraftFormat::DFlash2 => 0,

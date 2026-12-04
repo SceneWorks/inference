@@ -1230,9 +1230,22 @@ fn block_draft_load_estimate(
             }
             core_llm::BlockDraftFormat::DFlash2 => device,
         };
-        // A host load holds the draft (and any shadow head) on the host too.
-        let host =
-            window.saturating_mul(3).saturating_add(shadow_staging) + if cuda { 0 } else { device };
+        // A host load holds the draft (and any shadow head) on the host too; on CUDA,
+        // `DraftShadowHead::from_dense_weight` builds one aligned quantized host buffer before
+        // uploading to device.
+        let shadow_host = if cuda {
+            effective_shadow.map_or(0, |p| {
+                cfg.shadow_lm_head_resident_bytes(Some(p))
+                    .saturating_add(ggml_pad(p))
+            })
+        } else {
+            0
+        };
+        let host = window
+            .saturating_mul(3)
+            .saturating_add(shadow_staging)
+            .saturating_add(shadow_host)
+            + if cuda { 0 } else { device };
         let payload = core_llm::checkpoint_payload_bytes(dir)?;
         Ok(LoadMemoryEstimate {
             payload_bytes: payload,
