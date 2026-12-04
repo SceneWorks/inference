@@ -17,11 +17,15 @@ use crate::decode::engine::{
 use crate::decode::{
     generate, BatchRequest, CancelFlag, ContinuousConfig, GenerationConfig, MtpProposer,
 };
+use crate::primitives::gated_delta::with_unfused_prep;
 use crate::primitives::input_ids;
 use crate::primitives::kv_cache::testing::{host, on_cpu};
+use crate::primitives::moe::{MoeRouting, SparseMoe, SwiGlu, SwitchLinear};
+use crate::primitives::nn::rounding;
 use crate::primitives::projection::QuantSpec;
 use crate::primitives::sampler::{shaped_candidates, SamplingParams};
 use crate::provider::qwen4_tests::snapshot_with_budget;
+use core_llm::qwen4::OutputGate;
 
 /// Largest logit difference allowed. The reference's own logits move by up to 1.3e-4 when its
 /// embeddings change by one unit in the last place.
@@ -396,6 +400,296 @@ fn whole_numbers(seed: u32, most: u32, shape: &[i32]) -> Array {
     Array::from_slice(&values, shape)
 }
 
+/// Values from -2 to 2 in steps of 1/64, some of them equal.
+fn varied(seed: u32, shape: &[i32], dtype: Dtype) -> Array {
+    divide(whole_numbers(seed, 128, shape), Array::from_f32(64.0))
+        .unwrap()
+        .as_dtype(dtype)
+        .unwrap()
+}
+
+const MOE_WIDTH: i32 = 64;
+
+/// A block of `experts`, of which a token takes `chosen`, as a checkpoint with a fused bank has it.
+fn tiny_moe(experts: i32, chosen: usize, dtype: Dtype) -> SparseMoe {
+    let (width, inner) = (MOE_WIDTH, 32);
+    let scaled = |seed, shape: &[i32]| {
+        let scale = Array::from_f32(1.0 / (shape[shape.len() - 1] as f32).sqrt());
+        let weight = multiply(varied(seed, shape, Dtype::Float32), scale).unwrap();
+        weight.as_dtype(dtype).unwrap()
+    };
+    let linear =
+        |seed, rows, columns| Projection::load(scaled(seed, &[rows, columns]), None).unwrap();
+    let bank = |seed, rows, columns| {
+        SwitchLinear::load(varied(seed, &[experts, rows, columns], dtype), None).unwrap()
+    };
+    SparseMoe::fused(
+        varied(5, &[experts, width], dtype),
+        bank(6, 2 * inner, width),
+        bank(7, width, inner),
+        SwiGlu {
+            gate: linear(8, inner, width),
+            up: linear(9, inner, width),
+            down: linear(10, width, inner),
+        },
+        Some(varied(11, &[1, width], dtype)),
+        MoeRouting {
+            experts_per_tok: chosen,
+            norm_topk_prob: true,
+            routed_scaling_factor: 1.0,
+        },
+    )
+    .unwrap()
+}
+
+/// No model but Qwen4 asks for a kernel of `decode_kernels`, on any device: some would change its
+/// bf16 outputs. Nothing is computed here.
+#[test]
+fn only_qwen4_asks_for_the_fused_kernels() {
+    let asked = |what: &str, f: &dyn Fn() -> Result<()>| {
+        let before = decode_kernels::testing::asked();
+        f().unwrap_or_else(|e| panic!("{what}: {e}"));
+        decode_kernels::testing::asked() - before
+    };
+    on_cpu(|| {
+        let dtype = Dtype::Bfloat16;
+        let x = varied(1, &[1, 3, 4, 32], dtype);
+        let weight = varied(2, &[32], dtype);
+        let linear = Projection::load(varied(3, &[8, 32], dtype), None).unwrap();
+        let (taps, past) = (varied(4, &[32, 4], dtype), varied(5, &[1, 3, 32], dtype));
+        let tokens = varied(6, &[1, 3, 32], dtype);
+        let qwen4 = PrecisionProfile::Qwen4 {
+            gate: OutputGate::Sigmoid,
+        };
+        for precision in [
+            PrecisionProfile::Native,
+            PrecisionProfile::MossFrozenHf,
+            PrecisionProfile::SenseNovaFrozenHf,
+            qwen4,
+        ] {
+            let parts: [(&str, &dyn Fn() -> Result<()>); 4] = [
+                ("norm", &|| precision.norm(&x, &weight, 1e-6).map(drop)),
+                ("gated norm", &|| {
+                    precision.gated_norm(&x, &weight, &x, 1e-6).map(drop)
+                }),
+                ("projection", &|| {
+                    precision.project(&linear, &tokens).map(drop)
+                }),
+                ("convolution", &|| {
+                    precision.convolve(&tokens, &taps, &past).map(drop)
+                }),
+            ];
+            for (what, part) in parts {
+                let kernels = usize::from(precision == qwen4);
+                assert_eq!(asked(what, part), kernels, "{precision:?}: {what}");
+            }
+        }
+
+        let x = varied(7, &[1, 3, MOE_WIDTH], dtype);
+        let other = tiny_moe(8, 2, dtype);
+        assert_eq!(asked("experts", &|| other.forward(&x).map(drop)), 0);
+        let qwen4 = tiny_moe(8, 2, dtype).for_qwen4();
+        // Routing, two SwiGLUs, joining, and five projections. The bank's SwiGLU asks twice where the
+        // kernel does not run.
+        assert_eq!(asked("experts", &|| qwen4.forward(&x).map(drop)), 10);
+    });
+}
+
+/// Sequences and tokens of each: a decode step, verify steps, a batch of either, and a prompt, whose
+/// tokens are too many for the kernels that only take a few.
+const FORWARDS: [(i32, i32); 6] = [(1, 1), (1, 3), (1, 8), (1, 64), (2, 1), (2, 5)];
+
+/// Each kernel of `decode_kernels` against the operations it replaces, on the GPU and from the same
+/// inputs: at the published widths, and at widths and expert counts that no SIMD group divides.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn metal_fused_kernels_compute_what_the_operations_do() {
+    const HIDDEN: i32 = 2048;
+    const STREAMS: i32 = 4;
+    let precision = PrecisionProfile::Qwen4 {
+        gate: OutputGate::Sigmoid,
+    };
+    let linear = |seed, rows: i32, columns: i32, dtype| {
+        let scale = Array::from_f32(1.0 / (columns as f32).sqrt());
+        let weight = multiply(varied(seed, &[rows, columns], Dtype::Float32), scale).unwrap();
+        Projection::load(weight.as_dtype(dtype).unwrap(), None).unwrap()
+    };
+    // Runs `f` with the kernels, `kernels` of them, and without.
+    let compare = |what: String, dtype, kernels, f: &dyn Fn() -> Result<Vec<Array>>| {
+        let before = decode_kernels::testing::runs();
+        let fused: Vec<_> = f().unwrap().iter().map(host).collect();
+        assert_eq!(
+            decode_kernels::testing::runs() - before,
+            kernels,
+            "{what}: kernels"
+        );
+        let plain = with_unfused_prep(|| f().unwrap().iter().map(host).collect::<Vec<_>>());
+        for (at, (fused, plain)) in fused.iter().zip(&plain).enumerate() {
+            let largest = plain.iter().fold(0f32, |most, v| most.max(v.abs()));
+            let difference = max_difference(fused, plain) / largest;
+            println!("{what}, output {at}, {dtype:?}: {difference:e}");
+            let limit = if dtype == Dtype::Float32 { 1e-5 } else { 8e-3 };
+            assert!(largest > 0.0 && difference < limit, "{what}: {difference}");
+        }
+    };
+    mlx_rs::with_new_default_stream(mlx_rs::Stream::gpu(), || {
+        for dtype in [Dtype::Bfloat16, Dtype::Float32] {
+            let mixer = StreamMixer {
+                streams: STREAMS,
+                norm: add(
+                    varied(1, &[STREAMS * HIDDEN], Dtype::Float32),
+                    Array::from_f32(3.0),
+                )
+                .unwrap(),
+                down: linear(2, 256, STREAMS * HIDDEN, dtype),
+                up: linear(3, STREAMS * HIDDEN, 256, dtype),
+                inject: Some(linear(4, STREAMS, STREAMS * HIDDEN, dtype)),
+            };
+            let moes = [(256, 8), (60, 4)].map(|(experts, chosen)| {
+                let moe = tiny_moe(experts, chosen, dtype).for_qwen4();
+                (experts, moe)
+            });
+            // The layer's dense projections at their published widths, and one that ends in an
+            // unfinished run of columns.
+            for (columns, width) in [(4, 8192), (256, 8192), (8192, 256), (2048, 512), (258, 64)] {
+                let projection = linear(12, columns, width, dtype);
+                for s in [1, 2, 3, 4, 8, 9] {
+                    let x = varied(13, &[1, s, width], dtype);
+                    let what = format!("{columns} of {width}, {s} rows");
+                    let kernels = usize::from((2..=8).contains(&s));
+                    compare(what, dtype, kernels, &|| {
+                        Ok(vec![
+                            projection.forward_with_dense(&x, decode_kernels::linear)?
+                        ])
+                    });
+                }
+            }
+            for (b, s) in FORWARDS {
+                let rows = b * s;
+                let forward = format!("{b} of {s}");
+                // Each dense projection of a few rows is a kernel too.
+                let few = (2..=8).contains(&rows);
+                let dense = |projections| if few { projections } else { 0 };
+                let x = varied(20, &[b, s, STREAMS * HIDDEN], dtype);
+                let normed = varied(21, &[b, s, STREAMS * HIDDEN], dtype);
+                let output = varied(22, &[b, s, HIDDEN], dtype);
+                compare(
+                    format!("streams read, {forward}"),
+                    dtype,
+                    3 + dense(2),
+                    &|| mixer.read(&x, 1e-6).map(|(input, flat)| vec![input, flat]),
+                );
+                compare(
+                    format!("streams written, {forward}"),
+                    dtype,
+                    1 + dense(1),
+                    &|| Ok(vec![mixer.write(&x, &normed, &output)?]),
+                );
+
+                for width in [128, 100] {
+                    let (heads, gate) = (
+                        varied(23, &[b, s, 32, width], Dtype::Float32),
+                        varied(24, &[b, s, 32, width], dtype),
+                    );
+                    let norm = varied(25, &[width], dtype);
+                    let what = format!("norm of {width}, {forward}");
+                    compare(what, dtype, 1, &|| {
+                        let weight = norm.as_dtype(Dtype::Float32)?;
+                        Ok(vec![precision.norm(&gate, &weight, 1e-6)?])
+                    });
+                    for kind in [OutputGate::Sigmoid, OutputGate::Silu] {
+                        let precision = PrecisionProfile::Qwen4 { gate: kind };
+                        let what = format!("gated norm of {width}, {forward}, {kind:?}");
+                        compare(what, dtype, 1, &|| {
+                            Ok(vec![precision.gated_norm(&heads, &norm, &gate, 1e-6)?])
+                        });
+                    }
+                }
+
+                let (weight, past) = (
+                    varied(26, &[8192, 4], dtype),
+                    varied(27, &[b, 3, 8192], dtype),
+                );
+                let tokens = varied(28, &[b, s, 8192], dtype);
+                let kernels = usize::from(b == 1 && s <= 16);
+                compare(format!("convolution, {forward}"), dtype, kernels, &|| {
+                    Ok(vec![precision.convolve(&tokens, &weight, &past)?.0])
+                });
+
+                for (experts, moe) in &moes {
+                    let x = varied(29, &[b, s, MOE_WIDTH], dtype);
+                    let what = format!("{experts} experts, {forward}");
+                    compare(what, dtype, 4 + dense(5), &|| Ok(vec![moe.forward(&x)?]));
+                    // The same experts in the same order, the first of equals first.
+                    let flat = x.reshape(&[rows, MOE_WIDTH]).unwrap();
+                    let chosen = || -> Vec<f32> { host(&moe.route(&flat).unwrap().0) };
+                    assert_eq!(chosen(), with_unfused_prep(chosen));
+                    let tied = zeros_dtype(&[rows, MOE_WIDTH], dtype).unwrap();
+                    let chosen = || -> Vec<f32> { host(&moe.route(&tied).unwrap().0) };
+                    assert_eq!(chosen(), with_unfused_prep(chosen));
+                }
+            }
+        }
+        // Every sigmoid and SiLU is computed in f32 and rounded once. What the kernels do besides is
+        // exact here: they multiply by one or two and add zero.
+        let x = rounding::inputs();
+        let n = x.shape()[1];
+        let ones = |shape: &[i32]| mlx_rs::ops::ones_dtype(shape, x.dtype()).unwrap();
+        let zeros = |shape: &[i32], dtype| zeros_dtype(shape, dtype).unwrap();
+        let rounded_once = |what: &str, got: Result<Option<Array>>, exact: fn(f64) -> f64| {
+            let furthest = rounding::steps(&got.unwrap().unwrap(), &x, exact);
+            println!("{what}: {furthest} bf16 steps");
+            assert!(furthest < 0.51, "{what}: {furthest} steps");
+        };
+        let sigmoid: fn(f64) -> f64 = rounding::sigmoid;
+        let silu: fn(f64) -> f64 = |x| x * rounding::sigmoid(x);
+        let row = ones(&[1, n]);
+        let pairs = concatenate_axis(&[&x, &row], 1).unwrap();
+        rounded_once(
+            "silu_times",
+            decode_kernels::silu_times(&x, Some(&row)),
+            silu,
+        );
+        rounded_once(
+            "silu_times, joined",
+            decode_kernels::silu_times(&pairs, None),
+            silu,
+        );
+        rounded_once("divided_silu", decode_kernels::divided_silu(&x, 1), silu);
+        rounded_once(
+            "mix_streams",
+            decode_kernels::mix_streams(&x, &row, 1),
+            sigmoid,
+        );
+        let column = x.reshape(&[n, 1]).unwrap();
+        rounded_once(
+            "write_streams",
+            decode_kernels::write_streams(&zeros(&[n, 1], x.dtype()), &ones(&[n, 1]), &column),
+            |x| 2.0 * rounding::sigmoid(x),
+        );
+        rounded_once(
+            "join_experts",
+            decode_kernels::join_experts(
+                &zeros(&[n, 1, 1], x.dtype()),
+                &zeros(&[n, 1], Dtype::Float32),
+                &ones(&[n, 1]),
+                &column,
+            ),
+            sigmoid,
+        );
+        for (is_silu, exact) in [(false, sigmoid), (true, silu)] {
+            rounded_once(
+                "rms_norm_gated_f32",
+                decode_kernels::rms_norm_gated_f32(&row, &ones(&[n]), &x, 0.0, is_silu),
+                exact,
+            );
+        }
+        crate::model_inference_device::record_model_inference_device();
+    });
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::metal_fused_kernels_compute_what_the_operations_do");
+}
+
 const HEADS: i32 = 2;
 const HEAD_DIM: i32 = 4;
 
@@ -591,6 +885,69 @@ fn long_sparse_attention_does_not_depend_on_the_piece_size() {
             let difference = max_difference(&piece, &single);
             println!("{groups} groups: {difference}");
             assert!(difference < 1e-4, "{groups} groups: {difference}");
+        }
+    });
+}
+
+/// How many queries of a sparse attention layer gathered their keys and values without being
+/// evaluated yet, and the most at once, on this thread.
+pub(super) mod held {
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<usize> = const { Cell::new(0) };
+        static MOST: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(in super::super) fn add(queries: usize) {
+        NOW.set(NOW.get() + queries);
+        MOST.set(MOST.get().max(NOW.get()));
+    }
+
+    pub(in super::super) fn evaluated() {
+        NOW.set(0);
+    }
+
+    /// The most held while `f` ran.
+    pub(super) fn most(f: impl FnOnce()) -> usize {
+        NOW.set(0);
+        MOST.set(0);
+        f();
+        MOST.get()
+    }
+}
+
+/// A prompt's queries are evaluated before more than 128 of them hold their keys and values, which is
+/// what admission charges a request for. A verify step's are not evaluated apart from the step.
+#[test]
+fn sparse_attention_holds_few_unevaluated_queries() {
+    let (index, sparse) = published_index();
+    let held = |sparse_queries: i32| {
+        let s = (index.budget + 1) * index.group - 1 + sparse_queries;
+        let projected = whole_numbers(5, 4, &[1, s, (HEADS + 1) * HEAD_DIM]);
+        let heads = |seed| whole_numbers(seed, 2, &[1, 2, s, HEAD_DIM]);
+        let (queries, keys, values) = (heads(8), heads(9), heads(10));
+        let rotary = whole_numbers(11, 2, &[1, s, HEAD_DIM]);
+        held::most(|| {
+            index
+                .attend(
+                    &projected,
+                    &queries,
+                    &keys,
+                    &values,
+                    (&rotary, &rotary),
+                    0.5,
+                    &mut IndexState::new(sparse),
+                )
+                .unwrap();
+        })
+    };
+    on_cpu(|| {
+        assert_eq!(held(0), 0);
+        assert_eq!(held(4), 4);
+        for queries in [128, 129, 150, 600] {
+            let most = held(queries);
+            assert!((97..=128).contains(&most), "{queries} queries: {most}");
         }
     });
 }

@@ -570,6 +570,8 @@ def run(output: Path, binary: Path, wait_minutes: float, run_minutes: float) -> 
 
 
 def run_command(output: Path, binary: Path, snapshot: Path) -> list[str]:
+    if read_json(output / "plan.json").get("profile"):
+        return [str(binary), "profile", str(snapshot), str(output / "profile.json")]
     command = [str(binary), "run", str(snapshot), str(output / "scenario.json"), str(output / "record.json")]
     if (output / "reference").is_dir():
         (output / "trace").mkdir()
@@ -578,6 +580,8 @@ def run_command(output: Path, binary: Path, snapshot: Path) -> list[str]:
 
 
 def finish(output: Path, returncode: int) -> bool:
+    if read_json(output / "plan.json").get("profile"):
+        return returncode == 0
     if returncode != 0 and not (output / "record.json").is_file():
         return False
     return summarize(output) and returncode == 0

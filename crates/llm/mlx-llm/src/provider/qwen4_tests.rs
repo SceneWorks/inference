@@ -1051,6 +1051,66 @@ fn speculative_requests_give_the_plain_reply() {
     });
 }
 
+/// Timing the parts of a decode step changes no token, and covers the whole step.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_profiled_request_replies_as_an_unprofiled_one() {
+    use crate::decode::step_profile::{finish, start, GpuWork, StepTiming};
+    fp32_on_cpu(|| {
+        let dir = snapshot_with_budget(12, true);
+        let provider = load(dir.path());
+        let request = text_request("abcabcabcabcabcabcabcabc");
+        for speculative in [
+            Speculative::Off,
+            Speculative::proposer(SpeculativeProposer::Mtp, 2),
+        ] {
+            let request = asking(&request, speculative);
+            let (_, expected) = run(&provider, &request);
+            for timing in [StepTiming::Host, StepTiming::Device] {
+                start(timing, |_| GpuWork::default());
+                let (_, ids) = run(&provider, &request);
+                let profile = finish();
+                assert_eq!(ids, expected, "{speculative:?}, {timing:?}");
+                let per_step = |name: &str| {
+                    let part = profile.parts.get(name);
+                    part.unwrap_or_else(|| panic!("{name}: {profile:?}")).runs as f64
+                        / profile.steps as f64
+                };
+                assert!(profile.steps > 1, "{profile:?}");
+                for name in [
+                    "streams: read",
+                    "DeltaNet: projections",
+                    "DeltaNet: convolution",
+                    "DeltaNet: preparation",
+                    "DeltaNet: recurrence",
+                    "DeltaNet: output",
+                    "attention: projections and cache",
+                    "attention: index and selected tokens",
+                    "attention: output",
+                    "experts: routing",
+                    "experts: the chosen ones",
+                    "experts: the shared one and the sum",
+                    "streams: write",
+                    "table: read",
+                    "table: rows into the streams",
+                    "output norm",
+                ] {
+                    assert!(per_step(name) >= 1.0, "{name}: {profile:?}");
+                }
+                assert_eq!(
+                    profile.parts.contains_key("draft"),
+                    speculative != Speculative::Off
+                );
+                let timed: std::time::Duration = profile.parts.values().map(|p| p.time).sum();
+                assert!(timed <= profile.wall, "{profile:?}");
+            }
+        }
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::qwen4_tests::a_profiled_request_replies_as_an_unprofiled_one");
+    });
+}
+
 /// A Qwen4 checkpoint drafts for another, and what does not run for Qwen4 leaves the reply as plain
 /// decoding gives it and names itself.
 #[test]

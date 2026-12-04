@@ -8492,7 +8492,7 @@ fn estimate_qwen4_decoder_bytes(
     mtp_width: u32,
     config: &Qwen35Config,
 ) -> Option<u64> {
-    use crate::models::qwen35::qwen4::{PREFILL_TOKENS, SPARSE_EVAL_TILES, SPARSE_TILE};
+    use crate::models::qwen35::qwen4::{PREFILL_TOKENS, SPARSE_EVAL_QUERIES, SPARSE_TILE};
     const F32: u64 = 4;
     let nonnegative = |value: i32| u64::try_from(value).ok();
     let (qwen4, moe) = (config.qwen4.as_ref()?, config.moe.as_ref()?);
@@ -8529,7 +8529,7 @@ fn estimate_qwen4_decoder_bytes(
     let sparse = if groups > budget {
         let scores = checked_product([groups, 2 * index.heads as u64 + 6, F32])?;
         piece
-            .min((SPARSE_TILE * SPARSE_EVAL_TILES) as u64)
+            .min(SPARSE_EVAL_QUERIES as u64)
             .checked_mul(checked_sum([gathered, gathered, scores])?)?
             .checked_add(checked_product([groups, index.head_dim as u64, F32])?)?
     } else {

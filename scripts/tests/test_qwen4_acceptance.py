@@ -220,7 +220,8 @@ class MlxTests(unittest.TestCase):
                     mock.patch.object(acceptance, "snapshot_bytes", return_value=RUN), \
                     mock.patch.dict("os.environ", clear=True), mock.patch("sys.stdout"):
                 passed = acceptance.run_mlx(output, Path("binary"), 90)
-            return passed, commands[0], acceptance.read_json(output / "summary.json")
+            summary = output / "summary.json"
+            return passed, commands[0], acceptance.read_json(summary) if summary.is_file() else None
 
     def test_the_run_is_guarded_at_the_weights_plus_twenty_gib_or_the_requested_cap(self):
         passed, command, summary = self.run_mlx({})
@@ -233,9 +234,17 @@ class MlxTests(unittest.TestCase):
             with self.assertRaises(acceptance.RequestError):
                 plan({"memory_cap_gib": cap})
 
+    def test_a_profile_is_guarded_and_has_no_conversations_to_judge(self):
+        passed, command, summary = self.run_mlx({"profile": True})
+        self.assertTrue(passed)
+        self.assertEqual(command[6:8], ["binary", "profile"])
+        self.assertTrue(command[9].endswith("profile.json"))
+        self.assertIsNone(summary)
+
     def test_a_downloaded_reference_is_passed_to_the_binary(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder)
+            acceptance.write_json(output / "plan.json", {})
             self.assertEqual(len(acceptance.run_command(output, Path("binary"), output)), 5)
             (output / "reference").mkdir()
             command = acceptance.run_command(output, Path("binary"), output)
