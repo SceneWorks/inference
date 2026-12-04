@@ -39,6 +39,9 @@ pub struct Weights {
     /// consumed them (sc-24446). Still [`contained`](Weights::contains) — layout probes keep
     /// answering — but no longer readable.
     released: HashSet<String>,
+    /// The snapshot directory a Qwen4 lookup table is read from. The table is far larger than
+    /// memory, so none of its tensors is in `tensors`.
+    pub(crate) lookup_dir: Option<std::path::PathBuf>,
 }
 
 /// What [`Weights::materialize_groups`] did, for the load's tests and probes.
@@ -117,6 +120,7 @@ impl Weights {
             source_reads: Default::default(),
             accessed: RefCell::new(HashSet::new()),
             released: HashSet::new(),
+            lookup_dir: None,
         }
     }
 
@@ -192,6 +196,24 @@ impl Weights {
 
     pub(crate) fn from_shards(shards: Vec<std::path::PathBuf>) -> Result<Self> {
         Self::from_selected_shards(&shards, |_| true)
+    }
+
+    /// Load a Qwen4 snapshot without its lookup table, which
+    /// [`NgramTable`](core_llm::qwen4::NgramTable) reads row by row instead. Files that hold nothing
+    /// else are not opened.
+    pub(crate) fn from_lookup_dir(dir: &Path) -> Result<Self> {
+        let shards = core_llm::qwen4::weight_shards(dir).map_err(|e| Error::Msg(e.to_string()))?;
+        let weights =
+            Self::from_selected_shards(&shards, |key| !core_llm::qwen4::is_table_tensor(key))?;
+        Ok(Self {
+            lookup_dir: Some(dir.to_path_buf()),
+            ..weights
+        })
+    }
+
+    /// The snapshot directory of a Qwen4 model's lookup table.
+    pub(crate) fn lookup_dir(&self) -> Option<&Path> {
+        self.lookup_dir.as_deref()
     }
 
     /// Cooperative-cancel counterpart to [`Self::from_file`].

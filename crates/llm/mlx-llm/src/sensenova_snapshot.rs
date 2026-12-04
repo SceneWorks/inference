@@ -2,6 +2,7 @@
 //! original release; a separately published MTP file is not part of that index.
 use std::path::Path;
 
+use core_llm::qwen4::Qwen4Moe;
 use core_llm::sensenova_loop::{self, SenseNovaLoop, MODEL_REVISION, TARGET_SHARDS};
 use mlx_rs::Dtype;
 use serde_json::{json, Value};
@@ -85,7 +86,10 @@ impl Weights {
     /// shard set and check the native tier before materializing its tensors.
     pub fn from_configured_dir(dir: &Path, config: &Value) -> Result<Self> {
         let Some(tier) = tier(config)? else {
-            return Weights::from_dir(dir);
+            return match Qwen4Moe::from_config(config).map_err(Error::Unsupported)? {
+                Some(_) => Weights::from_lookup_dir(dir),
+                None => Weights::from_dir(dir),
+            };
         };
         sensenova_loop::validate_sidecars(dir).map_err(Error::Config)?;
         let stored = match tier {
