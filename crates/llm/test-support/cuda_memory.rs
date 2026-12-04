@@ -43,26 +43,21 @@ fn idle_pool_bytes() -> Option<u64> {
     Some(reserved.saturating_sub(used))
 }
 
-/// Whether the allocation pool keeps freed memory across synchronizations instead of giving it back
-/// to the driver at each, which is the default.
+/// The most the driver ever reserved for this process's captured graphs, which is beside the
+/// allocation pool.
 #[allow(dead_code)] // one of the files that include this module
-pub fn keep_freed_memory(keep: bool) -> Option<()> {
+pub fn graph_high_water_bytes() -> Option<u64> {
     let context = context()?;
-    if !context.has_async_alloc() {
-        return Some(());
-    }
-    context.bind_to_thread().ok()?;
-    let mut threshold = if keep { u64::MAX } else { 0 };
-    // SAFETY: as in `idle_pool_bytes`; the release threshold is a u64 too.
-    unsafe {
-        let pool = result::device::get_mem_pool(context.cu_device()).ok()?;
-        result::mem_pool::set_attribute(
-            pool,
-            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
-            (&mut threshold as *mut u64).cast(),
+    let mut value = 0_u64;
+    // SAFETY: the device is the live context's, and the attribute is a u64.
+    let status = unsafe {
+        sys::cuDeviceGetGraphMemAttribute(
+            context.cu_device(),
+            sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_RESERVED_MEM_HIGH,
+            (&mut value as *mut u64).cast(),
         )
-        .ok()
-    }
+    };
+    (status == sys::CUresult::CUDA_SUCCESS).then_some(value)
 }
 
 fn context() -> Option<&'static Arc<CudaContext>> {

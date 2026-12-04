@@ -169,31 +169,39 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
 /// Tokens generated per request of [`profile`].
 const PROFILED_TOKENS: u32 = 96;
 
-/// Time the parts of a decode step on one long prompt, plain and with the loaded model's drafts.
-/// Every variant runs the same request: once unprofiled as the model is served, then with each part
-/// timed as the host issues it, then with the device drained around each part. Last, on CUDA, the
-/// request runs as served again while the driver keeps freed memory, which by default it
-/// takes back at every synchronization: once per step, where the host reads the token.
+/// Time the parts of a decode step, plain and with the loaded model's drafts. The first passes repeat
+/// one request, which an earlier one has put in memory: unprofiled as the model is served, then with
+/// each part timed as the host issues it, then with the device drained around each part. The next two
+/// each tell of something else, so a lookup table's rows are read from the disk, as in a first reply.
+/// The last repeat a request of about 34,000 tokens, the context and reply budget of the acceptance
+/// chat: a step at fixed addresses works over all of it.
 fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
     let provider = LlamaProvider::load(spec).map_err(|e| format!("load: {e}"))?;
-    let lines: String = (1..=provider
-        .descriptor()
-        .capabilities
-        .max_context_tokens
-        .min(12_000)
-        / 80)
-        .map(|day| format!("Day {day}: the lamp burned {} hours.\n", day * 7 % 13))
-        .collect();
-    let mut request = TextLlmRequest {
-        sampling: Sampling::greedy(),
-        seed: Some(0),
-        thinking: ThinkingMode::Disabled,
-        ..TextLlmRequest::new(
-            vec![Message::text(
-                Role::User,
-                format!("{lines}\nContinue the log for the next twenty days in the same form."),
-            )],
-            PROFILED_TOKENS,
+    let context = provider.descriptor().capabilities.max_context_tokens;
+    // About 14 tokens each.
+    let log = |days: usize| -> String {
+        (1..=days.min(context / 80))
+            .map(|day| format!("Day {day}: the lamp burned {} hours.\n", day * 7 % 13))
+            .collect()
+    };
+    let (short, long) = (log(150), log(2500));
+    let repeated = "Continue the log for the next twenty days in the same form.";
+    // Another keeper and number per run and pass, so that no earlier reply read these rows.
+    let mut number = std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |t| t.subsec_nanos());
+    let mut unseen = || {
+        number = number.wrapping_mul(48_271).wrapping_add(11) % 999_983;
+        let name: String = (0..4)
+            .map(|at| {
+                [
+                    "ka", "ro", "vel", "shu", "min", "tor", "ey", "dru", "bo", "zan",
+                ][(number / 10u32.pow(at) % 10) as usize]
+            })
+            .collect();
+        format!(
+            "Tell a story about the keeper {name} and what {name} found in crate {number}. Use \
+             unusual words."
         )
     };
     let mut passes = Vec::new();
@@ -201,19 +209,32 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
     let loaded = provider.descriptor().capabilities.proposer(mtp).is_some();
     let drafts = loaded.then_some(Speculative::proposer(mtp, 3));
     for speculative in std::iter::once(Speculative::Off).chain(drafts) {
-        request.speculative = Some(speculative);
-        // The first request compiles kernels.
-        for (pass, timing) in [
-            ("warm-up", None),
-            ("as served", None),
-            ("issue", Some(StepTiming::Issue)),
-            ("device", Some(StepTiming::Device)),
-            #[cfg(feature = "cuda")]
-            ("as served, freed memory kept", None),
+        // The first request compiles kernels, and the first of the long ones reads its prompt.
+        for (pass, log, timing) in [
+            ("warm-up", &short, None),
+            ("as served", &short, None),
+            ("issue", &short, Some(StepTiming::Issue)),
+            ("device", &short, Some(StepTiming::Device)),
+            ("new text, as served", &short, None),
+            ("new text, issue", &short, Some(StepTiming::Issue)),
+            ("long context, warm-up", &long, None),
+            ("long context, as served", &long, None),
+            ("long context, device", &long, Some(StepTiming::Device)),
         ] {
-            #[cfg(feature = "cuda")]
-            cuda_memory::keep_freed_memory(pass.ends_with("kept"))
-                .ok_or("the allocation pool refused its release threshold")?;
+            let question = match pass.starts_with("new text") {
+                true => unseen(),
+                false => repeated.into(),
+            };
+            let request = TextLlmRequest {
+                sampling: Sampling::greedy(),
+                seed: Some(0),
+                thinking: ThinkingMode::Disabled,
+                speculative: Some(speculative),
+                ..TextLlmRequest::new(
+                    vec![Message::text(Role::User, format!("{log}\n{question}"))],
+                    PROFILED_TOKENS,
+                )
+            };
             if let Some(timing) = timing {
                 step_profile::start(timing);
             }
@@ -240,8 +261,13 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
                     println!("  {:8.2} ms {runs:6} runs  {name}", per_step(*time));
                 }
             }
+            #[cfg(feature = "cuda")]
+            let graphs = cuda_memory::graph_high_water_bytes();
+            #[cfg(not(feature = "cuda"))]
+            let graphs = None::<u64>;
             passes.push(json!({
                 "speculative": format!("{speculative:?}"),
+                "graph_high_water_bytes": graphs,
                 "pass": pass,
                 "prompt_tokens": reply.usage.prompt_tokens,
                 "generated_tokens": reply.usage.generated_tokens,

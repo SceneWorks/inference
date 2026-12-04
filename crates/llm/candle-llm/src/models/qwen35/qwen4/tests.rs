@@ -1402,6 +1402,13 @@ fn a_published_request_is_priced_by_what_the_decoder_allocates() {
         // A token of the prompt is never charged the experts it would copy in a decode step.
         assert!(priced < copied * prompt as u64 / 50, "{prompt}: {priced}");
     }
+    // The most the replies of acceptance run 47399643783 held over the loaded model, in GiB. Two of
+    // them continued a cached prefix.
+    for (prompt, held) in [(25_950, 1.77), (26_061, 0.86), (26_229, 1.46)] {
+        let priced = price(prompt, 8_192) as f64 / gib(1) as f64;
+        println!("{prompt}: priced {priced:.2} GiB, held {held}");
+        assert!(priced > held, "{prompt}: {priced}");
+    }
     // Linear once a prompt fills whole pieces, up to the rounding of the tie-break buffers.
     let step =
         |from: usize, to: usize| (price(to, 256) - price(from, 256)) as f64 / (to - from) as f64;
