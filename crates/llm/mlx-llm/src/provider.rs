@@ -68,6 +68,8 @@ use mlx_rs::{Array, Dtype};
 
 #[cfg(feature = "model-inference-proof")]
 mod sensenova_proof;
+mod sequence_logits;
+pub use sequence_logits::SequenceInputs;
 
 /// The registry id of this provider.
 pub const PROVIDER_ID: &str = "mlx-llama";

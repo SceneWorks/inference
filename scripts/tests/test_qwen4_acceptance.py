@@ -219,6 +219,15 @@ class MlxTests(unittest.TestCase):
             with self.assertRaises(acceptance.RequestError):
                 plan({"memory_cap_gib": cap})
 
+    def test_a_downloaded_reference_is_passed_to_the_binary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            self.assertEqual(len(acceptance.run_command(output, Path("binary"), output)), 5)
+            (output / "reference").mkdir()
+            command = acceptance.run_command(output, Path("binary"), output)
+            self.assertEqual(command[5:], [str(output / "reference"), str(output / "trace")])
+            self.assertTrue((output / "trace").is_dir())
+
     def test_a_process_that_held_the_table_fails(self):
         passed, _, _ = self.run_mlx({}, f"GUARD_SUMMARY exit=0 max_process_lifetime_max_bytes={SHARDS}")
         self.assertFalse(passed)
@@ -259,7 +268,9 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(failed, [])
         self.assertTrue(result["same_tokens"])
         self.assertEqual([row["positions"] for row in result["regions"].values()], [2, 2, 1, 4])
-        self.assertIn("all 3 greedy tokens", "\n".join(acceptance.reference_markdown(result)))
+        text = "\n".join(acceptance.reference_markdown(result))
+        self.assertIn("all 3 greedy tokens", text)
+        self.assertIn("Allowed: 0.5000", text)  # the reference's eager logits are 0.125 higher
 
     def test_a_failure_names_the_first_stage_that_differs(self):
         _, failed = self.compare(pixels=(0.5, -0.4))

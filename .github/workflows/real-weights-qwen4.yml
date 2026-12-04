@@ -128,6 +128,9 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.profile == 'qwen4-mlx'
     runs-on: [self-hosted, macOS, ARM64, rw-llm]
     timeout-minutes: 360
+    permissions:
+      actions: read # the reference artifact of an earlier run
+      contents: read
     env:
       QWEN4_REQUEST: ${{ inputs.qwen4_request }}
       MODEL_PROOF_HUB_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
@@ -139,9 +142,19 @@ jobs:
         continue-on-error: true
         run: scripts/ci/report_runner_disk_headroom.sh MODEL_PROOF_HUB_ROOT
       - name: Validate the request and initialize the evidence directory
+        id: plan
         run: source scripts/ci/real-weights/mlx-qwen4/validate-the-request-and-initialize-the-evidence-directory.sh
       - name: Stage the pinned Hub snapshot
         run: source scripts/ci/real-weights/mlx-qwen4/stage-the-pinned-hub-snapshot.sh
+      - name: Fetch the transformers reference the request names
+        if: steps.plan.outputs.reference_run != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: qwen4-reference
+          path: ${{ runner.temp }}/qwen4-${{ github.run_id }}-${{ github.run_attempt }}/reference
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.plan.outputs.reference_run }}
+          github-token: ${{ github.token }}
       - name: Build, play the conversations and check the record
         run: source scripts/ci/real-weights/mlx-qwen4/build-and-run.sh
       - name: Keep the Qwen4 acceptance record

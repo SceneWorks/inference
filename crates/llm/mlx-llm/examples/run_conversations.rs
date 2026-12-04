@@ -3,11 +3,14 @@
 //! [`core_llm_testkit::conversations`].
 //!
 //! ```text
-//! scripts/ci/mlx_tree_guard.py <cap GiB> <seconds> -- run_conversations run <snapshot> <scenario.json> <record.json>
+//! scripts/ci/mlx_tree_guard.py <cap GiB> <seconds> -- run_conversations run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>]
 //! ```
+//!
+//! With a reference directory, it also writes the files that compare the model with it
+//! ([`core_llm_testkit::run_reference_sequence`]).
 
 use core_llm::{LoadSpec, TextLlm};
-use core_llm_testkit::BenchMemory;
+use core_llm_testkit::{run_reference_sequence, BenchMemory, SequenceTrace};
 use mlx_llm::LlamaProvider;
 use mlx_rs::memory;
 use serde_json::{json, Map};
@@ -15,11 +18,14 @@ use std::time::Instant;
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let ["run", snapshot, scenario, record] =
-        args.iter().map(String::as_str).collect::<Vec<_>>()[..]
-    else {
-        return Err("usage: run_conversations run <snapshot> <scenario.json> <record.json>".into());
-    };
+    let (snapshot, scenario, record, compare) =
+        match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["run", snapshot, scenario, record] => (snapshot, scenario, record, None),
+            ["run", snapshot, scenario, record, reference, output] => {
+                (snapshot, scenario, record, Some((reference, output)))
+            }
+            _ => return Err("usage: run_conversations run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>]".into()),
+        };
     let used = || Some(memory::get_active_memory() as u64);
     let reset = || memory::reset_peak_memory();
     let peak = || Some(memory::get_peak_memory() as u64);
@@ -51,5 +57,23 @@ fn main() -> Result<(), String> {
         Some(&memory),
     )?;
     println!("wrote {record}");
-    Ok(())
+    let Some((reference, output)) = compare else {
+        return Ok(());
+    };
+    run_reference_sequence(
+        &|request, continuation, on_row| {
+            let inputs = provider
+                .sequence_logits(request, continuation, on_row)
+                .map_err(|e| format!("sequence_logits: {e}"))?;
+            Ok(SequenceTrace {
+                ids: inputs.ids,
+                positions: inputs.positions,
+                pixels: inputs.pixels,
+                image_features: inputs.image_features,
+            })
+        },
+        scenario.as_ref(),
+        reference.as_ref(),
+        output.as_ref(),
+    )
 }
