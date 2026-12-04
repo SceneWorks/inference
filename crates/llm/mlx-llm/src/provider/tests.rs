@@ -7476,9 +7476,13 @@ fn auto_block_draft_decision_is_keyed_on_the_resident_draft_and_target() {
         let provider = qwen35_provider_with_block_draft(format);
         assert!(!provider.model.is_quantized(), "the tiny target is dense");
         assert_eq!(provider.auto_block_draft_key(), Some((format, R::Dense)));
-        let recorded =
-            core_llm::auto_block_draft_decision(core_llm::DecodeBackend::Mlx, format, "bf16")
-                .expect("bf16 entry recorded cleanly in AUTO_BLOCK_DRAFT_DECISIONS");
+        let recorded = core_llm::auto_block_draft_decision(
+            core_llm::DecodeBackend::Mlx,
+            core_llm::BlockDraftFamily::Qwen35,
+            format,
+            "bf16",
+        )
+        .expect("bf16 entry recorded cleanly in AUTO_BLOCK_DRAFT_DECISIONS");
         assert!(!recorded.prefer, "live real-weight BF16 bench pending");
         assert_eq!(provider.auto_prefers_block_draft(), recorded.prefer);
     }

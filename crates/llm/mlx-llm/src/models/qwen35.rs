@@ -2097,10 +2097,25 @@ impl DecoderLayer {
         sin: &Array,
         cache: &mut Qwen35LayerCache,
     ) -> Result<Array> {
-        self.around(x, |x| match (&self.mixer, cache) {
-            (Mixer::Delta(d), Qwen35LayerCache::Delta(c)) => d.forward(x, c),
-            (Mixer::Attn(a), Qwen35LayerCache::Attn(c)) => a.forward(x, cos, sin, c),
-            _ => Err(Error::Msg("qwen3_5: cache/mixer type mismatch".into())),
+        self.forward_tapped(x, cos, sin, cache, &mut None)
+    }
+
+    /// [`Self::forward`] that keeps what its attention or DeltaNet read in `read`.
+    fn forward_tapped(
+        &self,
+        x: &Array,
+        cos: &Array,
+        sin: &Array,
+        cache: &mut Qwen35LayerCache,
+        read: &mut Option<Array>,
+    ) -> Result<Array> {
+        self.around(x, |x| {
+            *read = Some(x.clone());
+            match (&self.mixer, cache) {
+                (Mixer::Delta(d), Qwen35LayerCache::Delta(c)) => d.forward(x, c),
+                (Mixer::Attn(a), Qwen35LayerCache::Attn(c)) => a.forward(x, cos, sin, c),
+                _ => Err(Error::Msg("qwen3_5: cache/mixer type mismatch".into())),
+            }
         })
     }
 
@@ -2677,7 +2692,7 @@ impl Qwen35Cache {
 
     /// Compute everything the cache holds and `rows`, so a long prompt's next piece starts from
     /// finished arrays.
-    fn materialize(&self, rows: Option<&Array>) -> Result<()> {
+    fn materialize<'a>(&'a self, rows: impl IntoIterator<Item = &'a Array>) -> Result<()> {
         let mut out = self.stream_arrays();
         out.extend(rows);
         self.push_live_delta_arrays(&mut out);
@@ -3396,12 +3411,25 @@ impl Qwen35Model {
         sin: &Array,
         cache: &mut Qwen35Cache,
     ) -> Result<Array> {
+        self.visit_tapped(visit, x, cos, sin, cache, &mut None)
+    }
+
+    /// [`Self::visit`] that keeps what the layer's attention or DeltaNet read in `read`.
+    fn visit_tapped(
+        &self,
+        visit: usize,
+        x: &Array,
+        cos: &Array,
+        sin: &Array,
+        cache: &mut Qwen35Cache,
+        read: &mut Option<Array>,
+    ) -> Result<Array> {
         let layer = &self.layers[self.cfg.physical(visit)];
         let (Some(streams), Some(state)) = (&self.streams, &mut cache.streams) else {
-            return layer.forward(x, cos, sin, &mut cache.layers[visit]);
+            return layer.forward_tapped(x, cos, sin, &mut cache.layers[visit], read);
         };
         let x = streams.enter_layer(visit, x, &mut [state], self.eps)?;
-        let h = layer.forward(&x, cos, sin, &mut cache.layers[visit])?;
+        let h = layer.forward_tapped(&x, cos, sin, &mut cache.layers[visit], read)?;
         if visit + 1 == self.layers.len() {
             // Nothing reads an index key before the context outgrows the budget. Started here, its
             // graph does not pile up over the tokens until then.
@@ -3819,9 +3847,9 @@ impl Qwen35Model {
         Ok(logits.reshape(&[logits.shape()[0], self.cfg.vocab_size])?)
     }
 
-    /// The decoder over `input_ids` with **hidden-state taps** (SW-F360 E2): the residual-stream
-    /// output of each decoder layer in `layers` (0-based, in order), concatenated on the feature
-    /// axis — `[B, rows, layers.len() · hidden]` — beside the logits (`all`: every position,
+    /// The decoder over `input_ids` with **hidden-state taps** (SW-F360 E2): the rows of each
+    /// decoder layer in `layers` (0-based, in order) that a block draft reads
+    /// ([`core_llm::BlockDraftFamily`]), concatenated on the feature axis — `[B, rows, layers.len() · hidden]` — beside the logits (`all`: every position,
     /// else the last, as [`Self::forward`] / [`Self::decode_logits`]). `keep` caps the tapped rows
     /// at the **last** `keep` positions (a block draft's context window, E5), so a long prefill
     /// never holds every prompt row's taps.
@@ -3834,9 +3862,11 @@ impl Qwen35Model {
         keep: Option<usize>,
         all: bool,
     ) -> Result<(Array, Array)> {
+        self.push_tokens(input_ids, cache)?;
         let h0 = self.embed_tokens.forward(input_ids)?.as_dtype(compute())?;
         let (cos, sin) = self.rope.cos_sin(h0.shape()[1], offset, compute())?;
-        let (tapped, h) = self.tapped_layers(h0, &cos, &sin, cache, layers, keep, |_, h| Ok(h))?;
+        let (tapped, h) =
+            self.tapped_layers(h0, &cos, &sin, cache, layers, keep, all, |_, h| Ok(h))?;
         let logits = if all {
             self.project(&h)?
         } else {
@@ -3852,10 +3882,12 @@ impl Qwen35Model {
     /// ([`Self::prefill_hidden_and_last_logits_from_embeds_with_deepstack`]) runs them. Returns
     /// the tapped rows of [`Self::forward_tapped`] — image positions included, the last `keep` of
     /// them — and the last position's logits `[1, vocab]`. A layer's tap is the residual stream
-    /// the next layer reads, so a DeepStack layer's tap carries its fused features.
+    /// the next layer reads, so a DeepStack layer's tap carries its fused features. `input_ids` are
+    /// the tokens of `embeds`, which Qwen4's lookup reads.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prefill_tapped_from_embeds_with_deepstack(
         &self,
+        input_ids: &[i32],
         embeds: &Array,
         positions: [&[i32]; 3],
         cache: &mut Qwen35Cache,
@@ -3864,31 +3896,36 @@ impl Qwen35Model {
         layers: &[usize],
         keep: Option<usize>,
     ) -> Result<(Array, Array)> {
+        cache.check_plan(&self.cfg)?;
+        cache.push_tokens(input_ids)?;
         let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
             positions,
             self.cfg.mrope_section_resolved(),
             compute(),
         )?;
         let h0 = embeds.as_dtype(compute())?;
-        let (tapped, h) =
-            self.tapped_layers(
-                h0,
-                &cos,
-                &sin,
-                cache,
-                layers,
-                keep,
-                |i, h| match deepstack.get(i) {
-                    Some(feature) => deepstack::add_visual_features(&h, visual_pos_mask, feature),
-                    None => Ok(h),
-                },
-            )?;
+        let (tapped, h) = self.tapped_layers(
+            h0,
+            &cos,
+            &sin,
+            cache,
+            layers,
+            keep,
+            false,
+            |i, h| match deepstack.get(i) {
+                Some(feature) => deepstack::add_visual_features(&h, visual_pos_mask, feature),
+                None => Ok(h),
+            },
+        )?;
         Ok((tapped, self.project_last(&h)?))
     }
 
     /// Run every decoder layer over `h0` roped by (`cos`, `sin`), `fuse` applied after each layer
-    /// (its index, its output), keeping the outputs of `layers` — their last `keep` rows —
-    /// concatenated on the feature axis. Returns the taps and the last layer's (fused) output.
+    /// (its index, its output), keeping the rows of `layers` that a block draft reads — their last
+    /// `keep` rows — concatenated on the feature axis. Returns the taps and the last layer's
+    /// (fused) output. Qwen4 runs a long prompt in pieces as
+    /// [`prefill_from_embeds`](Self::prefill_from_embeds) does, and unless `all` returns the output
+    /// of the last one only.
     #[allow(clippy::too_many_arguments)]
     fn tapped_layers(
         &self,
@@ -3898,33 +3935,66 @@ impl Qwen35Model {
         cache: &mut Qwen35Cache,
         layers: &[usize],
         keep: Option<usize>,
+        all: bool,
         mut fuse: impl FnMut(usize, Array) -> Result<Array>,
     ) -> Result<(Array, Array)> {
-        self.refuse_streams("a block draft")?;
         cache.check_plan(&self.cfg)?;
         let s = h0.shape()[1];
         let rows = keep.map_or(s, |k| i32::try_from(k).unwrap_or(i32::MAX).min(s));
-        let mut taps: Vec<Option<Array>> = vec![None; layers.len()];
-        let mut h = h0;
-        for i in 0..self.cfg.visit_count() {
-            h = fuse(i, self.visit(i, &h, cos, sin, cache)?)?;
-            for (tap, _) in taps.iter_mut().zip(layers).filter(|(_, &l)| l == i) {
-                *tap = Some(if rows < s {
-                    let idx = Array::arange::<i32, i32>(s - rows, s, None)?;
-                    h.take_axis(&idx, 1)?
-                } else {
-                    h.clone()
-                });
-            }
+        let mut pieces = vec![0..s];
+        if self.streams.is_some() && s > qwen4::PREFILL_TOKENS {
+            cache.capture_across(cache.offset() + s);
+            pieces = qwen4::prefill_pieces(s).collect();
         }
-        let taps: Vec<Array> = taps.into_iter().collect::<Option<_>>().ok_or_else(|| {
-            Error::Config(format!(
-                "qwen3_5: tapped layers {layers:?} outside the {}-layer decoder",
-                self.layers.len()
-            ))
-        })?;
-        let refs: Vec<&Array> = taps.iter().collect();
-        Ok((concatenate_axis(&refs, 2)?, h))
+        let (mut tapped, mut out) = (Vec::new(), Vec::new());
+        for piece in pieces {
+            let part = |a: &Array| qwen4::prefill_piece(a, &piece);
+            let (cos, sin, mut h) = (part(cos)?, part(sin)?, part(&h0)?);
+            // The first of this piece's rows to keep.
+            let first = (s - rows).clamp(piece.start, piece.end) - piece.start;
+            let n = piece.end - piece.start;
+            let mut taps: Vec<Option<Array>> = vec![None; layers.len()];
+            for i in 0..self.cfg.visit_count() {
+                let mut read = None;
+                h = fuse(i, self.visit_tapped(i, &h, &cos, &sin, cache, &mut read)?)?;
+                // Qwen4's rows of a layer are what the next one reads of its streams.
+                let (layer, x) = match self.streams {
+                    Some(_) => (i.checked_sub(1), read.as_ref().unwrap_or(&h)),
+                    None => (Some(i), &h),
+                };
+                for (tap, _) in taps
+                    .iter_mut()
+                    .zip(layers)
+                    .filter(|(_, &l)| Some(l) == layer)
+                {
+                    *tap = Some(if first > 0 {
+                        let idx = Array::arange::<i32, i32>(first, n, None)?;
+                        x.take_axis(&idx, 1)?
+                    } else {
+                        x.clone()
+                    });
+                }
+            }
+            let taps: Vec<Array> = taps.into_iter().collect::<Option<_>>().ok_or_else(|| {
+                Error::Config(format!(
+                    "qwen3_5: tapped layers {layers:?} outside the {}-layer decoder",
+                    self.layers.len()
+                ))
+            })?;
+            if first < n {
+                let refs: Vec<&Array> = taps.iter().collect();
+                tapped.push(concatenate_axis(&refs, 2)?);
+            }
+            if piece.end < s {
+                cache.materialize(tapped.last().into_iter().chain(all.then_some(&h)))?;
+                crate::decode::cancel::check_prefill()?;
+            }
+            if !all {
+                out.clear();
+            }
+            out.push(h);
+        }
+        Ok((qwen4::join(tapped, 1)?, qwen4::join(out, 1)?))
     }
 
     /// Decoder layers (a block draft's `target_layer_ids` must fall inside them).
@@ -4091,7 +4161,8 @@ impl Qwen35Model {
         cache.arm_tree(plan, mask);
         let h0 = self.embed_tokens.forward(input_ids)?.as_dtype(compute())?;
         let (cos, sin) = self.rope.cos_sin_at(positions, compute())?;
-        let (tapped, h) = self.tapped_layers(h0, &cos, &sin, cache, layers, None, |_, h| Ok(h))?;
+        let (tapped, h) =
+            self.tapped_layers(h0, &cos, &sin, cache, layers, None, true, |_, h| Ok(h))?;
         Ok((self.project(&h)?, tapped))
     }
 

@@ -498,6 +498,14 @@ impl Decoder {
         }
     }
 
+    /// How a block draft reads this decoder.
+    fn block_draft_family(&self) -> core_llm::BlockDraftFamily {
+        match self.qwen4() {
+            Some(_) => core_llm::BlockDraftFamily::Qwen4,
+            None => core_llm::BlockDraftFamily::Qwen35,
+        }
+    }
+
     /// What Qwen4 adds to a request of `prompt` + `new` tokens, `0` for every other decoder: the
     /// residual streams beyond the first (the shared estimate prices one as the hidden state) over
     /// the one piece of the prompt that is in the decoder at a time, and the lookup and index state
@@ -2135,16 +2143,10 @@ impl LlamaProvider {
             let refused = |e: core_llm::BlockDraftRefusal| e.to_string();
             let Decoder::Qwen35(target) = &self.model else {
                 return Err(core_llm::BlockDraftRefusal::TargetFamily(
-                    "block drafts read Qwen3.5/3.8 hybrid (qwen3_5) targets only".into(),
+                    "block drafts read Qwen3.5/3.8 hybrid (qwen3_5) and Qwen4 targets only".into(),
                 )
                 .to_string());
             };
-            if target.config().qwen4.is_some() {
-                return Err(core_llm::BlockDraftRefusal::TargetFamily(
-                    "block drafts are not supported on a Qwen4 target yet".into(),
-                )
-                .to_string());
-            }
             // DSpine's refinement scores candidates against the LM head's dense rows; DFlash2's
             // selector reads only the head's logits, which a Prism head computes as any other.
             if target.is_prism() && format == core_llm::BlockDraftFormat::DSpine {
@@ -2162,6 +2164,7 @@ impl LlamaProvider {
             .map_err(refused)?;
             let tcfg = target.config();
             let mismatches = cfg.mismatches(&core_llm::BlockDraftTarget {
+                family: self.model.block_draft_family(),
                 hidden_size: tcfg.hidden_size as usize,
                 num_layers: target.num_layers(),
                 vocab_size: tcfg.vocab_size as usize,
@@ -5251,12 +5254,13 @@ impl LlamaProvider {
     }
 
     /// Whether `auto` runs this provider's resident block draft ahead of MTP (SW-7200): the
-    /// decision recorded for MLX, the draft's format and the target's resident tier.
+    /// decision recorded for MLX, the target's family and resident tier and the draft's format.
     pub(crate) fn auto_prefers_block_draft(&self) -> bool {
         self.auto_block_draft_key()
             .is_some_and(|(format, resident)| {
                 core_llm::auto_prefers_block_draft(
                     core_llm::DecodeBackend::Mlx,
+                    self.model.block_draft_family(),
                     Some(format),
                     resident,
                 )
@@ -7562,12 +7566,15 @@ impl LlamaProvider {
             // window-bounded context and a step's transients — the shared pricing, its
             // activations at the target's priced compute element.
             (SpeculativeRoute::BlockDraft { width }, _) => {
-                self.block_draft.as_ref()?.model.config().request_bytes(
-                    prompt_tokens,
-                    max_new_tokens,
-                    width,
-                    self.model.memory_geometry().element_bytes,
-                )?
+                let cfg = self.block_draft.as_ref()?.model.config();
+                let element = self.model.memory_geometry().element_bytes;
+                // Qwen4 joins the rows of a long prompt's pieces, which copies them.
+                let joined = match self.model.qwen4() {
+                    Some(_) => cfg.prompt_rows_bytes(prompt_tokens, element)?,
+                    None => 0,
+                };
+                cfg.request_bytes(prompt_tokens, max_new_tokens, width, element)?
+                    .checked_add(joined)?
             }
             _ => 0,
         };
@@ -8098,6 +8105,7 @@ impl LlamaProvider {
         }
         let (suffix_embeds, suffix_pos, suffix_mask) = slice_multimodal_suffix(mm, cursor)?;
         let (hidden, logits) = model.prefill_tapped_from_embeds_with_deepstack(
+            &prompt.input_ids[cursor..],
             &suffix_embeds,
             suffix_pos,
             &mut cache,

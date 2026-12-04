@@ -760,6 +760,7 @@ impl ImagePrompt {
         let mut cache = model.new_cache();
         let (taps, logits) = model
             .prefill_tapped_from_embeds_with_deepstack(
+                &self.ids,
                 &self.embeds,
                 self.positions(),
                 &mut cache,
@@ -788,6 +789,7 @@ impl ImagePrompt {
         let mut cache = model.new_cache();
         model
             .prefill_tapped_from_embeds_with_deepstack(
+                &self.ids[..m],
                 &embeds,
                 [&t, &h, &w],
                 &mut cache,
