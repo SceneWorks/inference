@@ -583,7 +583,10 @@ impl SpeculativeTarget for Qwen35Model {
     }
 
     fn tree_unsupported(&self, _: &Qwen35Cache) -> Option<String> {
-        None
+        self.config()
+            .qwen4
+            .as_ref()
+            .map(|_| crate::models::qwen35::QWEN4_TREE_UNSUPPORTED.into())
     }
 
     fn tree_mask_dtype(&self) -> Dtype {
@@ -3774,7 +3777,7 @@ fn last_row(hidden: &Array) -> Result<Array> {
 pub(crate) mod tests;
 
 #[cfg(test)]
-mod tree_tests;
+pub(crate) mod tree_tests;
 
 #[cfg(test)]
 mod adaptive_tests;

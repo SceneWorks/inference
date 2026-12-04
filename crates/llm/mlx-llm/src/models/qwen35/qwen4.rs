@@ -11,11 +11,11 @@ use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::ops::indexing::{TryIndexMutOp, TryIndexOp};
 use mlx_rs::ops::{
     abs, add, argsort_axis, concatenate_axis, divide, ge, matmul, maximum, mean_axis, multiply,
-    r#where, sigmoid, sign, split_sections, sqrt, sum_axis, zeros_dtype,
+    r#where, sigmoid, sign, split, split_sections, sqrt, sum_axis, zeros_dtype,
 };
 use mlx_rs::{Array, Dtype};
 
-use super::{compute, PrecisionProfile};
+use super::{compute, PrecisionProfile, Qwen35Config};
 use crate::error::{Error, Result};
 use crate::primitives::attention::{sdpa, AttnMask};
 use crate::primitives::gated_delta::dilated_causal_depthwise_conv;
@@ -26,7 +26,22 @@ use crate::primitives::Weights;
 
 /// Tokens one forward of a long prompt covers. The streams are `count` times as wide as the hidden
 /// state, so a prompt runs in pieces and only its cache grows with its length.
-pub(super) const PREFILL_TOKENS: i32 = 2048;
+pub(crate) const PREFILL_TOKENS: i32 = 2048;
+
+/// The pieces a prompt of `s` tokens runs in.
+pub(super) fn prefill_pieces(s: i32) -> impl Iterator<Item = Range<i32>> {
+    (0..s)
+        .step_by(PREFILL_TOKENS as usize)
+        .map(move |start| start..(start + PREFILL_TOKENS).min(s))
+}
+
+/// The rows of one of those pieces of `x` `[B, S, ..]`.
+pub(super) fn prefill_piece(x: &Array, piece: &Range<i32>) -> Result<Array> {
+    if *piece == (0..x.shape()[1]) {
+        return Ok(x.clone());
+    }
+    Ok(x.try_index((.., piece.clone(), ..))?)
+}
 
 /// Queries attended together once they select their keys: each brings its own copy of the selected
 /// keys and values, 4 MB per query on `Qwen/Qwen4-35B-A3B`.
@@ -196,19 +211,34 @@ impl Lookup {
         (self.conv.shape()[1] - 1) * self.dilation
     }
 
-    /// The rows `tokens[range]` reads, `[1, S, embed_dim]`. Only those rows leave the disk.
-    fn rows(&self, tokens: &[u32], range: Range<usize>) -> Result<Array> {
-        let mut history = self.hasher.history_after(&tokens[..range.start]);
-        let len = range.len() as i32;
-        let rows = self.hasher.rows(&mut history, &tokens[range]);
+    /// The rows the next `len` tokens of each sequence read, `[B, len, embed_dim]`, in one read of
+    /// the table. Only those rows leave the disk.
+    fn rows(&self, states: &[&mut StreamState], index: usize, len: usize) -> Result<Array> {
+        let mut rows = Vec::new();
+        for state in states {
+            let start = state.lookups[index].rows.end() as usize;
+            let Some(tokens) = state.tokens.get(..start + len) else {
+                return Err(Error::Msg(format!(
+                    "qwen4: the lookup of layer {} needs the token ids up to position {}, and has \
+                     {}",
+                    self.layer,
+                    start + len,
+                    state.tokens.len()
+                )));
+            };
+            let (before, new) = tokens.split_at(start);
+            let mut history = self.hasher.history_after(before);
+            rows.extend(self.hasher.rows(&mut history, new));
+        }
         let values = self
             .table
             .read(&rows)
             .map_err(|e| Error::Msg(e.to_string()))?;
-        Ok(Array::from_slice(&values, &[1, len, self.embed_dim]).as_dtype(compute())?)
+        let shape = [states.len() as i32, len as i32, self.embed_dim];
+        Ok(Array::from_slice(&values, &shape).as_dtype(compute())?)
     }
 
-    fn forward(&self, x: &Array, rows: &Array, past: &mut Rows, eps: f32) -> Result<Array> {
+    fn forward(&self, x: &Array, rows: &Array, pasts: Vec<&mut Rows>, eps: f32) -> Result<Array> {
         let sh = x.shape();
         let (s, hidden) = (sh[1], sh[2] / self.streams);
         let dtype = x.dtype();
@@ -231,22 +261,49 @@ impl Lookup {
 
         // The convolution reads `history` earlier rows, zeros before the first token.
         let normed = stream_norm(&gated, &self.conv_norm, self.streams, eps)?.reshape(sh)?;
-        let (history, start) = (self.history(), past.end());
-        past.push(&normed)?;
-        let window = past.slice((start - history).max(0)..start + s)?;
-        let missing = history - start;
-        let window = if missing > 0 {
-            let zeros = zeros_dtype(&[sh[0], missing, sh[2]], dtype)?;
-            concatenate_axis(&[&zeros, &window], 1)?
-        } else {
-            window
-        };
-        past.keep_from((start + s - history).max(0))?;
+        let history = self.history();
+        let mut windows = Vec::with_capacity(pasts.len());
+        for (normed, past) in per_sequence(&normed)?.iter().zip(pasts) {
+            let start = past.end();
+            past.push(normed)?;
+            let window = past.slice((start - history).max(0)..start + s)?;
+            let missing = history - start;
+            windows.push(if missing > 0 {
+                let zeros = zeros_dtype(&[1, missing, sh[2]], dtype)?;
+                concatenate_axis(&[&zeros, &window], 1)?
+            } else {
+                window
+            });
+            past.keep_from((start + s - history).max(0))?;
+        }
         Ok(add(
             &gated,
-            &dilated_causal_depthwise_conv(&window, &self.conv, self.dilation)?,
+            &dilated_causal_depthwise_conv(&join(windows, 0)?, &self.conv, self.dilation)?,
         )?)
     }
+}
+
+/// Each sequence of a batch on its own.
+pub(super) fn per_sequence(batch: &Array) -> Result<Vec<Array>> {
+    match batch.shape()[0] {
+        1 => Ok(vec![batch.clone()]),
+        sequences => Ok(split(batch, sequences, 0)?),
+    }
+}
+
+/// `parts` as one array, joined along `axis`.
+pub(super) fn join(mut parts: Vec<Array>, axis: i32) -> Result<Array> {
+    if parts.len() == 1 {
+        return Ok(parts.remove(0));
+    }
+    let refs: Vec<&Array> = parts.iter().collect();
+    Ok(concatenate_axis(&refs, axis)?)
+}
+
+/// `x` for every stream.
+pub(super) fn copy_to_streams(x: &Array, count: i32) -> Result<Array> {
+    let copies = vec![x; count as usize];
+    Ok(concatenate_axis(&copies, -1)?)
 }
 
 /// The parts of a Qwen4 decoder outside its layers.
@@ -292,33 +349,34 @@ impl Streams {
     }
 
     /// What layer `layer` reads: `x`, copied to every stream before the first layer and with the
-    /// lookup added before the layers that have one.
+    /// lookup added before the layers that have one. `states` are the batch's sequences in order.
     pub(super) fn enter_layer(
         &self,
         layer: usize,
         x: &Array,
-        state: &mut StreamState,
+        states: &mut [&mut StreamState],
         eps: f32,
     ) -> Result<Array> {
+        if x.shape()[0] as usize != states.len() {
+            return Err(Error::Msg(format!(
+                "qwen4: a batch of {} with the state of {} sequences",
+                x.shape()[0],
+                states.len()
+            )));
+        }
         let mut x = if layer == 0 {
-            let copies = vec![x; self.count as usize];
-            concatenate_axis(&copies, -1)?
+            copy_to_streams(x, self.count)?
         } else {
             x.clone()
         };
-        for (lookup, past) in self.lookups.iter().zip(&mut state.lookups) {
+        for (index, lookup) in self.lookups.iter().enumerate() {
             if lookup.layer == layer {
-                let start = past.rows.end() as usize;
-                let end = start + x.shape()[1] as usize;
-                if x.shape()[0] != 1 || state.tokens.len() < end {
-                    return Err(Error::Msg(format!(
-                        "qwen4: the lookup of layer {layer} needs the token ids of one sequence up \
-                         to position {end}, and has {}",
-                        state.tokens.len()
-                    )));
-                }
-                let rows = lookup.rows(&state.tokens, start..end)?;
-                x = add(&x, &lookup.forward(&x, &rows, &mut past.rows, eps)?)?;
+                let rows = lookup.rows(states, index, x.shape()[1] as usize)?;
+                let pasts = states
+                    .iter_mut()
+                    .map(|state| &mut state.lookups[index].rows)
+                    .collect();
+                x = add(&x, &lookup.forward(&x, &rows, pasts, eps)?)?;
             }
         }
         Ok(x)
@@ -361,6 +419,42 @@ impl StreamState {
         }
     }
 
+    /// Ask the next forwards for what [`at`](Self::at) needs at each of `positions`.
+    pub(super) fn capture(&mut self, positions: &[i32]) {
+        for LookupState { history, rows } in &mut self.lookups {
+            rows.capture(positions.iter().map(|&p| (p - *history).max(0)..p));
+        }
+    }
+
+    pub(super) fn capture_across(&mut self, end: i32) {
+        for lookup in &mut self.lookups {
+            lookup.rows.capture_end = end;
+        }
+    }
+
+    pub(super) fn clear_capture(&mut self) {
+        for lookup in &mut self.lookups {
+            lookup.rows.clear_capture();
+        }
+    }
+
+    /// The state after the first `len` tokens, which [`capture`](Self::capture) asked for.
+    pub(super) fn at(&self, len: i32) -> Result<Self> {
+        Ok(Self {
+            tokens: self.tokens[..len as usize].to_vec(),
+            lookups: self
+                .lookups
+                .iter()
+                .map(|lookup| {
+                    Ok(LookupState {
+                        history: lookup.history,
+                        rows: lookup.rows.captured((len - lookup.history).max(0)..len)?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+        })
+    }
+
     /// Keep what returning to the current position needs, until [`release`](Self::release).
     pub(super) fn hold(&mut self) {
         for lookup in &mut self.lookups {
@@ -395,7 +489,9 @@ impl StreamState {
     }
 
     pub(super) fn push_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
-        out.extend(self.lookups.iter().filter_map(|l| l.rows.rows.as_ref()));
+        for lookup in &self.lookups {
+            lookup.rows.push_arrays(out);
+        }
     }
 }
 
@@ -406,6 +502,12 @@ struct Rows {
     rows: Option<Array>,
     /// A position [`keep_from`](Self::keep_from) does not drop rows past.
     hold: Option<i32>,
+    /// Ranges to copy once their last row is here, for a snapshot of an earlier position.
+    wanted: Vec<Range<i32>>,
+    /// The ranges copied so far. A push past `capture_end` drops them, as in
+    /// [`DeltaNetCache`](crate::primitives::gated_delta::DeltaNetCache::capture_across).
+    copied: Vec<(Range<i32>, Option<Array>)>,
+    capture_end: i32,
 }
 
 impl Rows {
@@ -414,11 +516,57 @@ impl Rows {
     }
 
     fn push(&mut self, rows: &Array) -> Result<()> {
+        if self.end() >= self.capture_end {
+            self.copied.clear();
+        }
         self.rows = Some(match self.rows.take() {
             Some(held) if held.shape()[1] > 0 => concatenate_axis(&[&held, rows], 1)?,
             _ => rows.clone(),
         });
+        let end = self.end();
+        let (here, later) = std::mem::take(&mut self.wanted)
+            .into_iter()
+            .partition(|range| range.end <= end);
+        self.wanted = later;
+        for range in here {
+            let rows = match range.is_empty() {
+                true => None,
+                false => Some(self.slice(range.clone())?),
+            };
+            self.copied.push((range, rows));
+        }
         Ok(())
+    }
+
+    /// Copy each of `ranges` when a later [`push`](Self::push) completes it.
+    fn capture(&mut self, ranges: impl Iterator<Item = Range<i32>>) {
+        let end = self.end();
+        self.wanted = ranges.filter(|range| range.end > end).collect();
+    }
+
+    fn clear_capture(&mut self) {
+        self.wanted.clear();
+        self.copied.clear();
+        self.capture_end = 0;
+    }
+
+    /// The rows as they were when only those up to `range.end` had come and `range` was kept.
+    fn captured(&self, range: Range<i32>) -> Result<Self> {
+        let (_, rows) = self
+            .copied
+            .iter()
+            .find(|(copied, _)| *copied == range)
+            .ok_or_else(|| Error::Msg(format!("qwen4: rows {range:?} were not captured")))?;
+        Ok(Self {
+            start: range.start,
+            rows: rows.clone(),
+            ..Self::default()
+        })
+    }
+
+    fn push_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+        out.extend(&self.rows);
+        out.extend(self.copied.iter().filter_map(|(_, rows)| rows.as_ref()));
     }
 
     /// The rows at `range`, in a buffer of their own: a view would keep the forward's whole input
@@ -520,9 +668,14 @@ impl SparseIndex {
         out.extend([self.query_norm.clone(), self.key_norm.clone()]);
     }
 
+    /// The index queries and keys of an attention layer's input, for [`attend`](Self::attend).
+    pub(super) fn project(&self, x: &Array) -> Result<Array> {
+        self.projection.forward(x)
+    }
+
     /// Attention of `queries` `[1, H, S, hd]` over the cached `keys` and `values`
-    /// `[1, kv, offset + S, hd]`, each query over the tokens it selects. `x` is the attention
-    /// layer's input and (`cos`, `sin`) its rotary tables.
+    /// `[1, kv, offset + S, hd]`, each query over the tokens it selects. `projected` is
+    /// [`project`](Self::project) of the same sequence and (`cos`, `sin`) its rotary tables.
     ///
     /// While the complete groups fit the budget this is ordinary causal attention and runs as such.
     /// Past that, each query gathers its own `budget * group + tail` keys, which needs no mask and
@@ -531,7 +684,7 @@ impl SparseIndex {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn attend(
         &self,
-        x: &Array,
+        projected: &Array,
         queries: &Array,
         keys: &Array,
         values: &Array,
@@ -546,8 +699,7 @@ impl SparseIndex {
             ));
         }
         let offset = keys.shape()[2] - s;
-        let projected = self.projection.forward(x)?;
-        let parts = split_sections(&projected, &[self.heads * self.head_dim], 2)?;
+        let parts = split_sections(projected, &[self.heads * self.head_dim], 2)?;
         self.extend(&parts[1], cos, sin, state)?;
 
         // The query at position `t` has seen `t + 1` tokens. Up to `dense` of them, every complete
@@ -768,6 +920,31 @@ impl IndexState {
         self.tail = Rows::default();
     }
 
+    /// Ask the next forwards for what [`at`](Self::at) needs at each of `positions`.
+    pub(super) fn capture(&mut self, positions: &[i32]) {
+        let group = self.group;
+        self.tail
+            .capture(positions.iter().map(|&p| p / group * group..p));
+    }
+
+    pub(super) fn capture_across(&mut self, end: i32) {
+        self.tail.capture_end = end;
+    }
+
+    pub(super) fn clear_capture(&mut self) {
+        self.tail.clear_capture();
+    }
+
+    /// The state after the first `len` tokens, which [`capture`](Self::capture) asked for.
+    pub(super) fn at(&self, len: i32) -> Result<Self> {
+        let groups = len / self.group;
+        Ok(Self {
+            group: self.group,
+            groups: self.groups.prefix(groups)?,
+            tail: self.tail.captured(groups * self.group..len)?,
+        })
+    }
+
     /// Keep what returning to the current position needs, until [`release`](Self::release).
     pub(super) fn hold(&mut self) {
         self.tail.hold = Some(self.groups.len * self.group);
@@ -792,8 +969,8 @@ impl IndexState {
     }
 
     pub(super) fn push_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
-        out.extend(self.groups.keys.as_ref());
-        out.extend(self.tail.rows.as_ref());
+        out.extend(&self.groups.keys);
+        self.tail.push_arrays(out);
     }
 }
 
@@ -810,6 +987,17 @@ struct GroupKeys {
 }
 
 impl GroupKeys {
+    /// The first `len` keys in a buffer of their own.
+    fn prefix(&self, len: i32) -> Result<Self> {
+        let keys = match &self.keys {
+            Some(keys) if len > 0 => {
+                Some(keys.take_axis(Array::arange::<_, i32>(0, len, None)?, 1)?)
+            }
+            _ => None,
+        };
+        Ok(Self { keys, len })
+    }
+
     fn push(&mut self, new: &Array) -> Result<()> {
         let end = self.len + new.shape()[1];
         let capacity = self.keys.as_ref().map_or(0, |keys| keys.shape()[1]);
@@ -825,6 +1013,84 @@ impl GroupKeys {
         keys.try_index_mut((.., self.len..end, ..), new)?;
         self.len = end;
         Ok(())
+    }
+}
+
+/// An upper bound of the bytes a cache holds for `tokens` positions beside its KV and recurrent
+/// states ([`StreamState`], [`IndexState`]), at `element` bytes an element, when a rollback may
+/// return `keep` positions. `head`: with the MTP head's index.
+pub(super) fn state_bytes(
+    cfg: &Qwen35Config,
+    qwen4: &Qwen4Moe,
+    element: u64,
+    tokens: usize,
+    keep: usize,
+    head: bool,
+) -> Option<u64> {
+    let (index, ngram) = (qwen4.sparse_attention, &qwen4.ngram);
+    let block = GROUP_BLOCK as usize;
+    let groups = (tokens / index.group_size).checked_next_multiple_of(block)?;
+    // A token's row of the tail is its key and the `cos` and `sin` it was rotated by.
+    let tail = index.group_size.checked_add(keep)?;
+    let tail = tail.checked_mul(index.head_dim + 2 * cfg.rotary_dim() as usize)?;
+    let layer = groups.checked_mul(index.head_dim)?.checked_add(tail)?;
+    let layers = (0..cfg.num_layers).filter(|&i| !cfg.is_linear(i)).count() + usize::from(head);
+    let rows = ((ngram.conv_kernel - 1) * ngram.ngram_size).checked_add(keep)?;
+    let lookups = (ngram.layers.len() * cfg.stream_width()).checked_mul(rows)?;
+    let elements = layers.checked_mul(layer)?.checked_add(lookups)?;
+    let ids = tokens.checked_mul(std::mem::size_of::<u32>())?;
+    u64::try_from(elements)
+        .ok()?
+        .checked_mul(element)?
+        .checked_add(ids as u64)
+}
+
+/// What the MTP head has in place of a Qwen3.5 head's `fc` and final norm (the reference's
+/// `MtpLayerHC`): the next token's embedding is added to each of the target's streams, and the
+/// layer's streams are mixed for the LM head. The layer itself is an attention layer with its own
+/// index and no lookup.
+#[derive(Debug)]
+pub(super) struct Head {
+    embedding: Projection,
+    hidden: Projection,
+    embedding_norm: Array,
+    hidden_norm: Array,
+    pub(super) mixer: StreamMixer,
+    precision: PrecisionProfile,
+}
+
+impl Head {
+    pub(super) fn load(
+        w: &Weights,
+        streams: ResidualStreams,
+        precision: PrecisionProfile,
+        projection: &dyn Fn(String) -> Result<Projection>,
+    ) -> Result<Self> {
+        Ok(Self {
+            embedding: projection("mtp.fc_embedding.weight".into())?,
+            hidden: projection("mtp.fc_hidden.weight".into())?,
+            embedding_norm: norm_weight(w, "mtp.pre_fc_norm_embedding", precision)?,
+            hidden_norm: norm_weight(w, "mtp.pre_fc_norm_hidden", precision)?,
+            mixer: StreamMixer::load(w, "mtp.hyper_connection_mixer", streams, false, precision)?,
+            precision,
+        })
+    }
+
+    pub(super) fn push_arrays(&self, out: &mut Vec<Array>) {
+        self.embedding.push_arrays(out);
+        self.hidden.push_arrays(out);
+        out.extend([self.embedding_norm.clone(), self.hidden_norm.clone()]);
+        self.mixer.push_arrays(out);
+    }
+
+    /// The layer's input streams for the tokens `embeds` `[B, S, hidden]`, each the one after the
+    /// token its row of `streams` `[B, S, count * hidden]` belongs to.
+    pub(super) fn fuse(&self, embeds: &Array, streams: &Array, eps: f32) -> Result<Array> {
+        let embeds = self.precision.norm(embeds, &self.embedding_norm, eps)?;
+        let embeds = self.embedding.forward(&embeds)?.expand_dims(-2)?;
+        let rows = stream_norm(streams, &self.hidden_norm, self.mixer.streams, eps)?;
+        let rows = self.hidden.forward(&rows)?;
+        Ok(add(&rows, &embeds)?.reshape(streams.shape())?)
     }
 }
 

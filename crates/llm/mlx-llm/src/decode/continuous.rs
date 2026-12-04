@@ -58,7 +58,7 @@ use core_llm::{
 };
 
 use crate::decode::batch::BatchRequest;
-use crate::decode::cancel::CancelFlag;
+use crate::decode::cancel::{watch_prefill, CancelFlag};
 use crate::decode::prefix::{PagedPrefixCache, PagedPrefixLookup};
 use crate::decode::stream::{
     default_seed, ConstraintMask, FinishReason, GenerationOutput, StreamEvent,
@@ -1132,6 +1132,7 @@ impl<'a> ContinuousDriver<'a> for Qwen35Driver<'_, 'a> {
     ) -> PreparedLane<'a, Qwen35Cache, Array> {
         let slot = self.slots[ri].take().expect("slot admitted once");
         core_llm::report_generation_phase_for(ri, Some(core_llm::GenerationPhase::Prefilling));
+        let _cancel = watch_prefill(&slot.cancel);
         let prefilled = match (slot.prefill)(self.model) {
             Ok(prefilled) => prefilled,
             Err(err) => {

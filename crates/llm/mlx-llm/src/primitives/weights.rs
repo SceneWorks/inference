@@ -568,6 +568,11 @@ impl Weights {
         }
     }
 
+    /// Forget every tensor whose key starts with `prefix`, so that the load reads none of them.
+    pub(crate) fn remove_prefix(&mut self, prefix: &str) {
+        self.tensors.retain(|key, _| !key.starts_with(prefix));
+    }
+
     /// Every stored key **not** yet read — the complement of the access set. A loader-conformance
     /// test constructs a model against a candidate map and asserts this is empty, proving no tensor
     /// was silently ignored.

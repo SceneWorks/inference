@@ -2958,10 +2958,10 @@ fn tiny_prefix_snapshot() -> crate::test_fixture::Fixture {
 
 /// Sets the operational memory override for one scope (the crate's tests run on one thread,
 /// `.cargo/config.toml`, so no other test observes it).
-struct MemoryOverride;
+pub(super) struct MemoryOverride;
 
 impl MemoryOverride {
-    fn set(bytes: u64) -> Self {
+    pub(super) fn set(bytes: u64) -> Self {
         std::env::set_var(core_llm::AVAILABLE_MEMORY_OVERRIDE, bytes.to_string());
         Self
     }
@@ -8163,6 +8163,7 @@ fn qwen35_batch_admission_prices_hybrid_states_and_clamps_to_one() {
         .map(|i| Qwen35BatchSlotGeom {
             admitted_prompt: 256 + i * 192,
             max_new_tokens: 256 + (i as u32 % 3) * 64,
+            qwen4_state: 0,
             single_prefill_workspace: 64 << 20,
         })
         .collect();
@@ -8621,6 +8622,7 @@ fn qwen35_continuous_batch_matches_single_greedy_handles_constraints_stops_cance
     let base_slot = Qwen35BatchSlotGeom {
         admitted_prompt: longest_prompt,
         max_new_tokens: 6,
+        qwen4_state: 0,
         single_prefill_workspace: 0,
     };
     let single_slot_bytes = qwen35_batch_persistent_slot_bytes(batch_geom, base_slot).unwrap();
