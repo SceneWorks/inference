@@ -774,6 +774,39 @@ fn a_head_that_will_not_run_is_neither_loaded_nor_priced() {
     assert!(weights.keys().count() > 100 && !weights.keys().any(is_mtp_tensor));
 }
 
+/// A batch pays for each thing once: for one request it is the request's own price, but for the
+/// blocks its pool rounds the K and V up to.
+#[test]
+fn a_batch_of_one_is_priced_as_its_request() {
+    use super::super::generate::{
+        qwen35_batch_peak_bytes, qwen35_batch_pool_bytes, Qwen35BatchSlotGeom,
+    };
+    let dir = snapshot();
+    let provider = load(dir.path());
+    let Decoder::Qwen35(model) = &provider.model else {
+        panic!("not the hybrid decoder");
+    };
+    let geometry = provider.qwen35_batch_geometry(model).unwrap();
+    for (prompt, new) in [(3_000, 100), (100_000, 8_192)] {
+        let request = DecodeRoute::Reference;
+        let single = provider.request_bytes(request, prompt, new, 77).unwrap();
+        let workspace = provider.qwen35_prefill_workspace(model, geometry, prompt, new, 77);
+        let slot = Qwen35BatchSlotGeom {
+            admitted_prompt: prompt,
+            max_new_tokens: new,
+            single_prefill_workspace: workspace.unwrap(),
+        };
+        let batch = qwen35_batch_peak_bytes(geometry, &[slot], 1).unwrap();
+        let pool = qwen35_batch_pool_bytes(geometry, &[slot], 1).unwrap();
+        let positions = prompt + new as usize;
+        let kv = model.static_kv_bytes(positions) as u64;
+        let index = model.qwen4_state_bytes(positions, 0);
+        // The batch counts the index by the token, so it misses its rounding.
+        let difference = (batch - pool + kv).abs_diff(single);
+        assert!(difference < index / 4, "{difference} of {single}, {index}");
+    }
+}
+
 /// With room for the model and none for its head, the model loads without it and says so. With
 /// less, the load is refused as it is without a head.
 #[test]

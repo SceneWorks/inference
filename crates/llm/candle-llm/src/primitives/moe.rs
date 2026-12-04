@@ -419,6 +419,13 @@ impl ExpertBank {
     /// (grouped; indexed; for a stacked bank on a device, gathered), so admission covers whichever
     /// runs.
     fn step_bytes_per_token(&self, act: DType, slots: usize) -> u64 {
+        self.routed_bytes_per_token(act, slots)
+            .max(self.gathered_bytes_per_token(act, slots))
+    }
+
+    /// The part of [`step_bytes_per_token`](Self::step_bytes_per_token) that copies no expert: the
+    /// grouped dispatch, which is the only one a prefill takes, or the indexed one.
+    fn routed_bytes_per_token(&self, act: DType, slots: usize) -> u64 {
         let e = act.size_in_bytes();
         let (inter, hidden) = self.dims();
         // The grouped dispatch: each routed expert's three projections and SwiGLU on its row.
@@ -441,12 +448,17 @@ impl ExpertBank {
             }
             bytes = bytes.max(indexed);
         }
-        if matches!(self.layout, Layout::Stacked { .. }) && !self.on_cpu() {
-            // A stacked bank on a device may also run gathered (its indexed kernel refused):
-            // `slots` copied expert matrices per projection.
-            bytes = bytes.max(slots * 3 * inter * hidden * e + slots * (3 * inter + hidden) * e);
-        }
         bytes as u64
+    }
+
+    /// The gathered dispatch's bytes per token row: a stacked bank on a device may run it when its
+    /// indexed kernel is refused, and copies `slots` expert matrices per projection.
+    fn gathered_bytes_per_token(&self, act: DType, slots: usize) -> u64 {
+        if !matches!(self.layout, Layout::Stacked { .. }) || self.on_cpu() {
+            return 0;
+        }
+        let (inter, hidden) = self.dims();
+        gathered_bytes_per_token(slots, inter, hidden, act)
     }
 
     /// `(expert FFN width, hidden)`.
@@ -464,6 +476,18 @@ impl ExpertBank {
             Layout::PerExpert(_) => self.indexed.is_err(),
         }
     }
+}
+
+/// Bytes of one token row of the gathered dispatch: its `slots` experts' three matrices, and their
+/// outputs.
+pub(crate) fn gathered_bytes_per_token(
+    slots: usize,
+    inter: usize,
+    hidden: usize,
+    act: DType,
+) -> u64 {
+    let copies = 3 * inter * hidden;
+    (slots * (copies + 3 * inter + hidden) * act.size_in_bytes()) as u64
 }
 
 /// How the router turns probabilities into expert weights.
@@ -605,6 +629,18 @@ impl SparseMoe {
     /// per token on top of the dense step working set.
     pub fn step_bytes_per_token(&self) -> u64 {
         self.bank.step_bytes_per_token(self.dtype, self.top_k())
+    }
+
+    /// The most device bytes the routed experts allocate for a forward of up to `rows` token rows.
+    /// Unlike `rows` times [`step_bytes_per_token`](Self::step_bytes_per_token) this charges the
+    /// gathered dispatch's expert copies only for the [`DEVICE_DISPATCH_MAX_ROWS`] rows that may
+    /// take it.
+    pub(crate) fn forward_bytes(&self, rows: usize) -> u64 {
+        let gathered = self.bank.gathered_bytes_per_token(self.dtype, self.top_k());
+        let routed = self.bank.routed_bytes_per_token(self.dtype, self.top_k());
+        routed
+            .saturating_mul(rows as u64)
+            .max(gathered.saturating_mul(rows.min(DEVICE_DISPATCH_MAX_ROWS) as u64))
     }
 
     /// Route every token on the device: the top-k expert ids `[t, k]` (u32, most probable first)
@@ -1166,6 +1202,7 @@ mod tests {
         let slots = SCALED.experts_per_tok;
         let grouped = (slots * (3 * inter + 2 * h) * 4) as u64;
         assert_eq!(dense.step_bytes_per_token(), grouped);
+        assert_eq!(dense.forward_bytes(100), 100 * grouped);
         let q8 = block(e, h, inter, SCALED, Some(QuantSpec::q8()));
         assert_eq!(q8.step_bytes_per_token(), grouped);
     }
@@ -1609,5 +1646,9 @@ mod cuda_tests {
         let dense = block(&dev, DType::BF16, h, inter, Fmt::Dense);
         let gathered = slots * 3 * inter * h * 2;
         assert!(dense.step_bytes_per_token() as usize >= gathered);
+        // A prefill never takes that dispatch, so it pays for no more copies than a decode step.
+        let decode = dense.forward_bytes(DEVICE_DISPATCH_MAX_ROWS);
+        assert!(decode as usize >= DEVICE_DISPATCH_MAX_ROWS * gathered);
+        assert_eq!(dense.forward_bytes(DEVICE_DISPATCH_MAX_ROWS + 1), decode);
     }
 }

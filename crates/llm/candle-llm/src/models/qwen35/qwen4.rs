@@ -23,6 +23,94 @@ pub(crate) const PREFILL_CHUNK: usize = 4096;
 /// table rows by token id on the host before every forward.
 pub(crate) const HOST_LOOKUP: &str = "qwen4_lookup_table_read_on_host";
 
+/// An upper bound of the device bytes a request allocates when its prompt is `prompt` tokens and it
+/// reaches `positions` positions, drafts included, `keep` of which a step may take back: what it
+/// keeps between steps, and the most it works with at a time. `recurrent` is what its linear layers
+/// hold, `head` whether the MTP head drafts, and `experts` the most the routed experts allocate for
+/// a forward of that many rows. `None` on overflow.
+///
+/// A prompt is in the decoder one [`PREFILL_CHUNK`] at a time, and one tile of
+/// [`EAGER_ATTN_QUERY_CHUNK_SIZE`] queries of one attention layer holds scores at a time, so no
+/// term grows faster than the context.
+pub(crate) fn request_bytes(
+    cfg: &Qwen35Config,
+    qwen4: &Qwen4Moe,
+    dtype: DType,
+    [prompt, positions, keep]: [usize; 3],
+    recurrent: u64,
+    head: bool,
+    experts: impl Fn(usize) -> u64,
+) -> Option<[u64; 2]> {
+    let dim = |n: i32| n.max(0) as u64;
+    let (element, wide) = (dtype.size_in_bytes() as u64, 4);
+    let (hidden, heads) = (dim(cfg.hidden_size), dim(cfg.num_heads));
+    let index = qwen4.sparse_attention;
+    let attention_layers = (0..cfg.num_layers).filter(|&i| !cfg.is_linear(i)).count();
+    let context = positions as u64;
+    let groups = context / index.group_size as u64;
+
+    // Kept between steps. The head has an attention layer of its own with its index, and while the
+    // drafts are verified both as it was before them and as they left it.
+    let layer_kv = context
+        .checked_mul(dim(cfg.num_kv_heads).checked_mul(dim(cfg.head_dim))?)?
+        .checked_mul(2 * element)?;
+    let heads_kept = if head { 2 } else { 0 };
+    let head_index = index_bytes(qwen4, cfg, dtype, positions, 0).checked_mul(heads_kept)?;
+    let kept = layer_kv
+        .checked_mul(attention_layers as u64 + heads_kept)?
+        .checked_add(head_index)?
+        .checked_add(recurrent)?
+        .checked_add(state_bytes(
+            qwen4,
+            cfg,
+            dtype,
+            attention_layers,
+            positions,
+            keep,
+        ))?;
+
+    // One tile. Per token: the scores, the masked scores and the weights of every head, the mask,
+    // and the four f32 rows it is made of. Per group, in f32: the heads' products before and after
+    // the ReLU and their sum, or the dozen rows of `select_groups`, which sorts whole rows of
+    // `SORT_WIDTH`.
+    let per_token = (3 * heads + 1) * element + 4 * wide;
+    let per_group = (2 * index.heads as u64 + 1).max(12) * wide;
+    let tile = context
+        .checked_mul(per_token)?
+        .checked_add((groups + SORT_WIDTH as u64).checked_mul(per_group)?)?
+        .checked_mul(context.min(EAGER_ATTN_QUERY_CHUNK_SIZE as u64))?
+        // One layer's group keys: the ones it adds to, and all of them in f32.
+        .checked_add(groups.checked_mul(2 * index.head_dim as u64 * wide)?)?;
+
+    // One piece: eight f32 rows per stream, which is how the shared estimate prices the one hidden
+    // row per token of the other decoders, and the experts.
+    let rows = prompt.max(keep).min(PREFILL_CHUNK);
+    let piece = (rows as u64)
+        .checked_mul(qwen4.residual_streams.count as u64 * 8 * hidden * wide)?
+        .checked_add(experts(rows))?;
+
+    // The whole prompt: a multimodal one's embeddings before and after the vision rows are put in,
+    // and the final rows of every piece, then joined. The head is warmed from the streams of every
+    // row, which are joined as well, or copied behind the row a reused prefix ended with. And the
+    // logits a step returns.
+    let streams = if head {
+        2 * qwen4.residual_streams.count as u64
+    } else {
+        0
+    };
+    let whole = (prompt as u64)
+        .checked_mul((4 + streams) * hidden * element)?
+        .checked_add((keep as u64 + 1).checked_mul(2 * wide * dim(cfg.vocab_size))?)?;
+
+    // One more layer's K and V, because a layer either copies them out of the cache to multiply by
+    // them, or holds the old ones while its cache grows.
+    let working = layer_kv
+        .checked_add(tile)?
+        .checked_add(piece)?
+        .checked_add(whole)?;
+    Some([kept, working])
+}
+
 pub(super) fn unsupported(what: &str) -> Error {
     Error::Unsupported(format!("Qwen4: {what} is not supported"))
 }

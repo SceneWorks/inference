@@ -3234,6 +3234,44 @@ impl LlamaProvider {
         })
     }
 
+    /// The part of a single request's price that its prefill holds beside what
+    /// [`qwen35_batch_peak_bytes`] counts for every slot. `None` on overflow.
+    pub(super) fn qwen35_prefill_workspace(
+        &self,
+        model: &Qwen35Model,
+        geom: Qwen35BatchGeometry,
+        admitted_prompt: usize,
+        max_new_tokens: u32,
+        vision_workspace: u64,
+    ) -> Option<u64> {
+        if model.config().qwen4.is_some() {
+            // Its price is told apart into what is kept, which the slots and the pool hold, and the
+            // rest. The shared estimate has KV to spare for the pool's rounding; this one has none.
+            let positions = admitted_prompt.checked_add(max_new_tokens as usize)?;
+            let keep = crate::models::qwen35::REFERENCE_MAX_CHECKPOINTS;
+            let [_, working] =
+                model.qwen4_request_bytes(admitted_prompt, positions, keep, false)?;
+            return working.checked_add(vision_workspace);
+        }
+        let single_total = self.request_bytes(
+            DecodeRoute::Reference,
+            admitted_prompt,
+            max_new_tokens,
+            vision_workspace,
+        )?;
+        let slot = Qwen35BatchSlotGeom {
+            admitted_prompt,
+            max_new_tokens,
+            single_prefill_workspace: 0,
+        };
+        let single_pool = qwen35_batch_pool_bytes(geom, &[slot], 1)?;
+        Some(
+            single_total
+                .saturating_sub(geom.recurrent_bytes_per_slot)
+                .saturating_sub(single_pool),
+        )
+    }
+
     fn generate_qwen35_batch(
         &self,
         model: &Qwen35Model,
@@ -3309,9 +3347,10 @@ impl LlamaProvider {
                         CoreError::InvalidRequest("expanded prompt geometry overflow".into())
                     })?;
                 validate_context_window(max_context, admitted_prompt, req.max_new_tokens)?;
-                let single_total = self
-                    .request_bytes(
-                        DecodeRoute::Reference,
+                let single_prefill_workspace = self
+                    .qwen35_prefill_workspace(
+                        model,
+                        batch_geom,
                         admitted_prompt,
                         req.max_new_tokens,
                         vision_workspace,
@@ -3319,21 +3358,6 @@ impl LlamaProvider {
                     .ok_or_else(|| {
                         CoreError::InvalidRequest("request memory estimate overflow".into())
                     })?;
-                let single_pool = qwen35_batch_pool_bytes(
-                    batch_geom,
-                    &[Qwen35BatchSlotGeom {
-                        admitted_prompt,
-                        max_new_tokens: req.max_new_tokens,
-                        single_prefill_workspace: 0,
-                    }],
-                    1,
-                )
-                .ok_or_else(|| {
-                    CoreError::InvalidRequest("request memory estimate overflow".into())
-                })?;
-                let single_prefill_workspace = single_total
-                    .saturating_sub(batch_geom.recurrent_bytes_per_slot)
-                    .saturating_sub(single_pool);
                 Ok(PreparedQwen35Slot {
                     orig_index: i,
                     prompt,

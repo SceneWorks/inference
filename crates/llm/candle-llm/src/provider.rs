@@ -260,6 +260,21 @@ fn priced_request_bytes_tapped(
     cuda_graphs: bool,
     tap_width: Option<u64>,
 ) -> Option<u64> {
+    // The shared estimate would charge Qwen4 K and V for every layer, the whole prompt at once, and
+    // copies of its experts for every token of it. No CUDA graph is ever captured for it.
+    if let (Decoder::Qwen35(decoder), Some(_)) = (model, model.qwen4()) {
+        let keep = match route {
+            DecodeRoute::Engine { drafts, .. } => drafts as usize + 1,
+            DecodeRoute::Reference => crate::models::qwen35::REFERENCE_MAX_CHECKPOINTS,
+        };
+        let positions = admitted_prompt
+            .checked_add(max_new_tokens as usize)?
+            .checked_add(route.drafts() as usize)?;
+        let head = route.proposer() == ProposerKind::Mtp;
+        let [kept, working] =
+            decoder.qwen4_request_bytes(admitted_prompt, positions, keep, head)?;
+        return kept.checked_add(working)?.checked_add(vision_workspace);
+    }
     let geometry = match route {
         DecodeRoute::Engine { drafts, .. } => model.step_memory_geometry(drafts as usize),
         DecodeRoute::Reference => model.memory_geometry(),
@@ -286,9 +301,7 @@ fn priced_request_bytes_tapped(
         admitted_prompt,
         max_new_tokens,
         geometry,
-        vision_workspace
-            .checked_add(graph_workspace)?
-            .checked_add(model.qwen4_request_bytes(admitted_prompt, max_new_tokens, route)?)?,
+        vision_workspace.checked_add(graph_workspace)?,
         route.drafts(),
         EAGER_ATTN_QUERY_CHUNK_SIZE,
         1,
@@ -439,39 +452,6 @@ impl Decoder {
             Decoder::Qwen35(m) => m.config().qwen4.as_ref(),
             Decoder::Causal(_) => None,
         }
-    }
-
-    /// What Qwen4 adds to a request of `prompt` + `new` tokens. Its residual streams beyond the
-    /// first, which the shared estimate prices as the hidden state: the same eight rows per token,
-    /// over the one piece of the prompt that is in the decoder at a time. The lookup and index
-    /// state the cache keeps. And on an MTP route the streams of every prompt token, from which
-    /// the head is warmed, and the head's own index.
-    fn qwen4_request_bytes(&self, prompt: usize, new: u32, route: DecodeRoute) -> Option<u64> {
-        let Decoder::Qwen35(model) = self else {
-            return Some(0);
-        };
-        let Some(qwen4) = self.qwen4() else {
-            return Some(0);
-        };
-        let geometry = self.memory_geometry();
-        let streams = qwen4.residual_streams.count as u64;
-        let piece = u64::try_from(prompt.min(crate::models::qwen35::qwen4::PREFILL_CHUNK))
-            .ok()?
-            .checked_mul(streams - 1)?
-            .checked_mul(geometry.hidden_size.checked_mul(8)?)?
-            .checked_mul(geometry.element_bytes)?;
-        let keep = route.drafts() as usize + 1;
-        let tokens = prompt.checked_add(new as usize)?.checked_add(keep)?;
-        let head = match route.proposer() {
-            ProposerKind::Mtp => u64::try_from(prompt)
-                .ok()?
-                .checked_mul(model.mtp_row_bytes())?
-                .checked_add(model.mtp_index_bytes(tokens))?,
-            _ => 0,
-        };
-        piece
-            .checked_add(model.qwen4_state_bytes(tokens, keep))?
-            .checked_add(head)
     }
 
     /// Device bytes the engine's device-positions step (sc-24441) holds beyond the static KV, for
