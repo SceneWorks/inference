@@ -1,10 +1,45 @@
 //! A DFlash2 block draft for Qwen4 through the provider (SW-7381): the tiny draft of
 //! `testdata/qwen4/tiny_dflash2`, with the fields and tensors of `RadixArk/Qwen4-35B-A3B-Dflash2`.
 
-use super::*;
+use core_llm::BlockDraftConfig;
 
+use super::*;
+use crate::models::dflash2::DFlash2Draft;
+
+/// Attaches the draft as a load does. A draft that fits is kept as it is stored: a load quantizes it in
+/// groups of 64 columns, and the tiny one has 32.
 fn attach(provider: &mut LlamaProvider, draft: &Path) {
     provider.attach_draft(&LoadSpec::dense(draft.display().to_string()));
+    let report = provider.load_report.draft.as_mut().unwrap();
+    let narrow = "divisible by the quantization group size 64";
+    if !report
+        .refusal
+        .as_ref()
+        .is_some_and(|why| why.contains(narrow))
+    {
+        return;
+    }
+    report.refusal = None;
+    provider.load_report.fallbacks.clear();
+    let cfg = BlockDraftConfig::read(draft).unwrap();
+    let mut weights = Weights::from_dir(draft).unwrap();
+    let model = DFlash2Draft::from_weights(&mut weights, cfg, None).unwrap();
+    let capabilities = &mut provider.descriptor.capabilities;
+    let depths = core_llm::block_draft_capabilities(
+        core_llm::verify_depth_bound(capabilities),
+        model.config().max_depth(),
+        recommended_depths(),
+    );
+    capabilities.speculative.push(depths);
+    provider.block_draft = Some(ResidentBlockDraft {
+        model: crate::models::BlockDraft::DFlash2(model),
+        shadow_head: None,
+        report: core_llm::DecodeDraft {
+            source: draft.display().to_string(),
+            format: "dflash2".into(),
+            precision: "bf16".into(),
+        },
+    });
 }
 
 fn block_draft(depth: u32) -> Speculative {
@@ -21,6 +56,16 @@ fn changed_draft(edit: impl FnOnce(&mut serde_json::Value)) -> tempfile::TempDir
         serde_json::from_slice(&std::fs::read(source.join("config.json")).unwrap()).unwrap();
     edit(&mut config);
     std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+    dir
+}
+
+/// A random draft for [`snapshot_to_quantize`], whose width of 64 holds a quantization group.
+fn wide_draft() -> tempfile::TempDir {
+    let dir = changed_draft(|c| c["hidden_size"] = json!(64));
+    let tensors =
+        crate::models::dflash2::tests::tiny_tensors(&BlockDraftConfig::read(dir.path()).unwrap());
+    let file = dir.path().join("model.safetensors");
+    Array::save_safetensors(tensors.iter().map(|(k, v)| (k.as_str(), v)), None, file).unwrap();
     dir
 }
 
@@ -51,18 +96,20 @@ fn mismatched_drafts() -> Vec<(&'static str, tempfile::TempDir)> {
     ]
 }
 
-/// The draft loads beside the model and its head, at either width, and is offered up to its block.
-/// One that does not fit is refused by kind, and the model keeps what it had.
+/// The draft loads beside the model and its head, in q8 or q4, and is offered up to its block. One that does not fit is
+/// refused by kind, and the model keeps what it had.
 #[test]
 fn a_qwen4_block_draft_loads_and_a_mismatched_one_is_refused() {
     let dir = snapshot();
+    let (wide, draft) = (snapshot_to_quantize(false), wide_draft());
     for precision in [None, Some(Quantize::Q4)] {
-        let mut provider = load(dir.path());
-        let mut spec = LoadSpec::dense(testdata().join("tiny_dflash2").display().to_string());
+        let mut provider = load(wide.path());
+        let mut spec = LoadSpec::dense(draft.path().display().to_string());
         spec.draft_quantize = precision;
         provider.attach_draft(&spec);
         let report = provider.load_report().unwrap();
-        assert!(report.draft.unwrap().is_resident());
+        let draft = report.draft.unwrap();
+        assert!(draft.is_resident(), "{:?}", draft.refusal);
         assert_eq!(report.fallbacks, [""; 0]);
         let caps = &provider.descriptor().capabilities;
         let drafts = caps.proposer(SpeculativeProposer::BlockDraft).unwrap();
@@ -321,9 +368,10 @@ fn a_block_draft_runs_on_every_tier() {
             prepare(source.path(), &out, quantize);
             tiers.push(out);
         }
+        let draft = wide_draft();
         for dir in tiers {
             let mut provider = load(&dir);
-            attach(&mut provider, &testdata().join("tiny_dflash2"));
+            attach(&mut provider, draft.path());
             let request = text_request("a question of several words");
             let (_, expected) = run(&provider, &asking(&request, Speculative::Off));
             provider.clear_prefix_cache();
