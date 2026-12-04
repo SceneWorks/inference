@@ -54,6 +54,10 @@ pub(crate) const SPARSE_TILE: usize = 32;
 /// the step: a verify step's queries are a tile each.
 pub(crate) const SPARSE_EVAL_QUERIES: usize = 4 * SPARSE_TILE;
 
+/// Layers built before the GPU gets them. It runs them while the next ones are built, instead of
+/// waiting until the whole step is.
+const LAYERS_TO_HAND_OVER: usize = 4;
+
 /// Reads the streams into one block's input and writes the block's output back to each of them
 /// (the reference's `GatedResidual`).
 #[derive(Debug)]
@@ -409,6 +413,12 @@ impl Streams {
         let mut x = if layer == 0 {
             copy_to_streams(x, self.count)?
         } else {
+            // A lookup waits for the disk, so the layers before one go to the GPU too.
+            let reads = self.lookups.iter().any(|lookup| lookup.layer == layer);
+            if reads || layer.is_multiple_of(LAYERS_TO_HAND_OVER) {
+                let _part = step_profile::part("hand layers to the GPU");
+                MlxExecPolicy::new().async_eval([x])?;
+            }
             x.clone()
         };
         for (index, lookup) in self.lookups.iter().enumerate() {
