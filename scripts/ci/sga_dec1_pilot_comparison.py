@@ -63,6 +63,10 @@ SAMPLES = (
     *((f"pair-{pair}-{arm}", arm) for pair in range(1, PAIRS + 1) for arm in ORDER[(pair - 1) % 2]),
 )
 PREFLIGHT_SECONDS = 180
+# Thermal-settling pause between consecutive fresh child runs on Apple Silicon laptops
+# for the 5.55B BF16 FLUX.3 workload (~6s sustained max TDP per sample), preventing
+# mid-pair thermal clock steps (+17% knee observed in back-to-back run 47289201075).
+INTER_SAMPLE_COOLDOWN_SECONDS = {("mlx", "flux3"): 15.0}
 GIB = 2**30
 MIB = 2**20
 POOL_CAP_BYTES = {"supra2": 16 * GIB, "flux3": 36 * GIB}
@@ -213,6 +217,7 @@ def settings_contract(profile_name, backend, pool_cap_bytes):
         "compute_dtype": "BF16",
         "seed": SEED,
         "deterministic_weights": "in-memory fixed seed BF16",
+        "inter_sample_cooldown_seconds": INTER_SAMPLE_COOLDOWN_SECONDS.get((backend, "flux3"), 0.0),
         **cuda_settings,
     }
 
@@ -651,7 +656,10 @@ def execute(args, contract, profile):
         ) as claim:
             policy, ran = bound["policy"], bound["ran"]
             receipt["physical_claim"] = claim
-            for name, arm in SAMPLES:
+            cooldown = float(contract["settings"].get("inter_sample_cooldown_seconds", 0.0))
+            for index, (name, arm) in enumerate(SAMPLES):
+                if index > 0 and cooldown > 0.0:
+                    time.sleep(cooldown)
                 binary, arm_env = executables[arm]
                 run = work / name
                 try:
