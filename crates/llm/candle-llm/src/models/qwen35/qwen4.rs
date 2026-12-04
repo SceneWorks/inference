@@ -103,9 +103,19 @@ pub(crate) fn request_bytes(
         .checked_mul((4 + streams) * hidden * element)?
         .checked_add((keep as u64 + 1).checked_mul(2 * wide * dim(cfg.vocab_size))?)?;
 
+    // One linear layer's recurrence holds, beside the cache, five f32 states at a time: the one it
+    // starts from, that one transposed and decayed, the update and their sum
+    // (`gated_delta::chunked`; a single token's step holds four).
+    let recurrence = 5
+        * dim(cfg.linear_num_value_heads)
+        * dim(cfg.linear_value_head_dim)
+        * dim(cfg.linear_key_head_dim)
+        * wide;
+
     // One more layer's K and V, because a layer either copies them out of the cache to multiply by
     // them, or holds the old ones while its cache grows.
     let working = layer_kv
+        .checked_add(recurrence)?
         .checked_add(tile)?
         .checked_add(piece)?
         .checked_add(whole)?;

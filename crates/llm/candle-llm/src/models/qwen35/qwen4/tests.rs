@@ -1175,6 +1175,19 @@ fn a_published_request_is_priced_by_what_the_decoder_allocates() {
     // K and V of the 10 attention layers: 2 heads of 256 values in bf16.
     let kv = |positions: u64| positions * 10 * 2 * 2 * 256 * 2;
 
+    // However short the prompt, one linear layer's recurrence step runs. A counting allocator saw
+    // it hold 4.1 states of 2 MiB for three tokens and 4.4 for 16, beside the logits.
+    let logits = 2 * 2 * 4 * cfg.vocab_size as u64;
+    for (prompt, states) in [(3, 4.1), (16, 4.4)] {
+        let grouped = |rows: usize| (slots * (3 * inter + 2 * hidden) * 2 * rows) as u64;
+        let shape = [prompt, prompt + 8, 1];
+        let [_, working] =
+            qwen4::request_bytes(&cfg, qwen4, DType::BF16, shape, recurrent, false, grouped)
+                .unwrap();
+        let held = (states * (32 * 128 * 128 * 4) as f64) as u64;
+        assert!(working > held + logits, "{prompt}: {working}");
+    }
+
     let gib = |n: u64| n << 30;
     for (prompt, most) in [(2_048, gib(2)), (16_384, gib(3)), (100_000, gib(9))] {
         let priced = price(prompt, 256);
