@@ -456,6 +456,14 @@ impl Decoder {
         }
     }
 
+    /// How a block draft reads this decoder.
+    fn block_draft_family(&self) -> core_llm::BlockDraftFamily {
+        match self.qwen4() {
+            Some(_) => core_llm::BlockDraftFamily::Qwen4,
+            None => core_llm::BlockDraftFamily::Qwen35,
+        }
+    }
+
     /// Device bytes the engine's device-positions step (sc-24441) holds beyond the static KV, for
     /// a request whose prompt and budget reach `positions` positions with `drafts` drafts per
     /// verify step: the cache's staged position buffers ([`DevicePositions::BYTES`]) and one
@@ -2297,16 +2305,10 @@ impl LlamaProvider {
             let refused = |e: core_llm::BlockDraftRefusal| e.to_string();
             let Decoder::Qwen35(target) = &self.model else {
                 return Err(core_llm::BlockDraftRefusal::TargetFamily(
-                    "block drafts read Qwen3.5/3.8 hybrid (qwen3_5) targets only".into(),
+                    "block drafts read Qwen3.5/3.8 hybrid (qwen3_5) and Qwen4 targets only".into(),
                 )
                 .to_string());
             };
-            if target.config().qwen4.is_some() {
-                return Err(core_llm::BlockDraftRefusal::TargetFamily(
-                    "block drafts are not supported on a Qwen4 target yet".into(),
-                )
-                .to_string());
-            }
             // The MLX rule (`is_prism`), kept so both backends accept the same drafts: DSpine's
             // refinement scores candidates against the LM head's dense rows, and MLX refuses any
             // Prism load — a Prism snapshot with a dense or tied head included.
@@ -2325,6 +2327,7 @@ impl LlamaProvider {
             .map_err(refused)?;
             let tcfg = target.config();
             let mismatches = cfg.mismatches(&core_llm::BlockDraftTarget {
+                family: self.model.block_draft_family(),
                 hidden_size: tcfg.hidden_size as usize,
                 num_layers: target.num_layers(),
                 vocab_size: tcfg.vocab_size as usize,
@@ -2544,14 +2547,14 @@ impl LlamaProvider {
                 } else {
                     None
                 };
-                block_draft_request_bytes(
-                    draft,
-                    head,
-                    target.compute_dtype().size_in_bytes() as u64,
-                    prompt,
-                    max_new_tokens,
-                    drafts,
-                )
+                let act = target.compute_dtype().size_in_bytes() as u64;
+                // Qwen4 joins the rows of a long prompt's pieces, which copies them.
+                let joined = match self.model.qwen4() {
+                    Some(_) => draft.config().prompt_rows_bytes(prompt, act)?,
+                    None => 0,
+                };
+                block_draft_request_bytes(draft, head, act, prompt, max_new_tokens, drafts)?
+                    .checked_add(joined)
             }
             _ => Some(0),
         }

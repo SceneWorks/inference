@@ -2100,7 +2100,9 @@ impl DecoderLayer {
         )
     }
 
-    /// [`forward_streams`](Self::forward_streams) of one sequence.
+    /// [`forward_streams`](Self::forward_streams) of one sequence. `tap` gets what the layer's
+    /// DeltaNet or attention reads.
+    #[allow(clippy::too_many_arguments)]
     fn forward_streams_one(
         &self,
         x: &Tensor,
@@ -2109,8 +2111,10 @@ impl DecoderLayer {
         cache: &mut Qwen35LayerCache,
         paged: Option<(&mut PagedKvCache, usize)>,
         step: &mut qwen4::Step<'_>,
+        tap: &mut dyn FnMut(&Tensor) -> Result<()>,
     ) -> Result<Tensor> {
         self.forward_streams(x, cos, sin, step, |x, selected| {
+            tap(x)?;
             let (a, slot) = match (&self.mixer, cache, paged) {
                 (Mixer::Delta(d), Qwen35LayerCache::Delta(c), _) => {
                     return d.forward_at(x, c, None)
@@ -4534,6 +4538,7 @@ impl Qwen35Mtp {
                     &mut slot,
                     None,
                     &mut state.step(),
+                    &mut |_| Ok(()),
                 )?;
                 (head.mixer.mix(&streams)?, streams)
             }
@@ -5524,7 +5529,7 @@ impl Qwen35Model {
         check(input_ids)?;
         if let Some(qwen4) = &self.qwen4 {
             return Ok(self
-                .streams_hidden_from_ids(qwen4, input_ids, cache, offset, check, false)?
+                .streams_hidden_from_ids(qwen4, input_ids, cache, offset, check, KeptRows::None)?
                 .0);
         }
         let h = self.embed_tokens.forward(input_ids)?.to_dtype(self.dtype)?;
@@ -5571,8 +5576,7 @@ impl Qwen35Model {
     /// The decoder pass of a Qwen4 model over the tokens `ids`, whose embeddings and RoPE tables
     /// `input` makes for `(at, n)` of them. Returns the final mix `[1, S, hidden]`, which the LM
     /// head reads where the other decoders' passes return hidden states still to be normalized,
-    /// and with `want_streams` the residual streams `[1, S, count · hidden]` it was made from,
-    /// which the MTP head continues.
+    /// and the rows `kept` asks for.
     ///
     /// A long prompt runs in pieces of [`qwen4::PREFILL_CHUNK`] tokens, so the attention masks and
     /// every layer's streams are never held for all of it. Between them a canceled request stops
@@ -5584,7 +5588,7 @@ impl Qwen35Model {
         cache: &mut Qwen35Cache,
         check: &mut dyn FnMut(&Tensor) -> Result<()>,
         input: &dyn Fn(usize, usize) -> Result<(Tensor, Tensor, Tensor)>,
-        want_streams: bool,
+        kept: KeptRows<'_>,
     ) -> Result<(Tensor, Option<Tensor>)> {
         self.validate_cache(cache)?;
         cache.begin_forward(ids.len())?;
@@ -5596,8 +5600,8 @@ impl Qwen35Model {
             ..
         } = cache;
         let state = state.as_mut().ok_or_else(DecoderLayer::mismatch)?;
-        let (mut mixed, mut streams) = (Vec::new(), Vec::new());
-        let mut at = 0;
+        let (mut mixed, mut rows) = (Vec::new(), Vec::new());
+        let (total, mut at) = (ids.len(), 0);
         for ids in ids.chunks(qwen4::PREFILL_CHUNK) {
             if at > 0 {
                 check_canceled()?;
@@ -5605,26 +5609,43 @@ impl Qwen35Model {
             let (embeds, cos, sin) = input(at, ids.len())?;
             let mut step = qwen4.step(vec![&mut *state], &[ids], keep, self.dtype, &self.device)?;
             let mut h = qwen4::widen(&embeds, qwen4.streams)?;
+            let mut taps = match kept {
+                KeptRows::Taps(layers, keep) => {
+                    let from = total - keep.map_or(total, |k| k.min(total));
+                    let n = (at + ids.len()).saturating_sub(from).min(ids.len());
+                    (n > 0).then(|| Taps::new(layers, Some(n)))
+                }
+                _ => None,
+            };
             let mut attn_idx = 0;
-            for (&physical, slot) in self.visits.iter().zip(layers.iter_mut()) {
+            for (i, (&physical, slot)) in self.visits.iter().zip(layers.iter_mut()).enumerate() {
                 let mut paged = None;
                 if !self.cfg.is_linear(physical) {
                     paged = paged_kv.as_mut().map(|kv| (kv, attn_idx));
                     attn_idx += 1;
                 }
+                // A block draft's rows of a layer are what the next one reads of its streams.
+                let mut tap = |x: &Tensor| match (&mut taps, i.checked_sub(1)) {
+                    (Some(taps), Some(layer)) => taps.take(layer, x),
+                    _ => Ok(()),
+                };
                 check(&h)?;
                 h = self.layers[physical]
-                    .forward_streams_one(&h, &cos, &sin, slot, paged, &mut step)?;
+                    .forward_streams_one(&h, &cos, &sin, slot, paged, &mut step, &mut tap)?;
                 check(&h)?;
             }
             mixed.push(qwen4.mixer.mix(&h)?);
-            if want_streams {
-                streams.push(h);
+            match (kept, taps) {
+                (KeptRows::Streams, _) => rows.push(h),
+                (_, Some(taps)) => rows.push(taps.finish(self.layers.len())?),
+                _ => {}
             }
             at += ids.len();
         }
-        let streams = want_streams.then(|| Tensor::cat(&streams, 1)).transpose()?;
-        Ok((Tensor::cat(&mixed, 1)?, streams))
+        let rows = (!rows.is_empty())
+            .then(|| Tensor::cat(&rows, 1))
+            .transpose()?;
+        Ok((Tensor::cat(&mixed, 1)?, rows))
     }
 
     /// [`streams_hidden`](Self::streams_hidden) over token ids `[1, S]`. The lookup table is read
@@ -5637,7 +5658,7 @@ impl Qwen35Model {
         cache: &mut Qwen35Cache,
         offset: i32,
         check: &mut dyn FnMut(&Tensor) -> Result<()>,
-        want_streams: bool,
+        kept: KeptRows<'_>,
     ) -> Result<(Tensor, Option<Tensor>)> {
         let (b, s) = input_ids.dims2()?;
         if b != 1 {
@@ -5657,7 +5678,7 @@ impl Qwen35Model {
             let embeds = self.embed_input_ids(&input_ids.narrow(1, at, n)?)?;
             Ok((embeds, cos, sin))
         };
-        self.streams_hidden(qwen4, &ids, cache, check, &input, want_streams)
+        self.streams_hidden(qwen4, &ids, cache, check, &input, kept)
     }
 
     /// [`streams_hidden`](Self::streams_hidden) over a multimodal prompt's embeddings, whose token
@@ -5668,7 +5689,7 @@ impl Qwen35Model {
         embeds: &Tensor,
         positions: [&[i32]; 3],
         cache: &mut Qwen35Cache,
-        want_streams: bool,
+        kept: KeptRows<'_>,
     ) -> Result<(Tensor, Option<Tensor>)> {
         self.validate_cache(cache)?;
         let n = embeds.dim(1)?;
@@ -5695,7 +5716,7 @@ impl Qwen35Model {
             )?;
             Ok((embeds.narrow(1, at, n)?, cos, sin))
         };
-        self.streams_hidden(qwen4, &ids, cache, &mut |_| Ok(()), &input, want_streams)
+        self.streams_hidden(qwen4, &ids, cache, &mut |_| Ok(()), &input, kept)
     }
 
     /// The step start a short cached step attends from with the length-aware decode attention
@@ -5885,8 +5906,8 @@ impl Qwen35Model {
         let out = match &self.qwen4 {
             Some(qwen4) => {
                 self.validate_cache(cache)?;
-                let check = &mut |_: &Tensor| Ok(());
-                self.streams_hidden_from_ids(qwen4, input_ids, cache, offset, check, true)?
+                let (check, kept) = (&mut |_: &Tensor| Ok(()), KeptRows::Streams);
+                self.streams_hidden_from_ids(qwen4, input_ids, cache, offset, check, kept)?
             }
             None => (
                 self.normalize(&self.hidden(input_ids, cache, offset)?)?,
@@ -6067,8 +6088,9 @@ impl Qwen35Model {
         self.project_last(&h)
     }
 
-    /// A block draft's target forward (SW-F360): the logits of `scope` and the outputs of decoder
-    /// `layers` (0-based, in that order) concatenated `[B, n, layers × hidden]`, at most the last
+    /// A block draft's target forward (SW-F360): the logits of `scope` and the rows of decoder
+    /// `layers` (0-based, in that order) that the draft reads ([`core_llm::BlockDraftFamily`]),
+    /// concatenated `[B, n, layers × hidden]`, at most the last
     /// `keep` rows of them (the draft's context window — a long prefill never holds every prompt
     /// row's taps). The cache advances exactly as [`Self::forward`]'s.
     pub fn forward_tapped(
@@ -6080,16 +6102,22 @@ impl Qwen35Model {
         keep: Option<usize>,
         scope: LogitsScope,
     ) -> Result<(Tensor, Tensor)> {
-        if self.qwen4.is_some() {
-            return Err(qwen4::unsupported(
-                "tapping layer outputs for a block draft",
-            ));
-        }
-        let mut taps = Taps::new(layers, keep);
-        let h = self.hidden_checked(input_ids, cache, offset, &mut |_| Ok(()), &mut |i, h| {
-            taps.take(i, h)
-        })?;
-        let taps = taps.finish(self.layers.len())?;
+        let check = &mut |_: &Tensor| Ok(());
+        let (h, taps) = match &self.qwen4 {
+            Some(qwen4) => {
+                self.validate_cache(cache)?;
+                let kept = KeptRows::Taps(layers, keep);
+                let (h, taps) =
+                    self.streams_hidden_from_ids(qwen4, input_ids, cache, offset, check, kept)?;
+                (h, taps.ok_or_else(DecoderLayer::mismatch)?)
+            }
+            None => {
+                let mut taps = Taps::new(layers, keep);
+                let h = self
+                    .hidden_checked(input_ids, cache, offset, check, &mut |i, h| taps.take(i, h))?;
+                (h, taps.finish(self.layers.len())?)
+            }
+        };
         let logits = match scope {
             LogitsScope::Last => self.project_last(&h)?,
             LogitsScope::All => self.project(&h)?,
@@ -6116,6 +6144,19 @@ impl Qwen35Model {
         layers: &[usize],
         keep: Option<usize>,
     ) -> Result<(Tensor, Tensor)> {
+        if self.qwen4.is_some() {
+            let kept = KeptRows::Taps(layers, keep);
+            let (h, taps) = self.hidden_from_embeds_deepstack(
+                embeds,
+                positions,
+                cache,
+                visual_pos_mask,
+                deepstack,
+                kept,
+            )?;
+            let taps = taps.ok_or_else(DecoderLayer::mismatch)?;
+            return Ok((self.project_last(&h)?, taps));
+        }
         self.validate_cache(cache)?;
         // A prompt prefill (sc-24446): the linear layers ring only its final state.
         let _prefill = crate::primitives::prefill_scope(true);
@@ -6722,7 +6763,8 @@ impl Qwen35Model {
         // A prompt prefill (sc-24446): the linear layers ring only its final state.
         let _prefill = crate::primitives::prefill_scope(true);
         if let Some(qwen4) = &self.qwen4 {
-            let (h, _) = self.streams_hidden_from_embeds(qwen4, embeds, positions, cache, false)?;
+            let (h, _) =
+                self.streams_hidden_from_embeds(qwen4, embeds, positions, cache, KeptRows::None)?;
             return self.project_last(&h);
         }
         let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
@@ -6753,14 +6795,14 @@ impl Qwen35Model {
             cache,
             visual_pos_mask,
             deepstack,
-            false,
+            KeptRows::None,
         )?;
         self.project_last(&h)
     }
 
     /// The decoder's output over a fused multimodal prompt, before the final norm: the prefill the
-    /// `*_from_embeds_deepstack*` entry points share. With `want_streams` a Qwen4 decoder also
-    /// returns the residual streams its output was mixed from.
+    /// `*_from_embeds_deepstack*` entry points share. A Qwen4 decoder also returns the rows `kept`
+    /// asks for.
     fn hidden_from_embeds_deepstack(
         &self,
         embeds: &Tensor,
@@ -6768,7 +6810,7 @@ impl Qwen35Model {
         cache: &mut Qwen35Cache,
         visual_pos_mask: &[bool],
         deepstack: &[Tensor],
-        want_streams: bool,
+        kept: KeptRows<'_>,
     ) -> Result<(Tensor, Option<Tensor>)> {
         self.validate_cache(cache)?;
         // A prompt prefill (sc-24446): the linear layers ring only its final state.
@@ -6777,7 +6819,7 @@ impl Qwen35Model {
             if !deepstack.is_empty() {
                 return Err(qwen4::unsupported("DeepStack fusion"));
             }
-            return self.streams_hidden_from_embeds(qwen4, embeds, positions, cache, want_streams);
+            return self.streams_hidden_from_embeds(qwen4, embeds, positions, cache, kept);
         }
         let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
             positions,
@@ -6835,7 +6877,7 @@ impl Qwen35Model {
             cache,
             visual_pos_mask,
             deepstack,
-            true,
+            KeptRows::Streams,
         )?;
         Ok(Self::with_mtp_rows((self.normalize(&h)?, streams)))
     }
@@ -7581,6 +7623,17 @@ impl StepModel for Qwen35Model {
     ) -> Result<()> {
         self.attach_tree_replay_impl(cache, tree, bucket, is_graph_replay)
     }
+}
+
+/// The rows a Qwen4 forward returns for a proposer beside the ones its LM head reads.
+#[derive(Clone, Copy)]
+enum KeptRows<'a> {
+    None,
+    /// The residual streams after the last layer `[1, S, count · hidden]`, which the MTP head
+    /// continues.
+    Streams,
+    /// What a block draft reads of these layers, at most the last rows of that many ([`Taps`]).
+    Taps(&'a [usize], Option<usize>),
 }
 
 /// A block draft's target taps over one forward (SW-F360): each tapped layer's last `keep` rows
