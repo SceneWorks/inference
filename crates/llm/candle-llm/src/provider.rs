@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use candle_core::{DType, Device, Tensor};
 use core_llm::merged_frame_timestamps;
-use core_llm::qwen4::Qwen4Moe;
+use core_llm::qwen4::{Qwen4ChatTemplate, Qwen4Moe};
 use core_llm::DraftReport;
 use core_llm::{
     AudioRef, BoundaryCandidates, Channel, ChatTemplate, CheckpointTelemetry, Constraint,
@@ -91,7 +91,7 @@ pub use admission::LoadMemoryEstimate;
 #[cfg(test)]
 pub(crate) use admission::MAX_SAFETENSORS_HEADER_BYTES;
 use admission::*;
-pub(crate) use admission::{loaded_file_bytes, read_safetensors_header};
+pub(crate) use admission::{is_qwen4, loaded_file_bytes, read_safetensors_header};
 use chat_template::*;
 use constraint::*;
 use descriptor::*;
@@ -286,7 +286,9 @@ fn priced_request_bytes_tapped(
         admitted_prompt,
         max_new_tokens,
         geometry,
-        vision_workspace.checked_add(graph_workspace)?,
+        vision_workspace
+            .checked_add(graph_workspace)?
+            .checked_add(model.stream_workspace_bytes(admitted_prompt)?)?,
         route.drafts(),
         EAGER_ATTN_QUERY_CHUNK_SIZE,
         1,
@@ -430,7 +432,38 @@ fn spliced_prompt_bytes(
         .checked_add(model.device_step_bytes(drafts, positions)?)
 }
 
+/// Why a Qwen4 snapshot's own MTP head does not run.
+const QWEN4_MTP_FALLBACK: &str =
+    "mtp: this runtime does not run Qwen4's predictor head yet; the model loaded without it";
+
+/// Why a Qwen4 request does not use the prefix cache.
+const QWEN4_PREFIX_BYPASS: &str =
+    "qwen4: a prefix snapshot does not hold the lookup and attention-index state yet";
+
 impl Decoder {
+    /// The Qwen4 settings of a Qwen4 decoder.
+    fn qwen4(&self) -> Option<&Qwen4Moe> {
+        match self {
+            Decoder::Qwen35(m) => m.config().qwen4.as_ref(),
+            Decoder::Causal(_) => None,
+        }
+    }
+
+    /// Bytes a prefill of `prompt` tokens holds for Qwen4's residual streams beyond the first,
+    /// which the shared estimate prices as the hidden state: the same eight rows per token, over
+    /// the one piece of the prompt that is in the decoder at a time.
+    fn stream_workspace_bytes(&self, prompt: usize) -> Option<u64> {
+        let Some(qwen4) = self.qwen4() else {
+            return Some(0);
+        };
+        let geometry = self.memory_geometry();
+        u64::try_from(prompt.min(crate::models::qwen35::qwen4::PREFILL_CHUNK))
+            .ok()?
+            .checked_mul(qwen4.residual_streams.count as u64 - 1)?
+            .checked_mul(geometry.hidden_size.checked_mul(8)?)?
+            .checked_mul(geometry.element_bytes)
+    }
+
     /// Device bytes the engine's device-positions step (sc-24441) holds beyond the static KV, for
     /// a request whose prompt and budget reach `positions` positions with `drafts` drafts per
     /// verify step: the cache's staged position buffers ([`DevicePositions::BYTES`]) and one
@@ -2225,6 +2258,12 @@ impl LlamaProvider {
                 )
                 .to_string());
             };
+            if target.config().qwen4.is_some() {
+                return Err(core_llm::BlockDraftRefusal::TargetFamily(
+                    "block drafts are not supported on a Qwen4 target yet".into(),
+                )
+                .to_string());
+            }
             // The MLX rule (`is_prism`), kept so both backends accept the same drafts: DSpine's
             // refinement scores candidates against the LM head's dense rows, and MLX refuses any
             // Prism load — a Prism snapshot with a dense or tied head included.
@@ -2513,6 +2552,9 @@ impl LlamaProvider {
     fn attach_mtp_head(&mut self, head: Option<&Path>) {
         let Some(head) = head else { return };
         let outcome = match (&self.model, &self.mtp) {
+            (Decoder::Qwen35(model), None) if model.config().qwen4.is_some() => {
+                Err("mtp_head: a companion head is a Qwen3.5 predictor, not a Qwen4 one".into())
+            }
             (Decoder::Qwen35(_), Some(_)) => Err(format!(
                 "mtp_head: {}",
                 core_llm::COMPANION_MTP_ALREADY_NATIVE
@@ -2542,6 +2584,51 @@ impl LlamaProvider {
                 .fallbacks
                 .push(core_llm::companion_head_fallback(&reason, head)),
         }
+    }
+
+    /// The JSON constraint's per-token text, built on first use. Qwen4 marks structure with control
+    /// tokens only, so none of them may appear inside an answer.
+    fn constraint_table(&self) -> &ConstraintDecodeTable {
+        self.constraint_table.get_or_init(|| {
+            let mut table = self.tokenizer.constraint_decode_table();
+            if self.model.qwen4().is_some() {
+                for (id, piece) in table.pieces.iter_mut().enumerate() {
+                    if self.tokenizer.is_structural(id as u32) {
+                        piece.clear();
+                        table.special.insert(id as u32);
+                    }
+                }
+            }
+            table
+        })
+    }
+
+    /// The mask that holds a reply to `constraint`, from the end of its reasoning on when the
+    /// prompt left a reasoning block open.
+    fn json_mask(&self, constraint: &Constraint, reasoning: bool) -> JsonMask<'_> {
+        // The token that ends a Qwen4 reasoning block. The same characters written as ordinary
+        // tokens are part of the reasoning.
+        let close = self
+            .model
+            .qwen4()
+            .and_then(|_| self.tokenizer.encode("</think>", false).ok())
+            .and_then(|ids| ids.first().copied());
+        JsonMask::for_constraint(
+            constraint,
+            self.constraint_table(),
+            self.stop_tokens.iter().map(|&i| i as u32),
+            reasoning,
+        )
+        .closed_by(close)
+    }
+
+    /// The splitter that lifts tool calls out of a reply to `req`, when it offers tools.
+    fn tool_segmenter(&self, req: &TextLlmRequest) -> Option<ToolCallSegmenter> {
+        let active = self.descriptor.capabilities.supports_tools && !req.tools.is_empty();
+        active.then(|| match self.model.qwen4() {
+            Some(_) => ToolCallSegmenter::qwen4(&req.tools),
+            None => ToolCallSegmenter::new(&req.tools),
+        })
     }
 
     /// The memory a [`load`](Self::load) of `spec` admits against before it reads a single
@@ -2925,6 +3012,11 @@ impl LlamaProvider {
             let cfg = m.config();
             let mtp = if cfg.sensenova_loop.is_some() {
                 None
+            } else if let Some(qwen4) = &cfg.qwen4 {
+                if qwen4.mtp.is_some() {
+                    load_fallbacks.push(QWEN4_MTP_FALLBACK.into());
+                }
+                None
             } else {
                 let has_mtp = weights.keys().any(|key| key.starts_with("mtp."));
                 match core_llm::native_mtp_plan(
@@ -3013,7 +3105,12 @@ impl LlamaProvider {
             descriptor.capabilities.supports_video = video_token_id.is_some();
             Some(Qwen35Vision {
                 tower,
-                processor: Qwen35ImageProcessor::default(),
+                processor: Qwen35ImageProcessor {
+                    patch_size: vcfg.patch_size.max(1) as usize,
+                    temporal_patch_size: vcfg.temporal_patch_size.max(1) as usize,
+                    merge_size: vcfg.spatial_merge_size.max(1) as usize,
+                    ..Default::default()
+                },
                 image_token_id,
                 // Fall back to the canonical Qwen3-VL id when absent so the field is always valid;
                 // `supports_video` already gates whether the video path is reachable.
@@ -3050,7 +3147,11 @@ impl LlamaProvider {
             None
         };
 
-        let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+        let qwen4 = model.qwen4();
+        let tokenizer = match qwen4 {
+            Some(_) => core_llm::qwen4::load_tokenizer(dir)?,
+            None => Tokenizer::from_file(dir.join("tokenizer.json"))?,
+        };
         let mut vision = vision;
         if let Some(ref mut vis) = vision {
             if vis.vision_start_token_id.is_none() {
@@ -3064,13 +3165,24 @@ impl LlamaProvider {
             supports_reasoning_effort,
             supports_preserve_thinking,
             supports_tools,
-        ) = load_chat_template(dir);
+        ) = match qwen4 {
+            // The format is the model's own; its repository has no chat template file.
+            Some(qwen4) => {
+                let template = Qwen4ChatTemplate::new(qwen4.temporal_patch_size);
+                let template: Box<dyn ChatTemplate> = Box::new(template);
+                (template, true, true, true, true)
+            }
+            None => load_chat_template(dir),
+        };
         descriptor.capabilities.supports_thinking = supports_thinking;
         descriptor.capabilities.supports_reasoning_effort = supports_reasoning_effort;
         if supports_reasoning_effort && arch == Architecture::Qwen35 {
             descriptor.capabilities.reasoning_efforts = vec![
                 ReasoningEffort::XHigh,
-                ReasoningEffort::Medium,
+                match qwen4 {
+                    Some(_) => ReasoningEffort::High,
+                    None => ReasoningEffort::Medium,
+                },
                 ReasoningEffort::Low,
             ];
         }

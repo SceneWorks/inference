@@ -146,3 +146,202 @@ fn tiny_streams_match_transformers_after_every_layer() {
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::tiny_streams_match_transformers_after_every_layer");
 }
+
+/// Against picking by a stable sort, with many ties, rows that may select fewer groups than the
+/// budget, and more groups than one device sort takes.
+#[test]
+fn the_best_groups_are_selected_and_the_earliest_wins_a_tie() {
+    for (groups, k, values) in [
+        (3, 3, 4),
+        (4, 3, 2),
+        (9, 3, 1),
+        (40, 12, 5),
+        (4097, 512, 3),
+        (9000, 2048, 1000),
+        (20_000, 512, 20_000),
+    ] {
+        // A fixed linear congruence: scores repeat about `groups / values` times.
+        let rows = 4;
+        let mut seed = 12345u64;
+        let scores: Vec<f32> = (0..rows * groups)
+            .map(|i| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let open = (i / groups + 1) * groups / rows;
+                if i % groups < open {
+                    ((seed >> 33) % values) as f32 / 8.0
+                } else {
+                    -1.0
+                }
+            })
+            .collect();
+        let mut expected = vec![0f32; scores.len()];
+        for (row, expected) in scores.chunks(groups).zip(expected.chunks_mut(groups)) {
+            let mut order: Vec<usize> = (0..groups).collect();
+            order.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
+            for &group in order.iter().take(k).filter(|&&g| row[g] >= 0.0) {
+                expected[group] = 1.0;
+            }
+        }
+        let scores = Tensor::from_vec(scores, (rows, groups), &Device::Cpu).unwrap();
+        let selected = select_groups(&scores, k, &mut Ordinals::default()).unwrap();
+        let selected: Vec<f32> = selected.flatten_all().unwrap().to_vec1().unwrap();
+        assert!(selected == expected, "{k} of {groups} groups");
+    }
+}
+
+/// The tiny checkpoint with its tensors changed by `edit`, in one file, as weights read from disk.
+fn rewritten(edit: impl FnOnce(&mut HashMap<String, Tensor>)) -> (tempfile::TempDir, Weights) {
+    let mut tensors = HashMap::new();
+    for part in 1..=3 {
+        let file = fixtures().join(format!("tiny/model-{part:05}-of-00003.safetensors"));
+        tensors.extend(candle_core::safetensors::load(file, &Device::Cpu).unwrap());
+    }
+    edit(&mut tensors);
+    let dir = tempfile::tempdir().unwrap();
+    candle_core::safetensors::save(&tensors, dir.path().join("model.safetensors")).unwrap();
+    let weights = Weights::from_dir(dir.path(), &Device::Cpu).unwrap();
+    (dir, weights)
+}
+
+/// transformers saves a fine-tuned model with one tensor per expert and projection.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_checkpoint_with_one_tensor_per_expert_is_the_same_model() {
+    let (_dir, weights) = rewritten(|tensors| {
+        let fused: Vec<String> = tensors
+            .keys()
+            .filter(|name| name.contains(".mlp.experts."))
+            .cloned()
+            .collect();
+        assert_eq!(fused.len(), 2 * 9);
+        for name in fused {
+            let tensor = tensors.remove(&name).unwrap();
+            let (stem, projection) = name.rsplit_once('.').unwrap();
+            for expert in 0..4 {
+                let one = tensor.get(expert).unwrap();
+                let mut put = |projection: &str, t: Tensor| {
+                    let name = format!("{stem}.{expert}.{projection}.weight");
+                    tensors.insert(name, t.force_contiguous().unwrap());
+                };
+                match projection {
+                    "down_proj" => put("down_proj", one),
+                    _ => {
+                        put("gate_proj", one.narrow(0, 0, 16).unwrap());
+                        put("up_proj", one.narrow(0, 16, 16).unwrap());
+                    }
+                }
+            }
+        }
+    });
+    let model = Qwen35Model::from_weights(&weights, "model.language_model", tiny_config()).unwrap();
+    let reference = reference();
+    let tokens = ids_of(&reference, "long");
+    let logits = run(&model, &mut model.new_cache(), &tokens, &[64]);
+    let gap = gap(&logits, &reference["long.logits"]);
+    println!("one tensor per expert: {gap:e}");
+    assert!(gap < TOLERANCE, "{gap}");
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_checkpoint_with_one_tensor_per_expert_is_the_same_model");
+}
+
+/// Returning to an earlier position restores everything a draft changed: the n-gram history, the
+/// convolution's rows, the group a rejected token completed, and the KV and recurrent states.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_rolled_back_or_copied_cache_continues_exactly() {
+    let reference = reference();
+    let model = tiny(None);
+    let tokens = ids_of(&reference, "long");
+    let expected = &reference["long.logits"];
+    let rest = |cache: &mut Qwen35Cache, at: usize| {
+        let logits = run(&model, cache, &tokens[at..], &vec![1; 64 - at]);
+        gap(&logits, &expected.narrow(0, at, 64 - at).unwrap())
+    };
+    let drafted = 6;
+    for kind in ["growing", "static"] {
+        // Every place in a group, before and after the budget fills, and around the end of text.
+        for at in (1..=18).chain(35..=42).chain([57]) {
+            let mut cache = match kind {
+                "growing" => model.new_cache_with_checkpoints(drafted),
+                _ => model.new_static_cache(80, drafted).unwrap(),
+            };
+            run(&model, &mut cache, &tokens[..at], &[at]);
+            let mut copy = cache.try_clone().unwrap();
+            for kept in [0, 1, drafted] {
+                // The draft's first `kept` tokens are the true ones.
+                let mut draft = vec![7u32; drafted];
+                let accepted = kept.min(64 - at);
+                draft[..accepted].copy_from_slice(&tokens[at..at + accepted]);
+                let mut trial = cache.try_clone().unwrap();
+                run(&model, &mut trial, &draft, &[drafted]);
+                trial.rollback_to((at + accepted) as i32).unwrap();
+                let gap = rest(&mut trial, at + accepted);
+                assert!(gap < TOLERANCE, "{kind}, {accepted} kept at {at}: {gap}");
+            }
+            // The clones above did not touch what they were made from.
+            run(&model, &mut copy, &[9, 9, 9, 9, 9], &[5]);
+            let gap = rest(&mut cache, at);
+            assert!(gap < TOLERANCE, "{kind}, copied at {at}: {gap}");
+        }
+    }
+    // Further back than the cache keeps is refused, and a reset starts over.
+    let mut cache = model.new_cache_with_checkpoints(2);
+    run(&model, &mut cache, &tokens, &[60, 1, 1, 1, 1]);
+    assert!(matches!(
+        cache.rollback_to(40),
+        Err(Error::RollbackUnavailable { .. })
+    ));
+    cache.reset();
+    assert!(rest(&mut cache, 0) < TOLERANCE);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_rolled_back_or_copied_cache_continues_exactly");
+}
+
+/// A prompt longer than one piece, as tokens and as embeddings: the pieces run as forwards of their
+/// own would, which the divisions above compare with the reference.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_long_prompt_runs_in_pieces() {
+    let model = tiny(None);
+    let length = PREFILL_CHUNK + 301;
+    let tokens: Vec<u32> = (0..length as u32).map(|i| (i * i + 7 * i) % 249).collect();
+    let pieces = run(
+        &model,
+        &mut model.new_cache(),
+        &tokens,
+        &[PREFILL_CHUNK, 301],
+    );
+    let pieces = pieces
+        .narrow(1, length - 301, 301)
+        .unwrap()
+        .squeeze(0)
+        .unwrap();
+    let last = |logits: Tensor| gap(&logits.narrow(1, length - 301, 301).unwrap(), &pieces);
+    let whole = run(&model, &mut model.new_cache(), &tokens, &[length]);
+    assert_eq!(last(whole), 0.0);
+
+    let embeds = model.embed_input_ids(&ids(&tokens)).unwrap();
+    let positions: Vec<i32> = (0..length as i32).collect();
+    let mut cache = model.new_cache();
+    let mut from_embeds = |staged: &[u32]| {
+        let staged: Vec<i32> = staged.iter().map(|&id| id as i32).collect();
+        cache.set_prompt_ids(&staged);
+        model.forward_from_embeds_deepstack_with_hidden(
+            &embeds,
+            [&positions, &positions, &positions],
+            &mut cache,
+            &vec![false; length],
+            &[],
+        )
+    };
+    // Embeddings without the ids they stand for are refused before anything runs.
+    assert!(from_embeds(&tokens[1..]).is_err());
+    assert_eq!(last(from_embeds(&tokens).unwrap().0), 0.0);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_long_prompt_runs_in_pieces");
+}

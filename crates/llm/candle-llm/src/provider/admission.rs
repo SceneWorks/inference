@@ -67,7 +67,7 @@ pub(crate) fn loaded_file_bytes(path: &Path) -> std::io::Result<u64> {
 }
 
 /// Whether `config` is a Qwen4 snapshot's.
-pub(super) fn is_qwen4(config: &Value) -> bool {
+pub(crate) fn is_qwen4(config: &Value) -> bool {
     matches!(Qwen4Moe::from_config(config), Ok(Some(_)))
 }
 

@@ -14,6 +14,8 @@ pub(super) struct JsonMask<'a> {
     initial_reasoning: bool,
     reasoning: bool,
     reasoning_tail: String,
+    /// The only token that ends the reasoning, when its text alone does not.
+    close: Option<u32>,
     allow: Vec<bool>,
     allow_packed: Vec<u32>,
 }
@@ -44,9 +46,15 @@ impl<'a> JsonMask<'a> {
             initial_reasoning: reasoning,
             reasoning,
             reasoning_tail: String::new(),
+            close: None,
             allow: vec![false; table.pieces.len()],
             allow_packed: vec![0u32; table.pieces.len().div_ceil(32)],
         }
+    }
+
+    /// Let only the token `close`, if one is given, end the reasoning, and not text that spells it.
+    pub(super) fn closed_by(self, close: Option<u32>) -> Self {
+        Self { close, ..self }
     }
 
     pub(super) fn accept_reasoning_piece(&mut self, piece: &str) {
@@ -73,6 +81,10 @@ impl<'a> JsonMask<'a> {
         for (id, slot) in self.allow.iter_mut().enumerate() {
             if self.stop_ids.contains(&(id as u32)) {
                 *slot = false;
+                continue;
+            }
+            if self.close.is_some() {
+                *slot = true;
                 continue;
             }
             let mut candidate = self.reasoning_tail.clone();
@@ -131,7 +143,9 @@ impl ConstraintMask for JsonMask<'_> {
     }
 
     fn accept(&mut self, token: i32) {
-        if self.reasoning {
+        if self.reasoning && self.close.is_some() {
+            self.reasoning = self.close != Some(token as u32);
+        } else if self.reasoning {
             let piece = self
                 .table
                 .pieces

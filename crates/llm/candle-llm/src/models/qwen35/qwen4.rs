@@ -331,6 +331,13 @@ impl GroupIndex {
     ) -> Result<Self> {
         let norm =
             |name: &str| norm_weight(w, format!("{prefix}.{name}.weight"), &[sparse.head_dim]);
+        // Every round of `largest` must leave fewer values than it got.
+        if sparse.budget_groups() > SORT_WIDTH / 2 {
+            return Err(unsupported(&format!(
+                "an attention budget of {} groups",
+                sparse.budget_groups()
+            )));
+        }
         Ok(Self {
             qk: w.linear(&format!("{prefix}.index_qk_proj.weight"), dtype, None)?,
             q_norm: norm("q_layernorm")?,
