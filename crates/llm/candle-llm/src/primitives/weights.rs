@@ -329,6 +329,10 @@ impl Weights {
         self.encoded.get(key).map(|r| &r.device)
     }
 
+    pub(crate) fn has_native_projection(&self, key: &str) -> bool {
+        self.encoded.contains_key(key) || self.native_weights.contains_key(key)
+    }
+
     pub(crate) fn tensor_device(&self, key: &str) -> Result<&Device> {
         if let Some(row) = self.encoded.get(key) {
             return Ok(&row.device);

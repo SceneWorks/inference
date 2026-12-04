@@ -21,10 +21,12 @@
 //! while the rest of the decoder runs in the device compute dtype (bf16 on GPU, f32 on CPU).
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use candle_core::{DType, Device, Tensor};
 use candle_nn::ops::sigmoid;
+use candle_quant_kernels::nvfp4_shape_refusal;
 use serde_json::Value;
 
 use crate::decode::step::{
@@ -190,6 +192,589 @@ fn debug_assert_priced(key: &str, format: Option<&ProjectionFormat>) {
         format.is_none() || quantizes_tensor(key),
         "`{key}` is quantized on load but `quantizes_tensor` does not price it"
     );
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_UNFUSED_PROJECTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn unfused_projections_forced() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_UNFUSED_PROJECTIONS.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Run `f` with horizontal load-time projection fusion disabled on this thread (test parity seam).
+#[cfg(test)]
+pub(crate) fn with_unfused_projections<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCE_UNFUSED_PROJECTIONS.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(FORCE_UNFUSED_PROJECTIONS.with(|c| c.replace(true)));
+    f()
+}
+
+#[derive(Clone, Copy)]
+struct HorizPart<'a> {
+    key: &'a str,
+    width: usize,
+    quantized_slot: bool,
+}
+
+#[derive(Clone, Copy)]
+struct HorizLoadCtx<'a> {
+    w: &'a Weights,
+    cfg: &'a Qwen35Config,
+    dtype: DType,
+    base_format: Option<&'a ProjectionFormat>,
+    modelopt: bool,
+    prism: Option<&'a PrismRegistry>,
+    device: &'a Device,
+}
+
+enum HorizGroup<const N: usize> {
+    Separate([Projection; N]),
+    Fused {
+        proj: Projection,
+        widths: [usize; N],
+    },
+}
+
+fn same_projection_format(a: Option<&ProjectionFormat>, b: Option<&ProjectionFormat>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(ProjectionFormat::Ggml(x)), Some(ProjectionFormat::Ggml(y))) => x == y,
+        (Some(ProjectionFormat::Nvfp4(_)), Some(ProjectionFormat::Nvfp4(_))) => true,
+        _ => false,
+    }
+}
+
+fn clear_projection_adapter(p: &mut Projection) -> Result<()> {
+    if let Projection::Adapted(adapt) = p {
+        let base = adapt.dense_base().ok_or_else(|| {
+            Error::Unsupported("cannot clear LoRA adapter from non-dense projection".into())
+        })?;
+        *p = Projection::Dense(base.clone());
+    }
+    Ok(())
+}
+
+impl<const N: usize> HorizGroup<N> {
+    fn from_separate(parts: [Projection; N]) -> Self {
+        Self::Separate(parts)
+    }
+
+    fn try_fuse_keys(ctx: HorizLoadCtx<'_>, parts: [HorizPart<'_>; N]) -> Result<Option<Self>> {
+        let HorizLoadCtx {
+            w,
+            cfg,
+            dtype,
+            base_format,
+            modelopt,
+            device,
+            ..
+        } = ctx;
+        if unfused_projections_forced() || modelopt {
+            return Ok(None);
+        }
+        let mut raw_tensors = Vec::with_capacity(N);
+        for part in &parts {
+            let stem = part.key.strip_suffix(".weight").unwrap_or(part.key);
+            if w.has_native_projection(part.key)
+                || w.contains(&format!("{stem}.scales"))
+                || core_llm::modelopt::quantized_stem(part.key, |k| w.contains(k)).is_some()
+            {
+                return Ok(None);
+            }
+            let Some(t) = w.plain(part.key) else {
+                return Ok(None);
+            };
+            raw_tensors.push(t);
+        }
+        let widths: [usize; N] = std::array::from_fn(|i| parts[i].width);
+        let stored_infos: Vec<Option<(candle_core::quantized::GgmlDType, usize, usize)>> =
+            raw_tensors
+                .iter()
+                .map(|t| {
+                    if t.rank() == 3 {
+                        crate::primitives::quant::ggml_block_storage(
+                            t.dtype() == DType::U8,
+                            t.dims(),
+                        )
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+        if stored_infos.iter().all(Option::is_some) {
+            let mut infos = stored_infos.into_iter().map(Option::unwrap);
+            let (dtype0, rows0, cols0) = infos.next().expect("N >= 1");
+            if rows0 != parts[0].width {
+                return Ok(None);
+            }
+            for ((dt, r, c), part) in infos.zip(&parts[1..]) {
+                if dt != dtype0 || c != cols0 || r != part.width {
+                    return Ok(None);
+                }
+            }
+            let fmt0 = cfg.tensor_format(parts[0].key, base_format);
+            let format_compat = |fmt: &Option<ProjectionFormat>| -> Option<(u32, bool)> {
+                match fmt {
+                    None => Some((0, false)),
+                    Some(ProjectionFormat::Ggml(q)) => Some((q.bits(), q.dequantizes_forward())),
+                    Some(ProjectionFormat::Nvfp4(_)) => None,
+                }
+            };
+            let Some(key0) = format_compat(&fmt0) else {
+                return Ok(None);
+            };
+            for part in &parts[1..] {
+                let fmt_i = cfg.tensor_format(part.key, base_format);
+                if format_compat(&fmt_i) != Some(key0) {
+                    return Ok(None);
+                }
+            }
+            let fused_blocks = Tensor::cat(&raw_tensors, 0)?;
+            let stem = parts[0].key.strip_suffix(".weight").unwrap_or(parts[0].key);
+            let proj =
+                Projection::load_stored_blocks(stem, &fused_blocks, None, fmt0.as_ref(), device)?;
+            return Ok(Some(Self::Fused { proj, widths }));
+        }
+
+        if raw_tensors.iter().any(|t| is_ggml_block_tensor(t)) {
+            return Ok(None);
+        }
+        let mut cols0 = None;
+        for (t, part) in raw_tensors.iter().zip(&parts) {
+            let Ok((rows, cols)) = t.dims2() else {
+                return Ok(None);
+            };
+            if rows != part.width {
+                return Ok(None);
+            }
+            match cols0 {
+                None => cols0 = Some(cols),
+                Some(c0) if c0 != cols => return Ok(None),
+                Some(_) => {}
+            }
+        }
+        let cols0 = cols0.expect("N >= 1");
+        let eff_fmt = |part: &HorizPart<'_>| -> Option<ProjectionFormat> {
+            if part.quantized_slot {
+                scale_less_format(modelopt, cfg.tensor_format(part.key, base_format).as_ref())
+                    .cloned()
+            } else {
+                None
+            }
+        };
+        let fmt0 = eff_fmt(&parts[0]);
+        for part in &parts[1..] {
+            let fmt_i = eff_fmt(part);
+            if !same_projection_format(fmt0.as_ref(), fmt_i.as_ref()) {
+                return Ok(None);
+            }
+        }
+        if matches!(fmt0, Some(ProjectionFormat::Nvfp4(_))) {
+            let total_rows: usize = widths.iter().sum();
+            if parts
+                .iter()
+                .any(|p| nvfp4_shape_refusal(p.width, cols0).is_err())
+                || nvfp4_shape_refusal(total_rows, cols0).is_err()
+            {
+                return Ok(None);
+            }
+        }
+        let cast: Vec<Tensor> = raw_tensors
+            .iter()
+            .map(|t| t.to_dtype(dtype))
+            .collect::<candle_core::Result<_>>()?;
+        let refs: Vec<&Tensor> = cast.iter().collect();
+        let fused_dense = Tensor::cat(&refs, 0)?;
+        drop(cast);
+        let proj = Projection::load_as(fused_dense, None, fmt0.as_ref())?;
+        Ok(Some(Self::Fused { proj, widths }))
+    }
+
+    fn keyed(ctx: HorizLoadCtx<'_>, parts: [HorizPart<'_>; N]) -> Result<Self> {
+        let HorizLoadCtx {
+            w,
+            cfg,
+            dtype,
+            base_format,
+            modelopt,
+            prism,
+            device,
+        } = ctx;
+        for part in &parts {
+            if part.quantized_slot {
+                debug_assert_priced(part.key, base_format);
+            }
+        }
+        if prism.is_none() {
+            if let Some(fused) = Self::try_fuse_keys(ctx, parts)? {
+                return Ok(fused);
+            }
+        }
+        let mut separate = Vec::with_capacity(N);
+        for part in &parts {
+            let proj = if let Some(weight) = prism.and_then(|registry| registry.get(part.key)) {
+                Projection::load_prism(weight.clone())
+            } else if part.quantized_slot {
+                let fmt = cfg.tensor_format(part.key, base_format);
+                keyed_projection(w, part.key, dtype, fmt.as_ref(), modelopt, device)?
+            } else {
+                match w
+                    .plain(part.key)
+                    .filter(|t| prism.is_none() && is_ggml_block_tensor(t))
+                {
+                    Some(t) => {
+                        let stem = part.key.strip_suffix(".weight").unwrap_or(part.key);
+                        let fmt = cfg.tensor_format(part.key, base_format);
+                        Projection::load_stored_blocks(stem, t, None, fmt.as_ref(), device)?
+                    }
+                    None => w.linear(part.key, dtype, None)?,
+                }
+            };
+            separate.push(proj);
+        }
+        Ok(Self::Separate(
+            separate.try_into().unwrap_or_else(|_| unreachable!()),
+        ))
+    }
+
+    fn record(&self, census: &mut WeightCensus) {
+        match self {
+            Self::Fused { proj, .. } => census.projections.record(proj),
+            Self::Separate(parts) => {
+                for p in parts {
+                    census.projections.record(p);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn push_frozen_tensors(&self, values: &mut Vec<Tensor>) -> Result<()> {
+        fn push_proj(p: &Projection, values: &mut Vec<Tensor>) -> Result<()> {
+            match p {
+                Projection::Dense(linear) => {
+                    values.push(linear.weight().clone());
+                    values.extend(linear.bias().cloned());
+                    Ok(())
+                }
+                _ => Err(Error::Msg(
+                    "frozen dense encoder audit cannot inspect a packed projection".into(),
+                )),
+            }
+        }
+        match self {
+            Self::Fused { proj, widths } => match proj {
+                Projection::Dense(linear) => {
+                    let w = linear.weight();
+                    let b = linear.bias();
+                    let mut off = 0usize;
+                    for &width in widths.iter() {
+                        values.push(w.narrow(0, off, width)?);
+                        if let Some(bias) = b {
+                            values.push(bias.narrow(0, off, width)?);
+                        }
+                        off += width;
+                    }
+                    Ok(())
+                }
+                _ => Err(Error::Msg(
+                    "frozen dense encoder audit cannot inspect a packed projection".into(),
+                )),
+            },
+            Self::Separate(parts) => {
+                for p in parts {
+                    push_proj(p, values)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn part_dims(&self, idx: usize) -> Option<(usize, usize)> {
+        match self {
+            Self::Separate(parts) => parts.get(idx).map(Projection::dims),
+            Self::Fused { proj, widths } => {
+                let &width = widths.get(idx)?;
+                let (_, in_features) = proj.dims();
+                Some((width, in_features))
+            }
+        }
+    }
+
+    fn part_is_dense(&self, idx: usize) -> Option<(&'static str, bool)> {
+        match self {
+            Self::Separate(parts) => parts
+                .get(idx)
+                .map(|p| (p.kind().label(), matches!(p, Projection::Dense(_)))),
+            Self::Fused { proj, .. } => {
+                Some((proj.kind().label(), matches!(proj, Projection::Dense(_))))
+            }
+        }
+    }
+
+    fn part_is_adapted(&self, idx: usize) -> bool {
+        match self {
+            Self::Separate(parts) => parts
+                .get(idx)
+                .is_some_and(|p| matches!(p, Projection::Adapted(_))),
+            Self::Fused { .. } => false,
+        }
+    }
+
+    fn part_ref(&self, idx: usize) -> Option<&Projection> {
+        match self {
+            Self::Separate(parts) => parts.get(idx),
+            Self::Fused { .. } => None,
+        }
+    }
+
+    fn ensure_separate(&mut self) -> Result<&mut [Projection; N]> {
+        if let Self::Fused { proj, widths } = self {
+            let Projection::Dense(linear) = proj else {
+                return Err(Error::Unsupported(format!(
+                    "cannot slice fused {} projection",
+                    proj.kind().label()
+                )));
+            };
+            let (total_rows, _) = linear.weight_dims()?;
+            let expected: usize = widths.iter().sum();
+            if total_rows != expected {
+                return Err(Error::Config(format!(
+                    "fused projection rows {total_rows} != sum of slice widths {expected}"
+                )));
+            }
+            let w = linear.weight();
+            let b = linear.bias();
+            let mut off = 0usize;
+            let mut separate = Vec::with_capacity(N);
+            for &width in widths.iter() {
+                let w_slice = w.narrow(0, off, width)?;
+                let b_slice = b.map(|bias| bias.narrow(0, off, width)).transpose()?;
+                separate.push(Projection::Dense(candle_nn::Linear::new(w_slice, b_slice)));
+                off += width;
+            }
+            *self = Self::Separate(separate.try_into().unwrap_or_else(|_| unreachable!()));
+        }
+        match self {
+            Self::Separate(parts) => Ok(parts),
+            Self::Fused { .. } => unreachable!(),
+        }
+    }
+
+    fn clear_adapters_and_refuse(&mut self) -> Result<()> {
+        let Self::Separate(parts) = self else {
+            return Ok(());
+        };
+        for p in parts.iter_mut() {
+            clear_projection_adapter(p)?;
+        }
+        if unfused_projections_forced() {
+            return Ok(());
+        }
+        let Some(ref0) = parts.first().and_then(|p| match p {
+            Projection::Dense(l) => Some(l),
+            _ => None,
+        }) else {
+            return Ok(());
+        };
+        let (rows0, cols0) = ref0.weight_dims()?;
+        let dt0 = ref0.weight().dtype();
+        let dev0 = ref0.weight().device().clone();
+        let has_bias0 = ref0.bias().is_some();
+        let mut weights = Vec::with_capacity(N);
+        let mut biases = Vec::with_capacity(N);
+        let mut widths = [rows0; N];
+        for (i, p) in parts.iter().enumerate() {
+            let Projection::Dense(l) = p else {
+                return Ok(());
+            };
+            let (r, c) = l.weight_dims()?;
+            if c != cols0
+                || l.weight().dtype() != dt0
+                || !l.weight().device().same_device(&dev0)
+                || l.bias().is_some() != has_bias0
+            {
+                return Ok(());
+            }
+            widths[i] = r;
+            weights.push(l.weight());
+            if let Some(bias) = l.bias() {
+                biases.push(bias);
+            }
+        }
+        let fused_w = Tensor::cat(&weights, 0)?;
+        let fused_b = if has_bias0 {
+            Some(Tensor::cat(&biases, 0)?)
+        } else {
+            None
+        };
+        *self = Self::Fused {
+            proj: Projection::Dense(candle_nn::Linear::new(fused_w, fused_b)),
+            widths,
+        };
+        Ok(())
+    }
+
+    fn forward_split(&self, x: &Tensor) -> Result<[Tensor; N]> {
+        match self {
+            Self::Separate(parts) => {
+                let mut outs = Vec::with_capacity(N);
+                for p in parts {
+                    outs.push(p.forward(x)?);
+                }
+                Ok(outs.try_into().unwrap_or_else(|_| unreachable!()))
+            }
+            Self::Fused { proj, widths } => {
+                let y = proj.forward(x)?;
+                let axis = y.rank() - 1;
+                let mut off = 0usize;
+                let mut outs = Vec::with_capacity(N);
+                for &width in widths.iter() {
+                    outs.push(y.narrow(axis, off, width)?.contiguous()?);
+                    off += width;
+                }
+                Ok(outs.try_into().unwrap_or_else(|_| unreachable!()))
+            }
+        }
+    }
+}
+
+enum DeltaInProj {
+    FusedAll(HorizGroup<4>),
+    Paired {
+        qkvz: HorizGroup<2>,
+        ab: HorizGroup<2>,
+    },
+}
+
+impl DeltaInProj {
+    fn keyed(ctx: HorizLoadCtx<'_>, parts: [HorizPart<'_>; 4]) -> Result<Self> {
+        for part in &parts {
+            if part.quantized_slot {
+                debug_assert_priced(part.key, ctx.base_format);
+            }
+        }
+        if ctx.prism.is_none() {
+            if let Some(fused) = HorizGroup::<4>::try_fuse_keys(ctx, parts)? {
+                return Ok(Self::FusedAll(fused));
+            }
+        }
+        let qkvz = HorizGroup::<2>::keyed(ctx, [parts[0], parts[1]])?;
+        let ab = HorizGroup::<2>::keyed(ctx, [parts[2], parts[3]])?;
+        Ok(Self::Paired { qkvz, ab })
+    }
+
+    fn record(&self, census: &mut WeightCensus) {
+        match self {
+            Self::FusedAll(g) => g.record(census),
+            Self::Paired { qkvz, ab } => {
+                qkvz.record(census);
+                ab.record(census);
+            }
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn push_frozen_tensors(&self, values: &mut Vec<Tensor>) -> Result<()> {
+        match self {
+            Self::FusedAll(g) => g.push_frozen_tensors(values),
+            Self::Paired { qkvz, ab } => {
+                qkvz.push_frozen_tensors(values)?;
+                ab.push_frozen_tensors(values)
+            }
+        }
+    }
+
+    fn part_dims(&self, idx: usize) -> Option<(usize, usize)> {
+        match self {
+            Self::FusedAll(g) => g.part_dims(idx),
+            Self::Paired { qkvz, ab } => match idx {
+                0 | 1 => qkvz.part_dims(idx),
+                2 | 3 => ab.part_dims(idx - 2),
+                _ => None,
+            },
+        }
+    }
+
+    fn part_is_dense(&self, idx: usize) -> Option<(&'static str, bool)> {
+        match self {
+            Self::FusedAll(g) => g.part_is_dense(idx),
+            Self::Paired { qkvz, ab } => match idx {
+                0 | 1 => qkvz.part_is_dense(idx),
+                2 | 3 => ab.part_is_dense(idx - 2),
+                _ => None,
+            },
+        }
+    }
+
+    fn part_is_adapted(&self, idx: usize) -> bool {
+        match self {
+            Self::FusedAll(g) => g.part_is_adapted(idx),
+            Self::Paired { qkvz, ab } => match idx {
+                0 | 1 => qkvz.part_is_adapted(idx),
+                2 | 3 => ab.part_is_adapted(idx - 2),
+                _ => false,
+            },
+        }
+    }
+
+    fn part_ref(&self, idx: usize) -> Option<&Projection> {
+        match self {
+            Self::FusedAll(g) => g.part_ref(idx),
+            Self::Paired { qkvz, ab } => match idx {
+                0 | 1 => qkvz.part_ref(idx),
+                2 | 3 => ab.part_ref(idx - 2),
+                _ => None,
+            },
+        }
+    }
+
+    fn ensure_separate_mut(&mut self, idx: usize) -> Result<&mut Projection> {
+        match self {
+            Self::FusedAll(g) => Ok(&mut g.ensure_separate()?[idx]),
+            Self::Paired { qkvz, ab } => match idx {
+                0 | 1 => Ok(&mut qkvz.ensure_separate()?[idx]),
+                2 | 3 => Ok(&mut ab.ensure_separate()?[idx - 2]),
+                _ => Err(Error::Config(format!("invalid DeltaInProj index {idx}"))),
+            },
+        }
+    }
+
+    fn clear_adapters_and_refuse(&mut self) -> Result<()> {
+        match self {
+            Self::FusedAll(g) => g.clear_adapters_and_refuse(),
+            Self::Paired { qkvz, ab } => {
+                qkvz.clear_adapters_and_refuse()?;
+                ab.clear_adapters_and_refuse()
+            }
+        }
+    }
+
+    fn forward_split(&self, x: &Tensor) -> Result<[Tensor; 4]> {
+        match self {
+            Self::FusedAll(g) => g.forward_split(x),
+            Self::Paired { qkvz, ab } => {
+                let [qkv, z] = qkvz.forward_split(x)?;
+                let [a, b] = ab.forward_split(x)?;
+                Ok([qkv, z, a, b])
+            }
+        }
+    }
 }
 
 fn checkpoint_norm_weight(weight: Tensor, prism: bool) -> Result<Tensor> {
@@ -452,14 +1037,11 @@ fn l2norm(x: &Tensor, eps: f64) -> Result<Tensor> {
 struct GatedDeltaNet {
     /// Transformers 5.18 keeps Q/K normalization, decay and output gate math in F32.
     sensenova: bool,
-    in_proj_qkv: Projection, // [key_dim·2 + value_dim, hidden] → conv'd
-    in_proj_z: Projection,   // [value_dim, hidden]             → output gate
-    in_proj_a: Projection,   // [Hv, hidden]                    → decay input
-    in_proj_b: Projection,   // [Hv, hidden]                    → delta-strength input
-    conv_weight: Tensor,     // [conv_dim, K]
-    a_log: Tensor,           // [Hv]
-    dt_bias: Tensor,         // [Hv]
-    norm_weight: Tensor,     // [Dv] (RMSNormGated; loaded directly, ones-centered)
+    in_proj: DeltaInProj, // [qkv, z, a, b] horizontally fused when compatible
+    conv_weight: Tensor,  // [conv_dim, K]
+    a_log: Tensor,        // [Hv]
+    dt_bias: Tensor,      // [Hv]
+    norm_weight: Tensor,  // [Dv] (RMSNormGated; loaded directly, ones-centered)
     out_proj: Projection,
     num_k_heads: usize,
     num_v_heads: usize,
@@ -474,15 +1056,8 @@ struct GatedDeltaNet {
 
 impl GatedDeltaNet {
     fn record(&self, census: &mut WeightCensus) {
-        for p in [
-            &self.in_proj_qkv,
-            &self.in_proj_z,
-            &self.in_proj_a,
-            &self.in_proj_b,
-            &self.out_proj,
-        ] {
-            census.projections.record(p);
-        }
+        self.in_proj.record(census);
+        census.projections.record(&self.out_proj);
         for t in [
             &self.conv_weight,
             &self.a_log,
@@ -681,15 +1256,9 @@ impl GatedDeltaNet {
 
     fn project_conv_inputs(&self, x: &Tensor) -> Result<(Tensor, DType, Tensor, Tensor, Tensor)> {
         let (b, s, _) = x.dims3()?;
-        // Four independent in-projections (dtype follows the projection weights).
-        let mixed = self.in_proj_qkv.forward(x)?; // [b,s,conv_dim] = q‖k‖v channels
+        let [mixed, z_flat, a_in, b_in] = self.in_proj.forward_split(x)?;
         let dt = mixed.dtype();
-        let z = self
-            .in_proj_z
-            .forward(x)?
-            .reshape((b, s, self.num_v_heads, self.head_v_dim))?; // output gate
-        let a_in = self.in_proj_a.forward(x)?; // [b,s,Hv] decay input
-        let b_in = self.in_proj_b.forward(x)?; // [b,s,Hv] delta-strength input
+        let z = z_flat.reshape((b, s, self.num_v_heads, self.head_v_dim))?; // output gate
         Ok((mixed, dt, z, a_in, b_in))
     }
 
@@ -816,9 +1385,7 @@ impl GatedDeltaNet {
 
 /// The gated full-attention layer (`Qwen3NextAttention`).
 struct Qwen35Attention {
-    q_proj: Projection, // out = num_heads · head_dim · 2 (queries ‖ gate)
-    k_proj: Projection,
-    v_proj: Projection,
+    qkv: HorizGroup<3>, // [q_proj, k_proj, v_proj] (q_proj = queries ‖ gate)
     o_proj: Projection,
     q_norm: Tensor,
     k_norm: Tensor,
@@ -864,14 +1431,15 @@ impl Qwen35Attention {
         let (nh, nkv, hd) = (self.num_heads, self.num_kv_heads, self.head_dim);
 
         // q_proj is doubled into [queries ‖ gate]; split along the head_dim axis.
-        let qg = self.q_proj.forward(x)?.reshape((b, s, nh, 2 * hd))?;
+        let [qg_flat, k_flat, v_flat] = self.qkv.forward_split(x)?;
+        let qg = qg_flat.reshape((b, s, nh, 2 * hd))?;
         let q = qg.narrow(3, 0, hd)?.contiguous()?;
         let gate = qg
             .narrow(3, hd, hd)?
             .contiguous()?
             .reshape((b, s, nh * hd))?;
-        let k = self.k_proj.forward(x)?.reshape((b, s, nkv, hd))?;
-        let v = self.v_proj.forward(x)?.reshape((b, s, nkv, hd))?;
+        let k = k_flat.reshape((b, s, nkv, hd))?;
+        let v = v_flat.reshape((b, s, nkv, hd))?;
 
         // Per-head QK-norm then partial RoPE (NeoX) — one fused leaf each (sc-24137) — then
         // transpose into head-major [b,H,s,hd].
@@ -1057,21 +1625,18 @@ impl Qwen35Attention {
 
 /// Dense SwiGLU MLP (`Qwen3_5MLP`) — the 27B FFN.
 struct Mlp {
-    gate: Projection,
-    up: Projection,
+    gate_up: HorizGroup<2>,
     down: Projection,
 }
 
 impl Mlp {
     fn record(&self, census: &mut WeightCensus) {
-        for p in [&self.gate, &self.up, &self.down] {
-            census.projections.record(p);
-        }
+        self.gate_up.record(census);
+        census.projections.record(&self.down);
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let gate = self.gate.forward(x)?;
-        let up = self.up.forward(x)?;
+        let [gate, up] = self.gate_up.forward_split(x)?;
         self.down.forward(&swiglu(&gate, &up)?)
     }
 }
@@ -1121,9 +1686,8 @@ impl DecoderLayer {
         match &self.mixer {
             Mixer::Delta(d) => d.record(census),
             Mixer::Attn(a) => {
-                for p in [&a.q_proj, &a.k_proj, &a.v_proj, &a.o_proj] {
-                    census.projections.record(p);
-                }
+                a.qkv.record(census);
+                census.projections.record(&a.o_proj);
                 census.record_tensor(&a.q_norm);
                 census.record_tensor(&a.k_norm);
             }
@@ -2383,19 +2947,45 @@ pub struct Qwen35Model {
 /// un-fused here into per-expert SwiGLUs. The per-expert one (the bf16 Qwen3.5 release) stores
 /// each expert's `experts.{e}.{gate,up,down}_proj.weight`, read as keyed projections.
 fn build_ffn(
-    w: &Weights,
+    ctx: HorizLoadCtx<'_>,
     lp: &str,
-    cfg: &Qwen35Config,
-    format: Option<&ProjectionFormat>,
-    dtype: DType,
-    device: &Device,
     proj_q: &dyn Fn(String) -> Result<Projection>,
+    allow_horiz_dense: bool,
 ) -> Result<Ffn> {
+    let HorizLoadCtx {
+        w,
+        cfg,
+        dtype,
+        base_format: format,
+        device,
+        ..
+    } = ctx;
     let lp = |s: &str| format!("{lp}{s}");
     let Some(moe) = &cfg.moe else {
+        let gate_key = lp("mlp.gate_proj.weight");
+        let up_key = lp("mlp.up_proj.weight");
+        let gate_up = if allow_horiz_dense {
+            let inter = cfg.intermediate_size as usize;
+            HorizGroup::keyed(
+                ctx,
+                [
+                    HorizPart {
+                        key: &gate_key,
+                        width: inter,
+                        quantized_slot: true,
+                    },
+                    HorizPart {
+                        key: &up_key,
+                        width: inter,
+                        quantized_slot: true,
+                    },
+                ],
+            )?
+        } else {
+            HorizGroup::from_separate([proj_q(gate_key)?, proj_q(up_key)?])
+        };
         return Ok(Ffn::Dense(Mlp {
-            gate: proj_q(lp("mlp.gate_proj.weight"))?,
-            up: proj_q(lp("mlp.up_proj.weight"))?,
+            gate_up,
             down: proj_q(lp("mlp.down_proj.weight"))?,
         }));
     };
@@ -2723,9 +3313,17 @@ impl Qwen35Mtp {
         let modelopt = crate::modelopt::is_modelopt_checkpoint(w);
         let proj_q = |key: &str| -> Result<Projection> {
             debug_assert_priced(key, format);
-            keyed_projection(w, key, target.dtype, format, modelopt, &target.device)
+            let format = cfg.tensor_format(key, format);
+            keyed_projection(
+                w,
+                key,
+                target.dtype,
+                format.as_ref(),
+                modelopt,
+                &target.device,
+            )
         };
-        Self::assemble(w, target, format, &proj_q)
+        Self::assemble(w, target, format, modelopt, true, &proj_q)
     }
 
     /// Build the one-layer predictor from `mtp.`-prefixed tensors in `w`, reading each projection
@@ -2737,6 +3335,8 @@ impl Qwen35Mtp {
         w: &Weights,
         target: &Qwen35Model,
         format: Option<&ProjectionFormat>,
+        modelopt: bool,
+        allow_horiz: bool,
         proj_q: &dyn Fn(&str) -> Result<Projection>,
     ) -> Result<Self> {
         let cfg = &target.cfg;
@@ -2747,35 +3347,64 @@ impl Qwen35Mtp {
         let norm_w = |key: &str| -> Result<Tensor> { Ok(req(key)?.affine(1.0, 1.0)?) };
         let groups = (cfg.num_heads / cfg.num_kv_heads) as usize;
         let lp = |suffix: &str| format!("mtp.layers.0.{suffix}");
+        let nh = cfg.num_heads as usize;
+        let nkv = cfg.num_kv_heads as usize;
+        let hd = cfg.head_dim as usize;
+        let q_key = lp("self_attn.q_proj.weight");
+        let k_key = lp("self_attn.k_proj.weight");
+        let v_key = lp("self_attn.v_proj.weight");
+        let horiz_ctx = HorizLoadCtx {
+            w,
+            cfg,
+            dtype,
+            base_format: format,
+            modelopt,
+            prism: None,
+            device: &target.device,
+        };
+        let qkv = if allow_horiz {
+            HorizGroup::keyed(
+                horiz_ctx,
+                [
+                    HorizPart {
+                        key: &q_key,
+                        width: nh * hd * 2,
+                        quantized_slot: true,
+                    },
+                    HorizPart {
+                        key: &k_key,
+                        width: nkv * hd,
+                        quantized_slot: true,
+                    },
+                    HorizPart {
+                        key: &v_key,
+                        width: nkv * hd,
+                        quantized_slot: true,
+                    },
+                ],
+            )?
+        } else {
+            HorizGroup::from_separate([proj_q(&q_key)?, proj_q(&k_key)?, proj_q(&v_key)?])
+        };
         let layer = DecoderLayer {
             routers: None,
             input_ln: norm_w(&lp("input_layernorm.weight"))?,
             post_ln: norm_w(&lp("post_attention_layernorm.weight"))?,
             mixer: Mixer::Attn(Qwen35Attention {
-                q_proj: proj_q(&lp("self_attn.q_proj.weight"))?,
-                k_proj: proj_q(&lp("self_attn.k_proj.weight"))?,
-                v_proj: proj_q(&lp("self_attn.v_proj.weight"))?,
+                qkv,
                 o_proj: proj_q(&lp("self_attn.o_proj.weight"))?,
                 q_norm: norm_w(&lp("self_attn.q_norm.weight"))?,
                 k_norm: norm_w(&lp("self_attn.k_norm.weight"))?,
-                num_heads: cfg.num_heads as usize,
-                num_kv_heads: cfg.num_kv_heads as usize,
-                head_dim: cfg.head_dim as usize,
+                num_heads: nh,
+                num_kv_heads: nkv,
+                head_dim: hd,
                 groups,
                 scale: (cfg.head_dim as f32).powf(-0.5),
                 eps,
             }),
             // The predictor layer carries the body's FFN choice: the dense MLP (27B) or the
             // sparse-MoE block (35B-A3B), in either expert layout (vLLM `qwen3_5_mtp.py`).
-            ffn: build_ffn(
-                w,
-                &lp(""),
-                cfg,
-                format,
-                dtype,
-                &target.device,
-                &|key: String| proj_q(&key),
-            )?,
+            ffn: build_ffn(horiz_ctx, &lp(""), &|key: String| proj_q(&key), allow_horiz)?,
             eps,
         };
 
@@ -2917,7 +3546,7 @@ impl Qwen35Mtp {
                 None => keyed_projection(&w, key, target.dtype, None, false, &target.device),
             }
         };
-        Self::assemble(&w, target, None, &proj_q)
+        Self::assemble(&w, target, None, false, quant.is_none(), &proj_q)
     }
 
     /// The predictor's decoder layers (one for every head this runtime loads).
@@ -3163,41 +3792,218 @@ impl Qwen35Mtp {
     }
 }
 
-macro_rules! qwen_projection_slot {
-    ($layer:expr, $layer_idx:expr, $projection:expr $(, $mut_kw:tt)?) => {
-        match (&$($mut_kw)? $layer.mixer, &$($mut_kw)? $layer.ffn, $projection) {
-            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnQProj) => Ok(&$($mut_kw)? a.q_proj),
-            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnKProj) => Ok(&$($mut_kw)? a.k_proj),
-            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnVProj) => Ok(&$($mut_kw)? a.v_proj),
-            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnOProj) => Ok(&$($mut_kw)? a.o_proj),
+impl DecoderLayer {
+    fn projection_ref(&self, layer_idx: usize, proj: QwenLoraProjection) -> Option<&Projection> {
+        match (&self.mixer, &self.ffn, proj) {
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnQProj) => a.qkv.part_ref(0),
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnKProj) => a.qkv.part_ref(1),
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnVProj) => a.qkv.part_ref(2),
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnOProj) => Some(&a.o_proj),
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjQkv) => d.in_proj.part_ref(0),
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjZ) => d.in_proj.part_ref(1),
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjA) => d.in_proj.part_ref(2),
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjB) => d.in_proj.part_ref(3),
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnOutProj) => Some(&d.out_proj),
+            (_, Ffn::Dense(m), QwenLoraProjection::MlpGateProj) => m.gate_up.part_ref(0),
+            (_, Ffn::Dense(m), QwenLoraProjection::MlpUpProj) => m.gate_up.part_ref(1),
+            (_, Ffn::Dense(m), QwenLoraProjection::MlpDownProj) => Some(&m.down),
+            _ => {
+                let _ = layer_idx;
+                None
+            }
+        }
+    }
+
+    fn validate_adapter_target(
+        &self,
+        layer_idx: usize,
+        proj: QwenLoraProjection,
+    ) -> Result<(usize, usize)> {
+        let (is_adapted, kind_label, is_dense, dims) = match (&self.mixer, &self.ffn, proj) {
+            (_, Ffn::Moe(_), _) => {
+                return Err(Error::Unsupported(
+                    "LoRA adapter cannot target sparse MoE layers".into(),
+                ))
+            }
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnQProj) => {
+                let (k, dense) = a.qkv.part_is_dense(0).expect("valid qkv index");
+                (a.qkv.part_is_adapted(0), k, dense, a.qkv.part_dims(0))
+            }
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnKProj) => {
+                let (k, dense) = a.qkv.part_is_dense(1).expect("valid qkv index");
+                (a.qkv.part_is_adapted(1), k, dense, a.qkv.part_dims(1))
+            }
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnVProj) => {
+                let (k, dense) = a.qkv.part_is_dense(2).expect("valid qkv index");
+                (a.qkv.part_is_adapted(2), k, dense, a.qkv.part_dims(2))
+            }
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnOProj) => (
+                matches!(a.o_proj, Projection::Adapted(_)),
+                a.o_proj.kind().label(),
+                matches!(a.o_proj, Projection::Dense(_)),
+                Some(a.o_proj.dims()),
+            ),
             (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjQkv) => {
-                Ok(&$($mut_kw)? d.in_proj_qkv)
+                let (k, dense) = d.in_proj.part_is_dense(0).expect("valid in_proj index");
+                (
+                    d.in_proj.part_is_adapted(0),
+                    k,
+                    dense,
+                    d.in_proj.part_dims(0),
+                )
             }
             (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjZ) => {
-                Ok(&$($mut_kw)? d.in_proj_z)
+                let (k, dense) = d.in_proj.part_is_dense(1).expect("valid in_proj index");
+                (
+                    d.in_proj.part_is_adapted(1),
+                    k,
+                    dense,
+                    d.in_proj.part_dims(1),
+                )
             }
             (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjA) => {
-                Ok(&$($mut_kw)? d.in_proj_a)
+                let (k, dense) = d.in_proj.part_is_dense(2).expect("valid in_proj index");
+                (
+                    d.in_proj.part_is_adapted(2),
+                    k,
+                    dense,
+                    d.in_proj.part_dims(2),
+                )
             }
             (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjB) => {
-                Ok(&$($mut_kw)? d.in_proj_b)
+                let (k, dense) = d.in_proj.part_is_dense(3).expect("valid in_proj index");
+                (
+                    d.in_proj.part_is_adapted(3),
+                    k,
+                    dense,
+                    d.in_proj.part_dims(3),
+                )
             }
-            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnOutProj) => {
-                Ok(&$($mut_kw)? d.out_proj)
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnOutProj) => (
+                matches!(d.out_proj, Projection::Adapted(_)),
+                d.out_proj.kind().label(),
+                matches!(d.out_proj, Projection::Dense(_)),
+                Some(d.out_proj.dims()),
+            ),
+            (_, Ffn::Dense(m), QwenLoraProjection::MlpGateProj) => {
+                let (k, dense) = m.gate_up.part_is_dense(0).expect("valid gate_up index");
+                (
+                    m.gate_up.part_is_adapted(0),
+                    k,
+                    dense,
+                    m.gate_up.part_dims(0),
+                )
             }
-            (_, Ffn::Dense(m), QwenLoraProjection::MlpGateProj) => Ok(&$($mut_kw)? m.gate),
-            (_, Ffn::Dense(m), QwenLoraProjection::MlpUpProj) => Ok(&$($mut_kw)? m.up),
-            (_, Ffn::Dense(m), QwenLoraProjection::MlpDownProj) => Ok(&$($mut_kw)? m.down),
+            (_, Ffn::Dense(m), QwenLoraProjection::MlpUpProj) => {
+                let (k, dense) = m.gate_up.part_is_dense(1).expect("valid gate_up index");
+                (
+                    m.gate_up.part_is_adapted(1),
+                    k,
+                    dense,
+                    m.gate_up.part_dims(1),
+                )
+            }
+            (_, Ffn::Dense(m), QwenLoraProjection::MlpDownProj) => (
+                matches!(m.down, Projection::Adapted(_)),
+                m.down.kind().label(),
+                matches!(m.down, Projection::Dense(_)),
+                Some(m.down.dims()),
+            ),
+            (Mixer::Attn(_), _, proj) | (Mixer::Delta(_), _, proj) => {
+                return Err(Error::Config(format!(
+                    "LoRA adapter layer {} mixer type does not match projection `{}`",
+                    layer_idx,
+                    proj.peft_suffix()
+                )));
+            }
+        };
+        if is_adapted {
+            return Err(Error::Config(format!(
+                "LoRA adapter targets layer {} `{}` more than once",
+                layer_idx,
+                proj.peft_suffix()
+            )));
+        }
+        if !is_dense {
+            return Err(Error::Unsupported(format!(
+                "LoRA adapter layer {} `{}` base projection is not dense ({kind_label})",
+                layer_idx,
+                proj.peft_suffix(),
+            )));
+        }
+        dims.ok_or_else(|| {
+            Error::Config(format!(
+                "LoRA adapter layer {} `{}` shape unavailable",
+                layer_idx,
+                proj.peft_suffix()
+            ))
+        })
+    }
+
+    fn projection_mut(
+        &mut self,
+        layer_idx: usize,
+        proj: QwenLoraProjection,
+    ) -> Result<&mut Projection> {
+        match (&mut self.mixer, &mut self.ffn, proj) {
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnQProj) => {
+                Ok(&mut a.qkv.ensure_separate()?[0])
+            }
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnKProj) => {
+                Ok(&mut a.qkv.ensure_separate()?[1])
+            }
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnVProj) => {
+                Ok(&mut a.qkv.ensure_separate()?[2])
+            }
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnOProj) => Ok(&mut a.o_proj),
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjQkv) => {
+                d.in_proj.ensure_separate_mut(0)
+            }
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjZ) => {
+                d.in_proj.ensure_separate_mut(1)
+            }
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjA) => {
+                d.in_proj.ensure_separate_mut(2)
+            }
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjB) => {
+                d.in_proj.ensure_separate_mut(3)
+            }
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnOutProj) => Ok(&mut d.out_proj),
+            (_, Ffn::Dense(m), QwenLoraProjection::MlpGateProj) => {
+                Ok(&mut m.gate_up.ensure_separate()?[0])
+            }
+            (_, Ffn::Dense(m), QwenLoraProjection::MlpUpProj) => {
+                Ok(&mut m.gate_up.ensure_separate()?[1])
+            }
+            (_, Ffn::Dense(m), QwenLoraProjection::MlpDownProj) => Ok(&mut m.down),
             (_, Ffn::Moe(_), _) => Err(Error::Unsupported(
                 "LoRA adapter cannot target sparse MoE layers".into(),
             )),
             (Mixer::Attn(_), _, proj) | (Mixer::Delta(_), _, proj) => Err(Error::Config(format!(
                 "LoRA adapter layer {} mixer type does not match projection `{}`",
-                $layer_idx,
+                layer_idx,
                 proj.peft_suffix()
             ))),
         }
-    };
+    }
+
+    fn clear_adapters_and_refuse(&mut self) -> Result<()> {
+        match &mut self.mixer {
+            Mixer::Attn(a) => {
+                a.qkv.clear_adapters_and_refuse()?;
+                clear_projection_adapter(&mut a.o_proj)?;
+            }
+            Mixer::Delta(d) => {
+                d.in_proj.clear_adapters_and_refuse()?;
+                clear_projection_adapter(&mut d.out_proj)?;
+            }
+        }
+        if let Ffn::Dense(m) = &mut self.ffn {
+            m.gate_up.clear_adapters_and_refuse()?;
+            clear_projection_adapter(&mut m.down)?;
+        }
+        Ok(())
+    }
 }
 
 impl Qwen35Model {
@@ -3274,21 +4080,13 @@ impl Qwen35Model {
             }
             match &layer.mixer {
                 Mixer::Attn(a) => {
-                    for p in [&a.q_proj, &a.k_proj, &a.v_proj, &a.o_proj] {
-                        projection(p, &mut values)?;
-                    }
+                    a.qkv.push_frozen_tensors(&mut values)?;
+                    projection(&a.o_proj, &mut values)?;
                     values.extend([a.q_norm.clone(), a.k_norm.clone()]);
                 }
                 Mixer::Delta(d) => {
-                    for p in [
-                        &d.in_proj_qkv,
-                        &d.in_proj_z,
-                        &d.in_proj_a,
-                        &d.in_proj_b,
-                        &d.out_proj,
-                    ] {
-                        projection(p, &mut values)?;
-                    }
+                    d.in_proj.push_frozen_tensors(&mut values)?;
+                    projection(&d.out_proj, &mut values)?;
                     values.extend([
                         d.conv_weight.clone(),
                         d.a_log.clone(),
@@ -3299,9 +4097,8 @@ impl Qwen35Model {
             }
             match &layer.ffn {
                 Ffn::Dense(m) => {
-                    for p in [&m.gate, &m.up, &m.down] {
-                        projection(p, &mut values)?;
-                    }
+                    m.gate_up.push_frozen_tensors(&mut values)?;
+                    projection(&m.down, &mut values)?;
                 }
                 _ => {
                     return Err(Error::Msg(
@@ -3330,8 +4127,9 @@ impl Qwen35Model {
         layer_idx: usize,
         projection: QwenLoraProjection,
     ) -> Option<&Projection> {
-        let layer = self.layers.get(layer_idx)?;
-        qwen_projection_slot!(layer, layer_idx, projection).ok()
+        self.layers
+            .get(layer_idx)?
+            .projection_ref(layer_idx, projection)
     }
 
     /// Apply every validated PEFT LoRA projection in `validated` onto this dense Qwen3.5/3.8
@@ -3364,33 +4162,24 @@ impl Qwen35Model {
                 validated.geometry.num_hidden_layers
             )));
         }
-        let mut applied_count = 0usize;
         let num_layers = self.layers.len();
+        let mut seen = BTreeSet::new();
+        let mut prepared = Vec::with_capacity(validated.projections.len());
         for item in &validated.projections {
-            let layer = self.layers.get_mut(item.layer).ok_or_else(|| {
-                Error::Config(format!(
-                    "LoRA adapter references layer {} out of {num_layers} layers",
-                    item.layer,
-                ))
-            })?;
-            let proj_slot: &mut Projection =
-                qwen_projection_slot!(layer, item.layer, item.projection, mut)?;
-            if matches!(proj_slot, Projection::Adapted(_)) {
+            if !seen.insert((item.layer, item.projection)) {
                 return Err(Error::Config(format!(
                     "LoRA adapter targets layer {} `{}` more than once",
                     item.layer,
                     item.projection.peft_suffix()
                 )));
             }
-            if !matches!(proj_slot, Projection::Dense(_)) {
-                return Err(Error::Unsupported(format!(
-                    "LoRA adapter layer {} `{}` base projection is not dense ({:?})",
+            let layer = self.layers.get(item.layer).ok_or_else(|| {
+                Error::Config(format!(
+                    "LoRA adapter references layer {} out of {num_layers} layers",
                     item.layer,
-                    item.projection.peft_suffix(),
-                    proj_slot.kind()
-                )));
-            }
-            let actual_dims = proj_slot.dims();
+                ))
+            })?;
+            let actual_dims = layer.validate_adapter_target(item.layer, item.projection)?;
             let expected_dims = (item.out_features, item.in_features);
             if actual_dims != expected_dims {
                 return Err(Error::Config(format!(
@@ -3432,14 +4221,27 @@ impl Qwen35Model {
                 .to_device(&self.device)?
                 .to_dtype(factor_dtype)?
                 .contiguous()?;
-            *proj_slot = proj_slot.with_lora(a_t, b_t, item.scale, self.dtype)?;
-            applied_count += 1;
+            prepared.push((item.layer, item.projection, a_t, b_t, item.scale));
         }
-        if applied_count != validated.projections.len() {
+        if prepared.len() != validated.projections.len() {
             return Err(Error::Config(format!(
-                "LoRA adapter application mismatch: applied {applied_count} of {} validated projections",
+                "LoRA adapter application mismatch: prepared {} of {} validated projections",
+                prepared.len(),
                 validated.projections.len()
             )));
+        }
+        for (layer_idx, proj, a_t, b_t, scale) in prepared {
+            let proj_slot = self.layers[layer_idx].projection_mut(layer_idx, proj)?;
+            *proj_slot = proj_slot.with_lora(a_t, b_t, scale, self.dtype)?;
+        }
+        Ok(())
+    }
+
+    /// Clear every installed LoRA adapter and coalesce eligible horizontal projection groups
+    /// back into single fused base weights (`SW-7358`).
+    pub fn clear_qwen_lora_adapter(&mut self) -> Result<()> {
+        for layer in &mut self.layers {
+            layer.clear_adapters_and_refuse()?;
         }
         Ok(())
     }
@@ -4821,15 +5623,6 @@ impl Qwen35Model {
             let format = cfg.tensor_format(key, format);
             Projection::load_stored_blocks(stem, t, None, format.as_ref(), &device)
         };
-        let proj_dense = |key: String| -> Result<Projection> {
-            match prism.and_then(|registry| registry.get(&key)) {
-                Some(weight) => Ok(Projection::load_prism(weight.clone())),
-                None => match stored(&key) {
-                    Some(t) => load_stored(&key, t),
-                    None => w.linear(&key, dtype, None),
-                },
-            }
-        };
 
         let embed_key = join("embed_tokens.weight");
         let embed_tokens = match prism.and_then(|registry| registry.get(&embed_key)) {
@@ -4924,6 +5717,19 @@ impl Qwen35Model {
         } else {
             dtype
         };
+        let hv = cfg.linear_num_value_heads as usize;
+        let nh = cfg.num_heads as usize;
+        let nkv = cfg.num_kv_heads as usize;
+        let hd = cfg.head_dim as usize;
+        let horiz_ctx = HorizLoadCtx {
+            w,
+            cfg: &cfg,
+            dtype,
+            base_format: format,
+            modelopt,
+            prism,
+            device: &device,
+        };
         let mut layers = Vec::with_capacity(cfg.num_layers);
         for i in 0..cfg.num_layers {
             let lp = |s: &str| join(&format!("layers.{i}.{s}"));
@@ -4931,19 +5737,45 @@ impl Qwen35Model {
                 // conv1d.weight is [conv_dim, 1, K] (HF) → squeeze the singleton to [conv_dim, K].
                 let conv_weight = req(lp("linear_attn.conv1d.weight"))?
                     .reshape((conv_dim, cfg.linear_conv_kernel_dim as usize))?;
+                let qkv_key = lp("linear_attn.in_proj_qkv.weight");
+                let z_key = lp("linear_attn.in_proj_z.weight");
+                let a_key = lp("linear_attn.in_proj_a.weight");
+                let b_key = lp("linear_attn.in_proj_b.weight");
+                let in_proj = DeltaInProj::keyed(
+                    horiz_ctx,
+                    [
+                        HorizPart {
+                            key: &qkv_key,
+                            width: conv_dim,
+                            quantized_slot: true,
+                        },
+                        HorizPart {
+                            key: &z_key,
+                            width: value_dim,
+                            quantized_slot: true,
+                        },
+                        HorizPart {
+                            key: &a_key,
+                            width: hv,
+                            quantized_slot: false,
+                        },
+                        HorizPart {
+                            key: &b_key,
+                            width: hv,
+                            quantized_slot: false,
+                        },
+                    ],
+                )?;
                 Mixer::Delta(GatedDeltaNet {
                     sensenova: cfg.sensenova_loop.is_some(),
-                    in_proj_qkv: proj_q(lp("linear_attn.in_proj_qkv.weight"))?,
-                    in_proj_z: proj_q(lp("linear_attn.in_proj_z.weight"))?,
-                    in_proj_a: proj_dense(lp("linear_attn.in_proj_a.weight"))?,
-                    in_proj_b: proj_dense(lp("linear_attn.in_proj_b.weight"))?,
+                    in_proj,
                     conv_weight,
                     a_log: dense_weight(w, &lp("linear_attn.A_log"), gate_dtype)?,
                     dt_bias: dense_weight(w, &lp("linear_attn.dt_bias"), gate_dtype)?,
                     norm_weight: req(lp("linear_attn.norm.weight"))?,
                     out_proj: proj_q(lp("linear_attn.out_proj.weight"))?,
                     num_k_heads: cfg.linear_num_key_heads as usize,
-                    num_v_heads: cfg.linear_num_value_heads as usize,
+                    num_v_heads: hv,
                     head_k_dim: cfg.linear_key_head_dim as usize,
                     head_v_dim: cfg.linear_value_head_dim as usize,
                     key_dim,
@@ -4953,30 +5785,43 @@ impl Qwen35Model {
                     eps,
                 })
             } else {
+                let q_key = lp("self_attn.q_proj.weight");
+                let k_key = lp("self_attn.k_proj.weight");
+                let v_key = lp("self_attn.v_proj.weight");
+                let qkv = HorizGroup::keyed(
+                    horiz_ctx,
+                    [
+                        HorizPart {
+                            key: &q_key,
+                            width: nh * hd * 2,
+                            quantized_slot: true,
+                        },
+                        HorizPart {
+                            key: &k_key,
+                            width: nkv * hd,
+                            quantized_slot: true,
+                        },
+                        HorizPart {
+                            key: &v_key,
+                            width: nkv * hd,
+                            quantized_slot: true,
+                        },
+                    ],
+                )?;
                 Mixer::Attn(Qwen35Attention {
-                    q_proj: proj_q(lp("self_attn.q_proj.weight"))?,
-                    k_proj: proj_q(lp("self_attn.k_proj.weight"))?,
-                    v_proj: proj_q(lp("self_attn.v_proj.weight"))?,
+                    qkv,
                     o_proj: proj_q(lp("self_attn.o_proj.weight"))?,
                     q_norm: norm_w(lp("self_attn.q_norm.weight"))?,
                     k_norm: norm_w(lp("self_attn.k_norm.weight"))?,
-                    num_heads: cfg.num_heads as usize,
-                    num_kv_heads: cfg.num_kv_heads as usize,
-                    head_dim: cfg.head_dim as usize,
+                    num_heads: nh,
+                    num_kv_heads: nkv,
+                    head_dim: hd,
                     groups,
                     scale: (cfg.head_dim as f32).powf(-0.5),
                     eps,
                 })
             };
-            let ffn = build_ffn(
-                w,
-                &join(&format!("layers.{i}.")),
-                &cfg,
-                format,
-                dtype,
-                &device,
-                &proj_q,
-            )?;
+            let ffn = build_ffn(horiz_ctx, &join(&format!("layers.{i}.")), &proj_q, true)?;
             layers.push(DecoderLayer {
                 routers: cfg
                     .sensenova_loop
@@ -6207,10 +7052,16 @@ pub(crate) mod tests {
         let proj = |k: &str, dims: &[usize]| Projection::load(mk(k, dims), None).unwrap();
         let layer = GatedDeltaNet {
             sensenova: false,
-            in_proj_qkv: proj("in_proj_qkv", &[conv_dim, h]),
-            in_proj_z: proj("in_proj_z", &[value_dim, h]),
-            in_proj_a: proj("in_proj_a", &[hv, h]),
-            in_proj_b: proj("in_proj_b", &[hv, h]),
+            in_proj: DeltaInProj::Paired {
+                qkvz: HorizGroup::from_separate([
+                    proj("in_proj_qkv", &[conv_dim, h]),
+                    proj("in_proj_z", &[value_dim, h]),
+                ]),
+                ab: HorizGroup::from_separate([
+                    proj("in_proj_a", &[hv, h]),
+                    proj("in_proj_b", &[hv, h]),
+                ]),
+            },
             conv_weight: mk("conv_weight", &[conv_dim, kk]),
             a_log: mk("A_log", &[hv]),
             dt_bias: mk("dt_bias", &[hv]),
@@ -7431,10 +8282,11 @@ pub(crate) mod tests {
     fn dense_weight_census_covers_every_projection_and_tensor() {
         let (cfg, model) = text_model();
         let census = model.weight_census();
-        // 3 linear layers × (qkv, z, a, b, out) + 1 attention layer × (q, k, v, o)
-        // + 4 layers × (gate, up, down) + lm_head.
-        assert_eq!(census.projections.dense.count, 15 + 4 + 12 + 1);
-        assert_eq!(census.projections.total().count, 32);
+        // Horizontally fused:
+        // 3 linear layers × (in_proj_qkvzab, out) + 1 attention layer × (qkv, o)
+        // + 4 dense MLP layers × (gate_up, down) + lm_head.
+        assert_eq!(census.projections.dense.count, 6 + 2 + 8 + 1);
+        assert_eq!(census.projections.total().count, 17);
         let total = census.total();
         assert_eq!(total.unmeasured, 0);
         assert_eq!(total.resident_bytes, total.params * 4, "f32 on CPU");
@@ -7495,10 +8347,13 @@ pub(crate) mod tests {
             ProjectionKind::Nvfp4
         );
         let census = nvfp4.weight_census().projections;
-        assert_eq!(census.nvfp4.count, 32 - 6, "all but in_proj_a/b");
         assert_eq!(
-            census.dense.count, 6,
-            "in_proj_a/b stay dense, as under Q4/Q8"
+            census.nvfp4.count, 17,
+            "horizontally fused large projections (qkvz, out, qkv, o, gate_up, down, lm_head)"
+        );
+        assert_eq!(
+            census.dense.count, 3,
+            "fused in_proj_ab stays dense per linear layer, as under Q4/Q8"
         );
         assert_eq!(census.ggml.count, 0);
         assert!(
@@ -8962,5 +9817,455 @@ pub(crate) mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::tests::ringed_static_cache_holds_exactly_what_admission_prices");
+    }
+
+    fn test_lora_fixture(
+        cfg_val: &Value,
+        targets: &[(usize, QwenLoraProjection)],
+        dtype: DType,
+    ) -> (ValidatedLlmAdapter, Weights) {
+        use core_llm::adapter::{
+            AdapterIdentity, QwenAdapterGeometry, ResolvedLoraProjection, SafetensorsDType,
+        };
+        let geometry = QwenAdapterGeometry::from_json_value(cfg_val).unwrap();
+        let rank = 2usize;
+        let lora_alpha = 4.0f64;
+        let scale = lora_alpha / rank as f64;
+        let st_dtype = match dtype {
+            DType::BF16 => SafetensorsDType::BF16,
+            DType::F16 => SafetensorsDType::F16,
+            _ => SafetensorsDType::F32,
+        };
+        let mut projections = Vec::with_capacity(targets.len());
+        let mut tensors = HashMap::new();
+        for (idx, &(layer, proj)) in targets.iter().enumerate() {
+            let (out_features, in_features) = proj.projection_shape(&geometry).unwrap();
+            let a_key = format!(
+                "base_model.model.model.layers.{layer}.{}.lora_A.weight",
+                proj.peft_suffix()
+            );
+            let b_key = format!(
+                "base_model.model.model.layers.{layer}.{}.lora_B.weight",
+                proj.peft_suffix()
+            );
+            let a_data: Vec<f32> = (0..rank * in_features)
+                .map(|k| (((k + idx * 7) % 13) as f32 - 6.0) * 0.03)
+                .collect();
+            let b_data: Vec<f32> = (0..out_features * rank)
+                .map(|k| (((k + idx * 11) % 17) as f32 - 8.0) * 0.02)
+                .collect();
+            tensors.insert(
+                a_key.clone(),
+                Tensor::from_vec(a_data, (rank, in_features), &Device::Cpu)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap(),
+            );
+            tensors.insert(
+                b_key.clone(),
+                Tensor::from_vec(b_data, (out_features, rank), &Device::Cpu)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap(),
+            );
+            projections.push(ResolvedLoraProjection {
+                layer,
+                projection: proj,
+                lora_a_key: a_key,
+                lora_b_key: b_key,
+                dtype: st_dtype,
+                rank: rank as u32,
+                lora_alpha,
+                scale,
+                in_features,
+                out_features,
+            });
+        }
+        let adapter = ValidatedLlmAdapter {
+            identity: AdapterIdentity {
+                adapter_digest: "sha256:test".into(),
+                config_sha256: "test-cfg".into(),
+                weights_sha256: "test-weights".into(),
+                base_config_sha256: "test-base-cfg".into(),
+                base_model_name_or_path: "Qwen/Qwen3.8-27B".into(),
+                peft_type: "LORA".into(),
+                default_rank: rank as u32,
+                default_lora_alpha: lora_alpha,
+                use_rslora: false,
+                default_scale: scale,
+                target_modules: projections
+                    .iter()
+                    .map(|p| p.projection.short_name().to_string())
+                    .collect(),
+                mapped_projection_count: projections.len(),
+                tensor_count: projections.len() * 2,
+                adapter_weight_bytes: 0,
+            },
+            weights_path: std::path::PathBuf::from("adapter_model.safetensors"),
+            config_path: std::path::PathBuf::from("adapter_config.json"),
+            geometry,
+            projections,
+        };
+        (adapter, Weights::from_map(tensors, Device::Cpu))
+    }
+
+    #[test]
+    fn horizontal_fusion_lora_zero_copy_and_fallback_contract() {
+        use crate::primitives::kv_cache::storage_address;
+
+        let cfg_val = cfg_json();
+        let cfg = Qwen35Config::from_json(&cfg_val).unwrap();
+        let weights = synthetic_weights(&cfg);
+        let mut model =
+            Qwen35Model::from_weights(&weights, "model.language_model", cfg.clone()).unwrap();
+        let unfused = with_unfused_projections(|| {
+            Qwen35Model::from_weights(&weights, "model.language_model", cfg.clone()).unwrap()
+        });
+        assert_eq!(model.weight_census().projections.dense.count, 17);
+        assert_eq!(unfused.weight_census().projections.dense.count, 32);
+        assert_eq!(
+            model.weight_census().total().params,
+            unfused.weight_census().total().params
+        );
+        assert!(
+            model
+                .lora_projection(0, QwenLoraProjection::LinearAttnInProjQkv)
+                .is_none(),
+            "fused linear group has no individual projection handle until adapted"
+        );
+        assert!(
+            model
+                .lora_projection(3, QwenLoraProjection::SelfAttnQProj)
+                .is_none(),
+            "fused attention group has no individual projection handle until adapted"
+        );
+
+        let proj_weight = |p: &Projection| -> Tensor {
+            match p {
+                Projection::Dense(l) => l.weight().clone(),
+                Projection::Adapted(a) => a.dense_base().unwrap().weight().clone(),
+                _ => panic!("expected dense or dense-adapted projection"),
+            }
+        };
+
+        #[cfg(feature = "test-support")]
+        {
+            let frozen = model.frozen_training_tensors().unwrap();
+            let unfused_frozen = unfused.frozen_training_tensors().unwrap();
+            let params = |ts: &[Tensor]| ts.iter().map(|t| t.elem_count()).sum::<usize>();
+            assert_eq!(params(&frozen), params(&unfused_frozen));
+        }
+
+        // Atomic validation failure before any group is unfused leaves census & groups intact.
+        let targets = [
+            (0, QwenLoraProjection::LinearAttnInProjQkv),
+            (0, QwenLoraProjection::LinearAttnInProjA),
+            (3, QwenLoraProjection::SelfAttnQProj),
+            (3, QwenLoraProjection::MlpGateProj),
+        ];
+        let (mut bad_adapter, bad_weights) = test_lora_fixture(&cfg_val, &targets, DType::F32);
+        bad_adapter.projections.last_mut().unwrap().in_features += 8;
+        assert!(model
+            .apply_qwen_lora_adapter(&bad_adapter, &bad_weights)
+            .is_err());
+        assert_eq!(model.weight_census().projections.dense.count, 17);
+        assert!(model
+            .lora_projection(0, QwenLoraProjection::LinearAttnInProjQkv)
+            .is_none());
+
+        // Valid apply unfuses ONLY the targeted groups, sharing the base buffer with zero copies.
+        let (adapter, adapter_weights) = test_lora_fixture(&cfg_val, &targets, DType::F32);
+        model
+            .apply_qwen_lora_adapter(&adapter, &adapter_weights)
+            .unwrap();
+        assert!(matches!(
+            model
+                .lora_projection(0, QwenLoraProjection::LinearAttnInProjQkv)
+                .unwrap(),
+            Projection::Adapted(_)
+        ));
+        assert!(matches!(
+            model
+                .lora_projection(0, QwenLoraProjection::LinearAttnInProjZ)
+                .unwrap(),
+            Projection::Dense(_)
+        ));
+        // Layer 1 (linear) & layers 0/1/2 MLP were not targeted -> stay fused (total = 17 - 1 + 3 - 1 + 1 + 3 - 1 + 1 = 23).
+        assert_eq!(model.weight_census().projections.dense.count, 23);
+
+        let q_w = proj_weight(
+            model
+                .lora_projection(3, QwenLoraProjection::SelfAttnQProj)
+                .unwrap(),
+        );
+        let k_w = proj_weight(
+            model
+                .lora_projection(3, QwenLoraProjection::SelfAttnKProj)
+                .unwrap(),
+        );
+        let v_w = proj_weight(
+            model
+                .lora_projection(3, QwenLoraProjection::SelfAttnVProj)
+                .unwrap(),
+        );
+        let q_base = storage_address(&q_w).unwrap();
+        let cols = cfg.hidden_size as usize;
+        let q_rows = (cfg.num_heads * cfg.head_dim * 2) as usize;
+        let kv_rows = (cfg.num_kv_heads * cfg.head_dim) as usize;
+        assert_eq!(storage_address(&k_w).unwrap(), q_base + q_rows * cols * 4);
+        assert_eq!(
+            storage_address(&v_w).unwrap(),
+            q_base + (q_rows + kv_rows) * cols * 4
+        );
+
+        // Clearing adapters coalesces dense slices cleanly back into horizontally fused groups.
+        model.clear_qwen_lora_adapter().unwrap();
+        assert_eq!(model.weight_census().projections.dense.count, 17);
+        assert!(model
+            .lora_projection(3, QwenLoraProjection::SelfAttnQProj)
+            .is_none());
+
+        #[cfg(feature = "test-support")]
+        {
+            let refuse_frozen = model.frozen_training_tensors().unwrap();
+            let unfused_frozen = unfused.frozen_training_tensors().unwrap();
+            let params = |ts: &[Tensor]| ts.iter().map(|t| t.elem_count()).sum::<usize>();
+            assert_eq!(params(&refuse_frozen), params(&unfused_frozen));
+        }
+
+        // Fallback rules: MLX-affine `.scales` companion or ModelOpt disables group fusion cleanly.
+        let mut affine_map: HashMap<String, Tensor> = weights
+            .keys()
+            .map(|k| (k.to_string(), weights.get(k).unwrap().clone()))
+            .collect();
+        affine_map.insert(
+            "model.language_model.layers.3.self_attn.q_proj.scales".into(),
+            Tensor::ones(
+                (cfg.num_heads as usize * cfg.head_dim as usize * 2, 1),
+                DType::F32,
+                &Device::Cpu,
+            )
+            .unwrap(),
+        );
+        let with_scales = Qwen35Model::from_weights(
+            &Weights::from_map(affine_map, Device::Cpu),
+            "model.language_model",
+            cfg.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            with_scales.weight_census().projections.dense.count,
+            19,
+            "layer 3 attention skips fusion when `.scales` is present while other groups still fuse"
+        );
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn horizontal_fused_matches_unfused_across_dense_quantized_lora_and_tree_verify() {
+        use crate::decode::step::{StepModel, TreeVerify};
+        use crate::primitives::paged_kv_cache::BlockPool;
+
+        {
+            let dtype = DType::F32;
+            let mut cfg_val = cfg_json();
+            cfg_val["text_config"]["mtp_num_hidden_layers"] = json!(1);
+            cfg_val["text_config"]["mtp_use_dedicated_embeddings"] = json!(false);
+            let cfg = Qwen35Config::from_json(&cfg_val).unwrap();
+            let w = synthetic_weights(&cfg);
+            let mut fused = Qwen35Model::from_weights_dtype(
+                &w,
+                "model.language_model",
+                cfg.clone(),
+                None,
+                dtype,
+            )
+            .unwrap();
+            let mut unfused = with_unfused_projections(|| {
+                Qwen35Model::from_weights_dtype(
+                    &w,
+                    "model.language_model",
+                    cfg.clone(),
+                    None,
+                    dtype,
+                )
+                .unwrap()
+            });
+
+            // 1. Prefill + decode parity
+            let mut cf = fused.new_cache();
+            let mut cu = unfused.new_cache();
+            let lf = fused.forward(&ids(&[1, 7, 3]), &mut cf, 0).unwrap();
+            let lu = unfused.forward(&ids(&[1, 7, 3]), &mut cu, 0).unwrap();
+            let tol = 2e-5;
+            assert!(
+                max_abs_diff(&lf, &lu) < tol,
+                "{dtype:?} prefill diff {}",
+                max_abs_diff(&lf, &lu)
+            );
+            let df = fused.forward(&ids(&[9]), &mut cf, 3).unwrap();
+            let du = unfused.forward(&ids(&[9]), &mut cu, 3).unwrap();
+            assert!(
+                max_abs_diff(&df, &du) < tol,
+                "{dtype:?} decode diff {}",
+                max_abs_diff(&df, &du)
+            );
+
+            // 2. Continuous batching (`decode_logits_per_seq`) parity
+            let pool_f = BlockPool::new(16);
+            let pool_u = BlockPool::new(16);
+            let mut bf0 = fused.new_paged_cache(pool_f.clone());
+            let mut bf1 = fused.new_paged_cache(pool_f);
+            let mut bu0 = unfused.new_paged_cache(pool_u.clone());
+            let mut bu1 = unfused.new_paged_cache(pool_u);
+            let batch_ids =
+                Tensor::from_vec(vec![1u32, 7, 3, 2, 5, 9], (2, 3), &Device::Cpu).unwrap();
+            let pos = [0i32, 1, 2, 0, 1, 2];
+            let lbf = fused
+                .decode_logits_per_seq(&batch_ids, &mut [&mut bf0, &mut bf1], &pos)
+                .unwrap();
+            let lbu = unfused
+                .decode_logits_per_seq(&batch_ids, &mut [&mut bu0, &mut bu1], &pos)
+                .unwrap();
+            assert!(
+                max_abs_diff(&lbf, &lbu) < tol,
+                "{dtype:?} batch prefill diff {}",
+                max_abs_diff(&lbf, &lbu)
+            );
+
+            // 3. Tree verify parity
+            let base = cf.offset();
+            let mut tree = core_llm::DraftTree::new();
+            tree.push(0, 4, None).unwrap();
+            tree.push(1, 8, None).unwrap();
+            tree.push(0, 5, None).unwrap();
+            let tv = TreeVerify {
+                tree: &tree,
+                anchor: 9,
+                want_hidden: true,
+            };
+            let tf = StepModel::forward_tree(&fused, &mut cf, &tv).unwrap();
+            let tu = StepModel::forward_tree(&unfused, &mut cu, &tv).unwrap();
+            assert!(
+                max_abs_diff(&tf.step.logits, &tu.step.logits) < tol,
+                "{dtype:?} tree logits diff {}",
+                max_abs_diff(&tf.step.logits, &tu.step.logits)
+            );
+            assert!(
+                max_abs_diff(
+                    tf.step.hidden.as_ref().unwrap(),
+                    tu.step.hidden.as_ref().unwrap(),
+                ) < tol
+            );
+            cf.abort_tree(base).unwrap();
+            cu.abort_tree(base).unwrap();
+
+            // 4. MTP head parity
+            let mtp_f = Qwen35Mtp::from_weights_with(&w, &fused, None).unwrap();
+            let mtp_u = with_unfused_projections(|| {
+                Qwen35Mtp::from_weights_with(&w, &unfused, None).unwrap()
+            });
+            let prev =
+                Tensor::zeros((1, 1, cfg.hidden_size as usize), dtype, &Device::Cpu).unwrap();
+            let (mdf, _) = mtp_f.step(2, &prev, 0, 0, &mut mtp_f.new_cache()).unwrap();
+            let (mdu, _) = mtp_u.step(2, &prev, 0, 0, &mut mtp_u.new_cache()).unwrap();
+            assert!(
+                max_abs_diff(&mdf, &mdu) < tol,
+                "{dtype:?} mtp diff {}",
+                max_abs_diff(&mdf, &mdu)
+            );
+
+            // 5. LoRA apply parity + clear restoration (F32)
+            if dtype == DType::F32 {
+                let targets = [
+                    (0, QwenLoraProjection::LinearAttnInProjQkv),
+                    (0, QwenLoraProjection::LinearAttnInProjA),
+                    (3, QwenLoraProjection::SelfAttnQProj),
+                    (3, QwenLoraProjection::MlpGateProj),
+                ];
+                let (adapter, adapter_weights) = test_lora_fixture(&cfg_val, &targets, DType::F32);
+                fused
+                    .apply_qwen_lora_adapter(&adapter, &adapter_weights)
+                    .unwrap();
+                unfused
+                    .apply_qwen_lora_adapter(&adapter, &adapter_weights)
+                    .unwrap();
+
+                let laf = fused
+                    .forward(&ids(&[1, 7, 3]), &mut fused.new_cache(), 0)
+                    .unwrap();
+                let lau = unfused
+                    .forward(&ids(&[1, 7, 3]), &mut unfused.new_cache(), 0)
+                    .unwrap();
+                assert!(max_abs_diff(&laf, &lau) < 2e-5);
+                assert!(max_abs_diff(&laf, &lf) > 1e-4, "adapter changed outputs");
+
+                let p_laf = BlockPool::new(16);
+                let p_lau = BlockPool::new(16);
+                let mut b_af0 = fused.new_paged_cache(p_laf.clone());
+                let mut b_af1 = fused.new_paged_cache(p_laf);
+                let mut b_au0 = unfused.new_paged_cache(p_lau.clone());
+                let mut b_au1 = unfused.new_paged_cache(p_lau);
+                let b_laf = fused
+                    .decode_logits_per_seq(&batch_ids, &mut [&mut b_af0, &mut b_af1], &pos)
+                    .unwrap();
+                let b_lau = unfused
+                    .decode_logits_per_seq(&batch_ids, &mut [&mut b_au0, &mut b_au1], &pos)
+                    .unwrap();
+                assert!(max_abs_diff(&b_laf, &b_lau) < 2e-5);
+
+                fused.clear_qwen_lora_adapter().unwrap();
+                let restored = fused
+                    .forward(&ids(&[1, 7, 3]), &mut fused.new_cache(), 0)
+                    .unwrap();
+                assert!(
+                    max_abs_diff(&restored, &lf) < 1e-6,
+                    "clear_qwen_lora_adapter restored base logits"
+                );
+            }
+        }
+
+        // 6. Quantized Q8/Q4 load-time horizontal fusion parity
+        let mut qcfg_val = synthetic_cfg_json();
+        qcfg_val["text_config"]["linear_value_head_dim"] = json!(8);
+        let qcfg = Qwen35Config::from_json(&qcfg_val).unwrap();
+        let qw = synthetic_snapshot_weights(&qcfg);
+        for spec in [QuantSpec::q8(), QuantSpec::q4()] {
+            let fmt = ProjectionFormat::from(spec);
+            let qf = Qwen35Model::from_weights_format(
+                &qw,
+                "model.language_model",
+                qcfg.clone(),
+                Some(&fmt),
+            )
+            .unwrap();
+            let qu = with_unfused_projections(|| {
+                Qwen35Model::from_weights_format(
+                    &qw,
+                    "model.language_model",
+                    qcfg.clone(),
+                    Some(&fmt),
+                )
+                .unwrap()
+            });
+            assert!(
+                qf.weight_census().projections.ggml.count
+                    < qu.weight_census().projections.ggml.count
+            );
+            let lqf = qf
+                .forward(&ids(&[1, 7, 3]), &mut qf.new_cache(), 0)
+                .unwrap();
+            let lqu = qu
+                .forward(&ids(&[1, 7, 3]), &mut qu.new_cache(), 0)
+                .unwrap();
+            assert!(
+                max_abs_diff(&lqf, &lqu) < 1e-4,
+                "{spec:?} quantized fused vs unfused diff {}",
+                max_abs_diff(&lqf, &lqu)
+            );
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::tests::horizontal_fused_matches_unfused_across_dense_quantized_lora_and_tree_verify");
     }
 }

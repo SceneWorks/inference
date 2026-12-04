@@ -2342,7 +2342,11 @@ where
             }
             if keep_primary_hidden {
                 previous_hidden = match kept_hidden.as_ref() {
-                    Some(h) => Some(seq_rows(h, accepted as i32, 1)?),
+                    Some(h) => {
+                        let row = seq_rows(h, accepted as i32, 1)?;
+                        MlxExecPolicy::new().async_eval([&row])?;
+                        Some(row)
+                    }
                     None => None,
                 };
             } else {

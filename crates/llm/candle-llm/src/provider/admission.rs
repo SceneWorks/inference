@@ -695,12 +695,242 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
         }
         PricedDecoder::Qwen35(cfg, _) => {
             let prefix = root;
+            let join = |s: &str| -> String {
+                if prefix.is_empty() {
+                    s.to_string()
+                } else {
+                    format!("{prefix}.{s}")
+                }
+            };
             // In a ModelOpt checkpoint a weight without `.weight_scale` loads dense, as its
             // source's cast (`keyed_projection`), never in the load's format.
             let modelopt = tensors
                 .keys()
                 .any(|key| key.ends_with(core_llm::modelopt::WEIGHT_SCALE));
+            let mut handled = std::collections::HashSet::<String>::new();
+
+            let try_price_horiz = |keys: &[&str],
+                                   quantized_slots: &[bool],
+                                   total: &mut u64,
+                                   consumed: &mut std::collections::HashSet<&'a str>,
+                                   handled: &mut std::collections::HashSet<String>|
+             -> Option<bool> {
+                if modelopt || keys.len() < 2 {
+                    return Some(false);
+                }
+                let mut entry_keys = Vec::with_capacity(keys.len());
+                let mut headers = Vec::with_capacity(keys.len());
+                for &k in keys {
+                    let Some((stored_key, header)) = tensors.get_key_value(k) else {
+                        return Some(false);
+                    };
+                    let stem = k.strip_suffix(".weight").unwrap_or(k);
+                    if modelopt_dims(k, header, tensors).is_some()
+                        || tensors.contains_key(&format!("{stem}.scales"))
+                    {
+                        return Some(false);
+                    }
+                    entry_keys.push(stored_key.as_str());
+                    headers.push(header);
+                }
+                let storeds: Vec<Option<(candle_core::quantized::GgmlDType, usize, usize)>> =
+                    headers
+                        .iter()
+                        .map(|t| {
+                            if t.shape.len() == 3 {
+                                crate::primitives::quant::ggml_block_storage(
+                                    t.dtype == "U8",
+                                    &t.shape,
+                                )
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                let stored_format = |k: &str| -> Option<CopyFormat> {
+                    let stem = k.strip_suffix(".weight").unwrap_or(k);
+                    match (format, cfg.stored_overrides.get(stem)) {
+                        (CopyFormat::Ggml(_), Some(spec)) => Some(CopyFormat::Ggml(*spec)),
+                        (CopyFormat::Nvfp4, _) => None,
+                        (f, _) => Some(f),
+                    }
+                };
+                if storeds.iter().all(Option::is_some) {
+                    let mut infos = storeds.into_iter().map(Option::unwrap);
+                    let Some((dt0, mut total_rows, cols0)) = infos.next() else {
+                        return Some(false);
+                    };
+                    for (dt, r, c) in infos {
+                        if dt != dt0 || c != cols0 {
+                            return Some(false);
+                        }
+                        total_rows = total_rows.checked_add(r)?;
+                    }
+                    let Some(fmt0) = stored_format(keys[0]) else {
+                        return Some(false);
+                    };
+                    if keys[1..].iter().any(|k| stored_format(k) != Some(fmt0)) {
+                        return Some(false);
+                    }
+                    let bytes =
+                        ggml_device_bytes((total_rows as u64).checked_mul(cols0 as u64)?, dt0)?;
+                    *total = total.checked_add(bytes)?;
+                    for k in entry_keys {
+                        consumed.insert(k);
+                        handled.insert(k.to_string());
+                    }
+                    return Some(true);
+                }
+                if headers.iter().any(|t| {
+                    crate::primitives::quant::ggml_block_storage(t.dtype == "U8", &t.shape)
+                        .is_some()
+                }) {
+                    return Some(false);
+                }
+                let mut total_rows = 0usize;
+                let mut cols0 = None;
+                for t in &headers {
+                    let Some((r, c)) = t.dims2() else {
+                        return Some(false);
+                    };
+                    match cols0 {
+                        None => cols0 = Some(c),
+                        Some(prev) if prev != c => return Some(false),
+                        Some(_) => {}
+                    }
+                    total_rows = total_rows.checked_add(r)?;
+                }
+                let cols0 = cols0?;
+                let eff_fmt = |k: &str, quantized_slot: bool| -> Option<CopyFormat> {
+                    if !quantized_slot {
+                        return None;
+                    }
+                    let stem = k.strip_suffix(".weight").unwrap_or(k);
+                    Some(match (format, cfg.stored_overrides.get(stem)) {
+                        (CopyFormat::Ggml(_), Some(spec)) => CopyFormat::Ggml(*spec),
+                        (f, _) => f,
+                    })
+                };
+                let fmt0 = eff_fmt(keys[0], quantized_slots[0]);
+                if keys
+                    .iter()
+                    .zip(quantized_slots)
+                    .skip(1)
+                    .any(|(k, &qs)| eff_fmt(k, qs) != fmt0)
+                {
+                    return Some(false);
+                }
+                if fmt0 == Some(CopyFormat::Nvfp4)
+                    && (headers
+                        .iter()
+                        .filter_map(|t| t.dims2())
+                        .any(|(r, c)| nvfp4_device_bytes(r, c).is_none())
+                        || nvfp4_device_bytes(total_rows, cols0).is_none())
+                {
+                    return Some(false);
+                }
+                if let Some(f) = fmt0 {
+                    let bytes = f.projection_bytes(total_rows, cols0)?;
+                    *total = total.checked_add(bytes)?;
+                    if !f.keeps_dense(total_rows, cols0) {
+                        for k in &entry_keys {
+                            consumed.insert(k);
+                        }
+                    }
+                }
+                for k in entry_keys {
+                    handled.insert(k.to_string());
+                }
+                Some(true)
+            };
+
+            for i in 0..cfg.num_layers {
+                let lp = |s: &str| join(&format!("layers.{i}.{s}"));
+                if cfg.is_linear(i) {
+                    let k_qkv = lp("linear_attn.in_proj_qkv.weight");
+                    let k_z = lp("linear_attn.in_proj_z.weight");
+                    let k_a = lp("linear_attn.in_proj_a.weight");
+                    let k_b = lp("linear_attn.in_proj_b.weight");
+                    if !try_price_horiz(
+                        &[&k_qkv, &k_z, &k_a, &k_b],
+                        &[true, true, false, false],
+                        &mut total,
+                        &mut consumed,
+                        &mut handled,
+                    )? {
+                        let _ = try_price_horiz(
+                            &[&k_qkv, &k_z],
+                            &[true, true],
+                            &mut total,
+                            &mut consumed,
+                            &mut handled,
+                        )?;
+                        let _ = try_price_horiz(
+                            &[&k_a, &k_b],
+                            &[false, false],
+                            &mut total,
+                            &mut consumed,
+                            &mut handled,
+                        )?;
+                    }
+                } else {
+                    let k_q = lp("self_attn.q_proj.weight");
+                    let k_k = lp("self_attn.k_proj.weight");
+                    let k_v = lp("self_attn.v_proj.weight");
+                    let _ = try_price_horiz(
+                        &[&k_q, &k_k, &k_v],
+                        &[true, true, true],
+                        &mut total,
+                        &mut consumed,
+                        &mut handled,
+                    )?;
+                }
+                if cfg.moe.is_none() {
+                    let k_g = lp("mlp.gate_proj.weight");
+                    let k_u = lp("mlp.up_proj.weight");
+                    let _ = try_price_horiz(
+                        &[&k_g, &k_u],
+                        &[true, true],
+                        &mut total,
+                        &mut consumed,
+                        &mut handled,
+                    )?;
+                }
+            }
+            if cfg.mtp_num_hidden_layers == 1 {
+                let _ = try_price_horiz(
+                    &[
+                        "mtp.layers.0.self_attn.q_proj.weight",
+                        "mtp.layers.0.self_attn.k_proj.weight",
+                        "mtp.layers.0.self_attn.v_proj.weight",
+                    ],
+                    &[true, true, true],
+                    &mut total,
+                    &mut consumed,
+                    &mut handled,
+                )?;
+                if cfg.moe.is_none() {
+                    let _ = try_price_horiz(
+                        &[
+                            "mtp.layers.0.mlp.gate_proj.weight",
+                            "mtp.layers.0.mlp.up_proj.weight",
+                        ],
+                        &[true, true],
+                        &mut total,
+                        &mut consumed,
+                        &mut handled,
+                    )?;
+                }
+            }
+
+            let mut add = |bytes: u64| -> Option<()> {
+                total = total.checked_add(bytes)?;
+                Some(())
+            };
             for (key, tensor) in tensors {
+                if handled.contains(key.as_str()) {
+                    continue;
+                }
                 // The loader's own selection — the rule the preparer stores blocks by, too.
                 if !qwen35::loads_quantized(cfg, prefix, key) {
                     continue;
@@ -709,9 +939,9 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                 if modelopt && staged.is_none() {
                     continue;
                 }
-                consumed.insert(key.as_str());
                 // A ModelOpt NVFP4 projection (SW-7099) is staged at its logical shape.
                 if let Some((rows, cols)) = staged {
+                    consumed.insert(key.as_str());
                     add(format.projection_bytes(rows, cols)?)?;
                     continue;
                 }
@@ -729,6 +959,7 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                     tensor.dtype == "U8",
                     &tensor.shape,
                 ) {
+                    consumed.insert(key.as_str());
                     let slices = match (stacked, cfg.moe) {
                         (Some("gate_up_proj"), Some(moe)) => 2 * moe.num_experts as usize,
                         (Some("down_proj"), Some(moe)) => moe.num_experts as usize,
@@ -746,13 +977,19 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                 }
                 match (stacked, cfg.moe, &tensor.shape[..]) {
                     (Some("gate_up_proj"), Some(moe), &[_, _, hidden]) => {
-                        let slice =
-                            format.projection_bytes(moe.moe_intermediate_size as usize, hidden)?;
+                        let inter = moe.moe_intermediate_size as usize;
+                        if !format.keeps_dense(inter, hidden) {
+                            consumed.insert(key.as_str());
+                        }
+                        let slice = format.projection_bytes(inter, hidden)?;
                         for _ in 0..2 * moe.num_experts {
                             add(slice)?;
                         }
                     }
                     (Some("down_proj"), Some(moe), &[_, rows, cols]) => {
+                        if !format.keeps_dense(rows, cols) {
+                            consumed.insert(key.as_str());
+                        }
                         let slice = format.projection_bytes(rows, cols)?;
                         for _ in 0..moe.num_experts {
                             add(slice)?;
@@ -761,6 +998,9 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                     (Some(_), _, _) => {}
                     (None, _, _) => {
                         if let Some((rows, cols)) = tensor.dims2() {
+                            if !format.keeps_dense(rows, cols) {
+                                consumed.insert(key.as_str());
+                            }
                             add(format.projection_bytes(rows, cols)?)?;
                         }
                     }
@@ -773,6 +1013,9 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
             // Their dims are not rank 2, so the head pricing below never counts them again.
             let embed_key = format!("{prefix}.embed_tokens.weight");
             for (key, tensor) in tensors {
+                if handled.contains(key.as_str()) {
+                    continue;
+                }
                 let Some((dtype, rows, cols)) = crate::primitives::quant::ggml_block_storage(
                     tensor.dtype == "U8",
                     &tensor.shape,
@@ -809,7 +1052,7 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                 modelopt_dims(&head, t, tensors).or_else(|| t.dims2().filter(|_| !modelopt))
             });
             if let Some((rows, cols)) = head_dims {
-                if !cfg.tie_word_embeddings {
+                if !cfg.tie_word_embeddings && !format.keeps_dense(rows, cols) {
                     consumed.insert("lm_head.weight");
                 }
                 add(format.projection_bytes(rows, cols)?)?;

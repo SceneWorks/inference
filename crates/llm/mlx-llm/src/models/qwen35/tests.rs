@@ -1,4 +1,5 @@
 use super::*;
+use crate::primitives::gated_delta::compute_g;
 use crate::primitives::kv_cache::testing::{host, on_cpu, tok, ConcatReference};
 use serde_json::json;
 use std::collections::HashMap;
@@ -336,8 +337,11 @@ fn moss_delta_output_norm_matches_frozen_hf_cpu_and_preserves_native() {
                     .as_dtype(Dtype::Bfloat16)
                     .unwrap();
                 let ffn = Ffn::Dense(Mlp {
-                    gate: Projection::load(gate_weight, None).unwrap(),
-                    up: Projection::load(identity.clone(), None).unwrap(),
+                    gate_up: HorizGroup::from_parts([
+                        Projection::load(gate_weight, None).unwrap(),
+                        Projection::load(identity.clone(), None).unwrap(),
+                    ])
+                    .unwrap(),
                     down: Projection::load(identity, None).unwrap(),
                 });
                 assert_eq!(
@@ -1801,10 +1805,13 @@ fn deltanet_layer_matches_qwen3_5_reference() {
     let proj = |k: &str, shape: &[i32]| Projection::load(mk(k, shape), None).unwrap();
     let layer = GatedDeltaNet {
         precision: PrecisionProfile::Native,
-        in_proj_qkv: proj("in_proj_qkv", &[conv_dim, h]),
-        in_proj_z: proj("in_proj_z", &[value_dim, h]),
-        in_proj_a: proj("in_proj_a", &[hv, h]),
-        in_proj_b: proj("in_proj_b", &[hv, h]),
+        in_proj: DeltaInProj::from_parts([
+            proj("in_proj_qkv", &[conv_dim, h]),
+            proj("in_proj_z", &[value_dim, h]),
+            proj("in_proj_a", &[hv, h]),
+            proj("in_proj_b", &[hv, h]),
+        ])
+        .unwrap(),
         conv_weight: mk("conv_weight", &[conv_dim, kk]),
         a_log: mk("A_log", &[hv]),
         dt_bias: mk("dt_bias", &[hv]),
@@ -1814,7 +1821,6 @@ fn deltanet_layer_matches_qwen3_5_reference() {
         num_v_heads: hv,
         head_k_dim: dk,
         head_v_dim: dv,
-        key_dim,
         value_dim,
         conv_dim,
         conv_kernel: kk,
@@ -3430,4 +3436,448 @@ fn sensenova_refuses_foreign_cache_with_same_virtual_depth() {
         .unwrap_err()
         .to_string()
         .contains("cache execution plan"));
+}
+
+fn test_lora_fixture(
+    cfg_val: &serde_json::Value,
+    targets: &[(usize, core_llm::adapter::QwenLoraProjection)],
+    dtype: Dtype,
+) -> (core_llm::adapter::ValidatedLlmAdapter, Weights) {
+    use core_llm::adapter::{
+        AdapterIdentity, QwenAdapterGeometry, ResolvedLoraProjection, SafetensorsDType,
+        ValidatedLlmAdapter,
+    };
+    let geometry = QwenAdapterGeometry::from_json_value(cfg_val).unwrap();
+    let rank = 2usize;
+    let lora_alpha = 4.0f64;
+    let scale = lora_alpha / rank as f64;
+    let st_dtype = match dtype {
+        Dtype::Bfloat16 => SafetensorsDType::BF16,
+        Dtype::Float16 => SafetensorsDType::F16,
+        _ => SafetensorsDType::F32,
+    };
+    let mut projections = Vec::with_capacity(targets.len());
+    let mut tensors = HashMap::new();
+    for (idx, &(layer, proj)) in targets.iter().enumerate() {
+        let (out_features, in_features) = proj.projection_shape(&geometry).unwrap();
+        let a_key = format!(
+            "base_model.model.model.layers.{layer}.{}.lora_A.weight",
+            proj.peft_suffix()
+        );
+        let b_key = format!(
+            "base_model.model.model.layers.{layer}.{}.lora_B.weight",
+            proj.peft_suffix()
+        );
+        let a_data: Vec<f32> = (0..rank * in_features)
+            .map(|k| (((k + idx * 7) % 13) as f32 - 6.0) * 0.03)
+            .collect();
+        let b_data: Vec<f32> = (0..out_features * rank)
+            .map(|k| (((k + idx * 11) % 17) as f32 - 8.0) * 0.02)
+            .collect();
+        tensors.insert(
+            a_key.clone(),
+            Array::from_slice(&a_data, &[rank as i32, in_features as i32])
+                .as_dtype(dtype)
+                .unwrap(),
+        );
+        tensors.insert(
+            b_key.clone(),
+            Array::from_slice(&b_data, &[out_features as i32, rank as i32])
+                .as_dtype(dtype)
+                .unwrap(),
+        );
+        projections.push(ResolvedLoraProjection {
+            layer,
+            projection: proj,
+            lora_a_key: a_key,
+            lora_b_key: b_key,
+            dtype: st_dtype,
+            rank: rank as u32,
+            lora_alpha,
+            scale,
+            in_features,
+            out_features,
+        });
+    }
+    let adapter = ValidatedLlmAdapter {
+        identity: AdapterIdentity {
+            adapter_digest: "sha256:test".into(),
+            config_sha256: "test-cfg".into(),
+            weights_sha256: "test-weights".into(),
+            base_config_sha256: "test-base-cfg".into(),
+            base_model_name_or_path: "Qwen/Qwen3.8-27B".into(),
+            peft_type: "LORA".into(),
+            default_rank: rank as u32,
+            default_lora_alpha: lora_alpha,
+            use_rslora: false,
+            default_scale: scale,
+            target_modules: projections
+                .iter()
+                .map(|p| p.projection.short_name().to_string())
+                .collect(),
+            mapped_projection_count: projections.len(),
+            tensor_count: projections.len() * 2,
+            adapter_weight_bytes: 0,
+        },
+        weights_path: std::path::PathBuf::from("adapter_model.safetensors"),
+        config_path: std::path::PathBuf::from("adapter_config.json"),
+        geometry,
+        projections,
+    };
+    (adapter, Weights::from_map(tensors))
+}
+
+#[test]
+fn horizontal_fusion_structure_lora_unfuse_and_param_groups() {
+    use core_llm::adapter::QwenLoraProjection;
+
+    let mut cfg_val = cfg_json();
+    cfg_val["text_config"]["mtp_num_hidden_layers"] = json!(1);
+    cfg_val["text_config"]["mtp_use_dedicated_embeddings"] = json!(false);
+    let cfg = Qwen35Config::from_json(&cfg_val).unwrap();
+    let weights = synthetic_weights(&cfg);
+    let prefix = "model.language_model";
+
+    let mut fused = Qwen35Model::build_lazy(&weights, prefix, cfg.clone(), None).unwrap();
+    let unfused = with_unfused_projections(|| {
+        Qwen35Model::build_lazy(&weights, prefix, cfg.clone(), None).unwrap()
+    });
+    assert!(fused
+        .lora_projection(0, QwenLoraProjection::LinearAttnInProjQkv)
+        .is_none());
+    assert!(fused
+        .lora_projection(3, QwenLoraProjection::SelfAttnQProj)
+        .is_none());
+    assert!(fused
+        .lora_projection(3, QwenLoraProjection::MlpGateProj)
+        .is_none());
+
+    let fused_groups = fused.param_groups();
+    let unfused_groups = unfused.param_groups();
+    let total_fused_arrays: usize = fused_groups.iter().map(Vec::len).sum();
+    let total_unfused_arrays: usize = unfused_groups.iter().map(Vec::len).sum();
+    assert!(
+        total_fused_arrays < total_unfused_arrays,
+        "fused array count {total_fused_arrays} must be smaller than unfused {total_unfused_arrays}"
+    );
+    // Untied `lm_head` is pushed as its own LAST group so fused layers settle first.
+    assert!(!cfg.tie_word_embeddings);
+    assert_eq!(fused_groups.last().map(Vec::len), Some(1));
+
+    // Atomic validation failure leaves fused groups untouched.
+    let targets = [
+        (0, QwenLoraProjection::LinearAttnInProjQkv),
+        (0, QwenLoraProjection::LinearAttnInProjA),
+        (3, QwenLoraProjection::SelfAttnQProj),
+        (3, QwenLoraProjection::MlpGateProj),
+    ];
+    let (mut bad_adapter, bad_weights) = test_lora_fixture(&cfg_val, &targets, Dtype::Float32);
+    bad_adapter.projections.last_mut().unwrap().in_features += 8;
+    assert!(fused
+        .apply_qwen_lora_adapter(&bad_adapter, &bad_weights)
+        .is_err());
+    assert!(fused
+        .lora_projection(0, QwenLoraProjection::LinearAttnInProjQkv)
+        .is_none());
+    assert!(fused
+        .lora_projection(3, QwenLoraProjection::SelfAttnQProj)
+        .is_none());
+
+    // Valid apply unfuses ONLY the targeted groups; untargeted layers stay fused.
+    let (adapter, adapter_weights) = test_lora_fixture(&cfg_val, &targets, Dtype::Float32);
+    let adapter_groups = fused
+        .apply_qwen_lora_adapter(&adapter, &adapter_weights)
+        .unwrap();
+    assert_eq!(adapter_groups.len(), 2);
+    assert!(matches!(
+        fused
+            .lora_projection(0, QwenLoraProjection::LinearAttnInProjQkv)
+            .unwrap(),
+        Projection::Adapted(_)
+    ));
+    assert!(matches!(
+        fused
+            .lora_projection(0, QwenLoraProjection::LinearAttnInProjZ)
+            .unwrap(),
+        Projection::Dense { .. }
+    ));
+    assert!(matches!(
+        fused
+            .lora_projection(3, QwenLoraProjection::SelfAttnQProj)
+            .unwrap(),
+        Projection::Adapted(_)
+    ));
+    assert!(matches!(
+        fused
+            .lora_projection(3, QwenLoraProjection::MlpGateProj)
+            .unwrap(),
+        Projection::Adapted(_)
+    ));
+    assert!(fused
+        .lora_projection(1, QwenLoraProjection::LinearAttnInProjQkv)
+        .is_none());
+    assert!(fused
+        .lora_projection(0, QwenLoraProjection::MlpGateProj)
+        .is_none());
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn horizontal_fused_matches_unfused_across_dense_quantized_lora_batch_and_tree() {
+    use crate::decode::engine::{SpeculativeTarget, TreeInputs};
+    use crate::primitives::quant::QuantizedLinear;
+    use core_llm::{adapter::QwenLoraProjection, DraftTree};
+
+    let max_diff = |a: &Array, b: &Array| -> f32 {
+        mlx_rs::transforms::eval([a, b]).unwrap();
+        let av = a.as_dtype(Dtype::Float32).unwrap();
+        let bv = b.as_dtype(Dtype::Float32).unwrap();
+        mlx_rs::transforms::eval([&av, &bv]).unwrap();
+        av.as_slice::<f32>()
+            .iter()
+            .zip(bv.as_slice::<f32>())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+
+    let mut cfg_val = cfg_json();
+    cfg_val["text_config"]["mtp_num_hidden_layers"] = json!(1);
+    cfg_val["text_config"]["mtp_use_dedicated_embeddings"] = json!(false);
+    let cfg = Qwen35Config::from_json(&cfg_val).unwrap();
+    let weights = synthetic_weights(&cfg);
+    let prefix = "model.language_model";
+
+    let mut fused = Qwen35Model::from_weights(&weights, prefix, cfg.clone()).unwrap();
+    let mut unfused = with_unfused_projections(|| {
+        Qwen35Model::from_weights(&weights, prefix, cfg.clone()).unwrap()
+    });
+
+    // 1. Single-sequence prefill + decode parity
+    let mut cf = fused.new_cache();
+    let mut cu = unfused.new_cache();
+    let lf = fused
+        .forward(&crate::primitives::input_ids(&[1, 7, 3]), &mut cf, 0)
+        .unwrap();
+    let lu = unfused
+        .forward(&crate::primitives::input_ids(&[1, 7, 3]), &mut cu, 0)
+        .unwrap();
+    assert!(
+        max_diff(&lf, &lu) < 3e-2,
+        "prefill diff {}",
+        max_diff(&lf, &lu)
+    );
+    let df = fused
+        .decode_logits(&crate::primitives::input_ids(&[9]), &mut cf, 3)
+        .unwrap();
+    let du = unfused
+        .decode_logits(&crate::primitives::input_ids(&[9]), &mut cu, 3)
+        .unwrap();
+    assert!(
+        max_diff(&df, &du) < 3e-2,
+        "decode diff {}",
+        max_diff(&df, &du)
+    );
+
+    // 2. Continuous batching (`decode_logits_per_seq`) parity
+    let mut bf0 = fused.new_cache();
+    let mut bf1 = fused.new_cache();
+    let mut bu0 = unfused.new_cache();
+    let mut bu1 = unfused.new_cache();
+    let batch_ids = Array::from_slice(&[1i32, 7, 3, 2, 5, 9], &[2, 3]);
+    let pos = [0i32, 1, 2, 0, 1, 2];
+    let lbf = fused
+        .decode_logits_per_seq(&batch_ids, &mut [&mut bf0, &mut bf1], &pos)
+        .unwrap();
+    let lbu = unfused
+        .decode_logits_per_seq(&batch_ids, &mut [&mut bu0, &mut bu1], &pos)
+        .unwrap();
+    assert!(
+        max_diff(&lbf, &lbu) < 3e-2,
+        "batch diff {}",
+        max_diff(&lbf, &lbu)
+    );
+
+    // 3. Tree verify parity
+    let base = cf.offset();
+    let mut tree = DraftTree::new();
+    tree.push(0, 4, None).unwrap();
+    tree.push(1, 8, None).unwrap();
+    tree.push(0, 5, None).unwrap();
+    let inputs = TreeInputs::new(&tree, 9, base, base, fused.tree_mask_dtype()).unwrap();
+    let tf =
+        <Qwen35Model as SpeculativeTarget>::forward_tree(&fused, &mut cf, &inputs, true).unwrap();
+    let tu =
+        <Qwen35Model as SpeculativeTarget>::forward_tree(&unfused, &mut cu, &inputs, true).unwrap();
+    assert!(max_diff(&tf.logits, &tu.logits) < 3e-2);
+    assert!(max_diff(tf.hidden.as_ref().unwrap(), tu.hidden.as_ref().unwrap()) < 3e-2);
+    cf.abort_tree(base).unwrap();
+    cu.abort_tree(base).unwrap();
+
+    // 4. MTP speculative decode (`generate_qwen35_mtp`) parity
+    let mtp_cfg = crate::decode::stream::GenerationConfig {
+        max_new_tokens: 6,
+        seed: Some(7),
+        ..Default::default()
+    };
+    let mtp_f = crate::decode::proposers::generate_qwen35_mtp(
+        &fused,
+        &[1, 7, 3],
+        &mtp_cfg,
+        2,
+        &crate::decode::cancel::CancelFlag::new(),
+        &mut |_| {},
+        None,
+        None,
+    )
+    .unwrap();
+    let mtp_u = crate::decode::proposers::generate_qwen35_mtp(
+        &unfused,
+        &[1, 7, 3],
+        &mtp_cfg,
+        2,
+        &crate::decode::cancel::CancelFlag::new(),
+        &mut |_| {},
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(mtp_f.0.tokens, mtp_u.0.tokens);
+
+    // 5. LoRA apply parity + `clear_qwen_lora_adapter` coalescing & exact restoration
+    let targets = [
+        (0, QwenLoraProjection::LinearAttnInProjQkv),
+        (0, QwenLoraProjection::LinearAttnInProjA),
+        (3, QwenLoraProjection::SelfAttnQProj),
+        (3, QwenLoraProjection::MlpGateProj),
+    ];
+    let (adapter, adapter_weights) = test_lora_fixture(&cfg_val, &targets, Dtype::Float32);
+    let ag_f = fused
+        .apply_qwen_lora_adapter(&adapter, &adapter_weights)
+        .unwrap();
+    let ag_u = unfused
+        .apply_qwen_lora_adapter(&adapter, &adapter_weights)
+        .unwrap();
+    let mut flat_f: Vec<&Array> = ag_f.iter().flatten().collect();
+    flat_f.extend(ag_u.iter().flatten());
+    mlx_rs::transforms::eval(flat_f).unwrap();
+
+    let laf = fused
+        .forward(
+            &crate::primitives::input_ids(&[1, 7, 3]),
+            &mut fused.new_cache(),
+            0,
+        )
+        .unwrap();
+    let lau = unfused
+        .forward(
+            &crate::primitives::input_ids(&[1, 7, 3]),
+            &mut unfused.new_cache(),
+            0,
+        )
+        .unwrap();
+    assert!(
+        max_diff(&laf, &lau) < 3e-2,
+        "LoRA forward diff {}",
+        max_diff(&laf, &lau)
+    );
+    assert!(max_diff(&laf, &lf) > 1e-4, "LoRA adapter changed logits");
+
+    let mut abf0 = fused.new_cache();
+    let mut abf1 = fused.new_cache();
+    let mut abu0 = unfused.new_cache();
+    let mut abu1 = unfused.new_cache();
+    let b_laf = fused
+        .decode_logits_per_seq(&batch_ids, &mut [&mut abf0, &mut abf1], &pos)
+        .unwrap();
+    let b_lau = unfused
+        .decode_logits_per_seq(&batch_ids, &mut [&mut abu0, &mut abu1], &pos)
+        .unwrap();
+    assert!(max_diff(&b_laf, &b_lau) < 3e-2);
+
+    fused.clear_qwen_lora_adapter().unwrap();
+    assert!(fused
+        .lora_projection(0, QwenLoraProjection::LinearAttnInProjQkv)
+        .is_none());
+    assert!(fused
+        .lora_projection(3, QwenLoraProjection::SelfAttnQProj)
+        .is_none());
+    let restored = fused
+        .forward(
+            &crate::primitives::input_ids(&[1, 7, 3]),
+            &mut fused.new_cache(),
+            0,
+        )
+        .unwrap();
+    assert!(
+        max_diff(&restored, &lf) < 1e-5,
+        "clear_qwen_lora_adapter restored base logits"
+    );
+
+    // 6. Stored Q4 & Q8 horizontal fusion parity (`HorizGroup` + `DeltaInProj::Paired`)
+    let mut q_val = cfg_json();
+    q_val["text_config"]["hidden_size"] = json!(64);
+    q_val["text_config"]["intermediate_size"] = json!(128);
+    q_val["text_config"]["head_dim"] = json!(16);
+    q_val["text_config"]["linear_value_head_dim"] = json!(16);
+    for bits in [4i32, 8] {
+        q_val["quantization"] = json!({"group_size": 64, "bits": bits});
+        let qcfg = Qwen35Config::from_json(&q_val).unwrap();
+        let dense = synthetic_weights(&qcfg);
+        const STORED: [&str; 10] = [
+            "in_proj_qkv",
+            "in_proj_z",
+            "out_proj",
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        ];
+        let mut map = HashMap::new();
+        for key in dense.keys() {
+            let array = dense.require(key).unwrap().clone();
+            let base_k = key.strip_suffix(".weight").unwrap_or(key);
+            if key.starts_with("model.language_model.layers.")
+                && STORED.iter().any(|p| base_k.ends_with(p))
+            {
+                let q = QuantizedLinear::quantize(&array, 64, bits, None).unwrap();
+                map.insert(format!("{base_k}.weight"), q.weight);
+                map.insert(format!("{base_k}.scales"), q.scales);
+                map.insert(format!("{base_k}.biases"), q.biases);
+            } else {
+                map.insert(key.to_string(), array);
+            }
+        }
+        let qweights = Weights::from_map(map);
+        let qf = Qwen35Model::from_weights(&qweights, prefix, qcfg.clone()).unwrap();
+        let qu = with_unfused_projections(|| {
+            Qwen35Model::from_weights(&qweights, prefix, qcfg.clone()).unwrap()
+        });
+        let lqf = qf
+            .forward(
+                &crate::primitives::input_ids(&[1, 7, 3]),
+                &mut qf.new_cache(),
+                0,
+            )
+            .unwrap();
+        let lqu = qu
+            .forward(
+                &crate::primitives::input_ids(&[1, 7, 3]),
+                &mut qu.new_cache(),
+                0,
+            )
+            .unwrap();
+        assert!(
+            max_diff(&lqf, &lqu) < 3e-2,
+            "stored Q{bits} fused vs unfused diff {}",
+            max_diff(&lqf, &lqu)
+        );
+    }
+
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::tests::horizontal_fused_matches_unfused_across_dense_quantized_lora_batch_and_tree"
+    );
 }
