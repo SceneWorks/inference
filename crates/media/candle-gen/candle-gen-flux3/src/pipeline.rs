@@ -1,29 +1,24 @@
-//! `Pipeline.generate` for the distilled checkpoint (`src/flux3/pipeline.py` +
-//! `sampling.denoise_flow_map`), the Candle twin of `mlx_gen_flux3::pipeline`: seeded
-//! bf16-valued noise in the packed latent space → the flow-map Euler loop over
-//! `timesteps(steps, alpha)` → the autoencoder decode → RGB8.
-//!
-//! The flow-map schedule, the target-time conditioning and the `dt · velocity` rounding are the
-//! frozen source's, not FLUX.2's: the loop is written here against `gen_core_flux3` rather than
-//! routed through the shared curated-sampler driver, whose sigma conventions do not express the
-//! flow map's `(t, t_ref)` pair.
+//! `Pipeline.generate` Candle facade delegating the flow-map / CFG Euler denoising graphs to
+//! [`gen_model_flux3::pipeline`] (`SGA Pilot B`, `SW-7024`).
 
+use candle_gen::backend::from_candle_dtype;
 use candle_gen::candle_core::{DType, Device, Tensor};
+use candle_gen::driver::{DriverRunState, DriverSupport, FamilyDriver, SliceInput, StepHooks};
 use candle_gen::gen_core::{CancelFlag, Image};
 use candle_gen::{CandleError as Error, Result};
-use gen_core_flux3::{latent_ids, scaled_image_ids, GenerationParams};
+use gen_core_flux3::GenerationParams;
+pub(crate) use gen_model_flux3::flux3_driver_support;
+use gen_model_flux3::pipeline as shared;
+use gen_model_flux3::{ReferenceTokens, TextTokens};
 use rand::SeedableRng;
 
 use crate::autoencoder::Flux3AutoEncoder;
-use crate::dit::{Flux3Dit, SampleTokens};
-use crate::nn::to;
+use crate::dit::{CandleFlux3Backend, Flux3Dit};
 use crate::references::ReferenceConditioning;
 use crate::text_encoder::TextConditioning;
 
-/// `torch.randn((h·w, C), generator=seed).to(bfloat16).float()`: the repo's launch-portable
-/// seeded CPU normal ([`candle_gen::seed`]), rounded through bf16 and held as f32 (bf16 values,
-/// f32 state across the Euler steps), moved to `device`. Not bit-compatible with torch's (or the
-/// MLX twin's) RNG; parity is measured with injected noise.
+/// `torch.randn((h·w, C), generator=seed).to(bfloat16).float()`: launch-portable seeded CPU normal
+/// rounded through bf16 and held as f32, moved to `device`.
 pub fn noise(seed: u64, h: usize, w: usize, channels: usize, device: &Device) -> Result<Tensor> {
     candle_gen::execution::rng_scheme("candle-stdrng-box-muller-bf16-f32-v1");
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
@@ -34,39 +29,7 @@ pub fn noise(seed: u64, h: usize, w: usize, channels: usize, device: &Device) ->
         .to_device(device)?)
 }
 
-fn apply_pag_candle(
-    base: &Tensor,
-    cond: &Tensor,
-    pert: &Tensor,
-    step_pag: f32,
-    compute: DType,
-) -> Result<Tensor> {
-    let diff = to(
-        &cond
-            .to_dtype(DType::F32)?
-            .sub(&pert.to_dtype(DType::F32)?)?,
-        compute,
-    )?;
-    let scaled = to(
-        &diff.to_dtype(DType::F32)?.affine(step_pag as f64, 0.0)?,
-        compute,
-    )?;
-    to(
-        &base
-            .to_dtype(DType::F32)?
-            .add(&scaled.to_dtype(DType::F32)?)?,
-        compute,
-    )
-}
-
-/// `denoise_flow_map(dit, packed, schedule)` for one text-to-image sample: from `noise`
-/// (`[h·w, C]` f32) over `schedule` (the `steps + 1` points), `x ← x + dt · dit(x, t, t_ref)`
-/// with `dt · velocity` multiplied at f32 and its PRODUCT rounded to the DiT's compute dtype
-/// before the f32 add, as torch forms upstream's `packed.data["image"] + dt * dit(...)` (a
-/// Python float times a bf16 tensor: f32 opmath, bf16 result; the state stays f32 because the
-/// noise is `.float()`). `on_step(i)` fires after step `i` (1-based). Cancellation is checked
-/// before every network evaluation and surfaces as [`Error::Canceled`] — the partial state is
-/// dropped.
+/// `denoise_flow_map(dit, packed, schedule)` for one text-to-image sample.
 #[allow(clippy::too_many_arguments)]
 pub fn denoise_flow_map(
     dit: &Flux3Dit,
@@ -92,16 +55,27 @@ pub fn denoise_flow_map_with_references(
     cancel: &CancelFlag,
     on_step: impl FnMut(usize),
 ) -> Result<Tensor> {
-    denoise_flow_map_with_references_pag(
-        dit, text, noise, image_ids, schedule, references, None, cancel, on_step,
+    shared::denoise_flow_map_with_references_pag(
+        dit.inner(),
+        "flux3_flow_map_candle",
+        TextTokens {
+            tokens: &text.tokens,
+            ids: &text.ids,
+        },
+        noise,
+        image_ids,
+        schedule,
+        references.map(|r| ReferenceTokens {
+            tokens: &r.tokens,
+            ids: &r.ids,
+        }),
+        None,
+        cancel,
+        on_step,
     )
 }
 
 /// Forward-evaluation seam for [`Flux3FlowMapDriver`] (`SW-6968`, `PIPE-7`).
-///
-/// Generic over the predictor so weights-free Tier 0 tests can run
-/// [`candle_gen::driver::conformance::verify_driver_conformance`] and verify FLUX.3's native
-/// `(timestep, target_timestep)` + `dt`-rounded predictor semantics without loading weights.
 pub trait Flux3FlowMapForward {
     /// Evaluate the DiT at `(timestep, target_timestep)` with optional PAG perturbation layers.
     fn forward_pag(
@@ -128,53 +102,26 @@ where
     }
 }
 
-pub(crate) fn flux3_driver_support(driver_id: &'static str) -> candle_gen::driver::DriverSupport {
-    candle_gen::driver::DriverSupport {
-        driver_id,
-        arbitrary_slice: true,
-        carry_history: true,
-        reset_history: true,
-        renoise_from_clean: false,
-        geometry_change: false,
-        read_only_boundary_estimate: false,
-        previous_estimate_capture: false,
-        uses_global_rng: false,
-        refusal_reasons: candle_gen::driver::DriverRefusalReasons {
-            renoise_from_clean:
-                "FLUX.3 flow-map/base Euler driver does not re-noise from clean estimates",
-            geometry_change:
-                "FLUX.3 flow-map/base Euler driver does not support geometry-changing phase boundaries",
-            read_only_boundary_estimate:
-                "FLUX.3 flow-map/base Euler driver does not expose read-only boundary clean estimates",
-            ..candle_gen::driver::DriverRefusalReasons::default()
-        },
+struct ForwardBridge<F>(F);
+
+impl<F: Flux3FlowMapForward> shared::Flux3FlowMapForward<Tensor> for ForwardBridge<F> {
+    type Error = Error;
+
+    fn forward_pag(
+        &self,
+        x: &Tensor,
+        timestep: f32,
+        target_timestep: Option<f32>,
+        pag_layers: Option<&[u32]>,
+    ) -> Result<Tensor> {
+        self.0.forward_pag(x, timestep, target_timestep, pag_layers)
     }
 }
 
-/// Apply one FLUX.3 Euler update: `dt · velocity` runs at f32 opmath and only the product is
-/// rounded to `compute`, then added into the f32 state `x` (`AP13 class (a)`).
-fn flux3_euler_step_candle(
-    x: &Tensor,
-    velocity: &Tensor,
-    dt: f32,
-    compute: DType,
-) -> Result<Tensor> {
-    // torch: the Python-float `dt` is NOT rounded to bf16 first; the multiply runs at f32
-    // opmath and only the product takes the velocity's dtype.
-    let scaled = to(&to(velocity, DType::F32)?.affine(dt as f64, 0.0)?, compute)?;
-    to(&x.add(&to(&scaled, DType::F32)?)?, DType::F32)
-}
-
-/// Typed [`candle_gen::driver::FamilyDriver`] for FLUX.3's native flow-map Euler integrator
-/// (`SW-6968`, `PIPE-7`), preserving `(schedule[step], Some(schedule[step + 1]))`, optional PAG,
-/// compute-dtype rounding on `dt · velocity`, and an `f32` running latent.
-pub struct Flux3FlowMapDriver<F> {
-    schedule: Vec<f32>,
-    compute: DType,
-    pag: Option<candle_gen::gen_core::PagResolved>,
-    forward: F,
-    support: candle_gen::driver::DriverSupport,
-}
+/// Typed [`FamilyDriver`] for Candle FLUX.3's native flow-map Euler integrator (`SW-6968`, `PIPE-7`).
+pub struct Flux3FlowMapDriver<F: Flux3FlowMapForward>(
+    shared::Flux3FlowMapDriver<CandleFlux3Backend, ForwardBridge<F>>,
+);
 
 impl<F: Flux3FlowMapForward> Flux3FlowMapDriver<F> {
     pub fn new(
@@ -184,272 +131,38 @@ impl<F: Flux3FlowMapForward> Flux3FlowMapDriver<F> {
         pag: Option<candle_gen::gen_core::PagResolved>,
         forward: F,
     ) -> Result<Self> {
-        if schedule.len() < 2 {
-            return Err(Error::Msg(format!(
-                "flux3: a schedule needs at least two points, got {}",
-                schedule.len()
-            )));
-        }
-        Ok(Self {
-            schedule: schedule.to_vec(),
-            compute,
+        shared::Flux3FlowMapDriver::new(
+            CandleFlux3Backend::default(),
+            driver_id,
+            schedule,
+            from_candle_dtype(compute)?,
             pag,
-            forward,
-            support: flux3_driver_support(driver_id),
-        })
+            ForwardBridge(forward),
+        )
+        .map(Self)
     }
 
     pub fn total_steps(&self) -> usize {
-        self.schedule.len() - 1
+        self.0.total_steps()
     }
 }
 
-impl<F: Flux3FlowMapForward> candle_gen::driver::FamilyDriver<Tensor> for Flux3FlowMapDriver<F> {
-    fn support(&self) -> &candle_gen::driver::DriverSupport {
-        &self.support
+impl<F: Flux3FlowMapForward> FamilyDriver<Tensor> for Flux3FlowMapDriver<F> {
+    fn support(&self) -> &DriverSupport {
+        self.0.support()
     }
 
     fn run_slice(
         &self,
-        input: candle_gen::driver::SliceInput<'_, Tensor>,
-        state: &mut candle_gen::driver::DriverRunState,
-        hooks: &mut candle_gen::driver::StepHooks<'_, Tensor>,
+        input: SliceInput<'_, Tensor>,
+        state: &mut DriverRunState,
+        hooks: &mut StepHooks<'_, Tensor>,
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::BoundaryState<Tensor>> {
-        self.support.validate_slice(&input, state)?;
-        let total_steps = self.total_steps();
-        if input.total_steps != total_steps || input.span.end > total_steps {
-            return Err(candle_gen::gen_core::Error::Unsupported(format!(
-                "{}: slice {:?} / total_steps={} disagrees with FLUX.3 flow-map schedule length {}",
-                self.support.driver_id, input.span, input.total_steps, total_steps
-            )));
-        }
-        state.enter_slice(&input)?;
-        let init = match input.state {
-            candle_gen::gen_core::BoundaryState::XSigma(x)
-            | candle_gen::gen_core::BoundaryState::CleanEstimate { latent: x, .. }
-            | candle_gen::gen_core::BoundaryState::RouteSpecific { state: x, .. } => x,
-        };
-        let mut x = to(&init, DType::F32).map_err(candle_gen::gen_core::Error::from)?;
-
-        for step in input.span.clone() {
-            if input.cancel.is_cancelled() {
-                return Err(candle_gen::gen_core::Error::Canceled);
-            }
-            let t = self.schedule[step];
-            let target = self.schedule[step + 1];
-            let dt = target - t;
-            let info = candle_gen::driver::DriverStepInfo {
-                pass: input.pass,
-                phase: input.phase,
-                outer_step: step,
-                total_outer_steps: input.total_steps,
-                eval_in_step: 0,
-                kind: candle_gen::driver::DriverEvaluationKind::Trajectory,
-                sigma: t,
-                next_sigma: target,
-            };
-            hooks.observe(&info, &x)?;
-            let cond = self
-                .forward
-                .forward_pag(&x, t, Some(target), None)
-                .map_err(candle_gen::gen_core::Error::from)?;
-            state.record_evaluation(candle_gen::driver::DriverEvaluationKind::Trajectory);
-            let step_pag = self
-                .pag
-                .as_ref()
-                .map_or(0.0, |p| p.step_scale(step, total_steps));
-            let velocity = if step_pag > 0.0 {
-                let layers = self
-                    .pag
-                    .as_ref()
-                    .map_or(&[][..], |p| p.step_layers(step, total_steps));
-                let pert = self
-                    .forward
-                    .forward_pag(&x, t, Some(target), Some(layers))
-                    .map_err(candle_gen::gen_core::Error::from)?;
-                state.record_evaluation(candle_gen::driver::DriverEvaluationKind::Trajectory);
-                apply_pag_candle(&cond, &cond, &pert, step_pag, self.compute)
-                    .map_err(candle_gen::gen_core::Error::from)?
-            } else {
-                cond
-            };
-            x = flux3_euler_step_candle(&x, &velocity, dt, self.compute)
-                .map_err(candle_gen::gen_core::Error::from)?;
-            x = hooks.post_step(&info, x)?;
-            hooks.materialize(&info, &x)?;
-            state.record_outer_step(step);
-            hooks.emit_progress(&info);
-        }
-        state.finish_slice(input.span.end);
-        Ok(candle_gen::gen_core::BoundaryState::XSigma(x))
+        self.0.run_slice(input, state, hooks)
     }
 }
 
-/// Typed [`candle_gen::driver::FamilyDriver`] for FLUX.3's base CFG Euler loop
-/// (`target_timestep: None`), sharing the same driver contract, `dt`-rounded Euler update,
-/// cancellation, and progress reporting.
-struct Flux3BaseDriver<F> {
-    schedule: Vec<f32>,
-    compute: DType,
-    predict_velocity: F,
-    support: candle_gen::driver::DriverSupport,
-}
-
-impl<F> Flux3BaseDriver<F>
-where
-    F: Fn(&Tensor, usize, usize, f32) -> Result<Tensor>,
-{
-    fn new(
-        driver_id: &'static str,
-        schedule: &[f32],
-        compute: DType,
-        predict_velocity: F,
-    ) -> Result<Self> {
-        if schedule.len() < 2 {
-            return Err(Error::Msg("flux3: CFG schedule needs two points".into()));
-        }
-        Ok(Self {
-            schedule: schedule.to_vec(),
-            compute,
-            predict_velocity,
-            support: flux3_driver_support(driver_id),
-        })
-    }
-}
-
-impl<F> candle_gen::driver::FamilyDriver<Tensor> for Flux3BaseDriver<F>
-where
-    F: Fn(&Tensor, usize, usize, f32) -> Result<Tensor>,
-{
-    fn support(&self) -> &candle_gen::driver::DriverSupport {
-        &self.support
-    }
-
-    fn run_slice(
-        &self,
-        input: candle_gen::driver::SliceInput<'_, Tensor>,
-        state: &mut candle_gen::driver::DriverRunState,
-        hooks: &mut candle_gen::driver::StepHooks<'_, Tensor>,
-    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::BoundaryState<Tensor>> {
-        self.support.validate_slice(&input, state)?;
-        let total_steps = self.schedule.len() - 1;
-        if input.total_steps != total_steps || input.span.end > total_steps {
-            return Err(candle_gen::gen_core::Error::Unsupported(format!(
-                "{}: slice {:?} / total_steps={} disagrees with FLUX.3 CFG schedule length {}",
-                self.support.driver_id, input.span, input.total_steps, total_steps
-            )));
-        }
-        state.enter_slice(&input)?;
-        let init = match input.state {
-            candle_gen::gen_core::BoundaryState::XSigma(x)
-            | candle_gen::gen_core::BoundaryState::CleanEstimate { latent: x, .. }
-            | candle_gen::gen_core::BoundaryState::RouteSpecific { state: x, .. } => x,
-        };
-        let mut x = to(&init, DType::F32).map_err(candle_gen::gen_core::Error::from)?;
-
-        for step in input.span.clone() {
-            if input.cancel.is_cancelled() {
-                return Err(candle_gen::gen_core::Error::Canceled);
-            }
-            let t = self.schedule[step];
-            let target = self.schedule[step + 1];
-            let dt = target - t;
-            let info = candle_gen::driver::DriverStepInfo {
-                pass: input.pass,
-                phase: input.phase,
-                outer_step: step,
-                total_outer_steps: input.total_steps,
-                eval_in_step: 0,
-                kind: candle_gen::driver::DriverEvaluationKind::Trajectory,
-                sigma: t,
-                next_sigma: target,
-            };
-            hooks.observe(&info, &x)?;
-            let velocity = (self.predict_velocity)(&x, step, total_steps, t)
-                .map_err(candle_gen::gen_core::Error::from)?;
-            state.record_evaluation(candle_gen::driver::DriverEvaluationKind::Trajectory);
-            x = flux3_euler_step_candle(&x, &velocity, dt, self.compute)
-                .map_err(candle_gen::gen_core::Error::from)?;
-            x = hooks.post_step(&info, x)?;
-            hooks.materialize(&info, &x)?;
-            state.record_outer_step(step);
-            hooks.emit_progress(&info);
-        }
-        state.finish_slice(input.span.end);
-        Ok(candle_gen::gen_core::BoundaryState::XSigma(x))
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn denoise_flow_map_with_references_pag(
-    dit: &Flux3Dit,
-    text: &TextConditioning,
-    noise: &Tensor,
-    image_ids: &[[f32; 4]],
-    schedule: &[f32],
-    references: Option<&ReferenceConditioning>,
-    pag: Option<&candle_gen::gen_core::PagResolved>,
-    cancel: &CancelFlag,
-    mut on_step: impl FnMut(usize),
-) -> Result<Tensor> {
-    if !dit.is_flow_map() {
-        return Err(Error::Unsupported(
-            "flux3: denoise_flow_map needs a flow-map DiT (the base checkpoint samples with CFG, \
-             sc-26239)"
-                .into(),
-        ));
-    }
-    let compute = dit.compute_dtype();
-    let device = dit.device();
-    let init = to(&noise.to_device(device)?, DType::F32)?;
-    let text_tokens = text.tokens.to_device(device)?;
-    let driver = Flux3FlowMapDriver::new(
-        "flux3_flow_map_candle",
-        schedule,
-        compute,
-        pag.cloned(),
-        |x: &Tensor, t: f32, target: Option<f32>, pag_layers: Option<&[u32]>| {
-            let sample = SampleTokens {
-                text: &text_tokens,
-                text_ids: &text.ids,
-                image: x,
-                image_ids,
-                image_cond: references.map(|r| (&r.tokens, r.ids.as_slice())),
-                timestep: t,
-                target_timestep: target,
-            };
-            dit.forward_pag(std::slice::from_ref(&sample), pag_layers)
-        },
-    )?;
-    let total_steps = driver.total_steps();
-    let mut state = candle_gen::driver::DriverRunState::new();
-    let mut on_progress = |progress: candle_gen::gen_core::Progress| {
-        if let candle_gen::gen_core::Progress::Step { current, .. } = progress {
-            on_step(current as usize);
-        }
-    };
-    let mut hooks = candle_gen::driver::StepHooks::new(&mut on_progress);
-    let out = candle_gen::driver::run_candle_driver_slices(
-        &driver,
-        [candle_gen::driver::SliceSpec::full(total_steps)],
-        candle_gen::gen_core::BoundaryState::XSigma(init),
-        total_steps,
-        0,
-        cancel,
-        None,
-        &mut state,
-        &mut hooks,
-        |_, out, _| Ok(out),
-    )?;
-    match out {
-        candle_gen::gen_core::BoundaryState::XSigma(x)
-        | candle_gen::gen_core::BoundaryState::CleanEstimate { latent: x, .. }
-        | candle_gen::gen_core::BoundaryState::RouteSpecific { state: x, .. } => Ok(x),
-    }
-}
-
-/// Base checkpoint Euler CFG, preserving upstream's [unconditional, conditional] pack and
-/// bf16 rounding after EACH velocity arithmetic operation, not just after the Euler product.
+/// Base checkpoint Euler CFG, preserving `[unconditional, conditional]` packing.
 #[allow(clippy::too_many_arguments)]
 pub fn denoise_cfg(
     dit: &Flux3Dit,
@@ -481,164 +194,34 @@ pub fn denoise_cfg_with_references(
     cancel: &CancelFlag,
     on_step: impl FnMut(usize),
 ) -> Result<Tensor> {
-    denoise_base_with_references_pag(
-        dit,
-        text,
-        Some(negative),
+    shared::denoise_base_with_references_pag(
+        dit.inner(),
+        "flux3_base_cfg_candle",
+        TextTokens {
+            tokens: &text.tokens,
+            ids: &text.ids,
+        },
+        Some(TextTokens {
+            tokens: &negative.tokens,
+            ids: &negative.ids,
+        }),
         noise,
         image_ids,
         schedule,
         guidance,
-        references,
+        references.map(|r| ReferenceTokens {
+            tokens: &r.tokens,
+            ids: &r.ids,
+        }),
         None,
         cancel,
         on_step,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn denoise_base_with_references_pag(
-    dit: &Flux3Dit,
-    text: &TextConditioning,
-    negative: Option<&TextConditioning>,
-    noise: &Tensor,
-    image_ids: &[[f32; 4]],
-    schedule: &[f32],
-    guidance: f32,
-    references: Option<&ReferenceConditioning>,
-    pag: Option<&candle_gen::gen_core::PagResolved>,
-    cancel: &CancelFlag,
-    mut on_step: impl FnMut(usize),
-) -> Result<Tensor> {
-    if dit.is_flow_map() || !guidance.is_finite() || guidance < 0.0 {
-        return Err(Error::Unsupported(
-            "flux3: CFG needs a base DiT and finite non-negative guidance".into(),
-        ));
-    }
-    let compute = dit.compute_dtype();
-    let cfg_off_with_pag = gen_core_flux3::base_cfg_off_with_pag(guidance, pag);
-    let init = noise.to_device(dit.device())?.to_dtype(DType::F32)?;
-    let text_tokens = text.tokens.to_device(dit.device())?;
-    let neg_tokens = negative
-        .map(|n| n.tokens.to_device(dit.device()))
-        .transpose()?;
-    let driver = Flux3BaseDriver::new(
-        "flux3_base_cfg_candle",
-        schedule,
-        compute,
-        |x: &Tensor, step: usize, total_steps: usize, t: f32| {
-            let step_pag = pag.map_or(0.0, |p| p.step_scale(step, total_steps));
-            let layers = pag.map_or(&[][..], |p| p.step_layers(step, total_steps));
-            if cfg_off_with_pag {
-                let pos_sample = SampleTokens {
-                    text: &text_tokens,
-                    text_ids: &text.ids,
-                    image: x,
-                    image_ids,
-                    image_cond: references.map(|r| (&r.tokens, r.ids.as_slice())),
-                    timestep: t,
-                    target_timestep: None,
-                };
-                let cond = dit.forward_pag(std::slice::from_ref(&pos_sample), None)?;
-                if step_pag > 0.0 {
-                    let pert = dit.forward_pag(std::slice::from_ref(&pos_sample), Some(layers))?;
-                    apply_pag_candle(&cond, &cond, &pert, step_pag, compute)
-                } else {
-                    Ok(cond)
-                }
-            } else {
-                let negative = negative.ok_or_else(|| {
-                    Error::Unsupported(
-                        "flux3: base CFG needs independently encoded negative conditioning".into(),
-                    )
-                })?;
-                let neg_tokens = neg_tokens.as_ref().expect("encoded negative tokens");
-                let samples = [
-                    SampleTokens {
-                        text: neg_tokens,
-                        text_ids: &negative.ids,
-                        image: x,
-                        image_ids,
-                        image_cond: references.map(|r| (&r.tokens, r.ids.as_slice())),
-                        timestep: t,
-                        target_timestep: None,
-                    },
-                    SampleTokens {
-                        text: &text_tokens,
-                        text_ids: &text.ids,
-                        image: x,
-                        image_ids,
-                        image_cond: references.map(|r| (&r.tokens, r.ids.as_slice())),
-                        timestep: t,
-                        target_timestep: None,
-                    },
-                ];
-                let prediction = dit.forward(&samples)?;
-                let rows = x.dim(0)?;
-                let u = prediction.narrow(0, 0, rows)?;
-                let c = prediction.narrow(0, rows, rows)?;
-                let difference = to(
-                    &c.to_dtype(DType::F32)?.sub(&u.to_dtype(DType::F32)?)?,
-                    compute,
-                )?;
-                let scaled = to(
-                    &difference
-                        .to_dtype(DType::F32)?
-                        .affine(guidance as f64, 0.0)?,
-                    compute,
-                )?;
-                let pred_cfg = to(
-                    &u.to_dtype(DType::F32)?.add(&scaled.to_dtype(DType::F32)?)?,
-                    compute,
-                )?;
-                if step_pag > 0.0 {
-                    let pos_sample = SampleTokens {
-                        text: &text_tokens,
-                        text_ids: &text.ids,
-                        image: x,
-                        image_ids,
-                        image_cond: references.map(|r| (&r.tokens, r.ids.as_slice())),
-                        timestep: t,
-                        target_timestep: None,
-                    };
-                    let pert = dit.forward_pag(std::slice::from_ref(&pos_sample), Some(layers))?;
-                    apply_pag_candle(&pred_cfg, &c, &pert, step_pag, compute)
-                } else {
-                    Ok(pred_cfg)
-                }
-            }
-        },
-    )?;
-    let total_steps = schedule.len() - 1;
-    let mut state = candle_gen::driver::DriverRunState::new();
-    let mut on_progress = |progress: candle_gen::gen_core::Progress| {
-        if let candle_gen::gen_core::Progress::Step { current, .. } = progress {
-            on_step(current as usize);
-        }
-    };
-    let mut hooks = candle_gen::driver::StepHooks::new(&mut on_progress);
-    let out = candle_gen::driver::run_candle_driver_slices(
-        &driver,
-        [candle_gen::driver::SliceSpec::full(total_steps)],
-        candle_gen::gen_core::BoundaryState::XSigma(init),
-        total_steps,
-        0,
-        cancel,
-        None,
-        &mut state,
-        &mut hooks,
-        |_, out, _| Ok(out),
-    )?;
-    match out {
-        candle_gen::gen_core::BoundaryState::XSigma(x)
-        | candle_gen::gen_core::BoundaryState::CleanEstimate { latent: x, .. }
-        | candle_gen::gen_core::BoundaryState::RouteSpecific { state: x, .. } => Ok(x),
-    }
-}
-
 /// The image ids of a `(h, w)` token grid, scaled for the DiT (`scaled_ids(latent_ids(h, w))`).
 pub fn image_ids(h: usize, w: usize, image_rope_scale: f32) -> Vec<[f32; 4]> {
-    scaled_image_ids(&latent_ids(h, w), image_rope_scale)
+    shared::image_ids(h, w, image_rope_scale)
 }
 
 /// The packed tokens of one image: noise from `seed` → [`denoise_flow_map`] over the request's
@@ -684,32 +267,30 @@ pub fn denoise_one_with_references(
     let ids = image_ids(h, w, dit.config().image_rope_scale as f32);
     let z = noise(seed, h, w, channels, dit.device())?;
     let schedule = params.schedule()?;
-    let output = match params.guidance {
-        Some(guidance) => denoise_base_with_references_pag(
-            dit,
-            text,
-            negative,
-            &z,
-            &ids,
-            &schedule,
-            guidance,
-            references,
-            params.pag.as_ref(),
-            cancel,
-            on_step,
-        ),
-        None => denoise_flow_map_with_references_pag(
-            dit,
-            text,
-            &z,
-            &ids,
-            &schedule,
-            references,
-            params.pag.as_ref(),
-            cancel,
-            on_step,
-        ),
-    }?;
+    let output = shared::denoise_with_references(
+        dit.inner(),
+        "flux3_flow_map_candle",
+        "flux3_base_cfg_candle",
+        TextTokens {
+            tokens: &text.tokens,
+            ids: &text.ids,
+        },
+        negative.map(|n| TextTokens {
+            tokens: &n.tokens,
+            ids: &n.ids,
+        }),
+        &z,
+        &ids,
+        &schedule,
+        params.guidance,
+        references.map(|r| ReferenceTokens {
+            tokens: &r.tokens,
+            ids: &r.ids,
+        }),
+        params.pag.as_ref(),
+        cancel,
+        on_step,
+    )?;
     candle_gen::execution::schedule(
         if params.guidance.is_some() {
             "flux3-euler-cfg-v1"
@@ -764,8 +345,7 @@ pub fn generate_one(
 }
 
 /// `to_pil(autoencoder.decode(tokens, ids))`: decode the packed tokens and convert the `[−1, 1]`
-/// float image to RGB8 (`clamp(−1, 1)`, `(x + 1) · 127.5`, truncated to u8 — see
-/// [`float_image_to_rgb8`]).
+/// float image to RGB8 (`clamp(−1, 1)`, `(x + 1) · 127.5`, truncated to u8).
 pub fn decode_tokens(ae: &Flux3AutoEncoder, tokens: &Tensor, h: usize, w: usize) -> Result<Image> {
     candle_gen::execution::component_runtime("autoencoder", tokens.device(), DType::F32);
     let image = ae.decode(tokens, h, w)?;
@@ -773,8 +353,7 @@ pub fn decode_tokens(ae: &Flux3AutoEncoder, tokens: &Tensor, h: usize, w: usize)
 }
 
 /// `to_pil`: `((image.clamp(−1, 1) + 1) · 127.5).to(uint8)` — torch's float→uint8 cast
-/// **truncates**, so this is `floor`, not the nearest-even rounding of the shared
-/// `candle_gen::round_rgb8`. `image` is `[1, 3, H, W]` f32 (NCHW).
+/// **truncates**, so this is `floor`. `image` is `[1, 3, H, W]` f32 (NCHW).
 pub fn float_image_to_rgb8(image: &Tensor) -> Result<Image> {
     let dims = image.dims().to_vec();
     if dims.len() != 4 || dims[0] != 1 || dims[1] != 3 {
@@ -804,8 +383,8 @@ pub fn float_image_to_rgb8(image: &Tensor) -> Result<Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nn::to;
 
-    /// The noise holds bf16 values in an f32 tensor and depends only on the seed.
     #[test]
     fn noise_is_bf16_valued_f32_and_seeded() {
         let dev = Device::Cpu;
@@ -818,7 +397,6 @@ mod tests {
         assert_eq!(av, b.flatten_all().unwrap().to_vec1::<f32>().unwrap());
         assert_ne!(av, c.flatten_all().unwrap().to_vec1::<f32>().unwrap());
         for v in &av {
-            // A bf16 value has at most 8 significant bits: the low 16 bits of its f32 are zero.
             assert_eq!(v.to_bits() & 0xffff, 0, "{v} is not bf16-representable");
         }
         assert!(
@@ -827,7 +405,6 @@ mod tests {
         );
     }
 
-    /// `to_pil` truncates (torch's float → uint8 cast), it does not round.
     #[test]
     fn rgb8_conversion_truncates_and_clamps() {
         let dev = Device::Cpu;
@@ -842,13 +419,10 @@ mod tests {
         .unwrap();
         let rgb = float_image_to_rgb8(&image).unwrap();
         assert_eq!((rgb.width, rgb.height), (2, 2));
-        // Pixel (y, x) channel c = image[c][y][x]; channel 0 of the four pixels:
-        // -2 → clamp -1 → 0; -1 → 0; -0.5 → 63.75 → 63; 0 → 127.5 → 127.
         assert_eq!(rgb.pixels[0], 0);
         assert_eq!(rgb.pixels[3], 0);
         assert_eq!(rgb.pixels[6], 63);
         assert_eq!(rgb.pixels[9], 127);
-        // channel 1: 0.999 → 254.87 → 254; 1 → 255; 1.5 → 255; 0 → 127.
         assert_eq!(rgb.pixels[1], 254);
         assert_eq!(rgb.pixels[4], 255);
         assert_eq!(rgb.pixels[7], 255);
@@ -946,7 +520,6 @@ mod tests {
         use candle_gen::driver::{DriverRunState, FamilyDriver, SliceInput, StepHooks};
         use candle_gen::gen_core::{BoundaryState, PagConfig, Progress};
 
-        // Schedule with < 2 points is rejected.
         assert!(Flux3FlowMapDriver::new(
             "flux3_short",
             &[1.0],
@@ -1010,7 +583,7 @@ mod tests {
         };
         assert_eq!(driver_x.dtype(), DType::F32);
 
-        // Reference calculation matching the frozen upstream formula bit-for-bit.
+        let backend = CandleFlux3Backend::default();
         let mut ref_x = to(&init, DType::F32).unwrap();
         let mut expected_calls = Vec::new();
         for step in 0..4 {
@@ -1036,7 +609,15 @@ mod tests {
                     DType::BF16,
                 )
                 .unwrap();
-                apply_pag_candle(&cond, &cond, &pert, step_pag, DType::BF16).unwrap()
+                shared::apply_pag(
+                    &backend,
+                    &cond,
+                    &cond,
+                    &pert,
+                    step_pag,
+                    gen_backend::DType::BF16,
+                )
+                .unwrap()
             } else {
                 cond
             };
@@ -1093,10 +674,11 @@ mod tests {
             alt_geometry: (128, 128),
             make_driver: move || {
                 Box::new(
-                    Flux3BaseDriver::new(
+                    shared::Flux3BaseDriver::new(
+                        CandleFlux3Backend::default(),
                         "flux3_base_cfg_candle_test",
                         &sched_clone,
-                        DType::BF16,
+                        gen_backend::DType::BF16,
                         |x: &Tensor, _step: usize, _total: usize, t: f32| {
                             to(&x.affine(0.3 + 0.2 * f64::from(t), 0.0)?, DType::BF16)
                         },

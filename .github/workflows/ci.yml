@@ -307,7 +307,7 @@ jobs:
         run: >-
           cargo clippy --locked
           -p core-llm -p core-llm-testkit
-          -p sceneworks-gen-backend -p sceneworks-gen-model-supra2
+          -p sceneworks-gen-backend -p sceneworks-gen-model-flux3 -p sceneworks-gen-model-supra2
           -p sceneworks-gen-core -p sceneworks-gen-core-testkit
           -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry
           -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris
@@ -317,7 +317,7 @@ jobs:
         run: >-
           python3 -I scripts/ci/check_compiled_model_ignores.py -- cargo test --locked
           -p core-llm -p core-llm-testkit
-          -p sceneworks-gen-backend -p sceneworks-gen-model-supra2
+          -p sceneworks-gen-backend -p sceneworks-gen-model-flux3 -p sceneworks-gen-model-supra2
           -p sceneworks-gen-core -p sceneworks-gen-core-testkit
           -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry
           -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris
@@ -440,7 +440,7 @@ jobs:
         run: >-
           cargo doc --locked --no-deps
           -p core-llm -p core-llm-testkit
-          -p sceneworks-gen-backend -p sceneworks-gen-model-supra2
+          -p sceneworks-gen-backend -p sceneworks-gen-model-flux3 -p sceneworks-gen-model-supra2
           -p sceneworks-gen-core -p sceneworks-gen-core-testkit
           -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry
           -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris
@@ -877,7 +877,7 @@ jobs:
           && env.CI_COLLECTION_RESOURCE_FAILURE != 'true' && env.CI_COLLECTION_NATIVE_FATAL != 'true' }}
         run: >-
           python3 scripts/ci/run_ci_collection.py -- cargo clippy --locked --keep-going
-          -p mlx-llm -p mlx-llm-server -p mlx-layers -p mlx-gen -p 'mlx-gen-*' -p runtime-macos -p runtime-ios -p sceneworks-gen-cv -p sceneworks-gen-backend -p sceneworks-gen-model-supra2 -p sceneworks-gen-core
+          -p mlx-llm -p mlx-llm-server -p mlx-layers -p mlx-gen -p 'mlx-gen-*' -p runtime-macos -p runtime-ios -p sceneworks-gen-cv -p sceneworks-gen-backend -p sceneworks-gen-model-flux3 -p sceneworks-gen-model-supra2 -p sceneworks-gen-core
           -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry
           -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris
           -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-nag-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train
@@ -921,7 +921,7 @@ jobs:
           python3 scripts/ci/run_ci_collection.py -- cargo doc --locked --keep-going --no-deps
           -p mlx-llm -p mlx-llm-server
           -p mlx-layers -p mlx-gen -p 'mlx-gen-*'
-          -p runtime-macos -p runtime-ios -p sceneworks-gen-cv -p sceneworks-gen-backend -p sceneworks-gen-model-supra2
+          -p runtime-macos -p runtime-ios -p sceneworks-gen-cv -p sceneworks-gen-backend -p sceneworks-gen-model-flux3 -p sceneworks-gen-model-supra2
           --features runtime-macos/cv
       # sc-19556 CI-disk mitigation. `target/doc` is written by the step above and read by nothing
       # else in this job, so it is free to drop before the four cargo invocations start stacking
@@ -970,7 +970,7 @@ jobs:
           TEST_SUITE_DEADLINE_SECONDS: 3600
           TEST_SCOPE: ${{ needs.changes.outputs.test_scope }}
         run: |
-          args=$(python3 scripts/ci/test_scope.py select --scope "$TEST_SCOPE" -p mlx-llm -p mlx-llm-server -p mlx-gen -p 'mlx-gen-*' -p runtime-macos -p mlx-layers -p runtime-ios -p sceneworks-gen-cv -p sceneworks-gen-backend -p sceneworks-gen-model-supra2 -p sceneworks-gen-core -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-nag-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train)
+          args=$(python3 scripts/ci/test_scope.py select --scope "$TEST_SCOPE" -p mlx-llm -p mlx-llm-server -p mlx-gen -p 'mlx-gen-*' -p runtime-macos -p mlx-layers -p runtime-ios -p sceneworks-gen-cv -p sceneworks-gen-backend -p sceneworks-gen-model-flux3 -p sceneworks-gen-model-supra2 -p sceneworks-gen-core -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-nag-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train)
           read -r -a packages <<< "$args"
           if [[ ${#packages[@]} -eq 0 ]]; then
             echo "No package in this step's set is affected by the change; nothing to test."

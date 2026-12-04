@@ -423,6 +423,7 @@ class SelectLanesTests(unittest.TestCase):
         expected = {"workspace", "contracts", "candle_cpu", "macos_metal", "windows_cuda", "real_weights"}
         for path in (
             "crates/contracts/gen-backend/src/layers.rs",
+            "crates/media/gen-model-flux3/src/dit.rs",
             "crates/media/gen-model-supra2/src/dit.rs",
         ):
             with self.subTest(path=path):

@@ -621,6 +621,7 @@ NEUTRAL_TEST_PACKAGES = {
     'sceneworks-gen-core-pag-policy',
     'sceneworks-gen-core-tokenizer',
     'sceneworks-gen-core-train',
+    'sceneworks-gen-model-flux3',
     'sceneworks-gen-model-supra2',
 }
 
