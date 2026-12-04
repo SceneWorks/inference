@@ -329,8 +329,7 @@ fn one_tensor_per_expert_loads_as_the_fused_bank_does() {
 /// or more rows is off by 1e-3 of its largest value on an M5, so whole pieces are held to what the
 /// most sensitive tokens make of that. One token at a time the products are exact, and a wrongly
 /// chosen group (0.07 and more) shows. The quantized loads also round the embedding, the head and
-/// the lookup table. Their limits, 0.99 and 0.85, are an allowance for that, not a measurement: they
-/// were 0.999 and 0.9 before. In fp32 on the CPU the 8-bit load stays at 0.9999.
+/// the lookup table: an M5 measured 0.9997 for 8 bits and 0.9086 for 4.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn metal_runs_every_precision_the_loader_offers() {
@@ -365,8 +364,8 @@ fn metal_runs_every_precision_the_loader_offers() {
     // Every similarity is printed before the first one is judged.
     let measured = [
         ("bf16", None, 0.999),
-        ("q8", quantized(8), 0.99),
-        ("q4", quantized(4), 0.85),
+        ("q8", quantized(8), 0.999),
+        ("q4", quantized(4), 0.9),
     ]
     .map(|(what, quant, closest)| {
         let model = Qwen35Model::build_lazy(&wide, PREFIX, wide_cfg.clone(), quant).unwrap();
