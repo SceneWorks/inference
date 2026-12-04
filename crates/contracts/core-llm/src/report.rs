@@ -350,18 +350,18 @@ pub struct DecodeReport {
     /// on a stop token, a stop string or a cancel (MLX pipelined decode, story sc-24439) — never
     /// emitted. `0` on a loop that does not look ahead (every Candle path).
     pub discarded_forwards: u64,
-    /// Where `auto` stopped drafting for the rest of this request (sc-24446, E5; SW-7386): the
-    /// generated-token count at which the pause it ended in began, because the proposer lost to
-    /// plain decoding on its measured gain or, where timing could not decide, on its static
-    /// break-even ([`speculative_monitor`](Self::speculative_monitor)). Every later token decoded
-    /// plainly — on MLX through the pipelined token-at-a-time loop — but for the short tries of the
-    /// proposer that did not gain. An earlier pause, after which the request drafted again, is not
-    /// here: [`adaptive_speculative`](Self::adaptive_speculative)'s events name every pause, try
-    /// and return. [`proposer`](Self::proposer) and [`draft_tokens`](Self::draft_tokens) still name
-    /// the proposer that ran, and the plain steps of a pause are counted in
-    /// [`verify_steps`](Self::verify_steps) (one-token verify passes, as on every path). `None`
-    /// when the request ended drafting — always for `off` and for an explicit `{proposer, depth}`
-    /// request.
+    /// Tokens generated when the pause this request ended in began; `None` if it ended drafting.
+    ///
+    /// `auto` pauses a proposer that loses to plain decoding (sc-24446, E5; SW-7386) on its
+    /// measured gain or, where timing could not decide, on its static break-even
+    /// ([`speculative_monitor`](Self::speculative_monitor)). Every later token decoded plainly — on
+    /// MLX through the pipelined token-at-a-time loop — but for the short tries of the proposer
+    /// that did not gain. An earlier pause, after which the request drafted again, is not here:
+    /// [`adaptive_speculative`](Self::adaptive_speculative)'s events name every pause, try and
+    /// return. [`proposer`](Self::proposer) and [`draft_tokens`](Self::draft_tokens) still name the
+    /// proposer that ran, and the plain steps of a pause are counted in
+    /// [`verify_steps`](Self::verify_steps) (one-token verify passes, as on every path). Always
+    /// `None` for `off` and for an explicit `{proposer, depth}` request.
     pub speculative_demoted_at: Option<u64>,
     /// The last window `auto` judged — the one that paused drafting when
     /// [`speculative_demoted_at`](Self::speculative_demoted_at) is set (sc-24446): its acceptance,

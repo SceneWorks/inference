@@ -2135,22 +2135,27 @@ fn a_paused_proposer_drafts_again_with_the_plain_output() {
         ProposerKind::BlockDraft,
         ProposerKind::DraftModel,
     ] {
-        for (prefilled, constrained, lookup) in [
-            (false, false, false),
-            (true, false, false),
-            (false, true, false),
-            (true, true, false),
-            (false, false, true),
+        // Where the text repeats the prompt: the last time, inside the pause.
+        let in_text = std::slice::from_ref(&(60..140));
+        let in_pause = [60..140, 200..280];
+        for (prefilled, constrained, repeats) in [
+            (false, false, &[][..]),
+            (true, false, &[]),
+            (false, true, &[]),
+            (true, true, &[]),
+            (false, false, in_text),
+            (false, false, &in_pause),
         ] {
-            let case = format!("{kind:?}, {prefilled}, {constrained}, {lookup}");
+            let lookup = !repeats.is_empty();
+            let case = format!("{kind:?}, {prefilled}, {constrained}, {repeats:?}");
             let right = [0..60, if lookup { 300 } else { 260 }..460];
             let vocab = if constrained { table.pieces.len() } else { 512 };
             // Text that never repeats, or pseudo-random wishes the constraint turns into JSON; for
-            // lookup a stretch that repeats the prompt, then one that only starts to.
+            // lookup stretches that repeat the prompt, and between them one that only starts to.
             let sequence: Vec<i32> = (0..460u32)
                 .map(|i| match i {
                     _ if constrained => (i.wrapping_mul(2_654_435_761) >> 16) % 12,
-                    60..140 if lookup => i % 10,
+                    _ if repeats.iter().any(|r| r.contains(&i)) => i % 10,
                     140..300 if lookup && i % 2 == 0 => 0,
                     _ => 20 + i,
                 })
@@ -2274,7 +2279,7 @@ fn a_paused_proposer_drafts_again_with_the_plain_output() {
                 _ => MAX_MTP_CATCHUP_TOKENS + 8,
             };
             assert!(
-                (MAX_MTP_CATCHUP_TOKENS..most).contains(&largest),
+                repeats.len() > 1 || (MAX_MTP_CATCHUP_TOKENS..most).contains(&largest),
                 "{case}: {largest} tokens handed over at once"
             );
             let forwarded = target.forwarded.borrow();
@@ -2308,20 +2313,29 @@ fn a_paused_proposer_drafts_again_with_the_plain_output() {
                     .any(|e| e.to_proposer == ProposerKind::PromptLookup),
                 "{case}"
             );
-            let paused = adaptive
-                .events
-                .iter()
-                .position(|e| e.kind == AdaptiveEventKind::FallbackToPlain)
-                .unwrap_or_else(|| panic!("{case}: no pause in {:?}", adaptive.events));
             assert!(
-                adaptive.events[paused..].iter().any(|e| {
-                    e.kind == AdaptiveEventKind::ProposerSwitched
-                        && e.from_proposer == ProposerKind::None
-                        && e.to_proposer == kind
-                }),
-                "{case}: {:?}",
+                adaptive
+                    .events
+                    .iter()
+                    .any(|e| e.kind == AdaptiveEventKind::FallbackToPlain),
+                "{case}: no pause in {:?}",
                 adaptive.events
             );
+            let resumed: Vec<_> = adaptive
+                .events
+                .iter()
+                .filter(|e| {
+                    e.kind == AdaptiveEventKind::ProposerSwitched
+                        && e.from_proposer == ProposerKind::None
+                })
+                .map(|e| e.to_proposer)
+                .collect();
+            // Lookup ends a pause before the proposer whose state the pause left behind does.
+            let expected = match repeats.len() {
+                2 => vec![ProposerKind::PromptLookup, kind],
+                _ => vec![kind],
+            };
+            assert_eq!(resumed, expected, "{case}: {:?}", adaptive.events);
         }
     }
 }

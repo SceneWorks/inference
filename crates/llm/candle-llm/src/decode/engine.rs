@@ -2319,7 +2319,7 @@ fn tree_walk(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::Cell;
     use std::collections::HashMap;
 
@@ -4477,10 +4477,22 @@ mod tests {
         }
     }
 
-    /// One engine run of `model` timed by a [`StepClock`] at verify cost `ratio`.
+    /// [`timed_run_from`] from [`PROMPT`].
     fn timed_run<M: StepModel, P: Proposer + ?Sized>(
         model: &M,
         proposer: &mut P,
+        config: &GenerationConfig,
+        drafts: usize,
+        ratio: f64,
+    ) -> SpeculativeRun {
+        timed_run_from(model, proposer, &PROMPT, config, drafts, ratio)
+    }
+
+    /// One `auto` engine run of `model` timed by a [`StepClock`] at verify cost `ratio`.
+    pub(crate) fn timed_run_from<M: StepModel, P: Proposer + ?Sized>(
+        model: &M,
+        proposer: &mut P,
+        prompt: &[i32],
         config: &GenerationConfig,
         drafts: usize,
         ratio: f64,
@@ -4496,7 +4508,7 @@ mod tests {
             generate_speculative_monitored(
                 &timed,
                 proposer,
-                SpeculativePrompt::Tokens(&PROMPT),
+                SpeculativePrompt::Tokens(prompt),
                 config,
                 drafts,
                 &CancelFlag::new(),

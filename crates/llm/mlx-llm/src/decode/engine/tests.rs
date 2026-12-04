@@ -3286,7 +3286,7 @@ fn a_demotion_on_the_runs_last_step_is_reported() {
 
 /// A deterministic decode clock (sc-24446): time moves only when [`Timed`] runs a forward.
 #[derive(Default)]
-struct StepClock(std::cell::Cell<std::time::Duration>);
+pub(crate) struct StepClock(std::cell::Cell<std::time::Duration>);
 
 impl core_llm::DecodeClock for StepClock {
     fn now(&self) -> std::time::Duration {
@@ -3296,7 +3296,7 @@ impl core_llm::DecodeClock for StepClock {
 
 /// A target whose every forward advances `clock`: a single-token forward by `plain`, a wider
 /// one by `ratio × plain` — a verify cost `r = ratio`.
-struct Timed<'a, T> {
+pub(crate) struct Timed<'a, T> {
     inner: &'a T,
     clock: std::rc::Rc<StepClock>,
     plain: std::time::Duration,
@@ -3355,14 +3355,18 @@ where
     T: SpeculativeTarget,
     P: for<'t> Proposer<Timed<'t, T>> + ?Sized,
 {
-    timed_run_as(AUTO, target, proposer, config, drafts, ratio, pipelining)
+    timed_run_as(
+        AUTO, target, proposer, &PROMPT, config, drafts, ratio, pipelining,
+    )
 }
 
-/// [`timed_run`] requesting `mode`.
-fn timed_run_as<T, P>(
+/// [`timed_run`] from `prompt`, requesting `mode`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn timed_run_as<T, P>(
     mode: core_llm::Speculative,
     target: &T,
     proposer: &mut P,
+    prompt: &[i32],
     config: &GenerationConfig,
     drafts: usize,
     ratio: f64,
@@ -3380,7 +3384,7 @@ where
         ratio,
     };
     core_llm::with_decode_clock(Some(clock), || {
-        run_streamed(&timed, proposer, &PROMPT, config, drafts, mode, pipelining)
+        run_streamed(&timed, proposer, prompt, config, drafts, mode, pipelining)
     })
 }
 
@@ -3994,6 +3998,7 @@ fn assert_state_survives_a_pause<T: SpeculativeTarget, P: Proposer<T>>(
         off,
         target,
         &mut NoProposer,
+        &PROMPT,
         &config,
         0,
         ratio,
@@ -4012,6 +4017,7 @@ fn assert_state_survives_a_pause<T: SpeculativeTarget, P: Proposer<T>>(
         explicit,
         target,
         &mut always,
+        &PROMPT,
         &config,
         2,
         ratio,
@@ -4082,10 +4088,10 @@ fn real_proposers_keep_their_state_across_a_pause() {
     println!("MODEL_INFERENCE_BODY_COMPLETED decode::engine::tests::real_proposers_keep_their_state_across_a_pause");
 }
 
-/// The MTP head, which drafts for its own model, on that model [`Timed`].
-struct TimedHead<'a>(MtpProposer<'a>);
+/// A proposer that drafts for its own model, on that model [`Timed`].
+pub(crate) struct TimedHead<P>(pub(crate) P);
 
-impl Proposer<Timed<'_, Qwen35Model>> for TimedHead<'_> {
+impl<P: Proposer<Qwen35Model>> Proposer<Timed<'_, Qwen35Model>> for TimedHead<P> {
     fn kind(&self) -> ProposerKind {
         self.0.kind()
     }
@@ -4133,8 +4139,8 @@ impl Proposer<Timed<'_, Qwen35Model>> for TimedHead<'_> {
 
 /// The real MTP head through a timed run where every step costs the same (`r = 1`): the plain
 /// probe, the head caught up on the probed tokens, its proposals — the plain loop's tokens
-/// throughout. Accepting nothing at `r = 1` breaks even (measured gain 1.0), so on the unpipelined path the measured gain
-/// keeps the head where the static 0.725 would have demoted it.
+/// throughout. Accepting nothing at `r = 1` breaks even (measured gain 1.0), so on the unpipelined
+/// path the measured gain keeps the head where the static 0.725 would have demoted it.
 #[ignore = "model inference; explicit model-proof workflow"]
 #[test]
 fn a_timed_mtp_head_catches_up_after_the_probe() {

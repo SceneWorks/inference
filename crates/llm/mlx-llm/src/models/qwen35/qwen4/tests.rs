@@ -9,10 +9,11 @@ use super::super::{
 use super::*;
 use crate::decode::cancel::watch_prefill;
 use crate::decode::continuous::{generate_continuous_qwen35, BatchExactness};
+use crate::decode::engine::tests::{timed_run_as, TimedHead};
 use crate::decode::engine::tree_tests::{chi_square, dense};
 use crate::decode::engine::{
-    generate_speculative, DraftSampler, Drafts, EngineOptions, Proposal, ProposeContext, Proposer,
-    SpeculativePrompt, SpeculativeRun,
+    generate_speculative, DraftSampler, Drafts, EngineOptions, Pipelining, Proposal,
+    ProposeContext, Proposer, SpeculativePrompt, SpeculativeRun,
 };
 use crate::decode::{
     generate, BatchRequest, CancelFlag, ContinuousConfig, GenerationConfig, MtpProposer,
@@ -1191,12 +1192,14 @@ fn speculate<'a>(
 }
 
 /// The head, whose drafts are exchanged for ones that are right for a known number of tokens: for
-/// none, for one, and so on in turn. What the head itself proposed is kept.
+/// none, for one, and so on in turn, and from token `right_from` of `truth` on for all of them. What
+/// the head itself proposed is kept.
 struct Corrected<'a> {
     head: MtpProposer<'a>,
     /// The prompt and the reply.
     truth: &'a [i32],
     wrong: i32,
+    right_from: usize,
     proposed: Vec<(usize, Vec<i32>)>,
 }
 
@@ -1225,7 +1228,10 @@ impl Proposer<Qwen35Model> for Corrected<'_> {
             panic!("the head's drafts are on the host");
         };
         let at = ctx.history.len();
-        let kept = self.proposed.len() % (ids.len() + 1);
+        let kept = match at {
+            _ if at >= self.right_from => ids.len(),
+            _ => self.proposed.len() % (ids.len() + 1),
+        };
         let drafts = (0..ids.len())
             .map(|i| match self.truth.get(at + i) {
                 Some(&token) if i < kept => token,
@@ -1249,6 +1255,47 @@ impl Proposer<Qwen35Model> for Corrected<'_> {
         at: i32,
     ) -> Result<()> {
         self.head.commit(model, cur, accepted, kept, at)
+    }
+    fn catch_up(
+        &mut self,
+        model: &Qwen35Model,
+        tokens: &[i32],
+        rows: Option<&Array>,
+        at: i32,
+    ) -> Result<()> {
+        self.head.catch_up(model, tokens, rows, at)
+    }
+}
+
+/// What the head proposed at each of `proposed` is what a head proposes that saw nothing but the
+/// tokens of `truth` before it.
+fn assert_head_saw_only(
+    truth: &[i32],
+    model: &Qwen35Model,
+    proposed: &[(usize, Vec<i32>)],
+    what: &str,
+) {
+    // `truth[..at]` is committed, and its last token is the first that is fed. The target's rows for
+    // all of it but that one warm the head.
+    let (streams, _) = model
+        .hidden_and_logits(&input_ids(truth), &mut model.new_cache(), 0)
+        .unwrap();
+    for (at, proposed) in proposed {
+        let mut cache = model.new_mtp_cache().unwrap();
+        let seen = rows(&streams, 0..*at as i32 - 1);
+        let (hidden, logits) = head_logits(model, &mut cache, &truth[1..*at], &seen, 1);
+        let last = |x: &Array| rows(x, *at as i32 - 2..*at as i32 - 1);
+        let (mut hidden, mut logits) = (last(&hidden), last(&logits));
+        for (depth, &draft) in proposed.iter().enumerate() {
+            let scores = host(&logits);
+            let best = scores.iter().copied().fold(f32::MIN, f32::max);
+            assert!(
+                scores[draft as usize] > best - 2.0 * TOLERANCE,
+                "{what}: draft {depth} at {at}"
+            );
+            let next = (at + depth) as i32;
+            (hidden, logits) = head_logits(model, &mut cache, &[draft], &hidden, next);
+        }
     }
 }
 
@@ -1280,6 +1327,7 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
                         head: MtpProposer::new(),
                         truth: &truth,
                         wrong: end_of_text,
+                        right_from: usize::MAX,
                         proposed: Vec::new(),
                     };
                     let run = speculate(&model, &mut proposer, prompt, &greedy, 3);
@@ -1287,31 +1335,10 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
                     assert!(run.stats.accepted > 0 && run.stats.direct_rollbacks > 0);
                     assert_eq!(run.stats.replays, 0);
 
-                    // `truth[..at]` is committed, and its last token is the first that is fed. The
-                    // target's rows for all of it but that one warm the head.
-                    let (streams, _) = model
-                        .hidden_and_logits(&input_ids(&truth), &mut model.new_cache(), 0)
-                        .unwrap();
                     for (step, (at, proposed)) in proposer.proposed.iter().enumerate() {
                         rejected_after.insert((at + step % (proposed.len() + 1)) % 4);
-                        let mut cache = model.new_mtp_cache().unwrap();
-                        let seen = rows(&streams, 0..*at as i32 - 1);
-                        let (hidden, logits) =
-                            head_logits(&model, &mut cache, &truth[1..*at], &seen, 1);
-                        let last = |x: &Array| rows(x, *at as i32 - 2..*at as i32 - 1);
-                        let (mut hidden, mut logits) = (last(&hidden), last(&logits));
-                        for (depth, &draft) in proposed.iter().enumerate() {
-                            let scores = host(&logits);
-                            let best = scores.iter().copied().fold(f32::MIN, f32::max);
-                            assert!(
-                                scores[draft as usize] > best - 2.0 * TOLERANCE,
-                                "{what}: draft {depth} at {at}"
-                            );
-                            let next = (at + depth) as i32;
-                            (hidden, logits) =
-                                head_logits(&model, &mut cache, &[draft], &hidden, next);
-                        }
                     }
+                    assert_head_saw_only(&truth, &model, &proposer.proposed, &what);
                 }
                 assert_eq!(rejected_after.len(), 4, "{rejected_after:?}");
             }
@@ -1319,6 +1346,65 @@ fn rejected_drafts_leave_no_trace_in_the_model_or_its_head() {
         crate::model_inference_device::record_model_inference_device();
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::rejected_drafts_leave_no_trace_in_the_model_or_its_head");
+    });
+}
+
+/// SW-7386: `auto` pauses a head that loses. The plain steps of the pause, pipelined or not, ask for
+/// the rows the head needs, which are the residual streams before the final mix, and the head gets
+/// them before it drafts again: it then proposes what a head proposes that drafted all along, and the
+/// reply is the plain one.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_pause_loses_none_of_the_rows_its_head_needs() {
+    on_cpu(|| {
+        with_compute_dtype(Dtype::Float32, || {
+            let ids = Reference::open().ids("long.input_ids");
+            let prompt = &ids[..38];
+            let greedy = config(160, SamplingParams::default(), 0);
+            for budget in [12, 2048] {
+                let model = tiny_with_budget(budget);
+                let plain = generate(&model, prompt, &greedy, &CancelFlag::new(), &mut |_| {});
+                let plain = plain.unwrap().tokens;
+                let truth = [prompt, &plain].concat();
+                for pipelining in [Pipelining::Auto, Pipelining::Off] {
+                    let what = format!("budget {budget}, {pipelining:?}");
+                    let mut proposer = TimedHead(Corrected {
+                        head: MtpProposer::new(),
+                        truth: &truth,
+                        wrong: ids[37],
+                        right_from: prompt.len() + 60,
+                        proposed: Vec::new(),
+                    });
+                    // A step over drafts costs 3.5 plain ones: the first ones lose, and the right
+                    // ones gain.
+                    let auto = core_llm::Speculative::Auto;
+                    let run = timed_run_as(
+                        auto,
+                        &model,
+                        &mut proposer,
+                        prompt,
+                        &greedy,
+                        3,
+                        3.5,
+                        pipelining,
+                    );
+                    assert_eq!(run.output.tokens, plain, "{what}");
+                    assert_eq!(run.report.speculative_demoted_at, None, "{what}");
+                    let pipelined = run.stats.pipelined;
+                    assert_eq!(pipelined > 40, pipelining == Pipelining::Auto, "{what}");
+                    let proposed = &proposer.0.proposed;
+                    let at: Vec<usize> = proposed.iter().map(|(at, _)| *at).collect();
+                    assert!(
+                        at.windows(2).any(|w| w[1] > w[0] + 40),
+                        "{what}: no pause in {at:?}"
+                    );
+                    assert_head_saw_only(&truth, &model, proposed, &what);
+                }
+            }
+        });
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_pause_loses_none_of_the_rows_its_head_needs");
     });
 }
 

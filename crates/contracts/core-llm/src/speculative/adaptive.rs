@@ -4040,14 +4040,31 @@ mod tests {
         }
 
         fn on(plain: PlainDecode) -> Self {
+            Self::with(plain, &[ProposerKind::Mtp])
+        }
+
+        /// `proposers` at three drafts, the first one active.
+        fn with(plain: PlainDecode, proposers: &[ProposerKind]) -> Self {
+            let candidate = |&proposer| AutoCandidate {
+                proposer,
+                recommended_depth: 3,
+                max_depth: 3,
+            };
             let mut ctrl = AdaptiveSpeculativeController::for_request(
                 Speculative::Auto,
-                AutoSpeculativePlan::single(ProposerKind::Mtp, 3, 3),
-                vec![ProposerKind::Mtp, ProposerKind::None],
+                AutoSpeculativePlan {
+                    candidates: proposers
+                        .iter()
+                        .map(candidate)
+                        .chain([AutoCandidate::plain()])
+                        .collect(),
+                    fallbacks: Vec::new(),
+                },
+                [proposers, &[ProposerKind::None]].concat(),
                 plain,
                 true,
                 3,
-                ProposerKind::Mtp,
+                proposers[0],
                 3,
                 None,
             );
@@ -4074,6 +4091,16 @@ mod tests {
                 cost: StepCost::from_total(ms[depth as usize] * 1_000_000),
                 lookup_peek_len: 0,
             })
+        }
+
+        /// One plain token of a pause, or one step of a try.
+        fn advance(&mut self, accepts: u32, ms: [u64; 4]) -> AdaptiveAction {
+            let paused = self.ctrl.next_step().paused;
+            let action = self.step(&[accepts], ms);
+            match paused {
+                true => self.ctrl.observe_wait(self.tokens),
+                false => action,
+            }
         }
 
         /// Such steps until the controller changes something, or 200 of them.
@@ -4137,28 +4164,19 @@ mod tests {
         );
         let paused_at = run.ctrl.paused_at();
         assert_eq!(paused_at, Some(run.tokens));
-        // One plain token of the pause, or one step of a try.
-        let advance = |run: &mut Depths, accepts: u32| {
-            let paused = run.ctrl.next_step().paused;
-            let action = run.step(&[accepts], costs);
-            match paused {
-                true => run.ctrl.observe_wait(run.tokens),
-                false => action,
-            }
-        };
         let (mut waits, mut tries) = (Vec::new(), 0);
         while tries < 4 {
             let mut wait = 0;
-            while advance(&mut run, 0) == AdaptiveAction::Continue {
+            while run.advance(0, costs) == AdaptiveAction::Continue {
                 wait += 1;
                 assert!(wait < 1000, "no try");
             }
             waits.push(wait + 1);
             assert!(!run.ctrl.next_step().paused);
             assert_eq!(run.ctrl.paused_at(), paused_at, "a try does not end it");
-            assert_eq!(advance(&mut run, 0), AdaptiveAction::Continue);
+            assert_eq!(run.advance(0, costs), AdaptiveAction::Continue);
             assert!(matches!(
-                advance(&mut run, 0),
+                run.advance(0, costs),
                 AdaptiveAction::SwitchProposer {
                     to: ProposerKind::None,
                     ..
@@ -4183,7 +4201,7 @@ mod tests {
 
         for _ in 0..46 + ATTEMPT_STEPS {
             assert_eq!(run.ctrl.paused_at(), paused_at);
-            advance(&mut run, 3);
+            run.advance(3, costs);
         }
         let report = run.ctrl.report();
         assert_eq!(report.final_proposer, ProposerKind::Mtp);
@@ -4268,6 +4286,88 @@ mod tests {
                 (ProposerKind::PromptLookup, false)
             );
             assert_eq!(ctrl.paused_at(), None);
+        }
+    }
+
+    /// A request with a head and prompt lookup, whose head lost: lookup is judged on the plain
+    /// tokens alone, and once it drafts again the request may change as much as at its start.
+    #[test]
+    fn a_pause_ends_with_every_choice_open_again() {
+        let (mtp, lookup) = (ProposerKind::Mtp, ProposerKind::PromptLookup);
+        let costs = [10, 13, 14, 17];
+        let mut run = Depths::with(PlainDecode::Candle, &[mtp, lookup]);
+        assert_eq!(run.until_change(&[0, 2], costs).1, resize(3, 2));
+        while run.until_change(&[0], costs).1 != AdaptiveAction::DemoteToPlain {}
+        assert!(run.ctrl.depth_changes_left() < ADAPTIVE_MAX_DEPTH_CHANGES);
+
+        // New text until a try has failed and a plain token followed it, then eight tokens over and
+        // over until lookup drafts.
+        let (mut history, mut new) = (vec![0], 100..);
+        let mut advance = |run: &mut Depths, token| {
+            let paused = run.ctrl.next_step().paused;
+            let action = run.step(&[0], costs);
+            history.push(token);
+            match paused {
+                true => run.ctrl.observe_plain(&history, run.tokens),
+                false => action,
+            }
+        };
+        for _ in 0..FIRST_ATTEMPT_WAIT_TOKENS as usize + ATTEMPT_DRY_STEPS + 1 {
+            advance(&mut run, new.next().unwrap());
+        }
+        let pause = run.ctrl.pause.as_ref().unwrap();
+        assert_eq!(pause.failed, 1);
+        assert!(
+            pause.guessed.iter().all(|s| s.tokens <= s.width),
+            "the try's tokens are no step of lookup's: {:?}",
+            pause.guessed
+        );
+        for i in 0.. {
+            assert!(i < 40, "{:?}", run.ctrl.report());
+            if advance(&mut run, i % 8) != AdaptiveAction::Continue {
+                break;
+            }
+        }
+        assert_eq!(run.ctrl.next_step().proposer, lookup);
+        assert!(run.ctrl.can_switch_to(mtp), "{:?}", run.ctrl.ruled_out);
+        assert_eq!(
+            (run.ctrl.depth_changes_left(), run.ctrl.switches_left()),
+            (ADAPTIVE_MAX_DEPTH_CHANGES, ADAPTIVE_MAX_SWITCHES)
+        );
+    }
+
+    /// Where the plain loop is pipelined, what a paused proposer measures is not enough: it has to
+    /// reach the break-even recorded against that loop too.
+    #[test]
+    fn a_paused_proposer_must_beat_the_pipelined_loop_too() {
+        for (plain, resumes) in [
+            (PlainDecode::MlxUnpipelined, true),
+            (PlainDecode::MlxPipelined, false),
+        ] {
+            // One draft in three is right: 2 tokens for the time of 1.3.
+            let costs = [10, 11, 12, 13];
+            let mut run = Depths::on(plain);
+            while run.until_change(&[0], costs).1 != AdaptiveAction::DemoteToPlain {}
+            for _ in 0..FIRST_ATTEMPT_WAIT_TOKENS as usize + ATTEMPT_STEPS {
+                run.advance(1, costs);
+            }
+            assert_eq!(run.ctrl.paused_at().is_none(), resumes, "mtp, {plain:?}");
+
+            // One imagined step of three accepts a draft, a third of a draft per step.
+            let costs = [10, 10, 10, 11];
+            let mut run = Depths::with(plain, &[ProposerKind::PromptLookup]);
+            while run.until_change(&[0], costs).1 != AdaptiveAction::DemoteToPlain {}
+            let mut history: Vec<i32> = (0..50).flat_map(|i| [1000 + i, 2000 + i, -1]).collect();
+            for i in 0..50 {
+                for token in [1000 + i, 2000 + i, 3000 + i, 4000 + i] {
+                    if run.ctrl.paused_at().is_some() {
+                        run.step(&[0], costs);
+                        history.push(token);
+                        run.ctrl.observe_plain(&history, run.tokens);
+                    }
+                }
+            }
+            assert_eq!(run.ctrl.paused_at().is_none(), resumes, "lookup, {plain:?}");
         }
     }
 
