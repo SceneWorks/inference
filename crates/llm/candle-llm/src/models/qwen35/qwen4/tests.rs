@@ -981,6 +981,58 @@ fn a_step_replays_at_the_same_addresses() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_step_replays_at_the_same_addresses");
 }
 
+/// A step that fails between two layers leaves the layers before them one step ahead, the first
+/// attention layer perhaps not among them. Going back to where the step began makes them level, and
+/// the step runs again as if it had not failed.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_step_that_failed_part_way_is_taken_back() {
+    let reference = reference();
+    let (_guard, device) = proof_device();
+    let mut model = tiny(&device, DType::F32);
+    model.set_device_positions(true);
+    let tokens = ids_of(&reference, "long");
+    let expected = &reference["long.logits"];
+    for steps in [1, 4] {
+        let mut cache = model.new_cache_for(72, 4).unwrap();
+        run(&model, &mut cache, &tokens[..17], &[17]);
+        let mut behind = 0;
+        for (failing, at) in (17..64 - steps).step_by(steps).enumerate() {
+            // Before every layer in turn.
+            let mut left = failing % 8;
+            let step = &tokens[at..at + steps];
+            let failed = model.hidden_checked(
+                &ids(&model, step),
+                &mut cache,
+                at as i32,
+                &mut |h| {
+                    if h.rank() < 3 {
+                        return Ok(());
+                    }
+                    left = left
+                        .checked_sub(1)
+                        .ok_or_else(|| Error::Msg("failed".into()))?;
+                    Ok(())
+                },
+                &mut |_, _| Ok(()),
+            );
+            assert!(failed.is_err());
+            let ahead = cache.layers.iter().any(
+                |l| matches!(l, Qwen35LayerCache::Delta(c) if c.offset() as usize == at + steps),
+            );
+            behind += usize::from(ahead && cache.offset() as usize == at);
+            cache.rollback_to(at as i32).unwrap();
+            let logits = run(&model, &mut cache, step, &[steps]);
+            let gap = gap(&logits, &expected.narrow(0, at, steps).unwrap());
+            assert!(gap < TOLERANCE, "{steps} tokens at {at}, {failing}: {gap}");
+        }
+        assert!(behind > 0, "no failure before the first attention layer");
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::qwen4::tests::a_step_that_failed_part_way_is_taken_back");
+}
+
 /// A graph replay repeats the device work of a step and nothing the host did beside it, and the token
 /// embedding of a GPU model is in system memory: a step takes its embeddings from what was staged,
 /// whatever the ids it is given say.

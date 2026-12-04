@@ -3012,8 +3012,9 @@ impl Qwen35Cache {
     /// Roll the cache back so the next step continues from position `n` (see
     /// [`DecodeCache::rollback_to`]): the full-attention KV is narrowed to `n` (a static cache
     /// just moves its offset — its buffers and their addresses are untouched) and every linear
-    /// layer's ring selects its slot for `n` (no copy). `n == offset()` is a no-op and `n == 0` is
-    /// a [`reset`](Self::reset); any other `n` the rings no longer hold is
+    /// layer's ring selects its slot for `n` (no copy). `n == offset()` is a no-op once every linear
+    /// layer is at `n` too, and `n == 0` is a [`reset`](Self::reset); any other `n` the rings no
+    /// longer hold is
     /// [`Error::RollbackUnavailable`] (typed, so a speculative engine can fall back without matching
     /// message text) and leaves the cache untouched. `n` outside `0..=offset()` is [`Error::Msg`].
     pub fn rollback_to(&mut self, n: i32) -> Result<()> {
@@ -3023,7 +3024,11 @@ impl Qwen35Cache {
                 "Qwen35Cache: cannot roll back to {n} with {cur} positions cached"
             )));
         }
-        if n == cur {
+        // A forward that failed part-way advanced the layers before the one that failed, and
+        // `offset` is the first attention layer's.
+        let level =
+            |l: &Qwen35LayerCache| !matches!(l, Qwen35LayerCache::Delta(c) if c.offset() != n);
+        if n == cur && self.layers.iter().all(level) {
             return Ok(());
         }
         if n == 0 {
