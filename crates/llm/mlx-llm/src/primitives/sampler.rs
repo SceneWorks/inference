@@ -657,7 +657,7 @@ pub fn shaped_candidates(
 /// Pull `logits` to host f32 and apply the constraint mask + repetition penalty (the position-shaping
 /// shared by `sample` and [`shaped_candidates`]). A mask that allows no id of the row is
 /// [`Error::NoAllowedToken`].
-fn penalized_logits(
+pub(crate) fn penalized_logits(
     logits: &Array,
     history: &[i32],
     params: &SamplingParams,

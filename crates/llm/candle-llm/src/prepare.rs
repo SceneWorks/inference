@@ -57,6 +57,12 @@
 //! tensor stem with its own `{"bits": 8}` (`persisted_ggml_overrides`), which the loader and load
 //! admission read per tensor.
 //!
+//! A **Qwen4** tier stores the embedding and the LM head as Q8 (with the same `quantization`
+//! entries), its MTP head like the body, and its n-gram lookup table as blocks of the tier's own
+//! width in files of their own, streamed from the source
+//! ([`core_llm::qwen4::write_table`]). What stays BF16: the vision encoder, the residual-stream
+//! mixers, the attention index, the lookup's own projections, and what a qwen3_5 tier keeps dense.
+//!
 //! Q4 is Q4_K (256-weight blocks), falling back to Q4_0 (32-weight blocks, the same 4.5
 //! bits/weight) for a projection whose input dimension is 32- but not 256-aligned; Q8 is Q8_0
 //! (32-weight blocks). A projection aligned to neither is a clear error, not a silent dense
@@ -101,9 +107,6 @@ pub fn can_prepare(spec: &PrepareSpec) -> bool {
             spec.source.is_dir()
                 && spec.source.join("config.json").is_file()
                 && !has_foreign_vision_config(&spec.source.join("config.json"))
-                && (spec.quantize.is_none()
-                    || !read_json(&spec.source.join("config.json"))
-                        .is_ok_and(|config| crate::provider::is_qwen4(&config)))
         }
         Err(_) => false,
     }
@@ -196,9 +199,16 @@ fn prepare_hf(spec: &PrepareSpec, quantize_remaining: bool) -> Result<PrepareRep
             "prepare: a fully quantized tier needs a body format (Q4 or Q8)".into(),
         ));
     }
-    if qwen4 && spec.quantize.is_some() {
+    if qwen4 && spec.quantize.is_some() && persisted_ggml_blocks(&config).is_some() {
+        return Err(Error::Unsupported(format!(
+            "prepare: {} is already a Qwen4 tier; prepare Q4 / Q8 from the original snapshot",
+            src.display()
+        )));
+    }
+    if qwen4 && quantize_remaining {
         return Err(Error::Unsupported(
-            "prepare: Qwen4 tiers are not prepared yet; load the original snapshot with `quantize`"
+            "prepare: a Qwen4 tier already stores its embedding and LM head as Q8; prepare the \
+             plain Q4 or Q8 tier"
                 .into(),
         ));
     }
@@ -257,6 +267,8 @@ fn prepare_hf(spec: &PrepareSpec, quantize_remaining: bool) -> Result<PrepareRep
     }
     let shards = if loop_model.is_some() {
         crate::sensenova_loop::shards(src)
+    } else if qwen4 {
+        core_llm::qwen4::weight_shards(src).map_err(|e| Error::Msg(format!("prepare: {e}")))?
     } else {
         safetensors_shards(src)?
     };
@@ -273,6 +285,7 @@ fn prepare_hf(spec: &PrepareSpec, quantize_remaining: bool) -> Result<PrepareRep
         keys.extend(header.into_iter().map(|(k, _)| k));
     }
     keys.remove("__metadata__");
+    keys.retain(|key| !core_llm::qwen4::is_table_tensor(key));
     // An MLX-affine source holds packed U32 codes: blocks quantized from the code words would write
     // a snapshot of noise. Refuse before any write, as for ModelOpt above.
     if let Some(stem) = keys
@@ -288,24 +301,23 @@ fn prepare_hf(spec: &PrepareSpec, quantize_remaining: bool) -> Result<PrepareRep
         )));
     }
     let selection = QuantizedTensors::from_config(&config, |key| keys.contains(key))?;
-    let remaining =
+    let mut remaining_keys: Vec<String> =
         match (&selection, quantize_remaining) {
-            (_, false) => None,
-            (QuantizedTensors::Qwen35 { cfg, prefix }, true) => Some((cfg, prefix.as_str())),
+            (QuantizedTensors::Qwen35 { cfg, prefix }, _) => keys
+                .iter()
+                .filter(|key| {
+                    cfg.is_qwen4_vocabulary_matrix(key)
+                        || quantize_remaining && is_remaining_matrix(cfg, prefix, key)
+                })
+                .cloned()
+                .collect(),
+            (QuantizedTensors::Causal { .. }, false) => Vec::new(),
             (QuantizedTensors::Causal { .. }, true) => return Err(Error::Unsupported(
                 "prepare: a fully quantized tier (quantized lm_head / embed_tokens) is a qwen3_5 \
                  snapshot format"
                     .into(),
             )),
         };
-    let mut remaining_keys: Vec<String> = remaining
-        .map(|(cfg, prefix)| {
-            keys.iter()
-                .filter(|key| is_remaining_matrix(cfg, prefix, key))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
     remaining_keys.sort();
 
     check_output(spec)?;
@@ -334,6 +346,16 @@ fn prepare_hf(spec: &PrepareSpec, quantize_remaining: bool) -> Result<PrepareRep
         }
         num_tensors += tensors.len();
     }
+    if qwen4 {
+        let format = spec.quantize.and_then(core_llm::qwen4::RowBlocks::of);
+        let format = format.expect("a Qwen4 tier is Q4 or Q8");
+        let table = core_llm::qwen4::write_table(src, &spec.out_dir, format)
+            .map_err(|e| Error::Msg(format!("prepare: {e}")))?;
+        num_tensors += table.weight_map.len();
+        total_bytes += table.bytes as usize;
+        let files = table.weight_map.into_iter();
+        weight_map.extend(files.map(|(key, file)| (key, Json::from(file))));
+    }
 
     stamp_tier_config(
         &mut config,
@@ -348,7 +370,7 @@ fn prepare_hf(spec: &PrepareSpec, quantize_remaining: bool) -> Result<PrepareRep
         }
     }
     write_json(&spec.out_dir.join("config.json"), &config)?;
-    if shards.len() > 1 {
+    if shards.len() > 1 || qwen4 {
         let index = serde_json::json!({
             "metadata": {"total_size": total_bytes},
             "weight_map": weight_map,

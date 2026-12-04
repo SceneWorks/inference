@@ -38,6 +38,8 @@ minijinja = { version = "2", features = ["json", "preserve_order", "fuel"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 # Reads rows of Qwen4's 41 GB n-gram lookup table from the checkpoint without loading it.
 memmap2 = "0.9"
+# The `f16` block scales of that table in a Q4 or Q8 tier.
+half = "2"
 
 # NO tensor dependency and NO gen-ai dependency — this crate must build standalone on any platform.
 

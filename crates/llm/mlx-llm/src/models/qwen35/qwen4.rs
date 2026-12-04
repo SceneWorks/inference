@@ -5,7 +5,9 @@
 //! fp32 while the weights are bf16.
 use std::ops::Range;
 
-use core_llm::qwen4::{NgramHasher, NgramTable, Qwen4Moe, ResidualStreams, SparseAttention};
+use core_llm::qwen4::{
+    NgramHasher, NgramTable, Qwen4Moe, ResidualStreams, RowBlocks, SparseAttention,
+};
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::ops::indexing::{TryIndexMutOp, TryIndexOp};
@@ -51,6 +53,10 @@ pub(crate) const SPARSE_TILE: usize = 32;
 /// The most queries whose copies exist before they are computed and freed. Fewer do not interrupt
 /// the step: a verify step's queries are a tile each.
 pub(crate) const SPARSE_EVAL_QUERIES: usize = 4 * SPARSE_TILE;
+
+/// Layers built before the GPU gets them. It runs them while the next ones are built, instead of
+/// waiting until the whole step is.
+const LAYERS_TO_HAND_OVER: usize = 4;
 
 /// Reads the streams into one block's input and writes the block's output back to each of them
 /// (the reference's `GatedResidual`).
@@ -200,6 +206,7 @@ impl Lookup {
         prefix: &str,
         cfg: &Qwen4Moe,
         index: usize,
+        table_format: Option<RowBlocks>,
         precision: PrecisionProfile,
     ) -> Result<Self> {
         let layer = cfg.ngram.layers[index];
@@ -215,7 +222,9 @@ impl Lookup {
         Ok(Self {
             layer,
             hasher: NgramHasher::new(cfg, index),
-            table: NgramTable::open(dir, cfg, index).map_err(core)?,
+            table: NgramTable::open(dir, cfg, index)
+                .map_err(core)?
+                .rounded_to(table_format),
             embed_dim: cfg.ngram.embed_dim as i32,
             streams: cfg.residual_streams.count as i32,
             key: dense(w, &format!("{root}.key_proj"))?,
@@ -349,16 +358,18 @@ pub(super) struct Streams {
 }
 
 impl Streams {
+    /// `table_format` is the format of the tier a load quantizes to, whose table rows it then reads.
     pub(super) fn load(
         w: &Weights,
         prefix: &str,
         cfg: &Qwen4Moe,
+        table_format: Option<RowBlocks>,
         precision: PrecisionProfile,
     ) -> Result<Self> {
         Ok(Self {
             count: cfg.residual_streams.count as i32,
             lookups: (0..cfg.ngram.layers.len())
-                .map(|index| Lookup::load(w, prefix, cfg, index, precision))
+                .map(|index| Lookup::load(w, prefix, cfg, index, table_format, precision))
                 .collect::<Result<_>>()?,
         })
     }
@@ -402,6 +413,12 @@ impl Streams {
         let mut x = if layer == 0 {
             copy_to_streams(x, self.count)?
         } else {
+            // A lookup waits for the disk, so the layers before one go to the GPU too.
+            let reads = self.lookups.iter().any(|lookup| lookup.layer == layer);
+            if reads || layer.is_multiple_of(LAYERS_TO_HAND_OVER) {
+                let _part = step_profile::part("hand layers to the GPU");
+                MlxExecPolicy::new().async_eval([x])?;
+            }
             x.clone()
         };
         for (index, lookup) in self.lookups.iter().enumerate() {
@@ -465,7 +482,7 @@ impl StreamState {
 
     pub(super) fn capture_across(&mut self, end: i32) {
         for lookup in &mut self.lookups {
-            lookup.rows.capture_end = end;
+            lookup.rows.capture_across(end);
         }
     }
 
@@ -579,6 +596,12 @@ impl Rows {
     fn capture(&mut self, ranges: impl Iterator<Item = Range<i32>>) {
         let end = self.end();
         self.wanted = ranges.filter(|range| range.end > end).collect();
+    }
+
+    fn capture_across(&mut self, end: i32) {
+        if !self.wanted.is_empty() {
+            self.capture_end = end;
+        }
     }
 
     fn clear_capture(&mut self) {
@@ -965,7 +988,7 @@ impl IndexState {
     }
 
     pub(super) fn capture_across(&mut self, end: i32) {
-        self.tail.capture_end = end;
+        self.tail.capture_across(end);
     }
 
     pub(super) fn clear_capture(&mut self) {

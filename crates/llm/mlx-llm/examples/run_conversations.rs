@@ -113,6 +113,8 @@ mod profile {
     /// disk, as a first reply does.
     pub fn run(snapshot: &str, output: &Path) -> Result<(), String> {
         metal_work::count()?;
+        let disk = disk(snapshot.as_ref())?;
+        println!("disk: {disk}");
         let table = table_reads(snapshot.as_ref())?;
         println!("table: {table}");
         let provider =
@@ -230,9 +232,53 @@ mod profile {
             pass(*speculative, "new text", StepTiming::Host, &question)?;
         }
 
-        let document = json!({"table": table, "passes": passes});
+        let document = json!({"disk": disk, "table": table, "passes": passes});
         let text = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
         std::fs::write(output, text + "\n").map_err(|e| format!("write {}: {e}", output.display()))
+    }
+
+    /// What the snapshot's weights lie on, without which the times of cold reads say little: the file
+    /// system, and the drive unless that is a network share.
+    fn disk(snapshot: &Path) -> Result<Value, String> {
+        let run = |program: &str, arguments: &[&str]| -> Result<String, String> {
+            let output = std::process::Command::new(program)
+                .args(arguments)
+                .output()
+                .map_err(|e| format!("{program}: {e}"))?;
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        let weights = std::fs::read_dir(snapshot)
+            .map_err(|e| format!("{}: {e}", snapshot.display()))?
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .find(|path| path.extension().is_some_and(|e| e == "safetensors"))
+            .ok_or_else(|| format!("{} holds no weights", snapshot.display()))?
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", snapshot.display()))?;
+        // `<device> on <directory> (<file system>, ..)`
+        let mounts = run("/sbin/mount", &[])?;
+        let mounted = mounts.lines().filter_map(|line| {
+            let (device, rest) = line.split_once(" on ")?;
+            let (directory, options) = rest.rsplit_once(" (")?;
+            let file_system = options.split([',', ')']).next()?;
+            Some((device, directory, file_system))
+        });
+        let Some((device, _, file_system)) = mounted
+            .filter(|(_, directory, _)| weights.starts_with(directory))
+            .max_by_key(|(_, directory, _)| directory.len())
+        else {
+            return Ok(Value::Null);
+        };
+        let mut disk = json!({ "file_system": file_system });
+        if device.starts_with("/dev/") {
+            for line in run("/usr/sbin/diskutil", &["info", device])?.lines() {
+                if let Some((name, value)) = line.split_once(':') {
+                    if ["Protocol", "Device Location", "Solid State"].contains(&name.trim()) {
+                        disk[name.trim()] = value.trim().into();
+                    }
+                }
+            }
+        }
+        Ok(disk)
     }
 
     /// A number that differs from run to run.

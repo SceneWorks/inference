@@ -326,7 +326,9 @@ fn one_tensor_per_expert_loads_as_the_fused_bank_does() {
 /// On the GPU, because MLX multiplies by a chosen expert in bf16 there only. An fp32 product of two
 /// or more rows is off by 1e-3 of its largest value on an M5, so whole pieces are held to what the
 /// most sensitive tokens make of that. One token at a time the products are exact, and a wrongly
-/// chosen group (0.07 and more) shows.
+/// chosen group (0.07 and more) shows. The quantized loads also round the embedding, the head and
+/// the lookup table. Their limits, 0.99 and 0.85, are an allowance for that, not a measurement: they
+/// were 0.999 and 0.9 before. In fp32 on the CPU the 8-bit load stays at 0.9999.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn metal_runs_every_precision_the_loader_offers() {
@@ -360,8 +362,8 @@ fn metal_runs_every_precision_the_loader_offers() {
     };
     for (what, quant, closest) in [
         ("bf16", None, 0.999),
-        ("q8", quantized(8), 0.999),
-        ("q4", quantized(4), 0.9),
+        ("q8", quantized(8), 0.99),
+        ("q4", quantized(4), 0.85),
     ] {
         let model = Qwen35Model::build_lazy(&wide, PREFIX, wide_cfg.clone(), quant).unwrap();
         let logits = model
@@ -880,7 +882,8 @@ fn state_bytes_held(cache: &Qwen35Cache) -> u64 {
 
 /// A copy of the cache at any position, taken where it is or inside the prefill that passed it,
 /// continues as the whole run does: at every place in a group, below and above the budget, inside
-/// and at the ends of the pieces a long prompt runs in. Its state costs no more than its price.
+/// and at the ends of the pieces a long prompt runs in. Its state costs no more than its price, and
+/// the copies taken inside the prompt are gone after the first step of the reply.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_restored_prefix_continues_as_the_whole_prompt_does() {
@@ -940,9 +943,21 @@ fn a_restored_prefix_continues_as_the_whole_prompt_does() {
                 let got = logits(&mut cache, at);
                 assert_close(&got, &expected, &format!("resumed at {at} of {length}"));
             }
-            // The next forward is another one, which those captures do not outlive.
-            run(&mut whole, &[5], length);
-            assert!(whole.at_boundary(1000).is_err());
+            // The first step of the reply lets go of them.
+            let captures = |cache: &Qwen35Cache| {
+                let layers = cache.layers.iter().map(|layer| match layer {
+                    Qwen35LayerCache::Attn(a) => a.index.as_ref().unwrap().tail.copied.len(),
+                    Qwen35LayerCache::Delta(c) => c.captured_arrays().count(),
+                });
+                let lookups = &cache.streams.as_ref().unwrap().lookups;
+                let lookups = lookups.iter().map(|lookup| lookup.rows.copied.len());
+                layers.chain(lookups).collect::<Vec<usize>>()
+            };
+            assert!(captures(&whole).iter().all(|&held| held >= places.len()));
+            model
+                .decode_logits(&input_ids(&[5]), &mut whole, length as i32)
+                .unwrap();
+            assert!(captures(&whole).iter().all(|&held| held == 0));
         });
         crate::model_inference_device::record_model_inference_device();
         #[cfg(feature = "model-inference-proof")]

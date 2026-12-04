@@ -3,13 +3,13 @@
 //! an index that picks the tokens each attention query reads ([`GroupIndex`]), with the per-request
 //! state the last two keep ([`State`]).
 //!
-//! The streams travel between layers as one `[1, S, count · hidden]` tensor. Norms, reductions and
+//! The streams travel between layers as one `[B, S, count · hidden]` tensor. Norms, reductions and
 //! index scores run in f32 whatever the compute dtype is, as the reference's do.
 
 use std::path::Path;
 
 use candle_core::D;
-use core_llm::qwen4::{NgramHasher, NgramTable, SparseAttention};
+use core_llm::qwen4::{NgramHasher, NgramTable, RowBlocks, SparseAttention};
 
 use super::*;
 use crate::primitives::attention::{EAGER_ATTN_QUERY_CHUNK_SIZE, MASK_NEG};
@@ -23,6 +23,94 @@ pub(crate) const PREFILL_CHUNK: usize = 4096;
 /// table rows by token id on the host before every forward.
 pub(crate) const HOST_LOOKUP: &str = "qwen4_lookup_table_read_on_host";
 
+/// An upper bound of the device bytes a request allocates when its prompt is `prompt` tokens and it
+/// reaches `positions` positions, drafts included, `keep` of which a step may take back: what it
+/// keeps between steps, and the most it works with at a time. `recurrent` is what its linear layers
+/// hold, `head` whether the MTP head drafts, and `experts` the most the routed experts allocate for
+/// a forward of that many rows. `None` on overflow.
+///
+/// A prompt is in the decoder one [`PREFILL_CHUNK`] at a time, and one tile of
+/// [`EAGER_ATTN_QUERY_CHUNK_SIZE`] queries of one attention layer holds scores at a time, so no
+/// term grows faster than the context.
+pub(crate) fn request_bytes(
+    cfg: &Qwen35Config,
+    qwen4: &Qwen4Moe,
+    dtype: DType,
+    [prompt, positions, keep]: [usize; 3],
+    recurrent: u64,
+    head: bool,
+    experts: impl Fn(usize) -> u64,
+) -> Option<[u64; 2]> {
+    let dim = |n: i32| n.max(0) as u64;
+    let (element, wide) = (dtype.size_in_bytes() as u64, 4);
+    let (hidden, heads) = (dim(cfg.hidden_size), dim(cfg.num_heads));
+    let index = qwen4.sparse_attention;
+    let attention_layers = (0..cfg.num_layers).filter(|&i| !cfg.is_linear(i)).count();
+    let context = positions as u64;
+    let groups = context / index.group_size as u64;
+
+    // Kept between steps. The head has an attention layer of its own with its index, and while the
+    // drafts are verified both as it was before them and as they left it.
+    let layer_kv = context
+        .checked_mul(dim(cfg.num_kv_heads).checked_mul(dim(cfg.head_dim))?)?
+        .checked_mul(2 * element)?;
+    let heads_kept = if head { 2 } else { 0 };
+    let head_index = index_bytes(qwen4, cfg, dtype, positions, 0).checked_mul(heads_kept)?;
+    let kept = layer_kv
+        .checked_mul(attention_layers as u64 + heads_kept)?
+        .checked_add(head_index)?
+        .checked_add(recurrent)?
+        .checked_add(state_bytes(
+            qwen4,
+            cfg,
+            dtype,
+            attention_layers,
+            positions,
+            keep,
+        ))?;
+
+    // One tile. Per token: the scores, the masked scores and the weights of every head, the mask,
+    // and the four f32 rows it is made of. Per group, in f32: the heads' products before and after
+    // the ReLU and their sum, or the dozen rows of `select_groups`, which sorts whole rows of
+    // `SORT_WIDTH`.
+    let per_token = (3 * heads + 1) * element + 4 * wide;
+    let per_group = (2 * index.heads as u64 + 1).max(12) * wide;
+    let tile = context
+        .checked_mul(per_token)?
+        .checked_add((groups + SORT_WIDTH as u64).checked_mul(per_group)?)?
+        .checked_mul(context.min(EAGER_ATTN_QUERY_CHUNK_SIZE as u64))?
+        // One layer's group keys: the ones it adds to, and all of them in f32.
+        .checked_add(groups.checked_mul(2 * index.head_dim as u64 * wide)?)?;
+
+    // One piece: eight f32 rows per stream, which is how the shared estimate prices the one hidden
+    // row per token of the other decoders, and the experts.
+    let rows = prompt.max(keep).min(PREFILL_CHUNK);
+    let piece = (rows as u64)
+        .checked_mul(qwen4.residual_streams.count as u64 * 8 * hidden * wide)?
+        .checked_add(experts(rows))?;
+
+    // The whole prompt: a multimodal one's embeddings before and after the vision rows are put in,
+    // and the final rows of every piece, then joined. The head is warmed from the streams of every
+    // row, which are joined as well, or copied behind the row a reused prefix ended with. And the
+    // logits a step returns.
+    let streams = if head {
+        2 * qwen4.residual_streams.count as u64
+    } else {
+        0
+    };
+    let whole = (prompt as u64)
+        .checked_mul((4 + streams) * hidden * element)?
+        .checked_add((keep as u64 + 1).checked_mul(2 * wide * dim(cfg.vocab_size))?)?;
+
+    // One more layer's K and V, because a layer either copies them out of the cache to multiply by
+    // them, or holds the old ones while its cache grows.
+    let working = layer_kv
+        .checked_add(tile)?
+        .checked_add(piece)?
+        .checked_add(whole)?;
+    Some([kept, working])
+}
+
 pub(super) fn unsupported(what: &str) -> Error {
     Error::Unsupported(format!("Qwen4: {what} is not supported"))
 }
@@ -32,6 +120,14 @@ fn norm_weight(w: &Weights, key: String, shape: &[usize]) -> Result<Tensor> {
     Ok(dense_weight(w, &key, DType::F32)?
         .affine(1.0, 1.0)?
         .reshape(shape)?)
+}
+
+/// One tensor per sequence joined into a batch.
+fn cat_rows(mut rows: Vec<Tensor>) -> Result<Tensor> {
+    match rows.len() {
+        1 => Ok(rows.remove(0)),
+        _ => Ok(Tensor::cat(&rows, 0)?),
+    }
 }
 
 /// `streams` with its last axis split into `[count, hidden]`.
@@ -83,7 +179,7 @@ impl GatedResidual {
         }
     }
 
-    /// The streams' mix `[1, S, hidden]`, and the normalized streams it was made from.
+    /// The streams' mix `[B, S, hidden]`, and the normalized streams it was made from.
     fn mix_normed(&self, streams: &Tensor) -> Result<(Tensor, Tensor)> {
         let dtype = streams.dtype();
         let normed = rms_norm_reference(&split(streams, self.count)?, &self.norm, self.eps)?;
@@ -131,10 +227,13 @@ pub(super) struct LayerStreams {
 }
 
 impl LayerStreams {
+    /// `lookup`: the layer reads the n-gram table. `attends`: its mixer is an attention, not a
+    /// Gated DeltaNet.
     pub(super) fn load(
         w: &Weights,
         layer: &str,
-        i: usize,
+        lookup: bool,
+        attends: bool,
         cfg: &Qwen35Config,
         qwen4: &Qwen4Moe,
         dtype: DType,
@@ -146,13 +245,10 @@ impl LayerStreams {
         Ok(Self {
             attention: residual("attn_hyper_connection")?,
             mlp: residual("mlp_hyper_connection")?,
-            lookup: qwen4
-                .ngram
-                .layers
-                .contains(&i)
+            lookup: lookup
                 .then(|| Lookup::load(w, &format!("{layer}.ple"), cfg, qwen4, dtype))
                 .transpose()?,
-            index: (!cfg.is_linear(i))
+            index: attends
                 .then(|| {
                     let prefix = format!("{layer}.self_attn.indexer");
                     GroupIndex::load(w, &prefix, cfg, qwen4.sparse_attention, dtype)
@@ -177,7 +273,7 @@ impl LayerStreams {
     pub(super) fn forward(
         &self,
         streams: &Tensor,
-        rows: &mut std::vec::IntoIter<(Tensor, &mut Trail)>,
+        rows: &mut std::vec::IntoIter<(Tensor, Vec<&mut Trail>)>,
         mixer: impl FnOnce(&Tensor) -> Result<Tensor>,
         mlp: impl FnOnce(&Tensor) -> Result<Tensor>,
         keep: usize,
@@ -185,10 +281,10 @@ impl LayerStreams {
         let streams = match &self.lookup {
             None => streams.clone(),
             Some(lookup) => {
-                let (rows, tail) = rows
+                let (rows, mut tails) = rows
                     .next()
                     .ok_or_else(|| Error::Msg("Qwen4: a lookup layer has no table rows".into()))?;
-                (streams + lookup.forward(streams, &rows, tail, keep)?)?
+                (streams + lookup.forward(streams, &rows, &mut tails, keep)?)?
             }
         };
         let streams = self.attention.around(&streams, mixer)?;
@@ -255,11 +351,12 @@ impl Lookup {
         (self.conv.len() - 1) * self.dilation
     }
 
+    /// `tails` are the sequences' own convolution inputs, one per row of the batch.
     fn forward(
         &self,
         streams: &Tensor,
         rows: &Tensor,
-        tail: &mut Trail,
+        tails: &mut [&mut Trail],
         keep: usize,
     ) -> Result<Tensor> {
         let dtype = streams.dtype();
@@ -283,14 +380,23 @@ impl Lookup {
         let input = norm(&gated, &self.norm_conv)?.reshape((b, s, width))?;
 
         let reach = self.reach();
-        let at = tail.end();
-        let seen = tail.extend(&input)?;
-        // Before the first token the convolution reads zeros.
-        let before = at.min(reach);
-        let window = seen
-            .narrow(1, seen.dim(1)? - s - before, s + before)?
-            .to_dtype(DType::F32)?
-            .pad_with_zeros(1, reach - before, 0)?;
+        let windows = tails
+            .iter_mut()
+            .enumerate()
+            .map(|(i, tail)| {
+                let at = tail.end();
+                let seen = tail.extend(&input.narrow(0, i, 1)?)?;
+                // Before the first token the convolution reads zeros.
+                let before = at.min(reach);
+                let window = seen
+                    .narrow(1, seen.dim(1)? - s - before, s + before)?
+                    .to_dtype(DType::F32)?
+                    .pad_with_zeros(1, reach - before, 0)?;
+                tail.keep_from(&seen, (at + s).saturating_sub(reach + keep))?;
+                Ok(window)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let window = cat_rows(windows)?;
         let mut out = window.narrow(1, 0, s)?.broadcast_mul(&self.conv[0])?;
         for (tap, weight) in self.conv.iter().enumerate().skip(1) {
             let term = window
@@ -298,7 +404,6 @@ impl Lookup {
                 .broadcast_mul(weight)?;
             out = (out + term)?;
         }
-        tail.keep_from(&seen, (at + s).saturating_sub(reach + keep))?;
         Ok((gated + silu(&out.to_dtype(dtype)?)?)?)
     }
 }
@@ -356,41 +461,45 @@ impl GroupIndex {
         census.record_tensor(&self.k_norm);
     }
 
-    /// Add the tokens of `x` (the attention layer's own input, with its RoPE tables) to `state`
-    /// and return what each of them may read, or `None` when that is everything before it.
+    /// Add the tokens of `x` (the attention layer's own input, with its RoPE tables) to `states`,
+    /// one per sequence of the batch, and return what each sequence's tokens may read, or `None`
+    /// when that is everything before them.
     pub(super) fn select(
         &self,
         x: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
-        state: &mut IndexState,
+        states: &mut [&mut IndexState],
         keep: usize,
-    ) -> Result<Option<Selection>> {
-        let (b, s, _) = x.dims3()?;
+    ) -> Result<Vec<Option<Selection>>> {
+        let (_, s, _) = x.dims3()?;
         let qk = self.qk.forward(x)?;
-        let first = state.recent.end();
-        let keys = self.group_keys(
-            &qk.narrow(D::Minus1, self.heads * self.head_dim, self.head_dim)?,
-            cos,
-            sin,
-            state,
-            keep,
-        )?;
-        let Some(keys) = keys.filter(|_| (first + s) / self.group > self.budget) else {
-            return Ok(None);
-        };
-        let queries = qk
-            .narrow(D::Minus1, 0, self.heads * self.head_dim)?
-            .reshape((b, s, self.heads, self.head_dim))?;
-        let queries = rms_norm_rope(&queries, &self.q_norm, self.eps, cos, sin, false)?;
-        Ok(Some(Selection {
-            queries: queries.squeeze(0)?.to_dtype(DType::F32)?,
-            keys: keys.squeeze(0)?.to_dtype(DType::F32)?,
-            first,
-            group: self.group,
-            budget: self.budget,
-            dtype: x.dtype(),
-        }))
+        let keys = qk.narrow(D::Minus1, self.heads * self.head_dim, self.head_dim)?;
+        states
+            .iter_mut()
+            .enumerate()
+            .map(|(i, state)| {
+                let (cos, sin) = (cos.narrow(0, i, 1)?, sin.narrow(0, i, 1)?);
+                let first = state.recent.end();
+                let keys = self.group_keys(&keys.narrow(0, i, 1)?, &cos, &sin, state, keep)?;
+                let Some(keys) = keys.filter(|_| (first + s) / self.group > self.budget) else {
+                    return Ok(None);
+                };
+                let queries = qk
+                    .narrow(0, i, 1)?
+                    .narrow(D::Minus1, 0, self.heads * self.head_dim)?
+                    .reshape((1, s, self.heads, self.head_dim))?;
+                let queries = rms_norm_rope(&queries, &self.q_norm, self.eps, &cos, &sin, false)?;
+                Ok(Some(Selection {
+                    queries: queries.squeeze(0)?.to_dtype(DType::F32)?,
+                    keys: keys.squeeze(0)?.to_dtype(DType::F32)?,
+                    first,
+                    group: self.group,
+                    budget: self.budget,
+                    dtype: x.dtype(),
+                }))
+            })
+            .collect()
     }
 
     /// Every complete group's key `[1, groups, head_dim]` after the new tokens `raw`.
@@ -580,8 +689,13 @@ fn largest(values: &Tensor, k: usize) -> Result<Tensor> {
             return Ok(sorted.narrow(1, 0, k)?.contiguous()?);
         }
         let pieces = n.div_ceil(SORT_WIDTH);
-        let padding = Tensor::full(-1f32, (rows, pieces * SORT_WIDTH - n), values.device())?;
-        let (sorted, _) = Tensor::cat(&[&values, &padding], 1)?
+        // CUDA cannot fill an empty tensor, so whole pieces get no padding.
+        let padding = pieces * SORT_WIDTH - n;
+        if padding > 0 {
+            let padding = Tensor::full(-1f32, (rows, padding), values.device())?;
+            values = Tensor::cat(&[&values, &padding], 1)?;
+        }
+        let (sorted, _) = values
             .reshape((rows * pieces, SORT_WIDTH))?
             .sort_last_dim(false)?;
         values = sorted
@@ -622,10 +736,14 @@ fn select_groups(scores: &Tensor, k: usize, ordinals: &mut Ordinals) -> Result<T
 
 /// Group numbers counted down, so that an earlier group has a larger one. Kept between steps and
 /// rebuilt when the context outgrows them.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Ordinals(Option<Tensor>);
 
 impl Ordinals {
+    fn bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, tensor_bytes)
+    }
+
     /// `[groups]` positive, strictly decreasing values.
     fn descending(&mut self, groups: usize, device: &Device) -> Result<Tensor> {
         match &self.0 {
@@ -650,6 +768,16 @@ pub(super) struct Trail {
     /// The position of the first row kept.
     start: usize,
     end: usize,
+    /// Spans to copy when they pass, for the prefix snapshots a prefill takes inside itself.
+    spans: Vec<Span>,
+}
+
+/// The rows `from..to` of a [`Trail`], once it has been past them.
+#[derive(Clone, Debug)]
+struct Span {
+    from: usize,
+    to: usize,
+    rows: Option<Tensor>,
 }
 
 impl Trail {
@@ -670,6 +798,12 @@ impl Trail {
 
     /// Keep the part of `all` (what [`extend`](Self::extend) returned) from position `from` on.
     fn keep_from(&mut self, all: &Tensor, from: usize) -> Result<()> {
+        for span in &mut self.spans {
+            if span.rows.is_none() && self.start <= span.from && span.to <= self.end {
+                let at = span.from - self.start;
+                span.rows = Some(all.narrow(1, at, span.to - span.from)?.force_contiguous()?);
+            }
+        }
         let from = from.clamp(self.start, self.end);
         let n = self.end - from;
         // A copy: a view would keep the whole forward's rows alive.
@@ -690,7 +824,40 @@ impl Trail {
         };
         self.start = self.start.min(n);
         self.end = n;
+        self.spans.retain(|span| span.to <= n);
         Ok(())
+    }
+
+    /// Copy the rows `from..to` when they pass ([`at`](Self::at) reads them).
+    fn mark(&mut self, from: usize, to: usize) {
+        if from < to {
+            let rows = None;
+            self.spans.push(Span { from, to, rows });
+        }
+    }
+
+    /// The trail as it was at position `to`, with the rows from `from` on.
+    fn at(&self, from: usize, to: usize) -> Result<Self> {
+        let rows = if from == to {
+            None
+        } else if self.start <= from && to <= self.end {
+            let rows = self.rows.as_ref().map(|rows| {
+                rows.narrow(1, from - self.start, to - from)?
+                    .force_contiguous()
+            });
+            rows.transpose()?
+        } else {
+            let span = self.spans.iter().find(|s| (s.from, s.to) == (from, to));
+            Some(span.and_then(|s| s.rows.clone()).ok_or_else(|| {
+                Error::Msg(format!("Qwen4: no state was kept for a snapshot at {to}"))
+            })?)
+        };
+        Ok(Self {
+            rows,
+            start: from,
+            end: to,
+            spans: Vec::new(),
+        })
     }
 
     fn bytes(&self) -> usize {
@@ -713,14 +880,31 @@ impl IndexState {
             None => 0,
         })
     }
+
+    /// The index as it was after `n` tokens. Keys are only ever added, so the first ones are it.
+    fn at(&self, n: usize, group: usize) -> Result<Self> {
+        let keys = self.keys.as_ref().filter(|_| n >= group);
+        Ok(Self {
+            keys: keys
+                .map(|keys| keys.narrow(1, 0, n / group)?.force_contiguous())
+                .transpose()?,
+            recent: self.recent.at(n / group * group, n)?,
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        let keys = self.keys.as_ref().map_or(0, tensor_bytes);
+        self.recent.bytes().saturating_add(keys)
+    }
 }
 
 /// What a request's [`Qwen35Cache`] holds for a Qwen4 decoder beside the recurrent states and KV.
 ///
 /// Everything here can return to any position the recurrent states can (`max_checkpoints` back),
-/// so a rejected draft rewinds it exactly. A sequence's state is self-contained: one per batch
-/// slot is what continuous batching would hold.
-#[derive(Debug)]
+/// so a rejected draft rewinds it exactly. A sequence's state is self-contained: continuous
+/// batching holds one per slot. A prefix snapshot is the state cut down to what the next token
+/// reads ([`State::at`]).
+#[derive(Clone, Debug)]
 pub(super) struct State {
     group: usize,
     /// How many tokens before the next one its n-grams read.
@@ -735,18 +919,71 @@ pub(super) struct State {
     /// One per attention layer.
     indexes: Vec<IndexState>,
     ordinals: Ordinals,
-    /// The token ids behind the embeddings of the next multimodal prompt
+    /// The token ids of the next forward, when its caller has them on the host
     /// ([`Qwen35Cache::set_prompt_ids`]).
-    prompt_ids: Vec<u32>,
+    staged_ids: Vec<u32>,
+    /// The positions a prefix snapshot will be taken at inside the prefill under way, with the
+    /// `context` ids before each once it has passed.
+    marks: Vec<(usize, Option<Vec<u32>>)>,
 }
 
-/// The pieces of a [`State`] one forward works on.
+/// An upper bound of the bytes the index of one attention layer holds after `tokens` tokens when a
+/// rollback may return `keep` of them ([`IndexState`], [`Ordinals`]).
+pub(super) fn index_bytes(
+    qwen4: &Qwen4Moe,
+    cfg: &Qwen35Config,
+    dtype: DType,
+    tokens: usize,
+    keep: usize,
+) -> u64 {
+    let index = qwen4.sparse_attention;
+    let groups = (tokens / index.group_size) as u64;
+    let recent = (index.group_size + keep) as u64;
+    let rotary = cfg.head_dim.max(0) as u64;
+    let elements = groups * index.head_dim as u64 + recent * (index.head_dim as u64 + 2 * rotary);
+    let ordinals = groups.next_power_of_two() * DType::F32.size_in_bytes() as u64;
+    elements * dtype.size_in_bytes() as u64 + ordinals
+}
+
+/// [`State::bytes`] after `tokens` tokens at most, when a rollback may return `keep` of them.
+pub(super) fn state_bytes(
+    qwen4: &Qwen4Moe,
+    cfg: &Qwen35Config,
+    dtype: DType,
+    attention_layers: usize,
+    tokens: usize,
+    keep: usize,
+) -> u64 {
+    let ngram = &qwen4.ngram;
+    let reach = (ngram.conv_kernel - 1) * ngram.ngram_size;
+    let width = qwen4.residual_streams.count * cfg.hidden_size.max(0) as usize;
+    let tails = ngram.layers.len() * (reach + keep) * width * dtype.size_in_bytes();
+    tails as u64 + attention_layers as u64 * index_bytes(qwen4, cfg, dtype, tokens, keep)
+}
+
+/// The pieces of the batch's [`State`]s that one forward works on, in layer order. Each inner
+/// vector holds one entry per sequence.
 pub(super) struct Step<'a> {
-    pub(super) rows: std::vec::IntoIter<(Tensor, &'a mut Trail)>,
-    pub(super) indexes: std::slice::IterMut<'a, IndexState>,
-    pub(super) ordinals: &'a mut Ordinals,
+    /// A lookup layer's table rows `[B, S, embed_dim]`.
+    pub(super) rows: std::vec::IntoIter<(Tensor, Vec<&'a mut Trail>)>,
+    pub(super) indexes: std::vec::IntoIter<Vec<&'a mut IndexState>>,
+    pub(super) ordinals: Vec<&'a mut Ordinals>,
     /// Positions before the newest one that a rollback may return to.
     pub(super) keep: usize,
+}
+
+/// `[sequence][layer]` as `[layer][sequence]`.
+fn by_layer<T>(sequences: Vec<std::slice::IterMut<'_, T>>) -> Vec<Vec<&'_ mut T>> {
+    let mut layers: Vec<Vec<&mut T>> = Vec::new();
+    for sequence in sequences {
+        for (at, layer) in sequence.enumerate() {
+            match layers.get_mut(at) {
+                Some(sequences) => sequences.push(layer),
+                None => layers.push(vec![layer]),
+            }
+        }
+    }
+    layers
 }
 
 impl State {
@@ -761,20 +998,68 @@ impl State {
             tails: vec![Trail::default(); ngram.layers.len()],
             indexes: vec![IndexState::default(); attention_layers],
             ordinals: Ordinals::default(),
-            prompt_ids: Vec::new(),
+            staged_ids: Vec::new(),
+            marks: Vec::new(),
         }
     }
 
-    /// A copy that shares no mutable state. Tensors are never written in place, so they are shared.
-    pub(super) fn snapshot(&self) -> Self {
-        Self {
-            recent: self.recent.clone(),
-            tails: self.tails.clone(),
-            indexes: self.indexes.clone(),
-            ordinals: Ordinals(self.ordinals.0.clone()),
-            prompt_ids: self.prompt_ids.clone(),
-            ..*self
+    /// Say where inside the next prefill [`at`](Self::at) will be asked for a snapshot.
+    pub(super) fn capture(&mut self, positions: &[i32]) {
+        self.clear_capture();
+        for &n in positions {
+            let n = n.max(0) as usize;
+            self.marks.push((n, None));
+            for tail in &mut self.tails {
+                tail.mark(n.saturating_sub(self.reach), n);
+            }
+            for index in &mut self.indexes {
+                index.recent.mark(n / self.group * self.group, n);
+            }
         }
+    }
+
+    pub(super) fn clear_capture(&mut self) {
+        self.marks.clear();
+        let trails = self.indexes.iter_mut().map(|i| &mut i.recent);
+        for trail in self.tails.iter_mut().chain(trails) {
+            trail.spans.clear();
+        }
+    }
+
+    /// The state after the first `n` tokens, as copies holding only what a continuation from there
+    /// reads: `n` is the current length, a position a rollback could return to, or one that was
+    /// [`capture`](Self::capture)d.
+    pub(super) fn at(&self, n: usize) -> Result<Self> {
+        let from = n.saturating_sub(self.context);
+        let kept_from = self.len - self.recent.len();
+        let recent = if kept_from <= from && n <= self.len {
+            self.recent[from - kept_from..n - kept_from].to_vec()
+        } else {
+            let mark = self.marks.iter().find(|(at, _)| *at == n);
+            mark.and_then(|(_, ids)| ids.clone()).ok_or_else(|| {
+                Error::Msg(format!(
+                    "Qwen4: no token ids were kept for a snapshot at {n}"
+                ))
+            })?
+        };
+        Ok(Self {
+            recent,
+            len: n,
+            tails: self
+                .tails
+                .iter()
+                .map(|t| t.at(n.saturating_sub(self.reach), n))
+                .collect::<Result<_>>()?,
+            indexes: self
+                .indexes
+                .iter()
+                .map(|i| i.at(n, self.group))
+                .collect::<Result<_>>()?,
+            ordinals: Ordinals::default(),
+            staged_ids: Vec::new(),
+            marks: Vec::new(),
+            ..*self
+        })
     }
 
     pub(super) fn reset(&mut self) {
@@ -782,7 +1067,8 @@ impl State {
         self.len = 0;
         self.tails.fill_with(Trail::default);
         self.indexes.fill_with(IndexState::default);
-        self.prompt_ids.clear();
+        self.staged_ids.clear();
+        self.marks.clear();
     }
 
     /// Whether the state after `n` tokens can still be rebuilt.
@@ -802,6 +1088,7 @@ impl State {
     pub(super) fn rollback_to(&mut self, n: usize) -> Result<()> {
         self.recent.truncate(self.recent.len() - (self.len - n));
         self.len = n;
+        self.marks.retain(|(at, _)| *at <= n);
         for tail in &mut self.tails {
             tail.truncate(n)?;
         }
@@ -818,32 +1105,34 @@ impl State {
     /// Bytes of every tensor held.
     pub(super) fn bytes(&self) -> usize {
         let tails = self.tails.iter().map(Trail::bytes);
-        let indexes = self.indexes.iter().map(|i| {
-            i.recent
-                .bytes()
-                .saturating_add(i.keys.as_ref().map_or(0, tensor_bytes))
-        });
+        let indexes = self.indexes.iter().map(IndexState::bytes);
         tails
             .chain(indexes)
-            .chain(self.ordinals.0.as_ref().map(tensor_bytes))
-            .fold(0, usize::saturating_add)
+            .fold(self.ordinals.bytes(), usize::saturating_add)
     }
 
     pub(super) fn set_prompt_ids(&mut self, ids: &[i32]) {
-        self.prompt_ids = ids.iter().map(|&id| id as u32).collect();
+        self.staged_ids = ids.iter().map(|&id| id as u32).collect();
     }
 
-    /// The staged ids of a prompt that is run from its embeddings, `n` long.
-    pub(super) fn take_prompt_ids(&mut self, n: usize) -> Result<Vec<u32>> {
-        let ids = std::mem::take(&mut self.prompt_ids);
-        if ids.len() != n {
-            return Err(Error::Msg(format!(
-                "Qwen4: {n} prompt embeddings but {} of their token ids: the lookup table is read \
-                 by token id (Qwen35Cache::set_prompt_ids)",
-                ids.len()
-            )));
+    /// The staged ids of a forward over `n` tokens, if there are that many.
+    pub(super) fn take_staged_ids(&mut self, n: usize) -> Option<Vec<u32>> {
+        Some(std::mem::take(&mut self.staged_ids)).filter(|ids| ids.len() == n)
+    }
+
+    /// Add the tokens `ids`, keeping what the next ones and a rollback by `keep` read.
+    fn push(&mut self, ids: &[u32], keep: usize) {
+        self.recent.extend_from_slice(ids);
+        let before = self.len + ids.len() - self.recent.len();
+        self.len += ids.len();
+        for (at, kept) in &mut self.marks {
+            let from = at.saturating_sub(self.context);
+            if kept.is_none() && before <= from && *at <= self.len {
+                *kept = Some(self.recent[from - before..*at - before].to_vec());
+            }
         }
-        Ok(ids)
+        let excess = self.recent.len().saturating_sub(self.context + keep);
+        self.recent.drain(..excess);
     }
 }
 
@@ -861,7 +1150,14 @@ impl Decoder {
         cfg: &Qwen35Config,
         qwen4: &Qwen4Moe,
         dtype: DType,
+        format: Option<&ProjectionFormat>,
     ) -> Result<Self> {
+        // A tier quantized while it loads reads the table rows a prepared tier holds.
+        let rounding = match format {
+            Some(ProjectionFormat::Ggml(q)) if q.bits() == 4 => Some(RowBlocks::Q4),
+            Some(ProjectionFormat::Ggml(_)) => Some(RowBlocks::Q8),
+            _ => None,
+        };
         let dir: &Path = w.snapshot_dir().ok_or_else(|| {
             Error::Config(
                 "Qwen4: these weights were not loaded from a snapshot directory, so there is no \
@@ -877,41 +1173,47 @@ impl Decoder {
                 .map(|table| {
                     let rows = NgramTable::open(dir, qwen4, table)
                         .map_err(|e| Error::Config(e.to_string()))?;
-                    Ok((NgramHasher::new(qwen4, table), rows))
+                    Ok((NgramHasher::new(qwen4, table), rows.rounded_to(rounding)))
                 })
                 .collect::<Result<_>>()?,
         })
     }
 
-    /// Look the tokens `ids` up after the ones `state` has seen, and add them to it. The rows go
-    /// to the device as one `[1, S, embed_dim]` tensor per table.
+    /// Look the tokens `ids` up after the ones `states` have seen, and add them to it: one slice
+    /// of equal length per sequence. Every sequence's rows of a table are read in one call and go
+    /// to the device as one `[B, S, embed_dim]` tensor.
     pub(super) fn step<'a>(
         &self,
-        state: &'a mut State,
-        ids: &[u32],
+        mut states: Vec<&'a mut State>,
+        ids: &[&[u32]],
         keep: usize,
         dtype: DType,
         device: &Device,
     ) -> Result<Step<'a>> {
+        let s = ids[0].len();
         let mut rows = Vec::with_capacity(self.tables.len());
-        for ((hasher, table), tail) in self.tables.iter().zip(&mut state.tails) {
-            let mut history = hasher.history_after(&state.recent);
-            let values = table
-                .read(&hasher.rows(&mut history, ids))
-                .map_err(|e| Error::Msg(e.to_string()))?;
-            let width = values.len() / ids.len();
-            let looked_up =
-                Tensor::from_vec(values, (1, ids.len(), width), device)?.to_dtype(dtype)?;
-            rows.push((looked_up, tail));
+        for (hasher, table) in &self.tables {
+            let wanted = states
+                .iter()
+                .zip(ids)
+                .flat_map(|(state, ids)| hasher.rows(&mut hasher.history_after(&state.recent), ids))
+                .collect::<Vec<_>>();
+            let values = table.read(&wanted).map_err(|e| Error::Msg(e.to_string()))?;
+            let width = values.len() / (ids.len() * s);
+            rows.push(Tensor::from_vec(values, (ids.len(), s, width), device)?.to_dtype(dtype)?);
         }
-        state.recent.extend_from_slice(ids);
-        state.len += ids.len();
-        let excess = state.recent.len().saturating_sub(state.context + keep);
-        state.recent.drain(..excess);
+        let (mut tails, mut indexes, mut ordinals) = (Vec::new(), Vec::new(), Vec::new());
+        for (state, ids) in states.drain(..).zip(ids) {
+            state.push(ids, keep);
+            tails.push(state.tails.iter_mut());
+            indexes.push(state.indexes.iter_mut());
+            ordinals.push(&mut state.ordinals);
+        }
+        let rows = rows.into_iter().zip(by_layer(tails)).collect::<Vec<_>>();
         Ok(Step {
             rows: rows.into_iter(),
-            indexes: state.indexes.iter_mut(),
-            ordinals: &mut state.ordinals,
+            indexes: by_layer(indexes).into_iter(),
+            ordinals,
             keep,
         })
     }
@@ -920,6 +1222,112 @@ impl Decoder {
 /// The streams before the first layer: `count` copies of the embeddings.
 pub(super) fn widen(embeds: &Tensor, count: usize) -> Result<Tensor> {
     Ok(embeds.repeat((1, 1, count))?)
+}
+
+/// What the MTP head's cache holds for a Qwen4 head beside its layer's KV.
+#[derive(Clone, Debug, Default)]
+pub(super) struct HeadState {
+    index: IndexState,
+    ordinals: Ordinals,
+}
+
+impl HeadState {
+    /// The head's layer looks nothing up, and a rejected draft is undone by keeping a copy of this
+    /// state, not by rewinding it.
+    pub(super) fn step(&mut self) -> Step<'_> {
+        Step {
+            rows: Vec::new().into_iter(),
+            indexes: vec![vec![&mut self.index]].into_iter(),
+            ordinals: vec![&mut self.ordinals],
+            keep: 0,
+        }
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.index.bytes().saturating_add(self.ordinals.bytes())
+    }
+}
+
+/// What the MTP head has in place of a Qwen3.5 head's `fc` and final norm (the reference's
+/// `MtpLayerHC`): the next token's embedding is added to each of the target's residual streams,
+/// and the layer's streams are mixed for the LM head. The layer itself is an attention layer with
+/// its own index and no lookup.
+pub(super) struct Head {
+    embedding: Projection,
+    hidden: Projection,
+    norm_embedding: Tensor, // [hidden]
+    norm_hidden: Tensor,    // [count, hidden]
+    pub(super) mixer: GatedResidual,
+    count: usize,
+    eps: f64,
+}
+
+impl Head {
+    /// The head's tensors outside its layer.
+    pub(super) const KEYS: [&'static str; 7] = [
+        "mtp.fc_embedding.weight",
+        "mtp.fc_hidden.weight",
+        "mtp.pre_fc_norm_embedding.weight",
+        "mtp.pre_fc_norm_hidden.weight",
+        "mtp.hyper_connection_mixer.hc_norm.weight",
+        "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+        "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+    ];
+
+    /// What the head's layer stores in place of a Qwen3.5 layer's two norms.
+    pub(super) const LAYER_KEYS: [&'static str; 11] = [
+        "attn_hyper_connection.block_inject_weight.weight",
+        "attn_hyper_connection.hc_norm.weight",
+        "attn_hyper_connection.input_mix_weight_down.weight",
+        "attn_hyper_connection.input_mix_weight_up.weight",
+        "mlp_hyper_connection.block_inject_weight.weight",
+        "mlp_hyper_connection.hc_norm.weight",
+        "mlp_hyper_connection.input_mix_weight_down.weight",
+        "mlp_hyper_connection.input_mix_weight_up.weight",
+        "self_attn.indexer.index_qk_proj.weight",
+        "self_attn.indexer.k_layernorm.weight",
+        "self_attn.indexer.q_layernorm.weight",
+    ];
+
+    pub(super) fn load(
+        w: &Weights,
+        cfg: &Qwen35Config,
+        qwen4: &Qwen4Moe,
+        dtype: DType,
+        projection: &dyn Fn(&str) -> Result<Projection>,
+    ) -> Result<Self> {
+        let count = qwen4.residual_streams.count;
+        let hidden = cfg.hidden_size as usize;
+        let norm = |name: &str, shape: &[usize]| {
+            norm_weight(w, format!("mtp.pre_fc_norm_{name}.weight"), shape)
+        };
+        Ok(Self {
+            embedding: projection("mtp.fc_embedding.weight")?,
+            hidden: projection("mtp.fc_hidden.weight")?,
+            norm_embedding: norm("embedding", &[hidden])?,
+            norm_hidden: norm("hidden", &[count, hidden])?,
+            mixer: GatedResidual::load(w, "mtp.hyper_connection_mixer", cfg, count, dtype, false)?,
+            count,
+            eps: f64::from(cfg.rms_norm_eps),
+        })
+    }
+
+    pub(super) fn record(&self, census: &mut WeightCensus) {
+        census.projections.record(&self.embedding);
+        census.projections.record(&self.hidden);
+        census.record_tensor(&self.norm_embedding);
+        census.record_tensor(&self.norm_hidden);
+        self.mixer.record(census);
+    }
+
+    /// The layer's input streams for the tokens after the ones `streams` belong to.
+    pub(super) fn fuse(&self, embeds: &Tensor, streams: &Tensor) -> Result<Tensor> {
+        let embeds = rms_norm_reference(embeds, &self.norm_embedding, self.eps)?;
+        let embeds = self.embedding.forward(&embeds)?.unsqueeze(2)?;
+        let rows = rms_norm_reference(&split(streams, self.count)?, &self.norm_hidden, self.eps)?;
+        let rows = self.hidden.forward(&rows)?;
+        Ok(rows.broadcast_add(&embeds)?.reshape(streams.shape())?)
+    }
 }
 
 #[cfg(test)]
