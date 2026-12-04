@@ -4,7 +4,7 @@
 //! table's tensors and decodes only the rows asked for, so the rest of the table is never read. The
 //! operating system keeps recently used pages in its file cache and drops them under pressure.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -174,6 +174,39 @@ impl NgramTable {
     }
 }
 
+/// Whether a checkpoint tensor belongs to a lookup table (its rows or the hash constants beside
+/// them), which [`NgramTable`] reads, and not to the weights a model loads.
+pub fn is_table_tensor(name: &str) -> bool {
+    name.contains(".ple.ple_embedding.")
+}
+
+/// The safetensors files of the snapshot `dir` that hold anything besides a lookup table, sorted.
+/// The table of `Qwen/Qwen4-35B-A3B` fills ten files of its own.
+pub fn weight_shards(dir: &Path) -> Result<Vec<PathBuf>> {
+    let Some(index) = Snapshot::open(dir)?.index else {
+        return Ok(vec![dir.join(SINGLE_FILE)]);
+    };
+    let files: BTreeSet<&String> = index
+        .iter()
+        .filter(|(name, _)| !is_table_tensor(name))
+        .map(|(_, file)| file)
+        .collect();
+    files
+        .into_iter()
+        .map(|file| beside_index(dir, file))
+        .collect()
+}
+
+/// An index names files beside itself, never elsewhere.
+fn beside_index(dir: &Path, file: &str) -> Result<PathBuf> {
+    if Path::new(file).file_name() != Some(file.as_ref()) {
+        return Err(Error::Load(format!(
+            "the index names the file {file:?} outside the snapshot"
+        )));
+    }
+    Ok(dir.join(file))
+}
+
 fn shard_name(table: &str, index: usize) -> String {
     format!("{table}.ngram_embedding.shard_{index}.weight")
 }
@@ -254,13 +287,7 @@ impl Snapshot {
                 .clone(),
             None => SINGLE_FILE.to_owned(),
         };
-        // An index names files beside itself, never elsewhere.
-        if Path::new(&file).file_name() != Some(file.as_ref()) {
-            return Err(Error::Load(format!(
-                "{name}: the index names the file {file:?} outside the snapshot"
-            )));
-        }
-        let path = self.dir.join(&file);
+        let path = beside_index(&self.dir, &file)?;
         let header = self.header(&file)?;
         let damaged = || Error::Load(format!("{}: damaged entry for {name}", path.display()));
         let entry = header
