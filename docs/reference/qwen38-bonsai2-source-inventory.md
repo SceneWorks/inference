@@ -98,8 +98,9 @@ Confirmed from the frozen MLX config/runtime metadata:
   native loader must preserve that layout instead of applying the upstream conversion twice.
 - The frozen template accepts `low`, `medium`, and `xhigh` and renders a distinct instruction for
   `low`. The official Bonsai model card says low effort is not effectively supported and behaves
-  close to xhigh. The runtime passes a `low` request to the frozen template unchanged, so capability
-  discovery lists `low` with `medium` and `xhigh`. The card's generation recommendations are
+  close to xhigh. Runtime compatibility therefore continues to pass an explicit `low` request to
+  the frozen template, while capability discovery recommends only `medium` and `xhigh`; `low` is
+  neither rejected as invalid syntax nor rewritten. The card's generation recommendations are
   temperature 1.0, top-p 0.95, top-k 20, min-p 0.0, presence penalty 0, repetition penalty 1 for
   thinking, and temperature 0.7, top-p 0.8, top-k 20, min-p 0.0, presence penalty 1.5, repetition
   penalty 1 for non-thinking. The explicit min-p value is disabled and therefore needs no nonzero

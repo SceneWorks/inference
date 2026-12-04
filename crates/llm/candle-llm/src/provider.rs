@@ -3065,11 +3065,15 @@ impl LlamaProvider {
         descriptor.capabilities.supports_thinking = supports_thinking;
         descriptor.capabilities.supports_reasoning_effort = supports_reasoning_effort;
         if supports_reasoning_effort && arch == Architecture::Qwen35 {
-            descriptor.capabilities.reasoning_efforts = vec![
-                ReasoningEffort::XHigh,
-                ReasoningEffort::Medium,
-                ReasoningEffort::Low,
-            ];
+            descriptor.capabilities.reasoning_efforts = if is_prism {
+                vec![ReasoningEffort::XHigh, ReasoningEffort::Medium]
+            } else {
+                vec![
+                    ReasoningEffort::XHigh,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::Low,
+                ]
+            };
         }
         descriptor.capabilities.supports_preserve_thinking = supports_preserve_thinking;
         descriptor.capabilities.supports_tools = supports_tools;
@@ -3193,11 +3197,8 @@ impl LlamaProvider {
             descriptor.capabilities.supports_thinking = thinking;
             descriptor.capabilities.supports_reasoning_effort = effort;
             if effort {
-                descriptor.capabilities.reasoning_efforts = vec![
-                    ReasoningEffort::XHigh,
-                    ReasoningEffort::Medium,
-                    ReasoningEffort::Low,
-                ];
+                descriptor.capabilities.reasoning_efforts =
+                    vec![ReasoningEffort::XHigh, ReasoningEffort::Medium];
             }
             descriptor.capabilities.supports_preserve_thinking = preserve;
             descriptor.capabilities.supports_tools = tools;
