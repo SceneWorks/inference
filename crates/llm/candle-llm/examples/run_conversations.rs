@@ -4,13 +4,16 @@
 //!
 //! ```text
 //! cargo run --release --features cuda --example run_conversations -- estimate <snapshot>
-//! cargo run --release --features cuda --example run_conversations -- run <snapshot> <scenario.json> <record.json>
+//! cargo run --release --features cuda --example run_conversations -- run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>]
 //! ```
 //!
-//! `estimate` prints what a load would have to find free, read from the headers alone.
+//! `estimate` prints what a load would have to find free, read from the headers alone. With a
+//! reference directory, `run` also writes the files that compare the model with it
+//! ([`core_llm_testkit::run_reference_sequence`]).
 
 use candle_llm::LlamaProvider;
 use core_llm::{LoadSpec, TextLlm};
+use core_llm_testkit::{run_reference_sequence, SequenceTrace};
 use serde_json::{json, Map};
 use std::path::Path;
 use std::time::Instant;
@@ -54,9 +57,32 @@ fn main() -> Result<(), String> {
             Ok(())
         }
         ["run", snapshot, scenario, record] => {
-            run(&LoadSpec::dense(snapshot), scenario.as_ref(), record.as_ref())
+            run(&LoadSpec::dense(snapshot), scenario.as_ref(), record.as_ref()).map(|_| ())
         }
-        _ => Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json>".into()),
+        ["run", snapshot, scenario, record, reference, output] => {
+            let provider = run(
+                &LoadSpec::dense(snapshot),
+                scenario.as_ref(),
+                record.as_ref(),
+            )?;
+            run_reference_sequence(
+                &|request, continuation, on_row| {
+                    let inputs = provider
+                        .sequence_logits(request, continuation, on_row)
+                        .map_err(|e| format!("sequence_logits: {e}"))?;
+                    Ok(SequenceTrace {
+                        ids: inputs.ids,
+                        positions: inputs.positions,
+                        pixels: inputs.pixels,
+                        image_features: inputs.image_features,
+                    })
+                },
+                scenario.as_ref(),
+                reference.as_ref(),
+                output.as_ref(),
+            )
+        }
+        _ => Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>]".into()),
     }
 }
 
@@ -71,7 +97,7 @@ fn estimate(spec: &LoadSpec) -> Result<serde_json::Value, String> {
     }))
 }
 
-fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<(), String> {
+fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider, String> {
     #[cfg(feature = "cuda")]
     let memory = {
         high_water::start();
@@ -102,5 +128,5 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<(), String> {
     header.insert("family".into(), json!(provider.descriptor().family));
     core_llm_testkit::run_conversations(&provider, scenario, record, header, memory.as_ref())?;
     println!("wrote {}", record.display());
-    Ok(())
+    Ok(provider)
 }

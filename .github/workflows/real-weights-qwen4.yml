@@ -24,14 +24,19 @@ env:
   CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target
 
 jobs:
-  # The run takes whichever card has the room, under the host-global per-card lock, and waits up to
-  # an hour for one. The first run downloads 114 GB into the runner's Hub cache; every run checks
-  # each file's SHA-256. `timeout-minutes` is a runaway guard.
+  # `qwen4-cuda` plays the conversations with the Candle provider. `qwen4-reference` records what
+  # transformers makes of the `describe` request; it runs once, and `reference_run` in the request of
+  # a later run names it. Both take whichever card has the room, under the host-global per-card lock,
+  # and wait up to an hour for one. The first run downloads 114 GB into the runner's Hub cache; every
+  # run checks each file's SHA-256. `timeout-minutes` is a runaway guard.
   candle-qwen4:
     name: Qwen4-35B-A3B acceptance (Candle/CUDA)
-    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'qwen4-cuda'
+    if: github.event_name == 'workflow_dispatch' && (inputs.profile == 'qwen4-cuda' || inputs.profile == 'qwen4-reference')
     runs-on: [self-hosted, windows, cuda, real-weights]
     timeout-minutes: 360
+    permissions:
+      actions: read # the reference artifact of an earlier run
+      contents: read
     env:
       QWEN4_REQUEST: ${{ inputs.qwen4_request }}
       MODEL_PROOF_HUB_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
@@ -51,19 +56,44 @@ jobs:
         shell: cmd
         run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
       - name: Validate the request and initialize the evidence directory
+        id: plan
         shell: cmd
         run: call scripts\ci\real-weights\candle-qwen4\validate-the-request-and-initialize-the-evidence-directory.cmd
       - name: Stage the pinned Hub snapshot
         shell: cmd
         run: call scripts\ci\real-weights\candle-qwen4\stage-the-pinned-hub-snapshot.cmd
+      - name: Fetch the transformers reference the request names
+        if: inputs.profile == 'qwen4-cuda' && steps.plan.outputs.reference_run != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: qwen4-reference
+          path: ${{ runner.temp }}/qwen4-${{ github.run_id }}-${{ github.run_attempt }}/reference
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.plan.outputs.reference_run }}
+          github-token: ${{ github.token }}
+      - name: Record the transformers reference
+        if: inputs.profile == 'qwen4-reference'
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-qwen4\record-the-transformers-reference.cmd
+      - name: Keep the transformers reference
+        if: inputs.profile == 'qwen4-reference'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qwen4-reference
+          path: ${{ runner.temp }}/qwen4-${{ github.run_id }}-${{ github.run_attempt }}/reference
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
       # `dtolnay/rust-toolchain` runs its steps with `shell: bash`; on this runner a bare `bash` is
       # WSL's, which has no distribution (sc-24446).
       - name: Select Git Bash
+        if: inputs.profile == 'qwen4-cuda'
         shell: cmd
         run: |
           if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
           echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
+        if: inputs.profile == 'qwen4-cuda'
         with:
           toolchain: 1.96.0
       # The runner service exports RUSTC_WRAPPER=sccache, whose daemon resets mid-build on heavy
@@ -74,13 +104,14 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value 'RUSTC_WRAPPER='
           Remove-Item Env:RUSTC_WRAPPER -ErrorAction SilentlyContinue
       - name: Build, play the conversations and check the record
+        if: inputs.profile == 'qwen4-cuda'
         shell: cmd
         run: call scripts\ci\real-weights\candle-qwen4\build-and-run.cmd
       - name: Keep the Qwen4 acceptance record
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: qwen4-cuda-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.profile }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/qwen4-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
           retention-days: 30

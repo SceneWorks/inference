@@ -45,10 +45,7 @@ pub fn run_conversations(
     mut header: Map<String, Value>,
     memory: Option<&BenchMemory<'_>>,
 ) -> Result<Value, String> {
-    let text = std::fs::read_to_string(scenario)
-        .map_err(|e| format!("read {}: {e}", scenario.display()))?;
-    let spec: Value =
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", scenario.display()))?;
+    let spec = read_json(scenario)?;
     let conversations = spec["conversations"]
         .as_array()
         .ok_or("the scenario has no `conversations` array")?;
@@ -77,6 +74,94 @@ pub fn run_conversations(
         let error = run_conversation(provider, conversation, memory, &mut replies).err();
         done.push(json!({"id": conversation["id"], "replies": replies, "error": error}));
     }
+}
+
+/// What a backend's decoder was given for a sequence, without the backend's tensors.
+pub struct SequenceTrace {
+    /// The prompt with its image placeholders expanded, then the continuation.
+    pub ids: Vec<i32>,
+    /// Their M-RoPE positions: time, height, width.
+    pub positions: [Vec<i32>; 3],
+    /// The preprocessed image patches.
+    pub pixels: Vec<f32>,
+    /// The vision tower's merged output, row by row.
+    pub image_features: Vec<f32>,
+}
+
+/// A backend's one-call run of a request and a given continuation: the last argument receives each
+/// position's logits in order.
+pub type SequenceRun<'a> =
+    &'a dyn Fn(&TextLlmRequest, &[u32], &mut dyn FnMut(&[f32])) -> Result<SequenceTrace, String>;
+
+/// Run the conversation another implementation recorded, followed by the tokens it chose, and write
+/// what `scripts/release/qwen4_acceptance.py` compares.
+///
+/// `reference` is the directory `scripts/release/qwen4_reference.py` wrote: `reference.json` names
+/// the `conversation` in `scenario`, the `greedy` tokens and, per position, the ids of its highest
+/// logits (`top_ids`). `output` receives `sequence.json` (`ids`, `positions`, and per position the
+/// most likely token `best`, its logit `best_logit` and the logits `at_top` those ids) and the
+/// little-endian `pixels.f32` and `features.f32`.
+pub fn run_reference_sequence(
+    run: SequenceRun<'_>,
+    scenario: &Path,
+    reference: &Path,
+    output: &Path,
+) -> Result<(), String> {
+    let reference = read_json(&reference.join("reference.json"))?;
+    let id = &reference["conversation"];
+    let scenario = read_json(scenario)?;
+    let spec = scenario["conversations"]
+        .as_array()
+        .and_then(|all| all.iter().find(|c| c["id"] == *id))
+        .ok_or_else(|| format!("the scenario has no conversation {id}"))?;
+    let mut request = request(spec)?;
+    request.messages.push(user_message(&spec["turns"][0])?);
+    let greedy = token_ids(&reference["greedy"])?;
+    let top: Vec<Vec<u32>> = reference["top_ids"]
+        .as_array()
+        .ok_or("the reference has no `top_ids`")?
+        .iter()
+        .map(token_ids)
+        .collect::<Result<_, _>>()?;
+
+    let (mut best, mut best_logit, mut at_top) = (Vec::new(), Vec::new(), Vec::new());
+    let trace = run(&request, &greedy, &mut |row| {
+        let token = (0..row.len()).fold(0, |a, b| if row[b] > row[a] { b } else { a });
+        let wanted = top.get(best.len()).map_or(&[][..], Vec::as_slice);
+        at_top.push(
+            wanted
+                .iter()
+                .map(|&id| row.get(id as usize).copied())
+                .collect::<Vec<_>>(),
+        );
+        best.push(token);
+        best_logit.push(row[token]);
+    })?;
+    let write = |name: &str, bytes: Vec<u8>| {
+        let path = output.join(name);
+        std::fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
+    };
+    let raw = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    write("pixels.f32", raw(&trace.pixels))?;
+    write("features.f32", raw(&trace.image_features))?;
+    let sequence = json!({
+        "ids": trace.ids,
+        "positions": trace.positions,
+        "best": best,
+        "best_logit": best_logit,
+        "at_top": at_top,
+    });
+    write("sequence.json", sequence.to_string().into_bytes())
+}
+
+fn read_json(path: &Path) -> Result<Value, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn token_ids(value: &Value) -> Result<Vec<u32>, String> {
+    serde_json::from_value(value.clone()).map_err(|e| format!("token ids: {e}"))
 }
 
 fn run_conversation(
@@ -340,5 +425,43 @@ mod tests {
         assert_eq!(seen[2].messages[2].thinking.as_deref(), Some("hm"));
         assert_eq!(seen[2].messages[2].tool_calls.len(), 1);
         assert_eq!(seen[3].thinking, ThinkingMode::Disabled);
+    }
+
+    #[test]
+    fn a_reference_sequence_is_recorded_at_the_references_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = dir.path().join("scenario.json");
+        let spec = json!({"conversations": [
+            {"id": "describe", "max_new_tokens": 2, "turns": [{"text": "hi"}]},
+        ]});
+        std::fs::write(&scenario, spec.to_string()).unwrap();
+        let reference =
+            json!({"conversation": "describe", "greedy": [2, 0], "top_ids": [[1, 0], [2, 1]]});
+        std::fs::write(dir.path().join("reference.json"), reference.to_string()).unwrap();
+        let run: SequenceRun<'_> = &|request, continuation, on_row| {
+            assert_eq!(request.messages[0].text_content(), "hi");
+            assert_eq!(continuation, [2, 0]);
+            on_row(&[0.5, 1.5, -1.0]);
+            on_row(&[0.0, 0.25, 4.0]);
+            Ok(SequenceTrace {
+                ids: vec![2, 0],
+                positions: [vec![0, 1], vec![0, 1], vec![0, 1]],
+                pixels: vec![1.0],
+                image_features: vec![0.5, 2.0],
+            })
+        };
+        run_reference_sequence(run, &scenario, dir.path(), dir.path()).unwrap();
+        assert_eq!(
+            read_json(&dir.path().join("sequence.json")).unwrap(),
+            json!({
+                "ids": [2, 0],
+                "positions": [[0, 1], [0, 1], [0, 1]],
+                "best": [1, 2],
+                "best_logit": [1.5, 4.0],
+                "at_top": [[1.5, 0.5], [4.0, 0.25]],
+            })
+        );
+        let features = std::fs::read(dir.path().join("features.f32")).unwrap();
+        assert_eq!(features, [0, 0, 0, 63, 0, 0, 0, 64]);
     }
 }

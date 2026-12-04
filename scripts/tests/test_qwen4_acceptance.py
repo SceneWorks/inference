@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -176,6 +177,96 @@ class CardTests(unittest.TestCase):
             claim.side_effect = RuntimeError("busy")
             with self.assertRaises(RuntimeError):
                 acceptance.claim_card(Path("out"), GIB, 0)
+
+
+class ReferenceTests(unittest.TestCase):
+    """Six prompt tokens, two of them the image, and a reply of three."""
+
+    def compare(self, change=lambda reference, ours: None, tokens=(7, 8, 9), pixels=(0.5, -0.5)):
+        ids = [1, 2, 5, 5, 3, 4, 7, 8, 9]
+        top_ids = [[token, 30, 31, 32, 33] for token in [2, 5, 5, 3, 4, 7, 8, 9, 6]]
+        rows = [[20.0, 19.0, 10.0, 9.0, 8.0] for _ in ids]
+        reference = {
+            "conversation": "describe", "ids": ids, "positions": [list(range(9))] * 3, "image": [2, 4],
+            "greedy": [7, 8, 9], "greedy_gaps": [1.0] * 3, "top_ids": top_ids, "top": rows,
+            "eager": [[value + 0.125 for value in row] for row in rows], "cached": rows[5:8],
+            "bf16_feature_error": 0.01,
+        }
+        ours = {"ids": ids, "positions": reference["positions"], "best": [row[0] for row in top_ids],
+                "best_logit": [20.0] * 9, "at_top": rows}
+        reference, ours = copy.deepcopy(reference), copy.deepcopy(ours)
+        change(reference, ours)
+        checks = {}
+        with tempfile.TemporaryDirectory() as folder:
+            folders = Path(folder, "reference"), Path(folder, "trace")
+            for path, values in zip(folders, ((0.5, -0.5), pixels)):
+                path.mkdir()
+                for name in ("pixels.f32", "features.f32"):
+                    data = values if name == "pixels.f32" else (0.5, -0.5)
+                    (path / name).write_bytes(struct.pack("<2f", *data))
+            result = acceptance.compare_reference(
+                reference, ours, list(tokens), folders,
+                lambda name, passed, observed: checks.update({name: bool(passed)}))
+        return result, [name for name, passed in checks.items() if not passed]
+
+    def test_the_same_run_passes_every_stage(self):
+        result, failed = self.compare(tokens=(7, 8, 9, 10, 11))
+        self.assertEqual(failed, [])
+        self.assertTrue(result["same_tokens"])
+        self.assertEqual([row["positions"] for row in result["regions"].values()], [2, 2, 1, 4])
+        self.assertIn("all 3 greedy tokens", "\n".join(acceptance.reference_markdown(result)))
+
+    def test_a_failure_names_the_first_stage_that_differs(self):
+        _, failed = self.compare(pixels=(0.5, -0.4))
+        self.assertEqual(failed, ["reference: the same pixels"])
+
+        def other_id(_, ours):
+            ours["ids"][1] = 99
+        result, failed = self.compare(other_id)
+        self.assertEqual(failed, ["reference: the same token ids"])
+        self.assertIn("Not comparable", "\n".join(acceptance.reference_markdown(result)))
+
+        def other_logits(_, ours):
+            ours["at_top"] = [[value + 2 for value in row] for row in ours["at_top"]]
+        _, failed = self.compare(other_logits)
+        self.assertEqual(failed, ["reference: logits within four times transformers' own rounding"])
+
+    def test_a_different_token_is_reported_with_its_gap_and_passes_only_within_rounding(self):
+        result, failed = self.compare(tokens=(7, 30, 9))
+        self.assertEqual(len(failed), 1)
+        self.assertIn("greedy tokens", failed[0])
+        difference = result["difference"]
+        self.assertEqual((difference["step"], difference["position"]), (1, 6))
+        self.assertEqual(difference["gap_in_transformers"], 1.0)
+
+        def close_call(reference, _):
+            reference["top"][6][1] = 19.9
+            reference["eager"][6][1] = 20.025
+        result, failed = self.compare(close_call, tokens=(7, 30, 9))
+        self.assertEqual(failed, [])
+        self.assertFalse(result["same_tokens"])
+        self.assertIn("first differ at token 1", "\n".join(acceptance.reference_markdown(result)))
+
+        _, failed = self.compare(close_call, tokens=(7, 29, 9))  # not among transformers' five best
+        self.assertEqual(len(failed), 1)
+        _, failed = self.compare(tokens=(7, 8))  # a reply that stopped early
+        self.assertEqual(len(failed), 1)
+
+    def test_only_the_official_describe_request_has_a_reference(self):
+        document, _ = plan({"reference_run": 123})
+        self.assertEqual(document["reference_run"], "123")
+        for request in ({"reference_run": "1; x"}, {"reference_run": 1, "conversations": ["chat"]},
+                        {"reference_run": 1, "model": f"hub:a/b@{'0' * 40}"}):
+            with self.assertRaises(acceptance.RequestError):
+                plan(request)
+
+    def test_the_reference_needs_room_for_the_weights_without_the_table_and_the_mtp_head(self):
+        header = {"__metadata__": {}, "a": {"data_offsets": [0, 10]}, "mtp.b": {"data_offsets": [10, 30]},
+                  "x.ngram_embedding.shard_0.weight": {"data_offsets": [30, 70]}}
+        text = json.dumps(header).encode()
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "model.safetensors").write_bytes(struct.pack("<Q", len(text)) + text)
+            self.assertEqual(acceptance.reference_weight_bytes(Path(folder)), 10)
 
 
 if __name__ == "__main__":
