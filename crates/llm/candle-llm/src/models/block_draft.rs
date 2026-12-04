@@ -2622,7 +2622,7 @@ mod dflash_graphs {
                 let ring = ctx.ring.as_mut().expect("ring");
                 ring.stage_state(pre_appended, &body.device)?;
                 ring.stage_rope(pre_next, n, &body.device)?;
-                let launch_res: Option<std::result::Result<(), candle_core::Error>> = {
+                let launch_ok: Option<bool> = {
                     let mut gstate = ctx.graphs.borrow_mut();
                     if let Some(AppendEntry::Graph {
                         graph,
@@ -2632,23 +2632,23 @@ mod dflash_graphs {
                     {
                         let taps_cast = taps.to_dtype(body.dtype)?.contiguous()?;
                         taps_stage.slice_set(&taps_cast, 0, 0)?;
-                        let res = graph.launch();
-                        if res.is_ok() {
+                        let ok = graph.launch().is_ok();
+                        if ok {
                             *replays = replays.wrapping_add(1);
                             gstate.replayed += 1;
                         }
-                        Some(res)
+                        Some(ok)
                     } else {
                         None
                     }
                 };
-                match launch_res {
+                match launch_ok {
                     None => return body.append(layers, ctx, taps),
-                    Some(Err(_)) => {
+                    Some(false) => {
                         ctx.graphs.borrow_mut().clear_with(REASON_LAUNCH_FAILED);
                         return body.append(layers, ctx, taps);
                     }
-                    Some(Ok(())) => {}
+                    Some(true) => {}
                 }
                 let ring = ctx.ring.as_mut().expect("ring");
                 ring.appended = pre_appended + n;
