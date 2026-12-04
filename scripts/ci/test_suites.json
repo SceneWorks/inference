@@ -2461,6 +2461,66 @@
       ]
     },
     {
+      "package": "candle-gen",
+      "kind": "lib",
+      "target": "candle_gen",
+      "test": "cuda_mempool::tests::retention_gpu_keeps_freed_memory_until_the_last_scope_drops",
+      "source": "crates/media/candle-gen/candle-gen/src/cuda_mempool.rs",
+      "reason": "CUDA memory-pool retention: nested scopes keep a freed 256 MiB block reserved across a synchronize, and the last drop restores the release threshold and returns the pages. Device::new_cuda(0).",
+      "platforms": [
+        "linux",
+        "win32"
+      ],
+      "features": [
+        "cuda"
+      ]
+    },
+    {
+      "package": "candle-quant-kernels",
+      "kind": "lib",
+      "target": "candle_quant_kernels",
+      "test": "dit_elementwise::cuda_tests::fused_situ_gpu_is_bit_identical_to_the_op_chain",
+      "source": "crates/kernels/candle-quant-kernels/src/dit_elementwise.rs",
+      "reason": "CUDA SiTU-GLU kernel: bit-identical to the candle op chain for bf16/f16/f32 operands. Device::new_cuda(0).",
+      "platforms": [
+        "linux",
+        "win32"
+      ],
+      "features": [
+        "cuda"
+      ]
+    },
+    {
+      "package": "candle-quant-kernels",
+      "kind": "lib",
+      "target": "candle_quant_kernels",
+      "test": "dit_elementwise::cuda_tests::fused_add_scaled_gpu_is_bit_identical_to_the_op_chain",
+      "source": "crates/kernels/candle-quant-kernels/src/dit_elementwise.rs",
+      "reason": "CUDA gated-residual kernel: bit-identical to the candle op chain over product and output dtypes, row and scalar gates. Device::new_cuda(0).",
+      "platforms": [
+        "linux",
+        "win32"
+      ],
+      "features": [
+        "cuda"
+      ]
+    },
+    {
+      "package": "candle-quant-kernels",
+      "kind": "lib",
+      "target": "candle_quant_kernels",
+      "test": "convrot_int8::cuda_tests::convrot_int8_gpu_fused_kernels_match_the_op_chains",
+      "source": "crates/kernels/candle-quant-kernels/src/convrot_int8.rs",
+      "reason": "CUDA ConvRot INT8: the one-launch prep, epilogue and int8 GEMM against the rotation, row quantizer and cuBLASLt IGEMM chains; codes byte-identical, scales and outputs bit-identical for bf16/f16/f32. Device::new_cuda(0).",
+      "platforms": [
+        "linux",
+        "win32"
+      ],
+      "features": [
+        "cuda"
+      ]
+    },
+    {
       "package": "candle-quant-kernels",
       "kind": "lib",
       "target": "candle_quant_kernels",

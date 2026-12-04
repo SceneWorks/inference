@@ -249,7 +249,12 @@ pub struct ImportedModelCompatibilityProjectionRegistration {
 /// and source-inventory checks use the same machinery as other named components.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckpointLoaderReuseRegistration {
+    /// The provider an import without a stated base model loads through.
     pub provider_id: &'static str,
+    /// Further providers of the same architecture that take the same replacement component. Their
+    /// tensors cannot be told apart from `provider_id`'s, so one is selected only when the caller
+    /// names it ([`ProviderRegistry::load_imported_as`](super::ProviderRegistry::load_imported_as)).
+    pub alternate_provider_ids: &'static [&'static str],
     pub component_role: &'static str,
     pub base_component_role: &'static str,
     /// Source codecs exercised by this provider's replacement-component loader.
@@ -277,6 +282,13 @@ pub struct CheckpointAdapterRegistration {
     pub backend_bindings: &'static [CheckpointBackendBindingRegistration],
     pub operations: &'static [ImportedModelOperation],
     pub capabilities: &'static [CheckpointAdapterCapabilityRegistration],
+}
+
+impl CheckpointLoaderReuseRegistration {
+    /// Every provider this component can load through, the default one first.
+    pub fn provider_ids(&self) -> impl Iterator<Item = &'static str> {
+        std::iter::once(self.provider_id).chain(self.alternate_provider_ids.iter().copied())
+    }
 }
 
 impl CheckpointAdapterRegistration {

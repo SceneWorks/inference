@@ -601,10 +601,35 @@ impl ProviderRegistry {
         source: ImportedModelSource,
         operation: ImportedModelOperation,
     ) -> Option<ModelDescriptor> {
+        self.imported_model_descriptor_as(family, source, operation, None)
+    }
+
+    /// [`Self::imported_model_descriptor`] for the provider the caller names: the route's own, or one
+    /// of the alternates its adapter declares
+    /// ([`CheckpointLoaderReuseRegistration::alternate_provider_ids`]). `None` is the route's own;
+    /// any other id resolves nothing.
+    pub fn imported_model_descriptor_as(
+        &self,
+        family: &str,
+        source: ImportedModelSource,
+        operation: ImportedModelOperation,
+        provider_id: Option<&str>,
+    ) -> Option<ModelDescriptor> {
         let route = self.imported_models.iter().find(|route| {
             route.family == family && route.source == source && route.operation == operation
         })?;
-        let mut descriptor = self.generator_descriptor(route.provider_id)?.clone();
+        let provider_id = match provider_id {
+            None => route.provider_id,
+            Some(id) if id == route.provider_id => route.provider_id,
+            Some(id) => self
+                .checkpoint_adapters
+                .iter()
+                .filter(|adapter| adapter.compatibility_projection.family == family)
+                .filter_map(|adapter| adapter.loader_reuse)
+                .flat_map(|reuse| reuse.alternate_provider_ids)
+                .find(|alternate| **alternate == id)?,
+        };
+        let mut descriptor = self.generator_descriptor(provider_id)?.clone();
         if !route.inherit_adapters {
             descriptor.capabilities.supports_lora = false;
             descriptor.capabilities.supports_lokr = false;
@@ -621,6 +646,19 @@ impl ProviderRegistry {
         family: &str,
         source: ImportedModelSource,
         operation: ImportedModelOperation,
+        spec: &LoadSpec,
+    ) -> Result<Box<dyn Generator>> {
+        self.load_imported_as(family, source, operation, None, spec)
+    }
+
+    /// [`Self::load_imported`] through the provider the caller names (see
+    /// [`Self::imported_model_descriptor_as`]).
+    pub fn load_imported_as(
+        &self,
+        family: &str,
+        source: ImportedModelSource,
+        operation: ImportedModelOperation,
+        provider_id: Option<&str>,
         spec: &LoadSpec,
     ) -> Result<Box<dyn Generator>> {
         let adapter = self
@@ -668,10 +706,16 @@ impl ProviderRegistry {
             )));
         }
         let descriptor = self
-            .imported_model_descriptor(adapter.compatibility_projection.family, source, operation)
+            .imported_model_descriptor_as(
+                adapter.compatibility_projection.family,
+                source,
+                operation,
+                provider_id,
+            )
             .ok_or_else(|| {
                 Error::Unsupported(format!(
-                    "no imported provider for {family}/{source:?}/{operation:?}"
+                    "no imported provider{} for {family}/{source:?}/{operation:?}",
+                    provider_id.map(|id| format!(" {id:?}")).unwrap_or_default()
                 ))
             })?;
         crate::reject_unsupported_adapters(

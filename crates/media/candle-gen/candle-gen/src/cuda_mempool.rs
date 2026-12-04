@@ -313,3 +313,36 @@ pub fn reset_cuda_mempool_high_water(ordinal: i32) -> bool {
 pub fn cuda_mempool_used_high_bytes(ordinal: i32) -> Option<u64> {
     MemPool::device_default(ordinal)?.used_high()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::{DType, Device, Tensor};
+
+    /// Nested scopes keep freed blocks across a synchronize; the last one to drop restores the
+    /// threshold and hands the memory back.
+    #[test]
+    #[ignore = "CUDA compute: run by the validation workflow, not CI"]
+    fn retention_gpu_keeps_freed_memory_until_the_last_scope_drops() {
+        const BYTES: usize = 256 << 20;
+        let device = Device::new_cuda(0).unwrap();
+        let pool = MemPool::device_current(0).unwrap();
+        let cycle = || {
+            drop(Tensor::zeros(BYTES, DType::U8, &device).unwrap());
+            device.synchronize().unwrap();
+            pool.reserved().unwrap()
+        };
+        let found = pool.release_threshold().unwrap();
+        let before = cycle();
+        let outer = retain(&device).expect("CUDA device");
+        let inner = retain(&device).expect("CUDA device");
+        assert!(cycle() >= before + BYTES as u64);
+        drop(outer);
+        assert_eq!(pool.release_threshold(), Some(u64::MAX));
+        assert!(cycle() >= before + BYTES as u64);
+        drop(inner);
+        assert_eq!(pool.release_threshold(), Some(found));
+        assert!(pool.reserved().unwrap() <= before);
+        assert!(retain(&Device::Cpu).is_none());
+    }
+}

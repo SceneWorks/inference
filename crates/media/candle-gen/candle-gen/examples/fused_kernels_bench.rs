@@ -49,6 +49,12 @@ mod adaln;
 #[path = "fused_kernels_bench/adaln_chain.rs"]
 mod adaln_chain;
 #[cfg(feature = "cuda")]
+#[path = "fused_kernels_bench/convrot_int8.rs"]
+mod convrot_int8;
+#[cfg(feature = "cuda")]
+#[path = "fused_kernels_bench/dit_elementwise.rs"]
+mod dit_elementwise;
+#[cfg(feature = "cuda")]
 #[path = "fused_kernels_bench/rope.rs"]
 mod rope;
 #[cfg(feature = "cuda")]
@@ -73,6 +79,8 @@ const SUITES: &[(&str, harness::Suite)] = &[
     ("act_quant", act_quant::rows),
     ("adaln", adaln::rows),
     ("adaln_chain", adaln_chain::rows),
+    ("convrot_int8", convrot_int8::rows),
+    ("dit_elementwise", dit_elementwise::rows),
     ("rope", rope::rows),
     ("rope_routes", rope_routes::rows),
     ("int8_attention", int8_attention::rows),

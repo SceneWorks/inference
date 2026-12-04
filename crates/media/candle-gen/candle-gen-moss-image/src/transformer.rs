@@ -2366,7 +2366,7 @@ mod sw6129_adaln_route_tests {
         out: DType,
     ) -> Tensor {
         candle_gen::modulate::modulate(
-            &n.forward(x).unwrap().to_dtype(m).unwrap(),
+            &n.forward_composable(x).unwrap().to_dtype(m).unwrap(),
             &scale.to_dtype(m).unwrap(),
             &shift.to_dtype(m).unwrap(),
         )
@@ -2375,11 +2375,69 @@ mod sw6129_adaln_route_tests {
         .unwrap()
     }
 
+    /// The untracked [`Norm::forward`] and [`gated_residual`] are bit-identical to the former
+    /// composable chains in every dtype mix a load can produce, and a gradient-carrying operand
+    /// keeps the composable chain.
+    fn assert_norm_and_gated_residual_match_the_former_chains() {
+        let dev = Device::Cpu;
+        let d = 256;
+        let x32 = values(&[2, 5, d], 3, 3.0, 0.4, &dev);
+        let y32 = values(&[2, 5, d], 9, 2.0, 0.0, &dev);
+        let w32 = values(&[d], 4, 0.5, 1.0, &dev);
+        let m32 = values(&[1, 1, d], 5, 0.5, 0.0, &dev);
+        for xd in [DType::F32, DType::BF16] {
+            let x = x32.to_dtype(xd).unwrap();
+            for wd in [DType::F32, xd] {
+                let n = Norm(w32.to_dtype(wd).unwrap());
+                let got = n.forward(&x).unwrap();
+                assert_eq!(got.dtype(), n.out_dtype(xd));
+                assert_eq!(
+                    bits(&got),
+                    bits(&n.forward_composable(&x).unwrap()),
+                    "norm x {xd:?} w {wd:?}"
+                );
+                let m = m32.to_dtype(wd).unwrap();
+                for yd in [DType::F32, DType::BF16] {
+                    let y = y32.to_dtype(yd).unwrap();
+                    let product = promoted(yd, wd);
+                    let residual = y
+                        .to_dtype(product)
+                        .unwrap()
+                        .broadcast_mul(&m.to_dtype(product).unwrap())
+                        .unwrap();
+                    let out = promoted(xd, product);
+                    let want = x
+                        .to_dtype(out)
+                        .unwrap()
+                        .add(&residual.to_dtype(out).unwrap())
+                        .unwrap();
+                    let got = gated_residual(&x, &y, &m).unwrap();
+                    assert_eq!(got.dtype(), out);
+                    assert_eq!(
+                        bits(&got),
+                        bits(&want),
+                        "residual x {xd:?} y {yd:?} m {wd:?}"
+                    );
+                }
+            }
+        }
+        let tracked = candle_gen::candle_core::Var::from_tensor(&x32).unwrap();
+        let grads = Norm(w32)
+            .forward(tracked.as_tensor())
+            .unwrap()
+            .sum_all()
+            .unwrap()
+            .backward()
+            .unwrap();
+        assert!(grads.get(tracked.as_tensor()).is_some());
+    }
+
     /// CPU: bit-identical to the former norm + modulate for f32 / bf16 / f16 streams, bf16 and f32
     /// ("FP32 island") norm weights, f32 / activation-dtype modulation and an output cast, D 3072.
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
     fn norm_modulate_matches_the_former_norm_and_modulate() {
+        assert_norm_and_gated_residual_match_the_former_chains();
         let dev = Device::Cpu;
         let d = 3072;
         let x32 = values(&[2, 16, d], 3, 3.0, 0.4, &dev);
@@ -2412,8 +2470,8 @@ mod sw6129_adaln_route_tests {
     }
 
     /// SW-6129 CUDA smoke: MOSS-Image `norm_modulate` (bf16 `[1, 4352, 3072]`, a bf16 norm weight
-    /// and an f32 "FP32 island" weight, bf16 modulation rows, bf16 output) is fused (2 calls) and
-    /// bit-identical to the switch-off chain.
+    /// and an f32 "FP32 island" weight, bf16 modulation rows, bf16 output) and the plain `forward` of
+    /// both norms are fused (4 calls) and bit-identical to the switch-off chain.
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
@@ -2427,8 +2485,8 @@ mod sw6129_adaln_route_tests {
         let scale = bf(values(&[1, 1, d], 13, 0.5, 0.0, &dev));
         let shift = bf(values(&[1, 1, d], 14, 0.5, 0.0, &dev));
         assert_fused_and_bit_identical(
-            "moss norm_modulate (bf16 [1,4352,3072], bf16 + f32 weight)",
-            2,
+            "moss norm + norm_modulate (bf16 [1,4352,3072], bf16 + f32 weight)",
+            4,
             &|| {
                 let a = __model_proof_output!(n_bf.norm_modulate(
                     &x,
@@ -2438,7 +2496,9 @@ mod sw6129_adaln_route_tests {
                     DType::BF16
                 ));
                 let b = n_f32.norm_modulate(&x, &scale, &shift, DType::F32, DType::BF16);
-                Tensor::cat(&[&a.unwrap(), &b.unwrap()], 1).unwrap()
+                let c = n_bf.forward(&x).unwrap();
+                let d = n_f32.forward(&x).unwrap().to_dtype(DType::BF16);
+                Tensor::cat(&[&a.unwrap(), &b.unwrap(), &c, &d.unwrap()], 1).unwrap()
             },
         );
 

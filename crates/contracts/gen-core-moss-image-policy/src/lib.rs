@@ -87,6 +87,18 @@ pub enum MossImageAcceleration {
     Turbo8Fp32,
 }
 
+impl MossImageAcceleration {
+    /// Whether this mode replaces the transformer or promotes its weights to FP32. An imported
+    /// transformer cannot run one: its weights would be discarded or expanded. The other modes run
+    /// whatever base projections are loaded, adding any low-rank residual unmerged.
+    pub const fn is_full_fp32(self) -> bool {
+        matches!(
+            self,
+            Self::Dmd(MossDmdPrecision::FullFp32) | Self::Turbo4Fp32 | Self::Turbo8Fp32
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum AccelerationWire {

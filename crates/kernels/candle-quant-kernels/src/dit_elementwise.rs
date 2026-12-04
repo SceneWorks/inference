@@ -10,7 +10,7 @@
 //! they are bit-identical to the reference op chains they replace, which also serve every CPU,
 //! Metal, training and refused call.
 
-use candle_core::{DType, Device, Result, Shape, Tensor};
+use candle_core::{DType, Result, Tensor};
 
 use crate::adaln::OperandMeta;
 use crate::fused_path::{Attempt, FusedKernelPath, PathReason};
@@ -291,7 +291,7 @@ mod cuda_impl {
         CudaFunction, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
     };
     use candle_core::op::BackpropOp;
-    use candle_core::{CudaDevice, CudaStorage, Storage};
+    use candle_core::{CudaDevice, CudaStorage, Device, Shape, Storage};
     use std::collections::HashMap;
     use std::sync::{Arc, OnceLock, RwLock};
 
@@ -476,6 +476,7 @@ mod cuda_impl {
 mod tests {
     use super::*;
     use crate::fused_path::media_fused_policy_guard;
+    use candle_core::Device;
 
     fn meta<'a>(dtype: DType, dims: &'a [usize], stride: &'a [usize]) -> OperandMeta<'a> {
         OperandMeta {
@@ -652,6 +653,7 @@ mod cuda_tests {
     //! device. Declared tolerance: **0 ulp**. `#[ignore]`d CUDA compute, registered in
     //! `scripts/ci/test_suites.json`.
     use super::*;
+    use candle_core::Device;
 
     fn bits(t: &Tensor) -> Result<Vec<u32>> {
         Ok(t.to_dtype(DType::F32)?
