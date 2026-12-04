@@ -311,7 +311,6 @@ fn a_damaged_table_is_refused() {
     assert!(error().contains("past the end"), "{}", error());
 }
 
-/// A language model saved alone has one file and no `language_model` in its tensor names.
 #[test]
 fn weight_files_leave_out_the_ones_holding_only_the_table() {
     let table = "model.language_model.layers.1.ple.ple_embedding";
@@ -375,6 +374,7 @@ fn write_single_file(dir: &Path, config: &Qwen4Moe, value: impl Fn(usize, usize)
     std::fs::write(dir.join("model.safetensors"), file).unwrap();
 }
 
+/// A language model saved alone has one file and no `language_model` in its tensor names.
 #[test]
 fn a_table_in_a_single_file_is_read() {
     let config = tiny_config();
