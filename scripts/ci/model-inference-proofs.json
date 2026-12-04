@@ -307607,5 +307607,117 @@
       "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/tests.rs::tests::renderer_off_on_off_never_reuses_modified_backbone",
       "requirements": []
     }
+  },
+  {
+    "package": "candle-gen",
+    "target": "candle_gen",
+    "target_kind": "lib",
+    "fqn": "backend::tests::sdpa_bhsd_is_differentiable_under_composable_mode",
+    "source": "crates/media/candle-gen/candle-gen/src/backend.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "backend",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic Q/K/V differentiable SDPA fixture under OpMode::Composable via CandleLayerBackend::sdpa_bhsd",
+    "configuration_source": "crates/media/candle-gen/candle-gen/src/backend.rs::backend::tests::sdpa_bhsd_is_differentiable_under_composable_mode",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen/src/backend.rs::backend::tests::sdpa_bhsd_is_differentiable_under_composable_mode/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "backend",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, differentiable SDPA backward assertions through Q/K/V vars"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen/src/backend.rs::backend::tests::sdpa_bhsd_is_differentiable_under_composable_mode",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen",
+    "target": "candle_gen",
+    "target_kind": "lib",
+    "fqn": "backend::tests::adapt_linear_dense_forward_matches_candle_linear",
+    "source": "crates/media/candle-gen/candle-gen/src/backend.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "backend",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic dense linear weights parity fixture comparing AdaptLinear via CandleLayerBackend::apply_linear against CandleNnLinear",
+    "configuration_source": "crates/media/candle-gen/candle-gen/src/backend.rs::backend::tests::adapt_linear_dense_forward_matches_candle_linear",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen/src/backend.rs::backend::tests::adapt_linear_dense_forward_matches_candle_linear/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "backend",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, dense AdaptLinear vs CandleNnLinear bit-exact assertions"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen/src/backend.rs::backend::tests::adapt_linear_dense_forward_matches_candle_linear",
+      "requirements": []
+    }
   }
 ]

@@ -471,6 +471,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "dispatched layer-backend kernel proof"]
     fn rms_norm_and_adaln_honor_all_norm_dtypes_on_cpu_stream() {
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
             let b = MlxLayerBackend;

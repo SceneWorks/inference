@@ -499,6 +499,7 @@ mod tests {
     use crate::candle_nn::{Linear as CandleNnLinear, Module};
 
     #[test]
+    #[ignore = "model inference; explicit model-proof workflow; dispatched layer-backend kernel proof"]
     fn sdpa_bhsd_is_differentiable_under_composable_mode() {
         let dev = Device::Cpu;
         let qv = Var::from_slice(
@@ -519,8 +520,8 @@ mod tests {
             &dev,
         )
         .unwrap();
-        let out = CandleLayerBackend
-            .with_op_mode(OpMode::Composable, || {
+        let out =
+            __model_proof_output!(CandleLayerBackend.with_op_mode(OpMode::Composable, || {
                 CandleLayerBackend.sdpa_bhsd(
                     qv.as_tensor(),
                     kv.as_tensor(),
@@ -528,22 +529,31 @@ mod tests {
                     None,
                     None,
                 )
-            })
+            }))
             .unwrap();
         let grads = out.sum_all().unwrap().backward().unwrap();
         assert!(grads.get(qv.as_tensor()).is_some());
         assert!(grads.get(kv.as_tensor()).is_some());
         assert!(grads.get(vv.as_tensor()).is_some());
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED backend::tests::sdpa_bhsd_is_differentiable_under_composable_mode"
+        );
     }
 
     #[test]
+    #[ignore = "model inference; explicit model-proof workflow; dispatched layer-backend kernel proof"]
     fn adapt_linear_dense_forward_matches_candle_linear() {
         let dev = Device::Cpu;
         let w = Tensor::from_slice(&[1.0f32, -2.0, 0.5, 0.25, -1.5, 3.0], (2, 3), &dev).unwrap();
         let b = Tensor::from_slice(&[0.1f32, -0.4], (2,), &dev).unwrap();
         let x = Tensor::from_slice(&[0.5f32, 1.0, -0.5], (1, 3), &dev).unwrap();
         let dense = CandleNnLinear::new(w, Some(b));
-        let expected = dense.forward(&x).unwrap().to_vec2::<f32>().unwrap();
+        let expected = __model_proof_output!(dense.forward(&x))
+            .unwrap()
+            .to_vec2::<f32>()
+            .unwrap();
         let adapted = AdaptLinear::from_dense(dense, 3, 2);
         let got = CandleLayerBackend
             .apply_linear(&adapted, &x)
@@ -551,9 +561,15 @@ mod tests {
             .to_vec2::<f32>()
             .unwrap();
         assert_eq!(got, expected);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED backend::tests::adapt_linear_dense_forward_matches_candle_linear"
+        );
     }
 
     #[test]
+    #[ignore = "dispatched layer-backend kernel proof"]
     fn modulate_affine_and_norm_dtypes_follow_contract() {
         let dev = Device::Cpu;
         let b = CandleLayerBackend;
