@@ -567,7 +567,7 @@ impl Qwen35Config {
         }
     }
 
-    fn physical(&self, visit: usize) -> usize {
+    pub(crate) fn physical(&self, visit: usize) -> usize {
         self.sensenova_loop
             .map_or(visit, |plan| plan.visits().nth(visit).expect("valid visit"))
     }
