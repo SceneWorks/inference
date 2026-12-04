@@ -384,7 +384,7 @@ impl<'d> BlockDraftProposer<'d> {
         let len = block_len(draft.causal(), cfg.block_size, depth, ctx.budget_drafts);
         let mut block = vec![ctx.cur];
         block.resize(len, cfg.mask_token_id as i32);
-        let embeds = target.embed_input_ids(&input_ids(&block, target.device())?)?;
+        let embeds = target.embed_known_ids(&block, || input_ids(&block, target.device()))?;
         let context = self
             .context
             .as_ref()
@@ -411,9 +411,12 @@ impl<'d> BlockDraftProposer<'d> {
         let cfg = draft.config();
         let depth = ctx.max_drafts.min(cfg.block_size - 1);
         let len = block_len(draft.causal(), cfg.block_size, depth, ctx.budget_drafts);
-        let masks = Tensor::full(cfg.mask_token_id as u32, (1, len - 1), target.device())?;
-        let block_ids = Tensor::cat(&[ctx.cur_ids, &masks], 1)?;
-        let embeds = target.embed_input_ids(&block_ids)?;
+        let mut block = vec![ctx.cur];
+        block.resize(len, cfg.mask_token_id as i32);
+        let embeds = target.embed_known_ids(&block, || {
+            let masks = Tensor::full(cfg.mask_token_id as u32, (1, len - 1), target.device())?;
+            Ok(Tensor::cat(&[ctx.cur_ids, &masks], 1)?)
+        })?;
         let context = self
             .context
             .as_ref()

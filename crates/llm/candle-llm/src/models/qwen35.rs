@@ -6906,6 +6906,25 @@ impl Qwen35Model {
         Ok(self.embed_tokens.forward(input_ids)?.to_dtype(self.dtype)?)
     }
 
+    /// [`embed_input_ids`](Self::embed_input_ids) of one row of ids that are known on the host and
+    /// which `on_device` gives on the device. Where the table is in system memory
+    /// ([`Qwen35Config::embedding_device`]), its rows are read by the host's, without a wait.
+    pub(crate) fn embed_known_ids(
+        &self,
+        ids: &[i32],
+        on_device: impl FnOnce() -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        if self
+            .embed_tokens
+            .device(&self.device)
+            .same_device(&self.device)
+        {
+            return self.embed_input_ids(&on_device()?);
+        }
+        let ids: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
+        self.embed_host_ids(&ids, 1)
+    }
+
     /// [`embed_input_ids`](Self::embed_input_ids) of `batch` equally long rows of ids that are on the
     /// host.
     fn embed_host_ids(&self, ids: &[u32], batch: usize) -> Result<Tensor> {

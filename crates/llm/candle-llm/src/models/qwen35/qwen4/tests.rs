@@ -1132,9 +1132,14 @@ impl<P: Proposer> Proposer for Corrected<'_, P> {
         ctx: &ProposeContext<'_>,
         sampler: &mut DraftSampler<'_, '_>,
     ) -> Result<Proposal> {
+        let reads = crate::primitives::host_sync_count();
         let Some(Drafts::Device(ids)) = self.proposer.propose(ctx, sampler)?.drafts else {
             panic!("greedy drafts stay on the device");
         };
+        if self.kind() == core_llm::ProposerKind::BlockDraft {
+            let reads = crate::primitives::host_sync_count() - reads;
+            assert_eq!(reads, 0, "a block draft does not wait for the device");
+        }
         let ids: Vec<u32> = ids.flatten_all()?.to_vec1()?;
         let at = ctx.history.len();
         let kept = match at {
