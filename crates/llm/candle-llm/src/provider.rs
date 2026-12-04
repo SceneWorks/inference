@@ -260,6 +260,20 @@ fn priced_request_bytes_tapped(
     cuda_graphs: bool,
     tap_width: Option<u64>,
 ) -> Option<u64> {
+    // The shared estimate would charge Qwen4 K and V for every layer, the whole prompt at once, and
+    // copies of its experts for every token of it. No CUDA graph is ever captured for it.
+    if let (Decoder::Qwen35(decoder), Some(_)) = (model, model.qwen4()) {
+        let keep = match route {
+            DecodeRoute::Engine { drafts, .. } => drafts as usize + 1,
+            DecodeRoute::Reference => crate::models::qwen35::REFERENCE_MAX_CHECKPOINTS,
+        };
+        let positions = admitted_prompt
+            .checked_add(max_new_tokens as usize)?
+            .checked_add(route.drafts() as usize)?;
+        return decoder
+            .qwen4_request_bytes(admitted_prompt, positions, keep)?
+            .checked_add(vision_workspace);
+    }
     let geometry = match route {
         DecodeRoute::Engine { drafts, .. } => model.step_memory_geometry(drafts as usize),
         DecodeRoute::Reference => model.memory_geometry(),
@@ -286,9 +300,7 @@ fn priced_request_bytes_tapped(
         admitted_prompt,
         max_new_tokens,
         geometry,
-        vision_workspace
-            .checked_add(graph_workspace)?
-            .checked_add(model.stream_workspace_bytes(admitted_prompt)?)?,
+        vision_workspace.checked_add(graph_workspace)?,
         route.drafts(),
         EAGER_ATTN_QUERY_CHUNK_SIZE,
         1,
@@ -447,21 +459,6 @@ impl Decoder {
             Decoder::Qwen35(m) => m.config().qwen4.as_ref(),
             Decoder::Causal(_) => None,
         }
-    }
-
-    /// Bytes a prefill of `prompt` tokens holds for Qwen4's residual streams beyond the first,
-    /// which the shared estimate prices as the hidden state: the same eight rows per token, over
-    /// the one piece of the prompt that is in the decoder at a time.
-    fn stream_workspace_bytes(&self, prompt: usize) -> Option<u64> {
-        let Some(qwen4) = self.qwen4() else {
-            return Some(0);
-        };
-        let geometry = self.memory_geometry();
-        u64::try_from(prompt.min(crate::models::qwen35::qwen4::PREFILL_CHUNK))
-            .ok()?
-            .checked_mul(qwen4.residual_streams.count as u64 - 1)?
-            .checked_mul(geometry.hidden_size.checked_mul(8)?)?
-            .checked_mul(geometry.element_bytes)
     }
 
     /// Device bytes the engine's device-positions step (sc-24441) holds beyond the static KV, for
