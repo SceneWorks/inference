@@ -408,21 +408,29 @@ def check_memory(record: dict[str, Any], run: dict[str, Any], expect) -> dict[st
     if before is None or after is None:
         return None
     weights, shards = run["weight_bytes"], run["shard_bytes"]
-    peaks = [record["device_bytes_load_peak"]] + [
-        reply["sample"]["peak_memory_bytes"]
-        for conversation in record["conversations"] for reply in conversation["replies"]]
+    replies = [reply["sample"]["peak_memory_bytes"]
+               for conversation in record["conversations"] for reply in conversation["replies"]]
     memory = {
         "weights_without_table_bytes": weights,
         "table_bytes": shards - weights,
         "other_use_before_load_bytes": before,
         "resident_bytes": after - before,
-        "peak_bytes": max(peaks) - before,
+        "load_peak_bytes": record["device_bytes_load_peak"] - before,
+        # Without a reply there is only the load, and its peak is not what a request needs.
+        "peak_bytes": max([record["device_bytes_load_peak"], *replies]) - before if replies else None,
     }
+    # On CUDA the driver also counts the memory of freed tensors, which the process keeps for reuse
+    # and another process cannot have.
+    for key, name in (("driver_used_bytes_after_load", "reported_by_the_driver_after_load_bytes"),
+                      ("driver_used_bytes_peak", "reported_by_the_driver_peak_bytes")):
+        if record.get(key) is not None:
+            memory[name] = record[key] - before
     expect("memory: the loaded model holds its weights and not the n-gram table",
            weights * 0.9 <= memory["resident_bytes"] <= weights + RESIDENT_MARGIN_BYTES,
            memory["resident_bytes"])
     expect("memory: the peak is below the weights plus the n-gram table",
-           memory["peak_bytes"] < shards, memory["peak_bytes"])
+           bool(replies) and memory["peak_bytes"] < shards,
+           memory["peak_bytes"] if replies else "not measured: no request ran")
     if run.get("guard"):
         # What macOS charges the process: its Metal buffers and whatever it holds on the host, but
         # not the pages of a mapped file.
@@ -440,11 +448,16 @@ def markdown(summary: dict[str, Any]) -> str:
              f"Model `{summary['model']}`, loaded in {summary['load_seconds']:.0f} s.", ""]
     for item in summary["checks"]:
         lines.append(f"- {'pass' if item['passed'] else '**FAIL**'}: {item['check']}")
+        if not item["passed"]:
+            observed = item["observed"]
+            text = observed if isinstance(observed, str) else json.dumps(observed, ensure_ascii=False, default=str)
+            lines.append(f"  - observed: {' '.join(text.split())[:1000]}")
     if summary["reference"]:
         lines += reference_markdown(summary["reference"])
     if summary["memory"]:
         lines += ["", "| device memory | GiB |", "|---|---|"]
-        lines += [f"| {key.removesuffix('_bytes').replace('_', ' ')} | {value / GIB:.2f} |"
+        lines += [f"| {key.removesuffix('_bytes').replace('_', ' ')} | "
+                  f"{'not measured: no request ran' if value is None else f'{value / GIB:.2f}'} |"
                   for key, value in summary["memory"].items()]
     lines += ["", "| reply | prompt | prefilled | generated | prefill tok/s | decode tok/s | proposer |",
               "|---|---|---|---|---|---|---|"]

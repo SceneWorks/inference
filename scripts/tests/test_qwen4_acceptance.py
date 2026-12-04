@@ -154,6 +154,23 @@ class CheckTests(unittest.TestCase):
                 self.assertEqual(len(failed), 1, failed)
                 self.assertIn(expected, failed[0])
 
+    def test_a_refused_request_is_quoted_and_leaves_no_peak(self):
+        record = good_record()
+        for conversation in record["conversations"]:
+            conversation.update(error="generate failed: needs 144 bytes of workspace", replies=[])
+        record["driver_used_bytes_after_load"] = 3 * GIB + WEIGHTS + 26 * GIB
+        summary = acceptance.check(record, RUN)
+        self.assertFalse(summary["passed"])
+        self.assertIsNone(summary["memory"]["peak_bytes"])
+        text = acceptance.markdown({"model": "m", "load_seconds": 1, **summary})
+        self.assertIn("finished\n  - observed: generate failed: needs 144 bytes of workspace", text)
+        self.assertIn("| peak | not measured: no request ran |", text)
+        # What the driver keeps for reuse is shown, and is not taken for the table.
+        self.assertIn("| reported by the driver after load | 94.00 |", text)
+        self.assertEqual([c["check"] for c in summary["checks"] if not c["passed"]], [
+            "describe: finished", "chat: finished",
+            "memory: the peak is below the weights plus the n-gram table"])
+
     def test_a_cpu_record_has_no_memory_and_the_summary_is_written(self):
         record = good_record()
         for key in ("device_bytes_before_load", "device_bytes_after_load", "device_bytes_load_peak"):

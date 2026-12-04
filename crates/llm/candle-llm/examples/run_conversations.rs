@@ -22,19 +22,34 @@ use std::time::Instant;
 #[path = "../../test-support/cuda_memory.rs"]
 mod cuda_memory;
 
-/// The card's high-water mark, read by a thread every 20 ms: a prefill allocates and frees its
+/// The card's high-water marks, read by a thread every 20 ms: a prefill allocates and frees its
 /// largest tensors between two streamed tokens, where a per-token reading cannot see them.
+///
+/// `live` is what tensors (and other processes) hold, `used` what the driver reports, which also
+/// counts the memory of freed tensors that the process keeps for reuse.
 #[cfg(feature = "cuda")]
 mod high_water {
-    use super::cuda_memory::cuda_used_bytes;
+    use super::cuda_memory::{cuda_idle_pool_bytes, cuda_used_bytes};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     static PEAK: AtomicU64 = AtomicU64::new(0);
+    static USED_PEAK: AtomicU64 = AtomicU64::new(0);
+
+    pub fn live() -> Option<u64> {
+        let used = cuda_used_bytes()?;
+        USED_PEAK.fetch_max(used, Relaxed);
+        Some(used.saturating_sub(cuda_idle_pool_bytes()?))
+    }
+
+    /// The highest the driver reported since the process started.
+    pub fn used_peak() -> u64 {
+        USED_PEAK.load(Relaxed)
+    }
 
     pub fn start() {
         std::thread::spawn(|| {
-            while let Some(used) = cuda_used_bytes() {
-                PEAK.fetch_max(used, Relaxed);
+            while let Some(live) = live() {
+                PEAK.fetch_max(live, Relaxed);
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         });
@@ -45,7 +60,7 @@ mod high_water {
     }
 
     pub fn read() -> Option<u64> {
-        cuda_used_bytes().map(|now| PEAK.fetch_max(now, Relaxed).max(now))
+        live().map(|now| PEAK.fetch_max(now, Relaxed).max(now))
     }
 }
 
@@ -102,8 +117,8 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
     let memory = {
         high_water::start();
         Some(core_llm_testkit::BenchMemory {
-            source: "cuda_device_used",
-            used: &cuda_memory::cuda_used_bytes,
+            source: "cuda_device_used_without_idle_pool",
+            used: &high_water::live,
             peak: Some((&high_water::reset, &high_water::read)),
         })
     };
@@ -126,7 +141,20 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
     header.insert("device_bytes_load_peak".into(), json!(peak()));
     header.insert("provider".into(), json!(provider.descriptor().id));
     header.insert("family".into(), json!(provider.descriptor().family));
-    core_llm_testkit::run_conversations(&provider, scenario, record, header, memory.as_ref())?;
+    #[cfg(feature = "cuda")]
+    header.insert(
+        "driver_used_bytes_after_load".into(),
+        json!(cuda_memory::cuda_used_bytes()),
+    );
+    #[cfg_attr(not(feature = "cuda"), allow(unused))]
+    let mut document =
+        core_llm_testkit::run_conversations(&provider, scenario, record, header, memory.as_ref())?;
+    #[cfg(feature = "cuda")]
+    {
+        document["driver_used_bytes_peak"] = json!(high_water::used_peak());
+        std::fs::write(record, document.to_string())
+            .map_err(|e| format!("write {}: {e}", record.display()))?;
+    }
     println!("wrote {}", record.display());
     Ok(provider)
 }
