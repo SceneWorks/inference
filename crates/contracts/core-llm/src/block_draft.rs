@@ -198,7 +198,8 @@ pub enum BlockDraftRefusal {
     Format(String),
     /// The requested load precision is not one a block draft runs at.
     Precision(String),
-    /// The target cannot hand a block draft its hidden rows (its family has no layer taps).
+    /// The target cannot hand a block draft its hidden rows (its family has no layer taps), or the
+    /// draft was trained on another family's.
     TargetFamily(String),
     /// The draft's hidden size is not the target's.
     HiddenSize {
@@ -784,6 +785,17 @@ impl BlockDraftConfig {
     /// 24 × 256).
     pub fn mismatches(&self, target: &BlockDraftTarget) -> Vec<BlockDraftRefusal> {
         let mut out = Vec::new();
+        // The drafts for Qwen3.6-35B-A3B have the width, vocabulary, depth and mask token of one for
+        // Qwen4, but they are not causal.
+        if target.family == BlockDraftFamily::Qwen4
+            && matches!(self.head, BlockDraftHead::DFlash2 { causal: false, .. })
+        {
+            out.push(BlockDraftRefusal::TargetFamily(
+                "this DFlash2 draft is not causal (`is_causal` is false), so it was not trained for \
+                 Qwen4; use one that was, such as RadixArk/Qwen4-35B-A3B-Dflash2"
+                    .into(),
+            ));
+        }
         if self.hidden_size != target.hidden_size {
             out.push(BlockDraftRefusal::HiddenSize {
                 draft: self.hidden_size,
@@ -796,8 +808,8 @@ impl BlockDraftConfig {
                 target: target.vocab_size,
             });
         }
-        // Qwen4's draft was trained with a mask token of its own: the first id its target's
-        // tokenizer does not define, for which the target's embedding has a row.
+        // The mask token of Qwen4's draft is the first id that its target's tokenizer does not
+        // define. The target's embedding has a row for it.
         let defined = match target.family {
             BlockDraftFamily::Qwen35 => target.tokenizer_vocab,
             BlockDraftFamily::Qwen4 => target.vocab_size,

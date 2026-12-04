@@ -783,8 +783,8 @@ fn a_dflash2_draft_is_refused_on_a_qwen4_target_it_does_not_fit() {
     assert!(
         refusal(&|cfg| cfg.mask_token_id = 248320, &qwen4).starts_with("block draft: mask_token: ")
     );
-    // Qwen3.6-35B-A3B has the same width, depth and vocabulary. Only the mask token tells them
-    // apart: there it must be one the tokenizer defines.
+    // Qwen3.6-35B-A3B has the same width, depth and vocabulary. There the mask token must be one the
+    // tokenizer defines.
     let qwen36 = BlockDraftTarget {
         family: BlockDraftFamily::Qwen35,
         ..qwen4
@@ -798,7 +798,41 @@ fn a_dflash2_draft_is_refused_on_a_qwen4_target_it_does_not_fit() {
             .map(|r| r.kind())
             .collect::<Vec<_>>()
     };
-    assert_eq!(kinds(&qwen4), ["hidden_size", "target_layers"]);
+    assert_eq!(
+        kinds(&qwen4),
+        ["target_family", "hidden_size", "target_layers"]
+    );
+}
+
+/// The values with which `incoai/Qwen3.6-35B-A3B-DFlash2` @ 51ef7b69 (Apache-2.0) differs from the
+/// draft for Qwen3.8-27B.
+fn dflash2_qwen36() -> Value {
+    let mut raw = dflash2_27b();
+    for (key, value) in [
+        ("hidden_size", 2048.into()),
+        ("intermediate_size", 6144.into()),
+        ("num_hidden_layers", 6.into()),
+        ("max_window_layers", 6.into()),
+        ("num_target_layers", 40.into()),
+        ("layer_types", vec!["sliding_attention"; 6].into()),
+        ("transformers_version", "5.7.0".into()),
+    ] {
+        raw[key] = value;
+    }
+    raw["dflash_config"]["mask_token_id"] = 248077.into();
+    raw["dflash_config"]["target_layer_ids"] = serde_json::json!([1, 6, 11, 16, 22, 27, 32, 37]);
+    raw
+}
+
+/// Its width, vocabulary, depth, layers and mask token fit Qwen4 too.
+#[test]
+fn a_qwen36_dflash2_draft_is_refused_on_a_qwen4_target() {
+    let cfg = BlockDraftConfig::from_json(&dflash2_qwen36()).unwrap();
+    assert_eq!(
+        block_draft_refusal_reason(&cfg.mismatches(&qwen4_35b())),
+        "block draft: target_family: this DFlash2 draft is not causal (`is_causal` is false), so it \
+         was not trained for Qwen4; use one that was, such as RadixArk/Qwen4-35B-A3B-Dflash2"
+    );
 }
 
 #[test]

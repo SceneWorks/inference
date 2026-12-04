@@ -81,6 +81,11 @@ fn mismatched_drafts() -> Vec<(&'static str, tempfile::TempDir)> {
             "target_layers",
             changed_draft(|c| c["num_target_layers"] = json!(64)),
         ),
+        // As the drafts for Qwen3.6-35B-A3B.
+        (
+            "target_family",
+            changed_draft(|c| c["is_causal"] = json!(false)),
+        ),
         (
             "vocabulary",
             changed_draft(|c| c["vocab_size"] = json!(255)),
